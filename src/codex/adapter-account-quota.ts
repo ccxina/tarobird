@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { openSync, readSync, writeFileSync, linkSync, unlinkSync, readdirSync, fstatSync, statSync, closeSync, constants, type BigIntStats } from "node:fs";
+import { openSync, readSync, writeFileSync, linkSync, renameSync, unlinkSync, readdirSync, fstatSync, lstatSync, statSync, closeSync, constants, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -207,7 +207,8 @@ const QUOTA_SCOPE_KEY_FILE = "quota-scope.key";
 function readScopeKeyFile(keyPath: string): Buffer | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(keyPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    if (lstatSync(keyPath).isSymbolicLink()) return undefined;
+    fd = openSync(keyPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size < QUOTA_SCOPE_KEY_BYTES || stat.size > 128) return undefined;
     const raw = Buffer.allocUnsafe(stat.size);
@@ -229,31 +230,47 @@ function readScopeKeyFile(keyPath: string): Buffer | undefined {
   }
 }
 
+type LoadedScopeKey = { key: Buffer; persisted: boolean };
+
 /** Stable per-Bot HMAC key stored beside config.json (0600) so unchanged logins
  * produce the same opaque revision across Host/Bot restarts without ever
- * exposing unsalted credential hashes or paths (#329). */
-function loadOrCreateScopeKey(configPath: string | undefined): Buffer {
-  if (!configPath) return randomBytes(QUOTA_SCOPE_KEY_BYTES);
+ * exposing unsalted credential hashes or paths (#329).
+ *
+ * If an existing regular `quota-scope.key` is corrupted (e.g. 0 bytes after a
+ * crash), atomically replace it once so subsequent restarts stay stable. Never
+ * follow or overwrite symlinks/directories; if persistence still fails, report
+ * `persisted: false` so capture fails closed (`scope_unverifiable`) instead of
+ * emitting a ready snapshot with an ephemeral revision that wipes on restart. */
+function loadOrCreateScopeKey(configPath: string | undefined): LoadedScopeKey {
+  if (!configPath) return { key: randomBytes(QUOTA_SCOPE_KEY_BYTES), persisted: true };
   const dir = path.dirname(configPath);
   const keyPath = path.join(dir, QUOTA_SCOPE_KEY_FILE);
   const existing = readScopeKeyFile(keyPath);
-  if (existing) return existing;
+  if (existing) return { key: existing, persisted: true };
   const generated = randomBytes(QUOTA_SCOPE_KEY_BYTES);
   const tmpPath = path.join(dir, `.${QUOTA_SCOPE_KEY_FILE}.${randomBytes(8).toString("hex")}.tmp`);
   try {
     writeFileSync(tmpPath, generated.toString("hex") + "\n", { flag: "wx", mode: 0o600 });
     try {
       linkSync(tmpPath, keyPath);
-      return generated;
+      return { key: generated, persisted: true };
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "EEXIST") {
         const raced = readScopeKeyFile(keyPath);
-        if (raced) return raced;
+        if (raced) return { key: raced, persisted: true };
+        try {
+          const st = lstatSync(keyPath);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            renameSync(tmpPath, keyPath);
+            const repaired = readScopeKeyFile(keyPath);
+            if (repaired) return { key: repaired, persisted: true };
+          }
+        } catch { /* fall through to unpersisted */ }
       }
-      return generated;
+      return { key: generated, persisted: false };
     }
   } catch {
-    return generated;
+    return { key: generated, persisted: false };
   } finally {
     try { unlinkSync(tmpPath); } catch { /* already cleaned or never created */ }
   }
@@ -262,13 +279,23 @@ function loadOrCreateScopeKey(configPath: string | undefined): Buffer {
 /** Private in-memory scope guard. No credential values, hashes or file paths are emitted to logs/public DTOs. */
 export class AdapterQuotaCache {
   readonly proofKey = randomBytes(32);
-  private readonly scopeKey: Buffer;
+  private scopeKey: Buffer;
+  private scopeKeyPersisted: boolean;
   private cached?: { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof; proofKeyHex?: string };
   constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform) {
-    this.scopeKey = loadOrCreateScopeKey(configPath);
+    const loaded = loadOrCreateScopeKey(configPath);
+    this.scopeKey = loaded.key;
+    this.scopeKeyPersisted = loaded.persisted;
   }
 
   capture(workerGeneration: string): AdapterQuotaScope {
+    if (!this.scopeKeyPersisted && this.configPath) {
+      const retry = loadOrCreateScopeKey(this.configPath);
+      if (retry.persisted) {
+        this.scopeKey = retry.key;
+        this.scopeKeyPersisted = true;
+      }
+    }
     const digest = (value: unknown) => createHmac("sha256", this.scopeKey).update(JSON.stringify(value)).digest("hex");
     const home = resolvePlatformHome(this.env, this.platform);
     const engineHome = this.engine === "codex"
@@ -391,6 +418,9 @@ export class AdapterQuotaCache {
     } catch {
       // A failed identity read invalidates the cache; it is never equivalent to an empty/default identity.
       material = [this.executable, engineHome, "unverifiable"];
+      verifiable = false;
+    }
+    if (!this.scopeKeyPersisted) {
       verifiable = false;
     }
     const credentialRevision = digest(material);
