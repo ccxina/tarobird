@@ -70,7 +70,7 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
     setValues(next.values); save(next);
   };
   const [queued, setQueued] = useState(false);
-  const locked = useRef(false), failed = useRef(false), heading = useRef<HTMLHeadingElement>(null), prefix = useId();
+  const locked = useRef(false), failed = useRef(false), heading = useRef<HTMLElement | null>(null), prefix = useId();
   const [focusRevision, setFocusRevision] = useState(0);
   useLayoutEffect(() => {
     if (!focusRevision) return;
@@ -131,12 +131,14 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
   const answered = data.questions.filter((question, i) => answerCount(question, i, values) > 0).length;
   const multiple = data.questions.length > 1;
   const title = !multiple && /^(?:问题|Question)\s*1$/i.test(q.header.trim()) ? t("请确认") : q.header;
+  const sameHeadingAndPrompt = title.trim() === q.question.trim();
   return <section className="native-question" aria-label={t("回答问题")} aria-busy={pending}>
     {multiple && <div className="question-progress"><span>{t("问题 {0} / {1}", step + 1, data.questions.length)}</span><span>{t("已回答 {0} 项", answered)}</span></div>}
     {data.questions.length > 1 && <nav className="question-steps" aria-label={t("切换问题")}>{data.questions.map((question, i) => <button type="button" key={i} disabled={pending || !loaded} aria-current={step === i ? "step" : undefined} aria-label={t("第 {0} 题：{1}", i + 1, question.header)} onClick={() => move(i)}>{answerCount(question, i, values) > 0 ? <Check size={13}/> : i + 1}<span>{question.header}</span></button>)}</nav>}
     {data.notice && <p className="error-text" role="alert">{data.notice}</p>}
-    <h3 ref={heading} tabIndex={-1}>{title}</h3>
-    <div id={`${prefix}-prompt`}><MarkdownText key={step} text={q.question}/></div>
+    {sameHeadingAndPrompt
+      ? <div ref={(el) => { heading.current = el; }} role="heading" aria-level={3} tabIndex={-1} id={`${prefix}-prompt`} className="question-prompt-heading"><MarkdownText key={step} text={q.question}/></div>
+      : <><h3 ref={(el) => { heading.current = el; }} tabIndex={-1}>{title}</h3><div id={`${prefix}-prompt`}><MarkdownText key={step} text={q.question}/></div></>}
     <fieldset className="question-options" disabled={pending || !loaded || element.disabled} aria-labelledby={`${prefix}-prompt`}>
       {(q.options.length > 0 || !q.required || q.minSelections !== undefined || q.maxSelections !== undefined) && <legend>{q.multiSelect ? t("可多选") : q.options.length ? t("请选择一项") : t("填写你的回答")}{!q.required && t("（选填）")}{q.minSelections !== undefined && t(" · 至少 {0} 项", q.minSelections)}{q.maxSelections !== undefined && t(" · 最多 {0} 项", q.maxSelections)}</legend>}
       {q.options.map((option, i) => {

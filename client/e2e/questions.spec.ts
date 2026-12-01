@@ -12,6 +12,8 @@ import { hashSecret } from "../../src/hub/auth.js";
 import { HubError } from "../../src/hub/store.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
+import { AntigravityAcpAdapter, type AgyAcpChildProcess, type SpawnAgyAcp } from "../../src/codex/antigravity-acp-adapter.js";
+import { EventEmitter } from "node:events";
 import { createServer } from "./fixtures/vite.js";
 import type { Message } from "../../src/client-protocol/index.js";
 import type { ClientCache } from "../src/storage.js";
@@ -325,4 +327,194 @@ test("single native question has one heading, no redundant progress, and still s
     await form.getByRole("button", { name: "提交", exact: true }).click();
     await expect.poll(async () => (await hub.store.pendingActions("alpha")).length).toBe(1);
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Antigravity 4-question elicitation pairs companion Other inline, avoids duplicate prompt/heading, supports back-navigation edits on desktop and mobile, and delivers exact keys to AGY (#353)", async ({ browser }, info) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-353-e2e-")), stateDir = path.join(root, "instance"), workspace = path.join(root, "workspace");
+  await mkdir(stateDir); await mkdir(workspace);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "antigravity", antigravityRuntime: "acp", approvalMode: "normal", locale: "zh" }));
+
+  let elicitationResult: Record<string, unknown> | undefined;
+  let pendingPromptId: number | string | undefined;
+  let childStdout: EventEmitter | undefined;
+  const emit = (msg: Record<string, unknown>) => childStdout?.emit("data", `${JSON.stringify(msg)}\n`);
+  const spawnFn: SpawnAgyAcp = (() => {
+    const stdout = new EventEmitter();
+    const stderr = new EventEmitter();
+    childStdout = stdout;
+    let buf = "";
+    const stdin = {
+      write(chunk: string | Buffer, cb?: (err?: Error | null) => void) {
+        buf += chunk.toString();
+        const lines = buf.split("\n"); buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown> };
+          if (!msg.method && msg.id === "elicit-353") {
+            elicitationResult = msg.result;
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-e2e-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已收到全部回答并继续完成。" } } } });
+            if (pendingPromptId !== undefined) emit({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+            continue;
+          }
+          if (msg.method === "initialize") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.21" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] } });
+          } else if (msg.method === "session/new") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-e2e-1", modes: { currentModeId: "default", availableModes: [] }, configOptions: [] } });
+          } else if (msg.method === "session/resume") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { modes: { currentModeId: "default", availableModes: [] }, configOptions: [] } });
+          } else if (msg.method === "session/prompt") {
+            pendingPromptId = msg.id;
+            const toolCallId = "call_e2e_353";
+            emit({
+              jsonrpc: "2.0", method: "session/update",
+              params: {
+                sessionId: "agy-e2e-1",
+                update: {
+                  sessionUpdate: "tool_call", toolCallId, name: "ask_question", status: "pending", kind: "other", title: "Run ask_question",
+                  rawInput: {
+                    questions: [
+                      { question: "Favorite color?", options: ["Red", "Blue", "Green"], is_multi_select: false },
+                      { question: "Favorite fruit?", options: ["Apple", "Banana", "Pear"], is_multi_select: false },
+                      { question: "Which drinks should we prepare for the fictional test meetup?", options: ["Tea", "Coffee", "Water"], is_multi_select: true },
+                      { question: "Favorite season?", options: ["Spring", "Summer", "Autumn"], is_multi_select: false },
+                    ],
+                  },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0", id: "elicit-353", method: "elicitation/create",
+              params: {
+                sessionId: "agy-e2e-1", toolCallId, mode: "form", message: "The agent has 4 questions.",
+                requestedSchema: {
+                  type: "object",
+                  properties: {
+                    q1: { type: "string", title: "Favorite color?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }, { const: "3", title: "Green" }] },
+                    q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite color?" },
+                    q2: { type: "string", title: "Favorite fruit?", oneOf: [{ const: "1", title: "Apple" }, { const: "2", title: "Banana" }, { const: "3", title: "Pear" }] },
+                    q2_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite fruit?" },
+                    q3: { type: "array", title: "Which drinks should we prepare for the fictional test meetup?", items: { anyOf: [{ const: "1", title: "Tea" }, { const: "2", title: "Coffee" }, { const: "3", title: "Water" }] } },
+                    q3_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which drinks should we prepare for the fictional test meetup?" },
+                    q4: { type: "string", title: "Favorite season?", oneOf: [{ const: "1", title: "Spring" }, { const: "2", title: "Summer" }, { const: "3", title: "Autumn" }] },
+                    q4_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite season?" },
+                  },
+                },
+              },
+            });
+          } else if (msg.method === "session/close") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+          }
+        }
+        cb?.(null); return true;
+      },
+      end(cb?: () => void) { cb?.(); },
+      destroy() {},
+    };
+    const child = new EventEmitter() as EventEmitter & AgyAcpChildProcess & { pid: number; killed: boolean; kill: () => boolean };
+    child.pid = 99353; child.stdout = stdout as unknown as AgyAcpChildProcess["stdout"]; child.stderr = stderr as unknown as AgyAcpChildProcess["stderr"];
+    child.stdin = stdin as unknown as AgyAcpChildProcess["stdin"]; child.killed = false;
+    child.kill = () => { child.killed = true; queueMicrotask(() => child.emit("close", null, "SIGTERM")); return true; };
+    return child;
+  }) as SpawnAgyAcp;
+
+  const adapter = new AntigravityAcpAdapter("agy", { configPath: path.join(stateDir, "config.json"), workspacePath: workspace, spawnFn, killProcessTreeFn: () => {}, supportsSwarmFn: async () => true });
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('agy-bot','AGY 助手',?)", [hashSecret(secret)]);
+  const gateway = await attachGateway({
+    stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", botId: "agy-bot", secret, engine: "antigravity", runtime: createCoreServiceRuntime(),
+    bridge: { handleAuthorizedMessage: async (input) => {
+      const { sessionId } = await adapter.createSession(1);
+      return adapter.sendUserMessage(sessionId, { text: input.text, files: [], locale: "zh", onApprovalRequest: input.onApprovalRequest });
+    } },
+  });
+  await hub.store.createConversation("owner", ["agy-bot"], "AGY 提问卡", "agy-353");
+  const desktopContext = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const desktop = await desktopContext.newPage(), phone = await phoneContext.newPage();
+  async function pair(page: Page) {
+    await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await waitForClientOnline(page);
+    await selectConversation(page, "AGY 提问卡");
+  }
+  try {
+    await pair(desktop); await pair(phone);
+    await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("请发起四个偏好问题");
+    await desktop.getByRole("button", { name: "发送消息", exact: true }).click();
+
+    for (const page of [desktop, phone]) {
+      const form = page.getByRole("region", { name: "回答问题", exact: true });
+      await expect(form).toBeVisible();
+      // Exactly 4 logical steps (NOT 8 alternating steps with standalone "Other").
+      await expect(form.locator(".question-progress")).toContainText("问题 1 / 4");
+      await expect(form.locator(".question-steps button")).toHaveCount(4);
+      await expect(form.locator(".question-steps")).not.toContainText("Other");
+      // Identical heading and prompt must appear ONCE (not duplicated as h3 + body).
+      await expect(form.locator("h3")).toHaveCount(0);
+      await expect(form.getByRole("heading", { name: "Favorite color?", exact: true })).toHaveCount(1);
+    }
+
+    // Step 1: pick Blue initially.
+    const dForm = desktop.getByRole("region", { name: "回答问题", exact: true });
+    await dForm.getByRole("radio", { name: "Blue", exact: true }).check();
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+
+    // Step 2: pick Apple, then replace with custom Other text.
+    await expect(dForm.locator(".question-progress")).toContainText("问题 2 / 4");
+    await dForm.getByRole("radio", { name: "Apple", exact: true }).check();
+    await dForm.locator('textarea[name="q1_other"]').fill("Mango");
+    await expect(dForm.getByRole("radio", { name: "Apple", exact: true })).not.toBeChecked();
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+
+    // Step 3 (multi-select with long question): check prompt appears once, pick Tea + Water + Oolong.
+    const longPrompt = "Which drinks should we prepare for the fictional test meetup?";
+    await expect(dForm.locator(".question-progress")).toContainText("问题 3 / 4");
+    await expect(dForm.locator("h3")).toHaveCount(0);
+    await expect(dForm.getByRole("heading", { name: longPrompt, exact: true })).toHaveCount(1);
+    await expect(dForm.locator(".question-prompt-heading")).toHaveCount(1);
+    await dForm.getByRole("checkbox", { name: "Tea", exact: true }).check();
+    await dForm.getByRole("checkbox", { name: "Water", exact: true }).check();
+    await dForm.locator('textarea[name="q2_other"]').fill("Oolong");
+
+    // Check mobile width on Step 3 too (no horizontal overflow with long header/prompt).
+    const pForm = phone.getByRole("region", { name: "回答问题", exact: true });
+    await pForm.getByRole("button", { name: `第 3 题：${longPrompt}`, exact: true }).click();
+    await expect(pForm.getByRole("heading", { name: longPrompt, exact: true })).toBeVisible();
+    await expect(pForm.locator("h3")).toHaveCount(0);
+    expect(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await phone.screenshot({ path: info.outputPath("agy-353-mobile-step3.png"), animations: "disabled" });
+    await desktop.screenshot({ path: info.outputPath("agy-353-desktop-step3.png"), animations: "disabled" });
+
+    // Navigate back and edit Step 1 (Blue -> Red), Step 2 (Mango -> Custom dragonfruit), Step 3 (Water -> Coffee).
+    await dForm.getByRole("button", { name: "第 1 题：Favorite color?", exact: true }).click();
+    await dForm.getByRole("radio", { name: "Red", exact: true }).check();
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+    await dForm.locator('textarea[name="q1_other"]').fill("Custom dragonfruit");
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+    await dForm.getByRole("checkbox", { name: "Water", exact: true }).uncheck();
+    await dForm.getByRole("checkbox", { name: "Coffee", exact: true }).check();
+
+    // Step 4: leave optional question completely unanswered and submit!
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+    await expect(dForm.locator(".question-progress")).toContainText("问题 4 / 4");
+    await expect(dForm.locator(".question-progress")).toContainText("已回答 3 项");
+    await dForm.getByRole("button", { name: "提交", exact: true }).click();
+
+    for (const page of [desktop, phone]) {
+      await expect(page.locator(".message-body").getByText("已收到全部回答并继续完成。", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByRole("region", { name: "回答问题", exact: true })).toHaveCount(0);
+    }
+    expect(elicitationResult).toEqual({
+      action: "accept",
+      content: {
+        q1: "1",
+        q2_other: "Custom dragonfruit",
+        q3: ["1", "2"],
+        q3_other: "Oolong",
+      },
+    });
+  } finally {
+    await desktopContext.close(); await phoneContext.close(); await gateway.disconnect(); await adapter.destroy(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
 });

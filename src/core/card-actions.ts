@@ -407,9 +407,12 @@ function renderCoreAskUserQuestionCard(input: {
     const multiHint = question.multiSelect
       ? (limitHint ? hostT(locale, "（多选；{0}）", limitHint) : hostT(locale, "（多选）"))
       : "";
+    const sameHeader = question.header.trim() === question.question.trim();
     formElements.push({
       tag: "markdown",
-      content: `**${question.header}${multiHint}**\n${question.question}`,
+      content: sameHeader
+        ? `**${question.question}${multiHint}**`
+        : `**${question.header}${multiHint}**\n${question.question}`,
     });
     const lines = question.options
       .map((option, optionIndex) => {
@@ -675,7 +678,8 @@ function renderCoreAskUserQuestionFallbackText(
   const header = workerName?.trim() && !question.header.toLowerCase().includes(workerName.trim().toLowerCase())
     ? `@${workerName.trim()} · ${question.header}`
     : question.header;
-  return [`**${header}**`, question.question, options].filter(Boolean).join("\n");
+  const sameHeader = header.trim() === question.question.trim();
+  return [sameHeader ? `**${question.question}**` : `**${header}**`, sameHeader ? "" : question.question, options].filter(Boolean).join("\n");
 }
 
 function normalizeAskUserQuestions(toolInput: unknown): AskUserQuestionCardQuestion[] {
@@ -1758,7 +1762,9 @@ export async function handleCoreCardAction(input: {
         ...root,
         questions: Array.isArray(root.questions) ? root.questions : questions,
         answers,
-        ...(pending.approvalEngine === "pi" || pending.approvalEngine === "omp" ? { selections: askFormPiSelections(questions, formValue) } : {}),
+        ...(pending.approvalEngine === "pi" || pending.approvalEngine === "omp" || pending.approvalEngine === "antigravity"
+          ? { selections: askFormPiSelections(questions, formValue) }
+          : {}),
       },
       ...(onAnswerProgress ? { onAnswerProgress } : {}),
     };
