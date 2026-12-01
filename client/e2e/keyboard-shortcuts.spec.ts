@@ -22,7 +22,7 @@ async function pairDesktop(page: Page, hub: HubServer) {
   await waitForClientOnline(page);
 }
 
-test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repeat/focus, and Settings → Keyboard Shortcuts edits, checks conflicts, syncs tooltips, and resets (#191)", async ({ page }, info) => {
+test("desktop voice shortcut starts/finishes/cancels recording, enforces strict platform modifiers & reserved keys, translates feedback on locale switch, and serializes capture (#191)", async ({ page }, info) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1360, height: 900 });
   const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-"));
@@ -50,10 +50,14 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
     await page.locator(`[data-conversation-id="${conv.id}"]`).click();
     await expect(page.getByRole("heading", { name: "快捷键对话", exact: true })).toBeVisible();
 
-    // 1. Default voice shortcut (Mod+Shift+V) starts recording, shows keyboard hint, and Esc cancels cleanly.
+    // 1. Default voice shortcut (Alt+Shift+V) starts recording, shows keyboard hint, and Esc cancels cleanly.
     const composer = page.getByRole("textbox", { name: "消息", exact: true });
     await composer.focus();
+    // Unconfigured Control+Shift+V does NOT trigger recording!
     await page.keyboard.press("Control+Shift+V");
+    await expect(page.getByText("正在录音", { exact: true })).toHaveCount(0);
+
+    await page.keyboard.press("Alt+Shift+V");
     await expect(page.getByText("正在录音", { exact: true })).toBeVisible();
     await expect(page.locator(".voice-recording-shortcut-hint")).toContainText("Esc");
     await page.keyboard.press("Escape");
@@ -62,32 +66,40 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
 
     // 2. IME composition (keyCode 229) and key repeat never trigger recording.
     await page.evaluate(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, shiftKey: true, repeat: true, bubbles: true, cancelable: true }));
-      const imeEvt = new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, repeat: true, bubbles: true, cancelable: true }));
+      const imeEvt = new KeyboardEvent("keydown", { key: "V", code: "KeyV", altKey: true, shiftKey: true, bubbles: true, cancelable: true });
       Object.defineProperty(imeEvt, "keyCode", { value: 229 });
       window.dispatchEvent(imeEvt);
     });
     await expect(page.getByText("正在录音", { exact: true })).toHaveCount(0);
 
     // 3. Pressing voice shortcut again finishes recording and attaches audio to the composer draft.
-    await page.keyboard.press("Control+Shift+V");
+    await page.keyboard.press("Alt+Shift+V");
     await expect(page.getByText("正在录音", { exact: true })).toBeVisible();
     await expect(page.getByLabel("录音时长", { exact: true })).not.toHaveText("00:00");
-    await page.keyboard.press("Control+Shift+V");
+    await page.keyboard.press("Alt+Shift+V");
     await expect(page.getByText("正在录音", { exact: true })).toHaveCount(0);
     const preview = page.getByRole("region", { name: "待发送的附件", exact: true });
     await expect(preview.locator("audio")).toHaveCount(1);
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(page.locator(".message-blocks audio")).toHaveCount(1);
 
-    // 4. Open Settings → Keyboard Shortcuts: verify all App shortcuts + locked emergency stop are listed.
+    // 4. Open Settings → Keyboard Shortcuts with a controllable deferred native global shortcut mock.
     await page.evaluate(() => {
       const w = window as unknown as Record<string, any>;
       w.__globalCalls = [];
+      w.__pendingResolve = null;
+      w.__deferNextGlobal = false;
       w.__tarobotGlobalShortcutUpdate = async (action: string, accelerator: string) => {
         w.__globalCalls.push({ action, accelerator });
-        if (accelerator === "CommandOrControl+Shift+Y") return { ok: false, registered: false };
-        return { ok: true, registered: true };
+        if (accelerator === "CommandOrControl+Shift+Y") {
+          return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+        }
+        if (w.__deferNextGlobal) {
+          w.__deferNextGlobal = false;
+          await new Promise<void>((resolve) => { w.__pendingResolve = resolve; });
+        }
+        return { ok: true, registered: true, accelerator };
       };
     });
     await page.getByRole("button", { name: "设置", exact: true }).click();
@@ -106,7 +118,7 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
     // 5. Conflict detection: binding voice_message to toggle_side (Mod+Shift+K) fails with clear alert & keeps old binding.
     const voiceRow = shortcutsSection.locator('[data-shortcut-id="voice_message"]');
     await voiceRow.getByRole("button", { name: "修改", exact: true }).click();
-    await page.keyboard.press("Control+Shift+K");
+    await page.keyboard.press("ControlOrMeta+Shift+K");
     await expect(shortcutsSection.getByRole("alert")).toContainText("侧边对话");
     await voiceRow.getByRole("button", { name: "取消", exact: true }).click();
 
@@ -116,24 +128,36 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
     await expect(shortcutsSection.getByRole("status")).toContainText("语音消息");
     await expect(voiceRow.locator(".shortcut-kbd")).toContainText("M");
 
-    // 7. Rebinding global show_app: OS registration failure keeps old binding; valid binding succeeds.
+    // 7. Rebinding global show_app:
+    //    (a) OS registration failure keeps old binding T.
     const globalRow = shortcutsSection.locator('[data-shortcut-id="show_app"]');
     await globalRow.getByRole("button", { name: "修改", exact: true }).click();
     await page.keyboard.press("ControlOrMeta+Shift+Y");
     await expect(shortcutsSection.getByRole("alert")).toContainText("系统无法注册全局快捷键");
     await globalRow.getByRole("button", { name: "取消", exact: true }).click();
     await expect(globalRow.locator(".shortcut-kbd")).toContainText("T");
+
+    //    (b) While an IPC update to U is in flight, pressing another combo I MUST NOT submit a second request!
+    await page.evaluate(() => {
+      const w = window as unknown as Record<string, any>;
+      w.__globalCalls = [];
+      w.__deferNextGlobal = true;
+    });
     await globalRow.getByRole("button", { name: "修改", exact: true }).click();
     await page.keyboard.press("ControlOrMeta+Shift+U");
+    await page.keyboard.press("ControlOrMeta+Shift+I");
+    const inFlightCalls = await page.evaluate(() => (window as unknown as Record<string, any>).__globalCalls.length);
+    expect(inFlightCalls).toBe(1);
+    await page.evaluate(() => (window as unknown as Record<string, any>).__pendingResolve?.());
     await expect(globalRow.locator(".shortcut-kbd")).toContainText("U");
 
-    // 8. Rebinding search_conversation to Alt+S syncs tooltip & works immediately; old Mod+F stops triggering.
+    // 8. Rebinding search_conversation to Alt+S -> then switch to English: feedback MUST translate to English (zero stale Chinese)!
     const searchRow = shortcutsSection.locator('[data-shortcut-id="search_conversation"]');
     await searchRow.getByRole("button", { name: "修改", exact: true }).click();
     await page.keyboard.press("Alt+s");
     await expect(searchRow.locator(".shortcut-kbd")).toContainText("S");
+    await expect(shortcutsSection.locator(".shortcuts-feedback")).toContainText("搜索当前对话");
 
-    // Verify light/dark and zh/en screenshots cleanly without overflow
     await settingsDialog.locator('button[data-section="general"]').click();
     await settingsDialog.getByLabel("主题", { exact: true }).selectOption("dark");
     await settingsDialog.locator('button[data-section="shortcuts"]').click();
@@ -143,13 +167,17 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
     await settingsDialog.getByLabel("语言", { exact: true }).selectOption("en");
     await settingsDialog.getByLabel("Theme", { exact: true }).selectOption("light");
     await settingsDialog.locator('button[data-section="shortcuts"]').click();
-    await expect(settingsDialog.locator('section[aria-label="Shortcuts"]')).toBeVisible();
+    const enShortcutsSection = settingsDialog.locator('section[aria-label="Shortcuts"]');
+    await expect(enShortcutsSection).toBeVisible();
+    await expect(enShortcutsSection.locator(".shortcuts-feedback")).toContainText("Search this conversation");
+    await expect(enShortcutsSection.locator(".shortcuts-feedback")).not.toContainText("搜索当前对话");
     await page.screenshot({ path: info.outputPath("shortcuts-en-light.png"), fullPage: true });
 
     await settingsDialog.locator('button[data-section="general"]').click();
     await settingsDialog.getByLabel("Theme", { exact: true }).selectOption("dark");
     await settingsDialog.locator('button[data-section="shortcuts"]').click();
-    await expect(settingsDialog.locator('section[aria-label="Shortcuts"]')).toBeVisible();
+    await expect(enShortcutsSection).toBeVisible();
+    await expect(enShortcutsSection.locator(".shortcuts-feedback")).toContainText("Search this conversation");
     await page.screenshot({ path: info.outputPath("shortcuts-en-dark.png"), fullPage: true });
 
     // Restore zh + light for remaining assertions
@@ -165,7 +193,7 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
 
     // Old voice binding no longer triggers; new Alt+M triggers and Esc cancels!
     await composer.focus();
-    await page.keyboard.press("Control+Shift+V");
+    await page.keyboard.press("Alt+Shift+V");
     await expect(page.getByText("正在录音", { exact: true })).toHaveCount(0);
     await page.keyboard.press("Alt+m");
     await expect(page.getByText("正在录音", { exact: true })).toBeVisible();
@@ -191,6 +219,48 @@ test("desktop voice shortcut starts/finishes/cancels recording, guards IME/repea
     await expect(searchRow.locator(".shortcut-kbd")).toContainText("F");
   } finally {
     await gateway.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("reconciles failed boot global shortcut restore (custom fallback to default, and default failure) with explicit alert and retry (#191)", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-boot-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+
+  try {
+    // Pre-seed saved custom global shortcut Mod+Shift+U; on boot, OS rejects U and keeps default T active!
+    await page.addInitScript(() => {
+      const w = window as unknown as Record<string, any>;
+      localStorage.setItem("tarobot.keyboard-shortcuts.v1", JSON.stringify({ show_app: "Mod+Shift+U" }));
+      w.__allowU = false;
+      w.__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+        if (accelerator === "CommandOrControl+Shift+U" && !w.__allowU) {
+          return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+        }
+        return { ok: true, registered: true, accelerator };
+      };
+    });
+
+    await pairDesktop(page, hub);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settingsDialog = page.locator("dialog.preferences-dialog");
+    await settingsDialog.locator('button[data-section="shortcuts"]').click();
+    const globalRow = settingsDialog.locator('[data-shortcut-id="show_app"]');
+
+    // MUST display actually active T (not failed U!) AND show recoverable alert + Retry button
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("T");
+    await expect(globalRow.getByRole("alert")).toContainText("未能注册已保存的全局快捷键");
+    await expect(globalRow.getByRole("button", { name: "重试注册", exact: true })).toBeVisible();
+
+    // Once OS frees U, clicking Retry succeeds and updates displayed binding to U!
+    await page.evaluate(() => { (window as unknown as Record<string, any>).__allowU = true; });
+    await globalRow.getByRole("button", { name: "重试注册", exact: true }).click();
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("U");
+    await expect(globalRow.getByRole("alert")).toHaveCount(0);
+  } finally {
     await hub.close();
     await rm(root, { recursive: true, force: true });
   }

@@ -40,7 +40,7 @@ fn desktop_set_global_shortcut(
         return Err("invalid_shortcut".into());
     }
     let next = accelerator.trim().to_string();
-    if next == "Control+Alt+Command+Escape" {
+    if next == "Control+Alt+Command+Escape" || next == "CommandOrControl+Control+Alt+Escape" {
         return Err("shortcut_reserved".into());
     }
     let mut guard = state.0.lock().map_err(|_| "shortcut_state_unavailable".to_string())?;
@@ -48,7 +48,11 @@ fn desktop_set_global_shortcut(
         return Ok(serde_json::json!({ "ok": true, "registered": true, "accelerator": next }));
     }
     if app.global_shortcut().register(next.as_str()).is_err() {
-        return Err("shortcut_registration_failed".into());
+        return Ok(serde_json::json!({
+            "ok": false,
+            "registered": guard.is_some(),
+            "accelerator": guard.as_deref(),
+        }));
     }
     if let Some(old) = guard.take() {
         let _ = app.global_shortcut().unregister(old.as_str());

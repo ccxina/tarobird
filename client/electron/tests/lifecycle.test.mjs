@@ -166,6 +166,7 @@ test('setGlobalShortcut updates show_app live and preserves the previous binding
   assert.equal(registered.has('CommandOrControl+Shift+U'), true);
   assert.equal(registered.has('CommandOrControl+Shift+T'), false);
 
-  // Emergency screen-sharing stop shortcut is strictly reserved.
+  // Emergency screen-sharing stop shortcut is strictly reserved (both canonical and legacy forms).
   assert.throws(() => lifecycle.setGlobalShortcut('show_app', 'Control+Alt+Command+Escape'), /shortcut_reserved/);
+  assert.throws(() => lifecycle.setGlobalShortcut('show_app', 'CommandOrControl+Control+Alt+Escape'), /shortcut_reserved/);
 });

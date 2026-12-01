@@ -7399,5 +7399,11 @@
   "紧急停止屏幕共享": "Emergency stop screen sharing",
   "固定安全键": "Locked",
   "仅在 macOS 屏幕共享期间生效，为保护安全不可更改或覆盖。": "Active only while sharing your screen on macOS. Locked for safety and cannot be changed.",
-  "语音快捷键当前采用「按一次开始录音，再按一次完成录音，按 Esc 取消」，且仅在应用聚焦时生效。": "The voice shortcut currently toggles recording (press once to start, press again to finish recording, Esc to cancel) while TaroBird is focused."
+  "语音快捷键当前采用「按一次开始录音，再按一次完成录音，按 Esc 取消」，且仅在应用聚焦时生效。": "The voice shortcut currently toggles recording (press once to start, press again to finish recording, Esc to cancel) while TaroBird is focused.",
+  "已重新注册全局快捷键 {0}。": "Re-registered global shortcut {0}.",
+  "未能注册已保存的全局快捷键 {0}，当前仍生效 {1}。": "Could not register saved global shortcut {0}; {1} remains active.",
+  "系统未能注册全局快捷键 {0}，当前未启用全局唤出。": "System could not register global shortcut {0}; global summon is currently inactive.",
+  "当前快捷键：未注册": "Current shortcut: Not registered",
+  "未注册": "Not registered",
+  "重试注册": "Retry registration"
 }

@@ -168,13 +168,13 @@ export function installDesktopLifecycle(electron, { createWindow, addon, icon, p
       throw new Error('invalid_shortcut');
     }
     const next = accelerator.trim();
-    if (next === STOP_SHORTCUT) throw new Error('shortcut_reserved');
+    if (next === STOP_SHORTCUT || next === 'CommandOrControl+Control+Alt+Escape') throw new Error('shortcut_reserved');
     if (next === currentShowShortcut && registered) {
       return { ok: true, registered: true, accelerator: currentShowShortcut };
     }
     if (!app.isReady() || !globalShortcut?.register) {
       currentShowShortcut = next;
-      return { ok: true, registered: false, accelerator: currentShowShortcut };
+      return { ok: true, registered: false, accelerator: null };
     }
     let nextOk = false;
     try {
@@ -183,7 +183,7 @@ export function installDesktopLifecycle(electron, { createWindow, addon, icon, p
       nextOk = false;
     }
     if (!nextOk) {
-      return { ok: false, registered, accelerator: currentShowShortcut };
+      return { ok: false, registered, accelerator: registered ? currentShowShortcut : null };
     }
     const previous = currentShowShortcut;
     const wasRegistered = registered;

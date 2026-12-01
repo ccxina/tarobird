@@ -5,13 +5,18 @@ import {
   SCREEN_EMERGENCY_STOP_BINDING,
   findShortcutConflict,
   formatShortcut,
+  getGlobalShortcutRuntimeState,
+  getKeyboardShortcuts,
   matchesShortcut,
   normalizeShortcut,
   reloadKeyboardShortcutsFromStorage,
   resetAllKeyboardShortcuts,
+  resetBootSyncForTests,
   resetKeyboardShortcut,
+  retryGlobalShortcutRegistration,
   shortcutAriaKey,
   shortcutFromKeyboardEvent,
+  syncDesktopGlobalShortcutsOnBoot,
   toDesktopAccelerator,
   updateKeyboardShortcut,
   validateShortcutBinding,
@@ -34,6 +39,7 @@ function installMemoryStorage() {
 describe("keyboard-shortcuts (#191)", () => {
   beforeEach(() => {
     installMemoryStorage();
+    resetBootSyncForTests();
     if (typeof globalThis.window !== "undefined") {
       delete (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate;
     }
@@ -41,36 +47,49 @@ describe("keyboard-shortcuts (#191)", () => {
   });
 
   afterEach(() => {
+    resetBootSyncForTests();
     if (typeof globalThis.window !== "undefined") {
       delete (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate;
     }
   });
 
   it("normalizes, formats, and converts shortcuts cleanly for macOS and Windows", () => {
+    expect(DEFAULT_KEYBOARD_SHORTCUTS.voice_message).toBe("Alt+Shift+V");
     expect(normalizeShortcut("shift+commandorcontrol+v")).toBe("Mod+Shift+V");
     expect(normalizeShortcut("alt+f8")).toBe("Alt+F8");
     expect(normalizeShortcut("Option+Space")).toBe("Alt+Space");
-    expect(formatShortcut("Mod+Shift+V", true)).toBe("⌘ + Shift + V");
-    expect(formatShortcut("Mod+Shift+V", false)).toBe("Ctrl + Shift + V");
-    expect(formatShortcut("Alt+Space", true)).toBe("Option + Space");
+    expect(formatShortcut("Alt+Shift+V", true)).toBe("Option + Shift + V");
+    expect(formatShortcut("Alt+Shift+V", false)).toBe("Alt + Shift + V");
+    expect(formatShortcut("Mod+Shift+T", true)).toBe("⌘ + Shift + T");
+    expect(formatShortcut("Mod+Shift+T", false)).toBe("Ctrl + Shift + T");
     expect(shortcutAriaKey("Mod+Shift+V", true)).toBe("Meta+Shift+V");
     expect(shortcutAriaKey("Mod+Shift+V", false)).toBe("Control+Shift+V");
     expect(toDesktopAccelerator("Mod+Shift+T")).toBe("CommandOrControl+Shift+T");
     expect(toDesktopAccelerator("Ctrl+Alt+V")).toBe("Control+Alt+V");
   });
 
-  it("rejects bare modifiers, unmodified printable keys, and OS/app-reserved combinations including emergency stop", () => {
-    expect(validateShortcutBinding("a")).toEqual({ ok: false, reason: "modifier_required" });
-    expect(validateShortcutBinding("Shift+A")).toEqual({ ok: false, reason: "modifier_required" });
-    expect(validateShortcutBinding("Space")).toEqual({ ok: false, reason: "modifier_required" });
-    expect(validateShortcutBinding("F8")).toEqual({ ok: true, binding: "F8" });
-    expect(validateShortcutBinding("Mod+Q")).toEqual({ ok: false, reason: "reserved" });
-    expect(validateShortcutBinding("Mod+C")).toEqual({ ok: false, reason: "reserved" });
-    expect(validateShortcutBinding("Alt+F4")).toEqual({ ok: false, reason: "reserved" });
-    expect(validateShortcutBinding(SCREEN_EMERGENCY_STOP_BINDING)).toEqual({ ok: false, reason: "reserved" });
+  it("enforces platform-aware reserved native edit shortcuts (including PasteAndMatchStyle) and emergency stop", () => {
+    expect(validateShortcutBinding("a", true)).toEqual({ ok: false, reason: "modifier_required" });
+    expect(validateShortcutBinding("Shift+A", true)).toEqual({ ok: false, reason: "modifier_required" });
+    expect(validateShortcutBinding("Space", false)).toEqual({ ok: false, reason: "modifier_required" });
+    expect(validateShortcutBinding("F8", false)).toEqual({ ok: true, binding: "F8" });
+    expect(validateShortcutBinding("Mod+Q", true)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding("Mod+C", false)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding("Alt+F4", false)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding(SCREEN_EMERGENCY_STOP_BINDING, true)).toEqual({ ok: false, reason: "reserved" });
+
+    // Windows/Linux: Ctrl+Shift+V is Chromium PasteAndMatchStyle -> reserved; Alt+Shift+V is valid.
+    expect(validateShortcutBinding("Mod+Shift+V", false)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding("Ctrl+Shift+V", false)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding("Alt+Shift+V", false)).toEqual({ ok: true, binding: "Alt+Shift+V" });
+
+    // macOS: Cmd+Option+Shift+V is PasteAndMatchStyle -> reserved; Cmd+Shift+V and Option+Shift+V are valid.
+    expect(validateShortcutBinding("Mod+Alt+Shift+V", true)).toEqual({ ok: false, reason: "reserved" });
+    expect(validateShortcutBinding("Mod+Shift+V", true)).toEqual({ ok: true, binding: "Mod+Shift+V" });
+    expect(validateShortcutBinding("Alt+Shift+V", true)).toEqual({ ok: true, binding: "Alt+Shift+V" });
   });
 
-  it("captures events cleanly while ignoring IME composition, bare modifiers, and cancelling on Escape", () => {
+  it("captures events with strict platform modifier semantics and blocks IME/repeat/Escape", () => {
     expect(shortcutFromKeyboardEvent({ key: "Shift", code: "ShiftLeft", metaKey: false, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 16 }, true))
       .toEqual({ kind: "ignore" });
     expect(shortcutFromKeyboardEvent({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: true, keyCode: 229 }, true))
@@ -81,58 +100,125 @@ describe("keyboard-shortcuts (#191)", () => {
       .toEqual({ kind: "ok", binding: "Alt+V" });
     expect(shortcutFromKeyboardEvent({ key: "m", code: "KeyM", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 77 }, false))
       .toEqual({ kind: "ok", binding: "Mod+Shift+M" });
+    // Windows/Linux: Ctrl+Shift+V rejected as reserved native edit binding
+    expect(shortcutFromKeyboardEvent({ key: "V", code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, false))
+      .toEqual({ kind: "invalid", reason: "reserved" });
+    // Windows/Linux: Meta (Win key) rejected as reserved rather than silently treated as Ctrl
+    expect(shortcutFromKeyboardEvent({ key: "m", code: "KeyM", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 77 }, false))
+      .toEqual({ kind: "invalid", reason: "reserved" });
   });
 
-  it("matches KeyboardEvents accurately and blocks IME composition events", () => {
+  it("matches KeyboardEvents strictly per platform (Mac Control never triggers Mod; Windows Meta never triggers Mod)", () => {
+    // macOS: Mod matches Command (metaKey) ONLY — Control (ctrlKey) MUST NOT match!
     expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Mod+Shift+V", true)).toBe(true);
+    expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Mod+Shift+V", true)).toBe(false);
+    expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Ctrl+Shift+V", true)).toBe(true);
+    expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Ctrl+Shift+V", true)).toBe(false);
+
+    // Windows/Linux: Mod matches Control ONLY — Meta (Win key) MUST NOT match!
     expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Mod+Shift+V", false)).toBe(true);
-    expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Mod+Shift+V", true)).toBe(true);
+    expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 86 }, "Mod+Shift+V", false)).toBe(false);
+
+    // Default Alt+Shift+V works on both macOS and Windows/Linux
+    expect(matchesShortcut({ key: "◊", code: "KeyV", metaKey: false, ctrlKey: false, altKey: true, shiftKey: true, isComposing: false, keyCode: 86 }, "Alt+Shift+V", true)).toBe(true);
+    expect(matchesShortcut({ key: "V", code: "KeyV", metaKey: false, ctrlKey: false, altKey: true, shiftKey: true, isComposing: false, keyCode: 86 }, "Alt+Shift+V", false)).toBe(true);
+
+    // IME blocked
     expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: true, keyCode: 229 }, "Mod+Shift+V", true)).toBe(false);
     expect(matchesShortcut({ key: "v", code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 229 }, "Mod+Shift+V", true)).toBe(false);
   });
 
-  it("detects conflicts across App shortcuts, rolls back failed global registrations, and supports per-key & reset-all", async () => {
-    expect(findShortcutConflict("voice_message", "Mod+Shift+K", DEFAULT_KEYBOARD_SHORTCUTS)).toBe("toggle_side");
-    expect(findShortcutConflict("voice_message", "Ctrl+Shift+K", DEFAULT_KEYBOARD_SHORTCUTS)).toBe("toggle_side");
+  it("detects platform-accurate conflicts, reconciles failed boot restores (saved and default), and serializes global updates", async () => {
+    // On macOS, Ctrl+Shift+K is distinct from Cmd+Shift+K; on Windows/Linux they collide!
+    expect(findShortcutConflict("voice_message", "Mod+Shift+K", DEFAULT_KEYBOARD_SHORTCUTS, true)).toBe("toggle_side");
+    expect(findShortcutConflict("voice_message", "Ctrl+Shift+K", DEFAULT_KEYBOARD_SHORTCUTS, true)).toBeNull();
+    expect(findShortcutConflict("voice_message", "Ctrl+Shift+K", DEFAULT_KEYBOARD_SHORTCUTS, false)).toBe("toggle_side");
 
-    const conflict = await updateKeyboardShortcut("voice_message", "Mod+Shift+K");
+    const conflict = await updateKeyboardShortcut("voice_message", "Mod+Shift+K", true);
     expect(conflict).toEqual({ ok: false, reason: "conflict", conflictWith: "toggle_side" });
 
-    const okVoice = await updateKeyboardShortcut("voice_message", "Alt+Space");
-    expect(okVoice.ok).toBe(true);
-    expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!)).toEqual({ voice_message: "Alt+Space" });
-
-    // Simulated OS global shortcut registration failure preserves previous binding.
+    // 1. Boot restore failure with saved Mod+Shift+U while OS keeps default CommandOrControl+Shift+T:
+    localStorage.setItem(KEYBOARD_SHORTCUTS_STORAGE_KEY, JSON.stringify({ show_app: "Mod+Shift+U" }));
+    reloadKeyboardShortcutsFromStorage();
+    let allowU = false;
     const calls: Array<{ action: string; accelerator: string }> = [];
     Object.defineProperty(globalThis, "window", {
       value: {
         addEventListener() {},
         __tarobotGlobalShortcutUpdate: async (action: string, accelerator: string) => {
           calls.push({ action, accelerator });
-          if (accelerator === "CommandOrControl+Shift+Y") return { ok: false, registered: false };
-          return { ok: true, registered: true };
+          if (accelerator === "CommandOrControl+Shift+U" && !allowU) {
+            return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+          }
+          return { ok: true, registered: true, accelerator };
         },
       },
       configurable: true,
       writable: true,
     });
 
-    const failedGlobal = await updateKeyboardShortcut("show_app", "Mod+Shift+Y");
-    expect(failedGlobal).toEqual({ ok: false, reason: "registration_failed" });
-    expect(reloadKeyboardShortcutsFromStorage().show_app).toBe("Mod+Shift+T");
+    await syncDesktopGlobalShortcutsOnBoot();
+    expect(getGlobalShortcutRuntimeState()).toEqual({
+      status: "failed",
+      activeBinding: "Mod+Shift+T",
+      failedBinding: "Mod+Shift+U",
+    });
 
-    const okGlobal = await updateKeyboardShortcut("show_app", "Mod+Shift+U");
-    expect(okGlobal.ok).toBe(true);
-    expect(calls).toEqual([
-      { action: "show_app", accelerator: "CommandOrControl+Shift+Y" },
-      { action: "show_app", accelerator: "CommandOrControl+Shift+U" },
-    ]);
+    // Re-selecting the same saved Mod+Shift+U must NOT short-circuit when registration previously failed!
+    allowU = true;
+    const retried = await retryGlobalShortcutRegistration();
+    expect(retried.ok).toBe(true);
+    expect(getGlobalShortcutRuntimeState()).toEqual({
+      status: "ok",
+      activeBinding: "Mod+Shift+U",
+      failedBinding: null,
+    });
 
+    // 2. Boot restore failure when even the default shortcut cannot register: activeBinding is null!
+    localStorage.clear();
+    reloadKeyboardShortcutsFromStorage();
+    resetBootSyncForTests();
+    (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate = async () => ({
+      ok: false,
+      registered: false,
+      accelerator: null,
+    });
+    await syncDesktopGlobalShortcutsOnBoot();
+    expect(getGlobalShortcutRuntimeState()).toEqual({
+      status: "failed",
+      activeBinding: null,
+      failedBinding: "Mod+Shift+T",
+    });
+
+    // 3. Serialized global shortcut updates guarantee second call cannot be overwritten by first slow ACK!
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+      order.push(`start:${accelerator}`);
+      if (accelerator === "CommandOrControl+Shift+U") {
+        await firstGate;
+      }
+      order.push(`done:${accelerator}`);
+      return { ok: true, registered: true, accelerator };
+    };
+
+    const p1 = updateKeyboardShortcut("show_app", "Mod+Shift+U", true);
+    const p2 = updateKeyboardShortcut("show_app", "Mod+Shift+I", true);
+    // p2 does not even start until p1 finishes because mutations are serialized in FIFO order!
+    await Promise.resolve();
+    expect(order).toEqual(["start:CommandOrControl+Shift+U"]);
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ ok: false, reason: "superseded" });
+    expect(r2.ok).toBe(true);
+    expect(getKeyboardShortcuts().show_app).toBe("Mod+Shift+I");
+    expect(getGlobalShortcutRuntimeState().activeBinding).toBe("Mod+Shift+I");
+    expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!).show_app).toBe("Mod+Shift+I");
+
+    // 4. Reset one & reset all
     const resetOne = await resetKeyboardShortcut("voice_message");
     expect(resetOne.ok).toBe(true);
-    expect(reloadKeyboardShortcutsFromStorage().voice_message).toBe(DEFAULT_KEYBOARD_SHORTCUTS.voice_message);
-    expect(reloadKeyboardShortcutsFromStorage().show_app).toBe("Mod+Shift+U");
-
     const resetAll = await resetAllKeyboardShortcuts();
     expect(resetAll.ok).toBe(true);
     expect(reloadKeyboardShortcutsFromStorage()).toEqual(DEFAULT_KEYBOARD_SHORTCUTS);

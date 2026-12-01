@@ -10,8 +10,10 @@ import {
   isMacKeyboard,
   resetAllKeyboardShortcuts,
   resetKeyboardShortcut,
+  retryGlobalShortcutRegistration,
   shortcutFromKeyboardEvent,
   updateKeyboardShortcut,
+  useGlobalShortcutRuntimeState,
   useKeyboardShortcuts,
   type ShortcutDefinition,
   type ShortcutId,
@@ -23,16 +25,76 @@ function shortcutLabel(def: ShortcutDefinition): string {
   return t(def.labelKey);
 }
 
+type FeedbackState =
+  | { kind: "status"; code: "cancelled" }
+  | { kind: "status"; code: "updated"; id: ShortcutId; binding: string }
+  | { kind: "status"; code: "reset_one"; id: ShortcutId; binding: string }
+  | { kind: "status"; code: "reset_all" }
+  | { kind: "status"; code: "retried"; binding: string }
+  | { kind: "error"; code: "reserved" }
+  | { kind: "error"; code: "modifier_required" }
+  | { kind: "error"; code: "conflict"; binding: string; conflictWith?: ShortcutId }
+  | { kind: "error"; code: "reset_conflict"; binding: string; conflictWith?: ShortcutId }
+  | { kind: "error"; code: "registration_failed"; binding: string }
+  | { kind: "error"; code: "reset_registration_failed"; binding: string }
+  | { kind: "error"; code: "reset_all_failed" }
+  | { kind: "error"; code: "unavailable" };
+
+function renderFeedback(feedback: FeedbackState, isMac: boolean): string {
+  switch (feedback.code) {
+    case "cancelled":
+      return t("已取消修改，保留原快捷键。");
+    case "updated": {
+      const def = SHORTCUT_DEFINITIONS.find((item) => item.id === feedback.id);
+      return t("已将「{0}」更新为 {1}。", def ? shortcutLabel(def) : feedback.id, formatShortcut(feedback.binding, isMac));
+    }
+    case "reset_one": {
+      const def = SHORTCUT_DEFINITIONS.find((item) => item.id === feedback.id);
+      return t("已将「{0}」恢复为默认快捷键 {1}。", def ? shortcutLabel(def) : feedback.id, formatShortcut(feedback.binding, isMac));
+    }
+    case "reset_all":
+      return t("已将全部快捷键恢复为默认设置。");
+    case "retried":
+      return t("已重新注册全局快捷键 {0}。", formatShortcut(feedback.binding, isMac));
+    case "reserved":
+      return t("此快捷键为系统或应用保留组合，无法使用；已保留原快捷键。");
+    case "modifier_required":
+      return t("请至少搭配一个修饰键（{0} / Ctrl / {1}），或使用功能键 F1–F12。", isMac ? "⌘" : "Ctrl", isMac ? "Option" : "Alt");
+    case "conflict": {
+      const other = SHORTCUT_DEFINITIONS.find((item) => item.id === feedback.conflictWith);
+      return other
+        ? t("快捷键 {0} 已被「{1}」使用，请换一个组合；原快捷键保持有效。", formatShortcut(feedback.binding, isMac), shortcutLabel(other))
+        : t("此快捷键已被其他功能使用，请换一个组合；原快捷键保持有效。");
+    }
+    case "reset_conflict": {
+      const other = SHORTCUT_DEFINITIONS.find((item) => item.id === feedback.conflictWith);
+      return other
+        ? t("默认快捷键 {0} 当前被「{1}」占用，请先修改或点击「全部恢复默认」。", formatShortcut(feedback.binding, isMac), shortcutLabel(other))
+        : t("默认快捷键当前被其他功能占用，请点击「全部恢复默认」。");
+    }
+    case "registration_failed":
+      return t("系统无法注册全局快捷键 {0}（可能已被其他应用占用）；已保留原快捷键。", formatShortcut(feedback.binding, isMac));
+    case "reset_registration_failed":
+      return t("系统无法恢复全局快捷键 {0}，请稍后重试。", formatShortcut(feedback.binding, isMac));
+    case "reset_all_failed":
+      return t("恢复全局默认快捷键失败，请检查系统快捷键占用情况。");
+    case "unavailable":
+      return t("此快捷键不可用；已保留原快捷键。");
+  }
+}
+
 export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
   useLocale();
   const shortcuts = useKeyboardShortcuts();
+  const globalRuntime = useGlobalShortcutRuntimeState();
   const isMac = isMacKeyboard();
   const desktopShell = isDesktop();
   const [query, setQuery] = useState("");
   const [capturing, setCapturing] = useState<ShortcutId | null>(null);
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: "status" | "error"; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackState | null>(null);
   const captureRef = useRef<ShortcutId | null>(null);
+  const savingRef = useRef(false);
   captureRef.current = capturing;
 
   useEffect(() => {
@@ -59,92 +121,106 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
       if (!id) return;
       event.preventDefault();
       event.stopPropagation();
+      // Ignore key repeat and any keydown while a previous update/IPC ack is in flight.
+      if (event.repeat || savingRef.current) return;
       const result = shortcutFromKeyboardEvent(event, isMac);
       if (result.kind === "ignore") return;
       if (result.kind === "cancel") {
         setCapturing(null);
-        setFeedback({ kind: "status", text: t("已取消修改，保留原快捷键。") });
+        setFeedback({ kind: "status", code: "cancelled" });
         return;
       }
       if (result.kind === "invalid") {
         setFeedback({
           kind: "error",
-          text: result.reason === "reserved"
-            ? t("此快捷键为系统或应用保留组合，无法使用；已保留原快捷键。")
-            : t("请至少搭配一个修饰键（{0} / Ctrl / {1}），或使用功能键 F1–F12。", isMac ? "⌘" : "Ctrl", isMac ? "Option" : "Alt"),
+          code: result.reason === "reserved" ? "reserved" : "modifier_required",
         });
         return;
       }
+      savingRef.current = true;
       setSaving(true);
-      void updateKeyboardShortcut(id, result.binding).then((updated) => {
+      void updateKeyboardShortcut(id, result.binding, isMac).then((updated) => {
         if (updated.ok) {
-          const def = SHORTCUT_DEFINITIONS.find((item) => item.id === id)!;
           setCapturing(null);
-          setFeedback({
-            kind: "status",
-            text: t("已将「{0}」更新为 {1}。", shortcutLabel(def), formatShortcut(result.binding, isMac)),
-          });
+          setFeedback({ kind: "status", code: "updated", id, binding: result.binding });
+        } else if (updated.reason === "superseded") {
+          return;
         } else if (updated.reason === "conflict") {
-          const other = SHORTCUT_DEFINITIONS.find((item) => item.id === updated.conflictWith);
-          setFeedback({
-            kind: "error",
-            text: other
-              ? t("快捷键 {0} 已被「{1}」使用，请换一个组合；原快捷键保持有效。", formatShortcut(result.binding, isMac), shortcutLabel(other))
-              : t("此快捷键已被其他功能使用，请换一个组合；原快捷键保持有效。"),
-          });
+          setFeedback({ kind: "error", code: "conflict", binding: result.binding, conflictWith: updated.conflictWith });
         } else if (updated.reason === "registration_failed") {
-          setFeedback({
-            kind: "error",
-            text: t("系统无法注册全局快捷键 {0}（可能已被其他应用占用）；已保留原快捷键。", formatShortcut(result.binding, isMac)),
-          });
+          setFeedback({ kind: "error", code: "registration_failed", binding: result.binding });
+        } else if (updated.reason === "reserved") {
+          setFeedback({ kind: "error", code: "reserved" });
         } else {
-          setFeedback({
-            kind: "error",
-            text: t("此快捷键不可用；已保留原快捷键。"),
-          });
+          setFeedback({ kind: "error", code: "unavailable" });
         }
-      }).finally(() => setSaving(false));
+      }).finally(() => {
+        savingRef.current = false;
+        setSaving(false);
+      });
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [active, capturing, isMac]);
 
   const handleResetOne = (def: ShortcutDefinition) => {
+    if (savingRef.current) return;
     setCapturing(null);
+    savingRef.current = true;
     setSaving(true);
     void resetKeyboardShortcut(def.id).then((updated) => {
       if (updated.ok) {
-        setFeedback({
-          kind: "status",
-          text: t("已将「{0}」恢复为默认快捷键 {1}。", shortcutLabel(def), formatShortcut(def.defaultBinding, isMac)),
-        });
+        setFeedback({ kind: "status", code: "reset_one", id: def.id, binding: def.defaultBinding });
+      } else if (updated.reason === "superseded") {
+        return;
       } else if (updated.reason === "conflict") {
-        const other = SHORTCUT_DEFINITIONS.find((item) => item.id === updated.conflictWith);
-        setFeedback({
-          kind: "error",
-          text: other
-            ? t("默认快捷键 {0} 当前被「{1}」占用，请先修改或点击「全部恢复默认」。", formatShortcut(def.defaultBinding, isMac), shortcutLabel(other))
-            : t("默认快捷键当前被其他功能占用，请点击「全部恢复默认」。"),
-        });
+        setFeedback({ kind: "error", code: "reset_conflict", binding: def.defaultBinding, conflictWith: updated.conflictWith });
       } else {
-        setFeedback({
-          kind: "error",
-          text: t("系统无法恢复全局快捷键 {0}，请稍后重试。", formatShortcut(def.defaultBinding, isMac)),
-        });
+        setFeedback({ kind: "error", code: "reset_registration_failed", binding: def.defaultBinding });
       }
-    }).finally(() => setSaving(false));
+    }).finally(() => {
+      savingRef.current = false;
+      setSaving(false);
+    });
+  };
+
+  const handleRetryGlobal = () => {
+    if (savingRef.current) return;
+    setCapturing(null);
+    savingRef.current = true;
+    setSaving(true);
+    const desired = globalRuntime.failedBinding ?? shortcuts.show_app;
+    void retryGlobalShortcutRegistration().then((updated) => {
+      if (updated.ok) {
+        setFeedback({ kind: "status", code: "retried", binding: desired });
+      } else if (updated.reason === "superseded") {
+        return;
+      } else {
+        setFeedback({ kind: "error", code: "registration_failed", binding: desired });
+      }
+    }).finally(() => {
+      savingRef.current = false;
+      setSaving(false);
+    });
   };
 
   const handleResetAll = () => {
+    if (savingRef.current) return;
     setCapturing(null);
+    savingRef.current = true;
     setSaving(true);
     void resetAllKeyboardShortcuts().then((updated) => {
       if (updated.ok) {
-        setFeedback({ kind: "status", text: t("已将全部快捷键恢复为默认设置。") });
+        setFeedback({ kind: "status", code: "reset_all" });
+      } else if (updated.reason === "superseded") {
+        return;
       } else {
-        setFeedback({ kind: "error", text: t("恢复全局默认快捷键失败，请检查系统快捷键占用情况。") });
+        setFeedback({ kind: "error", code: "reset_all_failed" });
       }
-    }).finally(() => setSaving(false));
+    }).finally(() => {
+      savingRef.current = false;
+      setSaving(false);
+    });
   };
 
   return (
@@ -165,7 +241,7 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
         <button
           type="button"
           className="secondary shortcuts-reset-all"
-          disabled={!hasCustom || saving}
+          disabled={(!hasCustom && globalRuntime.status !== "failed") || saving}
           onClick={handleResetAll}
         >
           <RotateCcw size={14} aria-hidden="true" />
@@ -178,7 +254,7 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
           role={feedback.kind === "error" ? "alert" : "status"}
           className={feedback.kind === "error" ? "error-text shortcuts-feedback" : "settings-feedback shortcuts-feedback"}
         >
-          {feedback.text}
+          {renderFeedback(feedback, isMac)}
         </p>
       )}
 
@@ -187,8 +263,12 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
         {filtered.length === 0 ? (
           <p className="settings-note muted shortcuts-empty">{t("没有匹配的快捷键。")}</p>
         ) : filtered.map((def) => {
-          const current = shortcuts[def.id];
-          const customized = current !== def.defaultBinding;
+          const savedBinding = shortcuts[def.id];
+          const isGlobalFailed = def.id === "show_app" && globalRuntime.status === "failed";
+          const displayedBinding = def.id === "show_app" && globalRuntime.status !== "idle"
+            ? globalRuntime.activeBinding
+            : savedBinding;
+          const customized = savedBinding !== def.defaultBinding;
           const isCapturing = capturing === def.id;
           return (
             <div key={def.id} className={`settings-row shortcut-row${isCapturing ? " is-capturing" : ""}`} role="listitem" data-shortcut-id={def.id}>
@@ -200,8 +280,15 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
                   </span>
                 </div>
                 <small>{t(def.descriptionKey)}</small>
-                {def.scope === "global" && !desktopShell && (
+                {def.scope === "global" && !desktopShell && !isGlobalFailed && (
                   <small className="shortcut-web-hint">{t("此项全局生效需要桌面客户端，当前修改仍会保存在本机。")}</small>
+                )}
+                {isGlobalFailed && (
+                  <small className="error-text shortcut-registration-alert" role="alert">
+                    {globalRuntime.activeBinding
+                      ? t("未能注册已保存的全局快捷键 {0}，当前仍生效 {1}。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac), formatShortcut(globalRuntime.activeBinding, isMac))
+                      : t("系统未能注册全局快捷键 {0}，当前未启用全局唤出。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac))}
+                  </small>
                 )}
               </div>
               <div className="shortcut-controls">
@@ -210,9 +297,13 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
                     <Keyboard size={14} aria-hidden="true" />
                     {t("请按下新的快捷键，按 Esc 取消")}
                   </span>
+                ) : displayedBinding ? (
+                  <kbd className="shortcut-kbd" aria-label={t("当前快捷键：{0}", formatShortcut(displayedBinding, isMac))}>
+                    {formatShortcut(displayedBinding, isMac)}
+                  </kbd>
                 ) : (
-                  <kbd className="shortcut-kbd" aria-label={t("当前快捷键：{0}", formatShortcut(current, isMac))}>
-                    {formatShortcut(current, isMac)}
+                  <kbd className="shortcut-kbd is-unregistered" aria-label={t("当前快捷键：未注册")}>
+                    {t("未注册")}
                   </kbd>
                 )}
                 <button
@@ -220,12 +311,23 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
                   className={isCapturing ? "primary" : "secondary"}
                   disabled={saving}
                   onClick={() => {
+                    if (savingRef.current) return;
                     setFeedback(null);
                     setCapturing(isCapturing ? null : def.id);
                   }}
                 >
                   {isCapturing ? t("取消") : t("修改")}
                 </button>
+                {isGlobalFailed && !isCapturing && (
+                  <button
+                    type="button"
+                    className="secondary shortcut-retry-global"
+                    disabled={saving}
+                    onClick={handleRetryGlobal}
+                  >
+                    {t("重试注册")}
+                  </button>
+                )}
                 {customized && !isCapturing && (
                   <button
                     type="button"
