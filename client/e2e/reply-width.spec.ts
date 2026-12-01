@@ -436,6 +436,24 @@ test("the control follows actual main-pane room across desktop, iPad, large phon
         document.documentElement.style.setProperty("--app-safe-left", "59px");
         document.documentElement.style.setProperty("--app-safe-right", "59px");
       });
+      // Collapsed hidden sidebar must not strip left safe-area padding on iOS landscape.
+      await expect.poll(() => page.evaluate(() => {
+        const read = (selector: string) => {
+          const el = document.querySelector(selector);
+          if (!el) return null;
+          const style = getComputedStyle(el);
+          return { left: Math.round(parseFloat(style.paddingLeft)), right: Math.round(parseFloat(style.paddingRight)) };
+        };
+        return {
+          header: read(".conversation-main > .conversation-header"),
+          scroll: read(".conversation-main > .message-scroll"),
+          composer: read(".conversation-main > .composer-wrap"),
+        };
+      })).toEqual({
+        header: { left: 59, right: 59 },
+        scroll: { left: 59, right: 59 },
+        composer: { left: 59, right: 59 },
+      });
       await expect(toggle(page, "main")).toBeHidden();
       await page.evaluate(() => {
         document.documentElement.style.removeProperty("--app-safe-left");

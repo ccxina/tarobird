@@ -63,14 +63,18 @@
     width: clamp(200px, var(--desktop-sidebar-width, calc(272px + var(--app-safe-left))), min(480px, calc(100% - 360px - var(--app-safe-right))));
     padding-right: 12px;
   }
+  :root[data-platform=ios] .app-shell > .conversation-main > :is(.conversation-header, .group-topic-navigation) {
+    padding-left: max(20px, var(--app-safe-left));
+    padding-right: max(16px, var(--app-safe-right));
+  }
   :root[data-platform=ios] .app-shell > .conversation-main > :is(.message-scroll, .composer-wrap) {
     padding-left: max(24px, var(--app-safe-left));
     padding-right: max(24px, var(--app-safe-right));
   }
-  :root[data-platform=ios] .app-shell:has(> .sidebar) > .conversation-main > :is(.conversation-header, .group-topic-navigation) {
+  :root[data-platform=ios] .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > :is(.conversation-header, .group-topic-navigation) {
     padding-left: 16px;
   }
-  :root[data-platform=ios] .app-shell:has(> .sidebar) > .conversation-main > :is(.message-scroll, .composer-wrap) {
+  :root[data-platform=ios] .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > :is(.message-scroll, .composer-wrap) {
     padding-left: 24px;
   }
   :root[data-platform=ios] :is(.conversation-header, .composer-toolbar, .sidebar .brand, .sidebar-footer, .host-controls) .icon-button,
