@@ -1907,6 +1907,60 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
       content: { q1: "2", q1_other: "Spring" },
     });
 
+    // 4. Legacy label-valued card submissions (e.g. q0: "Blue" for optional choice, q0: "Yes" for required boolean,
+    //    q0: ["Tea", "Water"] for multi-select) must resolve cleanly via card-actions instead of being treated as empty skips.
+    cardMode = true;
+    const beforeLegacyCards = sentCards.length;
+    const elicitLegacyLabels = server.requestElicitation({
+      message: "The agent has 3 questions.",
+      requestedSchema: {
+        type: "object",
+        required: ["confirm"],
+        properties: {
+          q1: { type: "string", title: "Favorite color?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] },
+          q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite color?" },
+          confirm: { type: "boolean", title: "Proceed?" },
+          q2: { type: "array", title: "Favorite drinks?", items: { anyOf: [{ const: "1", title: "Tea" }, { const: "2", title: "Coffee" }, { const: "3", title: "Water" }] } },
+          q2_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite drinks?" },
+        },
+      },
+    });
+    await waitFor(() => sentCards.length > beforeLegacyCards);
+    const legacyCardEntry = sentCards.at(-1)!;
+    const legacyCard = legacyCardEntry.card as {
+      body: { elements: Array<{ elements: Array<{ name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> };
+    };
+    const legacySubmitBtn = legacyCard.body.elements[0]!.elements.find((el) => el.name === "askq_submit");
+    const legacyCallbackValue = legacySubmitBtn?.behaviors?.[0]?.value as Record<string, unknown>;
+    await handleCoreCardAction({
+      channel,
+      runtime,
+      locale: "en",
+      event: {
+        chatId: "chat-reg-1",
+        messageId: legacyCardEntry.messageId,
+        operator: { openId: "owner-1" },
+        action: {
+          value: legacyCallbackValue,
+          formValue: {
+            q0: "Blue",
+            q1: "Yes",
+            q2: ["Tea", "Water"],
+          },
+        },
+      },
+      config: { allowedOpenIds: ["owner-1"] },
+    });
+    await waitFor(() => server.clientResponses.has(elicitLegacyLabels));
+    expect(server.clientResponses.get(elicitLegacyLabels)?.result).toEqual({
+      action: "accept",
+      content: {
+        q1: "2",
+        confirm: true,
+        q2: ["1", "3"],
+      },
+    });
+
     server.text("Edge cases verified.");
     server.respondPrompt();
     const res = await turn;
