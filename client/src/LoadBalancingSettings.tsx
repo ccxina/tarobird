@@ -73,7 +73,7 @@ export function LoadBalancingSettings({
           return;
         }
         try {
-          const raw = await conn.http<unknown>(HOST_BALANCE_RESOURCES_PATH, {
+          const raw = await conn.http<unknown>(`${HOST_BALANCE_RESOURCES_PATH}?meta=1`, {
             signal: anySignal([controller.signal, timeoutSignal(5_000)]),
           });
           next[entry.host.publicKey] = hostBalanceResourcesSchema.parse(raw);

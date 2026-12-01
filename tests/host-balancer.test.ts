@@ -382,6 +382,7 @@ describe("Auto-select Host load balancing (#88)", () => {
         delay,
         sampleWindowMs: 1,
         state: samplerState,
+        includeMeta: true,
       });
       expect(second.cpuPercent).toBe(50);
       expect(second.cpuSource).toBe("cpu_ticks");
@@ -440,10 +441,34 @@ describe("Auto-select Host load balancing (#88)", () => {
         sampleWindowMs: 200,
         now: () => fakeNow,
         state: samplerState,
+        includeMeta: true,
       });
       expect(idleReading.cpuPercent).toBe(5);
       expect(idleReading.cpuSource).toBe("cpu_ticks");
+      expect(idleReading.cpuReused).toBe(false);
+      expect(idleReading.cpuCapturedAt).toBe(1_700_000_000_200);
       expect(idleReading.loadAvg1m).toBe(4);
+      expect(delay).toHaveBeenCalledTimes(1);
+
+      // Reusing cached CPU tick sample 1.9s later when ticks do not advance preserves original cpuCapturedAt and marks cpuReused: true
+      fakeNow += 1_900;
+      const stalledCurrent = snaps[1]!;
+      const reusedReading = await readHostBalanceResources(hub.store, {
+        cpus: () => stalledCurrent,
+        loadavg: () => [4.0, 2.0, 1.0],
+        totalmem: () => total,
+        availableMemory: () => 8 * 1024 ** 3,
+        delay,
+        sampleWindowMs: 200,
+        now: () => fakeNow,
+        state: samplerState,
+        includeMeta: true,
+      });
+      expect(reusedReading.cpuPercent).toBe(5);
+      expect(reusedReading.cpuSource).toBe("cpu_ticks");
+      expect(reusedReading.cpuReused).toBe(true);
+      expect(reusedReading.cpuCapturedAt).toBe(1_700_000_000_200);
+      expect(reusedReading.capturedAt).toBe(1_700_000_002_100);
       expect(delay).toHaveBeenCalledTimes(1);
 
       // Jump forward 10 minutes: stale previousTotals MUST NOT produce an averaged ~0% reading!
@@ -457,9 +482,11 @@ describe("Auto-select Host load balancing (#88)", () => {
         sampleWindowMs: 200,
         now: () => fakeNow,
         state: samplerState,
+        includeMeta: true,
       });
       expect(burstReading.cpuPercent).toBe(100);
       expect(burstReading.cpuSource).toBe("cpu_ticks");
+      expect(burstReading.cpuReused).toBe(false);
       expect(delay).toHaveBeenCalledTimes(2);
 
       // Fallback to loadavg_estimate ONLY when os.cpus() ticks literally fail to advance.
@@ -474,9 +501,11 @@ describe("Auto-select Host load balancing (#88)", () => {
         sampleWindowMs: 50,
         now: () => fakeNow,
         state: fallbackState,
+        includeMeta: true,
       });
       expect(fallback.cpuPercent).toBe(60);
       expect(fallback.cpuSource).toBe("loadavg_estimate");
+      expect(fallback.cpuReused).toBe(false);
     } finally {
       await hub.close();
     }
@@ -512,11 +541,27 @@ describe("Auto-select Host load balancing (#88)", () => {
         headers: { Authorization: `Bearer ${session.token}` },
       });
       expect(res1.status).toBe(200);
-      const body1 = hostBalanceResourcesSchema.parse(await res1.json());
+      const rawLegacy = await res1.json() as Record<string, unknown>;
+      // Default v1 route omits extended keys so older strict clients parse without unrecognized_keys
+      expect("cpuSource" in rawLegacy).toBe(false);
+      expect("cpuWindowMs" in rawLegacy).toBe(false);
+      expect("cpuCapturedAt" in rawLegacy).toBe(false);
+      expect("cpuReused" in rawLegacy).toBe(false);
+      const body1 = hostBalanceResourcesSchema.parse(rawLegacy);
       expect(body1.cpuCores).toBeGreaterThan(0);
       expect(body1.memoryTotalBytes).toBeGreaterThan(0);
       expect(body1.activeTurns).toBe(2);
       expect(body1.activeTickets).toBe(1);
+
+      // Opt-in ?meta=1 returns extended CPU telemetry metadata
+      const resMeta = await fetch(`${hub.url}${HOST_BALANCE_RESOURCES_PATH}?meta=1`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      expect(resMeta.status).toBe(200);
+      const bodyMeta = hostBalanceResourcesSchema.parse(await resMeta.json());
+      expect(bodyMeta.cpuSource).toBeTruthy();
+      expect(typeof bodyMeta.cpuCapturedAt).toBe("number");
+      expect(typeof bodyMeta.cpuReused).toBe("boolean");
 
       // Moving working ticket to done drops activeTickets to 0 even though hidden conversation stays unarchived
       await hub.store.db.run("UPDATE dispatch_tickets SET status='done' WHERE id='t_work'");
@@ -629,7 +674,7 @@ describe("Auto-select Host load balancing (#88)", () => {
       request: async (reqPath: string, method?: string, body?: unknown) => {
         requests.push({ path: reqPath, method, body });
         if (reqPath === "/api/host-profile") return { name: "macmini", revision: 0 };
-        if (reqPath === HOST_BALANCE_RESOURCES_PATH) {
+        if (reqPath.startsWith(HOST_BALANCE_RESOURCES_PATH)) {
           return { cpuPercent: 18, cpuCores: 8, loadAvg1m: 1.1, memoryUsedPercent: 36, memoryFreeBytes: 8e9, memoryTotalBytes: 16e9, activeTurns: 0, activeTickets: 0, capturedAt: Date.now() };
         }
         if (reqPath === "/api/engine-quotas") return { generatedAt: new Date().toISOString(), scopes: [] };
@@ -682,7 +727,7 @@ describe("Auto-select Host load balancing (#88)", () => {
       },
       request: async (reqPath: string) => {
         if (reqPath === "/api/host-profile") return { name: "macmini", revision: 0 };
-        if (reqPath === HOST_BALANCE_RESOURCES_PATH) {
+        if (reqPath.startsWith(HOST_BALANCE_RESOURCES_PATH)) {
           return { cpuPercent: 10, cpuCores: 8, loadAvg1m: 0.5, memoryUsedPercent: 30, memoryFreeBytes: 10e9, memoryTotalBytes: 16e9, activeTurns: 0, activeTickets: 0, capturedAt: Date.now() };
         }
         if (reqPath === "/api/engine-quotas") {

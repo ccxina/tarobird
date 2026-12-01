@@ -140,6 +140,40 @@ export interface LinuxProcStatEntry {
 const DEFAULT_LINUX_CLK_TCK = 100;
 const DEFAULT_LINUX_PAGE_BYTES = 4096;
 
+/** Parse Linux kernel page size in bytes from `/proc/self/smaps` (`KernelPageSize: <N> kB`). */
+export function parseLinuxKernelPageSize(smapsContent: string): number | undefined {
+  const match = smapsContent.match(/^\s*KernelPageSize:\s*(\d+)\s*kB\b/im);
+  if (!match) return undefined;
+  const kib = Number(match[1]);
+  if (!Number.isInteger(kib) || kib <= 0) return undefined;
+  const bytes = kib * 1024;
+  return bytes >= 512 && bytes <= 16 * 1024 * 1024 ? bytes : undefined;
+}
+
+let cachedLinuxPageSizeBytes: number | undefined;
+
+async function detectLinuxPageSizeBytes(): Promise<number> {
+  if (cachedLinuxPageSizeBytes !== undefined) return cachedLinuxPageSizeBytes;
+  try {
+    const smaps = await readFile("/proc/self/smaps", "utf8");
+    const parsed = parseLinuxKernelPageSize(smaps);
+    if (parsed !== undefined) {
+      cachedLinuxPageSizeBytes = parsed;
+      return parsed;
+    }
+  } catch { /* fall through to getconf */ }
+  try {
+    const { stdout } = await execFileAsync("getconf", ["PAGESIZE"], { timeout: 1_500 });
+    const parsed = Number(stdout.trim());
+    if (Number.isInteger(parsed) && parsed >= 512 && parsed <= 16 * 1024 * 1024) {
+      cachedLinuxPageSizeBytes = parsed;
+      return parsed;
+    }
+  } catch { /* fall back to default */ }
+  cachedLinuxPageSizeBytes = DEFAULT_LINUX_PAGE_BYTES;
+  return cachedLinuxPageSizeBytes;
+}
+
 /**
  * Parse a single `/proc/<pid>/stat` line safely even when the process `comm`
  * contains spaces, tabs, or nested parentheses (`(name (sub))`), because the
@@ -283,7 +317,8 @@ interface LinuxProcSamplerState {
 
 const LINUX_PROC_MAX_DELTA_AGE_MS = 30_000;
 
-async function readLinuxProcEntries(): Promise<LinuxProcStatEntry[]> {
+async function readLinuxProcEntries(pageSizeBytes?: number): Promise<LinuxProcStatEntry[]> {
+  const effectivePageSize = pageSizeBytes ?? await detectLinuxPageSizeBytes();
   const dirents = await readdir("/proc");
   const pids = dirents.filter((name) => /^\d+$/.test(name));
   const entries: LinuxProcStatEntry[] = [];
@@ -294,7 +329,7 @@ async function readLinuxProcEntries(): Promise<LinuxProcStatEntry[]> {
       chunk.map(async (pidStr) => {
         try {
           const text = await readFile(`/proc/${pidStr}/stat`, "utf8");
-          return parseLinuxProcStat(text);
+          return parseLinuxProcStat(text, effectivePageSize);
         } catch {
           return undefined;
         }
@@ -559,7 +594,12 @@ export class HubHostResources {
     return turns;
   }
 
-  async snapshot(userId: string, canStop: boolean, force = false): Promise<HostResourcesSnapshot> {
+  async snapshot(
+    userId: string,
+    canStop: boolean,
+    force = false,
+    options: { includeMeta?: boolean } = {},
+  ): Promise<HostResourcesSnapshot> {
     const isOwner = canStop;
     const allowForce = isOwner && force;
     const platform = this.options.platform ?? process.platform;
@@ -925,15 +965,20 @@ export class HubHostResources {
 
     const processCount = allSelfProcesses.length + totalBotProcessCount + allUnattributed.length;
 
+    const includeMeta = options.includeMeta === true;
     return hostResourcesSnapshotSchema.parse({
       v: 1,
       sampledAt: sampleResult.sampledAt,
       platform: clampString(platform, MAX_PLATFORM_LEN) || "unknown",
-      cpuCores,
-      cpuScale: "single_core",
-      sampleMethod: sampleResult.method,
-      sampleCached: sampleResult.fromCache,
-      cacheTtlMs: ttlMs,
+      ...(includeMeta
+        ? {
+            cpuCores,
+            cpuScale: "single_core" as const,
+            sampleMethod: sampleResult.method,
+            sampleCached: sampleResult.fromCache,
+            cacheTtlMs: ttlMs,
+          }
+        : {}),
       canStop,
       summary: {
         totalCpuPercent: totalCpu,

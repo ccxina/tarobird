@@ -144,7 +144,7 @@ export function AutoHostDialog({
           const [resOutcome, catOutcome, quotaOutcome] = await Promise.allSettled([
             conn.state.hostBalanceResourcesAvailable === false
               ? Promise.resolve(undefined)
-              : conn.http<unknown>(HOST_BALANCE_RESOURCES_PATH, { signal }),
+              : conn.http<unknown>(`${HOST_BALANCE_RESOURCES_PATH}?meta=1`, { signal }),
             isOwner
               ? conn.http<BotCatalog>(catalogPath, { signal })
               : Promise.resolve(undefined),

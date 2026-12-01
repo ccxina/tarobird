@@ -27,6 +27,8 @@ export interface HostBalanceSamplerOptions {
   sampleWindowMs?: number;
   now?: () => number;
   state?: CpuSamplerState;
+  /** Emit extended CPU telemetry metadata (`cpuSource`, `cpuWindowMs`, `cpuCapturedAt`, `cpuReused`). Kept opt-in so older strict clients parsing v1 keep working. */
+  includeMeta?: boolean;
 }
 
 const DEFAULT_CPU_SAMPLE_WINDOW_MS = 200;
@@ -88,6 +90,8 @@ interface SampledCpuReading {
   percent: number;
   source: HostBalanceCpuSource;
   windowMs?: number;
+  capturedAt: number;
+  reused: boolean;
 }
 
 /**
@@ -103,9 +107,9 @@ async function sampleCpuPercent(
   initialCpus: readonly os.CpuInfo[],
   options: Required<Pick<HostBalanceSamplerOptions, "cpus" | "delay" | "sampleWindowMs" | "now" | "state">>,
 ): Promise<SampledCpuReading> {
-  if (cores <= 0) return { percent: 0, source: "unavailable" };
-  const currentTotals = sumCpuTimes(initialCpus);
   const now = options.now();
+  if (cores <= 0) return { percent: 0, source: "unavailable", capturedAt: now, reused: false };
+  const currentTotals = sumCpuTimes(initialCpus);
 
   if (options.state.previousTotals) {
     const prevAt = options.state.previousAt;
@@ -123,13 +127,15 @@ async function sampleCpuPercent(
         if (delta !== undefined) {
           const windowMs = elapsedMs ?? options.sampleWindowMs;
           options.state.lastDeltaSample = { percent: delta, at: now, windowMs };
-          return { percent: delta, source: "cpu_ticks", windowMs };
+          return { percent: delta, source: "cpu_ticks", windowMs, capturedAt: now, reused: false };
         }
       } else if (options.state.lastDeltaSample && now - options.state.lastDeltaSample.at < DELTA_CACHE_TTL_MS) {
         return {
           percent: options.state.lastDeltaSample.percent,
           source: "cpu_ticks",
           windowMs: options.state.lastDeltaSample.windowMs,
+          capturedAt: options.state.lastDeltaSample.at,
+          reused: true,
         };
       }
     } else if (
@@ -142,6 +148,8 @@ async function sampleCpuPercent(
         percent: options.state.lastDeltaSample.percent,
         source: "cpu_ticks",
         windowMs: options.state.lastDeltaSample.windowMs,
+        capturedAt: options.state.lastDeltaSample.at,
+        reused: true,
       };
     }
   }
@@ -156,15 +164,17 @@ async function sampleCpuPercent(
   if (delta !== undefined) {
     const windowMs = Math.max(0, Math.min(60_000, Math.round(afterAt - startedAt) || options.sampleWindowMs));
     options.state.lastDeltaSample = { percent: delta, at: afterAt, windowMs };
-    return { percent: delta, source: "cpu_ticks", windowMs };
+    return { percent: delta, source: "cpu_ticks", windowMs, capturedAt: afterAt, reused: false };
   }
   if (loadAvg1m > 0) {
     return {
       percent: Math.min(100, Math.max(0, Math.round((loadAvg1m / cores) * 100))),
       source: "loadavg_estimate",
+      capturedAt: afterAt,
+      reused: false,
     };
   }
-  return { percent: 0, source: "unavailable" };
+  return { percent: 0, source: "unavailable", capturedAt: afterAt, reused: false };
 }
 
 export async function readHostBalanceResources(
@@ -209,12 +219,19 @@ export async function readHostBalanceResources(
     return [turns, tickets] as const;
   });
 
+  const includeMeta = options.includeMeta === true;
   return hostBalanceResourcesSchema.parse({
     cpuPercent: cpuReading.percent,
     cpuCores,
     loadAvg1m,
-    cpuSource: cpuReading.source,
-    ...(cpuReading.windowMs !== undefined ? { cpuWindowMs: cpuReading.windowMs } : {}),
+    ...(includeMeta
+      ? {
+          cpuSource: cpuReading.source,
+          ...(cpuReading.windowMs !== undefined ? { cpuWindowMs: cpuReading.windowMs } : {}),
+          cpuCapturedAt: Math.max(0, Math.floor(cpuReading.capturedAt)),
+          cpuReused: cpuReading.reused,
+        }
+      : {}),
     memoryUsedPercent,
     memoryFreeBytes,
     memoryTotalBytes,

@@ -14,6 +14,7 @@ import {
 import {
   buildWindowsProcessSampleScript,
   computeLinuxProcCpuDelta,
+  parseLinuxKernelPageSize,
   parseLinuxProcStat,
   parsePosixPsOutput,
   parseWindowsProcessJson,
@@ -706,7 +707,7 @@ describe("HubHostResources attribution, isolation, bounds, desktop detection, an
     try {
       await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash,online) VALUES('bot_a','Bot A','codex','ha',1),('bot_b','Bot B','claude','hb',1)");
 
-      const fresh = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false));
+      const fresh = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
       expect(fresh.sampleCached).toBe(false);
       expect(fresh.cpuScale).toBe("single_core");
       expect(fresh.cpuCores).toBeGreaterThanOrEqual(1);
@@ -715,22 +716,44 @@ describe("HubHostResources attribution, isolation, bounds, desktop detection, an
       expect(fresh.summary.totalCpuPercent).toBe(183);
       expect(fresh.history).toHaveLength(1);
 
+      // Default v1 snapshot without includeMeta omits extended metadata for legacy strict clients
+      const legacySnap = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false));
+      expect("cpuCores" in legacySnap).toBe(false);
+      expect("cpuScale" in legacySnap).toBe(false);
+      expect("sampleMethod" in legacySnap).toBe(false);
+      expect("sampleCached" in legacySnap).toBe(false);
+      expect("cacheTtlMs" in legacySnap).toBe(false);
+
       // Re-reading at +1600ms (> MIN_HISTORY_INTERVAL_MS=1500ms, still within 2500ms cache TTL)
       // returns sampleCached: true and does NOT append a duplicate sparkline point for the same sampledAt!
       fakeNow += 1_600;
-      const cached = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false));
+      const cached = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
       expect(cached.sampleCached).toBe(true);
       expect(cached.sampledAt).toBe(fresh.sampledAt);
       expect(cached.history).toHaveLength(1);
 
       // After cache TTL expires (+1200ms -> total 2800ms), fresh sample appends a new history point.
       fakeNow += 1_200;
-      const refreshed = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false));
+      const refreshed = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
       expect(refreshed.sampleCached).toBe(false);
       expect(refreshed.sampledAt).toBe(fakeNow);
       expect(refreshed.history).toHaveLength(2);
     } finally {
       await hub.close();
     }
+  });
+
+  it("parses Linux KernelPageSize from /proc/self/smaps and scales non-4KiB RSS accurately (#333)", () => {
+    expect(parseLinuxKernelPageSize("KernelPageSize:        4 kB\nMMUPageSize:           4 kB\n")).toBe(4096);
+    expect(parseLinuxKernelPageSize("KernelPageSize:       16 kB\n")).toBe(16384);
+    expect(parseLinuxKernelPageSize("KernelPageSize:       64 kB\n")).toBe(65536);
+    expect(parseLinuxKernelPageSize("no page size here")).toBeUndefined();
+
+    // 256 pages on a 64 KiB ARM64 kernel = 16 MiB (not 1 MiB)
+    const statLine = "4242 (worker) S 1 1 1 0 -1 4194304 0 0 0 0 100 50 0 0 20 0 1 0 12345 0 256";
+    const entry64k = parseLinuxProcStat(statLine, 65536);
+    expect(entry64k?.rssBytes).toBe(16 * 1024 * 1024);
+    const entry16k = parseLinuxProcStat(statLine, 16384);
+    expect(entry16k?.rssBytes).toBe(4 * 1024 * 1024);
   });
 });

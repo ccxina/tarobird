@@ -21,6 +21,8 @@ export const hostBalanceResourcesSchema = z.object({
   loadAvg1m: z.number().min(0).max(10_000),
   cpuSource: hostBalanceCpuSourceSchema.optional(),
   cpuWindowMs: z.number().int().nonnegative().max(60_000).optional(),
+  cpuCapturedAt: z.number().int().nonnegative().safe().optional(),
+  cpuReused: z.boolean().optional(),
   memoryUsedPercent: z.number().min(0).max(100),
   memoryFreeBytes: z.number().int().nonnegative().safe(),
   memoryTotalBytes: z.number().int().positive().safe(),
