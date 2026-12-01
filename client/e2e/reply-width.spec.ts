@@ -436,8 +436,9 @@ test("the control follows actual main-pane room across desktop, iPad, large phon
         document.documentElement.style.setProperty("--app-safe-left", "59px");
         document.documentElement.style.setProperty("--app-safe-right", "59px");
       });
-      // Collapsed hidden sidebar must not strip left safe-area padding on iOS landscape.
-      await expect.poll(() => page.evaluate(() => {
+      // Collapsed hidden sidebar AND Details/Conversation Workspace auto-hidden sidebar at 932x430
+      // must all preserve left 59px safe-area padding on iOS landscape.
+      const readHorizontalPadding = () => page.evaluate(() => {
         const read = (selector: string) => {
           const el = document.querySelector(selector);
           if (!el) return null;
@@ -445,16 +446,47 @@ test("the control follows actual main-pane room across desktop, iPad, large phon
           return { left: Math.round(parseFloat(style.paddingLeft)), right: Math.round(parseFloat(style.paddingRight)) };
         };
         return {
+          sidebarHidden: document.querySelector(".app-shell > .sidebar")?.hasAttribute("hidden") ?? null,
           header: read(".conversation-main > .conversation-header"),
           scroll: read(".conversation-main > .message-scroll"),
           composer: read(".conversation-main > .composer-wrap"),
         };
-      })).toEqual({
+      });
+      await expect.poll(readHorizontalPadding).toEqual({
+        sidebarHidden: true,
         header: { left: 59, right: 59 },
         scroll: { left: 59, right: 59 },
         composer: { left: 59, right: 59 },
       });
       await expect(toggle(page, "main")).toBeHidden();
+      // Re-expand sidebar, then verify opening Conversation Details auto-hides sidebar with [hidden]
+      // and keeps full 59px left safe-area padding across header, message list, and composer.
+      await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
+      await expect(page.locator(".conversation-details")).toBeVisible();
+      await expect.poll(readHorizontalPadding).toEqual({
+        sidebarHidden: true,
+        header: { left: 59, right: 59 },
+        scroll: { left: 59, right: 59 },
+        composer: { left: 59, right: 59 },
+      });
+      await page.getByRole("button", { name: "关闭对话详情", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      // Open Conversation Workspace rail at 932x430 and verify it also sets [hidden] on sidebar
+      // and preserves 59px left safe-area padding.
+      const workspaceTrigger = page.getByRole("button", { name: "会话工作区", exact: true });
+      await expect(workspaceTrigger).toBeVisible();
+      await workspaceTrigger.click();
+      await expect(page.locator(".conversation-workspace-rail")).toBeVisible();
+      await expect.poll(readHorizontalPadding).toEqual({
+        sidebarHidden: true,
+        header: { left: 59, right: 59 },
+        scroll: { left: 59, right: 59 },
+        composer: { left: 59, right: 59 },
+      });
+      await page.locator(".conversation-workspace-rail").getByRole("button", { name: /关闭|收起/ }).first().click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
       await page.evaluate(() => {
         document.documentElement.style.removeProperty("--app-safe-left");
         document.documentElement.style.removeProperty("--app-safe-right");
