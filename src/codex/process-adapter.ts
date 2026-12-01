@@ -764,7 +764,11 @@ export class ProcessCodexAdapter implements CodexAdapter {
     }
     const prompt = parts.join("\n");
     const configured: Awaited<ReturnType<typeof this.loadEngineOptions>> = this.configPath ? await this.loadEngineOptions() : { approvalMode: "normal" };
-    const engineOptions = resolveEngineOverride("codex", configured, input.engineOverride);
+    const committedBase = input.committedConfig !== undefined
+      ? { ...configured, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof configured.effort }
+      : configured;
+    const engineOptions = resolveEngineOverride("codex", committedBase, input.engineOverride);
+    input.onTurnConfigCaptured?.();
     const approvalMode = engineOptions.approvalMode;
     const approvalFlags: string[] =
       approvalMode === "bypass"

@@ -52,6 +52,7 @@ import { GatewayReceipts } from "./receipts.js";
 import { gatewayActiveWorkCount } from "./activity.js";
 import { effortSettings } from "../runtime/effort-settings.js";
 import { modelSettings } from "../runtime/model-settings.js";
+import { runWithTurnConfigContext } from "../runtime/turn-config-context.js";
 import { workspaceSettings } from "../runtime/workspace-settings.js";
 import { appTurnInstructions, botMessageQuestionInstructions, dispatcherExecutionInstructions, dispatcherInstructions, workerExecutionInstructions, type AppInstructionOptions } from "./agent-instructions.js";
 import { mergeTurnInstructions } from "../core/agent-instructions.js";
@@ -269,32 +270,37 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
           executionInstructions: !discussionTurn && config.role === "dispatcher" ? dispatcherExecutionInstructions(channel.currentMessageId(), dispatcherContext) : workerInstructions,
           turnInstructions: mergeTurnInstructions(botContext, input.turnInstructions?.replace(/Delivery follow-up for THIS turn:[^\n]*/gu, "Delivery follow-up: verify the file and send with the available native App delivery tools if the user requested it again. Report the current receipt or the exact failure; never claim delivery from session memory.")),
           onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
-      let configReadyTimer: ReturnType<typeof setTimeout> | undefined;
+      const committedConfig = {
+        ...(config.model?.trim() ? { model: config.model.trim() } : {}),
+        ...(config.effort ? { effort: config.effort } : {}),
+      };
       const markTurnConfigReady = () => {
-        if (configReadyTimer) { clearTimeout(configReadyTimer); configReadyTimer = undefined; }
         channel.markTurnConfigReady();
       };
       try {
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
-        configReadyTimer = setTimeout(markTurnConfigReady, 250);
-        configReadyTimer.unref();
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
-        let response = await target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
-          onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
-            ? async evidence => {
-              const record = historyAnchorEvidenceSchema.parse({ ...evidence, conversationId });
-              const publication = channel.transport.enqueue("history.anchor", record);
-              void publication.response.catch(() => options.onWarning?.("history_anchor_rejected"));
-              await publication.persisted;
-              await input.onHistoryAnchor?.(evidence);
-            } : input.onHistoryAnchor,
-          extraEnv: { ...input.extraEnv, TAROBOT_MESSAGE_ID: discussionTurn ? "" : channel.currentMessageId() ?? "", TAROBOT_HOST_DIR: process.env.TAROBOT_HOST_DIR ?? "", TAROBOT_CLI_ENTRYPOINT: process.env.TAROBOT_CLI_ENTRYPOINT ?? "", TAROBOT_NODE_EXECUTABLE: process.env.TAROBOT_NODE_EXECUTABLE ?? "" },
-          onEngineEvent: onEngineEvent ? event => { markTurnConfigReady(); return withChannelProfile("gateway", () => onEngineEvent(event)); } : undefined,
-          onNativeGoal: input.onNativeGoal ? update => withChannelProfile("gateway", () => input.onNativeGoal!(update)) : undefined,
-          onApprovalRequest: input.onApprovalRequest ? request => withChannelProfile("gateway", () => input.onApprovalRequest!(request)) : undefined,
-          turnInstructions: mergeTurnInstructions(botContext, mergeTurnInstructions(input.turnInstructions, appTurnInstructions(capabilityText, instructionOptions))) });
+        let response = await runWithTurnConfigContext(
+          { committedConfig, onTurnConfigCaptured: markTurnConfigReady },
+          () => target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+            committedConfig,
+            onTurnConfigCaptured: markTurnConfigReady,
+            onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
+              ? async evidence => {
+                const record = historyAnchorEvidenceSchema.parse({ ...evidence, conversationId });
+                const publication = channel.transport.enqueue("history.anchor", record);
+                void publication.response.catch(() => options.onWarning?.("history_anchor_rejected"));
+                await publication.persisted;
+                await input.onHistoryAnchor?.(evidence);
+              } : input.onHistoryAnchor,
+            extraEnv: { ...input.extraEnv, TAROBOT_MESSAGE_ID: discussionTurn ? "" : channel.currentMessageId() ?? "", TAROBOT_HOST_DIR: process.env.TAROBOT_HOST_DIR ?? "", TAROBOT_CLI_ENTRYPOINT: process.env.TAROBOT_CLI_ENTRYPOINT ?? "", TAROBOT_NODE_EXECUTABLE: process.env.TAROBOT_NODE_EXECUTABLE ?? "" },
+            onEngineEvent: onEngineEvent ? event => { markTurnConfigReady(); return withChannelProfile("gateway", () => onEngineEvent(event)); } : undefined,
+            onNativeGoal: input.onNativeGoal ? update => withChannelProfile("gateway", () => input.onNativeGoal!(update)) : undefined,
+            onApprovalRequest: input.onApprovalRequest ? request => withChannelProfile("gateway", () => input.onApprovalRequest!(request)) : undefined,
+            turnInstructions: mergeTurnInstructions(botContext, mergeTurnInstructions(input.turnInstructions, appTurnInstructions(capabilityText, instructionOptions))) }),
+        );
         markTurnConfigReady();
         if (discussionTurn) {
           const parsed = parseGroupStance(response.text);

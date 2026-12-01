@@ -1,4 +1,5 @@
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebSource, type CodexWebSources } from "../runtime/codex-web-citations.js";
+import { currentTurnConfigContext } from "../runtime/turn-config-context.js";
 import { SIDE_TOOL_INSTRUCTIONS } from "./side-instructions.js";
 import { AdapterQuotaCache, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { readCodexAccountQuota } from "./codex-account-quota.js";
@@ -1121,8 +1122,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
   }
 
   async sendUserMessage(sessionId: string, input: CodexUserMessageInput): Promise<CodexAdapterResponse> {
-    const runtimeOptions = await this.loadRuntimeOptions();
+    const turnCtx = currentTurnConfigContext();
+    const runtimeOptions = await this.loadRuntimeOptions(input.committedConfig ?? turnCtx?.committedConfig);
     const turnSettings = codexTurnSettings(runtimeOptions, input.engineOverride);
+    (input.onTurnConfigCaptured ?? turnCtx?.onTurnConfigCaptured)?.();
     await this.ensureInitialized(runtimeOptions);
 
     const personaInstructions = this.instructionsPath ? await this.loadInstructions() : null;
@@ -1855,7 +1858,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     await this.retryThreadReadAfterTimeout(() => this.ensureThreadLoaded(sessionId), runtimeOptions);
   }
 
-  private async loadRuntimeOptions(): Promise<{
+  private async loadRuntimeOptions(committedConfig?: { model?: string; effort?: string }): Promise<{
     approvalMode: ApprovalMode;
     effort?: string;
     model?: string;
@@ -1864,17 +1867,26 @@ export class CodexAppServerAdapter implements CodexAdapter {
     initializeKey: string;
   }> {
     if (!this.configPath) {
+      const effort = committedConfig?.effort ? committedConfig.effort : undefined;
+      const model = committedConfig?.model?.trim() ? committedConfig.model.trim() : undefined;
+      const initializeArgs = ["app-server", ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : [])];
       return {
         approvalMode: "normal",
-        initializeArgs: ["app-server"],
-        initializeKey: JSON.stringify({ approvalMode: "normal" }),
+        ...(effort ? { effort } : {}),
+        ...(model ? { model } : {}),
+        initializeArgs,
+        initializeKey: JSON.stringify({ approvalMode: "normal", ...(effort ? { effort } : {}) }),
       };
     }
 
     const parsed = await readValidatedConfigFile(this.configPath, { forExecution: true });
     const approvalMode: ApprovalMode = normalizeApprovalMode(parsed.approvalMode) ?? DEFAULT_APPROVAL_MODE;
-    const effort = typeof parsed.effort === "string" ? parsed.effort : undefined;
-    const model = typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined;
+    const effort = committedConfig !== undefined
+      ? (committedConfig.effort ? committedConfig.effort : undefined)
+      : (typeof parsed.effort === "string" ? parsed.effort : undefined);
+    const model = committedConfig !== undefined
+      ? (committedConfig.model?.trim() ? committedConfig.model.trim() : undefined)
+      : (typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined);
     const codexServiceTier = parsed.codexServiceTier === "fast" ? "fast" : undefined;
     const initializeArgs = ["app-server"];
 

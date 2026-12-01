@@ -1032,7 +1032,12 @@ export class AntigravityAcpAdapter implements CodexAdapter {
 
   async sendUserMessage(sessionId: string, input: CodexUserMessageInput): Promise<CodexAdapterResponse> {
     if (this.destroyed) throw new Error("Adapter destroyed");
-    const config = resolveEngineOverride("antigravity", await this.loadRuntimeConfig(), input.engineOverride);
+    const loadedConfig = await this.loadRuntimeConfig();
+    const committedBase = input.committedConfig !== undefined
+      ? { ...loadedConfig, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof loadedConfig.effort }
+      : loadedConfig;
+    const config = resolveEngineOverride("antigravity", committedBase, input.engineOverride);
+    input.onTurnConfigCaptured?.();
     const wholeTurnApproval = config.approvalMode === "normal" && config.legacyTurnApproval;
     const swarmCmd = parseSwarmCommand(input.text);
     if (wholeTurnApproval && (swarmCmd || input.text.trim() === "/compact")) {

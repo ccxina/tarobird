@@ -731,6 +731,7 @@ export class PiRpcAdapter implements CodexAdapter {
       // An extension may have replaced the session while nobody was looking.
       await this.reconcileSession(turn.worker);
       const runtime = await this.loadRuntime(input.engineOverride);
+      input.onTurnConfigCaptured?.();
       await this.resolveProjectTrust(turn, cwd);
       await this.applyGate(turn.worker, runtime.gate);
       // A command is only ever what the owner typed for this turn: `input.text` may carry context the Host

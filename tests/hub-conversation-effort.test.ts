@@ -837,6 +837,53 @@ describe("per-conversation reasoning effort override (#343)", () => {
     expect((await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6.1-sol", scope: "global" })).status).toBe(200);
     await sendAndWait(convB.id, "turn-10-b-global-model-kept-high");
     expect(recordedRequests[9]).toMatchObject({ model: "gpt-6.1-sol", effort: "high" });
+
+    // Part 3 (#343 R9): Delay adapter.loadRuntimeOptions by 400ms (>250ms) on a plain conversation turn
+    // while launching a failing global Astra save (SQLite 500 + compensation to Sol).
+    // Without a premature timer, global model.set MUST wait for adapter config handoff AND committedConfig
+    // locks the turn to Sol — real Codex CLI MUST send gpt-6.1-sol (NEVER uncommitted gpt-6-astra)!
+    const origLoadRuntime = (adapter as any).loadRuntimeOptions.bind(adapter);
+    let delayOnce = true;
+    let enteredLoad!: () => void;
+    const loadEntered = new Promise<void>((r) => { enteredLoad = r; });
+    (adapter as any).loadRuntimeOptions = async (...args: unknown[]) => {
+      if (delayOnce) {
+        delayOnce = false;
+        enteredLoad();
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      return origLoadRuntime(...args);
+    };
+    const origUpdateClear = hub.store.updateBotAndClearConversationOverrides.bind(hub.store);
+    let failDbOnce = true;
+    hub.store.updateBotAndClearConversationOverrides = async (...args) => {
+      if (failDbOnce) {
+        failDbOnce = false;
+        throw new Error("simulated_sqlite_busy_r9_codex");
+      }
+      return origUpdateClear(...args);
+    };
+    const beforeR9Req = recordedRequests.length;
+    const beforeR9Msg = await countCompletedBotMessages(convA.id);
+    await hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: `live_r9_${randomBytes(4).toString("hex")}`, text: "turn-11-a-delayed-config-read", attachments: [] });
+    await (hub as any).dispatchPending("codex_live");
+    await loadEntered;
+
+    // Immediately launch failing global Astra save while adapter.loadRuntimeOptions is held for 400ms!
+    const failingR9Global = api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6-astra", scope: "global" });
+    // Even after 300ms (past the old 250ms window!), config.json MUST STILL be gpt-6.1-sol!
+    await new Promise((r) => setTimeout(r, 300));
+    expect(JSON.parse(await readFile(botConfigPath, "utf8")).model).toBe("gpt-6.1-sol");
+
+    const failingR9Res = await failingR9Global;
+    expect(failingR9Res.status).toBe(500);
+    expect(JSON.parse(await readFile(botConfigPath, "utf8")).model).toBe("gpt-6.1-sol");
+    await vi.waitFor(async () => {
+      expect(recordedRequests.length).toBeGreaterThan(beforeR9Req);
+      expect(await countCompletedBotMessages(convA.id)).toBeGreaterThan(beforeR9Msg);
+    }, { timeout: 25_000 });
+    expect(recordedRequests[beforeR9Req]).toMatchObject({ model: "gpt-6.1-sol" });
+    hub.store.updateBotAndClearConversationOverrides = origUpdateClear;
   }, 60_000);
 
   it("validates cross-conversation model compatibility on global effort & local effort reset, keeps global save atomic on DB failure, and enforces answered Codex CLI catalog (#343 R5)", async () => {

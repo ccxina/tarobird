@@ -1206,6 +1206,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (this.destroyed) throw destroyedError();
     throwIfAborted(input.abortSignal);
     const runtime = await this.loadRuntimeConfig(input.engineOverride);
+    input.onTurnConfigCaptured?.();
     if (this.destroyed) throw destroyedError();
     throwIfAborted(input.abortSignal);
 

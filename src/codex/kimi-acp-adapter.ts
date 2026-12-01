@@ -2433,6 +2433,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     const agentInstructions = await this.loadInstructions();
     const instructions = combineInstructions(agentInstructions, input.instructions ?? null);
     const runtimeOptions = await this.loadRuntimeOptions(input.engineOverride);
+    input.onTurnConfigCaptured?.();
     // Kimi loads workspace instructions while constructing/loading the ACP
     // session. Keep the selected file unchanged until that startup completes,
     // including concurrent chat/cron workers in the same workspace.

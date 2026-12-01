@@ -175,6 +175,10 @@ export interface CoreBridgeLike {
     appDeliveryCache?: AppDeliveryCache;
     extraEnv?: Record<string, string>;
     engineOverride?: import("../state/instance-config.js").EngineOverride;
+    /** Committed Bot model/effort snapshot captured under the Gateway startup barrier (#343). */
+    committedConfig?: { model?: string; effort?: string };
+    /** Signals that the engine adapter has locked this turn's config so subsequent global edits may proceed. */
+    onTurnConfigCaptured?: () => void;
     sessionIdOverride?: string;
     abortSignal?: AbortSignal;
     disableRuntimeTimeout?: boolean;
