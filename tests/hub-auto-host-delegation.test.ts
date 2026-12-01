@@ -9,6 +9,7 @@ import { desktopTls } from "../src/hub/desktop-tls.js";
 import { updateCrossHostDispatchGrants } from "../src/hub/dispatch-remote.js";
 import { networkId } from "../src/hub/private-network.js";
 import { HubServer } from "../src/hub/server.js";
+import { HubError } from "../src/hub/store.js";
 import { loadHubTls } from "../src/hub/tls.js";
 import { initializeHost } from "../src/host-cli/setup.js";
 import { parseAutoEngineTarget } from "../src/client-protocol/bot-messages.js";
@@ -762,5 +763,204 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     await hubA.dispatch.sweep();
     const settledCancelled = await hubA.dispatch.show(owner, cancelUncertainTicket.id);
     expect(settledCancelled.status).toBe("cancelled");
-  }, 20_000);
+
+    // --- 7. R5: Concurrent background status reconcile + same-requestId retry race MUST NOT
+    //        return 409 or send a spurious /dispatch/stop that cancels the live reconciled attempt! ---
+    const reconcileRetryRaceTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r5_race_create",
+      title: "Uncertain reconcile vs retry race",
+      request: "Execute on C and interleave status reconcile with retry",
+      conversationId: home.id,
+    });
+    let raceDropFirstRun = true;
+    let raceHoldStatus = false;
+    let raceHoldRetryRun = false;
+    let raceStatusArrived!: () => void;
+    const raceStatusArrivedPromise = new Promise<void>(r => { raceStatusArrived = r; });
+    let raceReleaseStatus!: () => void;
+    const raceStatusGate = new Promise<void>(r => { raceReleaseStatus = r; });
+    let raceRetryRunArrived!: () => void;
+    const raceRetryRunArrivedPromise = new Promise<void>(r => { raceRetryRunArrived = r; });
+    let raceReleaseRetryRun!: () => void;
+    const raceRetryRunGate = new Promise<void>(r => { raceReleaseRetryRun = r; });
+    let raceStopCalls = 0;
+
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && raceDropFirstRun) {
+        raceDropFirstRun = false;
+        await origCallPeer(host, sourceBot, routePath, data, requestId);
+        throw new Error("simulated_r5_lost_ack");
+      }
+      if (routePath === "/api/bot-messages/dispatch/status" && raceHoldStatus) {
+        raceHoldStatus = false;
+        const reply = await origCallPeer(host, sourceBot, routePath, data, requestId);
+        raceStatusArrived();
+        await raceStatusGate;
+        return reply;
+      }
+      if (routePath === "/api/bot-messages/dispatch/run" && raceHoldRetryRun) {
+        raceHoldRetryRun = false;
+        const reply = await origCallPeer(host, sourceBot, routePath, data, requestId);
+        raceRetryRunArrived();
+        await raceRetryRunGate;
+        return reply;
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop") {
+        raceStopCalls += 1;
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r5_race_go",
+      ticketId: reconcileRetryRaceTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_r5_lost_ack");
+
+    // Start background sweep (/dispatch/status) FIRST, wait until /dispatch/status is in-flight
+    // with Host C's reply, THEN start same-requestId retry (/dispatch/run) concurrently.
+    raceHoldStatus = true;
+    raceHoldRetryRun = true;
+    const sweepRace = hubA.dispatch.sweep();
+    await raceStatusArrivedPromise;
+    const retryRace = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r5_race_go",
+      ticketId: reconcileRetryRaceTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await raceRetryRunArrivedPromise;
+
+    // Release background status reconcile FIRST so it commits the working attempt before retry commits!
+    raceReleaseStatus();
+    await sweepRace;
+    const afterBgReconcile = await hubA.dispatch.show(owner, reconcileRetryRaceTicket.id);
+    expect(afterBgReconcile.status).toBe("working");
+    expect(afterBgReconcile.attempts).toHaveLength(1);
+
+    // Now release the same-requestId retry: it MUST succeed idempotently with ZERO /dispatch/stop calls!
+    raceReleaseRetryRun();
+    const retryResult = await retryRace;
+    expect(retryResult.status).toBe("working");
+    expect(retryResult.attempts).toHaveLength(1);
+    expect(retryResult.attempts[0]?.remoteTicketId).toBe(afterBgReconcile.attempts[0]?.remoteTicketId);
+    expect(raceStopCalls).toBe(0);
+    const raceRemoteRow = await hubC.store.db.get<{ id: string; status: string; stop_requested: string | null }>(
+      "SELECT id,status,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C and interleave status reconcile with retry"],
+    );
+    expect(raceRemoteRow?.status).toBe("working");
+    expect(raceRemoteRow?.stop_requested).toBeNull();
+
+    // --- 8. R5: Missing peer in networkPeers() OR 403/410 on /dispatch/stop MUST NOT falsely mark
+    //        a live remote task cancelled or delete its durable uncertain-start marker! ---
+    const missingPeerTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r5_missing_peer_create",
+      title: "Missing peer cancel job",
+      request: "Execute on C then omit C from peers and return 403/410 before recovering",
+      conversationId: home.id,
+    });
+    const origNetworkPeers = hubA.dispatch.remote!.networkPeers.bind(hubA.dispatch.remote!);
+    let omitHostCFromPeers = false;
+    let injectedStopStatus: number | undefined;
+    let missingPeerStopCalls = 0;
+    let dropMissingPeerRun = true;
+
+    hubA.dispatch.remote!.networkPeers = async () => {
+      const peers = await origNetworkPeers();
+      if (!omitHostCFromPeers) return peers;
+      return peers.filter(p => messageHostId(p.publicKey) !== idC);
+    };
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && dropMissingPeerRun) {
+        dropMissingPeerRun = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new Error("simulated_r5_missing_peer_lost_ack");
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop") {
+        missingPeerStopCalls += 1;
+        if (injectedStopStatus !== undefined) {
+          const code = injectedStopStatus === 403 ? "bot_message_not_authorized" : "bot_deleted";
+          const status = injectedStopStatus;
+          injectedStopStatus = undefined;
+          throw new HubError(code, status);
+        }
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r5_missing_peer_go",
+      ticketId: missingPeerTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_r5_missing_peer_lost_ack");
+
+    // (a) Cancel while Host C is temporarily missing from networkPeers():
+    //     MUST stay status='working', paused=true and retain durable marker (0 stop calls, NOT cancelled!).
+    omitHostCFromPeers = true;
+    const cancelledWhilePeerMissing = await hubA.dispatch.update(owner, "disp", {
+      ticketId: missingPeerTicket.id,
+      status: "cancelled",
+    });
+    expect(cancelledWhilePeerMissing.status).toBe("working");
+    expect(cancelledWhilePeerMissing.paused).toBe(true);
+    expect(missingPeerStopCalls).toBe(0);
+    expect(await hubA.store.db.get("SELECT value FROM meta WHERE key=?", [`dispatch:uncertain-start:${missingPeerTicket.id}`])).toBeTruthy();
+
+    // (b) Restore peer, but /dispatch/stop returns 403 then 410:
+    //     neither 403 nor 410 proves the remote task stopped -> MUST stay working/paused & retain marker!
+    omitHostCFromPeers = false;
+    injectedStopStatus = 403;
+    await hubA.dispatch.sweep();
+    expect(missingPeerStopCalls).toBe(1);
+    const after403 = await hubA.dispatch.show(owner, missingPeerTicket.id);
+    expect(after403.status).toBe("working");
+    expect(after403.paused).toBe(true);
+    expect(await hubA.store.db.get("SELECT value FROM meta WHERE key=?", [`dispatch:uncertain-start:${missingPeerTicket.id}`])).toBeTruthy();
+
+    injectedStopStatus = 410;
+    await hubA.dispatch.sweep();
+    expect(missingPeerStopCalls).toBe(2);
+    const after410 = await hubA.dispatch.show(owner, missingPeerTicket.id);
+    expect(after410.status).toBe("working");
+    expect(after410.paused).toBe(true);
+    expect(await hubA.store.db.get("SELECT value FROM meta WHERE key=?", [`dispatch:uncertain-start:${missingPeerTicket.id}`])).toBeTruthy();
+
+    // (c) Auth/peer healthy again -> sweep delivers /dispatch/stop to Host C, Host C records stop_requested='cancel',
+    //     source reconciles remoteTicketId and STILL waits for worker stop confirmation!
+    await hubA.dispatch.sweep();
+    expect(missingPeerStopCalls).toBeGreaterThanOrEqual(3);
+    const remoteMissingRow = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C then omit C from peers and return 403/410 before recovering"],
+    );
+    expect(remoteMissingRow?.stop_requested).toBe("cancel");
+    const afterRecoveredStop = await hubA.dispatch.show(owner, missingPeerTicket.id);
+    expect(afterRecoveredStop.status).toBe("working");
+    expect(afterRecoveredStop.paused).toBe(true);
+    expect(afterRecoveredStop.attempts.at(-1)?.remoteTicketId).toBe(remoteMissingRow!.id);
+
+    // (d) Even after attempt is reconciled, omitting peer or getting 403/410 on notifyStop MUST NOT prematurely cancel!
+    omitHostCFromPeers = true;
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, missingPeerTicket.id)).status).toBe("working");
+    omitHostCFromPeers = false;
+    injectedStopStatus = 403;
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, missingPeerTicket.id)).status).toBe("working");
+
+    // (e) Worker on Host C finishes stopping -> sweep confirms and settles to cancelled!
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [remoteMissingRow!.input_message_id, remoteMissingRow!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, missingPeerTicket.id)).status).toBe("cancelled");
+  }, 30_000);
 });

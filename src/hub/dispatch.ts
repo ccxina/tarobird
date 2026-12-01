@@ -1009,15 +1009,21 @@ export class HubDispatch {
           ticket = await this.db.transaction(async () => {
             const auth = await this.authorize(actor, dispatcherBotId, true);
             return this.idempotent(actor.kind === "owner" ? actor.userId : actor.botId, input.requestId, input, async () => {
+              const latestRow = await this.requireTicket(input.ticketId, dispatcherBotId);
+              const current = this.ticket(latestRow);
+              if (auth.conversationId && auth.conversationId !== current.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
+              // Concurrent background reconciliation may already have recorded this exact
+              // remote attempt on the ticket while our same-requestId retry was in flight (#88).
+              if (current.attempts.some(a => a.remoteTicketId === remoteReply.remoteTicketId && a.hostId === remoteHostId)) {
+                await this.clearUncertainRemoteStart(current.id);
+                return current;
+              }
               const { settings: latestSettings } = await this.settingsRow(dispatcherBotId);
               const effNodeCfg = latestSettings.nodes?.find(n => n.hostId === remoteHostId);
               if (!effNodeCfg?.enabled) throw new HubError("dispatch_node_disabled", 409);
               const effAllowed = effNodeCfg.allowedEngines ?? latestSettings.allowedEngines;
               if (effAllowed && !effAllowed.includes(input.engine)) throw new HubError("dispatch_engine_not_allowed", 409);
               const effMax = effNodeCfg.maxConcurrent ?? latestSettings.maxConcurrent;
-              const latestRow = await this.requireTicket(input.ticketId, dispatcherBotId);
-              const current = this.ticket(latestRow);
-              if (auth.conversationId && auth.conversationId !== current.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
               if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
               if (current.paused) throw new HubError("ticket_paused", 409);
               if (current.status === "working") throw new HubError("ticket_already_working", 409);
@@ -1062,14 +1068,25 @@ export class HubDispatch {
             });
           });
         } catch (error) {
-          // Local commit failed after the remote Host accepted the run: cancel the orphan turn.
-          await this.remote.callPeer(
-            peer,
-            { id: prep.dispatcher.id, name: prep.dispatcher.name },
-            "/api/bot-messages/dispatch/stop",
-            { remoteTicketId: remoteReply.remoteTicketId, action: "cancel" },
-            derivedRequestId("abort_", remoteReply.remoteTicketId),
-          ).catch(() => undefined);
+          // Only cancel the remote attempt if it is truly an orphan and not already recorded
+          // on this ticket (e.g., reconciled concurrently by a background status probe) (#88).
+          const abortState = await this.db.serial(async () => {
+            const row = await this.db.get<TicketRow>("SELECT * FROM dispatch_tickets WHERE id=?", [input.ticketId]);
+            const owned = !!row && this.ticket(row).attempts.some(
+              a => a.remoteTicketId === remoteReply.remoteTicketId && a.hostId === remoteHostId,
+            );
+            const uncertain = await this.readUncertainRemoteStart(input.ticketId);
+            return { owned, action: uncertain?.stopRequested ?? ("cancel" as const) };
+          }).catch(() => ({ owned: true, action: "cancel" as const }));
+          if (!abortState.owned) {
+            await this.remote.callPeer(
+              peer,
+              { id: prep.dispatcher.id, name: prep.dispatcher.name },
+              "/api/bot-messages/dispatch/stop",
+              { remoteTicketId: remoteReply.remoteTicketId, action: abortState.action },
+              derivedRequestId(`abort_${abortState.action}_`, remoteReply.remoteTicketId),
+            ).catch(() => undefined);
+          }
           throw error;
         }
       } finally {
@@ -1440,20 +1457,8 @@ export class HubDispatch {
       if (snap.uncertain.stopRequested) {
         const intent = snap.uncertain.stopRequested;
         if (!peer) {
-          if (intent === "cancel") {
-            const batchId = await this.db.transaction(async () => {
-              const latest = await this.readUncertainRemoteStart(ticketId);
-              if (!latest) return undefined;
-              const current = this.ticket(await this.requireTicket(ticketId));
-              const next: DispatchTicket = { ...current, status: "cancelled", paused: false, updatedAt: Date.now() };
-              await this.save(next);
-              await this.clearUncertainRemoteStart(ticketId);
-              return next.batchId;
-            });
-            this.markAutoAdvanceDirty(snap.current.dispatcherBotId);
-            this.options.changed?.(snap.current.dispatcherBotId);
-            if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
-          }
+          // Peer temporarily absent from directory cannot confirm the remote turn stopped:
+          // keep status='working', paused=true and the durable uncertain marker intact (#88).
           return;
         }
         let reply: z.infer<typeof remoteDispatchStopResponseSchema> | undefined;
@@ -1467,11 +1472,11 @@ export class HubDispatch {
             derivedRequestId(`stop_req_${snap.uncertain.remoteRequestId}_`, intent),
           ));
         } catch (error) {
-          if (error instanceof HubError && [403, 404, 410].includes(error.status)) {
+          if (error instanceof HubError && error.status === 404) {
             notFound = true;
           } else {
-            // Transient transport/5xx error: keep status='working', paused=true and marker
-            // intact so subsequent sweeps keep retrying until remote stop is confirmed.
+            // Transport/5xx or 403/410 auth/membership errors cannot confirm the remote turn
+            // stopped or never existed: keep status='working', paused=true and marker intact (#88).
             return;
           }
         }
@@ -1665,28 +1670,29 @@ export class HubDispatch {
         const peer = peers.find(p => `hub_${createHash("sha256").update(Buffer.from(p.publicKey, "base64")).digest("hex")}` === attempt.hostId);
         let stoppedRemote = false;
         let remoteStatus: string | undefined;
-        if (peer) {
-          try {
-            const reply = remoteDispatchStopResponseSchema.parse(await this.remote.callPeer(
-              peer,
-              { id: info.dispatcher.id, name: info.dispatcher.name },
-              "/api/bot-messages/dispatch/stop",
-              { remoteTicketId: attempt.remoteTicketId, action: info.last.stopRequested! },
-              derivedRequestId(`stop_${attempt.id}_`, info.last.stopRequested!),
-            ));
-            stoppedRemote = reply.stopped || reply.status === "cancelled";
-            remoteStatus = reply.status;
-          } catch (error) {
-            // Keep retrying on transient transport failures so we never abandon a live remote turn.
-            // Only settle immediately when the remote Host definitively reports gone/forbidden.
-            if (error instanceof HubError && [403, 404, 410].includes(error.status) && info.last.stopRequested === "cancel") {
-              stoppedRemote = true;
-            } else {
-              return;
-            }
+        if (!peer) {
+          // Peer temporarily missing from directory cannot confirm remote stop:
+          // keep working/paused and stopRequested until peer returns and confirms (#88).
+          return;
+        }
+        try {
+          const reply = remoteDispatchStopResponseSchema.parse(await this.remote.callPeer(
+            peer,
+            { id: info.dispatcher.id, name: info.dispatcher.name },
+            "/api/bot-messages/dispatch/stop",
+            { remoteTicketId: attempt.remoteTicketId, action: info.last.stopRequested! },
+            derivedRequestId(`stop_${attempt.id}_`, info.last.stopRequested!),
+          ));
+          stoppedRemote = reply.stopped || reply.status === "cancelled";
+          remoteStatus = reply.status;
+        } catch (error) {
+          // Only 404 (ticket_not_found) confirms the remote ticket does not exist on the peer;
+          // transport/5xx and 403/410 auth/membership errors cannot confirm a live task stopped (#88).
+          if (error instanceof HubError && error.status === 404 && info.last.stopRequested === "cancel") {
+            stoppedRemote = true;
+          } else {
+            return;
           }
-        } else if (info.last.stopRequested === "cancel") {
-          stoppedRemote = true;
         }
         if (remoteStatus === "completed" || remoteStatus === "failed") {
           if (!peer) return;
@@ -1978,8 +1984,8 @@ export class HubDispatch {
     for (const row of rows) {
       const ticket = this.ticket(row);
       const last = ticket.attempts.at(-1);
-      if (last?.remoteTicketId && last.hostId && last.hostId !== source.hostId) remoteRows.push(row);
-      else if (!last && ticket.hostId && ticket.hostId !== source.hostId) continue;
+      if (last && !last.endedAt && last.remoteTicketId && last.hostId && last.hostId !== source.hostId) remoteRows.push(row);
+      else if ((!last || last.endedAt) && ticket.hostId && ticket.hostId !== source.hostId) continue;
       else localRows.push(row);
     }
     for (const row of localRows) {
