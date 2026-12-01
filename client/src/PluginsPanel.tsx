@@ -748,7 +748,7 @@ export function PluginsView({
         <AlertTriangle size={18}/>
         <div>
           <strong>{t("开启第三方插件前的安全提示")}</strong>
-          <p>{t("第三方插件不在 TaroBird 内置官方审核目录内（当前仅对官方内置目录进行打包审核与 SHA-256 校验，第三方扩展未经 TaroBird 审核或签名）。它们运行在独立 opaque-origin iframe 沙箱中，无法读取 App 令牌或调用主机 API，但仍可能访问已批准的外部域名，且浏览器框架隔离不等同于系统级防火墙。请只安装你信任来源的插件。")}</p>
+          <p>{t("第三方插件不在 TaroBird 内置官方审核目录内（官方内置目录制品经客户端打包审核并按文件大小与 SHA-256 校验）。当前版本暂不支持安装或运行未经审核的第三方独立 HTML 插件；开启此偏好仅用于允许查看第三方目录分类，且浏览器 iframe 隔离不等同于系统级防火墙。")}</p>
         </div>
       </div>
       <div className="plugin-consent-actions">
@@ -773,7 +773,7 @@ export function PluginsView({
         <Puzzle size={17} aria-hidden="true"/>
         <div>
           <strong>{t("第三方插件默认关闭")}</strong>
-          <p>{t("社区扩展不在 TaroBird 内置官方审核目录内，也未经 TaroBird 签名审核。开启后可安装受信任的第三方目录插件。")}</p>
+          <p>{t("社区扩展不在 TaroBird 内置官方审核目录内。当前内置目录暂无第三方插件，且此版本暂不运行未经审核的第三方独立 HTML 插件。")}</p>
         </div>
       </div>
       <button type="button" className="secondary" onClick={() => setConfirmThirdParty(true)}>
@@ -1195,7 +1195,7 @@ export function PluginsView({
                   <div className="plugins-empty-card">
                     <p>
                       {!needle
-                        ? t("当前目录暂无已上架的第三方插件。开启开关后可安装受信任的第三方目录插件，或在桌面端「开发者」标签中加载本地插件并审查权限。")
+                        ? t("当前目录暂无已上架的第三方插件。此版本暂不支持安装或运行未经审核的第三方或本地独立 HTML 插件。")
                         : t("没有找到匹配的插件。")}
                     </p>
                   </div>
@@ -1246,7 +1246,7 @@ export function PluginsView({
                   <div className="plugins-empty-card">
                     <p>
                       {activeCategory === "community" && !needle
-                        ? t("当前目录暂无已上架的第三方插件。开启开关后可安装受信任的第三方目录插件，或在桌面端「开发者」标签中加载本地插件并审查权限。")
+                        ? t("当前目录暂无已上架的第三方插件。此版本暂不支持安装或运行未经审核的第三方或本地独立 HTML 插件。")
                         : t("没有找到匹配的插件。")}
                     </p>
                     <button
