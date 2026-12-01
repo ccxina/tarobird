@@ -58,3 +58,50 @@ test("admits only the authorised allocation pair on one real UDP port", async ()
   relay.revoke("fixture-host", grant.id);
   expect(await receive(viewer, () => send(sender, indicate()), 100)).toBeUndefined();
 });
+
+test("forwards TURN ChannelData zero-copy burst without corruption and honors configurable host rate", async () => {
+  relay = await ScreenUdpRelay.listen("127.0.0.1", 0, "127.0.0.1", undefined, { maxHostBytesPerMs: 5000 });
+  expect(relay.maxHostBytesPerMs).toBe(5000);
+  const port = relay.port;
+  const grant = relay.authorize("fast-host", createScreenRelayGrant());
+  const [sender, viewer] = [client(), client()];
+  const send = (socket: Socket, packet: Buffer) => socket.send(packet, port, "127.0.0.1");
+  async function bind(socket: Socket, user: typeof grant.sender, channel: number) {
+    const transport = [STUN.transport, Buffer.from([17, 0, 0, 0])] as const;
+    const probe = decodeStun((await receive(socket, () => send(socket, encodeStun(STUN.allocate, randomBytes(12), [transport]))))!)!;
+    const realm = probe.attributes.get(STUN.realm)!;
+    const key = createHash("md5").update(`${user.username}:${realm}:${user.credential}`).digest();
+    const attrs = [[STUN.username, Buffer.from(user.username)], [STUN.realm, realm], [STUN.nonce, probe.attributes.get(STUN.nonce)!], transport] as const;
+    expect(decodeStun((await receive(socket, () => send(socket, encodeStun(STUN.allocate, randomBytes(12), attrs, key))))!)?.type).toBe(0x0103);
+    const addr = encodeStunAddress({ address: "127.0.0.1", port });
+    const chanBuf = Buffer.alloc(4); chanBuf.writeUInt16BE(channel, 0);
+    expect(decodeStun((await receive(socket, () => send(socket, encodeStun(STUN.channelBind, randomBytes(12), [...attrs.slice(0, 3), [STUN.channel, chanBuf], [STUN.peer, addr]], key))))!)?.type).toBe(0x0109);
+  }
+  await bind(sender, grant.sender, 0x4000);
+  await bind(viewer, grant.viewer, 0x4001);
+
+  const receivedPayloads: string[] = [];
+  const done = new Promise<void>(resolve => {
+    viewer.on("message", packet => {
+      if (packet.length >= 4 && packet.readUInt16BE(0) === 0x4001) {
+        const len = packet.readUInt16BE(2);
+        receivedPayloads.push(packet.subarray(4, 4 + len).toString("utf8"));
+        if (receivedPayloads.length === 40) resolve();
+      }
+    });
+  });
+  for (let i = 0; i < 40; i++) {
+    const payload = Buffer.from(`pkt-${i.toString().padStart(3, "0")}-${"x".repeat(200)}`);
+    const frame = Buffer.alloc(4 + payload.length);
+    frame.writeUInt16BE(0x4000, 0);
+    frame.writeUInt16BE(payload.length, 2);
+    payload.copy(frame, 4);
+    send(sender, frame);
+  }
+  await Promise.race([done, new Promise((_, reject) => setTimeout(() => reject(new Error("channel burst timeout")), 1500))]);
+  expect(receivedPayloads).toHaveLength(40);
+  for (let i = 0; i < 40; i++) {
+    expect(receivedPayloads).toContain(`pkt-${i.toString().padStart(3, "0")}-${"x".repeat(200)}`);
+  }
+  expect(relay.usage("fast-host")?.bytesForwarded).toBe(40 * (8 + 200));
+});

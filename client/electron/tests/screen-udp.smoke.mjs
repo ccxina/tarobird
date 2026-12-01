@@ -25,9 +25,9 @@ import { helperEnvironment } from '../helper-rpc.mjs';
 
 const { values } = parseArgs({ options: { lab: { type: 'string' }, electron: { type: 'string' }, browser: { type: 'string' }, mode: { type: 'string' },
   'before-confirm': { type: 'string' }, quality: { type: 'string' }, 'legacy-peer': { type: 'string' }, 'no-hd-encoder': { type: 'boolean' }, 'udp-disabled': { type: 'boolean' }, 'deny-all-udp': { type: 'boolean' },
-  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' } } });
+  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' }, 'direct-video': { type: 'boolean' } } });
 if (!values.lab || !values.electron || !['chromium', 'webkit'].includes(values.browser ?? 'chromium') || !['relay', 'lan'].includes(values.mode ?? 'relay')) throw new Error('usage: --lab <private .noindex dir> --electron <executable> [--browser chromium|webkit] [--mode relay|lan]');
-const mode = values.mode ?? 'relay', engine = values.browser ?? 'chromium';
+const mode = values.mode ?? 'relay', engine = values.browser ?? 'chromium', directVideo = values['direct-video'] === true;
 const beforeConfirm = values['before-confirm'], quality = values.quality, legacy = values['legacy-peer'];
 if (quality && (!['qhd', 'sharp'].includes(quality) || beforeConfirm)) throw new Error('--quality requires qhd or sharp and cannot combine with --before-confirm');
 if (legacy && (!quality || !['viewer', 'target'].includes(legacy))) throw new Error('--legacy-peer requires an HD quality and viewer or target');
@@ -103,7 +103,7 @@ const json = (res, code, value) => { res.writeHead(code, { 'Content-Type': 'appl
 try {
   web = createServer(async (req, res) => {
     try {
-      if (req.url?.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><canvas tabindex="0" style="width:100%;max-width:640px"></canvas><script type="module" src="/viewer.js"></script>'); return; }
+      if (req.url?.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><div style="position:relative;width:100%;max-width:640px"><canvas tabindex="0" style="width:100%;display:block"></canvas><video muted playsinline autoplay style="position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none;display:none"></video></div><script type="module" src="/viewer.js"></script>'); return; }
       if (req.url === '/viewer.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(scripts); return; }
       if (req.url === '/fixture') return json(res, 200, { join, url: hub.url.replace('http', 'ws') });
       if (req.url === '/identity') return json(res, 200, hub.auth.publicKey);
@@ -124,7 +124,7 @@ try {
         // cannot deliver the best-effort close request.
         if (beforeConfirm === 'timeout' && value.type === 'close') return json(res, 503, {});
         if (value.type === 'offer') {
-          const altered = value.sdp.replace(/(a=fingerprint:sha-256 )([A-Fa-f0-9])/, (_, label, digit) => label + (digit === 'A' ? 'B' : 'A'));
+          const altered = value.sdp.replace(/(a=fingerprint:sha-256 )([A-Fa-f0-9])/g, (_, label, digit) => label + (digit === 'A' ? 'B' : 'A'));
           tamperDenied = (await postHub({ ...value, sdp: altered }, viewer.token)).status;
         }
         const result = await postHub(value, viewer.token);
@@ -184,7 +184,7 @@ try {
     return (status = await hub.remoteScreen.status(remote.session)).desktop;
   }, 14_000);
   const display = status.desktop.displays[0];
-  const query = 'screenRtc=1' + (quality && legacy !== 'viewer' ? '&screenRtcHd=1' : '');
+  const query = 'screenRtc=1' + (quality && legacy !== 'viewer' ? '&screenRtcHd=1' : '') + (legacy !== 'viewer' ? '&screenRtcH264=1&screenRtcInput=1' : '');
   const opened = await fetch(hub.url + '/api/screens/sessions?' + query, { method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + viewer.token },
     body: JSON.stringify({ desktopId: status.desktop.desktopId, displayId: display.id, displayRevision: display.revision,
@@ -243,7 +243,7 @@ try {
   });
   const pageErrors = [];
   page.on('pageerror', error => { pageErrors.push(error.message); console.error('viewer', error.message); });
-  await page.goto(webUrl + '/?mode=' + (denyAllUdp ? 'all' : mode));
+  await page.goto(webUrl + '/?mode=' + (denyAllUdp ? 'all' : mode) + (directVideo ? '&directVideo=1' : ''));
   const sustain = async udp => {
     if (!duration) return undefined;
     const read = () => page.evaluate(useUdp => {
@@ -344,7 +344,7 @@ try {
         && window.screenSelectedStats?.bytesReceived > sample.peer.bytesReceived
         && window.fixturePixels().some((value, i) => value !== sample.pixels[i]), previous);
       hd = await page.evaluate(() => window.screenSelectedStats);
-      if (hd.frameWidth !== expectedWidth || hd.frameHeight !== expectedHeight || hd.codec !== 'video/VP8'
+      if (hd.frameWidth !== expectedWidth || hd.frameHeight !== expectedHeight || !['video/H264', 'video/VP8'].includes(hd.codec)
         || hd.ice !== 'succeeded' || hd.dtls !== 'connected' || hd.local.protocol !== 'udp' || hd.remote.protocol !== 'udp'
         || mode === 'relay' && (hd.local.candidateType !== 'relay' || hd.remote.candidateType !== 'relay')
         || udp.value.width !== expectedWidth || udp.value.height !== expectedHeight || (udp.firstTcpAt > udp.firstUdpAt) || !udp.firstTcpAt)

@@ -253,3 +253,423 @@ it("a viewer opened with a capacity takes that many frames before their receipts
   await vi.waitFor(() => expect(plain.viewer.state).toMatchObject({ state: "closed", reason: "screen_decoder_congested" }));
   plain.viewer.dispose();
 });
+
+it("paces DataChannel input at 8 ms / 10 ms while keeping TCP move + wheel within Hub rate budget over 3.5 s without closing", async () => {
+  const { SCREEN_RTC_INPUT_CHANNEL, SCREEN_RTC_SEQUENCE_START } = await import("../src/client-protocol/screen-rtc.js");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  try {
+    // Part 1: TCP lease — simultaneous high-rate move + wheel for 3.5 s stays well below
+    // legacy (120/s) and current (135/s) Hub rate limits, while stateful keys keep priority.
+    const { f: tcpF, viewer: tcpViewer } = await controllingViewer(() => true);
+    let hubRateBudget = 180;
+    let hubRateAt = performance.now();
+    let lastAckAt = performance.now();
+    let frameSeq = 2;
+    let postedCursor = tcpF.posted.length;
+    const drainToHubBudget = () => {
+      const now = performance.now();
+      // Simulate legacy 120/s (0.12/ms) Hub budget (stricter than current 135/s).
+      hubRateBudget = Math.min(180, hubRateBudget + Math.max(0, now - hubRateAt) * 0.12);
+      hubRateAt = now;
+      while (postedCursor < tcpF.posted.length) {
+        const msg = tcpF.posted[postedCursor++]!;
+        if (msg.type === "received" || msg.type === "ack") continue;
+        expect(hubRateBudget).toBeGreaterThanOrEqual(1);
+        hubRateBudget -= 1;
+      }
+    };
+    for (let t = 0; t < 3500; t += 2) {
+      if (t - lastAckAt >= 500) {
+        lastAckAt = t;
+        frameSeq++;
+        tcpF.deliver(ready(2, frameSeq));
+      }
+      tcpViewer.input({ kind: "move", x: (t % 1000) / 1000, y: 0.5 });
+      if (t % 10 === 0) tcpViewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 4 });
+      if (t === 1500) expect(tcpViewer.input({ kind: "key", code: "KeyA", down: true })).toBe(true);
+      if (t === 1520) expect(tcpViewer.input({ kind: "key", code: "KeyA", down: false })).toBe(true);
+      vi.advanceTimersByTime(2);
+      drainToHubBudget();
+    }
+    vi.advanceTimersByTime(50);
+    drainToHubBudget();
+    const tcpInputs = tcpF.posted.filter(m => m.type === "input");
+    const tcpKeys = tcpInputs.filter(m => (m.event as { kind?: string }).kind === "key");
+    const tcpMoves = tcpInputs.filter(m => (m.event as { kind?: string }).kind === "move");
+    const tcpWheels = tcpInputs.filter(m => (m.event as { kind?: string }).kind === "wheel");
+    expect(tcpViewer.state.controlling).toBe(true);
+    expect(tcpKeys.map(m => (m.event as { down?: boolean }).down)).toEqual([true, false]);
+    expect(tcpMoves.length).toBeGreaterThan(80);
+    expect(tcpWheels.length).toBeGreaterThan(80);
+    expect(tcpMoves.length + tcpWheels.length).toBeLessThan(260); // <= ~74/s combined over 3.5 s
+    tcpViewer.dispose();
+
+    // Part 2: DataChannel lease — 8 ms pointer cadence (~120 Hz) and 10 ms wheel coalescing.
+    const dcMessages: Record<string, unknown>[] = [];
+    const dc: {
+      label: string; readyState: string; bufferedAmount: number;
+      onopen?: () => void; onclose?: () => void; onerror?: () => void;
+      send: (text: string) => void; close: () => void;
+    } = {
+      label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
+      send: text => { dcMessages.push(JSON.parse(text)); },
+      close: () => { dc.readyState = "closed"; },
+    };
+    let rVfc!: VideoFrameRequestCallback;
+    const video = {
+      style: {}, srcObject: null, muted: false, playsInline: false, autoplay: false,
+      play: async () => {}, remove: () => {},
+      requestVideoFrameCallback: (cb: VideoFrameRequestCallback) => { rVfc = cb; return 1; },
+      cancelVideoFrameCallback: () => {},
+    } as unknown as HTMLVideoElement;
+    const validSdp = (dir: "recvonly" | "sendonly") => [
+      "v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", `a=${dir}`,
+      `a=fingerprint:sha-256 ${Array(32).fill("aa").join(":")}`,
+      "a=candidate:1 1 udp 1 127.0.0.1 5555 typ host",
+    ].join("\n");
+    class PacePeer {
+      iceGatheringState = "complete"; connectionState = "connected"; localDescription?: RTCSessionDescriptionInit;
+      addTransceiver = () => ({ setCodecPreferences: () => {} });
+      createDataChannel = () => dc;
+      createOffer = async () => ({ type: "offer", sdp: validSdp("recvonly") });
+      setLocalDescription = async (v: RTCSessionDescriptionInit) => { this.localDescription = v; };
+      setRemoteDescription = async () => {};
+      close = () => {};
+      getStats = async () => new Map<string, Record<string, unknown>>([
+        ["v", { type: "inbound-rtp", kind: "video", transportId: "t", codecId: "c", bytesReceived: 100, framesDropped: 0 }],
+        ["t", { dtlsState: "connected", selectedCandidatePairId: "p" }],
+        ["p", { localCandidateId: "l", remoteCandidateId: "r" }],
+        ["l", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+        ["r", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+        ["c", { mimeType: "video/H264" }],
+      ]);
+    }
+    vi.stubGlobal("RTCPeerConnection", PacePeer);
+    vi.stubGlobal("RTCRtpReceiver", { getCapabilities: () => ({ codecs: [{ mimeType: "video/H264", sdpFmtpLine: "packetization-mode=1;profile-level-id=640034" }] }) });
+    let decodeOut!: (frame: unknown) => void;
+    class TestDecoder { state = "unconfigured"; constructor(init: { output: (frame: unknown) => void }) { decodeOut = init.output; } configure() { this.state = "configured"; } decode() {} close() { this.state = "closed"; } }
+    vi.stubGlobal("VideoDecoder", TestDecoder);
+    const rafs: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: () => void) => { rafs.push(cb); return rafs.length; });
+
+    const nonce = "m".repeat(43);
+    const f = fakeTransport();
+    const surface = { width: 1280, height: 720, focus: vi.fn(), getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement;
+    const viewer = new RemoteScreenViewer({ ...join, rtc: true, rtcInput: true }, surface, () => {}, {
+      transport: f.transport, inputActive: () => true, videoElement: video,
+      rtcSignaling: {
+        request: async req => req.type === "prepare" ? { nonce, mode: req.mode } : req.type === "offer" ? { sdp: validSdp("sendonly"), signature: "A".repeat(86) + "==" } : { ok: true },
+        signOffer: async () => "A".repeat(86) + "==", verifyAnswer: () => true,
+      },
+    });
+    await viewer.open(network); f.attach(); f.deliver(viewing); f.deliver(stream(1));
+    f.deliver(frame(1, 1)); decodeOut({ timestamp: 1, close() {} }); rafs.splice(0).forEach(cb => cb());
+    await vi.advanceTimersByTimeAsync(250);
+    const nowWall = Date.now();
+    f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, rtpTimestamp: 100, captureMs: nowWall });
+    rVfc(performance.now(), { rtpTimestamp: 100, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 1, width: 1280, height: 720 });
+    dc.readyState = "open"; dc.onopen?.();
+    f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, expiresAt: nowWall + 2000 });
+    viewer.control();
+    f.deliver({ type: "state", session: { ...session, state: "viewing" }, serverTime: nowWall, streamGeneration: 2, controlPending: true });
+    f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 2, frameSequence: SCREEN_RTC_SEQUENCE_START + 1, rtpTimestamp: 200, captureMs: nowWall });
+    rVfc(performance.now(), { rtpTimestamp: 200, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 2, width: 1280, height: 720 });
+    f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 2, frameSequence: SCREEN_RTC_SEQUENCE_START + 1, expiresAt: nowWall + 2000 });
+    f.deliver({ type: "state", session: { ...session, state: "controlling" }, serverTime: nowWall, streamGeneration: 2, lease: { id: "d".repeat(43), expiresAt: nowWall + 6000, challenge: "c".repeat(43), challengeExpiresAt: nowWall + 3000 } });
+
+    const dcMoves = () => dcMessages.filter(m => (m.event as { kind?: string }).kind === "move");
+    const dcWheels = () => dcMessages.filter(m => (m.event as { kind?: string }).kind === "wheel");
+    for (let t = 0; t <= 100; t += 2) {
+      viewer.input({ kind: "move", x: t / 100, y: 0.5 });
+      vi.advanceTimersByTime(2);
+    }
+    vi.advanceTimersByTime(20);
+    expect(dcMoves().length).toBeGreaterThanOrEqual(11);
+    expect((dcMoves().at(-1)?.event as { x: number }).x).toBe(1);
+
+    viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 20 });
+    viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 30 });
+    expect(dcWheels()).toHaveLength(0);
+    vi.advanceTimersByTime(10);
+    expect(dcWheels()).toHaveLength(1);
+    expect((dcWheels()[0]?.event as { dy: number }).dy).toBe(50);
+    viewer.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("pins a DataChannel control lease to one ordered transport so high bufferedAmount never spills Shift up onto TCP or drops releases", async () => {
+  const { ScreenInput } = await import("../client/electron/screen-input.mjs");
+  const { SCREEN_RTC_INPUT_CHANNEL, SCREEN_RTC_SEQUENCE_START } = await import("../src/client-protocol/screen-rtc.js");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  try {
+    const dcMessages: Record<string, unknown>[] = [];
+    const dc: {
+      label: string; readyState: string; bufferedAmount: number;
+      onopen?: () => void; onclose?: () => void; onerror?: () => void;
+      send: (text: string) => void; close: () => void;
+    } = {
+      label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
+      send: text => { dcMessages.push(JSON.parse(text)); },
+      close: () => { dc.readyState = "closed"; },
+    };
+    let rVfc!: VideoFrameRequestCallback;
+    const video = {
+      style: {}, srcObject: null, muted: false, playsInline: false, autoplay: false,
+      play: async () => {}, remove: () => {},
+      requestVideoFrameCallback: (cb: VideoFrameRequestCallback) => { rVfc = cb; return 1; },
+      cancelVideoFrameCallback: () => {},
+    } as unknown as HTMLVideoElement;
+    const validSdp = (dir: "recvonly" | "sendonly") => [
+      "v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", `a=${dir}`,
+      `a=fingerprint:sha-256 ${Array(32).fill("aa").join(":")}`,
+      "a=candidate:1 1 udp 1 127.0.0.1 5555 typ host",
+    ].join("\n");
+    class FakePeer {
+      iceGatheringState = "complete"; connectionState = "connected"; localDescription?: RTCSessionDescriptionInit;
+      addTransceiver = () => ({ setCodecPreferences: () => {} });
+      createDataChannel = () => dc;
+      createOffer = async () => ({ type: "offer", sdp: validSdp("recvonly") });
+      setLocalDescription = async (v: RTCSessionDescriptionInit) => { this.localDescription = v; };
+      setRemoteDescription = async () => {};
+      close = () => {};
+      getStats = async () => new Map<string, Record<string, unknown>>([
+        ["v", { type: "inbound-rtp", kind: "video", transportId: "t", codecId: "c", bytesReceived: 100, framesDropped: 0 }],
+        ["t", { dtlsState: "connected", selectedCandidatePairId: "p" }],
+        ["p", { localCandidateId: "l", remoteCandidateId: "r" }],
+        ["l", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+        ["r", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+        ["c", { mimeType: "video/H264" }],
+      ]);
+    }
+    vi.stubGlobal("RTCPeerConnection", FakePeer);
+    vi.stubGlobal("RTCRtpReceiver", { getCapabilities: () => ({ codecs: [{ mimeType: "video/H264", sdpFmtpLine: "packetization-mode=1;profile-level-id=640034" }] }) });
+    let decodeOut!: (frame: unknown) => void;
+    class TestDecoder { state = "unconfigured"; constructor(init: { output: (frame: unknown) => void }) { decodeOut = init.output; } configure() { this.state = "configured"; } decode() {} close() { this.state = "closed"; } }
+    vi.stubGlobal("VideoDecoder", TestDecoder);
+    const rafs: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: () => void) => { rafs.push(cb); return rafs.length; });
+
+    const nonce = "n".repeat(43);
+    const f = fakeTransport();
+    const rtcJoin: ScreenJoin = { ...join, rtc: true, rtcInput: true };
+    const surface = { width: 1280, height: 720, focus: vi.fn(), getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement;
+    const viewer = new RemoteScreenViewer(rtcJoin, surface, () => {}, {
+      transport: f.transport,
+      inputActive: () => true,
+      videoElement: video,
+      rtcSignaling: {
+        request: async req => req.type === "prepare" ? { nonce, mode: req.mode } : req.type === "offer" ? { sdp: validSdp("sendonly"), signature: "A".repeat(86) + "==" } : { ok: true },
+        signOffer: async () => "A".repeat(86) + "==",
+        verifyAnswer: () => true,
+      },
+    });
+    await viewer.open(network); f.attach(); f.deliver(viewing); f.deliver(stream(1));
+    // Paint one TCP frame so RemoteScreenViewer triggers startRtc().
+    f.deliver(frame(1, 1));
+    decodeOut({ timestamp: 1, close() {} });
+    rafs.splice(0).forEach(cb => cb());
+    await vi.advanceTimersByTimeAsync(250);
+
+    // Paint initial UDP frame + open DataChannel.
+    const rtcFrameSeq = SCREEN_RTC_SEQUENCE_START;
+    const nowWall = Date.now();
+    f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 1, frameSequence: rtcFrameSeq, rtpTimestamp: 100, captureMs: nowWall });
+    rVfc(performance.now(), { rtpTimestamp: 100, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 1, width: 1280, height: 720 });
+    dc.readyState = "open";
+    dc.onopen?.();
+    f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 1, frameSequence: rtcFrameSeq, expiresAt: nowWall + 2000 });
+
+    // Walk real control handshake (viewer.control() -> pending state gen 2 -> gen 2 rtc-frame + frame-ready + lease) while DataChannel is open.
+    viewer.control();
+    f.deliver({ type: "state", session: { ...session, state: "viewing" }, serverTime: nowWall, streamGeneration: 2, controlPending: true });
+    const rtcFrameSeq2 = SCREEN_RTC_SEQUENCE_START + 1;
+    f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 2, frameSequence: rtcFrameSeq2, rtpTimestamp: 200, captureMs: nowWall });
+    rVfc(performance.now(), { rtpTimestamp: 200, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 2, width: 1280, height: 720 });
+    f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 2, frameSequence: rtcFrameSeq2, expiresAt: nowWall + 2000 });
+    const activeLease = { id: "l".repeat(43), expiresAt: nowWall + 6000, challenge: "h".repeat(43), challengeExpiresAt: nowWall + 3000 };
+    f.deliver({ type: "state", session: { ...session, state: "controlling" }, serverTime: nowWall, streamGeneration: 2, lease: activeLease });
+
+    // Real target ScreenInput verifies every delivered event in order.
+    const nativeKeys: Array<[number, boolean]> = [];
+    const targetInput = new ScreenInput({
+      native: { mouse() {}, scroll() {}, key: (code: number, down: boolean) => nativeKeys.push([code, down]), text() {}, location: () => ({ x: 0, y: 0 }), releaseAll: () => 0 },
+      geometry: { find: () => display },
+      frames: () => ({ captureMs: nowWall, receivedMono: 0, displayId: display.id, geometryRevision: display.revision }),
+      ready: () => null, wall: () => nowWall, monotonic: () => 0,
+    });
+    expect(targetInput.grant({ sessionId: session.id, generation: session.generation, leaseId: activeLease.id, expiresAt: activeLease.expiresAt, frameSequence: rtcFrameSeq2, streamGeneration: 2 })).toEqual({ ok: true });
+
+    // 1. ShiftLeft down over DC.
+    expect(viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
+    // 2. Buffer spikes above 64 KB: ephemeral move drops cleanly, but ShiftLeft up MUST stay on DC (never spill to TCP!).
+    dc.bufferedAmount = 100_000;
+    expect(viewer.input({ kind: "move", x: 0.5, y: 0.5 })).toBe(true);
+    expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(true);
+    // 3. Buffer drains; next key goes over the same ordered DC.
+    dc.bufferedAmount = 0;
+    expect(viewer.input({ kind: "key", code: "KeyA", down: true })).toBe(true);
+    expect(viewer.input({ kind: "key", code: "KeyA", down: false })).toBe(true);
+
+    // Zero input events ever split onto TCP!
+    expect(f.posted.filter(m => m.type === "input")).toHaveLength(0);
+    expect(dcMessages.map(m => (m.event as { code?: string; down?: boolean }).code + ":" + (m.event as { down?: boolean }).down)).toEqual([
+      "ShiftLeft:true", "ShiftLeft:false", "KeyA:true", "KeyA:false",
+    ]);
+    // Apply every DC event to real ScreenInput -> zero screen_input_replayed, exact 2 downs & 2 ups!
+    for (const msg of dcMessages) {
+      expect(targetInput.apply(msg)).toBeNull();
+    }
+    expect(nativeKeys.map(([, down]) => down)).toEqual([true, false, true, false]);
+
+    // 4. Closing DC mid-lease immediately emits TCP release to settle held keys before any TCP lease begins.
+    dc.readyState = "closed";
+    dc.onclose?.();
+    expect(f.posted.some(m => m.type === "release")).toBe(true);
+    expect(viewer.state.controlling).toBe(false);
+    viewer.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("retires a failed DataChannel on send() error or onerror even if readyState stays open so the next lease falls back to TCP", async () => {
+  const { ScreenInput } = await import("../client/electron/screen-input.mjs");
+  const { SCREEN_RTC_INPUT_CHANNEL, SCREEN_RTC_SEQUENCE_START } = await import("../src/client-protocol/screen-rtc.js");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  try {
+    for (const mode of ["send-throw", "onerror"] as const) {
+      let throwOnSend = false;
+      const dcMessages: Record<string, unknown>[] = [];
+      let closeCalls = 0;
+      const dc: {
+        label: string; readyState: string; bufferedAmount: number;
+        onopen?: () => void; onclose?: () => void; onerror?: () => void;
+        send: (text: string) => void; close: () => void;
+      } = {
+        label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
+        send: text => {
+          if (throwOnSend) throw new Error("OperationError");
+          dcMessages.push(JSON.parse(text));
+        },
+        // Deliberately leave readyState === "open" to reproduce browsers where a broken SCTP channel
+        // still reports readyState === "open" across the synchronous error boundary.
+        close: () => { closeCalls++; },
+      };
+      let rVfc!: VideoFrameRequestCallback;
+      const video = {
+        style: {}, srcObject: null, muted: false, playsInline: false, autoplay: false,
+        play: async () => {}, remove: () => {},
+        requestVideoFrameCallback: (cb: VideoFrameRequestCallback) => { rVfc = cb; return 1; },
+        cancelVideoFrameCallback: () => {},
+      } as unknown as HTMLVideoElement;
+      const validSdp = (dir: "recvonly" | "sendonly") => [
+        "v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", `a=${dir}`,
+        `a=fingerprint:sha-256 ${Array(32).fill("aa").join(":")}`,
+        "a=candidate:1 1 udp 1 127.0.0.1 5555 typ host",
+      ].join("\n");
+      class FaultyDcPeer {
+        iceGatheringState = "complete"; connectionState = "connected"; localDescription?: RTCSessionDescriptionInit;
+        addTransceiver = () => ({ setCodecPreferences: () => {} });
+        createDataChannel = () => dc;
+        createOffer = async () => ({ type: "offer", sdp: validSdp("recvonly") });
+        setLocalDescription = async (v: RTCSessionDescriptionInit) => { this.localDescription = v; };
+        setRemoteDescription = async () => {};
+        close = () => {};
+        getStats = async () => new Map<string, Record<string, unknown>>([
+          ["v", { type: "inbound-rtp", kind: "video", transportId: "t", codecId: "c", bytesReceived: 100, framesDropped: 0 }],
+          ["t", { dtlsState: "connected", selectedCandidatePairId: "p" }],
+          ["p", { localCandidateId: "l", remoteCandidateId: "r" }],
+          ["l", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+          ["r", { protocol: "udp", candidateType: "host", address: "127.0.0.1" }],
+          ["c", { mimeType: "video/H264" }],
+        ]);
+      }
+      vi.stubGlobal("RTCPeerConnection", FaultyDcPeer);
+      vi.stubGlobal("RTCRtpReceiver", { getCapabilities: () => ({ codecs: [{ mimeType: "video/H264", sdpFmtpLine: "packetization-mode=1;profile-level-id=640034" }] }) });
+      let decodeOut!: (frame: unknown) => void;
+      class TestDecoder { state = "unconfigured"; constructor(init: { output: (frame: unknown) => void }) { decodeOut = init.output; } configure() { this.state = "configured"; } decode() {} close() { this.state = "closed"; } }
+      vi.stubGlobal("VideoDecoder", TestDecoder);
+      const rafs: Array<() => void> = [];
+      vi.stubGlobal("requestAnimationFrame", (cb: () => void) => { rafs.push(cb); return rafs.length; });
+
+      const nonce = (mode === "send-throw" ? "e" : "f").repeat(43);
+      const f = fakeTransport();
+      const surface = { width: 1280, height: 720, focus: vi.fn(), getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement;
+      const viewer = new RemoteScreenViewer({ ...join, rtc: true, rtcInput: true }, surface, () => {}, {
+        transport: f.transport, inputActive: () => true, videoElement: video,
+        rtcSignaling: {
+          request: async req => req.type === "prepare" ? { nonce, mode: req.mode } : req.type === "offer" ? { sdp: validSdp("sendonly"), signature: "A".repeat(86) + "==" } : { ok: true },
+          signOffer: async () => "A".repeat(86) + "==", verifyAnswer: () => true,
+        },
+      });
+      await viewer.open(network); f.attach(); f.deliver(viewing); f.deliver(stream(1));
+      f.deliver(frame(1, 1)); decodeOut({ timestamp: 1, close() {} }); rafs.splice(0).forEach(cb => cb());
+      await vi.advanceTimersByTimeAsync(250);
+
+      const nowWall = Date.now();
+      f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, rtpTimestamp: 100, captureMs: nowWall });
+      rVfc(performance.now(), { rtpTimestamp: 100, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 1, width: 1280, height: 720 });
+      dc.readyState = "open"; dc.onopen?.();
+      f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, expiresAt: nowWall + 2000 });
+
+      // Lease 1 pinned to DataChannel.
+      viewer.control();
+      f.deliver({ type: "state", session: { ...session, state: "viewing" }, serverTime: nowWall, streamGeneration: 2, controlPending: true });
+      const seq2 = SCREEN_RTC_SEQUENCE_START + 1;
+      f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 2, frameSequence: seq2, rtpTimestamp: 200, captureMs: nowWall });
+      rVfc(performance.now(), { rtpTimestamp: 200, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 2, width: 1280, height: 720 });
+      f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 2, frameSequence: seq2, expiresAt: nowWall + 2000 });
+      const lease1 = { id: "1".repeat(43), expiresAt: nowWall + 6000, challenge: "a".repeat(43), challengeExpiresAt: nowWall + 3000 };
+      f.deliver({ type: "state", session: { ...session, state: "controlling" }, serverTime: nowWall, streamGeneration: 2, lease: lease1 });
+      expect(viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
+      expect(dcMessages).toHaveLength(1);
+
+      // Fault occurs while readyState still reports "open".
+      const releasesBefore = f.posted.filter(m => m.type === "release").length;
+      if (mode === "send-throw") {
+        throwOnSend = true;
+        expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(false);
+      } else {
+        dc.onerror?.();
+      }
+      // Lease 1 is settled with exactly one TCP release, and the faulty DC is closed/retired while UDP video stays active.
+      expect(f.posted.filter(m => m.type === "release").length - releasesBefore).toBe(1);
+      expect(closeCalls).toBe(1);
+      expect(viewer.state.controlling).toBe(false);
+      expect(viewer.state.rtcVideoActive).toBe(true);
+
+      // Re-acquire Lease 2 on the SAME active UDP video session: must pin to TCP, never the retired DC!
+      viewer.control();
+      f.deliver({ type: "state", session: { ...session, state: "viewing" }, serverTime: nowWall, streamGeneration: 3, controlPending: true });
+      const seq3 = SCREEN_RTC_SEQUENCE_START + 2;
+      f.deliver({ type: "rtc-frame", ...stamp, nonce, streamGeneration: 3, frameSequence: seq3, rtpTimestamp: 300, captureMs: nowWall });
+      rVfc(performance.now(), { rtpTimestamp: 300, presentationTime: 0, expectedDisplayTime: 0, mediaTime: 0, presentedFrames: 3, width: 1280, height: 720 });
+      f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 3, frameSequence: seq3, expiresAt: nowWall + 2000 });
+      const lease2 = { id: "2".repeat(43), expiresAt: nowWall + 6000, challenge: "b".repeat(43), challengeExpiresAt: nowWall + 3000 };
+      f.deliver({ type: "state", session: { ...session, state: "controlling" }, serverTime: nowWall, streamGeneration: 3, lease: lease2 });
+
+      const nativeKeys: Array<[number, boolean]> = [];
+      const targetInput = new ScreenInput({
+        native: { mouse() {}, scroll() {}, key: (code: number, down: boolean) => nativeKeys.push([code, down]), text() {}, location: () => ({ x: 0, y: 0 }), releaseAll: () => 0 },
+        geometry: { find: () => display },
+        frames: () => ({ captureMs: nowWall, receivedMono: 0, displayId: display.id, geometryRevision: display.revision }),
+        ready: () => null, wall: () => nowWall, monotonic: () => 0,
+      });
+      expect(targetInput.grant({ sessionId: session.id, generation: session.generation, leaseId: lease2.id, expiresAt: lease2.expiresAt, frameSequence: seq3, streamGeneration: 3 })).toEqual({ ok: true });
+
+      expect(viewer.input({ kind: "key", code: "KeyA", down: true })).toBe(true);
+      expect(viewer.input({ kind: "key", code: "KeyA", down: false })).toBe(true);
+      expect(viewer.state.controlling).toBe(true);
+      expect(dcMessages).toHaveLength(1); // Nothing sent on the retired DC.
+      const tcpInputs = f.posted.filter(m => m.type === "input");
+      expect(tcpInputs).toHaveLength(2);
+      for (const msg of tcpInputs) expect(targetInput.apply(msg)).toBeNull();
+      expect(nativeKeys.map(([, down]) => down)).toEqual([true, false]);
+      viewer.dispose();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

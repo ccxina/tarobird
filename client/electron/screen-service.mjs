@@ -3,9 +3,9 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import { SCREEN_CONTROL_ADAPTIVE_CAPABILITY, SCREEN_CONTROL_QHD_CAPABILITY, SCREEN_CONTROL_QUALITY_CAPABILITY, SCREEN_CONTROL_RATE_CAPABILITY, SCREEN_CONTROL_WINDOWS_CAPABILITY, SCREEN_MAX_CONTROL_BYTES, SCREEN_MAX_VIEWERS, SCREEN_SERVICE_ADAPTIVE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE, SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_QHD_FEATURE, SCREEN_SERVICE_QUALITY_FEATURE, screenDesktopSchema, screenServiceCommandSchema, screenServiceEventSchema } from '../../src/client-protocol/remote-screen.ts';
-import { SCREEN_RTC_CONTROL_CAPABILITY, SCREEN_RTC_FEATURE, SCREEN_RTC_HD_CONTROL_CAPABILITY, SCREEN_RTC_HD_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../src/client-protocol/screen-rtc.ts';
-import { SCREEN_LEGACY_FPS, screenQualityProfile } from '../../src/client-protocol/screen-quality.ts';
+import { SCREEN_CONTROL_ADAPTIVE_CAPABILITY, SCREEN_CONTROL_QHD_CAPABILITY, SCREEN_CONTROL_QUALITY_CAPABILITY, SCREEN_CONTROL_RATE_CAPABILITY, SCREEN_CONTROL_WINDOWS_CAPABILITY, SCREEN_MAX_CONTROL_BYTES, SCREEN_MAX_VIEWERS, SCREEN_SERVICE_ADAPTIVE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE, SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_QHD_FEATURE, SCREEN_SERVICE_QUALITY_FEATURE, screenDesktopSchema, screenInputSchema, screenServiceCommandSchema, screenServiceEventSchema } from '../../src/client-protocol/remote-screen.ts';
+import { SCREEN_RTC_CONTROL_CAPABILITY, SCREEN_RTC_FEATURE, SCREEN_RTC_H264_CONTROL_CAPABILITY, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_HD_CONTROL_CAPABILITY, SCREEN_RTC_HD_FEATURE, SCREEN_RTC_INPUT_CONTROL_CAPABILITY, SCREEN_RTC_INPUT_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../src/client-protocol/screen-rtc.ts';
+import { SCREEN_DEFAULT_QUALITY, SCREEN_LEGACY_FPS, screenQualityProfile } from '../../src/client-protocol/screen-quality.ts';
 import { ScreenGeometry, encodeSize } from './screen-geometry.mjs';
 import { HeldJournal, readHeldJournal } from './screen-held-journal.mjs';
 import { ScreenInput, SCREEN_FRAME_FRESH_MS } from './screen-input.mjs';
@@ -38,8 +38,8 @@ const PANES = { capture: 'Privacy_ScreenCapture', accessibility: 'Privacy_Access
  * session; the capture renderer is released after the last one ends. */
 export class ScreenService {
   #ws; #registered = false; #epoch; #timer; #retry; #retryAt; #retryDelay; #disposed = false; #started = false; #startFailed = false;
-  #connecting = false; #attempt = 0; #wsFailure; #hostRate = false;
-  #sessions = new Map(); #instancePort; #lastError; #clock; #takeover; #hostRelease = false; #lockedEvent = false; #readyCache; #leaseReady;
+  #connecting = false; #attempt = 0; #wsFailure; #hostRate = false; #hostRtcH264 = false;
+  #sessions = new Map(); #instancePort; #lastError; #clock; #takeover; #hostRelease = false; #lockedEvent = false; #readyCache; #leaseReady; #leaseInputChannel;
   // Windows only. `#journal`: the on-disk record of what remote control holds (screen-held-journal.mjs).
   // `#stale`: what a process that died during control left behind, until that is settled.
   #journal; #markerOnDisk = false; #stale; #retiring; #settling;
@@ -241,6 +241,7 @@ export class ScreenService {
       // Above the legacy frame rate, and a named byte budget, only with a Host that says it handles both.
       this.#hostRate = capabilities.includes(SCREEN_CONTROL_RATE_CAPABILITY);
       const rtc = capabilities.includes(SCREEN_RTC_CONTROL_CAPABILITY) && this.capture.rtc;
+      this.#hostRtcH264 = Boolean(rtc && capabilities.includes(SCREEN_RTC_H264_CONTROL_CAPABILITY));
       const features = capabilities.includes(SCREEN_CONTROL_QUALITY_CAPABILITY) ? [
         SCREEN_SERVICE_QUALITY_FEATURE,
         ...(capabilities.includes(SCREEN_CONTROL_QHD_CAPABILITY) ? [SCREEN_SERVICE_QHD_FEATURE] : []),
@@ -248,6 +249,8 @@ export class ScreenService {
         ...(capabilities.includes(SCREEN_CONTROL_ADAPTIVE_CAPABILITY) ? [SCREEN_SERVICE_ADAPTIVE_FEATURE] : []),
         ...(rtc ? [SCREEN_RTC_FEATURE] : []),
         ...(rtc && capabilities.includes(SCREEN_RTC_HD_CONTROL_CAPABILITY) ? [SCREEN_RTC_HD_FEATURE] : []),
+        ...(this.#hostRtcH264 ? [SCREEN_RTC_H264_FEATURE] : []),
+        ...(rtc && capabilities.includes(SCREEN_RTC_INPUT_CONTROL_CAPABILITY) ? [SCREEN_RTC_INPUT_FEATURE] : []),
       ] : undefined;
       try { this.#send(ws, { type: 'hello', ticket: ticket.ticket, desktop: this.#desktop(), ...(features ? { features } : {}) }); }
       catch { this.#wsFailure ??= 'screen_desktop_invalid'; ws.terminate(); }
@@ -357,6 +360,8 @@ export class ScreenService {
       case 'input': {
         // No input before this service has announced lease-ready (marker on disk).
         if (!record || c.desktopId !== this.desktopId || record.paused || c.leaseId !== this.#leaseReady) return;
+        if (this.#leaseInputChannel && this.#leaseInputChannel !== 'tcp') { this.log('screen_input_transport_mismatch'); return; }
+        this.#leaseInputChannel = 'tcp';
         if (this.#localTakeover()) return;
         const refused = this.input.apply(c);
         if (refused) this.log(`screen_input_refused:${refused}`);
@@ -403,7 +408,7 @@ export class ScreenService {
       const profile = screenQualityProfile(quality);
       this.capture.start({ sessionId: session.id, display, streamGeneration: record.streamGeneration, codecs, encode: encodeSize(display, profile),
         // The Host names a byte budget only when it is not the default; the encoder paces itself 15% below it.
-        fps: this.#hostRate ? profile.fps : Math.min(profile.fps, SCREEN_LEGACY_FPS), profile: { qpBase: profile.qpBase, qpMax: profile.qpMax, bitrate: profile.bitrate, h264Only: profile.h264Only,
+        fps: this.#hostRate ? profile.fps : Math.min(profile.fps, SCREEN_LEGACY_FPS), profile: { quality: quality ?? SCREEN_DEFAULT_QUALITY, qpBase: profile.qpBase, qpMax: profile.qpMax, bitrate: profile.bitrate, h264Only: profile.h264Only,
           ...(mediaBytesPerMs ? { bytesPerMs: Math.floor(mediaBytesPerMs * PACE_SHARE) } : {}) }, ...(flight ? { flight } : {}), ...(adaptiveResolution ? { adaptiveResolution: true } : {}) })
         .then(() => {
           if (this.#sessions.get(session.id) !== record || this.#disposed) { this.capture?.stop(session.id); return; }
@@ -442,7 +447,46 @@ export class ScreenService {
         record.ledger.set(message.frameSequence, { captureMs: message.captureMs, captureMono, streamGeneration: message.streamGeneration,
           geometryRevision: record.display.revision, displayId: record.display.id, confirmed: false });
         while (record.ledger.size > LEDGER) record.ledger.delete(record.ledger.keys().next().value);
-        this.#emit(parsed.data);
+        if (this.#hostRtcH264) {
+          this.#emit(parsed.data);
+        } else {
+          const { type, sessionId, nonce, streamGeneration, frameSequence, rtpTimestamp, captureMs } = parsed.data;
+          this.#emit({ type, sessionId, nonce, streamGeneration, frameSequence, rtpTimestamp, captureMs });
+        }
+        return;
+      }
+      case 'rtc-input': {
+        // Ephemeral input from the DTLS-authenticated WebRTC DataChannel.
+        // Enforces the exact same Hub-issued lease, leaseReady marker, single-transport
+        // per lease, local-takeover, freshness, geometry, and sequence invariants as TCP
+        // control input, plus a bounded rate cap that never drops key/button releases.
+        if (record.paused || !record.rtcNonce || record.rtcNonce !== message.nonce) return;
+        const parsed = screenInputSchema.safeParse(message.input);
+        if (!parsed.success) return;
+        const c = parsed.data;
+        if (!['move', 'wheel', 'button', 'key', 'text'].includes(c.event.kind)) return;
+        if (c.sessionId !== record.session.id || c.generation !== record.session.generation || c.desktopId !== this.desktopId || c.leaseId !== this.#leaseReady) return;
+        if (this.#leaseInputChannel && this.#leaseInputChannel !== 'dc') { this.log('screen_input_transport_mismatch'); return; }
+        this.#leaseInputChannel = 'dc';
+        const isRelease = (c.event.kind === 'key' || c.event.kind === 'button') && !c.event.down;
+        if (!isRelease) {
+          const nowMono = this.monotonic();
+          record.dcRateBudget = Math.min(300, (record.dcRateBudget ?? 300) + Math.max(0, nowMono - (record.dcRateAt ?? nowMono)) * 0.24);
+          record.dcRateAt = nowMono;
+          if (record.dcRateBudget < 1) { this.log('screen_rtc_input_rate_limited'); return; }
+          record.dcRateBudget--;
+        }
+        if (this.#localTakeover()) return;
+        const refused = this.input.apply(c);
+        if (refused) this.log(`screen_input_refused:${refused}`);
+        return;
+      }
+      case 'rtc-input-closed': {
+        // If a DataChannel-pinned control lease loses its DataChannel, immediately
+        // settle/release the lease so held keys and buttons are lifted cleanly.
+        if (record.rtcNonce === message.nonce && this.input.lease?.sessionId === record.session.id && this.#leaseInputChannel === 'dc') {
+          this.input.release('screen_lease_invalid');
+        }
         return;
       }
       case 'stream':
@@ -506,6 +550,7 @@ export class ScreenService {
       // Monitor health again after the marker await, immediately before ready.
       if (this.#localTakeover()) return;
       this.#leaseReady = c.leaseId;
+      this.#leaseInputChannel = undefined;
       this.#watchTakeover();
       this.#sharing();
       this.#emit({ type: 'lease-ready', sessionId: c.sessionId, leaseId: c.leaseId });
@@ -515,7 +560,7 @@ export class ScreenService {
   #released(lease, reason) {
     clearInterval(this.#takeover); this.#takeover = undefined;
     try { this.addon.screenMonitorStop(); } catch { /* already stopped */ }
-    if (this.#leaseReady === lease.leaseId) this.#leaseReady = undefined;
+    if (this.#leaseReady === lease.leaseId) { this.#leaseReady = undefined; this.#leaseInputChannel = undefined; }
     // Whether input can be posted again depends on how this release went.
     if (this.target === 'windows') { this.#readyCache = undefined; this.#heldSettled(); this.#settleLater(); }
     void this.#marker();

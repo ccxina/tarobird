@@ -20,22 +20,106 @@ export function screenRtcSelectedRoute(dtlsState?: string, local?: CandidateStat
   return "udp_direct" as const;
 }
 
-/** The current Electron H.264 RTP encoder does not expose each sample's
- * original presentation timestamp. Require VP8 for the capture proof.
- * Leave the browser's negotiated repair codecs available. */
+/** Rank WebRTC video codecs to prefer hardware-backed H.264 profiles first,
+ * keeping VP8 right behind as a universal fallback and preserving repair codecs.
+ *
+ * On macOS Electron 45.x, `packetization-mode=1` with High/Main/Baseline
+ * (`6400xx` / `4d00xx` / `4200xx`) engages hardware `VideoToolbox`
+ * (`powerEfficientEncoder: true`), whereas placing Constrained Baseline
+ * (`42e0xx`) ahead of them can route to software `OpenH264`. */
+function h264PreferenceRank(codec: RtcCodec): number {
+  const fmtp = (codec.sdpFmtpLine ?? "").toLowerCase();
+  const mode1 = fmtp.includes("packetization-mode=1");
+  const profile = /profile-level-id=([0-9a-f]{4})/.exec(fmtp)?.[1] ?? "";
+  if (mode1 && (profile === "6400" || profile === "4d00" || profile === "4200")) return 0;
+  if (mode1 && profile === "42e0") return 1;
+  if (mode1) return 2;
+  return 3;
+}
+
+const REPAIR_CODECS = new Set(["video/rtx", "video/red", "video/ulpfec", "video/flexfec-03"]);
+
 export function screenRtcCodecs(codecs: RtcCodec[] | undefined): RtcCodec[] {
-  const usable = codecs?.filter(value => ["video/vp8", "video/rtx", "video/red", "video/ulpfec", "video/flexfec-03"].includes(value.mimeType.toLowerCase())) ?? [];
-  return usable.some(value => value.mimeType.toLowerCase() === "video/vp8") ? usable : [];
+  if (!codecs?.length) return [];
+  const h264: RtcCodec[] = [];
+  const vp8: RtcCodec[] = [];
+  const repair: RtcCodec[] = [];
+  for (const codec of codecs) {
+    const mime = codec.mimeType.toLowerCase();
+    if (mime === "video/h264") h264.push(codec);
+    else if (mime === "video/vp8") vp8.push(codec);
+    else if (REPAIR_CODECS.has(mime)) repair.push(codec);
+  }
+  if (!h264.length && !vp8.length) return [];
+  h264.sort((a, b) => h264PreferenceRank(a) - h264PreferenceRank(b));
+  return [...h264, ...vp8, ...repair];
+}
+
+/** Locally augment an in-memory remote offer SDP on the sender (after Hub
+ * Ed25519 signature verification of the wire SDP) with route-aware initial/min/max
+ * bitrate hints so hardware H.264 encoders ramp to full FPS immediately instead
+ * of stalling on WebRTC's 300 kbps default start bitrate. Never modifies the
+ * wire SDP or its signature. */
+export function screenRtcApplyStartBitrate(
+  sdp: string,
+  budget: { startKbps: number; minKbps: number; maxKbps: number },
+): string {
+  const lines = sdp.split("\n");
+  const targetPts = new Set<string>();
+  for (const raw of lines) {
+    const line = raw.replace(/\r$/, "");
+    const match = /^a=rtpmap:(\d+)\s+(H264|VP8)\//i.exec(line);
+    if (match) targetPts.add(match[1]!);
+  }
+  if (!targetPts.size) return sdp;
+  const suffix = `x-google-start-bitrate=${Math.round(budget.startKbps)};x-google-min-bitrate=${Math.round(budget.minKbps)};x-google-max-bitrate=${Math.round(budget.maxKbps)}`;
+  const seenFmtp = new Set<string>();
+  const out: string[] = [];
+  for (const raw of lines) {
+    const cr = raw.endsWith("\r") ? "\r" : "";
+    const line = cr ? raw.slice(0, -1) : raw;
+    const fmtp = /^a=fmtp:(\d+)\s+(.+)$/.exec(line);
+    if (fmtp && targetPts.has(fmtp[1]!)) {
+      seenFmtp.add(fmtp[1]!);
+      const cleaned = fmtp[2]!
+        .split(";")
+        .map(part => part.trim())
+        .filter(part => part && !/^x-google-(start|min|max)-bitrate=/i.test(part));
+      cleaned.push(suffix);
+      out.push(`a=fmtp:${fmtp[1]} ${cleaned.join(";")}${cr}`);
+      continue;
+    }
+    out.push(raw);
+  }
+  // If a VP8 payload type had no existing a=fmtp line, insert one right after its a=rtpmap line.
+  const missing = [...targetPts].filter(pt => !seenFmtp.has(pt));
+  if (!missing.length) return out.join("\n");
+  const finalLines: string[] = [];
+  for (const raw of out) {
+    finalLines.push(raw);
+    const cr = raw.endsWith("\r") ? "\r" : "";
+    const line = cr ? raw.slice(0, -1) : raw;
+    const rtpmap = /^a=rtpmap:(\d+)\s+(H264|VP8)\//i.exec(line);
+    if (rtpmap && missing.includes(rtpmap[1]!)) {
+      finalLines.push(`a=fmtp:${rtpmap[1]} ${suffix}${cr}`);
+    }
+  }
+  return finalLines.join("\n");
 }
 
 export const SCREEN_RTC_HD_PROBE_MS = 1000;
 
-/** RTP has its own codec capability, independent of the TCP WebCodecs path.
- * A positive probe is provisional: require actual full-size decoded frames.
- * Retry one timeout. MediaCapabilities cannot cancel a native query, so
- * retire the timed-out result and stop waiting on session cancellation. */
-export async function screenRtcHdSupported(direction: "encoding" | "decoding", width: number, height: number, bitrate: number, framerate: number, signal: AbortSignal) {
-  const config = { type: "webrtc" as const, video: { contentType: "video/VP8", width, height, bitrate, framerate } };
+async function probeMediaCapability(
+  direction: "encoding" | "decoding",
+  contentType: string,
+  width: number,
+  height: number,
+  bitrate: number,
+  framerate: number,
+  signal: AbortSignal,
+): Promise<"supported" | "unsupported" | "timeout"> {
+  const config = { type: "webrtc" as const, video: { contentType, width, height, bitrate, framerate } };
+  let last: "supported" | "unsupported" | "timeout" = "unsupported";
   for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
     try {
       const capabilities = navigator.mediaCapabilities;
@@ -53,10 +137,24 @@ export async function screenRtcHdSupported(direction: "encoding" | "decoding", w
         void probe.then(info => finish(info?.supported === true), cancel);
         if (signal.aborted) cancel();
       });
-      if (result !== "timeout") return result && !signal.aborted;
-    } catch { return false; }
+      if (result === "timeout") { last = "timeout"; continue; }
+      return result && !signal.aborted ? "supported" : "unsupported";
+    } catch { return "unsupported"; }
   }
-  return false;
+  return signal.aborted ? "unsupported" : last;
+}
+
+/** RTP has its own codec capability, independent of the TCP WebCodecs path.
+ * Probe H.264 first (matching hardware-accelerated WebRTC H.264), falling back
+ * to VP8 only when H.264 is explicitly unsupported (never doubling a timeout). */
+export async function screenRtcHdSupported(direction: "encoding" | "decoding", width: number, height: number, bitrate: number, framerate: number, signal: AbortSignal) {
+  const h264ContentType = width * height > 1920 * 1080
+    ? "video/H264; profile-level-id=640033"
+    : "video/H264; profile-level-id=42001f";
+  const h264 = await probeMediaCapability(direction, h264ContentType, width, height, bitrate, framerate, signal);
+  if (h264 === "supported") return true;
+  if (h264 === "timeout" || signal.aborted) return false;
+  return (await probeMediaCapability(direction, "video/VP8", width, height, bitrate, Math.min(framerate, 30), signal)) === "supported";
 }
 
 export function screenRtcConfiguration(mode: ScreenRtcMode, ice?: ScreenRtcIce): RTCConfiguration {
@@ -65,14 +163,36 @@ export function screenRtcConfiguration(mode: ScreenRtcMode, ice?: ScreenRtcIce):
   return { iceTransportPolicy: "relay", iceServers: [{ urls: `turn:${ice.address}:${ice.port}?transport=udp`, username: ice.username, credential: ice.credential }] };
 }
 
+/** Gather ICE candidates for `mode` and stop early once a route-matching
+ * candidate arrives (with a brief settle window for sibling interfaces) instead
+ * of waiting up to 2.4 s for unrelated interfaces to time out. Preserves full
+ * signed-SDP candidate filtering and Ed25519 binding. */
 export async function screenRtcGather(peer: RTCPeerConnection, description: RTCSessionDescriptionInit, mode: ScreenRtcMode, signal: AbortSignal) {
   await peer.setLocalDescription(description);
   if (peer.iceGatheringState !== "complete") await new Promise<void>((resolve, reject) => {
-    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); peer.removeEventListener("icegatheringstatechange", changed); };
+    const maxWaitMs = mode === "lan" || mode === "tailscale" ? 900 : 1800;
+    const settleMs = mode === "relay" ? 80 : 120;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      clearTimeout(timer);
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      signal.removeEventListener("abort", abort);
+      peer.removeEventListener?.("icegatheringstatechange", changed);
+      peer.removeEventListener?.("icecandidate", onCandidate);
+    };
     const changed = () => { if (peer.iceGatheringState === "complete") { done(); resolve(); } };
+    const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+      if (!event.candidate) { done(); resolve(); return; }
+      const raw = event.candidate.candidate;
+      const line = raw.startsWith("a=candidate:") ? raw : `a=${raw}`;
+      if (settleTimer === undefined && screenRtcCandidateAllowed(line, mode)) {
+        settleTimer = setTimeout(() => { done(); resolve(); }, settleMs);
+      }
+    };
     const abort = () => { done(); reject(signal.reason); };
-    const timer = setTimeout(() => { done(); resolve(); }, 2400);
-    peer.addEventListener("icegatheringstatechange", changed);
+    const timer = setTimeout(() => { done(); resolve(); }, maxWaitMs);
+    peer.addEventListener?.("icegatheringstatechange", changed);
+    peer.addEventListener?.("icecandidate", onCandidate);
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
   });

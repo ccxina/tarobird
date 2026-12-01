@@ -16,8 +16,12 @@
 .screen-stage{position:relative;flex:1;min-height:80px;display:flex;flex-direction:column;overflow:hidden}
 .screen-viewport{flex:1;min-height:0;overflow:auto;background:#151515;position:relative;overscroll-behavior:contain}
 .screen-fit{container-type:size;display:flex;justify-content:center;align-items:center}
-.screen-fit canvas{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain}
-.screen-viewport canvas{display:block;touch-action:none;flex:none;outline-offset:-3px}
+.screen-surface{position:relative;display:block;flex:none}
+.screen-fit .screen-surface{max-width:100%;max-height:100%;width:auto;height:auto}
+.screen-fit canvas{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain}
+.screen-viewport canvas{display:block;width:100%;height:100%;touch-action:none;flex:none;outline-offset:-3px}
+.screen-rtc-video{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none;display:none}
+.screen-rtc-video-active{display:block}
 .screen-viewport canvas:focus-visible{outline:2px solid var(--accent)}.screen-stale{opacity:.55}
 /* Controlling a computer whose picture shows its own pointer: one pointer only. */
 .screen-viewport canvas.screen-pointer-hidden{cursor:none}
@@ -115,7 +119,8 @@
 .screen-mobile .screen-state{font-size:12px;padding:0 10px 7px}
 .screen-mobile .screen-stage{min-height:0;overflow:hidden}
 .screen-mobile .screen-viewport{min-height:0;overflow:hidden;touch-action:none;contain:layout paint}
-.screen-mobile .screen-viewport canvas{position:absolute;left:50%;top:50%;max-width:none;max-height:none;transform-origin:center}
+.screen-mobile .screen-viewport .screen-surface{position:absolute;left:50%;top:50%;max-width:none;max-height:none;transform-origin:center}
+.screen-mobile .screen-viewport canvas{width:100%;height:100%;max-width:none;max-height:none}
 .screen-mobile .screen-tools-popover{max-height:calc(var(--shell-height,100dvh) - 170px - var(--app-safe-top) - var(--app-safe-bottom));overscroll-behavior:contain}
 .screen-mobile .screen-display{gap:8px;flex-wrap:wrap}.screen-mobile .screen-display select{max-width:100%}
 .screen-mobile .screen-metrics-toggle{min-height:44px;flex-wrap:nowrap}

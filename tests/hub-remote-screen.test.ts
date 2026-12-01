@@ -1,13 +1,14 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID, sign } from "node:crypto";
+import { randomUUID, sign, createHash } from "node:crypto";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { HubServer } from "../src/hub/server.js";
 import { HubRemoteScreen, type ScreenControlSink } from "../src/hub/remote-screen.js";
-import { hashSecret } from "../src/hub/auth.js";
+import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import { deviceActionProofText } from "../src/client-protocol/device-actions.js";
 import { screenConfigureText, screenInputSchema, type ScreenConfigure, type ScreenDesktop, type ScreenJoin } from "../src/client-protocol/remote-screen.js";
+import { SCREEN_RTC_FEATURE, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_INPUT_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcOfferText, screenRtcSdpSchema } from "../src/client-protocol/screen-rtc.js";
 import { deviceFields, enrollTrusted, loginFor, testDevice } from "./helpers/pairing-invite.js";
 
 let root: string, hub: HubServer, screen: HubRemoteScreen, clock: number;
@@ -402,4 +403,81 @@ it("a control request refused for a picture past its freshness tells the viewer,
   liveFrame(epoch, j, 3, 2);
   screen.serviceLeaseReady(epoch, j.session.id, sink.messages.findLast(v => v.type === "lease").leaseId);
   expect(out.messages.findLast(v => v.type === "state")).toMatchObject({ session: { state: "controlling" }, lease: { id: expect.any(String) } });
+});
+
+it("gates DataChannel SDP on rtcInput, strips encoder telemetry for legacy viewers, and rejects mismatched dual DTLS fingerprints", async () => {
+  // Enable UDP boost policy so RTC signaling is permitted.
+  const status = await screen.status(local.session);
+  const cmd: ScreenConfigure = { operation: "screen.configure", expectedRevision: status.policy!.revision, enabled: true, udpBoost: true,
+    grants: [{ deviceId: viewer.deviceId, publicKey: viewer.publicKey, permission: "control" }], requestId: randomUUID() };
+  const stmt = await hub.auth.prepareDeviceAction({ operation: "screen-grant", target: hashSecret(screenConfigureText(cmd)) }, local.token, local.session);
+  await screen.configure(local.session, cmd, { nonce: stmt.nonce, signature: sign(null, Buffer.from(deviceActionProofText(stmt)), owner.privateKey).toString("base64") });
+
+  // Mismatched dual SHA-256 fingerprints in SDP must be rejected by schema.
+  const fp1 = Array(32).fill("aa").join(":");
+  const fp2 = Array(32).fill("bb").join(":");
+  expect(screenRtcSdpSchema.safeParse([
+    "v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=recvonly", `a=fingerprint:sha-256 ${fp1}`,
+    "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", `a=fingerprint:sha-256 ${fp2}`,
+  ].join("\n")).success).toBe(false);
+
+  const sink = channel(), { ticket } = screen.serviceTicket(desktop.desktopId);
+  let nextAnswerSdp: string | undefined;
+  const origSend = sink.send;
+  sink.send = (v: any) => {
+    origSend(v);
+    if (v?.type === "rtc-offer" && nextAnswerSdp) {
+      const answer = nextAnswerSdp;
+      nextAnswerSdp = undefined;
+      queueMicrotask(() => screen.rtcAnswer(epoch, v.sessionId, v.nonce, answer));
+    }
+    return true;
+  };
+  const { epoch } = screen.registerService(ticket, desktop, sink, [SCREEN_RTC_FEATURE, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_INPUT_FEATURE]);
+
+  const dcOfferSdp = [
+    "v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=recvonly", `a=fingerprint:sha-256 ${fp1}`,
+    "a=candidate:1 1 udp 1 127.0.0.1 9999 typ host",
+    "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", `a=fingerprint:sha-256 ${fp1}`,
+  ].join("\n");
+
+  // 1. Legacy viewer (rtc: true, no rtcH264 / rtcInput): DataChannel SDP is rejected and encoder telemetry is stripped.
+  const legacyJoin = await screen.open(remote.session, { desktopId: desktop.desktopId, displayId: "1", displayRevision: 1, requestId: randomUUID(), codecs: ["h264"] }, { rtc: true });
+  expect(legacyJoin.rtc).toBe(true);
+  expect(legacyJoin.rtcInput).toBeUndefined();
+  const legacyControl = channel();
+  await screen.attachViewer(legacyJoin.controlTicket, "control", legacyControl);
+  await screen.attachViewer(legacyJoin.mediaTicket, "media", channel());
+  const prep1 = await screen.rtcRequest(remote.session, { type: "prepare", sessionId: legacyJoin.session.id, generation: legacyJoin.session.generation, mode: "lan" }) as { nonce: string };
+  const proof1 = sign(null, deviceProof(viewer.deviceId, prep1.nonce, createHash("sha256").update(screenRtcOfferText({ sessionId: legacyJoin.session.id, generation: legacyJoin.session.generation, deviceId: viewer.deviceId, nonce: prep1.nonce, mode: "lan", sdp: dcOfferSdp })).digest("base64url")), viewer.privateKey).toString("base64");
+  await expect(screen.rtcRequest(remote.session, { type: "offer", sessionId: legacyJoin.session.id, generation: legacyJoin.session.generation, nonce: prep1.nonce, sdp: dcOfferSdp, signature: proof1 })).rejects.toThrow("screen_rtc_description_invalid");
+
+  // Even when a video-only offer succeeds, rtc-frame strips encoder/powerEfficient for legacy viewers.
+  const videoOnlyOffer = ["v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=recvonly", `a=fingerprint:sha-256 ${fp1}`, "a=candidate:1 1 udp 1 127.0.0.1 9999 typ host"].join("\n");
+  const videoOnlyAnswer = ["v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=sendonly", `a=fingerprint:sha-256 ${fp1}`, "a=candidate:1 1 udp 1 127.0.0.1 9998 typ host"].join("\n");
+  const proof1b = sign(null, deviceProof(viewer.deviceId, prep1.nonce, createHash("sha256").update(screenRtcOfferText({ sessionId: legacyJoin.session.id, generation: legacyJoin.session.generation, deviceId: viewer.deviceId, nonce: prep1.nonce, mode: "lan", sdp: videoOnlyOffer })).digest("base64url")), viewer.privateKey).toString("base64");
+  nextAnswerSdp = videoOnlyAnswer;
+  await screen.rtcRequest(remote.session, { type: "offer", sessionId: legacyJoin.session.id, generation: legacyJoin.session.generation, nonce: prep1.nonce, sdp: videoOnlyOffer, signature: proof1b });
+  screen.rtcFrame(epoch, { type: "rtc-frame", sessionId: legacyJoin.session.id, nonce: prep1.nonce, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, rtpTimestamp: 100, captureMs: clock, encoder: "VideoToolbox", powerEfficient: true });
+  const legacyForwarded = legacyControl.messages.findLast(m => m.type === "rtc-frame");
+  expect(legacyForwarded).toBeDefined();
+  expect("encoder" in legacyForwarded).toBe(false);
+  expect("powerEfficient" in legacyForwarded).toBe(false);
+  screen.closeSession(legacyJoin.session.id, "screen_session_ended");
+
+  // 2. Modern viewer (rtc + rtcH264 + rtcInput): DataChannel SDP is admitted and encoder telemetry is preserved.
+  const modernJoin = await screen.open(remote.session, { desktopId: desktop.desktopId, displayId: "1", displayRevision: 1, requestId: randomUUID(), codecs: ["h264"] }, { rtc: true, rtcH264: true, rtcInput: true });
+  expect(modernJoin.rtc).toBe(true);
+  expect(modernJoin.rtcInput).toBe(true);
+  const modernControl = channel();
+  await screen.attachViewer(modernJoin.controlTicket, "control", modernControl);
+  await screen.attachViewer(modernJoin.mediaTicket, "media", channel());
+  const prep2 = await screen.rtcRequest(remote.session, { type: "prepare", sessionId: modernJoin.session.id, generation: modernJoin.session.generation, mode: "lan" }) as { nonce: string };
+  const proof2 = sign(null, deviceProof(viewer.deviceId, prep2.nonce, createHash("sha256").update(screenRtcOfferText({ sessionId: modernJoin.session.id, generation: modernJoin.session.generation, deviceId: viewer.deviceId, nonce: prep2.nonce, mode: "lan", sdp: dcOfferSdp })).digest("base64url")), viewer.privateKey).toString("base64");
+  const dcAnswerSdp = ["v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=sendonly", `a=fingerprint:sha-256 ${fp1}`, "a=candidate:1 1 udp 1 127.0.0.1 9998 typ host", "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", `a=fingerprint:sha-256 ${fp1}`].join("\n");
+  nextAnswerSdp = dcAnswerSdp;
+  await expect(screen.rtcRequest(remote.session, { type: "offer", sessionId: modernJoin.session.id, generation: modernJoin.session.generation, nonce: prep2.nonce, sdp: dcOfferSdp, signature: proof2 })).resolves.toMatchObject({ sdp: dcAnswerSdp });
+  screen.rtcFrame(epoch, { type: "rtc-frame", sessionId: modernJoin.session.id, nonce: prep2.nonce, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, rtpTimestamp: 200, captureMs: clock, encoder: "VideoToolbox", powerEfficient: true });
+  const modernForwarded = modernControl.messages.findLast(m => m.type === "rtc-frame");
+  expect(modernForwarded).toMatchObject({ encoder: "VideoToolbox", powerEfficient: true });
 });

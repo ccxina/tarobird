@@ -86,15 +86,23 @@ function ScreenMetricsOverlay({ metrics, activeRoute, udpStatus, fallbackWidth, 
   const w = metrics?.width || fallbackWidth || 0;
   const h = metrics?.height || fallbackHeight || 0;
   const codec = metrics?.codec ? metrics.codec.toUpperCase() : "";
+  const impl = metrics?.encoderImplementation
+    ? (metrics.decoderImplementation ? `${metrics.encoderImplementation} / ${metrics.decoderImplementation}` : metrics.encoderImplementation)
+    : metrics?.decoderImplementation ?? "";
+  const codecLabel = codec ? (impl ? `${codec} (${impl})` : codec) : impl;
+  const inputLabel = metrics?.udpConnected && metrics?.inputTransport
+    ? (metrics.inputTransport === "udp_datachannel" ? "UDP DataChannel" : "TCP")
+    : "";
   const dropped = metrics?.droppedFrames ?? 0;
   const skipped = metrics?.skippedFrames ?? 0;
   const route = metrics?.route ?? activeRoute;
   return <div className="screen-metrics-overlay" role="region" aria-label={t("屏幕性能数据")}>
     <div className="screen-metrics-row"><span>{t("帧率")}</span><strong>{fps} fps</strong></div>
     <div className="screen-metrics-row"><span>{t("端到端延迟")}</span><strong>{latency !== null && latency !== undefined ? `${latency} ms${p95 !== null && p95 !== undefined ? ` (p95 ${p95})` : ""}` : "—"}</strong></div>
-    <div className="screen-metrics-row"><span>{t("码率与分辨率")}</span><strong>{bitrate}{w && h ? ` · ${w}×${h}` : ""}{codec ? ` · ${codec}` : ""}</strong></div>
+    <div className="screen-metrics-row"><span>{t("码率与分辨率")}</span><strong>{bitrate}{w && h ? ` · ${w}×${h}` : ""}{codecLabel ? ` · ${codecLabel}` : ""}</strong></div>
     <div className="screen-metrics-row"><span>{t("丢帧 / 跳帧")}</span><strong>{dropped} / {skipped}</strong></div>
     <div className="screen-metrics-row"><span>{t("当前链路")}</span><strong>{routeDisplayLabel(route)}</strong></div>
+    {inputLabel && <div className="screen-metrics-row"><span>{t("输入通道")}</span><strong>{inputLabel}</strong></div>}
     {udpStatus && <div className="screen-metrics-row"><span>UDP</span><strong>{udpStatus}</strong></div>}
   </div>;
 }
@@ -124,7 +132,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
   const knownTarget = useRef<{connection:HubConnection;platform:"macos"|"windows"}|undefined>(undefined);
   const tcpHint = useRef<{connection: HubConnection; url?: string; route?: ScreenRouteKind}>(undefined);
   const visibleNow=useRef(visible);visibleNow.current=visible;
-  const panel=useRef<HTMLElement>(null),canvas=useRef<HTMLCanvasElement>(null),keyboardButton=useRef<HTMLButtonElement>(null),tray=useRef<HTMLDivElement>(null),viewer=useRef<RemoteScreenViewer>(undefined),attempt=useRef(0);
+  const panel=useRef<HTMLElement>(null),canvas=useRef<HTMLCanvasElement>(null),video=useRef<HTMLVideoElement>(null),keyboardButton=useRef<HTMLButtonElement>(null),tray=useRef<HTMLDivElement>(null),viewer=useRef<RemoteScreenViewer>(undefined),attempt=useRef(0);
   const [status,setStatus]=useState<ScreenStatus>(),[display,setDisplay]=useState(""),[error,setError]=useState(""),[statusError,setStatusError]=useState(""),[notice,setNotice]=useState(""),[state,setState]=useState<ViewerState>({state:"closed",controlling:false,pending:false,fresh:false});
   const [wide,setWide]=useState(false),[scale,setScale]=useState("fit"),[text,setText]=useState(""),[showText,setShowText]=useState(false),[bounds,setBounds]=useState<{left:number;top:number;width:number;height:number}>();
   const viewport=useRef<HTMLDivElement>(null),touch=useRef<ScreenTouch>(undefined),touchFrame=useRef(0),holdTimer=useRef<ReturnType<typeof setTimeout>>(undefined),composing=useRef(false);
@@ -142,7 +150,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
     const owned=!!tray.current?.contains(document.activeElement);setShowText(false);
     if(owned&&activeNow.current&&document.hasFocus())(state.state!=="closed"?canvas.current:keyboardButton.current)?.focus({preventScroll:true});
   };
-  const clearPicture=()=>{clearTouch();if(canvas.current){canvas.current.width=1;canvas.current.height=1;}setText("");composing.current=false;setImeComposing(false);};
+  const clearPicture=()=>{clearTouch();if(canvas.current){canvas.current.width=1;canvas.current.height=1;}if(video.current){video.current.srcObject=null;}setText("");composing.current=false;setImeComposing(false);};
   // Background/lock ends a session exactly as before; on return the status line
   // says why (screen_background) until the next connect. Repeated lifecycle
   // events while away keep it; hiding the viewer starts fresh.
@@ -218,7 +226,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
       const route = connection.state.route;
       tcpHint.current = { connection, url: statusRoute, route: s.udpStatus?.tcpRoute ?? s.udpStatus?.route };
       const connectRoute = resolveScreenRoute(route?.name, route?.url === statusRoute ? tcpHint.current.route : undefined);
-      const metricsOpts = { routeHint: connectRoute, udpRequested: s.udpStatus?.enabled ?? false, serverTimeOffsetMs, rtcSignaling: result.rtcSignaling };
+      const metricsOpts = { routeHint: connectRoute, udpRequested: s.udpStatus?.enabled ?? false, serverTimeOffsetMs, rtcSignaling: result.rtcSignaling, videoElement: video.current ?? undefined };
       const next=new RemoteScreenViewer(result.join,canvas.current,value=>{if(n===attempt.current){if(mobile&&value.state==="closed")clearPicture();setState(value);}},mobile?{...metricsOpts,transport:mobileScreenViewerTransport,flight,inputActive:()=>activeNow.current&&document.hasFocus()&&document.visibilityState==="visible"&&!!panel.current?.contains(document.activeElement)}:{...metricsOpts,flight});viewer.current=next;
       next.visibility(visibleNow.current&&document.visibilityState==="visible");await next.open(result.network);
       if(n!==attempt.current){next.dispose();cleanupOnError=false;await retire();return;}next.visibility(visibleNow.current&&document.visibilityState==="visible");
@@ -353,7 +361,8 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
     {mobile&&showText&&<div ref={tray} className="screen-mobile-keyboard"><div className="screen-mobile-keys" aria-label={t("快捷键")}>{["Escape","Tab","Enter","Backspace","ArrowLeft","ArrowUp","ArrowDown","ArrowRight"].map(code=><button key={code} disabled={!state.controlling} onMouseDown={e=>e.preventDefault()} onClick={()=>shortcut([code])} aria-label={landscape&&code==="Enter"?"Enter":undefined}>{landscape&&code==="Enter"?<CornerDownLeft size={16} aria-hidden="true"/>:({Escape:"Esc",Backspace:"⌫",ArrowLeft:"←",ArrowUp:"↑",ArrowDown:"↓",ArrowRight:"→"} as Record<string,string>)[code]??code}</button>)}{screenShortcuts(target).map(item=><button key={item.id} disabled={!state.controlling} onMouseDown={e=>e.preventDefault()} onClick={()=>shortcut(item.codes)}>{item.label[locale] ?? item.label.en}</button>)}</div><div className="screen-text" onPointerDownCapture={e=>{if(e.target instanceof HTMLButtonElement&&e.target.disabled)e.preventDefault();}}><textarea aria-label={t("发送到远端的文本")} maxLength={2048} value={text} onCompositionStart={()=>{composing.current=true;setImeComposing(true);}} onCompositionEnd={()=>{composing.current=false;setImeComposing(false);}} onChange={e=>setText(e.target.value)} placeholder={t("在这里输入或粘贴中文文本，不会同步剪贴板。")}/><button disabled={imeComposing||!state.controlling||!screenInputEventSchema.safeParse({kind:"text",text}).success} onMouseDown={e=>e.preventDefault()} onClick={()=>{if(composing.current)return;if(viewer.current?.input({kind:"text",text}))setText("");}} aria-label={landscape?t("发送到远端"):undefined}>{landscape?rail.send:t("发送到远端")}</button><small>{imeComposing?t("请先在键盘上确认候选词，再发送。"):t("仅在开始控制后，点击发送才会提交文本。")}</small></div></div>}
     <div className="screen-stage">
     <div ref={viewport} className={`screen-viewport${!mobile&&scale==="fit"?" screen-fit":""}`} onPointerDown={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();canvas.current?.focus({preventScroll:true});e.currentTarget.setPointerCapture(e.pointerId);touch.current?.down(e.pointerId,touchPoint(e),performance.now());clearTimeout(holdTimer.current);holdTimer.current=setTimeout(()=>touch.current?.hold(performance.now()),SCREEN_TOUCH_HOLD_MS);}} onPointerMove={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();touch.current?.move(e.pointerId,touchPoint(e));if(!touchFrame.current)touchFrame.current=requestAnimationFrame(()=>{touchFrame.current=0;touch.current?.flush();});}} onPointerUp={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();clearTimeout(holdTimer.current);touch.current?.up(e.pointerId);if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}} onPointerCancel={()=>{if(mobile)clearTouch();}} onLostPointerCapture={e=>{if(mobile&&touch.current?.hasPointer(e.pointerId))clearTouch();}}>
-      <canvas ref={canvas} tabIndex={0} aria-label={t("{0}的远程屏幕",hostName)} className={[state.fresh?"":"screen-stale",hideLocalPointer?"screen-pointer-hidden":""].filter(Boolean).join(" ")} style={mobile?{width:fitSize.width,height:fitSize.height,transform:`translate(-50%,-50%) translate(${transform.x}px,${transform.y}px) scale(${transform.zoom})`}:scale==="fit"?{aspectRatio:state.width&&state.height?`${state.width}/${state.height}`:undefined,width:`min(100cqw, calc(100cqh * ${state.width&&state.height?state.width/state.height:16/9}))`}:{width:(state.width??640)*Number(scale),height:(state.height??360)*Number(scale)}}
+      <div className="screen-surface" style={mobile?{width:fitSize.width,height:fitSize.height,transform:`translate(-50%,-50%) translate(${transform.x}px,${transform.y}px) scale(${transform.zoom})`}:scale==="fit"?(state.width&&state.height?{aspectRatio:`${state.width}/${state.height}`,width:`min(100cqw, calc(100cqh * ${state.width/state.height}))`}:undefined):{width:(state.width??640)*Number(scale),height:(state.height??360)*Number(scale)}}>
+      <canvas ref={canvas} tabIndex={0} aria-label={t("{0}的远程屏幕",hostName)} className={[state.fresh?"":"screen-stale",hideLocalPointer?"screen-pointer-hidden":""].filter(Boolean).join(" ")}
         onBlur={e=>{if(!mobile||!panel.current?.contains(e.relatedTarget as Node|null))viewer.current?.release();}} onContextMenu={e=>{if(state.controlling||mobile)e.preventDefault();}}
         onPointerDown={e=>{if(mobile&&e.pointerType!=="mouse"||!state.controlling)return;e.preventDefault();e.currentTarget.focus();e.currentTarget.setPointerCapture(e.pointerId);if(e.button>=0&&e.button<=2){const at=performance.now(),last=lastClick.current;const count=last&&last.button===e.button&&at-last.at<=450&&Math.hypot(e.clientX-last.x,e.clientY-last.y)<=4&&last.count<3?(last.count+1) as 2|3:1;lastClick.current={button:e.button,x:e.clientX,y:e.clientY,at,count};viewer.current?.input({kind:"button",...point(e),button:e.button as 0|1|2,down:true,clicks:count});}}}
         onPointerUp={e=>{if(mobile&&e.pointerType!=="mouse"||!state.controlling)return;e.preventDefault();if(e.button<=2)viewer.current?.input({kind:"button",...point(e),button:e.button as 0|1|2,down:false,clicks:lastClick.current?.button===e.button?lastClick.current.count:1});if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}
@@ -361,6 +370,8 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
         onKeyDown={e=>{if(!state.controlling)return;if(e.code==="Escape"&&e.ctrlKey&&e.altKey&&e.shiftKey){e.preventDefault();viewer.current?.release();return;}if(e.nativeEvent.isComposing||!screenKeyCodeSchema.safeParse(e.code).success)return;e.preventDefault();viewer.current?.input({kind:"key",code:screenControllerCode(e.code,controller,modifierMode,target),down:true});}}
         onKeyUp={e=>{if(!state.controlling||e.nativeEvent.isComposing||!screenKeyCodeSchema.safeParse(e.code).success)return;e.preventDefault();viewer.current?.input({kind:"key",code:screenControllerCode(e.code,controller,modifierMode,target),down:false});}}
       />
+      <video ref={video} muted playsInline autoPlay aria-hidden="true" tabIndex={-1} className={["screen-rtc-video",state.rtcVideoActive?"screen-rtc-video-active":"",state.fresh?"":"screen-stale"].filter(Boolean).join(" ")}/>
+      </div>
     </div>
     {showMetrics&&<ScreenMetricsOverlay metrics={state.metrics} activeRoute={activeRoute} udpStatus={udpRequested && state.state !== "closed" && !udpConnected ? udpSessionStatus : undefined} fallbackWidth={state.width} fallbackHeight={state.height}/>}
     </div>

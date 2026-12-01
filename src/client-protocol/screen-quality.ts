@@ -101,6 +101,31 @@ export function screenH264EncoderCodec(width: number, height: number, fps: numbe
 export function isScreenQuality(value: unknown): value is ScreenQuality {
   return typeof value === "string" && (SCREEN_QUALITIES as readonly string[]).includes(value);
 }
+/** Route-aware WebRTC bitrate budget for a quality profile and ICE route mode.
+ * Direct paths (LAN / Tailscale / P2P) get higher ceilings than VPS relay so
+ * hardware H.264 keeps crisp text and 60 fps motion without stalling BWE. */
+export type ScreenRtcBitrateBudget = {
+  maxBitrate: number;
+  startKbps: number;
+  minKbps: number;
+  maxKbps: number;
+};
+const RTC_BITRATE_DIRECT: Readonly<Record<ScreenQuality, Readonly<ScreenRtcBitrateBudget>>> = Object.freeze({
+  smooth: Object.freeze({ maxBitrate: 4_000_000, startKbps: 2000, minKbps: 500, maxKbps: 4000 }),
+  balanced: Object.freeze({ maxBitrate: 10_000_000, startKbps: 4000, minKbps: 1000, maxKbps: 10_000 }),
+  qhd: Object.freeze({ maxBitrate: 16_000_000, startKbps: 6000, minKbps: 1500, maxKbps: 16_000 }),
+  sharp: Object.freeze({ maxBitrate: 20_000_000, startKbps: 8000, minKbps: 2000, maxKbps: 20_000 }),
+});
+const RTC_BITRATE_RELAY: Readonly<Record<ScreenQuality, Readonly<ScreenRtcBitrateBudget>>> = Object.freeze({
+  smooth: Object.freeze({ maxBitrate: 3_000_000, startKbps: 1500, minKbps: 400, maxKbps: 3000 }),
+  balanced: Object.freeze({ maxBitrate: 6_000_000, startKbps: 2500, minKbps: 800, maxKbps: 6000 }),
+  qhd: Object.freeze({ maxBitrate: 8_000_000, startKbps: 4000, minKbps: 1000, maxKbps: 8000 }),
+  sharp: Object.freeze({ maxBitrate: 9_000_000, startKbps: 4500, minKbps: 1200, maxKbps: 9000 }),
+});
+export function screenRtcBitrateBudget(quality: ScreenQuality | undefined, mode: "lan" | "tailscale" | "p2p" | "relay"): Readonly<ScreenRtcBitrateBudget> {
+  const key = quality && isScreenQuality(quality) ? quality : SCREEN_DEFAULT_QUALITY;
+  return mode === "relay" ? RTC_BITRATE_RELAY[key] : RTC_BITRATE_DIRECT[key];
+}
 /** The profile for `quality`; an omitted quality is the legacy default. */
 export function screenQualityProfile(quality: ScreenQuality | undefined): Readonly<ScreenQualityProfile> {
   if (quality === undefined) return SCREEN_QUALITY_PROFILES[SCREEN_DEFAULT_QUALITY];

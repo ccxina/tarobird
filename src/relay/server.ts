@@ -73,7 +73,16 @@ export class RelayServer {
       if (options.screenUdp) {
         const { port } = relay.tunnelServer.address() as { port: number };
         try {
-          relay.screenUdp = await ScreenUdpRelay.listen(options.tunnelHost ?? "0.0.0.0", port, options.screenUdp.address, () => options.onWarning?.("screen_udp_socket_failed"));
+          const maxHostBytesPerMs = options.screenUdp.maxHostBitrateMbps !== undefined
+            ? Math.round((options.screenUdp.maxHostBitrateMbps * 1_000_000) / 8000)
+            : undefined;
+          relay.screenUdp = await ScreenUdpRelay.listen(
+            options.tunnelHost ?? "0.0.0.0",
+            port,
+            options.screenUdp.address,
+            () => options.onWarning?.("screen_udp_socket_failed"),
+            maxHostBytesPerMs !== undefined ? { maxHostBytesPerMs } : undefined,
+          );
         } catch { options.onWarning?.("screen_udp_listen_failed"); }
       }
       for (const host of relay.hosts) await relay.listen(host.server, host.port, options.publicHost ?? "0.0.0.0");

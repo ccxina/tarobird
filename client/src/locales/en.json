@@ -5086,6 +5086,7 @@
   "码率与分辨率": "Bitrate & resolution",
   "丢帧 / 跳帧": "Dropped / skipped",
   "当前链路": "Active route",
+  "输入通道": "Input channel",
   "UDP · 局域网直连": "UDP · LAN direct",
   "UDP · Tailscale 直连": "UDP · Tailscale direct",
   "UDP · P2P 直连": "UDP · P2P direct",
