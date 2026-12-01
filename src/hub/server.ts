@@ -250,7 +250,7 @@ export class HubServer {
   private closing?: Promise<void>;
   private readonly httpTasks = new Set<Promise<unknown>>();
   private readonly confirmedGatewayTimeouts = new WeakSet<Error>();
-  private readonly pendingGlobalReconcileProbes = new Map<string, Promise<void>>();
+  private readonly pendingGlobalReconcileProbes = new Map<string, Promise<boolean>>();
   private readonly connections = new Set<Socket>();
   private botManager?: BotManager;
   private hostDrainControl: Promise<void> = Promise.resolve();
@@ -1619,12 +1619,16 @@ export class HubServer {
       await Promise.all([...set]);
     }
   }
-  private runBotSettingsOperation(botId: string, fn: () => Promise<void>, barrier = false): Promise<void> {
+  private runBotSettingsOperation(botId: string, fn: () => Promise<void>, barrier = false, requireReconciled = false): Promise<void> {
     const prev = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined);
     let tracked!: Promise<void>;
     const body = prev.then(async () => {
       if (barrier) await this.waitForActiveBotDispatches(botId);
-      await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined);
+      const reconciled = await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => false);
+      if (requireReconciled && !reconciled) {
+        const ready = this.bots.get(botId)?.ready === true;
+        throw new HubError(ready ? "bot_timeout" : "bot_offline", ready ? 504 : 503);
+      }
       await fn();
     });
     tracked = body.finally(() => {
@@ -1639,7 +1643,9 @@ export class HubServer {
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
       const releaseDispatch = await this.acquireBotDispatch(id);
       try {
-      await this.reconcilePendingGlobalOverrides(id, { probeIfUnchanged: true }).catch(() => undefined);
+      // Hold queued turns until any pending global override clear settles authoritatively (#343).
+      const reconciled = await this.reconcilePendingGlobalOverrides(id, { probeIfUnchanged: true }).catch(() => false);
+      if (!reconciled) return;
       if (this.stopping || this.hostDrainStatus().draining) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store);
@@ -1752,7 +1758,7 @@ export class HubServer {
    * Retains the marker on transient SQLite failures and NEVER retires an unchanged marker
    * based solely on cached/hello/ping status — only after an authoritative config-mutex
    * `model.get` / `effort.get` probe confirms `priorRevision` is unchanged! */
-  private async reconcilePendingGlobalOverrides(botId: string, options?: { probeIfUnchanged?: boolean }): Promise<void> {
+  private async reconcilePendingGlobalOverrides(botId: string, options?: { probeIfUnchanged?: boolean }): Promise<boolean> {
     if (options?.probeIfUnchanged) {
       const inflight = this.pendingGlobalReconcileProbes.get(botId);
       if (inflight) return inflight;
@@ -1764,18 +1770,18 @@ export class HubServer {
     }
     return this.reconcilePendingGlobalOverridesInner(botId, false);
   }
-  private async reconcilePendingGlobalOverridesInner(botId: string, probeIfUnchanged: boolean): Promise<void> {
+  private async reconcilePendingGlobalOverridesInner(botId: string, probeIfUnchanged: boolean): Promise<boolean> {
     const markerRows = await this.store.db.serial(() =>
       this.store.db.all<{ key: string; value: string }>(
         "SELECT key,value FROM meta WHERE key IN (?,?)",
         [`pending-global-clear:${botId}:model`, `pending-global-clear:${botId}:effort`],
       ),
     );
-    if (!markerRows.length) return;
+    if (!markerRows.length) return true;
     const bot = await this.store.db.serial(() =>
       this.store.db.get<{ engine: string; model: string; effort: string }>("SELECT engine,model,effort FROM bots WHERE id=? AND deleted_at IS NULL", [botId]),
     );
-    if (!bot) return;
+    if (!bot) return true;
     let scheduleBackgroundProbe = false;
     for (const field of ["model", "effort"] as const) {
       const key = `pending-global-clear:${botId}:${field}`;
@@ -1879,6 +1885,15 @@ export class HubServer {
     if (scheduleBackgroundProbe && this.bots.get(botId)?.ready) {
       this.trackTask(this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined));
     }
+    const remaining = await this.store.db.serial(() =>
+      this.store.db.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM meta WHERE key IN (?,?)",
+        [`pending-global-clear:${botId}:model`, `pending-global-clear:${botId}:effort`],
+      ),
+    );
+    const settled = (remaining?.n ?? 0) === 0;
+    if (settled) this.scheduleDispatch(botId);
+    return settled;
   }
   private instanceSocket(ws: WebSocket): void {
     let botId: string | undefined; let tail = Promise.resolve(); const reader = nodeFrameReader();
@@ -2110,7 +2125,8 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
-      await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined);
+      const reconciled = await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => false);
+      if (!reconciled) return null;
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
       const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
@@ -3498,7 +3514,7 @@ export class HubServer {
           await this.store.botStatus(botId, { engine, model: value, effort }); await this.broadcastBotStatus(botId);
           if (req.method === "PUT") await this.store.audit("bot.model_updated", session.deviceId, { botId, model: value, effort });
           await reply(200, result.settings);
-        }, req.method === "PUT");
+        }, req.method === "PUT", req.method === "PUT");
         return;
       }
       const effort = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/effort$/);
@@ -3517,7 +3533,7 @@ export class HubServer {
           await this.broadcastBotStatus(botId);
           if (req.method === "PUT") await this.store.audit("bot.effort_updated", session.deviceId, { botId, effort: value });
           await reply(200, result.settings);
-        }, req.method === "PUT");
+        }, req.method === "PUT", req.method === "PUT");
         return;
       }
       const conversationModel = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/model$/);
@@ -3676,7 +3692,7 @@ export class HubServer {
           await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
           await this.store.audit("conversation.model_updated", session.deviceId, { conversationId, botId, model: input.model });
           await reply(200, { conversation: updated, scope: "conversation" });
-        }, scope === "global");
+        }, scope === "global", true);
         return;
       }
       const conversationEffort = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/effort$/);
@@ -3828,7 +3844,7 @@ export class HubServer {
           await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
           await this.store.audit("conversation.effort_updated", session.deviceId, { conversationId, botId, effort: input.effort });
           await reply(200, { conversation: updated, scope: "conversation" });
-        }, scope === "global");
+        }, scope === "global", true);
         return;
       }
       if (route === "/api/agent-buses" && (req.method === "GET" || req.method === "POST")) {

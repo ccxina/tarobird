@@ -156,6 +156,7 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
       ["bot_r11", "Bot R11", hashSecret(secret)],
     );
+    const receivedTurns: Array<{ text: string; committedModel?: string; overrideModel?: string; overrideEffort?: string }> = [];
     const gw = await attachGateway({
       stateDir: botDir,
       url: hub.instanceUrl.replace("http", "ws") + "/instance",
@@ -165,7 +166,18 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       model: "gpt-6.1-sol",
       effort: "medium",
       runtime: createCoreServiceRuntime(),
-      bridge: { handleAuthorizedMessage: async () => ({ text: "ok" }) },
+      bridge: {
+        handleAuthorizedMessage: async (msg, opts) => {
+          const cfg = opts?.committedConfig ?? JSON.parse(await readFile(configPath, "utf8"));
+          receivedTurns.push({
+            text: msg.text,
+            committedModel: cfg.model,
+            overrideModel: msg.engineOverride?.model,
+            overrideEffort: msg.engineOverride?.effort,
+          });
+          return { text: "ok" };
+        },
+      },
     });
 
     // Pair an owner device token via local controller path
@@ -440,5 +452,73 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       expect(m).toBeUndefined();
     }, { timeout: 8_000 });
     (hub as any).callBot = origCallBot;
-  }, 45_000);
+
+    // --- Case 6 (#343 R13): While pending-global-clear authoritative probe times out during slow rename:
+    //     (a) direct-chat pull (queue.take) AND group-chat push (dispatchBot) MUST hold messages in queue
+    //         (NEVER constructing stale Luna frames!),
+    //     (b) subsequent settings PUT MUST fail closed with 504 (NEVER mutating over unresolved marker),
+    //     (c) once rename finishes (Astra), Hub clears Luna (preserving low) and auto-dispatches both held
+    //         turns with committedModel=gpt-6-astra, overrideModel=undefined, overrideEffort=low! ---
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r11_peer", "Bot R11 Peer", hashSecret(randomBytes(16).toString("hex"))],
+    );
+    const groupConv = await hub.store.createConversation("owner", ["bot_r11", "bot_r11_peer"], "Group R13", "r13-group", { type: "group" });
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${groupConv.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" })).status).toBe(200);
+
+    let r13ShortTimeout = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        r13ShortTimeout = true;
+        return origCallBot(id, method, params, 350);
+      }
+      if (id === "bot_r11" && method === "model.get" && r13ShortTimeout) {
+        return origCallBot(id, method, params, 350);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+    let enteredRename7!: () => void;
+    const rename7Entered = new Promise<void>((r) => { enteredRename7 = r; });
+    let releaseRename7!: () => void;
+    const rename7Gate = new Promise<void>((r) => { releaseRename7 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename7();
+      await rename7Gate;
+    };
+
+    const r13Global = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-astra", scope: "global" });
+    await rename7Entered;
+    expect((await r13Global).status).toBe(504);
+
+    // Enqueue BOTH a direct-chat turn (pull path) AND a group-chat turn (push path) while rename is paused!
+    receivedTurns.length = 0;
+    await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "r13_direct_held", text: "direct held while reconciling", attachments: [] });
+    await hub.store.sendMessage("owner", { conversationId: groupConv.id, clientMsgId: "r13_group_held", text: "@Bot R11 group held while reconciling", mentions: ["bot_r11"], attachments: [] });
+    await (hub as any).dispatchPending("bot_r11");
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Neither direct-chat pull nor group-chat push may dispatch a stale Luna frame while marker is unresolved!
+    expect(receivedTurns).toEqual([]);
+
+    // Subsequent settings PUT while authoritative probe times out MUST fail closed with 504!
+    const blockedConvEdit = await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6.1-sol", scope: "conversation" });
+    expect(blockedConvEdit.status).toBe(504);
+    expect((await hub.store.conversation("owner", convB.id)).modelOverrides).toEqual({ bot_r11: "gpt-6-luna" });
+
+    // Restore normal timeout and release rename -> Astra commits, Hub clears Luna (keeps low), and dispatches both held turns cleanly!
+    r13ShortTimeout = false;
+    (hub as any).callBot = origCallBot;
+    releaseRename7();
+
+    await vi.waitFor(async () => {
+      expect(receivedTurns).toHaveLength(2);
+    }, { timeout: 10_000 });
+    const directTurn = receivedTurns.find((t) => t.text.includes("direct held"));
+    const groupTurn = receivedTurns.find((t) => t.text.includes("group held"));
+    expect(directTurn).toMatchObject({ committedModel: "gpt-6-astra", overrideModel: undefined, overrideEffort: "low" });
+    expect(groupTurn).toMatchObject({ committedModel: "gpt-6-astra", overrideModel: undefined, overrideEffort: "low" });
+  }, 60_000);
 });
