@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { screenAdaptiveResolutionLadder } from "./screen-quality.js";
 
 export const SCREEN_TCP_ROUTES = ["tcp_lan_direct", "tcp_tailscale", "tcp_vps_relay", "tcp_default"] as const;
 export type ScreenTcpRouteKind = (typeof SCREEN_TCP_ROUTES)[number];
@@ -123,6 +124,14 @@ export class ScreenMetricsTracker {
     this.route = route;
     if (options.udpRequested !== undefined) this.udpRequested = options.udpRequested;
     if (options.udpConnected !== undefined) this.udpConnected = options.udpConnected;
+  }
+
+  setResolution(width: number, height: number, codec?: "h264" | "vp8"): void {
+    if (width > 0 && height > 0) {
+      this.width = width;
+      this.height = height;
+    }
+    if (codec) this.codec = codec;
   }
 
   resetStream(generation: number): void {
@@ -257,16 +266,20 @@ export interface FakeNetworkSimulationResult {
   droppedFrames: number;
   skippedFrames: number;
   effectiveBitrateKbps: number;
+  finalWidth: number;
+  finalHeight: number;
+  resolutionChanges: number;
 }
 
 /**
  * Deterministic fake-network simulator for verifying Phase 1 telemetry & flow control
  * under configurable RTT, jitter, packet loss, and bandwidth ceilings.
- * Models TCP head-of-line retransmission stalls vs. UDP loss-tolerant delivery.
+ * Models TCP head-of-line retransmission stalls vs. UDP loss-tolerant delivery,
+ * and optional Phase 3 resolution-first TCP adaptation (`adaptiveResolution: true`).
  */
 export function simulateScreenNetwork(
   profile: FakeNetworkProfile,
-  options: { targetFps?: number; durationSec?: number; frameBytes?: number; width?: number; height?: number } = {},
+  options: { targetFps?: number; durationSec?: number; frameBytes?: number; width?: number; height?: number; adaptiveResolution?: boolean } = {},
 ): FakeNetworkSimulationResult {
   const targetFps = options.targetFps ?? 60;
   const durationSec = options.durationSec ?? 2;
@@ -275,6 +288,9 @@ export function simulateScreenNetwork(
   const frameBytes = options.frameBytes ?? 14_000;
   const width = options.width ?? 1920;
   const height = options.height ?? 1080;
+  const adaptiveResolution = options.adaptiveResolution === true && profile.transport === "tcp";
+  const ladder = adaptiveResolution ? screenAdaptiveResolutionLadder(width, height) : [{ width, height }];
+  const basePixels = Math.max(1, ladder[0]!.width * ladder[0]!.height);
   const totalFrames = Math.floor(targetFps * durationSec);
   const intervalMs = 1000 / targetFps;
   const tracker = new ScreenMetricsTracker();
@@ -291,6 +307,10 @@ export function simulateScreenNetwork(
   };
 
   let bytesInSecond = 0;
+  let skipsInSecond = 0;
+  let calmSeconds = 0;
+  let resIndex = 0;
+  let resolutionChanges = 0;
   let secondStart = 0;
   let holStallUntilMs = 0;
   let wireSequence = 0;
@@ -303,23 +323,45 @@ export function simulateScreenNetwork(
   for (let i = 1; i <= totalFrames; i++) {
     const captureMs = Math.round((i - 1) * intervalMs);
     if (captureMs - secondStart >= 1000) {
+      if (adaptiveResolution) {
+        if (skipsInSecond > 0 && resIndex < ladder.length - 1) {
+          resIndex++;
+          resolutionChanges++;
+          calmSeconds = 0;
+        } else if (skipsInSecond === 0 && bytesInSecond < maxBytesPerSec * 0.5 && resIndex > 0) {
+          if (++calmSeconds >= 3) {
+            resIndex--;
+            resolutionChanges++;
+            calmSeconds = 0;
+          }
+        } else if (skipsInSecond === 0) {
+          calmSeconds = 0;
+        }
+      }
       secondStart = captureMs;
       bytesInSecond = 0;
+      skipsInSecond = 0;
     }
 
+    const currentRes = ladder[resIndex]!;
+    const currentFrameBytes = adaptiveResolution
+      ? Math.max(1200, Math.round(frameBytes * ((currentRes.width * currentRes.height) / basePixels)))
+      : frameBytes;
+
     // Bandwidth gate: skip frame before transmission when pacing budget is exhausted.
-    if (bytesInSecond + frameBytes > maxBytesPerSec) {
+    if (bytesInSecond + currentFrameBytes > maxBytesPerSec) {
       tracker.recordFrameSkipped(1);
+      skipsInSecond++;
       continue;
     }
     wireSequence++;
-    bytesInSecond += frameBytes;
-    totalBytesSent += frameBytes;
+    bytesInSecond += currentFrameBytes;
+    totalBytesSent += currentFrameBytes;
 
     const lost = nextRand() < profile.packetLossRate;
     const jitter = Math.round(nextRand() * profile.jitterMs);
     const oneWay = Math.round(profile.baseRttMs / 2) + jitter;
-    const wireSerializeMs = Math.round((frameBytes * 8) / Math.max(1, profile.bandwidthKbps));
+    const wireSerializeMs = Math.round((currentFrameBytes * 8) / Math.max(1, profile.bandwidthKbps));
     const decodeMs = 4;
 
     if (profile.transport === "udp" && lost) {
@@ -344,9 +386,9 @@ export function simulateScreenNetwork(
     tracker.recordFrameReceived({
       sequence: wireSequence,
       streamGeneration: 1,
-      bytes: frameBytes,
-      width,
-      height,
+      bytes: currentFrameBytes,
+      width: currentRes.width,
+      height: currentRes.height,
       codec: "h264",
       nowMs: displayMs,
     });
@@ -363,6 +405,7 @@ export function simulateScreenNetwork(
     p95LatencyMs = sorted[idx]!;
   }
   const snap = tracker.snapshot(Math.round(totalFrames * intervalMs) + profile.baseRttMs + 20);
+  const finalRes = ladder[resIndex]!;
   return {
     profile,
     framesSent: wireSequence,
@@ -373,5 +416,8 @@ export function simulateScreenNetwork(
     droppedFrames: snap.droppedFrames,
     skippedFrames: snap.skippedFrames,
     effectiveBitrateKbps: Math.round((totalBytesSent * 8) / (durationSec * 1000)),
+    finalWidth: finalRes.width,
+    finalHeight: finalRes.height,
+    resolutionChanges,
   };
 }

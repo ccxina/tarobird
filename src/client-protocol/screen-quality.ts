@@ -56,6 +56,30 @@ export const SCREEN_LEGACY_FPS = 15;
 export function screenRateLadder(fps: number): number[] {
   return [fps, 60, 30, SCREEN_LEGACY_FPS].filter((rate, index, all) => rate <= fps && all.indexOf(rate) === index);
 }
+/** Smallest readable bounds for Phase 3 resolution-first TCP adaptation. */
+export const SCREEN_ADAPTIVE_MIN_LONG_EDGE = 640, SCREEN_ADAPTIVE_MIN_SHORT_EDGE = 360;
+/** Quantizer margin above `qpBase` absorbed before stepping resolution down,
+ * keeping text edges crisp before resorting to coarse quantization. */
+export const SCREEN_ADAPTIVE_QP_SOFT_MARGIN = 3;
+const SCREEN_ADAPTIVE_SCALES = [0.75, 0.625, 0.5] as const;
+/** Even, aspect-preserving resolution rungs for TCP adaptive fallback: rung 0
+ * is the initial encoded size, followed by progressively smaller readable sizes
+ * that stay within the Hub's aspect ratio contract (<= 0.01 drift). */
+export function screenAdaptiveResolutionLadder(width: number, height: number): Array<{ width: number; height: number }> {
+  const baseW = Math.max(2, Math.floor(width / 2) * 2), baseH = Math.max(2, Math.floor(height / 2) * 2);
+  const ladder: Array<{ width: number; height: number }> = [{ width: baseW, height: baseH }];
+  const aspect = baseW / baseH;
+  for (const scale of SCREEN_ADAPTIVE_SCALES) {
+    const h = Math.max(2, Math.round((baseH * scale) / 2) * 2);
+    const w = Math.max(2, Math.round((h * aspect) / 2) * 2);
+    const prev = ladder[ladder.length - 1]!;
+    if (w >= prev.width || h >= prev.height || w > baseW || h > baseH) continue;
+    if (Math.max(w, h) < SCREEN_ADAPTIVE_MIN_LONG_EDGE || Math.min(w, h) < SCREEN_ADAPTIVE_MIN_SHORT_EDGE) continue;
+    if (Math.abs(w / h - aspect) > 0.01) continue;
+    ladder.push({ width: w, height: h });
+  }
+  return ladder;
+}
 /** H.264 High profile codec string a stream DECLARES for an encoded size:
  * level 4.0 when the size fits (the pre-quality string), otherwise level 5.1;
  * undefined if neither. It depends on the size only and is what every viewer

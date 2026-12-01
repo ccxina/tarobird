@@ -1,7 +1,7 @@
 // Capture/encode logic of the isolated capture renderer. Browser APIs are
 // injected so the generation, credit and race rules are testable without a
 // real screen. The page entry (screen-capture-page.mjs) passes real globals.
-import { SCREEN_FLIGHT_MAX, SCREEN_FLIGHT_MIN, screenH264Codec, screenH264EncoderCodec, screenRateLadder } from '../../src/client-protocol/screen-quality.ts';
+import { SCREEN_ADAPTIVE_QP_SOFT_MARGIN, SCREEN_FLIGHT_MAX, SCREEN_FLIGHT_MIN, screenAdaptiveResolutionLadder, screenH264Codec, screenH264EncoderCodec, screenRateLadder } from '../../src/client-protocol/screen-quality.ts';
 import { SCREEN_RTC_SEQUENCE_START } from '../../src/client-protocol/screen-rtc.ts';
 import { ScreenRtcSender } from './screen-rtc-sender.mjs';
 /** Frames kept unacknowledged at once (the flight window). Three for any
@@ -107,7 +107,7 @@ export function createCaptureCore(env) {
         if (!session || session.paused || !rtcEnv) { send({ type: 'rtc-failed', sessionId: message.sessionId, nonce: message.nonce }); return; }
         session.rtc?.close();
         const rtc = new ScreenRtcSender({ command: message, send, nextSequence: () => session.nextRtcSequence++,
-          encode: session.encode, profile: session.profile, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
+          encode: session.baseEncode ?? session.encode, profile: session.profile, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
         session.rtc = rtc;
         // Gathering must not delay pause, reset or local takeover.
         void rtc.open().catch(() => rtc.fail());
@@ -126,11 +126,15 @@ export function createCaptureCore(env) {
   }
   const live = (session, epoch) => sessions.get(session.sessionId) === session && session.epoch === epoch;
 
-  async function start({ sessionId, streamGeneration, geometryRevision, codecs, encode, fps, profile, flight }) {
+  async function start({ sessionId, streamGeneration, geometryRevision, codecs, encode, fps, profile, flight, adaptiveResolution }) {
     if (cancelled.delete(sessionId)) return;
     if (sessions.has(sessionId)) throw new Error('screen_capture_duplicate');
     const settings = encoderProfile(fps, profile);
-    const session = { sessionId, codecs, encode, profile: settings, interval: 1000 / settings.fps, sequence: 0, nextRtcSequence: SCREEN_RTC_SEQUENCE_START, outstanding: new Map(), pendingOutput: [],
+    const baseEncode = { width: encode.width, height: encode.height };
+    const ladder = adaptiveResolution === true ? screenAdaptiveResolutionLadder(baseEncode.width, baseEncode.height) : [baseEncode];
+    const session = { sessionId, codecs, encode: ladder[0], baseEncode, ladder, adaptiveResolution: adaptiveResolution === true && ladder.length > 1,
+      resIndex: 0, resChangedAt: -Infinity, resCalm: 0, resizing: false, resizeToken: 0,
+      profile: settings, interval: 1000 / settings.fps, sequence: 0, nextRtcSequence: SCREEN_RTC_SEQUENCE_START, outstanding: new Map(), pendingOutput: [],
       geometryRevision, streamGeneration: 0, paused: false, needKey: true, qp: settings.qpBase, crowded: 0, encoded: 0, calm: 0, held: undefined, dueAt: -Infinity, epoch: 0,
       // The viewer's capacity, the shortest network round trip its receipts have shown and the pace they come back at
       // (session-wide: the path and the viewer do not change with a generation).
@@ -158,8 +162,8 @@ export function createCaptureCore(env) {
     void read(session, track);
   }
 
-  async function config(session) {
-    const { width, height } = session.encode, { bitrate } = session.profile;
+  async function config(session, targetEncode = session.encode, requiredCodec = undefined) {
+    const { width, height } = targetEncode, { bitrate } = session.profile;
     // The profile's rate first; an encoder that cannot take it at this size
     // gets the next lower standard rate instead of no picture at all. Codec
     // preference stays outermost: H.264 at a lower rate before VP8 at any.
@@ -170,10 +174,10 @@ export function createCaptureCore(env) {
       // declares the size's own level, the string viewers have always opened
       // their decoder with; decoders follow the level in the bitstream.
       const level = screenH264EncoderCodec(width, height, fps);
-      if (session.codecs.includes('h264') && declared && level) candidates.push({ codec: 'h264', codecString: declared, fps, config: { codec: level, avc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' } });
+      if ((!requiredCodec || requiredCodec === 'h264') && session.codecs.includes('h264') && declared && level) candidates.push({ codec: 'h264', codecString: declared, fps, config: { codec: level, avc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' } });
     }
     // HD keeps its negotiated H.264 TCP codec even when RTP uses VP8.
-    if (session.codecs.includes('vp8') && !session.profile.h264Only) for (const fps of rates) candidates.push({ codec: 'vp8', codecString: 'vp8', fps, config: { codec: 'vp8' } });
+    if ((!requiredCodec || requiredCodec === 'vp8') && session.codecs.includes('vp8') && !session.profile.h264Only) for (const fps of rates) candidates.push({ codec: 'vp8', codecString: 'vp8', fps, config: { codec: 'vp8' } });
     for (const candidate of candidates) {
       // Quantizer mode: VideoToolbox's bitrate modes held output for seconds at
       // low targets in the prototype; per-frame QP adapts without reconfiguring.
@@ -189,13 +193,51 @@ export function createCaptureCore(env) {
    * credits, the held raw frame and the pacing timer. Late callbacks of the
    * old encoder are discarded; nothing from it continues into a new chain. */
   function retire(session) {
-    session.epoch++;
+    session.epoch++; session.resizeToken++; session.resizing = false;
     const encoder = session.encoder; session.encoder = undefined;
     session.outstanding.clear(); session.pendingOutput = []; session.outbox = []; session.owed = false;
     session.held?.frame.close(); session.held = undefined;
     timers.clearTimeout(session.pacing); session.pacing = undefined;
     timers.clearTimeout(session.outputTimer); session.outputTimer = undefined;
     if (encoder && encoder.state !== 'closed') { try { encoder.close(); } catch { /* closed */ } }
+  }
+  async function reconfigureResolution(session, nextIndex) {
+    if (!session.adaptiveResolution || session.paused || session.rtcOnly || session.resizing || !session.chosen) return;
+    const nextEncode = session.ladder[nextIndex];
+    if (!nextEncode || (nextEncode.width === session.encode.width && nextEncode.height === session.encode.height)) return;
+    const beforeEpoch = session.epoch, generation = session.streamGeneration, token = ++session.resizeToken;
+    session.resizing = true;
+    let chosen;
+    try { chosen = await config(session, nextEncode, session.chosen.codec); }
+    catch { if (session.resizeToken === token) session.resizing = false; return; }
+    if (!live(session, beforeEpoch) || session.resizeToken !== token || session.paused || session.rtcOnly || session.streamGeneration !== generation) {
+      if (session.resizeToken === token) session.resizing = false;
+      return;
+    }
+    retire(session);
+    const epoch = session.epoch;
+    session.resIndex = nextIndex;
+    session.encode = nextEncode;
+    session.chosen = chosen;
+    session.resChangedAt = perf();
+    session.qp = session.profile.qpBase;
+    session.needKey = true;
+    session.chainStarted = false;
+    try {
+      session.canvas = new OffscreenCanvas(nextEncode.width, nextEncode.height);
+      session.context = session.canvas.getContext('2d', { alpha: false, desynchronized: true });
+      const encoder = new VideoEncoder({
+        output: chunk => output(session, epoch, generation, chunk),
+        error: error => { if (session.encoder === encoder) fail(session, 'screen_capture_failed', error); },
+      });
+      encoder.configure(chosen.config);
+      session.encoder = encoder;
+      send({ type: 'stream', sessionId: session.sessionId, stream: { type: 'stream', streamGeneration: generation, geometryRevision: session.geometryRevision, codec: chosen.codec, codecString: chosen.codecString,
+        width: nextEncode.width, height: nextEncode.height, contentRect: { x: 0, y: 0, width: nextEncode.width, height: nextEncode.height } } });
+      pump(session);
+    } catch (error) {
+      if (sessions.get(session.sessionId) === session) fail(session, 'screen_capture_failed', error);
+    }
   }
   async function restart(session, streamGeneration, geometryRevision) {
     if (!Number.isInteger(streamGeneration) || streamGeneration <= session.streamGeneration) throw new Error('screen_generation_invalid');
@@ -387,9 +429,39 @@ export function createCaptureCore(env) {
     const { qpBase, qpMax, fps } = session.profile;
     refill(session);
     const crowded = session.crowded > 2 && (fps <= FPS_LEGACY || session.crowded > 3 * session.encoded);
-    if (crowded || session.starved > 0) { session.qp = Math.min(qpMax, session.qp + 3); session.calm = 0; }
-    else if (session.bucket < PACE_BURST_BYTES / 4) session.calm = 0;
-    else if (++session.calm >= 3) session.qp = Math.max(qpBase, session.qp - 1);
+    const congested = crowded || session.starved > 0;
+    if (!session.adaptiveResolution) {
+      if (congested) { session.qp = Math.min(qpMax, session.qp + 3); session.calm = 0; }
+      else if (session.bucket < PACE_BURST_BYTES / 4) session.calm = 0;
+      else if (++session.calm >= 3) session.qp = Math.max(qpBase, session.qp - 1);
+      session.crowded = 0; session.starved = 0; session.encoded = 0;
+      return;
+    }
+    if (!session.paused && !session.rtcOnly && session.encoder) {
+      const qpSoftMax = Math.min(qpMax, qpBase + SCREEN_ADAPTIVE_QP_SOFT_MARGIN);
+      const elapsed = perf() - session.resChangedAt;
+      if (congested) {
+        session.calm = 0; session.resCalm = 0;
+        if (session.resIndex < session.ladder.length - 1) {
+          if (session.qp >= qpSoftMax && elapsed >= 2000 && !session.resizing) void reconfigureResolution(session, session.resIndex + 1);
+          else session.qp = Math.min(qpSoftMax, session.qp + 3);
+        } else {
+          session.qp = Math.min(qpMax, session.qp + 3);
+        }
+      } else if (session.bucket < PACE_BURST_BYTES / 4) {
+        session.calm = 0; session.resCalm = 0;
+      } else {
+        if (++session.calm >= 3) session.qp = Math.max(qpBase, session.qp - 1);
+        if (session.resIndex > 0 && session.qp === qpBase && session.bucket >= PACE_BURST_BYTES / 2) {
+          if (++session.resCalm >= 6 && elapsed >= 6000 && !session.resizing) {
+            session.resCalm = 0; session.calm = 0;
+            void reconfigureResolution(session, session.resIndex - 1);
+          }
+        } else {
+          session.resCalm = 0;
+        }
+      }
+    }
     session.crowded = 0; session.starved = 0; session.encoded = 0;
   }
   function close(session) {

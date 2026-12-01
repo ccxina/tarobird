@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { CAPABILITIES, SERVER_CAPABILITIES } from "../src/client-protocol/index.js";
 import {
+  REMOTE_SCREEN_ADAPTIVE_CAPABILITY,
   REMOTE_SCREEN_UDP_BOOST_CAPABILITY,
+  SCREEN_SERVICE_ADAPTIVE_FEATURE,
   screenConfigureSchema,
   screenConfigureText,
   screenDisplaySchema,
@@ -14,6 +16,7 @@ import {
   screenStatusSchema,
   type ScreenJoin,
 } from "../src/client-protocol/remote-screen.js";
+import { screenAdaptiveResolutionLadder } from "../src/client-protocol/screen-quality.js";
 import {
   ScreenMetricsTracker,
   estimateServerTimeOffset,
@@ -536,5 +539,240 @@ describe("Issue #80 Phase 1: Remote screen observability & opt-in UDP boost", ()
       udpStatus: { enabled: true, state: "fallback_tcp", route: "tcp_default", reasonCode: "udp_transport_unavailable" },
     });
     expect(parsedStatus.udpStatus?.state).toBe("fallback_tcp");
+  });
+});
+
+describe("Issue #80 Phase 3: resolution-first adaptive TCP fallback & bounded decoder keyframe recovery", () => {
+  it("advertises desktop.screen.adaptive.v1 in SERVER_CAPABILITIES only and builds aspect-preserving even ladders", () => {
+    expect(SERVER_CAPABILITIES).toContain(REMOTE_SCREEN_ADAPTIVE_CAPABILITY);
+    expect(CAPABILITIES).not.toContain(REMOTE_SCREEN_ADAPTIVE_CAPABILITY);
+
+    for (const [w, h, minRungs] of [[1920, 1080, 4], [1818, 1136, 4], [2560, 1440, 4], [3072, 1920, 4], [720, 1280, 4], [640, 360, 1]] as const) {
+      const ladder = screenAdaptiveResolutionLadder(w, h);
+      expect(ladder.length).toBeGreaterThanOrEqual(minRungs);
+      expect(ladder[0]).toEqual({ width: w, height: h });
+      for (let i = 0; i < ladder.length; i++) {
+        const rung = ladder[i]!;
+        expect(rung.width % 2).toBe(0);
+        expect(rung.height % 2).toBe(0);
+        expect(Math.abs(rung.width / rung.height - w / h)).toBeLessThanOrEqual(0.01);
+        if (i > 0) {
+          expect(rung.width).toBeLessThan(ladder[i - 1]!.width);
+          expect(rung.height).toBeLessThan(ladder[i - 1]!.height);
+        }
+      }
+    }
+  });
+
+  it("improves FPS and cuts skipped frames on bandwidth-constrained TCP links with adaptiveResolution enabled", () => {
+    const constrained: FakeNetworkProfile[] = [
+      { name: "VPS Relay TCP", route: "tcp_vps_relay", transport: "tcp", baseRttMs: 45, jitterMs: 12, packetLossRate: 0.03, bandwidthKbps: 4_000 },
+      { name: "Tailscale TCP", route: "tcp_tailscale", transport: "tcp", baseRttMs: 32, jitterMs: 8, packetLossRate: 0.02, bandwidthKbps: 4_000 },
+      { name: "Phone 4G/5G TCP", route: "tcp_vps_relay", transport: "tcp", baseRttMs: 75, jitterMs: 25, packetLossRate: 0.05, bandwidthKbps: 3_500 },
+    ];
+    for (const profile of constrained) {
+      const fixed = simulateScreenNetwork(profile, { targetFps: 60, durationSec: 4, frameBytes: 12_000 });
+      const adaptive = simulateScreenNetwork(profile, { targetFps: 60, durationSec: 4, frameBytes: 12_000, adaptiveResolution: true });
+      expect(adaptive.resolutionChanges).toBeGreaterThanOrEqual(1);
+      expect(adaptive.finalWidth).toBeLessThan(1920);
+      expect(adaptive.skippedFrames).toBeLessThan(fixed.skippedFrames);
+      expect(adaptive.avgFps).toBeGreaterThan(fixed.avgFps);
+    }
+
+    const lan: FakeNetworkProfile = { name: "LAN TCP", route: "tcp_lan_direct", transport: "tcp", baseRttMs: 4, jitterMs: 2, packetLossRate: 0, bandwidthKbps: 40_000 };
+    const lanAdaptive = simulateScreenNetwork(lan, { targetFps: 60, durationSec: 4, frameBytes: 12_000, adaptiveResolution: true });
+    expect(lanAdaptive.resolutionChanges).toBe(0);
+    expect(lanAdaptive.finalWidth).toBe(1920);
+    expect(lanAdaptive.finalHeight).toBe(1080);
+  });
+
+  it("allows rate-limited same-generation resolution updates on opted-in adaptive sessions, requires a keyframe, and preserves control leases", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "screen-phase3-hub-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    let now = 1_800_000_000_000;
+    const hub = await HubServer.start({ stateDir: dir });
+    cleanups.push(() => hub.close());
+    // Replace remoteScreen clock via a dedicated HubRemoteScreen sharing store/auth for deterministic time control.
+    const { HubRemoteScreen } = await import("../src/hub/remote-screen.js");
+    const screen = new HubRemoteScreen(hub.store, hub.auth, () => now, () => now - 1_800_000_000_000);
+    cleanups.push(async () => screen.dispose());
+
+    const owner = testDevice("local_p3");
+    const viewerDev = testDevice("viewer_p3");
+    await hub.enrollLocalController(deviceFields(owner));
+    await enrollTrusted(hub.auth, viewerDev);
+    const local = await loginFor(hub.auth, owner);
+    const remote = await loginFor(hub.auth, viewerDev);
+
+    const configureCmd = {
+      operation: "screen.configure" as const, expectedRevision: 0, enabled: true,
+      grants: [{ deviceId: viewerDev.deviceId, publicKey: viewerDev.publicKey, permission: "control" as const }],
+      requestId: randomUUID(),
+    };
+    const stmt = await hub.auth.prepareDeviceAction({ operation: "screen-grant", target: hashSecret(screenConfigureText(configureCmd)) }, local.token, local.session);
+    await screen.configure(local.session, configureCmd, { nonce: stmt.nonce, signature: sign(null, Buffer.from(deviceActionProofText(stmt)), owner.privateKey).toString("base64") });
+
+    const serviceCommands: unknown[] = [];
+    const desktop = {
+      desktopId: "desk_p3", instanceId: "inst_p3", loginSession: "login_p3", platform: "macos" as const,
+      capture: "granted" as const, accessibility: true, locked: false,
+      displays: [{ id: "d1", nativeId: "1", name: "Main", revision: 1, x: 0, y: 0, width: 1920, height: 1080, scale: 1, rotation: 0 as const }],
+    };
+    const { epoch } = screen.registerService(screen.serviceTicket("desk_p3").ticket, desktop, { send: v => { serviceCommands.push(v); return true; }, close() {} }, [SCREEN_SERVICE_ADAPTIVE_FEATURE]);
+
+    const join = await screen.open(remote.session, { desktopId: "desk_p3", displayId: "d1", displayRevision: 1, requestId: randomUUID(), codecs: ["h264", "vp8"], adaptiveResolution: true });
+    const configuredStreams: unknown[] = [];
+    const controlEvents: unknown[] = [];
+    const closedReasons: string[] = [];
+    await screen.attachViewer(join.controlTicket, "control", { send: v => { controlEvents.push(v); return true; }, close: r => closedReasons.push(r) });
+    await screen.attachViewer(join.mediaTicket, "media", { send: () => true, configure: s => { configuredStreams.push(s); return true; }, close: r => closedReasons.push(r) });
+    expect(serviceCommands.find(c => (c as { type?: string }).type === "start")).toMatchObject({ adaptiveResolution: true });
+
+    const s1 = { type: "stream", streamGeneration: 1, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1920, height: 1080, contentRect: { x: 0, y: 0, width: 1920, height: 1080 } };
+    expect(screen.stream(epoch, join.session.id, join.session.generation, s1)).toBe(true);
+    const f1 = writeScreenFrame({ key: true, codec: "h264", sequence: 1, geometryRevision: 1, streamGeneration: 1, captureMs: now, width: 1920, height: 1080 }, new Uint8Array([1, 2, 3]));
+    expect(screen.frame(epoch, join.session.id, join.session.generation, { key: true, codec: "h264", sequence: 1, geometryRevision: 1, streamGeneration: 1, captureMs: now, width: 1920, height: 1080 }, f1)).toBe(true);
+    screen.viewerCommand(join.session.id, { type: "ack", sessionId: join.session.id, generation: join.session.generation, frameSequence: 1 });
+    screen.serviceFrameConfirmed(epoch, join.session.id, 1, now, 1);
+
+    // Acquire control lease on generation 2.
+    screen.viewerCommand(join.session.id, { type: "control", sessionId: join.session.id, generation: join.session.generation, frameSequence: 1 });
+    expect(screen.stream(epoch, join.session.id, join.session.generation, { ...s1, streamGeneration: 2 })).toBe(true);
+    now += 100;
+    const f2 = writeScreenFrame({ key: true, codec: "h264", sequence: 2, geometryRevision: 1, streamGeneration: 2, captureMs: now, width: 1920, height: 1080 }, new Uint8Array([1, 2, 3]));
+    expect(screen.frame(epoch, join.session.id, join.session.generation, { key: true, codec: "h264", sequence: 2, geometryRevision: 1, streamGeneration: 2, captureMs: now, width: 1920, height: 1080 }, f2)).toBe(true);
+    screen.viewerCommand(join.session.id, { type: "ack", sessionId: join.session.id, generation: join.session.generation, frameSequence: 2 });
+    screen.serviceFrameConfirmed(epoch, join.session.id, 2, now, 2);
+    const leaseCmd = serviceCommands.findLast(c => (c as { type?: string }).type === "lease") as { leaseId: string };
+    screen.serviceLeaseReady(epoch, join.session.id, leaseCmd.leaseId);
+
+    // Same-generation adaptive downscale after cooldown (>= 1500ms) succeeds, keeps lease active, and requires a keyframe.
+    now += 1600;
+    const s2 = { ...s1, streamGeneration: 2, width: 1440, height: 810, contentRect: { x: 0, y: 0, width: 1440, height: 810 } };
+    expect(screen.stream(epoch, join.session.id, join.session.generation, s2)).toBe(true);
+    expect(configuredStreams.at(-1)).toEqual(s2);
+    expect(closedReasons).toEqual([]);
+    const f3 = writeScreenFrame({ key: true, codec: "h264", sequence: 3, geometryRevision: 1, streamGeneration: 2, captureMs: now, width: 1440, height: 810 }, new Uint8Array([1, 2, 3]));
+    expect(screen.frame(epoch, join.session.id, join.session.generation, { key: true, codec: "h264", sequence: 3, geometryRevision: 1, streamGeneration: 2, captureMs: now, width: 1440, height: 810 }, f3)).toBe(true);
+    // Input still succeeds under the preserved control lease!
+    screen.viewerCommand(join.session.id, { type: "ack", sessionId: join.session.id, generation: join.session.generation, frameSequence: 3 });
+    screen.serviceFrameConfirmed(epoch, join.session.id, 3, now, 2);
+    expect(() => screen.viewerCommand(join.session.id, {
+      type: "input", sessionId: join.session.id, desktopId: "desk_p3", generation: join.session.generation,
+      displayId: "d1", displayRevision: 1, leaseId: leaseCmd.leaseId, sequence: 1, frameSequence: 3,
+      expiresAt: now + 2000, event: { kind: "move", x: 0.5, y: 0.5 },
+    })).not.toThrow();
+
+    // Burst resize (< 1500ms cooldown) is rejected with screen_stream_invalid.
+    now += 200;
+    expect(screen.stream(epoch, join.session.id, join.session.generation, { ...s2, width: 960, height: 540, contentRect: { x: 0, y: 0, width: 960, height: 540 } })).toBe(false);
+    expect(closedReasons).toContain("screen_stream_invalid");
+
+    // Non-keyframe immediately after a valid adaptive resize closes with screen_frame_invalid_or_stale.
+    const join2 = await screen.open(remote.session, { desktopId: "desk_p3", displayId: "d1", displayRevision: 1, requestId: randomUUID(), codecs: ["h264"], adaptiveResolution: true });
+    const closed2: string[] = [];
+    await screen.attachViewer(join2.controlTicket, "control", { send: () => true, close: r => closed2.push(r) });
+    await screen.attachViewer(join2.mediaTicket, "media", { send: () => true, configure: () => true, close: r => closed2.push(r) });
+    expect(screen.stream(epoch, join2.session.id, join2.session.generation, s1)).toBe(true);
+    now += 1600;
+    expect(screen.stream(epoch, join2.session.id, join2.session.generation, { ...s1, width: 1440, height: 810, contentRect: { x: 0, y: 0, width: 1440, height: 810 } })).toBe(true);
+    const badDelta = writeScreenFrame({ key: false, codec: "h264", sequence: 1, geometryRevision: 1, streamGeneration: 1, captureMs: now, width: 1440, height: 810 }, new Uint8Array([1, 2, 3]));
+    expect(screen.frame(epoch, join2.session.id, join2.session.generation, { key: false, codec: "h264", sequence: 1, geometryRevision: 1, streamGeneration: 1, captureMs: now, width: 1440, height: 810 }, badDelta)).toBe(false);
+    expect(closed2).toContain("screen_frame_invalid_or_stale");
+  });
+
+  it("handles same-generation resize seamlessly and performs bounded automatic + manual keyframe recovery in RemoteScreenViewer", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    const decoders: Array<{ error: (e: unknown) => void; output: (frame: { timestamp: number; close(): void }) => void; throwNextDecode?: boolean; closed: boolean; config?: unknown }> = [];
+    class Decoder {
+      state = "unconfigured";
+      readonly rec: (typeof decoders)[number];
+      constructor(init: { error: (e: unknown) => void; output: (frame: { timestamp: number; close(): void }) => void }) {
+        this.rec = { error: init.error, output: init.output, closed: false };
+        decoders.push(this.rec);
+      }
+      configure(cfg: unknown) { this.rec.config = cfg; this.state = "configured"; }
+      decode() { if (this.rec.throwNextDecode) { this.rec.throwNextDecode = false; throw new Error("corrupt_nal"); } }
+      close() { this.state = "closed"; this.rec.closed = true; }
+    }
+    vi.stubGlobal("VideoDecoder", Decoder);
+    vi.stubGlobal("EncodedVideoChunk", class { constructor(readonly init: unknown) {} });
+    const repaints: (() => void)[] = [];
+    vi.stubGlobal("requestAnimationFrame", (run: () => void) => { repaints.push(run); return repaints.length; });
+
+    let monoNow = 10_000;
+    let wallNow = 1_800_000_000_000;
+    vi.spyOn(performance, "now").mockImplementation(() => monoNow);
+    vi.spyOn(Date, "now").mockImplementation(() => wallNow);
+
+    const display = { id: "d1", nativeId: "1", name: "Main", revision: 1, x: 0, y: 0, width: 1920, height: 1080, scale: 1, rotation: 0 as const };
+    const session = { id: "screen_p3", desktopId: "desk_p3", deviceId: "viewer_p3", deviceName: "Viewer", generation: "gen_p3", display, controlAllowed: true, state: "viewing" as const, createdAt: 1 };
+    const join: ScreenJoin = { session, controlTicket: "c".repeat(43), mediaTicket: "m".repeat(43), expiresAt: wallNow + 30_000, serverTime: wallNow };
+
+    let deliver: ((msg: unknown) => void) | undefined;
+    const posted: Record<string, unknown>[] = [];
+    const port: ScreenViewerPort = { postMessage: m => posted.push(m), start: fn => { deliver = fn; }, close: () => {} };
+    const transport: ScreenViewerTransport = () => ({ open: async (_net, handlers) => { handlers.attach(port); }, close: () => {} });
+    const canvas = { width: 0, height: 0, focus() {}, getContext: () => ({ drawImage() {} }) } as unknown as HTMLCanvasElement;
+    const states: ViewerState[] = [];
+    const viewer = new RemoteScreenViewer(join, canvas, s => states.push(s), { transport, inputActive: () => true, routeHint: "tcp_vps_relay", serverTimeOffsetMs: 0 });
+    await viewer.open({});
+
+    // Start gen 1 at 1920x1080, render frame 1, enter controlling state on gen 2.
+    deliver!({ type: "state", session, serverTime: wallNow, streamGeneration: 1 });
+    deliver!({ type: "stream", streamGeneration: 1, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1920, height: 1080, contentRect: { x: 0, y: 0, width: 1920, height: 1080 } });
+    deliver!(writeScreenFrame({ key: true, codec: "h264", sequence: 1, geometryRevision: 1, streamGeneration: 1, captureMs: wallNow, width: 1920, height: 1080 }, new Uint8Array([1, 2])).buffer);
+    decoders.at(-1)!.output({ timestamp: 1, close() {} });
+    repaints.splice(0).forEach(fn => fn());
+    deliver!({ type: "frame-ready", sessionId: session.id, generation: session.generation, streamGeneration: 1, frameSequence: 1, expiresAt: wallNow + 2000 });
+    viewer.control();
+    deliver!({ type: "stream", streamGeneration: 2, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1920, height: 1080, contentRect: { x: 0, y: 0, width: 1920, height: 1080 } });
+    deliver!(writeScreenFrame({ key: true, codec: "h264", sequence: 2, geometryRevision: 1, streamGeneration: 2, captureMs: wallNow, width: 1920, height: 1080 }, new Uint8Array([1, 2])).buffer);
+    decoders.at(-1)!.output({ timestamp: 2, close() {} });
+    repaints.splice(0).forEach(fn => fn());
+    deliver!({ type: "frame-ready", sessionId: session.id, generation: session.generation, streamGeneration: 2, frameSequence: 2, expiresAt: wallNow + 2000 });
+    deliver!({ type: "state", session: { ...session, state: "controlling" }, serverTime: wallNow, streamGeneration: 2, lease: { id: "l".repeat(43), expiresAt: wallNow + 6000, challenge: "k".repeat(43), challengeExpiresAt: wallNow + 3000 } });
+    expect(viewer.state.controlling).toBe(true);
+    expect(viewer.state.fresh).toBe(true);
+
+    // Same-generation resize (gen 2 -> 1440x810) keeps controlling & fresh intact and updates HUD dimensions seamlessly.
+    deliver!({ type: "stream", streamGeneration: 2, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1440, height: 810, contentRect: { x: 0, y: 0, width: 1440, height: 810 } });
+    expect(viewer.state.controlling).toBe(true);
+    expect(viewer.state.fresh).toBe(true);
+    expect(viewer.state.width).toBe(1440);
+    expect(viewer.state.height).toBe(810);
+    expect(viewer.state.metrics?.width).toBe(1440);
+    expect(viewer.state.metrics?.height).toBe(810);
+
+    // Transient synchronous decode throw triggers automatic keyframe request without closing session.
+    decoders.at(-1)!.throwNextDecode = true;
+    deliver!(writeScreenFrame({ key: true, codec: "h264", sequence: 3, geometryRevision: 1, streamGeneration: 2, captureMs: wallNow, width: 1440, height: 810 }, new Uint8Array([9, 9])).buffer);
+    expect(viewer.state.state).not.toBe("closed");
+    expect(posted.filter(m => m.type === "keyframe").length).toBe(1);
+    // Stale frames arriving while recovering are skipped without crashing.
+    deliver!(writeScreenFrame({ key: false, codec: "h264", sequence: 4, geometryRevision: 1, streamGeneration: 2, captureMs: wallNow, width: 1440, height: 810 }, new Uint8Array([9, 9])).buffer);
+    expect(viewer.state.state).not.toBe("closed");
+
+    // Recovery generation 3 arrives and decodes cleanly -> resets consecutive decode error counter.
+    monoNow += 700; wallNow += 700;
+    deliver!({ type: "stream", streamGeneration: 3, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1440, height: 810, contentRect: { x: 0, y: 0, width: 1440, height: 810 } });
+    deliver!(writeScreenFrame({ key: true, codec: "h264", sequence: 5, geometryRevision: 1, streamGeneration: 3, captureMs: wallNow, width: 1440, height: 810 }, new Uint8Array([1, 2])).buffer);
+    decoders.at(-1)!.output({ timestamp: 5, close() {} });
+    repaints.splice(0).forEach(fn => fn());
+
+    // Manual requestKeyframe is rate-limited.
+    monoNow += 700;
+    expect(viewer.requestKeyframe()).toBe(true);
+    expect(viewer.requestKeyframe()).toBe(false);
+
+    // Persistent unrecovered decoder errors (> 3 consecutive) fail closed with screen_decode_failed.
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      monoNow += 700; wallNow += 700;
+      deliver!({ type: "stream", streamGeneration: 3 + attempt, geometryRevision: 1, codec: "h264", codecString: "avc1.640028", width: 1440, height: 810, contentRect: { x: 0, y: 0, width: 1440, height: 810 } });
+      decoders.at(-1)!.error(new Error("fatal_decoder_error"));
+    }
+    expect(viewer.state.state).toBe("closed");
+    expect(viewer.state.reason).toBe("screen_decode_failed");
+    viewer.dispose();
   });
 });

@@ -737,3 +737,28 @@ test(changeQuality ? "changing quality cancels a pending HD decoder retry" : "ex
   expect(await page.evaluate(() => (window as any).screenFixture.hdProbes.length)).toBe(2);
 });
 }
+
+test("Phase 3: adaptive TCP resolution update preserves control, updates HUD, and manual Refresh frame requests a keyframe", async ({ page }, info) => {
+  expect(await page.evaluate(() => (window as any).screenFixture.requests.at(-1).adaptiveResolution)).toBe(true);
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "显示性能数据", exact: true }).click();
+  const overlay = page.getByRole("region", { name: "屏幕性能数据", exact: true });
+  await expect(overlay).toContainText("1280×720");
+
+  // Push a same-generation adaptive downscale (960x540); control stays active and HUD updates immediately.
+  await page.evaluate(() => {
+    const f = (window as any).screenFixture;
+    f.width = 960; f.height = 540;
+    (window as any).screenStream({ type: "stream", streamGeneration: f.generation, geometryRevision: 1, codec: "vp8", codecString: "vp8", width: 960, height: 540, contentRect: { x: 0, y: 0, width: 960, height: 540 } });
+  });
+  await expect(overlay).toContainText("960×540");
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("remote-screen-phase3-adaptive-zh.png") });
+
+  // Manual Refresh frame in More screen actions requests a fresh keyframe and recovers cleanly.
+  await page.getByRole("button", { name: "屏幕更多操作", exact: true }).click();
+  await page.getByRole("button", { name: "刷新画面", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).screenFixture.commands.some((c: any) => c.type === "keyframe"))).toBe(true);
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled();
+});

@@ -5079,6 +5079,7 @@
   "显示性能数据": "Show performance overlay",
   "隐藏性能数据": "Hide performance overlay",
   "性能数据覆盖层": "Performance overlay",
+  "刷新画面": "Refresh frame",
   "屏幕性能数据": "Screen performance metrics",
   "帧率": "Frame rate",
   "端到端延迟": "End-to-end latency",
