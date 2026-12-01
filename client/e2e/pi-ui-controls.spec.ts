@@ -299,9 +299,9 @@ for (const en of [false, true]) {
 
       // 4. Effort quick menu also exposes refresh when catalogStatus is "unavailable" and recovers levels on click.
       reads = 1; // responses[1] is "unavailable", responses[2] is "ready"
-      const effortTrigger = group.getByRole("button", { name: en ? /^Effort for this conversation:/ : /^此对话思考强度：/ });
+      const effortTrigger = group.getByRole("button", { name: en ? /^Reasoning effort:/ : /^思考强度：/ });
       await effortTrigger.click();
-      const effortMenu = page.getByRole("group", { name: en ? "Effort for this conversation" : "此对话思考强度", exact: true });
+      const effortMenu = page.getByRole("group", { name: en ? "Quick reasoning effort" : "快捷选择思考强度", exact: true });
       const effortRefresh = effortMenu.getByRole("button", { name: en ? "Refresh setting" : "重新读取", exact: true });
       await expect(effortRefresh).toBeVisible();
       await effortRefresh.click();

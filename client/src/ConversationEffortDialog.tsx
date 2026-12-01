@@ -19,6 +19,8 @@ export function conversationEffortErrorText(error: unknown): string {
   switch (error instanceof Error ? error.message : "") {
     case "effort_incompatible":
       return t("当前模型不支持此思考强度，请重新读取可用档位或改回使用 Bot 默认。");
+    case "effort_pi_session_managed":
+      return t("Pi 对话请在「Pi 对话设置」中按当前会话模型调整思考强度。");
     case "effort_catalog_unavailable":
     case "model_catalog_unavailable":
       return t("暂时无法读取模型目录，请稍后重试。");

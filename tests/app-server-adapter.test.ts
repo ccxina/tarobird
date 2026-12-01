@@ -2572,6 +2572,108 @@ describe("CodexAppServerAdapter", () => {
     }
   });
 
+  it("explicitly restores Bot/CLI default effort on the same loaded Codex thread after clearing a conversation override (#343)", async () => {
+    const { child, calls, spawnFn } = createSpawnHarness();
+    const root = await mkdtemp(path.join(os.tmpdir(), "tarobot-app-server-conv-effort-"));
+    const configPath = path.join(root, "config.json");
+    await writeFile(configPath, JSON.stringify({ approvalMode: "bypass", model: "gpt-5.4", effort: "medium" }) + "\n", "utf8");
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), undefined, spawnFn, undefined, undefined, configPath);
+    const sent = (method: string) => child.stdin.lines.map(line => JSON.parse(line)).filter(line => line.method === method);
+    let initialized = false;
+    const knownThreads = new Set<string>();
+    const runTurn = async (sessionId: string, threadId: string, engineOverride?: { effort?: "high" | "low" }) => {
+      const beforeStarts = sent("thread/start").length;
+      const beforeTurns = sent("turn/start").length;
+      const promise = adapter.sendUserMessage(sessionId, { text: "Hello", files: [], ...(engineOverride ? { engineOverride } : {}) });
+      if (!initialized) {
+        await waitFor(() => child.stdin.lines.length >= 1);
+        child.stdout.emitData(`{"id":${JSON.parse(child.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+        initialized = true;
+      }
+      if (!knownThreads.has(threadId)) {
+        await waitFor(() => sent("thread/start").length > beforeStarts);
+        child.stdout.emitData(`{"id":${sent("thread/start").at(-1).id},"result":{"thread":{"id":"${threadId}"},"reasoningEffort":"medium"}}\n`);
+        knownThreads.add(threadId);
+      }
+      await waitFor(() => sent("turn/start").length > beforeTurns);
+      const params = sent("turn/start").at(-1).params;
+      const reqId = sent("turn/start").at(-1).id;
+      child.stdout.emitData(`{"id":${reqId},"result":{"turn":{"id":"turn-${beforeTurns + 1}"}}}\n`);
+      child.stdout.emitData(`{"method":"item/completed","params":{"threadId":"${threadId}","item":{"type":"agentMessage","text":"ok"}}}\n`);
+      child.stdout.emitData(`{"method":"turn/completed","params":{"threadId":"${threadId}","turn":{"id":"turn-${beforeTurns + 1}","items":[],"status":"completed","error":null}}}\n`);
+      await expect(promise).resolves.toMatchObject({ text: "ok" });
+      return params;
+    };
+    try {
+      // Turn 1 on A (ordinary) -> omits effort & model.
+      const a1 = await runTurn("telegram-a", "thread-a");
+      expect(a1).not.toHaveProperty("effort");
+      expect(a1).not.toHaveProperty("model");
+      // Turn 2 on A (override high) -> sends effort: "high", keeps model omitted.
+      const a2 = await runTurn("thread-a", "thread-a", { effort: "high" });
+      expect(a2).toMatchObject({ threadId: "thread-a", effort: "high" });
+      expect(a2).not.toHaveProperty("model");
+      // Turn 3 on B (ordinary) -> unaffected, omits effort.
+      const b1 = await runTurn("telegram-b", "thread-b");
+      expect(b1).toMatchObject({ threadId: "thread-b" });
+      expect(b1).not.toHaveProperty("effort");
+      // Turn 4 on A (override cleared) -> explicitly restores Bot default "medium" on the SAME loaded thread without model change or thread/resume.
+      const a3 = await runTurn("thread-a", "thread-a");
+      expect(a3).toMatchObject({ threadId: "thread-a", effort: "medium" });
+      expect(a3).not.toHaveProperty("model");
+      expect(sent("thread/resume")).toHaveLength(0);
+      expect(calls).toHaveLength(1);
+      // Turn 5 on A (still cleared) -> once restored, subsequent turns omit effort again.
+      const a4 = await runTurn("thread-a", "thread-a");
+      expect(a4).not.toHaveProperty("effort");
+    } finally {
+      await adapter.destroy();
+      await removeTempRoot(root);
+    }
+  });
+
+  it("restores CLI baseline reasoningEffort from thread/start when Bot default effort is unset (#343)", async () => {
+    const { child, spawnFn } = createSpawnHarness();
+    const root = await mkdtemp(path.join(os.tmpdir(), "tarobot-app-server-cli-baseline-"));
+    const configPath = path.join(root, "config.json");
+    await writeFile(configPath, JSON.stringify({ approvalMode: "bypass", model: "gpt-5.4" }) + "\n", "utf8");
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), undefined, spawnFn, undefined, undefined, configPath);
+    const sent = (method: string) => child.stdin.lines.map(line => JSON.parse(line)).filter(line => line.method === method);
+    let initialized = false;
+    let started = false;
+    const runTurn = async (sessionId: string, engineOverride?: { effort?: "high" }) => {
+      const beforeTurns = sent("turn/start").length;
+      const promise = adapter.sendUserMessage(sessionId, { text: "Hello", files: [], ...(engineOverride ? { engineOverride } : {}) });
+      if (!initialized) {
+        await waitFor(() => child.stdin.lines.length >= 1);
+        child.stdout.emitData(`{"id":${JSON.parse(child.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+        initialized = true;
+      }
+      if (!started) {
+        await waitFor(() => sent("thread/start").length >= 1);
+        child.stdout.emitData(`{"id":${sent("thread/start").at(-1).id},"result":{"thread":{"id":"thread-cli"},"reasoningEffort":"medium"}}\n`);
+        started = true;
+      }
+      await waitFor(() => sent("turn/start").length > beforeTurns);
+      const req = sent("turn/start").at(-1);
+      child.stdout.emitData(`{"id":${req.id},"result":{"turn":{"id":"turn-${beforeTurns + 1}"}}}\n`);
+      child.stdout.emitData(`{"method":"item/completed","params":{"threadId":"thread-cli","item":{"type":"agentMessage","text":"ok"}}}\n`);
+      child.stdout.emitData(`{"method":"turn/completed","params":{"threadId":"thread-cli","turn":{"id":"turn-${beforeTurns + 1}","items":[],"status":"completed","error":null}}}\n`);
+      await expect(promise).resolves.toMatchObject({ text: "ok" });
+      return req.params;
+    };
+    try {
+      const t1 = await runTurn("telegram-cli", { effort: "high" });
+      expect(t1).toMatchObject({ threadId: "thread-cli", effort: "high" });
+      const t2 = await runTurn("thread-cli");
+      expect(t2).toMatchObject({ threadId: "thread-cli", effort: "medium" });
+      expect(t2).not.toHaveProperty("model");
+    } finally {
+      await adapter.destroy();
+      await removeTempRoot(root);
+    }
+  });
+
   it("blocks malformed config rather than launching with unsafe defaults", async () => {
     const { calls, spawnFn } = createSpawnHarness();
     const root = await mkdtemp(path.join(os.tmpdir(), "cc-telegram-bridge-"));

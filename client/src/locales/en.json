@@ -7376,6 +7376,7 @@
   "当前模型不支持调节思考强度": "The active model does not support adjustable effort",
   "此主机尚不支持按对话设置思考强度，请更新主机版本。": "This host does not support per-conversation effort yet. Update the host to use it.",
   "当前模型不支持此思考强度，请重新读取可用档位或改回使用 Bot 默认。": "The active model does not support this effort level. Reload available levels or switch back to Use Bot default.",
+  "Pi 对话请在「Pi 对话设置」中按当前会话模型调整思考强度。": "Adjust thinking level for Pi conversations in Pi conversation settings for the active session model.",
   "暂时无法读取模型目录，请稍后重试。": "Could not load the model catalog right now. Try again shortly.",
   "当前模型暂不可用，请先在 Bot 设置中检查模型配置。": "The active model is unavailable. Check the model configuration in Bot settings first.",
   "已归档对话不能修改思考强度。": "Cannot change effort for an archived conversation.",

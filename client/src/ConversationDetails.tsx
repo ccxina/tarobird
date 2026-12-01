@@ -42,7 +42,7 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
     : t("只改此对话，不影响 Bot 头像");
   const [resumeTarget, setResumeTarget] = useState<Destination>();
   const bot = members.find(value => value.id === selection) ?? members[0];
-  const canEditEffort = state.user?.role === "owner" && !connection.isReadOnly && !!state.conversationEffortAvailable && !conversation.archived && !!bot && !bot.deletedAt;
+  const canEditEffort = state.user?.role === "owner" && !connection.isReadOnly && !!state.conversationEffortAvailable && !conversation.archived && !!bot && !bot.deletedAt && bot.engine !== "pi";
   const effortSummary = bot ? effectiveConversationEffort(conversation, bot) : undefined;
   const navigate = (destination: Destination) => { setResumeTarget(destination); open(destination, bot?.id); };
   return <ConversationDetailsFrame phone={phone} returnFocus={returnFocus} busy={false} close={close} suspended={suspended} resumeTarget={resumeTarget}>

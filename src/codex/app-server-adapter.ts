@@ -925,6 +925,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
   // live run card. Keyed by threadId. Normal turns are unaffected (pendingTurns wins).
   private readonly goalWatchers = new Map<string, CodexGoalWatcher>();
   private readonly loadedThreads = new Set<string>();
+  // Codex `turn/start` effort overrides persist onto later turns of the same
+  // loaded thread. Record each thread's initial baseline effort (from
+  // `thread/start` or `thread/resume`) and whether an explicit override ran on
+  // it so clearing a conversation override explicitly restores the Bot/CLI
+  // default without reloading the thread or changing model (#343).
+  private readonly threadBaselineEffort = new Map<string, string>();
+  private readonly threadOverriddenEffort = new Set<string>();
   // Ephemeral side forks. Never in loadedThreads: sendUserMessage must not
   // resume, adopt or bind them, and their turns never touch the parent thread.
   private readonly sideThreads = new Map<string, SideThread>();
@@ -1127,6 +1134,15 @@ export class CodexAppServerAdapter implements CodexAdapter {
         const prompt = input.appPlatformTools
           ? this.buildPrompt({ ...input, turnInstructions: undefined }, null)
           : this.buildPrompt(input, instructions);
+        let effectiveTurnSettings = turnSettings;
+        let effortChange: "override" | "restore" | undefined = turnSettings.effort ? "override" : undefined;
+        if (!turnSettings.effort && this.threadOverriddenEffort.has(threadId)) {
+          const baselineEffort = this.currentModelSettings.effort || runtimeOptions.effort || this.threadBaselineEffort.get(threadId);
+          if (baselineEffort) {
+            effectiveTurnSettings = { ...turnSettings, effort: baselineEffort };
+            effortChange = "restore";
+          }
+        }
         const turn = await this.startTurn(
           threadId,
           prompt,
@@ -1143,8 +1159,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
           input.appPlatformTools ? [appInstructions, appTools ? appTools.turnInstructions : input.turnInstructions].filter(Boolean).join("\n\n") : undefined,
           false,
           [],
-          turnSettings,
+          effectiveTurnSettings,
           suppliedTools?.executionInstructions,
+          effortChange,
         );
 
         return {
@@ -3598,7 +3615,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         timeoutMessage: `Codex app-server thread/start timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
         destroyOnTimeout: true,
       },
-    )) as { thread?: { id?: string } };
+    )) as { thread?: { id?: string }; reasoningEffort?: unknown };
 
     const threadId = result.thread?.id;
     if (!threadId) {
@@ -3606,6 +3623,12 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     this.loadedThreads.add(threadId);
+    if (typeof result.reasoningEffort === "string" && result.reasoningEffort.trim()) {
+      this.threadBaselineEffort.set(threadId, result.reasoningEffort.trim());
+    } else {
+      this.threadBaselineEffort.delete(threadId);
+    }
+    this.threadOverriddenEffort.delete(threadId);
     // A failed capability receipt must not lose a newly created session. The
     // next isRegistered check selects the compatible prompt for that thread.
     await appTools?.register(threadId).catch(() => undefined);
@@ -3625,7 +3648,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
       ...await this.managedSearchConfig(cwd),
       ...(effort ? { model_reasoning_effort: effort } : {}),
     };
-    let result: { thread?: { id?: string } };
+    let result: { thread?: { id?: string }; reasoningEffort?: unknown };
     try {
       result = (await this.request(
         "thread/resume",
@@ -3643,7 +3666,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
           timeoutMessage: `Codex app-server thread/resume timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
           destroyOnTimeout: true,
         },
-      )) as { thread?: { id?: string } };
+      )) as { thread?: { id?: string }; reasoningEffort?: unknown };
     } catch (error) {
       const threadResumeError = error instanceof Error ? error : new Error(String(error));
       if (isActiveWriterConflict(threadResumeError)) {
@@ -3658,6 +3681,12 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     this.loadedThreads.add(resumedThreadId);
+    if (typeof result.reasoningEffort === "string" && result.reasoningEffort.trim()) {
+      this.threadBaselineEffort.set(resumedThreadId, result.reasoningEffort.trim());
+    } else {
+      this.threadBaselineEffort.delete(resumedThreadId);
+    }
+    this.threadOverriddenEffort.delete(resumedThreadId);
     return resumedThreadId;
   }
 
@@ -3952,6 +3981,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     /** turn/start `model`/`effort`; Codex keeps them for this thread's later turns. */
     turnSettings: { model?: string; effort?: string } = {},
     executionContext?: string,
+    effortChange?: "override" | "restore",
   ): Promise<{ text: string; usage?: AdapterUsage }> {
     if (this.pendingTurns.has(threadId)) {
       throw new Error(`Codex thread ${threadId} already has an in-flight turn`);
@@ -4073,6 +4103,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
         starts.delete(pendingTurn);
         if (starts.size === 0 && this.unresolvedTurnStarts.get(threadId) === starts) this.unresolvedTurnStarts.delete(threadId);
       };
+      if (effortChange === "override") {
+        this.threadOverriddenEffort.add(threadId);
+      }
       this.request("turn/start", {
         threadId,
         // Each side keeps its negotiated policy. Never use parent callbacks or
@@ -4102,6 +4135,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
         idleBlocking: false,
       }).then((result) => {
         forgetStart();
+        if (effortChange === "restore") {
+          this.threadOverriddenEffort.delete(threadId);
+        }
         // The turn/start response carries the turn id immediately (the turn
         // itself runs async); capture it so abort/inactivity can interrupt and so
         // this turn's notifications can be told apart from any other turn running
@@ -4662,6 +4698,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
     this.threadContextUsage.clear();
     this.loadedThreads.clear();
+    this.threadBaselineEffort.clear();
+    this.threadOverriddenEffort.clear();
     this.notifyIdleWaitersIfIdle();
   }
 

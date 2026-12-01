@@ -362,5 +362,18 @@ describe("per-conversation reasoning effort override (#343)", () => {
     const offlineClear = await put(owner.token, group.id, { botId: "codex_bot", effort: "" });
     expect(offlineClear.status).toBe(200);
     expect(offlineClear.json.conversation.effortOverrides).toBeUndefined();
+
+    // 7. Pi bots keep a single per-conversation thinking source (native /pi-session):
+    // PUT /api/conversations/:id/effort is refused cleanly without writing effort_overrides_json.
+    const piSecret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'pi','openai/gpt-5','medium')", ["pi_bot", "Pi Bot", hashSecret(piSecret)]);
+    const piChat = await hub.store.createConversation("owner", ["pi_bot"], "Pi Direct", "pi-direct");
+    const piSet = await put(owner.token, piChat.id, { botId: "pi_bot", effort: "high" });
+    expect(piSet.status).toBe(409);
+    expect(piSet.json.error).toBe("effort_pi_session_managed");
+    const piClear = await put(owner.token, piChat.id, { botId: "pi_bot", effort: "" });
+    expect(piClear.status).toBe(409);
+    expect(piClear.json.error).toBe("effort_pi_session_managed");
+    expect((await hub.store.conversation("owner", piChat.id)).effortOverrides).toBeUndefined();
   });
 });

@@ -3323,8 +3323,14 @@ export class HubServer {
         const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
           await this.auth.validateSession(session);
           await requireOwner();
+          const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
+          if (!bot) throw new HubError("bot_forbidden", 403);
+          if (bot.engine === "pi") {
+            // Pi manages per-conversation thinking natively via /pi-session against each
+            // conversation's active model; never store a competing Hub effort override.
+            throw new HubError("effort_pi_session_managed", 409);
+          }
           if (input.effort) {
-            if (!(await this.store.bots(userId)).some((bot) => bot.id === botId)) throw new HubError("bot_forbidden", 403);
             const result = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
             if (!result.ok) throw new HubError(result.error, 409);
             if (result.settings.engine === "deepseek" && result.settings.catalogStatus === "unavailable") {
