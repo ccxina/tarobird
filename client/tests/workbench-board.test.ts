@@ -141,4 +141,95 @@ describe("whiteboard revision and save boundary", () => {
     const detached = patchBoardScene(linked, [{ op: "delete", id: "new" }], create);
     expect(detached.elements[0].boundElements ?? []).toEqual([]);
   });
+  it("re-measures auto-resizing text on text/font patches while preserving explicitly sized wrapping (#337)", () => {
+    const measureLine = (line: string, fontSize: number, fontFamily: number) => {
+      const factor = fontFamily === 7 ? 1.15 : 1;
+      let width = 0;
+      for (const ch of line) width += (/[\u3000-\u9fff]/.test(ch) ? fontSize : fontSize * 0.6) * factor;
+      return width;
+    };
+    const measuringCreate: BoardAdapter["create"] = values => values.flatMap(value => {
+      if (value.type === "text") {
+        const text = String(value.text ?? ""), fontSize = Number(value.fontSize ?? 20), fontFamily = Number(value.fontFamily ?? 5);
+        const lineHeight = Number(value.lineHeight ?? (fontFamily === 7 ? 1.35 : 1.25));
+        const lines = text.split("\n");
+        const width = Math.max(...lines.map(line => measureLine(line, fontSize, fontFamily)), 1);
+        const height = lines.length * fontSize * lineHeight;
+        return [{ ...value, text, originalText: text, fontSize, fontFamily, lineHeight, width, height, autoResize: true, containerId: null, version: 1, isDeleted: false }];
+      }
+      if (value.label && typeof value.label === "object" && !Array.isArray(value.label)) {
+        const label = value.label as Record<string, unknown>;
+        const raw = String(label.text ?? ""), fontSize = Number(label.fontSize ?? 20), fontFamily = Number(label.fontFamily ?? 5);
+        const lineHeight = Number(label.lineHeight ?? (fontFamily === 7 ? 1.35 : 1.25));
+        const maxWidth = Math.max(10, Number(value.width) - 10);
+        const wrapped: string[] = [];
+        for (const para of raw.split("\n")) {
+          let current = "";
+          for (const ch of para) {
+            if (current && measureLine(current + ch, fontSize, fontFamily) > maxWidth) { wrapped.push(current); current = ch; }
+            else current += ch;
+          }
+          wrapped.push(current);
+        }
+        const text = wrapped.join("\n");
+        const width = Math.max(...wrapped.map(line => measureLine(line, fontSize, fontFamily)), 1);
+        const height = wrapped.length * fontSize * lineHeight;
+        return [
+          { ...value, version: 1, isDeleted: false },
+          { id: "__measured_label__", type: "text", containerId: value.id, x: Number(value.x) + (Number(value.width) - width) / 2, y: Number(value.y) + (Number(value.height) - height) / 2, text, originalText: raw, fontSize, fontFamily, lineHeight, width, height, autoResize: false, version: 1, isDeleted: false },
+        ];
+      }
+      return [{ ...value, version: 1, isDeleted: false }];
+    });
+
+    // 1. Add short auto-resizing text and patch to a longer single-line label, multiline CJK + larger font, and fontFamily change.
+    let current: BoardScene = { elements: [], appState: {} };
+    current = patchBoardScene(current, [
+      { op: "add", id: "single", type: "text", x: 40, y: 40, text: "Short", fontSize: 16, fontFamily: 5 },
+      { op: "add", id: "cjk", type: "text", x: 40, y: 120, text: "第一行\n第二行", fontSize: 14, fontFamily: 5 },
+      { op: "add", id: "wrapped", type: "text", x: 40, y: 260, width: 120, text: "固定宽度文本框", fontSize: 16, fontFamily: 5 },
+      { op: "add", id: "card", type: "rectangle", x: 300, y: 40, width: 180, height: 100 },
+    ], measuringCreate);
+    // Attach a bound text element inside `card`.
+    current.elements.push({ id: "bound", type: "text", containerId: "card", x: 340, y: 75, width: 80, height: 20, text: "旧标题", originalText: "旧标题", fontSize: 16, fontFamily: 5, lineHeight: 1.25, autoResize: false, version: 1 });
+
+    const shortWidth = Number(current.elements[0].width);
+    const smallCjkHeight = Number(current.elements[1].height);
+    expect(current.elements[2].autoResize).toBe(false);
+    expect(current.elements[2].width).toBe(120);
+
+    const updated = patchBoardScene(current, [
+      { op: "update", id: "single", changes: { text: "Much longer single-line label after patch" } },
+      { op: "update", id: "cjk", changes: { text: "第一行完整架构说明\n第二行详细交互描述\n第三行验收与回归覆盖", fontSize: 18, fontFamily: 7 } },
+      { op: "update", id: "wrapped", changes: { text: "这是一段明显超过一百二十像素宽度的固定折行文本内容" } },
+      { op: "update", id: "bound", changes: { text: "这是一个绑定在卡片里的多字标题说明" } },
+      // Fresh reference elements for exact bounds comparison.
+      { op: "add", id: "ref_single", type: "text", x: 40, y: 400, text: "Much longer single-line label after patch", fontSize: 16, fontFamily: 5 },
+      { op: "add", id: "ref_cjk", type: "text", x: 40, y: 460, text: "第一行完整架构说明\n第二行详细交互描述\n第三行验收与回归覆盖", fontSize: 18, fontFamily: 7 },
+    ], measuringCreate);
+
+    const byId = (id: string) => updated.elements.find(el => el.id === id)!;
+    expect(Number(byId("single").width)).toBeGreaterThan(shortWidth);
+    expect(byId("single").width).toBe(byId("ref_single").width);
+    expect(byId("single").height).toBe(byId("ref_single").height);
+    expect(byId("single").autoResize).toBe(true);
+
+    expect(Number(byId("cjk").height)).toBeGreaterThan(smallCjkHeight * 1.5);
+    expect(byId("cjk").width).toBe(byId("ref_cjk").width);
+    expect(byId("cjk").height).toBe(byId("ref_cjk").height);
+    expect(byId("cjk").lineHeight).toBe(1.35);
+    expect(byId("cjk").autoResize).toBe(true);
+
+    // Explicitly sized text keeps its 120px width and wraps internally.
+    expect(byId("wrapped").autoResize).toBe(false);
+    expect(byId("wrapped").width).toBe(120);
+    expect(String(byId("wrapped").text)).toContain("\n");
+    expect(byId("wrapped").originalText).toBe("这是一段明显超过一百二十像素宽度的固定折行文本内容");
+    expect(Number(byId("wrapped").height)).toBeGreaterThan(40);
+
+    // Container-bound text wraps within its container width and preserves containerId.
+    expect(byId("bound").containerId).toBe("card");
+    expect(String(byId("bound").text)).toContain("\n");
+    expect(Number(byId("bound").width)).toBeLessThanOrEqual(170);
+  });
 });
