@@ -653,10 +653,11 @@ function resolveElicitationCompanionOtherFields(
     const otherDesc = typeof otherSchema.description === "string" ? otherSchema.description.trim() : "";
     const descMatch = otherDesc.match(AGY_COMPANION_OTHER_DESC);
     const descTargetsChoice = Boolean(descMatch && descMatch[1]!.trim() === choiceTitle);
-    const descTargetsDifferent = Boolean(descMatch && descMatch[1]!.trim() !== choiceTitle);
 
     let toolMatchesChoice = false;
-    if (allKeysBelongToAskTool && askEntries && !descTargetsDifferent) {
+    // Tool-call correlation only applies when description is omitted; any independent
+    // description (not explicitly targeting this choice title) must remain a separate question.
+    if (allKeysBelongToAskTool && askEntries && !otherDesc) {
       const qMatch = choiceKey.match(AGY_ASK_QUESTION_KEY);
       if (qMatch) {
         const expected = askEntries[Number(qMatch[1]) - 1];
@@ -2466,13 +2467,28 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const answers = asRecord(updatedInput?.answers) ?? {};
     const rawSelections = Array.isArray(updatedInput?.selections) ? updatedInput.selections : undefined;
     const content: Record<string, ElicitationContentValue> = {};
+    const displayAnswerKeys = new Set(fieldMap.map((f) => f.answerKey));
+    const readFallbackRaw = (rawKey: string, ownAnswerKey: string): unknown => {
+      if (Object.prototype.hasOwnProperty.call(answers, ownAnswerKey)) {
+        return answers[ownAnswerKey];
+      }
+      if (rawKey !== ownAnswerKey && !displayAnswerKeys.has(rawKey) && Object.prototype.hasOwnProperty.call(answers, rawKey)) {
+        return answers[rawKey];
+      }
+      return undefined;
+    };
+    const readFallbackOther = (otherKey: string): string => {
+      if (displayAnswerKeys.has(otherKey)) return "";
+      const explicitOtherRaw = answers[otherKey];
+      return typeof explicitOtherRaw === "string" ? explicitOtherRaw.trim() : "";
+    };
     for (const field of fieldMap) {
       const selObj = rawSelections ? asRecord(rawSelections[field.questionIndex]) : null;
       const selOptionsRaw = selObj && Array.isArray(selObj.options) ? selObj.options : undefined;
       const selText = typeof selObj?.text === "string" ? selObj.text.trim() : "";
-      const hasStructuredSelection = Boolean(selOptionsRaw && (selOptionsRaw.length > 0 || selText.length > 0));
+      const hasStructuredEntry = Boolean(selOptionsRaw);
       let structuredOptionValues: string[] | undefined;
-      if (hasStructuredSelection && selOptionsRaw) {
+      if (hasStructuredEntry && selOptionsRaw) {
         structuredOptionValues = [];
         for (const pos of selOptionsRaw) {
           if (typeof pos !== "number" || !Number.isInteger(pos) || pos < 0 || pos >= field.options.length) {
@@ -2483,7 +2499,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       }
 
       if (field.otherKey) {
-        if (hasStructuredSelection) {
+        if (hasStructuredEntry) {
           const picked = structuredOptionValues ?? [];
           if (field.type === "string") {
             if (picked.length > 1) return { action: "decline" };
@@ -2498,9 +2514,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           }
           continue;
         }
-        const raw = answers[field.answerKey] ?? answers[field.key];
-        const explicitOtherRaw = answers[field.otherKey];
-        const explicitOther = typeof explicitOtherRaw === "string" ? explicitOtherRaw.trim() : "";
+        const raw = readFallbackRaw(field.key, field.answerKey);
+        const explicitOther = readFallbackOther(field.otherKey);
         const missing = raw === undefined || raw === null || (typeof raw === "string" && !raw.trim());
         if (missing) {
           if (explicitOther) content[field.otherKey] = explicitOther;
@@ -2526,28 +2541,48 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         continue;
       }
 
-      if (hasStructuredSelection && structuredOptionValues && structuredOptionValues.length > 0 && field.constrained) {
-        if (field.type === "boolean") {
-          if (structuredOptionValues.length > 1) return { action: "decline" };
-          const parsed = parseBooleanElicitationAnswer(structuredOptionValues[0]);
-          if (parsed === undefined) return { action: "decline" };
-          content[field.key] = parsed;
-          continue;
-        }
-        if (field.type === "array") {
-          if (field.minItems !== undefined && structuredOptionValues.length < field.minItems) return { action: "decline" };
-          if (field.maxItems !== undefined && structuredOptionValues.length > field.maxItems) return { action: "decline" };
-          content[field.key] = structuredOptionValues;
-          continue;
-        }
-        if (field.type === "string") {
-          if (structuredOptionValues.length > 1) return { action: "decline" };
-          content[field.key] = structuredOptionValues[0]!;
+      if (hasStructuredEntry) {
+        const picked = structuredOptionValues ?? [];
+        if (field.constrained) {
+          if (picked.length === 0) {
+            if (field.required) return { action: "decline" };
+            continue;
+          }
+          if (field.type === "boolean") {
+            if (picked.length > 1) return { action: "decline" };
+            const parsed = parseBooleanElicitationAnswer(picked[0]);
+            if (parsed === undefined) return { action: "decline" };
+            content[field.key] = parsed;
+            continue;
+          }
+          if (field.type === "array") {
+            if (field.minItems !== undefined && picked.length < field.minItems) return { action: "decline" };
+            if (field.maxItems !== undefined && picked.length > field.maxItems) return { action: "decline" };
+            content[field.key] = picked;
+            continue;
+          }
+          if (field.type === "string") {
+            if (picked.length > 1) return { action: "decline" };
+            content[field.key] = picked[0]!;
+            continue;
+          }
+        } else {
+          if (!selText) {
+            if (field.required) return { action: "decline" };
+            continue;
+          }
+          if (field.type === "number" || field.type === "integer") {
+            const parsed = parseNumberElicitationAnswer(selText, field.type === "integer", field.minimum, field.maximum);
+            if (parsed === undefined) return { action: "decline" };
+            content[field.key] = parsed;
+            continue;
+          }
+          content[field.key] = selText;
           continue;
         }
       }
 
-      const raw = answers[field.answerKey] ?? answers[field.key];
+      const raw = readFallbackRaw(field.key, field.answerKey);
       const missing = raw === undefined || raw === null || (typeof raw === "string" && !raw.trim());
       if (missing) {
         if (field.required) return { action: "decline" };

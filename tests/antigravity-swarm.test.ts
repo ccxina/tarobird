@@ -1760,6 +1760,159 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
     expect(res.text).toBe("Turn continued cleanly.");
   });
 
+  it("keeps skipped companion Other from borrowing colliding standalone answers and keeps independent-description Other separate even when toolCallId matches (#353)", async () => {
+    const env = await setupEnv();
+    const harness = createSwarmHarness();
+    const adapter = new AntigravityAcpAdapter("agy", {
+      ...env,
+      spawnFn: harness.spawnFn,
+      killProcessTreeFn: harness.killProcessTreeFn,
+      supportsSwarmFn: async () => true,
+    });
+    adapters.push(adapter);
+
+    const runtime = createCoreServiceRuntime();
+    const sentCards: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+    let nextCardId = 1;
+    const channel = {
+      profile: "gateway" as const,
+      send: vi.fn(async (_chatId: string, msg: { card?: Record<string, unknown> }) => {
+        const messageId = `card-reg-${nextCardId++}`;
+        if (msg.card) sentCards.push({ messageId, card: msg.card });
+        return { messageId };
+      }),
+      update: vi.fn(async () => {}),
+    };
+
+    const seen: EngineApprovalRequest[] = [];
+    let cardMode = true;
+    let manualAnswers: Record<string, unknown> = {};
+    const turn = adapter.sendUserMessage("tarobot-card-reg-1", {
+      text: "Check edge cases",
+      files: [],
+      locale: "en",
+      onApprovalRequest: async (req) => {
+        seen.push(req);
+        if (!cardMode) {
+          return { behavior: "allow", updatedInput: { answers: manualAnswers } };
+        }
+        return requestCoreApproval({
+          channel,
+          chatId: "chat-reg-1",
+          request: req,
+          runtime,
+          locale: "en",
+          conversationKey: "lark:chat-reg-1",
+        });
+      },
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    // 1. Real card-actions + structured selections: skipping paired q1/q1_other while answering
+    //    a standalone field whose display question is "q1_other" must NOT populate q1_other.
+    const elicitSkipCard = server.requestElicitation({
+      message: "The agent has 2 questions.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: "Favorite color?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] },
+          q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite color?" },
+          standalone: { type: "string", title: "Other", description: "q1_other" },
+        },
+      },
+    });
+    await waitFor(() => sentCards.length === 1);
+    const regCard = sentCards[0]!.card as {
+      body: { elements: Array<{ elements: Array<{ name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> };
+    };
+    const submitBtn = regCard.body.elements[0]!.elements.find((el) => el.name === "askq_submit");
+    const callbackValue = submitBtn?.behaviors?.[0]?.value as Record<string, unknown>;
+    await handleCoreCardAction({
+      channel,
+      runtime,
+      locale: "en",
+      event: {
+        chatId: "chat-reg-1",
+        messageId: sentCards[0]!.messageId,
+        operator: { openId: "owner-1" },
+        action: {
+          value: callbackValue,
+          formValue: {
+            // q0 intentionally omitted (skipped)
+            q1_other: "Only the standalone note", // second rendered question (index 1 = standalone)
+          },
+        },
+      },
+      config: { allowedOpenIds: ["owner-1"] },
+    });
+    await waitFor(() => server.clientResponses.has(elicitSkipCard));
+    expect(server.clientResponses.get(elicitSkipCard)?.result).toEqual({
+      action: "accept",
+      content: { standalone: "Only the standalone note" },
+    });
+
+    // 2. Legacy answers-only callers (without selections) must also prevent raw-key/display-key cross-wiring.
+    cardMode = false;
+    manualAnswers = { q1_other: "Only the standalone note" };
+    const elicitSkipLegacy = server.requestElicitation({
+      message: "The agent has 2 questions.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: "Favorite color?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] },
+          q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Favorite color?" },
+          standalone: { type: "string", title: "Other", description: "q1_other" },
+        },
+      },
+    });
+    await waitFor(() => server.clientResponses.has(elicitSkipLegacy));
+    expect(server.clientResponses.get(elicitSkipLegacy)?.result).toEqual({
+      action: "accept",
+      content: { standalone: "Only the standalone note" },
+    });
+
+    // 3. Even when toolCallId matches an ask_question tool call, a q1_other field with its own
+    //    independent description (not matching "Optional free-form answer to: <choiceTitle>")
+    //    must stay a separate question and preserve its answer.
+    const toolIdIndependent = "call_353_independent_desc";
+    server.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: toolIdIndependent,
+      name: "ask_question",
+      title: "Run ask_question",
+      kind: "other",
+      status: "pending",
+      rawInput: { questions: [{ question: "Favorite color?", options: ["Red", "Blue"], is_multi_select: false }] },
+    });
+    manualAnswers = { "Favorite color?": "Blue", "Which travel season do you prefer?": "Spring" };
+    const elicitIndependent = server.requestElicitation({
+      toolCallId: toolIdIndependent,
+      message: "The agent has a question.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: "Favorite color?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] },
+          q1_other: { type: "string", title: "Other", description: "Which travel season do you prefer?" },
+        },
+      },
+    });
+    await waitFor(() => server.clientResponses.has(elicitIndependent));
+    const independentQs = (seen.at(-1)?.toolInput as { questions: Array<{ header: string; question: string; allowFreeText: boolean }> }).questions;
+    expect(independentQs).toHaveLength(2);
+    expect(independentQs[0]).toEqual(expect.objectContaining({ header: "Favorite color?", allowFreeText: false }));
+    expect(independentQs[1]).toEqual(expect.objectContaining({ header: "Other", question: "Which travel season do you prefer?", allowFreeText: true }));
+    expect(server.clientResponses.get(elicitIndependent)?.result).toEqual({
+      action: "accept",
+      content: { q1: "2", q1_other: "Spring" },
+    });
+
+    server.text("Edge cases verified.");
+    server.respondPrompt();
+    const res = await turn;
+    expect(res.text).toBe("Edge cases verified.");
+  });
+
   it("rejects unrelated nested objects and unrecognized container schemas in members.json (Bug 8)", async () => {
     const { brainDir } = await setupEnv();
     await writeSwarmFiles(brainDir, "sess-meta", {
