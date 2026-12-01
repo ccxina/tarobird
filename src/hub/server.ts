@@ -65,6 +65,7 @@ import { ConversationPins } from "./conversation-pins.js";
 import { CrossHostFolderOrder } from "./cross-host-folder-order.js";
 import { HostProfile } from "./host-profile.js";
 import { HOST_BALANCE_RESOURCES_PATH } from "../client-protocol/host-balance-resources.js";
+import { HOST_BALANCE_PREFERENCES_PATH } from "../client-protocol/host-balancer.js";
 import { readHostBalanceResources } from "./host-balance-resources.js";
 import { hostNameSchema } from "../client-protocol/host-profile.js";
 import { PrivateNetwork } from "./private-network.js";
@@ -497,6 +498,15 @@ export class HubServer {
     this.remoteDispatchCtx = remoteDispatchCtx;
     this.botMessages.remoteDispatch = (passport, routePath, data, localAdmission) =>
       handleRemoteDispatchRequest(remoteDispatchCtx, passport.sourceKey, passport.source, passport.targetBot, routePath, data, localAdmission);
+    this.botMessages.readQuotaDirectory = async () => {
+      const quotas = hubEngineQuotas({
+        bots: () => store.bots("owner"),
+        validate: async () => undefined,
+        connection: id => { const connection = this.bots.get(id); return connection ? { key: connection, supported: connection.engineQuota, ready: connection.ready } : undefined; },
+        call: (id, request) => this.callBot(id, "quota.get", request, 2_000),
+      });
+      return quotas.directory();
+    };
     this.dispatch.remote = {
       ownHost: () => this.botMessages.ownSource(),
       networkPeers: async () => {
@@ -2536,6 +2546,12 @@ export class HubServer {
         await reply(200, await readHostBalanceResources(this.store));
         return;
       }
+      if (route === HOST_BALANCE_PREFERENCES_PATH && (req.method === "GET" || req.method === "PUT")) {
+        await requireOwner();
+        if (req.method === "GET") await reply(200, await this.botMessages.readHostBalancePreferences(userId, validateInQueue));
+        else await reply(200, await this.botMessages.updateHostBalancePreferences(userId, session.deviceId, await this.jsonBody(req, 16_384), validateInQueue));
+        return;
+      }
       if (route === "/api/network" && req.method === "GET") {
         await requireOwner();
         const includeCapabilities = url.searchParams.get("capabilities") === "1";
@@ -3094,7 +3110,7 @@ export class HubServer {
       const dispatchQuery = new URL(req.url ?? "/", "http://hub").searchParams;
       const crossHostDispatch = dispatchQuery.get("crossHostDispatch") === "1";
       const ticketForClient = (ticket: Parameters<typeof legacyDispatchTicket>[0]) => crossHostDispatch ? ticket : legacyDispatchTicket(ticket);
-      const dispatcher = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/(dispatcher|tickets|tickets\/dispatch|tickets\/update|tickets\/plan|tickets\/bulk-action|dispatch-targets|dispatch-capabilities|dispatch-nodes)$/);
+      const dispatcher = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/(dispatcher|tickets|tickets\/dispatch|tickets\/update|tickets\/redirect|tickets\/plan|tickets\/bulk-action|dispatch-targets|dispatch-capabilities|dispatch-nodes)$/);
       if (dispatcher) {
         await requireOwner();
         const [, botId, kind] = dispatcher as unknown as [string, string, string], owner = { kind: "owner" as const, userId, validate: validateInQueue };
@@ -3112,6 +3128,7 @@ export class HubServer {
         if (kind === "tickets" && req.method === "POST") { await reply(201, ticketForClient(await this.dispatch.create(owner, botId, await this.jsonBody(req)))); return; }
         if (kind === "tickets/dispatch" && req.method === "POST") { await reply(200, ticketForClient(await this.dispatch.dispatch(owner, botId, await this.jsonBody(req)))); return; }
         if (kind === "tickets/update" && req.method === "POST") { await reply(200, ticketForClient(await this.dispatch.update(owner, botId, await this.jsonBody(req)))); return; }
+        if (kind === "tickets/redirect" && req.method === "POST") { await reply(200, ticketForClient(await this.dispatch.redirect(owner, botId, await this.jsonBody(req)))); return; }
         if (kind === "tickets/plan" && req.method === "POST") { await reply(200, await this.dispatch.plan(owner, botId, await this.jsonBody(req))); return; }
         if (kind === "tickets/bulk-action" && req.method === "POST") { await reply(200, await this.dispatch.bulkAction(userId, botId, await this.jsonBody(req), validateInQueue)); return; }
         if (kind === "dispatch-nodes" && req.method === "GET") { await reply(200, await this.dispatch.nodes(owner, botId)); return; }

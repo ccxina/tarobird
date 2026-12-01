@@ -4,8 +4,8 @@ import { blocksText, idSchema, type Block, type Conversation, type HubEvent, typ
 import { anyRun, isRunActive, nativeRun, runSummarySchema } from "../client-protocol/run.js";
 import {
   DISPATCH_ENGINES, OPEN_TICKET_STATUSES, REMOTE_DISPATCH_TARGET_BOT, conversationTicketSchema, createTicketSchema, dispatchNodesResponseSchema, dispatchSplitPlanRequestSchema, dispatchSplitPlanResponseSchema, dispatchTicketRequestSchema, dispatchTicketSchema, dispatcherSettingsSchema, dispatcherSettingsUpdateSchema, dispatchCapabilitiesRequestSchema, dispatchCapabilitiesSchema,
-  defaultDispatcherSettings, dispatchEngineSchema, engineHealthSchema, hostLoadReportSchema, remoteDispatchRunRequestSchema, remoteDispatchRunResponseSchema, remoteDispatchStatusResponseSchema, remoteDispatchStopResponseSchema, ticketActionSchema, ticketArtifactSchema, ticketAttemptSchema, ticketBulkActionSchema, ticketOverviewSchema, updateTicketSchema,
-  type DispatchEngine, type DispatchNodeTarget, type DispatchNodesResponse, type DispatchSplitPlanResponse, type DispatchTarget, type DispatchTicket, type DispatcherNodeSettings, type DispatcherSettings, type EngineHealth, type HostLoadReport, type TicketArtifact, type TicketAttempt, type TicketFailure, type TicketList, type TicketOverviewList, type TicketStatus, type TicketTarget, type DispatchCapabilities,
+  defaultDispatcherSettings, dispatchEngineSchema, engineHealthSchema, hostLoadReportSchema, redirectTicketSchema, remoteDispatchRunRequestSchema, remoteDispatchRunResponseSchema, remoteDispatchStatusResponseSchema, remoteDispatchStopResponseSchema, ticketActionSchema, ticketArtifactSchema, ticketAttemptSchema, ticketBulkActionSchema, ticketHostSelectionReasonSchema, ticketOverviewSchema, updateTicketSchema,
+  type DispatchEngine, type DispatchNodeTarget, type DispatchNodesResponse, type DispatchSplitPlanResponse, type DispatchTarget, type DispatchTicket, type DispatcherNodeSettings, type DispatcherSettings, type EngineHealth, type HostLoadReport, type TicketArtifact, type TicketAttempt, type TicketFailure, type TicketHostSelectionReason, type TicketList, type TicketOverviewList, type TicketStatus, type TicketTarget, type DispatchCapabilities,
 } from "../client-protocol/dispatch.js";
 import type { NetworkHost } from "../client-protocol/private-network.js";
 import { buildBatchSummaryText, evaluateNodeForEngine, planSplitBatches, selectBestNodeForEngine } from "./dispatch-planner.js";
@@ -74,7 +74,13 @@ type PendingNotice = {
   createdAt: number;
 };
 
-type TicketRow = { id: string; dispatcher_bot_id: string; conversation_id: string; request_id: string; title: string; request: string; status: string; paused: number; attempts_json: string; result: string | null; note: string | null; batch_id: string | null; batch_index: number | null; batch_total: number | null; host_id: string | null; host_name: string | null; artifacts_json: string | null; plan_json?: string | null; created_at: number; updated_at: number };
+function normalizeHostSelectionReason(value: string | null | undefined): TicketHostSelectionReason | undefined {
+  if (!value) return undefined;
+  const parsed = ticketHostSelectionReasonSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+type TicketRow = { id: string; dispatcher_bot_id: string; conversation_id: string; request_id: string; title: string; request: string; status: string; paused: number; attempts_json: string; result: string | null; note: string | null; batch_id: string | null; batch_index: number | null; batch_total: number | null; host_id: string | null; host_name: string | null; host_selection_reason?: string | null; artifacts_json: string | null; plan_json?: string | null; created_at: number; updated_at: number };
 type BotRow = { id: string; name: string; engine: string; model: string; effort: string; online: number; role: string };
 type Source = { hostId: string; hostName: string };
 type NoticeSender = { botId: string; botName: string; host?: Source };
@@ -200,11 +206,13 @@ export class HubDispatch {
 
   private ticket(row: TicketRow): DispatchTicket {
     const artifacts = row.artifacts_json ? z.array(ticketArtifactSchema).parse(JSON.parse(row.artifacts_json)) : undefined;
+    const hostSelectionReason = normalizeHostSelectionReason(row.host_selection_reason);
     return dispatchTicketSchema.parse({ id: row.id, dispatcherBotId: row.dispatcher_bot_id, conversationId: row.conversation_id, title: row.title, request: row.request, status: row.status, paused: !!row.paused,
       attempts: z.array(ticketAttemptSchema).parse(JSON.parse(row.attempts_json)), ...(row.result ? { result: row.result } : {}), ...(row.note ? { note: row.note } : {}),
       ...(row.batch_id ? { batchId: row.batch_id } : {}), ...(row.batch_index !== null && row.batch_index !== undefined ? { batchIndex: row.batch_index } : {}),
       ...(row.batch_total !== null && row.batch_total !== undefined ? { batchTotal: row.batch_total } : {}),
       ...(row.host_id ? { hostId: row.host_id } : {}), ...(row.host_name ? { hostName: row.host_name } : {}),
+      ...(hostSelectionReason ? { hostSelectionReason } : {}),
       ...(artifacts?.length ? { artifacts } : {}),
       createdAt: row.created_at, updatedAt: row.updated_at });
   }
@@ -295,8 +303,8 @@ export class HubDispatch {
     return row;
   }
   private async save(ticket: DispatchTicket): Promise<void> {
-    await this.db.run("UPDATE dispatch_tickets SET status=?,paused=?,attempts_json=?,result=?,note=?,host_id=?,host_name=?,artifacts_json=?,updated_at=? WHERE id=?",
-      [ticket.status, Number(ticket.paused), JSON.stringify(ticket.attempts), ticket.result ?? null, ticket.note ?? null, ticket.hostId ?? null, ticket.hostName ?? null, ticket.artifacts?.length ? JSON.stringify(ticket.artifacts) : null, ticket.updatedAt, ticket.id]);
+    await this.db.run("UPDATE dispatch_tickets SET status=?,paused=?,attempts_json=?,result=?,note=?,host_id=?,host_name=?,host_selection_reason=?,artifacts_json=?,updated_at=? WHERE id=?",
+      [ticket.status, Number(ticket.paused), JSON.stringify(ticket.attempts), ticket.result ?? null, ticket.note ?? null, ticket.hostId ?? null, ticket.hostName ?? null, ticket.hostSelectionReason ?? null, ticket.artifacts?.length ? JSON.stringify(ticket.artifacts) : null, ticket.updatedAt, ticket.id]);
     // An open assistance request belongs to the current attempt of a ticket that
     // holds it. Every other transition (stop, redispatch, review, closure) ends it.
     const last = ticket.attempts.at(-1)?.id;
@@ -414,8 +422,8 @@ export class HubDispatch {
     return this.db.serial(async () => {
       await this.authorize(actor, dispatcherBotId, false);
       const excerptCol = options.excerpts ? ",substr(COALESCE(result,''),1,240) AS result_excerpt" : "";
-      const rows = await this.listRows<Pick<TicketRow, "id" | "dispatcher_bot_id" | "conversation_id" | "title" | "status" | "paused" | "batch_id" | "batch_index" | "batch_total" | "host_id" | "host_name" | "artifacts_json" | "created_at" | "updated_at"> & { attempt_json: string | null; result_excerpt?: string }>(dispatcherBotId, options.open, options.conversationId,
-        `id,dispatcher_bot_id,conversation_id,title,status,paused,batch_id,batch_index,batch_total,host_id,host_name,artifacts_json,created_at,updated_at,json_extract(attempts_json,'$[#-1]') AS attempt_json${excerptCol}`);
+      const rows = await this.listRows<Pick<TicketRow, "id" | "dispatcher_bot_id" | "conversation_id" | "title" | "status" | "paused" | "batch_id" | "batch_index" | "batch_total" | "host_id" | "host_name" | "host_selection_reason" | "artifacts_json" | "created_at" | "updated_at"> & { attempt_json: string | null; result_excerpt?: string }>(dispatcherBotId, options.open, options.conversationId,
+        `id,dispatcher_bot_id,conversation_id,title,status,paused,batch_id,batch_index,batch_total,host_id,host_name,host_selection_reason,artifacts_json,created_at,updated_at,json_extract(attempts_json,'$[#-1]') AS attempt_json${excerptCol}`);
       const otherCount = options.conversationId
         ? (await this.db.get<{ n: number }>(
             `SELECT COUNT(*) AS n FROM dispatch_tickets WHERE dispatcher_bot_id=? AND conversation_id!=? AND NOT EXISTS (SELECT 1 FROM dispatch_ticket_removals r WHERE r.ticket_id=dispatch_tickets.id)${options.open ? ` AND status IN (${OPEN_TICKET_STATUSES.map(() => "?").join(",")})` : ""}`,
@@ -424,6 +432,7 @@ export class HubDispatch {
         : undefined;
       return { tickets: rows.map(row => {
         const artifacts = row.artifacts_json ? z.array(ticketArtifactSchema).parse(JSON.parse(row.artifacts_json)) : undefined;
+        const hostSelectionReason = normalizeHostSelectionReason(row.host_selection_reason);
         const preview = options.excerpts && row.result_excerpt ? row.result_excerpt.replace(/\s+/g, " ").trim().slice(0, 240) : "";
         return ticketOverviewSchema.parse({
           id: row.id, dispatcherBotId: row.dispatcher_bot_id, conversationId: row.conversation_id, title: row.title, status: row.status, paused: !!row.paused,
@@ -433,6 +442,7 @@ export class HubDispatch {
           ...(row.batch_total !== null && row.batch_total !== undefined ? { batchTotal: row.batch_total } : {}),
           ...(row.host_id ? { hostId: row.host_id } : {}),
           ...(row.host_name ? { hostName: row.host_name } : {}),
+          ...(hostSelectionReason ? { hostSelectionReason } : {}),
           ...(artifacts?.length ? { artifacts } : {}),
           ...(preview ? { resultExcerpt: preview } : {}),
           createdAt: row.created_at, updatedAt: row.updated_at,
@@ -731,9 +741,10 @@ export class HubDispatch {
           ...(input.hostIds?.length ? { hostIds: input.hostIds } : {}),
           reason: batch.reason.slice(0, 128),
         };
+        const batchSelectionReason = normalizeHostSelectionReason(batch.reason) ?? (input.hostIds?.length ? "manual" : "low_load");
         await this.db.run(
-          "INSERT INTO dispatch_tickets(id,dispatcher_bot_id,conversation_id,request_id,title,request,status,note,batch_id,batch_index,batch_total,host_id,host_name,plan_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          [id, dispatcherBotId, home.id, reqId, batch.title, batch.request, "queued", `${batch.engine} · ${batch.reason}`, batchId, batch.batchIndex, batch.batchTotal, batch.hostId, batch.hostName, JSON.stringify(planMeta), now, now],
+          "INSERT INTO dispatch_tickets(id,dispatcher_bot_id,conversation_id,request_id,title,request,status,note,batch_id,batch_index,batch_total,host_id,host_name,host_selection_reason,plan_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          [id, dispatcherBotId, home.id, reqId, batch.title, batch.request, "queued", `${batch.engine} · ${batch.reason}`, batchId, batch.batchIndex, batch.batchTotal, batch.hostId, batch.hostName, batchSelectionReason, JSON.stringify(planMeta), now, now],
         );
         tickets.push(this.ticket(await this.requireTicket(id)));
       }
@@ -825,11 +836,13 @@ export class HubDispatch {
     // Resolve target host: omitted/ownHostId -> local; "auto" -> #88 load/quota/preference; other hub_ -> remote.
     let targetHostId = input.hostId;
     let selectionNote: string | undefined;
+    let hostSelectionReason: TicketHostSelectionReason | undefined;
     if (targetHostId === "auto") {
       const nodesSnapshot = await this.nodes(actor, dispatcherBotId);
       const picked = selectBestNodeForEngine(nodesSnapshot.nodes, input.engine, { force: input.force, checkCapacity: true });
       if (!picked) throw new HubError("dispatch_no_eligible_node", 409);
       targetHostId = picked.node.hostId;
+      hostSelectionReason = normalizeHostSelectionReason(picked.evaluation.reason) ?? "low_load";
       selectionNote = `自动选节点：${picked.node.hostName}（${picked.evaluation.reason}）`;
     }
 
@@ -900,6 +913,9 @@ export class HubDispatch {
               if (current.status === "working") throw new HubError("ticket_already_working", 409);
               const workingOnNode = (await this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM dispatch_tickets WHERE dispatcher_bot_id=? AND status='working' AND host_id=?", [dispatcherBotId, remoteHostId]))!.n;
               if (workingOnNode >= effMax) throw new HubError("dispatch_concurrency_limit", 429);
+              const effectiveReason: TicketHostSelectionReason = hostSelectionReason
+                ?? (current.hostId === remoteHostId ? current.hostSelectionReason : undefined)
+                ?? "manual";
               const attempt: TicketAttempt = {
                 id: newId("ta"),
                 botId: remoteReply.botId,
@@ -910,6 +926,7 @@ export class HubDispatch {
                 inputMessageId: remoteReply.messageId,
                 hostId: remoteHostId,
                 hostName: peer.name,
+                hostSelectionReason: effectiveReason,
                 remoteTicketId: remoteReply.remoteTicketId,
                 remoteConversationId: remoteReply.conversationId,
                 remoteMessageId: remoteReply.messageId,
@@ -921,6 +938,7 @@ export class HubDispatch {
                 status: "working",
                 hostId: remoteHostId,
                 hostName: peer.name,
+                hostSelectionReason: effectiveReason,
                 ...(selectionNote ? { note: selectionNote } : {}),
                 attempts: [...current.attempts, attempt].slice(-32),
                 updatedAt: Date.now(),
@@ -998,8 +1016,11 @@ export class HubDispatch {
         const helpers = new Set((await this.db.all<{ child_attempt_id: string }>("SELECT child_attempt_id FROM dispatch_assists WHERE ticket_id=? AND child_attempt_id IS NOT NULL", [current.id])).map(row => row.child_attempt_id));
         const previous = [...current.attempts].reverse().find(attempt => !helpers.has(attempt.id) && (!attempt.hostId || attempt.hostId === source.hostId));
         const conversationId = previous && previous.botId === target.id && previous.model === model && previous.effort === effort ? previous.conversationId : undefined;
+        const effectiveLocalReason: TicketHostSelectionReason | undefined = hostSelectionReason
+          ?? (current.hostId === source.hostId ? current.hostSelectionReason : undefined)
+          ?? (targetHostId ? "manual" : undefined);
         const localHostMeta = targetHostId || current.hostId || current.attempts.some(a => a.hostId)
-          ? { hostId: source.hostId, hostName: source.hostName }
+          ? { hostId: source.hostId, hostName: source.hostName, ...(effectiveLocalReason ? { hostSelectionReason: effectiveLocalReason } : {}) }
           : {};
         const attempt = await this.openAttempt(current, { botId: target.id, engine, model, effort: effort as TicketTarget["effort"], ...localHostMeta }, { conversationId, workspace, text: input.text ?? current.request,
           from: { botId: dispatcher.id, botName: dispatcher.name, hops: 1 } }, source, created);
@@ -1058,6 +1079,88 @@ export class HubDispatch {
       void this.maybePublishBatchSummary(ticket.batchId, await this.options.source()).catch(() => undefined);
     }
     return ticket;
+  }
+  /** Redirects a queued (pre-start) ticket to another eligible Host or `"auto"` (#88).
+   * Running (`working`) and terminal tickets are never migrated. */
+  async redirect(actor: DispatchActor, dispatcherBotId: string, raw: unknown): Promise<DispatchTicket> {
+    const input = redirectTicketSchema.parse(raw);
+    const { current, settings, planMeta } = await this.db.serial(async () => {
+      const auth = await this.authorize(actor, dispatcherBotId, true);
+      const row = await this.requireTicket(input.ticketId, dispatcherBotId);
+      const ticket = this.ticket(row);
+      if (auth.conversationId && ticket.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
+      if (ticket.status === "done" || ticket.status === "cancelled") throw new HubError("ticket_closed", 409);
+      if (ticket.status === "working" || ticket.attempts.some(a => !a.endedAt)) throw new HubError("ticket_working", 409);
+      if (ticket.status !== "queued") throw new HubError("ticket_not_queued", 409);
+      return { current: ticket, ...(await this.settingsRow(dispatcherBotId)), planMeta: parsePlannedBatchMeta(row.plan_json) };
+    });
+
+    const nodesSnapshot = await this.nodes(actor, dispatcherBotId);
+    const noteEngine = current.note?.split(" · ", 1)[0] as DispatchEngine | undefined;
+    const engine: DispatchEngine = planMeta?.engine
+      ?? current.attempts.at(-1)?.engine
+      ?? (DISPATCH_ENGINES.includes(noteEngine as DispatchEngine) ? noteEngine! : (settings.allowedEngines?.[0] ?? "codex"));
+    const force = planMeta?.force ?? false;
+
+    let chosenHostId: string;
+    let chosenHostName: string;
+    let chosenReason: TicketHostSelectionReason;
+    if (input.hostId === "auto") {
+      const exclude = current.hostId ? new Set([current.hostId]) : undefined;
+      const picked = selectBestNodeForEngine(nodesSnapshot.nodes, engine, { force, checkCapacity: false, excludeHostIds: exclude })
+        ?? selectBestNodeForEngine(nodesSnapshot.nodes, engine, { force, checkCapacity: false });
+      if (!picked) throw new HubError("dispatch_no_eligible_node", 409);
+      chosenHostId = picked.node.hostId;
+      chosenHostName = picked.node.hostName;
+      chosenReason = normalizeHostSelectionReason(picked.evaluation.reason) ?? "low_load";
+    } else {
+      const target = nodesSnapshot.nodes.find(n => n.hostId === input.hostId);
+      if (!target) throw new HubError("dispatch_host_not_found", 404);
+      const evaluation = evaluateNodeForEngine(target, engine, { force, checkCapacity: false, allowManual: true });
+      if (!evaluation.eligible) throw new HubError(`dispatch_node_${evaluation.reason}`, 409);
+      chosenHostId = target.hostId;
+      chosenHostName = target.hostName;
+      chosenReason = "manual";
+    }
+
+    const updated = await this.db.transaction(async () => {
+      const auth = await this.authorize(actor, dispatcherBotId, true);
+      const row = await this.requireTicket(input.ticketId, dispatcherBotId);
+      const latest = this.ticket(row);
+      if (auth.conversationId && latest.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
+      if (latest.status === "done" || latest.status === "cancelled") throw new HubError("ticket_closed", 409);
+      if (latest.status === "working" || latest.attempts.some(a => !a.endedAt)) throw new HubError("ticket_working", 409);
+      if (latest.status !== "queued") throw new HubError("ticket_not_queued", 409);
+      const next: DispatchTicket = {
+        ...latest,
+        hostId: chosenHostId,
+        hostName: chosenHostName,
+        hostSelectionReason: chosenReason,
+        updatedAt: Date.now(),
+      };
+      await this.save(next);
+      const latestPlan = parsePlannedBatchMeta(row.plan_json);
+      if (latestPlan) {
+        const { hostIds: _oldHostIds, ...basePlan } = latestPlan;
+        const nextPlan: PlannedBatchMeta = {
+          ...basePlan,
+          ...(input.hostId === "auto" ? {} : { hostIds: [chosenHostId] }),
+          reason: chosenReason,
+        };
+        await this.db.run("UPDATE dispatch_tickets SET plan_json=? WHERE id=?", [JSON.stringify(nextPlan), latest.id]);
+      }
+      return next;
+    });
+
+    await this.store.audit("dispatch.ticket_redirected", actor.kind === "owner" ? actor.userId : actor.botId, {
+      ticketId: updated.id,
+      dispatcherBotId,
+      hostId: chosenHostId,
+      reason: chosenReason,
+    });
+    this.markAutoAdvanceDirty(dispatcherBotId);
+    this.options.changed?.(dispatcherBotId);
+    return updated;
   }
   /** Claim and cancellation share the transaction: an undispatched input cannot
    * escape to a worker after the owner has paused/cancelled it. A handed-off

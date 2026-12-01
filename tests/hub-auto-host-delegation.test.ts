@@ -1,0 +1,446 @@
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { networkInterfaces, tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { hashSecret } from "../src/hub/auth.js";
+import { messageHostId } from "../src/hub/bot-messages.js";
+import { desktopTls } from "../src/hub/desktop-tls.js";
+import { updateCrossHostDispatchGrants } from "../src/hub/dispatch-remote.js";
+import { networkId } from "../src/hub/private-network.js";
+import { HubServer } from "../src/hub/server.js";
+import { loadHubTls } from "../src/hub/tls.js";
+import { initializeHost } from "../src/host-cli/setup.js";
+import { parseAutoEngineTarget } from "../src/client-protocol/bot-messages.js";
+import {
+  defaultDispatcherSettings,
+  legacyDispatchTicket,
+  type DispatchEngine,
+} from "../src/client-protocol/dispatch.js";
+import { selectBalancedHost, type HostBalanceCandidate } from "../src/client-protocol/host-balancer.js";
+import type { NetworkManifest } from "../src/client-protocol/private-network.js";
+
+const ENGINES: readonly DispatchEngine[] = ["codex", "claude", "kimi", "deepseek", "antigravity"];
+const owner = { kind: "owner" as const, userId: "owner" };
+const cleanups: Array<() => Promise<void>> = [];
+const makeResources = (cpuPercent: number, memoryUsedPercent: number, activeTurns: number, activeTickets: number) => ({
+  cpuPercent,
+  cpuCores: 8,
+  loadAvg1m: Math.round((cpuPercent / 100) * 8 * 100) / 100,
+  memoryUsedPercent,
+  memoryFreeBytes: Math.round(((100 - memoryUsedPercent) / 100) * 16 * 1024 ** 3),
+  memoryTotalBytes: 16 * 1024 ** 3,
+  activeTurns,
+  activeTickets,
+  capturedAt: Date.now(),
+});
+
+afterEach(async () => {
+  while (cleanups.length) {
+    await cleanups.pop()!().catch(() => undefined);
+  }
+});
+
+async function startThreeHostNetwork() {
+  const root = await mkdtemp(path.join(tmpdir(), "tb-88-three-hosts-"));
+  const aDir = path.join(root, "host-busy");
+  const bDir = path.join(root, "host-less-often");
+  const cDir = path.join(root, "host-idle");
+  await Promise.all([initializeHost(bDir, "Workstation LessOften"), initializeHost(cDir, "Studio Idle")]);
+
+  const address = Object.values(networkInterfaces()).flat().find(item => item?.family === "IPv4" && !item.internal)!.address;
+  const cert = await desktopTls(root, [address]);
+  const tls = await loadHubTls({ cert: cert.cert, key: cert.key });
+
+  const hubA = await HubServer.start({ stateDir: aDir });
+  const hubB = await HubServer.start({ stateDir: bDir, host: address, tls, exposure: "public" });
+  const hubC = await HubServer.start({ stateDir: cDir, host: address, tls, exposure: "public" });
+  cleanups.push(async () => {
+    await Promise.allSettled([hubA.close(), hubB.close(), hubC.close()]);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await hubA.profile.update({ name: "MacBook Busy", revision: 0 });
+  await hubB.profile.update({ name: "Workstation LessOften", revision: 0 });
+  await hubC.profile.update({ name: "Studio Idle", revision: 0 });
+
+  const idA = messageHostId(hubA.auth.publicKey);
+  const idB = messageHostId(hubB.auth.publicKey);
+  const idC = messageHostId(hubC.auth.publicKey);
+
+  const hosts = [
+    { publicKey: hubA.auth.publicKey, name: "MacBook Busy", routes: [], protocol: 2 as const, state: "active" as const, revoked: false },
+    { publicKey: hubB.auth.publicKey, name: "Workstation LessOften", routes: [{ name: "Direct" as const, url: hubB.url, certificateAuthority: cert.certificateAuthority }], protocol: 2 as const, state: "active" as const, revoked: false },
+    { publicKey: hubC.auth.publicKey, name: "Studio Idle", routes: [{ name: "Direct" as const, url: hubC.url, certificateAuthority: cert.certificateAuthority }], protocol: 2 as const, state: "active" as const, revoked: false },
+  ];
+  const nonce = randomBytes(32).toString("base64url");
+  const manifest: NetworkManifest = {
+    v: 2,
+    id: networkId(hubA.auth.publicKey, nonce),
+    authorityKey: hubA.auth.publicKey,
+    genesisNonce: nonce,
+    name: "ThreeHostBalanceTest",
+    revision: 1,
+    hosts,
+    devices: [],
+    revokedMembers: [],
+    blockedBindings: [],
+  };
+  const membership = { manifest, signature: hubA.auth.signNetworkManifest(manifest) };
+  for (const [idx, hub] of ([hubA, hubB, hubC] as const).entries()) {
+    await hub.store.db.run(
+      "INSERT INTO meta(key,value) VALUES('private-network:v1',?)",
+      [JSON.stringify({
+        v: 1,
+        routes: hosts[idx]!.routes,
+        membership,
+        imported: {},
+        revokedMembers: [],
+        revokedHosts: [],
+        retiredNetworks: [],
+        admissions: [],
+        peers: [],
+        proofs: [],
+        intents: {},
+        lastSyncedAt: Date.now(),
+        waiting: false,
+      })],
+    );
+  }
+  return { root, aDir, bDir, cDir, hubA, hubB, hubC, idA, idB, idC };
+}
+
+describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot auto-host engine delegation", () => {
+  it("returns deterministic selectionReason values and strips hostSelectionReason in legacy 1.6.0 wire projection", () => {
+    const base = { online: true, engineAvailable: true, quotaExhausted: false, latencyMs: 12 };
+    const candidates: HostBalanceCandidate[] = [
+      { ...base, hostId: "h_busy", hostName: "Busy", preference: "normal", resources: makeResources(85, 82, 2, 1) },
+      { ...base, hostId: "h_less", hostName: "Less", preference: "less_often", resources: makeResources(10, 25, 0, 0) },
+      { ...base, hostId: "h_idle", hostName: "Idle", preference: "normal", resources: makeResources(12, 30, 0, 0) },
+    ];
+    const idlePick = selectBalancedHost(candidates, { requireResources: true });
+    expect(idlePick.selected?.hostId).toBe("h_idle");
+    expect(idlePick.selectionReason).toBe("least_busy");
+
+    const preferPick = selectBalancedHost([
+      ...candidates.slice(0, 2),
+      { ...candidates[2]!, preference: "prefer" },
+    ], { requireResources: true });
+    expect(preferPick.selected?.hostId).toBe("h_idle");
+    expect(preferPick.selectionReason).toBe("preferred");
+
+    const lessOnlyPick = selectBalancedHost([candidates[1]!], { requireResources: true });
+    expect(lessOnlyPick.selected?.hostId).toBe("h_less");
+    expect(lessOnlyPick.selectionReason).toBe("less_often");
+
+    expect(parseAutoEngineTarget("auto", "engine:codex")).toEqual({ engine: "codex" });
+    expect(parseAutoEngineTarget("auto", "engine:claude@claude-sonnet-4-6")).toEqual({ engine: "claude", model: "claude-sonnet-4-6" });
+    expect(parseAutoEngineTarget("macmini", "engine:codex")).toBeUndefined();
+
+    const legacy = legacyDispatchTicket({
+      id: "tk_1",
+      dispatcherBotId: "disp",
+      conversationId: "conv_1",
+      title: "Test",
+      status: "queued",
+      paused: false,
+      hostId: "hub_1",
+      hostName: "Studio Idle",
+      hostSelectionReason: "least_busy",
+      attempts: [{
+        id: "ta_1",
+        botId: "w_1",
+        engine: "codex",
+        model: "",
+        effort: "",
+        conversationId: "c_1",
+        inputMessageId: "m_1",
+        hostId: "hub_1",
+        hostName: "Studio Idle",
+        hostSelectionReason: "least_busy",
+        startedAt: 1,
+      }],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect("hostSelectionReason" in legacy).toBe(false);
+    expect("hostSelectionReason" in legacy.attempts[0]!).toBe(false);
+  });
+
+  it("dispatches across 3 TLS Hosts with visible hostSelectionReason, returns results to origin chat, and supports pre-start Host redirect", async () => {
+    const { aDir, bDir, cDir, hubA, hubB, hubC, idA, idB, idC } = await startThreeHostNetwork();
+
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,role) VALUES('disp','Chief',?,'claude','','','dispatcher')", [hashSecret("disp-secret")]);
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,role) VALUES('w_a_codex','Local Codex','fixture','codex','','','worker')");
+    await hubB.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,role) VALUES('w_b_codex','Remote B Codex','fixture','codex','','','worker')");
+    await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,role) VALUES('w_c_codex','Remote C Codex','fixture','codex','','','worker')");
+    const home = await hubA.store.createConversation("owner", ["disp"], "Chief Home", "home-3h");
+
+    // Authorize Hub A's dispatcher on Hub B and Hub C.
+    for (const remoteHub of [hubB, hubC]) {
+      await updateCrossHostDispatchGrants(
+        (remoteHub as any).remoteDispatchCtx,
+        "owner",
+        "owner-device",
+        { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: true },
+        async () => undefined,
+        async () => undefined,
+      );
+    }
+
+    const catalogFor = () => ({ engines: ENGINES.map(id => ({ id, available: id === "codex" || id === "claude", models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "" })) });
+    hubA.dispatch.workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_a_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(aDir, "tickets", ticketId),
+    };
+    (hubB.dispatch as { workers: unknown }).workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_b_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(bDir, "tickets", ticketId),
+      remoteDispatchWorker: async () => "w_b_codex",
+      remoteTicketWorkspace: async (_s: string, id: string) => ({ path: path.join(bDir, "remote", id) }),
+    };
+    (hubC.dispatch as { workers: unknown }).workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_c_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(cDir, "tickets", ticketId),
+      remoteDispatchWorker: async () => "w_c_codex",
+      remoteTicketWorkspace: async (_s: string, id: string) => ({ path: path.join(cDir, "remote", id) }),
+    };
+
+    // Configure 3 Hosts: Hub A busy (maxConcurrent=1 + 1 active working ticket), Hub B less_often, Hub C idle normal.
+    await hubA.dispatch.updateSettings("owner", "disp", {
+      settings: {
+        ...defaultDispatcherSettings(),
+        mode: "ask",
+        maxConcurrent: 4,
+        nodes: [
+          { hostId: idA, enabled: true, maxConcurrent: 1, preference: "normal" },
+          { hostId: idB, enabled: true, maxConcurrent: 2, preference: "less_often" },
+          { hostId: idC, enabled: true, maxConcurrent: 2, preference: "normal" },
+        ],
+      },
+      expectedRevision: (await hubA.dispatch.settings("owner", "disp")).revision,
+    });
+    // Saturate Hub A with 1 busy ticket so Hub A is busy/at capacity.
+    await hubA.store.db.run(
+      "INSERT INTO dispatch_tickets(id,dispatcher_bot_id,conversation_id,request_id,title,request,status,paused,attempts_json,host_id,host_name,created_at,updated_at) VALUES('tk_busy','disp',?,'req_busy','Busy job','busy','working',0,'[]',?,'MacBook Busy',1,1)",
+      [home.id, idA],
+    );
+
+    // 1. Auto-select Host dispatch picks Hub C ("Studio Idle") with visible hostSelectionReason!
+    const created = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_auto_1",
+      title: "Run unit checks",
+      request: "Run checks on the least busy machine",
+      conversationId: home.id,
+    });
+    const dispatched = await hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_go_1",
+      ticketId: created.id,
+      engine: "codex",
+      hostId: "auto",
+    });
+    expect(dispatched.hostId).toBe(idC);
+    expect(dispatched.hostName).toBe("Studio Idle");
+    expect(dispatched.hostSelectionReason).toBe("least_busy");
+    expect(dispatched.attempts[0]?.hostSelectionReason).toBe("least_busy");
+
+    // Overview projection exposes hostName + hostSelectionReason for the task card UI.
+    const overview = await hubA.dispatch.overview(owner, "disp", { conversationId: home.id, excerpts: true });
+    const card = overview.tickets.find(t => t.id === created.id)!;
+    expect(card.hostName).toBe("Studio Idle");
+    expect(card.hostSelectionReason).toBe("least_busy");
+
+    // Attempting to redirect an already-working ticket MUST be rejected with 409 ticket_working.
+    await expect(hubA.dispatch.redirect(owner, "disp", { ticketId: created.id, hostId: idB }))
+      .rejects.toMatchObject({ code: "ticket_working", status: 409 });
+
+    // Complete remote worker turn on Hub C -> sweep brings the result back to Hub A's originating conversation!
+    const remoteAttempt = dispatched.attempts[0]!;
+    await hubC.store.publishBotMessage("w_c_codex", {
+      conversationId: remoteAttempt.remoteConversationId!,
+      replyTo: remoteAttempt.remoteMessageId!,
+      blocks: [{ type: "text", text: "All checks passed on Studio Idle!" }],
+      status: "complete",
+    });
+    await hubC.store.acknowledgeDelivery("w_c_codex", remoteAttempt.remoteMessageId!);
+    await hubA.dispatch.sweep();
+
+    const settled = await hubA.dispatch.show(owner, created.id);
+    expect(settled.status).toBe("needs_review");
+    expect(settled.result).toContain("All checks passed on Studio Idle!");
+    const homeMessages = await hubA.store.db.all<{ blocks_json: string }>(
+      "SELECT blocks_json FROM messages WHERE conversation_id=? ORDER BY created_at ASC",
+      [home.id],
+    );
+    expect(homeMessages.some(m => m.blocks_json.includes("All checks passed on Studio Idle!"))).toBe(true);
+
+    // 2. Pre-start Host redirect on a queued ticket: initially planned on Studio Idle (least_busy),
+    //    owner redirects BEFORE start to Workstation LessOften (manual), then re-picks with "auto" back to Studio Idle!
+    const queued = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_queued_redirect",
+      title: "Queued task",
+      request: "Wait before starting",
+      conversationId: home.id,
+    });
+    const redirectedManual = await hubA.dispatch.redirect(owner, "disp", {
+      ticketId: queued.id,
+      hostId: idB,
+    });
+    expect(redirectedManual.status).toBe("queued");
+    expect(redirectedManual.hostId).toBe(idB);
+    expect(redirectedManual.hostName).toBe("Workstation LessOften");
+    expect(redirectedManual.hostSelectionReason).toBe("manual");
+
+    const redirectedAuto = await hubA.dispatch.redirect(owner, "disp", {
+      ticketId: queued.id,
+      hostId: "auto",
+    });
+    expect(redirectedAuto.status).toBe("queued");
+    expect(redirectedAuto.hostId).toBe(idC);
+    expect(redirectedAuto.hostName).toBe("Studio Idle");
+    expect(redirectedAuto.hostSelectionReason).toBe("least_busy");
+  });
+
+  it("delegates Bot-to-Bot work to auto/engine:<X> across 3 TLS Hosts by load/preference/spreading without leaking ungranted Bots", async () => {
+    const { hubA, hubB, hubC, idA, idB, idC } = await startThreeHostNetwork();
+
+    // Source Bot on Hub A + target Codex Bots on Hub A, Hub B, Hub C.
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('coord','Coordinator','s','claude','',1)");
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_a','Codex Busy','s','codex','',1)");
+    await hubB.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_b','Codex LessOften','s','codex','',1)");
+    await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_c','Codex Idle','s','codex','',1)");
+    // Ungranted secret Bot on Hub C — must NEVER be chosen or leaked when ungranted.
+    await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('kimi_secret','Secret Kimi','s','kimi','',1)");
+
+    // Grant coord -> codex_a, codex_b, codex_c (NOT kimi_secret).
+    await hubA.botMessages.grant({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_a" }, async () => undefined);
+    await hubB.botMessages.grant({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_b" }, async () => undefined);
+    await hubC.botMessages.grant({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_c" }, async () => undefined);
+
+    // Deterministic Host resource telemetry: A busy, B idle, C idle.
+    let resA = makeResources(86, 84, 3, 1);
+    let resB = makeResources(14, 32, 0, 0);
+    let resC = makeResources(12, 30, 0, 0);
+    hubA.botMessages.readBalanceResources = async () => resA;
+    hubB.botMessages.readBalanceResources = async () => resB;
+    hubC.botMessages.readBalanceResources = async () => resC;
+
+    // Set Hub B to less_often via owner balance preferences API.
+    await hubA.botMessages.updateHostBalancePreferences("owner", "owner-dev", {
+      hostPreferences: { [hubB.auth.publicKey]: "less_often" },
+    });
+
+    // 1. Delegate to auto/engine:codex -> MUST choose Hub C (Studio Idle, least_busy), NOT busy A or less_often B!
+    const target1 = await hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:codex",
+      requestId: "auto_req_1",
+      sourceBot: "coord",
+      data: { newConversation: "Auto Delegation 1" },
+    }, "coord", async () => undefined, true) as any;
+    expect(target1).toMatchObject({
+      hostId: idC,
+      hostName: "Studio Idle",
+      botId: "codex_c",
+      botName: "Codex Idle",
+      selectionReason: "least_busy",
+    });
+
+    // Idempotency: retrying with the same requestId stays pinned to Hub C even if preferences change!
+    await hubA.botMessages.updateHostBalancePreferences("owner", "owner-dev", {
+      hostPreferences: { [hubB.auth.publicKey]: "prefer" },
+    });
+    const replay1 = await hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:codex",
+      requestId: "auto_req_1",
+      sourceBot: "coord",
+      data: { newConversation: "Auto Delegation 1" },
+    }, "coord", async () => undefined, true) as any;
+    expect(replay1.hostId).toBe(idC);
+    expect(replay1.botId).toBe("codex_c");
+
+    // 2. With Hub B set to "prefer", a new request picks Hub B with selectionReason: "preferred"!
+    const target2 = await hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:codex",
+      requestId: "auto_req_2",
+      sourceBot: "coord",
+      data: { newConversation: "Auto Delegation 2" },
+    }, "coord", async () => undefined, true) as any;
+    expect(target2).toMatchObject({
+      hostId: idB,
+      hostName: "Workstation LessOften",
+      botId: "codex_b",
+      selectionReason: "preferred",
+    });
+
+    // 3. Send message to chosen target & read reply via messages wait!
+    const sent = await hubA.botMessages.local({
+      operation: "send",
+      host: target2.hostId,
+      bot: target2.botId,
+      conversation: target2.conversationId,
+      requestId: "auto_req_2",
+      sourceBot: "coord",
+      data: { text: "Please analyze module X" },
+    }, "coord", async () => undefined, true) as any;
+    await hubB.store.publishBotMessage("codex_b", {
+      conversationId: target2.conversationId,
+      replyTo: sent.messageId,
+      blocks: [{ type: "text", text: "Analysis from Workstation LessOften complete." }],
+      status: "complete",
+    });
+    await hubB.store.acknowledgeDelivery("codex_b", sent.messageId);
+    const waited = await hubA.botMessages.local({
+      operation: "wait",
+      host: target2.hostId,
+      bot: target2.botId,
+      conversation: target2.conversationId,
+      requestId: "auto_req_2_wait",
+      sourceBot: "coord",
+      data: { messageId: sent.messageId },
+    }, "coord", async () => undefined, true) as any;
+    expect(waited.status).toBe("completed");
+    expect(waited.text).toContain("Analysis from Workstation LessOften complete.");
+
+    // 4. With Hub B and Hub C both normal & equally idle (and Hub A manual_only),
+    //    consecutive delegations MUST spread across BOTH Hosts (never always pick the first one!).
+    resB = makeResources(15, 30, 0, 0);
+    resC = makeResources(15, 30, 0, 0);
+    await hubA.botMessages.updateHostBalancePreferences("owner", "owner-dev", {
+      hostPreferences: { [hubA.auth.publicKey]: "manual_only" },
+    });
+    const picks = new Set<string>();
+    for (let i = 3; i <= 6; i++) {
+      const t = await hubA.botMessages.local({
+        operation: "resolve",
+        host: "auto",
+        bot: "engine:codex",
+        requestId: `auto_spread_${i}`,
+        sourceBot: "coord",
+        data: { newConversation: `Spread ${i}` },
+      }, "coord", async () => undefined, true) as any;
+      picks.add(t.hostId);
+    }
+    expect(picks.has(idB)).toBe(true);
+    expect(picks.has(idC)).toBe(true);
+    expect(picks.has(idA)).toBe(false);
+
+    // 5. Ungranted engine (kimi_secret has NO grant) MUST fail with 409 bot_message_no_eligible_host and leak nothing!
+    await expect(hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:kimi",
+      requestId: "auto_kimi_denied",
+      sourceBot: "coord",
+      data: { newConversation: "Unauthorized Engine" },
+    }, "coord", async () => undefined, true)).rejects.toMatchObject({ code: "bot_message_no_eligible_host", status: 409 });
+  });
+});

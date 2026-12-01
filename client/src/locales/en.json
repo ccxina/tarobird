@@ -7360,5 +7360,17 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "优先主机": "Preferred",
+  "最空闲": "Least busy",
+  "低负载": "Low load",
+  "少用主机": "Less often",
+  "额度预警": "Quota warning",
+  "工单已开始执行，无法在执行中切换主机。": "This ticket is already running and cannot be redirected to another Host.",
+  "仅可在工单开始执行前切换主机。": "You can only redirect a ticket to another Host before it starts.",
+  "当前没有可切换的可用主机。": "No other eligible Host is available right now.",
+  "收起主机": "Hide Hosts",
+  "选择目标主机": "Choose target Host",
+  "开始前可切换到其他可用主机": "Redirect to another eligible Host before it starts",
+  "正在读取主机状态…": "Checking Host status..."
 }

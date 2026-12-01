@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Activity, Cpu, MemoryStick, RefreshCw, Scale } from "lucide-react";
 import {
+  HOST_BALANCE_PREFERENCES_PATH,
   defaultLoadBalancingPreferences,
   type HostBalancePreference,
   type LoadBalancingPreferences,
@@ -112,6 +113,16 @@ export function LoadBalancingSettings({
     if (pref === "normal") delete nextPrefs[publicKey];
     else nextPrefs[publicKey] = pref;
     onChange({ ...current, hostPreferences: nextPrefs });
+    // Best-effort sync to online owner Hubs so Bot-to-Bot auto-host delegation honors owner preferences (#88).
+    for (const entry of hosts) {
+      const conn = entry.connection;
+      if (conn?.state.status === "online" && conn.state.user?.role === "owner") {
+        void conn.http(HOST_BALANCE_PREFERENCES_PATH, {
+          method: "PUT",
+          body: JSON.stringify({ hostPreferences: nextPrefs }),
+        }).catch(() => undefined);
+      }
+    }
   };
 
   return <section className="lb-settings" aria-label={t("负载均衡")}>

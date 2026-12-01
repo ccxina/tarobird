@@ -863,7 +863,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     if (argument || command === "conversations" && sub !== "list") throw new Error("请使用 conversations list 或 messages send|wait|allow|revoke|grants|steering。");
     if (command === "conversations" && [v.ids, v.yes, v.folder, v["new-folder"], v.unfiled, v.revision, v["request-id"]].some(value => value !== undefined)) throw new Error("conversations list 不接受批量修改参数。");
     await output(await runBotMessagesCommand(directory, sub!, {
-      host: v.host, bot: v.bot, to: v.to, "source-bot": v["source-bot"], "context-message": v["context-message"], "text-file": v["text-file"], file: v.file,
+      host: v.host, bot: v.bot, engine: v.engine, model: v.model, to: v.to, "source-bot": v["source-bot"], "context-message": v["context-message"], "text-file": v["text-file"], file: v.file,
       "new-conversation": v["new-conversation"], message: v.message, timeout: v.timeout, out: v.out, "request-id": v["request-id"], from: v.from, "cross-host": v["cross-host"],
       delivery: v.delivery, enabled: v.enabled,
     }, abort.signal)); return;

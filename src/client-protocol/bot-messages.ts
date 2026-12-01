@@ -9,6 +9,8 @@ function networkCanonical(value: unknown): string {
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 export const BOT_MESSAGES_CAPABILITY = "bot-messages.v1";
+export const AUTO_ENGINE_TARGET_BOT_PREFIX = "engine:" as const;
+export const AUTO_ENGINE_PROBE_TARGET_BOT = "__auto_engine__" as const;
 export const BOT_PASSPORT_TTL_MS = 60_000;
 // The local call encloses bounded route probes, pacing and one file exchange.
 export const BOT_LOCAL_REQUEST_TIMEOUT_MS = 120_000;
@@ -41,8 +43,20 @@ export type BotLocalRequest = z.infer<typeof botLocalRequestSchema>;
 export const botMessageTargetSchema = z.object({
   hostId: id, hostName: z.string().max(512), botId: id, botName: z.string().max(512),
   conversationId: id, conversationName: z.string().max(512),
+  selectionReason: z.enum(["preferred", "least_busy", "low_load", "less_often"]).optional(),
 }).strict();
 export type BotMessageTarget = z.infer<typeof botMessageTargetSchema>;
+/** Parse `"auto"` + `"engine:<engine>[@<model>]"` Bot-to-Bot load-balanced target (#88). */
+export function parseAutoEngineTarget(host: string, bot: string): { engine: string; model?: string } | undefined {
+  if (host !== "auto" || !bot.startsWith(AUTO_ENGINE_TARGET_BOT_PREFIX)) return undefined;
+  const raw = bot.slice(AUTO_ENGINE_TARGET_BOT_PREFIX.length).trim();
+  const at = raw.indexOf("@");
+  const engine = (at >= 0 ? raw.slice(0, at) : raw).trim().toLowerCase();
+  const model = at >= 0 ? raw.slice(at + 1).trim() : "";
+  if (!/^[a-z0-9_-]{1,32}$/.test(engine)) return undefined;
+  if (model && (model.length > 128 || !/^(?!-)[A-Za-z0-9._:/@+[\]-]+$/.test(model))) return undefined;
+  return { engine, ...(model ? { model } : {}) };
+}
 export function isBotControl(text: string): boolean { return /^\s*\/[a-z][\w.-]*(?:@[\w-]+)?(?=\s|$)/iu.test(text); }
 /** IDs take precedence; a name never picks the first result. */
 export class TargetResolutionError extends Error {}
