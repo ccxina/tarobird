@@ -236,6 +236,11 @@ describe("keyboard-shortcuts (#191)", () => {
       return { ok: true, registered: true, accelerator };
     };
     const bootPromise = syncDesktopGlobalShortcutsOnBoot();
+    // While boot restore ack for saved U is still pending (and default T may remain active in OS),
+    // assigning T to an in-app action MUST already be rejected as a conflict with show_app!
+    const pendingFallbackConflict = await updateKeyboardShortcut("toggle_side", "Mod+Shift+T", true);
+    expect(pendingFallbackConflict).toEqual({ ok: false, reason: "conflict", conflictWith: "show_app" });
+    expect(getKeyboardShortcuts().toggle_side).toBe(DEFAULT_KEYBOARD_SHORTCUTS.toggle_side);
     // Queue a conflicting edit (Mod+Shift+K is used by side_chat) while boot restore is still pending:
     const conflictingQueued = updateKeyboardShortcut("show_app", "Mod+Shift+K", true);
     releaseBoot();

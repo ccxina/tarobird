@@ -420,6 +420,7 @@ const listeners = new Set<() => void>();
 let storageBound = false;
 let globalMutationChain: Promise<unknown> = Promise.resolve();
 let pendingGlobalTarget: string | null = null;
+let pendingGlobalFallback: string | null = null;
 
 function sameMap(a: KeyboardShortcutMap, b: KeyboardShortcutMap): boolean {
   return SHORTCUT_DEFINITIONS.every((def) => a[def.id] === b[def.id]);
@@ -605,10 +606,17 @@ export async function updateKeyboardShortcut(
     if (pendingGlobalTarget && candidateSig === platformSignature(pendingGlobalTarget, isMac)) {
       return { ok: false, reason: "conflict", conflictWith: "show_app" };
     }
-    // Also reject conflicts with the currently active OS global shortcut (e.g. when the saved
-    // custom binding failed registration and the OS kept the fallback default binding active).
-    if (globalRuntime.activeBinding) {
-      const activeNorm = normalizeShortcut(globalRuntime.activeBinding);
+    // Also reject conflicts with any global shortcut that may remain active in the OS
+    // (the settled activeBinding, a pending update's prior/fallback binding, or the OS
+    // boot default before the desktop boot restore ack has settled).
+    const protectedGlobalBindings = new Set<string>();
+    if (globalRuntime.activeBinding) protectedGlobalBindings.add(globalRuntime.activeBinding);
+    if (pendingGlobalFallback) protectedGlobalBindings.add(pendingGlobalFallback);
+    if ((isDesktop() || Boolean(testGlobalShortcutUpdater())) && globalRuntime.status === "idle") {
+      protectedGlobalBindings.add(DEFAULT_KEYBOARD_SHORTCUTS.show_app);
+    }
+    for (const rawProtected of protectedGlobalBindings) {
+      const activeNorm = normalizeShortcut(rawProtected);
       if (activeNorm && candidateSig === platformSignature(activeNorm, isMac)) {
         return { ok: false, reason: "conflict", conflictWith: "show_app" };
       }
@@ -632,11 +640,13 @@ export async function updateKeyboardShortcut(
 
     const priorActive = globalRuntime.activeBinding;
     pendingGlobalTarget = validated.binding;
+    pendingGlobalFallback = priorActive;
     let outcome: GlobalShortcutApplyOutcome;
     try {
       outcome = await applyGlobalShortcut("show_app", validated.binding, priorActive);
     } finally {
       pendingGlobalTarget = null;
+      pendingGlobalFallback = null;
     }
     // Always re-read the latest shortcuts map after the async OS round-trip so
     // any in-app shortcut edits saved while the native ack was pending (including
@@ -717,7 +727,15 @@ export function syncDesktopGlobalShortcutsOnBoot(): Promise<void> {
   if (!isDesktop() && !testGlobalShortcutUpdater()) return Promise.resolve();
   return enqueueGlobalShortcutTask(async () => {
     const saved = getKeyboardShortcuts();
-    const outcome = await applyGlobalShortcut("show_app", saved.show_app, DEFAULT_KEYBOARD_SHORTCUTS.show_app);
+    pendingGlobalTarget = saved.show_app;
+    pendingGlobalFallback = DEFAULT_KEYBOARD_SHORTCUTS.show_app;
+    let outcome: GlobalShortcutApplyOutcome;
+    try {
+      outcome = await applyGlobalShortcut("show_app", saved.show_app, DEFAULT_KEYBOARD_SHORTCUTS.show_app);
+    } finally {
+      pendingGlobalTarget = null;
+      pendingGlobalFallback = null;
+    }
     if (outcome.ok) {
       setGlobalRuntime({
         status: "ok",
