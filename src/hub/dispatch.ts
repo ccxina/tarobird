@@ -202,6 +202,8 @@ export class HubDispatch {
   private readonly autoAdvanceNextProbe = new Map<string, number>();
   private generation = 0;
   private sweepCursor = "";
+  private uncertainStopCursor = "";
+  private uncertainStatusCursor = "";
   constructor(readonly store: HubStore, readonly options: DispatchOptions) {}
   private get db() { return this.store.db; }
   private async readUncertainRemoteStart(ticketId: string): Promise<UncertainRemoteStart | undefined> {
@@ -2107,12 +2109,42 @@ export class HubDispatch {
   }
   private async sweepOnce(): Promise<void> {
     const generation = this.generation;
-    const uncertainKeys = await this.db.serial(() => this.db.all<{ key: string }>(
-      "SELECT key FROM meta WHERE key LIKE ? ORDER BY key LIMIT 64",
-      [`${UNCERTAIN_REMOTE_START_PREFIX}%`],
-    ));
-    if (uncertainKeys.length) {
-      await Promise.allSettled(uncertainKeys.map(row => this.reconcileUncertainStart(row.key.slice(UNCERTAIN_REMOTE_START_PREFIX.length))));
+    const { uncertainStopKeys, uncertainStatusKeys } = await this.db.serial(async () => {
+      // Prioritize explicit pause/cancel uncertain starts on their own rotating bounded page
+      // so retained read-only uncertain markers can never starve stop retries (#88).
+      const stopWhere = "key LIKE ? AND json_valid(value) AND json_extract(value,'$.stopRequested') IS NOT NULL";
+      const stopBatch = await this.db.all<{ key: string }>(
+        `SELECT key FROM meta WHERE ${stopWhere} AND key>? ORDER BY key LIMIT 16`,
+        [`${UNCERTAIN_REMOTE_START_PREFIX}%`, this.uncertainStopCursor],
+      );
+      const stopRows = stopBatch.length || !this.uncertainStopCursor
+        ? stopBatch
+        : await this.db.all<{ key: string }>(
+            `SELECT key FROM meta WHERE ${stopWhere} ORDER BY key LIMIT 16`,
+            [`${UNCERTAIN_REMOTE_START_PREFIX}%`],
+          );
+      // Rotate read-only uncertain starts via keyset pagination so every record beyond
+      // the first page is revisited across sweeps without dropping unconfirmed identities (#88).
+      const statusWhere = "key LIKE ? AND (NOT json_valid(value) OR json_extract(value,'$.stopRequested') IS NULL)";
+      const statusBatch = await this.db.all<{ key: string }>(
+        `SELECT key FROM meta WHERE ${statusWhere} AND key>? ORDER BY key LIMIT 32`,
+        [`${UNCERTAIN_REMOTE_START_PREFIX}%`, this.uncertainStatusCursor],
+      );
+      const statusRows = statusBatch.length || !this.uncertainStatusCursor
+        ? statusBatch
+        : await this.db.all<{ key: string }>(
+            `SELECT key FROM meta WHERE ${statusWhere} ORDER BY key LIMIT 32`,
+            [`${UNCERTAIN_REMOTE_START_PREFIX}%`],
+          );
+      return { uncertainStopKeys: stopRows, uncertainStatusKeys: statusRows };
+    });
+    this.uncertainStopCursor = uncertainStopKeys.length === 16 ? (uncertainStopKeys.at(-1)?.key ?? "") : "";
+    this.uncertainStatusCursor = uncertainStatusKeys.length === 32 ? (uncertainStatusKeys.at(-1)?.key ?? "") : "";
+    if (uncertainStopKeys.length) {
+      await Promise.allSettled(uncertainStopKeys.map(row => this.reconcileUncertainStart(row.key.slice(UNCERTAIN_REMOTE_START_PREFIX.length))));
+    }
+    if (uncertainStatusKeys.length) {
+      await Promise.allSettled(uncertainStatusKeys.map(row => this.reconcileUncertainStart(row.key.slice(UNCERTAIN_REMOTE_START_PREFIX.length))));
     }
     const { rows, hasPendingNotices, hasPendingSummaries, hasQueuedBatches } = await this.db.serial(async () => {
       const batch = await this.db.all<TicketRow>("SELECT * FROM dispatch_tickets WHERE status='working' AND id>? ORDER BY id LIMIT 64", [this.sweepCursor]);

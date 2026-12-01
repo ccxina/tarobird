@@ -1631,7 +1631,144 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
       "SELECT id FROM conversations WHERE title='Delayed before remote handler'",
     )).toHaveLength(0);
 
-    // Restore workers & callPeer cleanly
+    // --- 16. R12: 64 retained earlier-key read-only uncertain markers MUST NOT starve either an
+    //         explicit pause/cancel stop retry at #65 (prioritized immediately on sweep 1) OR a
+    //         read-only uncertain start at #65 (reached via bounded rotating keyset pagination) (#88). ---
+    const padTicketIds: string[] = [];
+    const nowR12 = Date.now();
+    for (let i = 0; i < 64; i++) {
+      const padId = `tk_000_pad_${String(i).padStart(2, "0")}`;
+      padTicketIds.push(padId);
+      await hubA.store.db.run(
+        "INSERT INTO dispatch_tickets(id,dispatcher_bot_id,conversation_id,request_id,title,request,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        [padId, "disp", home.id, `r12_pad_${i}`, `Retained uncertain ${i}`, `Retained read-only uncertain request ${i}`, "queued", nowR12, nowR12],
+      );
+      await hubA.store.db.run(
+        "INSERT INTO meta(key,value) VALUES(?,?)",
+        [
+          `dispatch:uncertain-start:${padId}`,
+          JSON.stringify({
+            hostId: idC,
+            hostName: "Studio Idle",
+            remoteRequestId: `r12_pad_req_${i}`,
+            requestId: `r12_pad_${i}`,
+            engine: "codex",
+            model: "",
+            effort: "",
+            title: `Retained uncertain ${i}`,
+            request: `Retained read-only uncertain request ${i}`,
+            hostSelectionReason: "manual",
+            at: nowR12,
+          }),
+        ],
+      );
+    }
+
+    // 16a. 65th ticket with explicit cancel after temporary route 404 -> MUST be retried on sweep 1!
+    const r12StopTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r12_stop_create",
+      title: "Fairness stop ticket #65",
+      request: "Execute on C, drop ack, route 404 on stop, then recover behind 64 markers",
+      conversationId: home.id,
+    });
+    let r12DropStopOnce = true;
+    let r12FailStopRoute = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      const payload = data as { remoteRequestId?: string } | undefined;
+      if (routePath === "/api/bot-messages/dispatch/status" && payload?.remoteRequestId?.startsWith("r12_pad_req_")) {
+        throw new HubError("ticket_not_found", 404);
+      }
+      if (routePath === "/api/bot-messages/dispatch/run" && r12DropStopOnce) {
+        r12DropStopOnce = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new HubError("bot_message_transport_timeout", 504);
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop" && r12FailStopRoute) {
+        throw new HubError("bot_message_peer_rejected", 404);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r12_stop_go",
+      ticketId: r12StopTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "bot_message_transport_timeout", status: 504 });
+    await hubA.dispatch.action("owner", r12StopTicket.id, {
+      requestId: "req_r12_stop_cancel",
+      action: "cancel",
+    });
+    expect((await hubC.store.db.get<{ stop_requested: string | null }>(
+      "SELECT stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, drop ack, route 404 on stop, then recover behind 64 markers"],
+    ))?.stop_requested).toBeNull();
+
+    // Recover route -> VERY FIRST sweep MUST deliver stop to #65 despite 64 earlier read-only markers!
+    r12FailStopRoute = false;
+    await hubA.dispatch.sweep();
+    const r12StopRemote = await hubC.store.db.get<{ input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, drop ack, route 404 on stop, then recover behind 64 markers"],
+    );
+    expect(r12StopRemote?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r12StopRemote!.input_message_id, r12StopRemote!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r12StopTicket.id)).status).toBe("cancelled");
+
+    // 16b. 65th read-only uncertain ticket behind the 64 earlier markers -> MUST be reached across
+    //      bounded rotating sweeps (<=3 sweeps with page size 32) and recover its remote attempt!
+    const r12StatusTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r12_status_create",
+      title: "Fairness read-only ticket #65",
+      request: "Execute on C, drop ack, recover via rotating read-only pagination behind 64 markers",
+      conversationId: home.id,
+    });
+    let r12DropStatusOnce = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      const payload = data as { remoteRequestId?: string } | undefined;
+      if (routePath === "/api/bot-messages/dispatch/status" && payload?.remoteRequestId?.startsWith("r12_pad_req_")) {
+        throw new HubError("ticket_not_found", 404);
+      }
+      if (routePath === "/api/bot-messages/dispatch/run" && r12DropStatusOnce) {
+        r12DropStatusOnce = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new HubError("bot_message_transport_timeout", 504);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r12_status_go",
+      ticketId: r12StatusTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "bot_message_transport_timeout", status: 504 });
+    for (let s = 0; s < 3; s++) {
+      await hubA.dispatch.sweep();
+      if ((await hubA.dispatch.show(owner, r12StatusTicket.id)).status === "working") break;
+    }
+    const r12Recovered = await hubA.dispatch.show(owner, r12StatusTicket.id);
+    expect(r12Recovered.status).toBe("working");
+    expect(r12Recovered.attempts.at(-1)?.remoteTicketId).toBeTruthy();
+    // All 64 earlier unconfirmed read-only markers MUST remain retained (never cleared on 404)!
+    const retainedPadCount = await hubA.store.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'dispatch:uncertain-start:tk_000_pad_%'",
+    );
+    expect(retainedPadCount?.n).toBe(64);
+
+    // Clean up synthetic pad markers & restore workers/callPeer cleanly
+    await hubA.store.db.run("DELETE FROM meta WHERE key LIKE 'dispatch:uncertain-start:tk_000_pad_%'");
+    await hubA.store.db.run("DELETE FROM dispatch_tickets WHERE id LIKE 'tk_000_pad_%'");
     (hubC.dispatch as { workers: unknown }).workers = origWorkersC;
     hubA.dispatch.remote!.callPeer = origCallPeer;
   }, 45_000);
