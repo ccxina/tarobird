@@ -349,5 +349,96 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       expect(bConv.modelOverrides).toBeUndefined();
     }, { timeout: 8_000 });
     (hub as any).callBot = origCallBot;
-  }, 25_000);
+
+    // --- Case 5 (#343 R12): Irrevocable rename held PAST the 2s readStatus() budget across BOTH
+    //     (a) WS disconnect + stale hello reconnect, and (b) online 504 + heartbeat refreshStatus()!
+    //     Hub MUST NOT prematurely retire the pending-global-clear marker on stale Sol status;
+    //     once rename finishes, convB Luna model override MUST be cleared while preserving low effort! ---
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" })).status).toBe(200);
+
+    let enteredRename5!: () => void;
+    const rename5Entered = new Promise<void>((r) => { enteredRename5 = r; });
+    let releaseRename5!: () => void;
+    const rename5Gate = new Promise<void>((r) => { releaseRename5 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename5();
+      await rename5Gate;
+    };
+
+    const slowReconnectReq = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-astra", scope: "global" });
+    await rename5Entered;
+    (hub as any).bots.get("bot_r11").ws.close(4009, "simulated_disconnect_slow_rename");
+    const slowReconnect503 = await slowReconnectReq;
+    expect(slowReconnect503.status).toBe(503);
+
+    // Keep rename paused PAST Gateway's 2s readStatus() timeout so reconnect sends instance.hello with old Sol!
+    await vi.waitFor(() => {
+      expect((hub as any).bots.get("bot_r11")?.ready).toBe(true);
+    }, { timeout: 6_000 });
+    // Even AFTER stale hello arrived, pending-global-clear marker MUST STILL be present!
+    const markerAfterStaleHello = await hub.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      ["pending-global-clear:bot_r11:model"],
+    );
+    expect(markerAfterStaleHello).toBeTruthy();
+
+    // Release slow rename -> Astra commits -> Hub clears Luna model override while preserving low effort!
+    releaseRename5();
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6-astra");
+      const bConv = await hub.store.conversation("owner", convB.id);
+      expect(bConv.modelOverrides).toBeUndefined();
+      expect(bConv.effortOverrides).toEqual({ bot_r11: "low" });
+      const m = await hub.store.db.get("SELECT value FROM meta WHERE key=?", ["pending-global-clear:bot_r11:model"]);
+      expect(m).toBeUndefined();
+    }, { timeout: 8_000 });
+
+    // (b) Online WS + 504 + refreshStatus() while rename is held >2s -> stale ping suppressed & marker kept!
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    let shortenProbe6 = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        shortenProbe6 = true;
+        return origCallBot(id, method, params, 400);
+      }
+      if (id === "bot_r11" && method === "model.get" && shortenProbe6) {
+        shortenProbe6 = false;
+        return origCallBot(id, method, params, 400);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+    let enteredRename6!: () => void;
+    const rename6Entered = new Promise<void>((r) => { enteredRename6 = r; });
+    let releaseRename6!: () => void;
+    const rename6Gate = new Promise<void>((r) => { releaseRename6 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename6();
+      await rename6Gate;
+    };
+
+    const slowOnline504Req = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6.1-sol", scope: "global" });
+    await rename6Entered;
+    const slowOnline504 = await slowOnline504Req;
+    expect(slowOnline504.status).toBe(504);
+
+    // Trigger real heartbeat status refresh while rename is still blocked (>2s timeout inside readStatus)!
+    await gw.transport.refreshStatus();
+    const markerAfterSlowRefresh = await hub.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      ["pending-global-clear:bot_r11:model"],
+    );
+    expect(markerAfterSlowRefresh).toBeTruthy();
+
+    releaseRename6();
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+      const bConv = await hub.store.conversation("owner", convB.id);
+      expect(bConv.modelOverrides).toBeUndefined();
+      expect(bConv.effortOverrides).toEqual({ bot_r11: "low" });
+      const m = await hub.store.db.get("SELECT value FROM meta WHERE key=?", ["pending-global-clear:bot_r11:model"]);
+      expect(m).toBeUndefined();
+    }, { timeout: 8_000 });
+    (hub as any).callBot = origCallBot;
+  }, 45_000);
 });

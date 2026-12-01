@@ -187,9 +187,10 @@ export class GatewayTransport {
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) void writeFrame(ws, value, this.fragments).catch(() => ws.terminate());
   }
-  private async readStatus(): Promise<void> {
+  private async readStatus(): Promise<{ stale: boolean }> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     try {
       const file = path.join(this.options.stateDir, "config.json");
       const reading = (async () => {
@@ -200,11 +201,12 @@ export class GatewayTransport {
         const workspacePath = rawWorkspace ? path.resolve(rawWorkspace) : path.resolve(path.join(this.options.stateDir, "workspace"));
         return botRuntimeStatusSchema.parse({ engine: config.engine ?? this.options.engine ?? "", model: config.model ?? "", effort: config.effort ?? "", workspacePath });
       })();
-      const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => { controller.abort(); this.options.onWarning?.("gateway_metadata_read_timeout"); resolve(undefined); }, 2000); timer.unref(); });
+      const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => { timedOut = true; controller.abort(); this.options.onWarning?.("gateway_metadata_read_timeout"); resolve(undefined); }, 2000); timer.unref(); });
       const status = await Promise.race([reading, timeout]);
       // A late read must not overwrite metadata from a newer refresh.
-      if (status) this.status = status;
-    } catch { /* Keep the last valid metadata; never publish config contents/errors. */ }
+      if (status && this.pendingSettingsCommits.size === 0) this.status = status;
+      return { stale: timedOut || this.pendingSettingsCommits.size > 0 };
+    } catch { /* Keep the last valid metadata; never publish config contents/errors. */ return { stale: timedOut || this.pendingSettingsCommits.size > 0 }; }
     finally { if (timer) clearTimeout(timer); controller.abort(); }
   }
   /** No journal entries: publish current metadata after commands and heartbeats,
@@ -212,8 +214,9 @@ export class GatewayTransport {
   refreshStatus(): Promise<void> {
     const update = this.statusTail.then(async () => {
       if (this.stopped || !this.ready) return;
-      await this.readStatus();
-      if (!this.stopped && this.ready) this.send({ v: 1, type: "ping", status: this.status });
+      const { stale } = await this.readStatus();
+      // Never publish stale cached metadata while an irrevocable config rename is still committing (#343).
+      if (!this.stopped && this.ready && !stale) this.send({ v: 1, type: "ping", status: this.status });
     });
     this.statusTail = update.catch(() => undefined); return this.statusTail;
   }

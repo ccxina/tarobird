@@ -250,6 +250,7 @@ export class HubServer {
   private closing?: Promise<void>;
   private readonly httpTasks = new Set<Promise<unknown>>();
   private readonly confirmedGatewayTimeouts = new WeakSet<Error>();
+  private readonly pendingGlobalReconcileProbes = new Map<string, Promise<void>>();
   private readonly connections = new Set<Socket>();
   private botManager?: BotManager;
   private hostDrainControl: Promise<void> = Promise.resolve();
@@ -1623,6 +1624,7 @@ export class HubServer {
     let tracked!: Promise<void>;
     const body = prev.then(async () => {
       if (barrier) await this.waitForActiveBotDispatches(botId);
+      await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined);
       await fn();
     });
     tracked = body.finally(() => {
@@ -1637,7 +1639,7 @@ export class HubServer {
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
       const releaseDispatch = await this.acquireBotDispatch(id);
       try {
-      await this.reconcilePendingGlobalOverrides(id).catch(() => undefined);
+      await this.reconcilePendingGlobalOverrides(id, { probeIfUnchanged: true }).catch(() => undefined);
       if (this.stopping || this.hostDrainStatus().draining) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store);
@@ -1747,17 +1749,39 @@ export class HubServer {
   }
   /** Reconciles any durable pending global model/effort clear marker left behind by an
    * unreachable lost-ack RPC once Gateway reports its committed Bot status (#343).
-   * Retains the marker on transient SQLite failures so subsequent retries succeed. */
-  private async reconcilePendingGlobalOverrides(botId: string): Promise<void> {
+   * Retains the marker on transient SQLite failures and NEVER retires an unchanged marker
+   * based solely on cached/hello/ping status — only after an authoritative config-mutex
+   * `model.get` / `effort.get` probe confirms `priorRevision` is unchanged! */
+  private async reconcilePendingGlobalOverrides(botId: string, options?: { probeIfUnchanged?: boolean }): Promise<void> {
+    if (options?.probeIfUnchanged) {
+      const inflight = this.pendingGlobalReconcileProbes.get(botId);
+      if (inflight) return inflight;
+      const run = this.reconcilePendingGlobalOverridesInner(botId, true).finally(() => {
+        if (this.pendingGlobalReconcileProbes.get(botId) === run) this.pendingGlobalReconcileProbes.delete(botId);
+      });
+      this.pendingGlobalReconcileProbes.set(botId, run);
+      return run;
+    }
+    return this.reconcilePendingGlobalOverridesInner(botId, false);
+  }
+  private async reconcilePendingGlobalOverridesInner(botId: string, probeIfUnchanged: boolean): Promise<void> {
+    const markerRows = await this.store.db.serial(() =>
+      this.store.db.all<{ key: string; value: string }>(
+        "SELECT key,value FROM meta WHERE key IN (?,?)",
+        [`pending-global-clear:${botId}:model`, `pending-global-clear:${botId}:effort`],
+      ),
+    );
+    if (!markerRows.length) return;
     const bot = await this.store.db.serial(() =>
       this.store.db.get<{ engine: string; model: string; effort: string }>("SELECT engine,model,effort FROM bots WHERE id=? AND deleted_at IS NULL", [botId]),
     );
     if (!bot) return;
+    let scheduleBackgroundProbe = false;
     for (const field of ["model", "effort"] as const) {
       const key = `pending-global-clear:${botId}:${field}`;
-      const row = await this.store.db.serial(() => this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [key]));
+      const row = markerRows.find((r) => r.key === key);
       if (!row) continue;
-      let marker: { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string };
+      let marker: { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string; priorRevision?: string };
       try {
         const parsed: unknown = JSON.parse(row.value);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_marker");
@@ -1767,23 +1791,18 @@ export class HubServer {
         await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
         continue;
       }
-      const committed = field === "model"
-        ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
-        : bot.effort === (marker.effort ?? "");
-      const unchanged = field === "model"
-        ? bot.model === (marker.priorModel ?? "")
-        : bot.effort === (marker.priorEffort ?? "");
-      if (committed) {
+      const applyCommitted = async (engine: string, model: string, effort: string, broadcastStatus: boolean) => {
         try {
           const supported = Array.isArray(marker.supportedEfforts) ? marker.supportedEfforts : undefined;
           const tx = await this.store.updateBotAndClearConversationOverrides(
             "owner",
             botId,
-            { engine: bot.engine, model: bot.model, effort: bot.effort },
+            { engine, model, effort },
             field,
             supported ? { isEffortSupported: (eff) => supported.includes(eff) } : {},
           );
           await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
+          if (broadcastStatus) await this.broadcastBotStatus(botId);
           for (const changed of tx.cleared) {
             await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
           }
@@ -1791,13 +1810,74 @@ export class HubServer {
           // Transient SQLite failure: keep the durable marker intact so a later retry
           // (next ping, reconnect, or turn dispatch) completes reconciliation cleanly.
         }
+      };
+      const committed = field === "model"
+        ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
+        : bot.effort === (marker.effort ?? "");
+      const unchanged = field === "model"
+        ? bot.model === (marker.priorModel ?? "")
+        : bot.effort === (marker.priorEffort ?? "");
+      if (committed) {
+        await applyCommitted(bot.engine, bot.model, bot.effort, false);
       } else if (unchanged) {
-        // Definite non-commit: Gateway still holds the prior committed value.
-        await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+        if (!probeIfUnchanged) {
+          // Cached/hello/ping status showing the prior value cannot prove an irrevocable rename
+          // has finished or aborted (e.g., if readStatus hit its 2s budget): retain the marker
+          // and schedule an authoritative config-mutex RPC probe outside the WS frame chain (#343).
+          scheduleBackgroundProbe = true;
+          continue;
+        }
+        if (!this.bots.get(botId)?.ready) continue;
+        // Authoritative probe acquires Gateway's config.json file mutex, so it waits for any
+        // in-flight rename to finish before returning the post-commit revision (#343).
+        if (field === "model") {
+          const probe = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+            .then((raw) => modelResultSchema.parse(raw))
+            .catch(() => undefined);
+          if (!probe?.ok) continue;
+          const s = probe.settings;
+          const probeCommitted = s.model === (marker.model ?? "") && s.effort === (marker.effort ?? "")
+            && (!marker.priorRevision || s.revision !== marker.priorRevision);
+          const probeUnchanged = marker.priorRevision
+            ? s.revision === marker.priorRevision
+            : (s.model === (marker.priorModel ?? ""));
+          if (probeCommitted) {
+            await applyCommitted(s.engine, s.model, s.effort, true);
+          } else if (probeUnchanged) {
+            await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+          } else {
+            await this.store.botStatus(botId, { engine: s.engine, model: s.model, effort: s.effort }).catch(() => undefined);
+            await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+            await this.broadcastBotStatus(botId).catch(() => undefined);
+          }
+        } else {
+          const probe = await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+            .then((raw) => effortResultSchema.parse(raw))
+            .catch(() => undefined);
+          if (!probe?.ok) continue;
+          const s = probe.settings;
+          const probeCommitted = s.effort === (marker.effort ?? "")
+            && (!marker.priorRevision || s.revision !== marker.priorRevision);
+          const probeUnchanged = marker.priorRevision
+            ? s.revision === marker.priorRevision
+            : (s.effort === (marker.priorEffort ?? ""));
+          if (probeCommitted) {
+            await applyCommitted(s.engine, s.model, s.effort, true);
+          } else if (probeUnchanged) {
+            await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+          } else {
+            await this.store.botStatus(botId, { engine: s.engine, model: s.model, effort: s.effort }).catch(() => undefined);
+            await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+            await this.broadcastBotStatus(botId).catch(() => undefined);
+          }
+        }
       } else {
         // Gateway has moved to a newer unrelated value; retire the superseded marker.
         await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
       }
+    }
+    if (scheduleBackgroundProbe && this.bots.get(botId)?.ready) {
+      this.trackTask(this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined));
     }
   }
   private instanceSocket(ws: WebSocket): void {
@@ -2030,7 +2110,7 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
-      await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
+      await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined);
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
       const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
@@ -3504,7 +3584,7 @@ export class HubServer {
                   // the next botStatus sync reconciles SQLite if Gateway did persist the change.
                   await this.store.db.serial(() => this.store.db.run(
                     "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    [`pending-global-clear:${botId}:model`, JSON.stringify({ model: input.model, effort: nextBotEffort, supportedEfforts: nextSupported, priorModel: settings.model })],
+                    [`pending-global-clear:${botId}:model`, JSON.stringify({ model: input.model, effort: nextBotEffort, supportedEfforts: nextSupported, priorModel: settings.model, priorEffort: settings.effort, priorRevision: settings.revision })],
                   )).catch(() => undefined);
                 }
                 throw err;
@@ -3661,7 +3741,7 @@ export class HubServer {
                 if (!probe?.ok) {
                   await this.store.db.serial(() => this.store.db.run(
                     "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    [`pending-global-clear:${botId}:effort`, JSON.stringify({ effort: input.effort, priorEffort: settings.effort })],
+                    [`pending-global-clear:${botId}:effort`, JSON.stringify({ effort: input.effort, priorEffort: settings.effort, priorRevision: settings.revision })],
                   )).catch(() => undefined);
                 }
                 throw err;
