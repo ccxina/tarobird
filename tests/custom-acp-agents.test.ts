@@ -578,4 +578,304 @@ describe("custom ACP agents (#339)", () => {
     expect(badBotRes.status).toBe(409);
     expect((await badBotRes.json() as { error: string }).error).toBe("bot_engine_unavailable");
   });
+
+  it("rejects unsupported ACP major versions, preserves split UTF-8 CJK/emoji stdout chunks, guards transient session/load failures, enforces strict permission scopes, and prevents concurrent requestId receipt collision (#339)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "custom-acp-edge-"));
+    roots.push(root);
+
+    // 1. Unsupported protocolVersion: 2 rejected by probe, HubCustomAgents.save (zero dirty file), and adapter
+    const v2Script = path.join(root, "acp-v2.cjs");
+    await writeFile(v2Script, `#!/usr/bin/env node
+const readline = require("node:readline");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, agentCapabilities: {} } }) + "\\n");
+  }
+});
+`, "utf8");
+    await chmod(v2Script, 0o755);
+
+    const v2Probe = await probeCustomAcpAgent({ executable: process.execPath, args: [v2Script] });
+    expect(v2Probe.ok).toBe(false);
+    if (!v2Probe.ok) expect(v2Probe.code).toBe("protocol_incompatible");
+
+    const regDir = path.join(root, "hub-reg");
+    await mkdir(regDir, { recursive: true });
+    const registry = new HubCustomAgents(regDir, () => process.env);
+    await expect(registry.save({
+      requestId: "req-v2",
+      revision: registry.list().revision,
+      agent: { id: "v2-agent", name: "V2 Agent", executable: process.execPath, args: [v2Script] },
+    })).rejects.toMatchObject({ status: 400, message: "custom_agent_probe_failed:protocol_incompatible" });
+    expect(existsSync(customAgentsFile(regDir))).toBe(false);
+
+    const v2Adapter = new CustomAcpAdapter({ id: "v2-agent", name: "V2 Agent", executable: process.execPath, args: [v2Script] });
+    try {
+      await expect(v2Adapter.sendUserMessage("tarobot-1", { text: "hi", files: [] })).rejects.toThrow(/unsupported ACP protocolVersion/i);
+    } finally {
+      await v2Adapter.destroy();
+    }
+
+    // 2. Mid-codepoint UTF-8 split across stdout Buffer chunks (CJK + 4-byte emoji) in BOTH probe and adapter
+    const utf8SplitScript = path.join(root, "acp-utf8-split.cjs");
+    await writeFile(utf8SplitScript, `#!/usr/bin/env node
+const readline = require("node:readline");
+function writeSplitUtf8(obj, needle) {
+  const buf = Buffer.from(JSON.stringify(obj) + "\\n", "utf8");
+  const idx = buf.indexOf(Buffer.from(needle, "utf8"));
+  if (idx > 0) {
+    // Split RIGHT AFTER the first UTF-8 byte of a multi-byte character!
+    process.stdout.write(buf.subarray(0, idx + 1));
+    setTimeout(() => {
+      process.stdout.write(buf.subarray(idx + 1));
+    }, 15);
+  } else {
+    process.stdout.write(buf);
+  }
+}
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    writeSplitUtf8({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "utf8-agent", title: "中文探针🚀" }, agentCapabilities: {} },
+    }, "探");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "utf8_s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    writeSplitUtf8({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "前缀你好🚀🎉" } } },
+    }, "你");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    }, 45);
+  }
+});
+`, "utf8");
+    await chmod(utf8SplitScript, 0o755);
+
+    const utf8Probe = await probeCustomAcpAgent({ executable: process.execPath, args: [utf8SplitScript] });
+    expect(utf8Probe.ok).toBe(true);
+    if (utf8Probe.ok) expect(utf8Probe.capabilities.agentTitle).toBe("中文探针🚀");
+
+    const utf8Adapter = new CustomAcpAdapter({ id: "utf8-agent", name: "UTF8 Agent", executable: process.execPath, args: [utf8SplitScript] });
+    try {
+      const resp = await utf8Adapter.sendUserMessage("tarobot-utf8", { text: "ping", files: [] });
+      expect(resp.text).toBe("前缀你好🚀🎉");
+      expect(resp.text).not.toContain("\uFFFD");
+    } finally {
+      await utf8Adapter.destroy();
+    }
+
+    // 3. Transient session/load error (-32603) MUST preserve bound session (never silently switch to session/new!)
+    //    while explicit session-not-found falls back to session/new.
+    const loadStateFile = path.join(root, "load-mode.txt");
+    await writeFile(loadStateFile, "transient", "utf8");
+    const loadScript = path.join(root, "acp-load.cjs");
+    await writeFile(loadScript, `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const stateFile = process.argv[2];
+let newCalls = 0;
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + "\\n");
+  } else if (msg.method === "session/load") {
+    const mode = fs.readFileSync(stateFile, "utf8").trim();
+    if (mode === "transient") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "temporary storage unavailable" } }) + "\\n");
+    } else if (mode === "missing") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "session not found" } }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }) + "\\n");
+    }
+  } else if (msg.method === "session/new") {
+    newCalls += 1;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "fresh_" + newCalls } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sid=" + msg.params.sessionId + ";newCalls=" + newCalls } } },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`, "utf8");
+    await chmod(loadScript, 0o755);
+
+    const loadAdapter = new CustomAcpAdapter({ id: "load-agent", name: "Load Agent", executable: process.execPath, args: [loadScript, loadStateFile] });
+    try {
+      const seenSessions: string[] = [];
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/temporary storage unavailable/i);
+      // MUST NOT have created or emitted a fresh session!
+      expect(seenSessions).toEqual([]);
+
+      // Once storage recovers, same bound_history resumes cleanly with zero session/new calls!
+      await writeFile(loadStateFile, "ok", "utf8");
+      const resumed = await loadAdapter.sendUserMessage("bound_history", {
+        text: "after recovery",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      });
+      expect(resumed.sessionId).toBeUndefined();
+      expect(seenSessions).toEqual(["bound_history"]);
+      expect(resumed.text).toBe("sid=bound_history;newCalls=0");
+
+      // Explicit session-not-found on a different missing ID falls back to session/new.
+      await writeFile(loadStateFile, "missing", "utf8");
+      const recreated = await loadAdapter.sendUserMessage("gone_history", { text: "recreate", files: [] });
+      expect(recreated.sessionId).toBe("fresh_1");
+      expect(recreated.text).toBe("sid=fresh_1;newCalls=1");
+    } finally {
+      await loadAdapter.destroy();
+    }
+
+    // 4. Strict permission scope mapping (allow_always listed first, allow_always-only, unknown-only)
+    const permScript = path.join(root, "acp-perm.cjs");
+    await writeFile(permScript, `#!/usr/bin/env node
+const readline = require("node:readline");
+let reqId = 500;
+const pending = new Map();
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (typeof msg.id === "number" && !("method" in msg)) {
+    const cb = pending.get(msg.id);
+    if (cb) { pending.delete(msg.id); cb(msg.result); }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { permissionCapabilities: { requestPermission: true } } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "perm_s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt[0].text;
+    let options;
+    if (text.includes("ALWAYS_FIRST")) {
+      options = [
+        { optionId: "opt_always", name: "Always", kind: "allow_always" },
+        { optionId: "opt_once", name: "Once", kind: "allow_once" },
+        { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
+      ];
+    } else if (text.includes("ONLY_ALWAYS")) {
+      options = [
+        { optionId: "opt_always", name: "Always", kind: "allow_always" },
+        { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
+      ];
+    } else if (text.includes("ONLY_ONCE")) {
+      options = [
+        { optionId: "opt_once", name: "Once", kind: "allow_once" },
+        { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
+      ];
+    } else {
+      options = [{ optionId: "opt_mystery", name: "Mystery", kind: "unknown_kind" }];
+    }
+    const pid = reqId++;
+    pending.set(pid, (res) => {
+      const outcomeStr = res && res.outcome ? (res.outcome.outcome + ":" + (res.outcome.optionId || "none")) : "none";
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: outcomeStr } } },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    });
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: pid,
+      method: "session/request_permission",
+      params: { sessionId: msg.params.sessionId, toolCall: { title: "shell" }, options },
+    }) + "\\n");
+  }
+});
+`, "utf8");
+    await chmod(permScript, 0o755);
+
+    const permAdapter = new CustomAcpAdapter({ id: "perm-agent", name: "Perm Agent", executable: process.execPath, args: [permScript] });
+    try {
+      // allow_always listed BEFORE allow_once -> owner once approval MUST pick opt_once!
+      const p1 = await permAdapter.sendUserMessage("tarobot-p", {
+        text: "ALWAYS_FIRST",
+        files: [],
+        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+      });
+      expect(p1.text).toBe("selected:opt_once");
+
+      // Owner session approval picks opt_always
+      const p2 = await permAdapter.sendUserMessage(p1.sessionId!, {
+        text: "ALWAYS_FIRST",
+        files: [],
+        onApprovalRequest: async () => ({ behavior: "allow", scope: "session" }),
+      });
+      expect(p2.text).toBe("selected:opt_always");
+
+      // Agent offers ONLY allow_always -> owner once approval MUST NOT escalate (rejects/cancels)!
+      const p3 = await permAdapter.sendUserMessage(p1.sessionId!, {
+        text: "ONLY_ALWAYS",
+        files: [],
+        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+      });
+      expect(p3.text).toBe("selected:opt_reject");
+
+      // Agent offers ONLY allow_once -> owner session approval safely narrows to opt_once!
+      const p4 = await permAdapter.sendUserMessage(p1.sessionId!, {
+        text: "ONLY_ONCE",
+        files: [],
+        onApprovalRequest: async () => ({ behavior: "allow", scope: "session" }),
+      });
+      expect(p4.text).toBe("selected:opt_once");
+
+      // Agent offers ONLY unknown option kind -> owner allow fails closed (cancelled)!
+      const p5 = await permAdapter.sendUserMessage(p1.sessionId!, {
+        text: "UNKNOWN_ONLY",
+        files: [],
+        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+      });
+      expect(p5.text).toBe("cancelled:none");
+    } finally {
+      await permAdapter.destroy();
+    }
+
+    // 5. Concurrent different save() calls with the same requestId/revision MUST NOT share one success receipt!
+    const { script: goodScript } = await makeMockFixture();
+    const initialRev = registry.list().revision;
+    const settled = await Promise.allSettled([
+      registry.save({
+        requestId: "same-req-id",
+        revision: initialRev,
+        agent: { id: "agent-alpha", name: "Agent A", executable: process.execPath, args: [goodScript, "--profile", "genericagent"] },
+      }),
+      registry.save({
+        requestId: "same-req-id",
+        revision: initialRev,
+        agent: { id: "agent-alpha", name: "Agent B", executable: process.execPath, args: [goodScript, "--profile", "genericagent"] },
+      }),
+    ]);
+    const fulfilled = settled.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<HubCustomAgents["save"]>>> => r.status === "fulfilled");
+    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({ status: 409, message: "custom_agents_request_conflict" });
+
+    // Reusing the save requestId for remove() MUST also fail with 409 custom_agents_request_conflict!
+    const revAfterSave = registry.list().revision;
+    await expect(registry.remove("agent-alpha", { requestId: "same-req-id", revision: revAfterSave }))
+      .rejects.toMatchObject({ status: 409, message: "custom_agents_request_conflict" });
+
+    // Valid remove with its own requestId succeeds and identical replay is idempotent, while different ID conflicts!
+    await registry.remove("agent-alpha", { requestId: "del-req-1", revision: revAfterSave });
+    const replayedDel = await registry.remove("agent-alpha", { requestId: "del-req-1", revision: revAfterSave });
+    expect(replayedDel.agents).toEqual([]);
+    await expect(registry.remove("agent-other", { requestId: "del-req-1", revision: revAfterSave }))
+      .rejects.toMatchObject({ status: 409, message: "custom_agents_request_conflict" });
+  });
 });

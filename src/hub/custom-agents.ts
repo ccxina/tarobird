@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   customAgentDeleteInputSchema,
   customAgentIdSchema,
@@ -20,8 +21,53 @@ import {
   readCustomAgentsFile,
   writeCustomAgentsFileAtomic,
   type StoredCustomAgent,
+  type StoredCustomAgentsFile,
 } from "../runtime/custom-acp-agents.js";
 import { HubError } from "./store.js";
+
+function fingerprintCustomAgentSave(input: CustomAgentSaveInput): string {
+  return createHash("sha256")
+    .update(JSON.stringify({
+      op: "save",
+      id: input.agent.id,
+      name: input.agent.name,
+      executable: input.agent.executable,
+      args: input.agent.args,
+      cwd: input.agent.cwd ?? "",
+    }))
+    .digest("hex");
+}
+
+function fingerprintCustomAgentRemove(id: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ op: "remove", id }))
+    .digest("hex");
+}
+
+function sameLegacySavePayload(saved: CustomAgentEntry | undefined, input: CustomAgentSaveInput): boolean {
+  return Boolean(
+    saved
+    && saved.name === input.agent.name
+    && saved.executable === input.agent.executable
+    && JSON.stringify(saved.args) === JSON.stringify(input.agent.args)
+    && (saved.cwd ?? "") === (input.agent.cwd ?? ""),
+  );
+}
+
+function verifyReplayReceipt(
+  stored: StoredCustomAgentsFile,
+  requestId: string,
+  expectedFingerprint: string,
+  legacyMatch?: () => boolean,
+): boolean {
+  if (stored.receipt?.requestId !== requestId) return false;
+  if (stored.receipt.fingerprint) {
+    if (stored.receipt.fingerprint === expectedFingerprint) return true;
+    throw new HubError("custom_agents_request_conflict", 409);
+  }
+  if (legacyMatch && legacyMatch()) return true;
+  throw new HubError("custom_agents_request_conflict", 409);
+}
 
 export class HubCustomAgents {
   constructor(
@@ -86,29 +132,31 @@ export class HubCustomAgents {
   async save(rawInput: CustomAgentSaveInput): Promise<{ state: CustomAgentsState; probe: CustomAgentProbeResult }> {
     const input = customAgentSaveInputSchema.parse(rawInput);
     const env = this.envProvider();
+    const fingerprint = fingerprintCustomAgentSave(input);
 
-    const existing = this.read();
-    if (existing.receipt?.requestId === input.requestId) {
+    const buildReplayResponse = (stored: StoredCustomAgentsFile): { state: CustomAgentsState; probe: CustomAgentProbeResult } | null => {
       const state = this.list(input.requestId);
       const saved = state.agents.find((a) => a.id === input.agent.id);
-      const samePayload = saved
-        && saved.name === input.agent.name
-        && saved.executable === input.agent.executable
-        && JSON.stringify(saved.args) === JSON.stringify(input.agent.args)
-        && (saved.cwd ?? "") === (input.agent.cwd ?? "");
-      if (samePayload && saved.capabilities) {
-        return {
-          state,
-          probe: {
-            ok: true,
-            resolvedExecutable: saved.resolvedExecutable ?? saved.executable,
-            elapsedMs: 0,
-            capabilities: saved.capabilities,
-          },
-        };
+      if (!verifyReplayReceipt(stored, input.requestId, fingerprint, () => sameLegacySavePayload(saved, input))) {
+        return null;
       }
-      throw new HubError("custom_agents_request_conflict", 409);
-    }
+      if (!saved || !saved.capabilities) {
+        throw new HubError("custom_agents_request_conflict", 409);
+      }
+      return {
+        state,
+        probe: {
+          ok: true,
+          resolvedExecutable: saved.resolvedExecutable ?? saved.executable,
+          elapsedMs: 0,
+          capabilities: saved.capabilities,
+        },
+      };
+    };
+
+    const existing = this.read();
+    const fastReplay = buildReplayResponse(existing);
+    if (fastReplay) return fastReplay;
 
     // Probe BEFORE taking write lock / mutating state so failed setups never leave dirty files.
     const probe = await probeCustomAcpAgent(
@@ -123,12 +171,12 @@ export class HubCustomAgents {
       throw new HubError(`custom_agent_probe_failed:${probe.code}`, 400);
     }
 
-    const state = await withFileMutex(customAgentsFile(this.directory), async () => {
+    return withFileMutex(customAgentsFile(this.directory), async () => {
       const stored = this.read();
+      const lockedReplay = buildReplayResponse(stored);
+      if (lockedReplay) return lockedReplay;
+
       const currentRevision = customAgentsRevision(stored.agents);
-      if (stored.receipt?.requestId === input.requestId) {
-        return this.list(input.requestId);
-      }
       if (input.revision !== currentRevision) {
         throw new HubError("custom_agents_revision_conflict", 409);
       }
@@ -151,23 +199,22 @@ export class HubCustomAgents {
       await writeCustomAgentsFileAtomic(this.directory, {
         version: 1,
         agents: nextAgents,
-        receipt: { requestId: input.requestId, revision: nextRevision },
+        receipt: { requestId: input.requestId, revision: nextRevision, fingerprint },
       });
-      return this.list(input.requestId);
+      return { state: this.list(input.requestId), probe };
     });
-
-    return { state, probe };
   }
 
   async remove(rawId: string, rawInput: CustomAgentDeleteInput): Promise<CustomAgentsState> {
     const id = customAgentIdSchema.parse(rawId);
     const input = customAgentDeleteInputSchema.parse(rawInput);
+    const fingerprint = fingerprintCustomAgentRemove(id);
     return withFileMutex(customAgentsFile(this.directory), async () => {
       const stored = this.read();
-      const currentRevision = customAgentsRevision(stored.agents);
-      if (stored.receipt?.requestId === input.requestId) {
+      if (verifyReplayReceipt(stored, input.requestId, fingerprint)) {
         return this.list(input.requestId);
       }
+      const currentRevision = customAgentsRevision(stored.agents);
       if (input.revision !== currentRevision) {
         throw new HubError("custom_agents_revision_conflict", 409);
       }
@@ -179,7 +226,7 @@ export class HubCustomAgents {
       await writeCustomAgentsFileAtomic(this.directory, {
         version: 1,
         agents: nextAgents,
-        receipt: { requestId: input.requestId, revision: nextRevision },
+        receipt: { requestId: input.requestId, revision: nextRevision, fingerprint },
       });
       return this.list(input.requestId);
     });

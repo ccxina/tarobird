@@ -1,6 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import type { CustomAgentCapabilities } from "../client-protocol/custom-agents.js";
-import { parseAcpInitializeCapabilities } from "../runtime/custom-acp-agents.js";
+import {
+  SUPPORTED_ACP_PROTOCOL_VERSION,
+  createUtf8LineDecoder,
+  isValidAcpJsonRpcEnvelope,
+  parseAcpInitializeCapabilities,
+} from "../runtime/custom-acp-agents.js";
 import { resolveEngineExecutable } from "../runtime/engine-process.js";
 import { readValidatedConfigFile } from "../state/instance-config.js";
 import { resolveApprovalModeForEngine, type ApprovalMode } from "../state/approval-mode.js";
@@ -43,6 +49,33 @@ type ActiveTurn = {
   abortSignal?: AbortSignal;
 };
 
+export class AcpRpcError extends Error {
+  readonly code?: number;
+  readonly data?: unknown;
+  readonly isTimeout: boolean;
+
+  constructor(message: string, options: { code?: number; data?: unknown; isTimeout?: boolean } = {}) {
+    super(message);
+    this.name = "AcpRpcError";
+    this.code = options.code;
+    this.data = options.data;
+    this.isTimeout = options.isTimeout === true;
+  }
+}
+
+function isUnrecoverableMissingSessionError(error: unknown): boolean {
+  if (!(error instanceof AcpRpcError)) return false;
+  if (error.isTimeout) return false;
+  // Standard JSON-RPC internal error (-32603) / transient storage / auth / timeout MUST preserve bound session.
+  if (error.code === -32603) return false;
+  const msg = error.message || "";
+  if (/\b(unauthori[sz]ed|unauthenticated|forbidden|auth|token|timeout|timed\s+out|unavailable|storage|database|busy|temporary|transient|rate\s*limit|internal\s+error)\b/i.test(msg)) {
+    return false;
+  }
+  if (error.code === -32002) return true;
+  return /\b(session\s+not\s+found|unknown\s+session|no\s+such\s+session|session\s+does\s+not\s+exist|session\s+expired|not\s+found)\b/i.test(msg);
+}
+
 /**
  * Host-local generic ACP stdio adapter (#339).
  * Speaks JSON-RPC 2.0 NDJSON over stdio (`initialize`, `session/new`,
@@ -51,7 +84,8 @@ type ActiveTurn = {
  */
 export class CustomAcpAdapter implements CodexAdapter {
   private child: ChildProcess | null = null;
-  private stdoutBuf = "";
+  private stdoutDecoder = createUtf8LineDecoder();
+  private stderrDecoder = new StringDecoder("utf8");
   private stderrTail = "";
   private nextRpcId = 1;
   private readonly pendingRpcs = new Map<number, PendingRpc>();
@@ -108,7 +142,7 @@ export class CustomAcpAdapter implements CodexAdapter {
       if (timeoutMs !== null && timeoutMs > 0) {
         timer = setTimeout(() => {
           this.pendingRpcs.delete(id);
-          reject(new Error(`Custom ACP agent "${this.agent.name}" timed out on ${method}.`));
+          reject(new AcpRpcError(`Custom ACP agent "${this.agent.name}" timed out on ${method}.`, { isTimeout: true }));
         }, timeoutMs);
         timer.unref();
       }
@@ -135,7 +169,8 @@ export class CustomAcpAdapter implements CodexAdapter {
     this.child = null;
     this.initialized = null;
     this.liveCapabilities = null;
-    this.stdoutBuf = "";
+    this.stdoutDecoder = createUtf8LineDecoder();
+    this.stderrDecoder = new StringDecoder("utf8");
     this.liveSessions.clear();
     this.appliedSessionModels.clear();
     this.activeTurns.clear();
@@ -161,14 +196,23 @@ export class CustomAcpAdapter implements CodexAdapter {
       windowsHide: true,
     });
     this.child = child;
-    this.stdoutBuf = "";
+    this.stdoutDecoder = createUtf8LineDecoder();
+    this.stderrDecoder = new StringDecoder("utf8");
     this.stderrTail = "";
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      this.stderrTail = (this.stderrTail + String(chunk)).slice(-2048);
+      const decoded = typeof chunk === "string" ? chunk : this.stderrDecoder.write(chunk);
+      this.stderrTail = (this.stderrTail + decoded).slice(-2048);
+    });
+    child.stderr?.on("end", () => {
+      const tail = this.stderrDecoder.end();
+      if (tail) this.stderrTail = (this.stderrTail + tail).slice(-2048);
     });
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      this.handleStdout(String(chunk));
+      this.handleStdoutLines(this.stdoutDecoder.push(chunk));
+    });
+    child.stdout?.on("end", () => {
+      this.handleStdoutLines(this.stdoutDecoder.flush());
     });
     child.once("error", (error) => {
       const err = new Error(`Custom ACP agent "${this.agent.name}" failed to start: ${error.message}`);
@@ -183,16 +227,16 @@ export class CustomAcpAdapter implements CodexAdapter {
     });
 
     this.initialized = this.sendRpc("initialize", {
-      protocolVersion: 1,
+      protocolVersion: SUPPORTED_ACP_PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: "tarobird", version: "1.7.0" },
     }, 15_000).then((res) => {
-      if (!res || typeof res !== "object") {
+      if (!res || typeof res !== "object" || Array.isArray(res)) {
         throw new Error(`Custom ACP agent "${this.agent.name}" returned an invalid initialize response.`);
       }
       const caps = parseAcpInitializeCapabilities(res as Record<string, unknown>);
       if (!caps) {
-        throw new Error(`Custom ACP agent "${this.agent.name}" returned an unsupported ACP protocolVersion.`);
+        throw new Error(`Custom ACP agent "${this.agent.name}" returned an unsupported ACP protocolVersion (only ACP v${SUPPORTED_ACP_PROTOCOL_VERSION} is supported).`);
       }
       this.liveCapabilities = caps;
       return caps;
@@ -205,14 +249,8 @@ export class CustomAcpAdapter implements CodexAdapter {
     return this.initialized;
   }
 
-  private handleStdout(chunk: string): void {
-    this.stdoutBuf += chunk;
-    let nl = this.stdoutBuf.indexOf("\n");
-    while (nl !== -1) {
-      const line = this.stdoutBuf.slice(0, nl).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-      nl = this.stdoutBuf.indexOf("\n");
-      if (!line) continue;
+  private handleStdoutLines(lines: string[]): void {
+    for (const line of lines) {
       let msg: Record<string, unknown>;
       try {
         const parsed = JSON.parse(line);
@@ -228,16 +266,22 @@ export class CustomAcpAdapter implements CodexAdapter {
         if (!pending) continue;
         this.pendingRpcs.delete(msg.id);
         if (pending.timer) clearTimeout(pending.timer);
+        if (!isValidAcpJsonRpcEnvelope(msg)) {
+          pending.reject(new AcpRpcError(`Custom ACP agent "${this.agent.name}" returned an invalid JSON-RPC 2.0 response envelope.`));
+          continue;
+        }
         if (msg.error && typeof msg.error === "object") {
-          const errMsg = typeof (msg.error as Record<string, unknown>).message === "string"
-            ? String((msg.error as Record<string, unknown>).message)
-            : "ACP JSON-RPC error";
-          pending.reject(new Error(errMsg));
+          const errRec = msg.error as Record<string, unknown>;
+          const errMsg = typeof errRec.message === "string" ? errRec.message : "ACP JSON-RPC error";
+          const code = typeof errRec.code === "number" && Number.isInteger(errRec.code) ? errRec.code : undefined;
+          pending.reject(new AcpRpcError(errMsg, { code, data: errRec.data }));
         } else {
           pending.resolve(msg.result);
         }
         continue;
       }
+
+      if (msg.jsonrpc !== "2.0") continue;
 
       // Inbound server-initiated request (e.g. session/request_permission)
       if ("id" in msg && typeof msg.method === "string") {
@@ -332,17 +376,27 @@ export class CustomAcpAdapter implements CodexAdapter {
     const options = Array.isArray(params.options)
       ? params.options.filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
       : [];
-    const pickOption = (kinds: string[]) =>
-      options.find((opt) => typeof opt.kind === "string" && kinds.includes(opt.kind))?.optionId;
-    const allowOnce = pickOption(["allow_once", "allow_always"]) ?? options[0]?.optionId;
-    const allowAlways = pickOption(["allow_always", "allow_once"]) ?? allowOnce;
-    const rejectOnce = pickOption(["reject_once", "reject_always"]);
+    // Strict exact-kind lookup: never widen an owner's one-time approval to
+    // allow_always and never fall back to unknown option kinds.
+    const pickExactKind = (kind: string): string | undefined => {
+      const found = options.find((opt) => opt.kind === kind && typeof opt.optionId === "string" && opt.optionId.length > 0);
+      return found ? (found.optionId as string) : undefined;
+    };
+    const allowOnceId = pickExactKind("allow_once");
+    const allowAlwaysId = pickExactKind("allow_always");
+    const rejectOnceId = pickExactKind("reject_once");
+    const rejectAlwaysId = pickExactKind("reject_always");
+    const denyOutcome = (): Record<string, unknown> => {
+      const rejectId = rejectOnceId ?? rejectAlwaysId;
+      return rejectId ? { outcome: "selected", optionId: rejectId } : { outcome: "cancelled" };
+    };
 
     let outcome: Record<string, unknown>;
     if (!turn) {
-      outcome = rejectOnce ? { outcome: "selected", optionId: rejectOnce } : { outcome: "cancelled" };
-    } else if (turn.approvalMode === "bypass" && allowOnce) {
-      outcome = { outcome: "selected", optionId: allowOnce };
+      outcome = denyOutcome();
+    } else if (turn.approvalMode === "bypass") {
+      const bypassId = allowOnceId ?? allowAlwaysId;
+      outcome = bypassId ? { outcome: "selected", optionId: bypassId } : { outcome: "cancelled" };
     } else if (turn.onApprovalRequest) {
       const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
       const toolName = typeof toolCall.title === "string" && toolCall.title.trim()
@@ -356,17 +410,24 @@ export class CustomAcpAdapter implements CodexAdapter {
           sessionId,
           abortSignal: turn.abortSignal,
         });
-        if (decision.behavior === "allow" && (decision.scope === "session" ? allowAlways : allowOnce)) {
-          outcome = { outcome: "selected", optionId: decision.scope === "session" ? allowAlways : allowOnce };
+        if (decision.behavior === "allow") {
+          // Owner "session" scope may pick allow_always or narrower allow_once;
+          // owner "once" scope MUST ONLY pick allow_once (never escalate to allow_always).
+          const selectedAllowId = decision.scope === "session"
+            ? (allowAlwaysId ?? allowOnceId)
+            : allowOnceId;
+          outcome = selectedAllowId
+            ? { outcome: "selected", optionId: selectedAllowId }
+            : denyOutcome();
         } else {
-          outcome = rejectOnce ? { outcome: "selected", optionId: rejectOnce } : { outcome: "cancelled" };
+          outcome = denyOutcome();
         }
       } catch {
         outcome = { outcome: "cancelled" };
       }
     } else {
       // Fail closed when normal mode has no interactive owner approval handler.
-      outcome = rejectOnce ? { outcome: "selected", optionId: rejectOnce } : { outcome: "cancelled" };
+      outcome = denyOutcome();
     }
 
     try {
@@ -384,8 +445,13 @@ export class CustomAcpAdapter implements CodexAdapter {
         await this.sendRpc("session/load", { sessionId, cwd, mcpServers: [] }, 15_000);
         this.liveSessions.set(sessionId, sessionId);
         return sessionId;
-      } catch {
-        // Fall back to starting a fresh session if the old session is no longer available.
+      } catch (error) {
+        // Only fall back to session/new when the agent explicitly reports that the
+        // session does not exist; preserve the bound session on transient errors
+        // (-32603, storage failures, auth errors, timeouts, or disconnects).
+        if (!isUnrecoverableMissingSessionError(error)) {
+          throw error;
+        }
       }
     }
 

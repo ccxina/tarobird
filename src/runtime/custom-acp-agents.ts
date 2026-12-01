@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants as fsConstants, readFileSync, statSync } from "node:fs";
 import { open, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import {
   customAgentArgSchema,
@@ -39,7 +40,11 @@ export type StoredCustomAgent = z.infer<typeof storedCustomAgentSchema>;
 export const storedCustomAgentsFileSchema = z.object({
   version: z.literal(1),
   agents: z.array(storedCustomAgentSchema).max(64),
-  receipt: z.object({ requestId: z.string(), revision: z.string() }).nullable().default(null),
+  receipt: z.object({
+    requestId: z.string(),
+    revision: z.string(),
+    fingerprint: z.string().optional(),
+  }).nullable().default(null),
 }).strict();
 
 export type StoredCustomAgentsFile = z.infer<typeof storedCustomAgentsFileSchema>;
@@ -110,14 +115,59 @@ function sanitizeText(raw: string, max = 800): string {
   return raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ").trim().slice(0, max);
 }
 
+export const SUPPORTED_ACP_PROTOCOL_VERSION = 1;
+export const SUPPORTED_ACP_PROTOCOL_VERSIONS = new Set<number>([SUPPORTED_ACP_PROTOCOL_VERSION]);
+
+/**
+ * Stateful UTF-8 NDJSON line decoder safe across arbitrary stdout chunk
+ * boundaries (including mid-codepoint CJK and 4-byte emoji splits).
+ */
+export function createUtf8LineDecoder(): {
+  push(chunk: Buffer | string): string[];
+  flush(): string[];
+} {
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  const drain = (flushRemaining: boolean): string[] => {
+    const lines: string[] = [];
+    let nl = buf.indexOf("\n");
+    while (nl !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) lines.push(line);
+      nl = buf.indexOf("\n");
+    }
+    if (flushRemaining) {
+      const tail = buf.trim();
+      buf = "";
+      if (tail) lines.push(tail);
+    }
+    return lines;
+  };
+  return {
+    push(chunk: Buffer | string): string[] {
+      buf += typeof chunk === "string" ? chunk : decoder.write(chunk);
+      return drain(false);
+    },
+    flush(): string[] {
+      buf += decoder.end();
+      return drain(true);
+    },
+  };
+}
+
+export function isValidAcpJsonRpcEnvelope(parsed: Record<string, unknown>): boolean {
+  if (parsed.jsonrpc !== "2.0") return false;
+  if ("result" in parsed && "error" in parsed) return false;
+  return true;
+}
+
 export function parseAcpInitializeCapabilities(result: Record<string, unknown>): CustomAgentCapabilities | null {
   const pv = result.protocolVersion;
-  const protocolVersion = typeof pv === "number" && Number.isInteger(pv) && pv >= 1
+  const protocolVersion = typeof pv === "number" && Number.isInteger(pv) && SUPPORTED_ACP_PROTOCOL_VERSIONS.has(pv)
     ? pv
-    : typeof pv === "string" && /^[0-9]+$/.test(pv) && Number(pv) >= 1
-      ? Number(pv)
-      : null;
-  if (!protocolVersion) return null;
+    : null;
+  if (protocolVersion === null) return null;
 
   const caps = (result.agentCapabilities && typeof result.agentCapabilities === "object"
     ? result.agentCapabilities
@@ -217,7 +267,8 @@ export async function probeCustomAcpAgent(
   return new Promise<CustomAgentProbeResult>((resolvePromise) => {
     let settled = false;
     let stderrBuf = "";
-    let stdoutBuf = "";
+    const stderrDecoder = new StringDecoder("utf8");
+    const stdoutDecoder = createUtf8LineDecoder();
     let child: ReturnType<typeof spawn> | undefined;
     const finish = (result: CustomAgentProbeResult) => {
       if (settled) return;
@@ -265,17 +316,17 @@ export async function probeCustomAcpAgent(
     });
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderrBuf = (stderrBuf + String(chunk)).slice(-2048);
+      const decoded = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+      stderrBuf = (stderrBuf + decoded).slice(-2048);
+    });
+    child.stderr?.on("end", () => {
+      const tail = stderrDecoder.end();
+      if (tail) stderrBuf = (stderrBuf + tail).slice(-2048);
     });
 
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdoutBuf += String(chunk);
-      let nl = stdoutBuf.indexOf("\n");
-      while (nl !== -1 && !settled) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        nl = stdoutBuf.indexOf("\n");
-        if (!line) continue;
+    const handleStdoutLines = (lines: string[]) => {
+      for (const line of lines) {
+        if (settled) return;
         let parsed: Record<string, unknown>;
         try {
           const val = JSON.parse(line);
@@ -286,6 +337,15 @@ export async function probeCustomAcpAgent(
             ok: false,
             code: "protocol_incompatible",
             message: "Output on stdout is not valid ACP JSON-RPC 2.0 NDJSON.",
+            ...(stderrBuf ? { stderrTail: sanitizeText(stderrBuf) } : {}),
+          });
+          return;
+        }
+        if (!isValidAcpJsonRpcEnvelope(parsed)) {
+          finish({
+            ok: false,
+            code: "protocol_incompatible",
+            message: "ACP stdout message is not a valid JSON-RPC 2.0 envelope.",
             ...(stderrBuf ? { stderrTail: sanitizeText(stderrBuf) } : {}),
           });
           return;
@@ -303,7 +363,7 @@ export async function probeCustomAcpAgent(
           });
           return;
         }
-        if (!parsed.result || typeof parsed.result !== "object") {
+        if (!parsed.result || typeof parsed.result !== "object" || Array.isArray(parsed.result)) {
           finish({
             ok: false,
             code: "protocol_incompatible",
@@ -317,7 +377,7 @@ export async function probeCustomAcpAgent(
           finish({
             ok: false,
             code: "protocol_incompatible",
-            message: "ACP initialize response is missing a supported protocolVersion.",
+            message: `ACP initialize response returned an unsupported protocolVersion (supported: ${[...SUPPORTED_ACP_PROTOCOL_VERSIONS].join(", ")}).`,
             ...(stderrBuf ? { stderrTail: sanitizeText(stderrBuf) } : {}),
           });
           return;
@@ -330,6 +390,13 @@ export async function probeCustomAcpAgent(
         });
         return;
       }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      handleStdoutLines(stdoutDecoder.push(chunk));
+    });
+    child.stdout?.on("end", () => {
+      handleStdoutLines(stdoutDecoder.flush());
     });
 
     child.once("close", (code, signal) => {
@@ -347,7 +414,7 @@ export async function probeCustomAcpAgent(
       id: 1,
       method: "initialize",
       params: {
-        protocolVersion: 1,
+        protocolVersion: SUPPORTED_ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "tarobird", version: "1.7.0" },
       },
