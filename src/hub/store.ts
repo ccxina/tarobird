@@ -493,7 +493,7 @@ export class HubStore {
     });
   }
   /** Atomically update a Bot's Hub defaults AND clear matching per-conversation overrides in ONE
-   * SQLite transaction, returning the prior snapshot so a failed Gateway RPC can roll back cleanly (#343). */
+   * SQLite transaction after Gateway persistence succeeds (#343). */
   async updateBotAndClearConversationOverrides(
     userId: string,
     botId: string,
@@ -503,7 +503,6 @@ export class HubStore {
     validate?: TransactionGuard,
   ): Promise<{
     priorBot: { engine: string; model: string; effort: string };
-    priorOverrides: Array<{ id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }>;
     cleared: Conversation[];
   }> {
     return this.db.transaction(async () => {
@@ -526,7 +525,6 @@ export class HubStore {
          WHERE m.member_type = 'bot' AND m.member_id = ?`,
         [botId],
       );
-      const priorOverrides: Array<{ id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }> = [];
       const changedIds: string[] = [];
       for (const row of rows) {
         const modelOverrides = parseConversationModelOverrides(row.model_overrides_json) ?? {};
@@ -549,11 +547,6 @@ export class HubStore {
           }
         }
         if (!modified) continue;
-        priorOverrides.push({
-          id: row.id,
-          modelOverridesJson: row.model_overrides_json ?? null,
-          effortOverridesJson: row.effort_overrides_json ?? null,
-        });
         const nextModelJson = Object.keys(modelOverrides).length ? JSON.stringify(modelOverrides) : null;
         const nextEffortJson = Object.keys(effortOverrides).length ? JSON.stringify(effortOverrides) : null;
         await this.db.run(
@@ -566,26 +559,7 @@ export class HubStore {
       for (const id of changedIds) {
         cleared.push(await this.conversationRow(id));
       }
-      return { priorBot, priorOverrides, cleared };
-    });
-  }
-  /** Compensating SQLite rollback if a Gateway RPC fails after an atomic global update (#343). */
-  async restoreBotAndConversationOverrides(
-    botId: string,
-    priorBot: { engine: string; model: string; effort: string },
-    priorOverrides: readonly { id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }[],
-  ): Promise<void> {
-    await this.db.transaction(async () => {
-      await this.db.run(
-        "UPDATE bots SET engine=?, model=?, effort=? WHERE id=?",
-        [priorBot.engine, priorBot.model, priorBot.effort, botId],
-      );
-      for (const row of priorOverrides) {
-        await this.db.run(
-          "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
-          [row.modelOverridesJson, row.effortOverridesJson, row.id],
-        );
-      }
+      return { priorBot, cleared };
     });
   }
   /** Persist or clear a single Bot's reasoning-effort override on one conversation (#343).

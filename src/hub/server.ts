@@ -1693,6 +1693,46 @@ export class HubServer {
       await this.callBot(connection.botId, "agentBus.stop", { ...stop, onlyIfProcessing: true }).catch(() => undefined);
     }
   }
+  /** Reconciles any durable pending global model/effort clear marker left behind by an
+   * unreachable lost-ack RPC once Gateway reports its committed Bot status (#343). */
+  private async reconcilePendingGlobalOverrides(botId: string): Promise<void> {
+    const bot = await this.store.db.serial(() =>
+      this.store.db.get<{ engine: string; model: string; effort: string }>("SELECT engine,model,effort FROM bots WHERE id=? AND deleted_at IS NULL", [botId]),
+    );
+    if (!bot) return;
+    for (const field of ["model", "effort"] as const) {
+      const key = `pending-global-clear:${botId}:${field}`;
+      const row = await this.store.db.serial(() => this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [key]));
+      if (!row) continue;
+      try {
+        const marker = JSON.parse(row.value) as { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string };
+        const committed = field === "model"
+          ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
+          : bot.effort === (marker.effort ?? "");
+        const unchanged = field === "model"
+          ? bot.model === (marker.priorModel ?? "")
+          : bot.effort === (marker.priorEffort ?? "");
+        if (committed) {
+          const supported = Array.isArray(marker.supportedEfforts) ? marker.supportedEfforts : undefined;
+          const tx = await this.store.updateBotAndClearConversationOverrides(
+            "owner",
+            botId,
+            { engine: bot.engine, model: bot.model, effort: bot.effort },
+            field,
+            supported ? { isEffortSupported: (eff) => supported.includes(eff) } : {},
+          );
+          await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
+          for (const changed of tx.cleared) {
+            await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
+          }
+        } else if (unchanged) {
+          await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
+        }
+      } catch {
+        await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+      }
+    }
+  }
   private instanceSocket(ws: WebSocket): void {
     let botId: string | undefined; let tail = Promise.resolve(); const reader = nodeFrameReader();
     let rejected = false;
@@ -1731,6 +1771,7 @@ export class HubServer {
           // Issue #62: open Bot steers learn their journaled outcome now, not on the sender's next wait.
           if (connection.botSteer) this.trackTask(this.botMessages.reconcileForBot(botId).catch(() => this.options.onWarning?.("bot_steer_reconcile_failed")));
           else this.trackTask(this.botMessages.closeOpenSteersForBot(botId, "worker_without_steer").catch(() => this.options.onWarning?.("bot_steer_close_failed")));
+          await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
           this.scheduleDispatch(botId);
           await this.broadcastBotStatus(botId); return;
         }
@@ -1756,6 +1797,7 @@ export class HubServer {
                   await new HubPromptQueue(this.store).registerWorker(botId, connection.queueCapable, () => active() && this.bots.get(botId!) === connection);
                 }
               }
+              await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
               await this.broadcastBotStatus(botId);
               if (change.meta) this.scheduleDispatch(botId);
             }
@@ -3346,33 +3388,64 @@ export class HubServer {
             }
             const nextSupported = supportedEffortsFor(settings, input.model);
             const nextBotEffort: EffortValue = nextSupported.includes(settings.effort) ? settings.effort : "";
-            // Commit Hub Bot defaults + clearing matching conversation overrides in ONE SQLite transaction
-            // BEFORE mutating Gateway config.json so a DB failure leaves config.json/bots/conversations
-            // untouched, and roll back SQLite if the Gateway RPC fails (#343).
-            const tx = await this.store.updateBotAndClearConversationOverrides(
-              userId,
-              botId,
-              { engine: settings.engine, model: input.model, effort: nextBotEffort },
-              "model",
-              { isEffortSupported: (eff) => nextSupported.includes(eff) },
-              validateInQueue,
-            );
-            let setRes;
+            // Commit Gateway config.json first so concurrent turns never observe uncommitted
+            // intermediate state and definite Gateway rejections (4xx) never touch SQLite or
+            // overwrite another Bot's concurrent group-chat edits (#343).
+            let setRes: Extract<z.infer<typeof modelResultSchema>, { ok: true }>;
             try {
-              setRes = modelResultSchema.parse(await this.callBot(
+              const rawSet = modelResultSchema.parse(await this.callBot(
                 botId,
                 "model.set",
                 { revision: settings.revision, model: input.model, effort: nextBotEffort },
                 BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
               ));
-              if (!setRes.ok) throw new HubError(setRes.error, 409);
+              if (!rawSet.ok) throw new HubError(rawSet.error, 409);
+              setRes = rawSet;
             } catch (err) {
-              await this.store.restoreBotAndConversationOverrides(botId, tx.priorBot, tx.priorOverrides).catch(() => undefined);
-              throw err;
+              if (err instanceof HubError && err.status >= 400 && err.status < 500) throw err;
+              // Lost/unknown Gateway ack: probe live Gateway state once to distinguish
+              // committed vs uncommitted before deciding whether to finalize SQLite.
+              const probe = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+                .then((raw) => modelResultSchema.parse(raw))
+                .catch(() => undefined);
+              if (probe?.ok && probe.settings.revision !== settings.revision
+                && probe.settings.model === input.model && probe.settings.effort === nextBotEffort) {
+                setRes = probe;
+              } else {
+                if (!probe?.ok) {
+                  // Gateway unreachable after uncertain ack: record durable pending clear so
+                  // the next botStatus sync reconciles SQLite if Gateway did persist the change.
+                  await this.store.db.run(
+                    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [`pending-global-clear:${botId}:model`, JSON.stringify({ model: input.model, effort: nextBotEffort, supportedEfforts: nextSupported, priorModel: settings.model })],
+                  ).catch(() => undefined);
+                }
+                throw err;
+              }
             }
             const { engine, model: value, effort: appliedEffort } = setRes.settings;
-            if (engine !== settings.engine || value !== input.model || appliedEffort !== nextBotEffort) {
-              await this.store.botStatus(botId, { engine, model: value, effort: appliedEffort });
+            const appliedSupported = supportedEffortsFor(setRes.settings, value);
+            let tx: { cleared: Conversation[] };
+            try {
+              tx = await this.store.updateBotAndClearConversationOverrides(
+                userId,
+                botId,
+                { engine, model: value, effort: appliedEffort },
+                "model",
+                { isEffortSupported: (eff) => appliedSupported.includes(eff) },
+                validateInQueue,
+              );
+              await this.store.db.run("DELETE FROM meta WHERE key=?", [`pending-global-clear:${botId}:model`]).catch(() => undefined);
+            } catch (dbErr) {
+              // SQLite rolled back cleanly (bots & conversations untouched); compensate Gateway
+              // back to its prior committed model/effort so config.json stays consistent.
+              await this.callBot(
+                botId,
+                "model.set",
+                { revision: setRes.settings.revision, model: settings.model, effort: settings.effort },
+                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+              ).catch(() => undefined);
+              throw dbErr;
             }
             await this.broadcastBotStatus(botId);
             for (const changed of tx.cleared) {
@@ -3482,30 +3555,53 @@ export class HubServer {
                 }
               }
             }
-            const tx = await this.store.updateBotAndClearConversationOverrides(
-              userId,
-              botId,
-              { engine: settings.engine, model: settings.model, effort: input.effort },
-              "effort",
-              {},
-              validateInQueue,
-            );
-            let setRes;
+            let setRes: Extract<z.infer<typeof effortResultSchema>, { ok: true }>;
             try {
-              setRes = effortResultSchema.parse(await this.callBot(
+              const rawSet = effortResultSchema.parse(await this.callBot(
                 botId,
                 "effort.set",
                 { revision: settings.revision, effort: input.effort },
                 BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
               ));
-              if (!setRes.ok) throw new HubError(setRes.error, 409);
+              if (!rawSet.ok) throw new HubError(rawSet.error, 409);
+              setRes = rawSet;
             } catch (err) {
-              await this.store.restoreBotAndConversationOverrides(botId, tx.priorBot, tx.priorOverrides).catch(() => undefined);
-              throw err;
+              if (err instanceof HubError && err.status >= 400 && err.status < 500) throw err;
+              const probe = await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+                .then((raw) => effortResultSchema.parse(raw))
+                .catch(() => undefined);
+              if (probe?.ok && probe.settings.revision !== settings.revision && probe.settings.effort === input.effort) {
+                setRes = probe;
+              } else {
+                if (!probe?.ok) {
+                  await this.store.db.run(
+                    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [`pending-global-clear:${botId}:effort`, JSON.stringify({ effort: input.effort, priorEffort: settings.effort })],
+                  ).catch(() => undefined);
+                }
+                throw err;
+              }
             }
             const { engine, model: botModel, effort: appliedEffort } = setRes.settings;
-            if (engine !== settings.engine || botModel !== settings.model || appliedEffort !== input.effort) {
-              await this.store.botStatus(botId, { engine, model: botModel, effort: appliedEffort });
+            let tx: { cleared: Conversation[] };
+            try {
+              tx = await this.store.updateBotAndClearConversationOverrides(
+                userId,
+                botId,
+                { engine, model: botModel, effort: appliedEffort },
+                "effort",
+                {},
+                validateInQueue,
+              );
+              await this.store.db.run("DELETE FROM meta WHERE key=?", [`pending-global-clear:${botId}:effort`]).catch(() => undefined);
+            } catch (dbErr) {
+              await this.callBot(
+                botId,
+                "effort.set",
+                { revision: setRes.settings.revision, effort: settings.effort },
+                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+              ).catch(() => undefined);
+              throw dbErr;
             }
             await this.broadcastBotStatus(botId);
             for (const changed of tx.cleared) {

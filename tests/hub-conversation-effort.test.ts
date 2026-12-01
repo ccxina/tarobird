@@ -967,4 +967,113 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(unlistedAttempt.status).toBe(409);
     expect(unlistedAttempt.json?.error).toBe("model_unavailable");
   });
+
+  it("keeps concurrent group-chat edits intact on global rejection, hides uncommitted state from live turns, and reconciles lost Gateway acks (#343 R6)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r6-343-"));
+    const botADir = path.join(root, "bot-a");
+    const botBDir = path.join(root, "bot-b");
+    await mkdir(botADir, { recursive: true });
+    await mkdir(botBDir, { recursive: true });
+    const configAPath = path.join(botADir, "config.json");
+    const configBPath = path.join(botBDir, "config.json");
+    await writeFile(configAPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+    await writeFile(configBPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const owner = await pairWs(hub, "owner_r6");
+    cleanups.push(async () => { owner.close(); });
+
+    const secretA = randomBytes(16).toString("hex");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_a", "Bot A", hashSecret(secretA)],
+    );
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_b", "Bot B", hashSecret(randomBytes(16).toString("hex"))],
+    );
+    const groupConv = await hub.store.createConversation("owner", ["bot_a", "bot_b"], "Group R6", "r6-group", { type: "group" });
+
+    const { modelSettings } = await import("../src/runtime/model-settings.js");
+    const { effortSettings } = await import("../src/runtime/effort-settings.js");
+    const origCallBot = (hub as any).callBot.bind(hub);
+
+    let pauseSetA: (() => void) | undefined;
+    let setAStarted!: () => void;
+    let setAStartedPromise = new Promise<void>((r) => { setAStarted = r; });
+    let forceRejectA = false;
+    let dropAckAfterPersistA = false;
+
+    (hub as any).callBot = async (id: string, method: string, params: unknown) => {
+      const dir = id === "bot_a" ? botADir : id === "bot_b" ? botBDir : undefined;
+      if (!dir) return origCallBot(id, method, params);
+      if (method === "model.get") return modelSettings(dir, "codex", 0);
+      if (method === "effort.get") return effortSettings(dir, "codex", 0);
+      if (method === "effort.set") return effortSettings(dir, "codex", 0, params);
+      if (method === "model.set") {
+        if (id === "bot_a" && forceRejectA) {
+          setAStarted();
+          await new Promise<void>((resolve) => { pauseSetA = resolve; });
+          return { ok: false, error: "model_conflict" };
+        }
+        if (id === "bot_a" && dropAckAfterPersistA) {
+          await modelSettings(dir, "codex", 0, params);
+          throw new Error("simulated_lost_ack");
+        }
+        return modelSettings(dir, "codex", 0, params);
+      }
+      return origCallBot(id, method, params);
+    };
+
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${owner.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    // 1. Bot A has Luna override in groupConv. Suspend Bot A's Global Astra save on Gateway.
+    expect((await api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_a", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    forceRejectA = true;
+    const pendingGlobalA = api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_a", model: "gpt-6-astra", scope: "global" });
+    await setAStartedPromise;
+
+    // While Bot A's Gateway RPC is pending:
+    // (a) Bot B saves local Astra in the SAME group chat -> 200.
+    expect((await api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_b", model: "gpt-6-astra", scope: "conversation" })).status).toBe(200);
+    // (b) Reading groupConv for a live turn on Bot A MUST still see committed Luna (NOT intermediate Sol)!
+    const midConv = await hub.store.conversationForBot("bot_a", groupConv.id);
+    expect(midConv.modelOverrides).toEqual({ bot_a: "gpt-6-luna", bot_b: "gpt-6-astra" });
+
+    // Now Bot A's Gateway RPC returns definite 409 conflict:
+    pauseSetA!();
+    const globalARes = await pendingGlobalA;
+    expect(globalARes.status).toBe(409);
+    forceRejectA = false;
+
+    // BOTH Bot A's Luna AND Bot B's concurrent Astra MUST remain intact (zero clobbering)!
+    const afterRejectConv = await hub.store.conversationForBot("bot_a", groupConv.id);
+    expect(afterRejectConv.modelOverrides).toEqual({ bot_a: "gpt-6-luna", bot_b: "gpt-6-astra" });
+
+    // 2. Lost Gateway ack after Gateway persisted Astra: Hub probes live Gateway model.get,
+    //    confirms Astra persisted, commits SQLite cleanly (clearing ONLY Bot A's Luna, keeping Bot B's Astra)!
+    dropAckAfterPersistA = true;
+    const lostAckRes = await api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_a", model: "gpt-6-astra", scope: "global" });
+    dropAckAfterPersistA = false;
+    expect(lostAckRes.status).toBe(200);
+    expect(JSON.parse(await readFile(configAPath, "utf8")).model).toBe("gpt-6-astra");
+    expect((await hub.store.bots("owner")).find((b) => b.id === "bot_a")?.model).toBe("gpt-6-astra");
+    expect((await hub.store.conversationForBot("bot_a", groupConv.id)).modelOverrides).toEqual({ bot_b: "gpt-6-astra" });
+  });
 });
