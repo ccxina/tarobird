@@ -9,7 +9,7 @@ import { sendCoreCronFailureNotification } from "../core/cron.js";
 import { CronStore } from "../state/cron-store.js";
 import { CronScheduler } from "../runtime/cron-scheduler.js";
 import { acquireInstanceLock } from "../state/instance-lock.js";
-import { loadInstanceConfig } from "../state/instance-config.js";
+import { loadInstanceConfig, type InstanceEngine } from "../state/instance-config.js";
 import { attachGateway } from "./service.js";
 import { readGatewaySecret } from "./transport.js";
 import { loadGatewayEnvironment, GATEWAY_LEGACY_IDENTITY_KEYS } from "./environment.js";
@@ -26,7 +26,7 @@ import { gatewayActiveWorkCount, gatewayDrainBlockers } from "./activity.js";
 import { createIdleWatch } from "./idle-watch.js";
 import { migrateManagedLegacyAntigravityRuntime } from "./antigravity-runtime-migration.js";
 import { settleProcessTreeKills } from "../codex/process-tree.js";
-import { inspectEngineCli, pickEngineLaunchEnv } from "../runtime/engine-cli-fingerprint.js";
+import { inspectEngineCli, pickEngineLaunchEnv, type EngineCliSnapshot } from "../runtime/engine-cli-fingerprint.js";
 
 export async function createGatewayBridge(env: EnvSource) {
  const { config, bridge } = await createBridgeDependencies(env, { transport: "gateway", startupInstructions: appAgentInstructions });
@@ -39,11 +39,32 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { "state-dir": { type: "string" }, "bot-id": { type: "string" }, "hub-url": { type: "string" } } });
   if (positionals[0] !== "run" || !values["state-dir"] || !values["bot-id"] || !values["hub-url"]) throw new Error("gateway run requires state-dir, bot-id and hub-url");
   const stateDir = path.resolve(values["state-dir"]), botId = values["bot-id"];
+  const requireCliReady = process.env.TAROBOT_REQUIRE_CLI_READY === "1";
+  delete process.env.TAROBOT_REQUIRE_CLI_READY;
   const stopCrashMonitor = monitorServiceCrashes(stateDir, botId, "gateway");
   let lock: Awaited<ReturnType<typeof acquireInstanceLock>> | undefined;
   let resolveStop: () => void = () => {}; const stopped = new Promise<void>((resolve) => { resolveStop = resolve; }); let restarting = false;
   let restartReceipts = 0, draining = false, restartRequested = false;
   let stopRequested = false, startupComplete = false, channelStop: Promise<void> | undefined;
+  let cliNotReadyNotice: Promise<void> | undefined;
+  const notifyWorkerCliNotReady = (engine: InstanceEngine): Promise<void> => {
+    if (cliNotReadyNotice) return cliNotReadyNotice;
+    cliNotReadyNotice = new Promise<void>((resolve) => {
+      if (!process.send) { resolve(); return; }
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(); } };
+      const timer = setTimeout(done, 1_000);
+      timer.unref();
+      try { process.send({ type: "worker.cli_not_ready", pid: process.pid, engine }, () => done()); }
+      catch { done(); }
+    });
+    return cliNotReadyNotice;
+  };
+  const sendWorkerCliSnapshot = (snapshot: EngineCliSnapshot, launchEnv: NodeJS.ProcessEnv): void => {
+    if (!process.send) return;
+    try { process.send({ type: "worker.cli", pid: process.pid, ...snapshot, launchEnv }); }
+    catch { /* parent supervisor already stopped or standalone run */ }
+  };
   let drainId: string | undefined, drainCommitted = false, isIdle = () => false;
   let drainBlockers = (): DrainBlocker[] => [{ botId, type: "worker", count: 1 }];
   // Only a requested restart or a committed drain waits for the worker to go quiet.
@@ -109,6 +130,15 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         const workerEnv = await loadGatewayEnvironment(stateDir, botId, process.env);
         for (const key of GATEWAY_LEGACY_IDENTITY_KEYS) delete process.env[key];
         Object.assign(process.env, workerEnv);
+        const startupConfig = await loadInstanceConfig(stateDir);
+        const cliLaunchEnv = pickEngineLaunchEnv(process.env);
+        let cliSnapshot = inspectEngineCli(startupConfig.engine, cliLaunchEnv);
+        if (requireCliReady && !cliSnapshot.fingerprint) {
+          restarting = true;
+          startupComplete = true;
+          await notifyWorkerCliNotReady(startupConfig.engine);
+          break startup;
+        }
         if (!loop.tripped) {
           await new FileWorkflowStore(stateDir).failInterruptedProcessing();
           await recoverInterruptedCoreTurns(stateDir, botId);
@@ -118,22 +148,59 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           });
         }
         if (stopRequested) break startup;
-        const startupConfig = await loadInstanceConfig(stateDir);
-        // Snapshot the concrete CLI installation and its minimal launch env
-        // immediately before adapter creation so parent watching stays locked
-        // to the exact installation this worker bound to.
-        const cliLaunchEnv = pickEngineLaunchEnv(process.env);
-        const cliSnapshot = inspectEngineCli(startupConfig.engine, cliLaunchEnv);
-        if (process.send) {
-          try { process.send({ type: "worker.cli", pid: process.pid, ...cliSnapshot, launchEnv: cliLaunchEnv }); }
-          catch { /* parent supervisor already stopped or standalone run */ }
+        // Re-check right before adapter creation and report the worker's
+        // authoritative CLI snapshot + launch env to the parent watcher.
+        const postMigrationConfig = await loadInstanceConfig(stateDir);
+        cliSnapshot = inspectEngineCli(postMigrationConfig.engine, cliLaunchEnv);
+        if (requireCliReady && !cliSnapshot.fingerprint) {
+          restarting = true;
+          startupComplete = true;
+          await notifyWorkerCliNotReady(postMigrationConfig.engine);
+          break startup;
         }
+        sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
         const { bridge } = await createGatewayBridge(process.env);
         workerBridge = bridge;
         const config = await loadInstanceConfig(stateDir), runtime = createCoreServiceRuntime({ transcribeMedia: createDefaultTranscribeVoice({ stateDir, ...(process.env.ASR_MAX_AUDIO_SECONDS ? { maxAudioSeconds: Number(process.env.ASR_MAX_AUDIO_SECONDS) } : {}) }) });
+        // Re-verify CLI readiness immediately before opening the Hub WebSocket
+        // so a CLI disappearing during startup never connects and consumes queued turns.
+        const preAttachSnapshot = inspectEngineCli(config.engine, cliLaunchEnv);
+        if (requireCliReady && !preAttachSnapshot.fingerprint) {
+          restarting = true;
+          startupComplete = true;
+          await notifyWorkerCliNotReady(config.engine);
+          break startup;
+        }
+        if (preAttachSnapshot.fingerprint !== cliSnapshot.fingerprint) {
+          cliSnapshot = preAttachSnapshot;
+          sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
+        }
+        let cliAdmissionReadyConfirmed = !requireCliReady;
+        const ensureCliReadyAtAdmission = (): boolean => {
+          if (cliAdmissionReadyConfirmed) return true;
+          const latest = inspectEngineCli(config.engine, cliLaunchEnv);
+          if (!latest.fingerprint) {
+            if (!restartRequested) {
+              restartRequested = true;
+              restarting = true;
+              startupComplete = true;
+              void notifyWorkerCliNotReady(config.engine);
+              scheduler?.pauseAdmission();
+              channel?.pauseQueueAdmission?.();
+              idleWatch.want(true);
+            }
+            return false;
+          }
+          if (latest.fingerprint !== cliSnapshot.fingerprint) {
+            cliSnapshot = latest;
+            sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
+          }
+          cliAdmissionReadyConfirmed = true;
+          return true;
+        };
         // Gateway warnings are static codes, never transport payloads or secrets.
-        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
-        if (stopRequested) break startup;
+        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested || !ensureCliReadyAtAdmission(), getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
+        if (stopRequested || cliNotReadyNotice) break startup;
         const store = new CronStore(stateDir, { defaultTimezone: config.timezone });
         scheduler = new CronScheduler({ store, stateDir, instanceName: botId, executorManagesAdmission: true, executor: (job, signal, lifecycle) => channel!.runCron!(job, signal, lifecycle), onJobFailure: async (job, detail) => { await channel!.inConversation(job.larkChatId ?? "", () => sendCoreCronFailureNotification(channel!, job, detail)); } });
         if (draining || restartRequested) { scheduler.pauseAdmission(); channel.pauseQueueAdmission?.(); }
@@ -186,6 +253,7 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
       process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("disconnect", stop); process.off("message", message);
     }
   }
+  if (cliNotReadyNotice) await cliNotReadyNotice;
   // Engine transports can retain background handles. All durable work has
   // stopped above; the owning Hub supervises this dedicated process.
   process.exit(restarting ? 75 : 0);

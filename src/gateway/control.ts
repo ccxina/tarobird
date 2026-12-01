@@ -25,5 +25,10 @@ export const workerCliBindingSchema = z.object({
   watchDirs: z.array(z.string().min(1).max(4096)).max(64),
   launchEnv: z.record(z.string().min(1).max(64), z.string().max(32_768)).optional(),
 }).strict();
+export const workerCliNotReadySchema = z.object({
+  type: z.literal("worker.cli_not_ready"),
+  pid: z.number().int().positive().safe(),
+  engine: hostEngineSchema,
+}).strict();
 
 export const shutdownRequestSchema = z.object({ type: z.literal("shutdown.now") }).strict();

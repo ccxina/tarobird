@@ -1939,4 +1939,272 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     );
     expect(errorMsgsFinal).toHaveLength(0);
   }, 60_000);
+
+  it("preserves CLI installation wait across Host drain and cancelDrain when CLI is absent", async () => {
+    const root = await makeTempDir("cli-update-drain-cancel-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "drain-gap-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "drain-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-drain-gap", name: "Drain Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "drain_gap_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Drain Gap Conv", "conv-drain-gap");
+
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "dg-1", text: "HOLD_TURN_DRAIN_GAP_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_DRAIN_GAP_1")), 15_000, "drain_gap_t1_held");
+
+    // Confirm CLI update v1 -> v2 and queue Turn 2.
+    await writeSyntheticCodexCli(codexBin, { gen: "drain-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "drain_gap_v2_confirmed");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "dg-2", text: "SURVIVES_DRAIN_CANCEL_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    // Begin Host drain before Turn 1 exits, remove CLI, release Turn 1, wait until fully drained.
+    await mgr.drain("drain-r6-gap");
+    await unlink(codexBin);
+    await unlink(gateFile);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("HOLD_TURN_DRAIN_GAP_1")), 15_000, "drain_gap_t1_done");
+    await until(() => mgr.drainStatus().drained, 15_000, "drain_gap_host_drained");
+
+    // Cancel Host drain while CLI is STILL absent: Bot MUST hold respawn without booting or consuming Turn 2!
+    await mgr.cancelDrain("drain-r6-gap");
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(mgr.serviceStatus(bot.id).text).toContain("等待引擎 CLI 安装完成");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap).toEqual({ status: "pending", dispatched: 0 });
+
+    // Restore CLI as drain-v3 -> Bot spawns after settle and runs Turn 2 strictly once on drain-v3.
+    await writeSyntheticCodexCli(codexBin, { gen: "drain-v3", logFile, gateFile, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "drain_gap_respawned");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_DRAIN_CANCEL_GAP")), 20_000, "drain_gap_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_DRAIN_GAP_1"))).toContain("CODEX_REPLY[drain-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_DRAIN_CANCEL_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[drain-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
+
+  it("preserves CLI installation wait when manual restart is clicked while CLI is absent", async () => {
+    const root = await makeTempDir("cli-update-manual-restart-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "man-gap-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "man-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-man-gap", name: "Manual Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "man_gap_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Manual Gap Conv", "conv-man-gap");
+
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "mg-1", text: "HOLD_TURN_MAN_GAP_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_MAN_GAP_1")), 15_000, "man_gap_t1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "mg-2", text: "SURVIVES_MANUAL_RESTART_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    await writeSyntheticCodexCli(codexBin, { gen: "man-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "man_gap_v2_confirmed");
+
+    await unlink(codexBin);
+    await unlink(gateFile);
+    await until(() => mgr.childPids().get(bot.id) === undefined && mgr.serviceStatus(bot.id).text.includes("等待引擎 CLI 安装完成"), 15_000, "man_gap_waiting_for_cli");
+
+    // Click manual restart while CLI is STILL absent: MUST keep waiting, never boot broken worker or consume Turn 2!
+    const manual = await mgr.restart(bot.id, "manual_click_while_missing");
+    expect(manual.ok).toBe(true);
+    if (manual.ok) expect(manual.result.text).toContain("等待引擎 CLI 安装完成");
+
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap).toEqual({ status: "pending", dispatched: 0 });
+
+    // Restore CLI as man-v3 -> Bot auto-spawns and executes Turn 2 strictly once on man-v3.
+    await writeSyntheticCodexCli(codexBin, { gen: "man-v3", logFile, gateFile, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "man_gap_respawned");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_MANUAL_RESTART_GAP")), 20_000, "man_gap_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_MAN_GAP_1"))).toContain("CODEX_REPLY[man-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_MANUAL_RESTART_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[man-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
+
+  it("defers back to CLI-install wait if CLI disappears after parent fork check and before replacement worker self-check", async () => {
+    const root = await makeTempDir("cli-update-fork-toctou-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const turnGate = path.join(root, "toctou-turn.gate");
+    const bootGate = path.join(root, "toctou-boot.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "toctou-v1", logFile, gateFile: turnGate });
+
+    // Thin wrapper around the compiled dist/src/index.js that delays child startup while bootGate exists,
+    // reproducing the exact TOCTOU window between parent fork() and worker CLI self-inspection.
+    const delayedEntrypoint = path.join(root, "delayed-entrypoint.mjs");
+    await writeFile(
+      delayedEntrypoint,
+      [
+        `import { existsSync } from "node:fs";`,
+        `import { pathToFileURL } from "node:url";`,
+        `const gate = ${JSON.stringify(bootGate)};`,
+        `while (existsSync(gate)) await new Promise((r) => setTimeout(r, 25));`,
+        `await import(pathToFileURL(${JSON.stringify(entrypoint)}).href);`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint: delayedEntrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-toctou", name: "Fork TOCTOU", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "toctou_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "TOCTOU Conv", "conv-toctou");
+
+    await writeFile(turnGate, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "tc-1", text: "HOLD_TURN_TOCTOU_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_TOCTOU_1")), 15_000, "toctou_t1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "tc-2", text: "SURVIVES_FORK_TOCTOU_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    // Install v2 and confirm idle restart on pid1.
+    await writeSyntheticCodexCli(codexBin, { gen: "toctou-v2", logFile, gateFile: turnGate, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "toctou_v2_confirmed");
+
+    // Arm bootGate BEFORE releasing Turn 1 so the replacement worker pauses right after parent fork().
+    await writeFile(bootGate, "pause-replacement-boot", "utf8");
+    await unlink(turnGate);
+
+    // Wait until parent passes its pre-fork check and actually forks replacement pid2 (still paused at bootGate).
+    let pid2: number | undefined;
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      if (pid !== undefined && pid !== pid1) { pid2 = pid; return true; }
+      return false;
+    }, 15_000, "toctou_replacement_forked");
+
+    // Verify Turn 2 is still pending/dispatched=0, then delete CLI and release pid2 into worker startup!
+    expect(await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    )).toEqual({ status: "pending", dispatched: 0 });
+
+    await unlink(codexBin);
+    await unlink(bootGate);
+
+    // Replacement pid2 MUST detect missing CLI before connecting to Hub, notify parent, exit 75 cleanly,
+    // and return BotManager to CLI-install wait with zero error replies and Turn 2 still pending!
+    await until(() => mgr.childPids().get(bot.id) === undefined && mgr.serviceStatus(bot.id).text.includes("等待引擎 CLI 安装完成"), 15_000, "toctou_returned_to_cli_wait");
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    expect(await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    )).toEqual({ status: "pending", dispatched: 0 });
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_FORK_TOCTOU_GAP"))).toBe(false);
+
+    // Restore CLI as toctou-v3 -> fresh replacement pid3 spawns after settle and runs Turn 2 strictly once on toctou-v3!
+    await writeSyntheticCodexCli(codexBin, { gen: "toctou-v3", logFile, gateFile: turnGate, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1 && pid !== pid2;
+    }, 15_000, "toctou_final_respawned");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_FORK_TOCTOU_GAP")), 20_000, "toctou_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_TOCTOU_1"))).toContain("CODEX_REPLY[toctou-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_FORK_TOCTOU_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[toctou-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
 });

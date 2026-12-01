@@ -39,7 +39,7 @@ import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 import { DEFAULT_UNCLEAN_BOOT_WINDOW_MS } from "../runtime/restart-loop-guard.js";
 import { appendServiceLifecycleEventSync } from "../runtime/service-lifecycle-log.js";
 import { GatewayReceipts } from "../gateway/receipts.js";
-import { drainCancelledSchema, drainStatusReceiptSchema, restartQueuedSchema, workerCliBindingSchema, type DrainBlocker } from "../gateway/control.js";
+import { drainCancelledSchema, drainStatusReceiptSchema, restartQueuedSchema, workerCliBindingSchema, workerCliNotReadySchema, type DrainBlocker } from "../gateway/control.js";
 
 export { createBotSchema, type CreateBotInput, type BotCatalog } from "../client-protocol/bots.js";
 type Managed = { bot_id: string; owner_id: string; request_id: string; specification_json: string };
@@ -119,10 +119,14 @@ export class BotManager {
   private restartAdmissionPaused = new WeakSet<ChildProcess>();
   private restartQueued = new WeakSet<ChildProcess>();
   private cliUpdateRestartChildren = new WeakMap<ChildProcess, string | null>();
+  private cliNotReadyChildren = new WeakSet<ChildProcess>();
+  private cliRespawnUnconfirmed = new WeakSet<ChildProcess>();
   private cliUpdateRespawn = new Map<string, string | null>();
   private cliRespawnWait = new Map<string, { fingerprint: string | null; observedAt: number }>();
+  private knownCliBots = new Set<string>();
   private restartTasks = new Set<Promise<RestartResult>>();
   private readonly cliWatcher: EngineCliWatcher;
+  private readonly cliWatchEnabled: boolean;
   private readonly cliWatchPollMs: number;
   private readonly cliWatchSettleMs: number;
   /** Bots whose last launch was refused because the engine path settings were unreadable. */
@@ -133,6 +137,7 @@ export class BotManager {
   private get catalogs(): ModelCatalogCache { return this.catalogCache ??= new ModelCatalogCache({ deepseekCatalogHome: deepseekCatalogHome(this.directory) }); }
   constructor(readonly store: HubStore, readonly directory: string, readonly options: BotManagerOptions, readonly instanceUrl: () => string, readonly changed: (id: string) => Promise<void>, readonly warn?: (line: string) => void) {
     this.engineSettings = options.engineSettings ?? new HubEngineSettings(directory, () => options.env ?? process.env);
+    this.cliWatchEnabled = options.cliWatch?.enabled !== false;
     this.cliWatchPollMs = Math.max(25, options.cliWatch?.pollIntervalMs ?? DEFAULT_CLI_WATCH_POLL_MS);
     this.cliWatchSettleMs = Math.max(0, options.cliWatch?.settleMs ?? DEFAULT_CLI_WATCH_SETTLE_MS);
     this.cliWatcher = new EngineCliWatcher({
@@ -472,17 +477,38 @@ export class BotManager {
     const stateDir = path.join(this.directory, "bots", botId);
     const { engine: botEngine, env: botLaunchEnv } = readBotEngineAndEnvSync(stateDir, env);
     const launchSnapshot = inspectEngineCli(botEngine, botLaunchEnv);
-    if (this.cliUpdateRespawn.has(botId) && !this.ensureCliRespawnReady(botId, launchSnapshot, this.cliUpdateRespawn.get(botId) ?? null)) {
+    if (launchSnapshot.fingerprint) this.knownCliBots.add(botId);
+    if (this.cliWatchEnabled && !this.cliUpdateRespawn.has(botId) && this.knownCliBots.has(botId) && !launchSnapshot.fingerprint) {
+      this.cliUpdateRespawn.set(botId, null);
+    }
+    const isCliUpdateRespawn = this.cliUpdateRespawn.has(botId);
+    if (isCliUpdateRespawn && !this.ensureCliRespawnReady(botId, launchSnapshot, this.cliUpdateRespawn.get(botId) ?? null)) {
       return;
     }
     this.cliUpdateRespawn.delete(botId);
     this.cliRespawnWait.delete(botId);
-    const child = fork(this.options.entrypoint, ["gateway", "run", "--state-dir", stateDir, "--bot-id", botId, "--hub-url", this.instanceUrl().replace(/^http/, "ws") + "/instance"], { env: { ...env, TAROBOT_CLI_ENTRYPOINT: this.options.entrypoint, TAROBOT_NODE_EXECUTABLE: process.execPath, TAROBOT_HOST_DIR: this.directory, TAROBOT_INSTANCE: botId, TAROBOT_STATE_DIR: stateDir }, execArgv: [], ...{ windowsHide: true }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    const requireCliReady = this.cliWatchEnabled && (isCliUpdateRespawn || this.knownCliBots.has(botId) || Boolean(launchSnapshot.fingerprint));
+    const childEnv: NodeJS.ProcessEnv = { ...env, TAROBOT_CLI_ENTRYPOINT: this.options.entrypoint, TAROBOT_NODE_EXECUTABLE: process.execPath, TAROBOT_HOST_DIR: this.directory, TAROBOT_INSTANCE: botId, TAROBOT_STATE_DIR: stateDir };
+    if (requireCliReady) childEnv.TAROBOT_REQUIRE_CLI_READY = "1";
+    else delete childEnv.TAROBOT_REQUIRE_CLI_READY;
+    const child = fork(this.options.entrypoint, ["gateway", "run", "--state-dir", stateDir, "--bot-id", botId, "--hub-url", this.instanceUrl().replace(/^http/, "ws") + "/instance"], { env: childEnv, execArgv: [], ...{ windowsHide: true }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    if (isCliUpdateRespawn) this.cliRespawnUnconfirmed.add(child);
     this.children.set(botId, child);
     this.cliWatcher.track(botId, child, botEngine, botLaunchEnv, launchSnapshot);
     const onWorkerCli = (value: unknown) => {
+      const notReady = workerCliNotReadySchema.safeParse(value);
+      if (notReady.success && notReady.data.pid === child.pid) {
+        this.cliNotReadyChildren.add(child);
+        this.cliUpdateRespawn.set(botId, null);
+        this.cliRespawnWait.set(botId, { fingerprint: null, observedAt: Date.now() });
+        return;
+      }
       const binding = workerCliBindingSchema.safeParse(value);
       if (binding.success && binding.data.pid === child.pid) {
+        if (binding.data.fingerprint) {
+          this.knownCliBots.add(botId);
+          this.cliRespawnUnconfirmed.delete(child);
+        }
         this.cliWatcher.updateBaseline(botId, child, {
           engine: binding.data.engine,
           command: binding.data.command,
@@ -505,16 +531,31 @@ export class BotManager {
       this.cliWatcher.untrack(botId, child);
       this.restartAdmissionPaused.delete(child);
       this.children.delete(botId);
-      if (this.stopping || this.draining || this.deleted.has(botId)) return;
-      if (code === 75 && this.cliUpdateRestartChildren.has(child)) {
-        this.cliUpdateRespawn.set(botId, this.cliUpdateRestartChildren.get(child) ?? null);
+      if (this.stopping || this.deleted.has(botId)) return;
+      const wasCliNotReady = this.cliNotReadyChildren.has(child);
+      const cliRespawnPending = wasCliNotReady
+        || this.cliRespawnUnconfirmed.has(child)
+        || (code === 75 && this.cliUpdateRestartChildren.has(child));
+      if (cliRespawnPending) {
+        this.cliUpdateRespawn.set(
+          botId,
+          wasCliNotReady
+            ? null
+            : (this.cliUpdateRestartChildren.get(child) ?? this.cliUpdateRespawn.get(botId) ?? null),
+        );
+        if (wasCliNotReady && !this.cliRespawnWait.has(botId)) {
+          this.cliRespawnWait.set(botId, { fingerprint: null, observedAt: Date.now() });
+        }
       }
+      if (this.draining) return;
       const now = Date.now();
       const failures = code === 75 ? [] : [...(this.failures.get(botId) ?? []).filter((at) => at >= now - DEFAULT_UNCLEAN_BOOT_WINDOW_MS && at <= now), now];
       this.failures.set(botId, failures); const attempts = failures.length;
       // A transient lock/disk/startup failure must not strand a Bot forever.
       // Keep the crash-loop guard, but probe slowly after the fast retry budget.
-      const retryAfterMs = attempts > 3 ? Math.min(300_000, 60_000 * 2 ** Math.min(attempts - 4, 3)) : Math.min(10_000, 500 * 2 ** attempts);
+      const retryAfterMs = wasCliNotReady
+        ? Math.min(500, Math.max(50, this.cliWatchPollMs))
+        : attempts > 3 ? Math.min(300_000, 60_000 * 2 ** Math.min(attempts - 4, 3)) : Math.min(10_000, 500 * 2 ** attempts);
       const detail = { botId, exitCode: code ?? -1, recentFailures: attempts, restartPaused: false, retryAfterMs };
       void this.store.audit("bot.worker_stopped", null, detail).catch(() => undefined);
       appendServiceLifecycleEventSync(path.join(this.directory, "bots", botId), { type: "process.exit", instanceName: botId, outcome: code === 75 ? "success" : "error", detail: log.text().slice(-2048), metadata: detail });
@@ -705,13 +746,18 @@ export class BotManager {
     }
     await this.refreshEnvironment();
     if (this.deleted.has(botId) || !await this.owns(botId)) throw new HubError("bot_deleted", 410);
-    if (this.stopping) return { ok: false, error: "hub_stopping" };
+    if (this.stopping || this.draining) return { ok: false, error: "hub_stopping" };
     const timer = this.timers.get(botId); if (timer) clearTimeout(timer); this.timers.delete(botId); this.failures.delete(botId);
-    this.cliUpdateRespawn.delete(botId); this.cliRespawnWait.delete(botId);
     const launched = this.launch(botId);
     // launch() already logged the reason and re-armed its retry. A damaged
-    // settings file is the owner's to repair; it is not a stopping Hub.
-    if (!launched) return { ok: false, error: !this.stopping && !this.draining && this.settingsBlocked.has(botId) ? "engine_settings_unavailable" : "hub_stopping" };
+    // settings file is the owner's to repair; a missing/unsettled CLI waits
+    // automatically until installation finishes without consuming queued turns.
+    if (!launched) {
+      if (this.cliRespawnWait.has(botId)) {
+        return { ok: true, result: { text: "正在等待引擎 CLI 安装完成后自动重启。" } };
+      }
+      return { ok: false, error: !this.stopping && !this.draining && this.settingsBlocked.has(botId) ? "engine_settings_unavailable" : "hub_stopping" };
+    }
     return new Promise((resolve) => {
       const spawned = () => { launched.off("error", failed); resolve({ ok: true, result: { text: "已启动 Bot，正在连接。" } }); };
       const failed = () => { launched.off("spawn", spawned); resolve({ ok: false, error: "operation_failed" }); };
@@ -724,7 +770,7 @@ export class BotManager {
       if (this.stopping) throw new HubError("hub_stopping", 503);
       const conversations = await this.store.deleteBot(userId, botId, expectedName, validate);
       this.deleted.add(botId); this.settingsBlocked.delete(botId);
-      this.cliUpdateRespawn.delete(botId); this.cliRespawnWait.delete(botId);
+      this.cliUpdateRespawn.delete(botId); this.cliRespawnWait.delete(botId); this.knownCliBots.delete(botId);
       const timer = this.timers.get(botId); if (timer) clearTimeout(timer); this.timers.delete(botId);
       this.failures.delete(botId);
       // Publish revocation before stopping: new inputs cannot reach this worker.
@@ -746,7 +792,7 @@ export class BotManager {
   beginShutdown(): void {
     clearTimeout(this.drainTimer); this.drainId = undefined;
     this.stopping = true; this.cliWatcher.close();
-    this.cliUpdateRespawn.clear(); this.cliRespawnWait.clear();
+    this.cliUpdateRespawn.clear(); this.cliRespawnWait.clear(); this.knownCliBots.clear();
     for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear();
   }
   get shutdownComplete(): boolean { return this.stopping && this.children.size === 0; }
