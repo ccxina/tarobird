@@ -311,3 +311,56 @@ test("preserves pending boot restore failure when a conflicting global shortcut 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("preserves in-app edits made after closing and reopening Settings while a global shortcut ack is pending (#191)", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-remount-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+
+  try {
+    await page.addInitScript(() => {
+      const w = window as unknown as Record<string, any>;
+      w.__uAckGate = new Promise<void>((resolve) => { w.__releaseUAck = resolve; });
+      w.__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+        if (accelerator === "CommandOrControl+Shift+U") {
+          await w.__uAckGate;
+        }
+        return { ok: true, registered: true, accelerator };
+      };
+    });
+
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    await pairDesktop(page, hub);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settingsDialog = page.locator("dialog.preferences-dialog");
+    await settingsDialog.locator('button[data-section="shortcuts"]').click();
+
+    // Start updating show_app to Mod+Shift+U (native ack held pending)
+    const globalRow = settingsDialog.locator('[data-shortcut-id="show_app"]');
+    await globalRow.getByRole("button", { name: "修改", exact: true }).click();
+    await page.keyboard.press(`${modKey}+Shift+U`);
+
+    // Close and reopen Settings while U ack is still in flight
+    await settingsDialog.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await expect(settingsDialog).toBeHidden();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await settingsDialog.locator('button[data-section="shortcuts"]').click();
+
+    // Rebind toggle_side from K to X and verify it commits immediately
+    const sideRow = settingsDialog.locator('[data-shortcut-id="toggle_side"]');
+    await sideRow.getByRole("button", { name: "修改", exact: true }).click();
+    await page.keyboard.press(`${modKey}+Shift+X`);
+    await expect(sideRow.locator(".shortcut-kbd")).toContainText("X");
+
+    // Release pending U ack -> BOTH show_app=U and toggle_side=X MUST remain persisted!
+    await page.evaluate(() => { (window as unknown as Record<string, any>).__releaseUAck?.(); });
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("U");
+    await expect(sideRow.locator(".shortcut-kbd")).toContainText("X");
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("tarobot.keyboard-shortcuts.v1") || "{}"));
+    expect(stored).toMatchObject({ show_app: "Mod+Shift+U", toggle_side: "Mod+Shift+X" });
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

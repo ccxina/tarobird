@@ -419,6 +419,7 @@ let globalRuntime: GlobalShortcutRuntimeState = {
 const listeners = new Set<() => void>();
 let storageBound = false;
 let globalMutationChain: Promise<unknown> = Promise.resolve();
+let pendingGlobalTarget: string | null = null;
 
 function sameMap(a: KeyboardShortcutMap, b: KeyboardShortcutMap): boolean {
   return SHORTCUT_DEFINITIONS.every((def) => a[def.id] === b[def.id]);
@@ -600,6 +601,9 @@ export async function updateKeyboardShortcut(
     const current = getKeyboardShortcuts();
     const conflictWith = findShortcutConflict(id, validated.binding, current, isMac);
     if (conflictWith) return { ok: false, reason: "conflict", conflictWith };
+    if (pendingGlobalTarget && platformSignature(validated.binding, isMac) === platformSignature(pendingGlobalTarget, isMac)) {
+      return { ok: false, reason: "conflict", conflictWith: "show_app" };
+    }
     if (current[id] === validated.binding) return { ok: true, shortcuts: current };
     const next: KeyboardShortcutMap = { ...current, [id]: validated.binding };
     commitShortcuts(next);
@@ -618,18 +622,28 @@ export async function updateKeyboardShortcut(
     if (alreadyActive) return { ok: true, shortcuts: current };
 
     const priorActive = globalRuntime.activeBinding;
-    const outcome = await applyGlobalShortcut("show_app", validated.binding, priorActive);
+    pendingGlobalTarget = validated.binding;
+    let outcome: GlobalShortcutApplyOutcome;
+    try {
+      outcome = await applyGlobalShortcut("show_app", validated.binding, priorActive);
+    } finally {
+      pendingGlobalTarget = null;
+    }
+    // Always re-read the latest shortcuts map after the async OS round-trip so
+    // any in-app shortcut edits saved while the native ack was pending (including
+    // after closing/reopening Settings) are never overwritten (#191).
+    const latest = getKeyboardShortcuts();
     if (!outcome.ok) {
       // Keep the actually active OS binding synchronized in runtime state.
-      const stillMatchesSaved = outcome.registered && outcome.activeBinding === current.show_app;
+      const stillMatchesSaved = outcome.registered && outcome.activeBinding === latest.show_app;
       setGlobalRuntime({
         status: stillMatchesSaved ? "ok" : "failed",
         activeBinding: outcome.activeBinding,
-        failedBinding: stillMatchesSaved ? null : current.show_app,
+        failedBinding: stillMatchesSaved ? null : latest.show_app,
       });
       return { ok: false, reason: "registration_failed", activeBinding: outcome.activeBinding };
     }
-    const next: KeyboardShortcutMap = { ...current, show_app: validated.binding };
+    const next: KeyboardShortcutMap = { ...latest, show_app: validated.binding };
     commitShortcuts(next);
     setGlobalRuntime({
       status: "ok",
@@ -656,7 +670,13 @@ export async function resetAllKeyboardShortcuts(): Promise<ShortcutUpdateResult>
       || globalRuntime.status === "failed"
       || globalRuntime.activeBinding !== DEFAULT_KEYBOARD_SHORTCUTS.show_app;
     if (needsGlobalReset) {
-      const outcome = await applyGlobalShortcut("show_app", DEFAULT_KEYBOARD_SHORTCUTS.show_app, globalRuntime.activeBinding);
+      pendingGlobalTarget = DEFAULT_KEYBOARD_SHORTCUTS.show_app;
+      let outcome: GlobalShortcutApplyOutcome;
+      try {
+        outcome = await applyGlobalShortcut("show_app", DEFAULT_KEYBOARD_SHORTCUTS.show_app, globalRuntime.activeBinding);
+      } finally {
+        pendingGlobalTarget = null;
+      }
       if (!outcome.ok) {
         setGlobalRuntime({
           status: "failed",

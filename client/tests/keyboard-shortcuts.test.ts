@@ -249,6 +249,35 @@ describe("keyboard-shortcuts (#191)", () => {
       failedBinding: "Mod+Shift+U",
     });
 
+    // 3c. In-app edit while global ack is pending MUST NOT be overwritten when global ack settles,
+    //     and an in-app edit matching the in-flight global target is rejected as a conflict!
+    let releaseGlobalU!: () => void;
+    const globalUGate = new Promise<void>((resolve) => { releaseGlobalU = resolve; });
+    (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+      if (accelerator === "CommandOrControl+Shift+U") {
+        await globalUGate;
+      }
+      return { ok: true, registered: true, accelerator };
+    };
+    const pendingGlobalU = updateKeyboardShortcut("show_app", "Mod+Shift+U", true);
+    await Promise.resolve();
+    // Attempt to bind toggle_side to the same in-flight Mod+Shift+U -> must conflict!
+    const inFlightConflict = await updateKeyboardShortcut("toggle_side", "Mod+Shift+U", true);
+    expect(inFlightConflict).toEqual({ ok: false, reason: "conflict", conflictWith: "show_app" });
+    // Bind toggle_side to a non-conflicting Mod+Shift+X while show_app=U is still pending:
+    const inAppX = await updateKeyboardShortcut("toggle_side", "Mod+Shift+X", true);
+    expect(inAppX.ok).toBe(true);
+    expect(getKeyboardShortcuts().toggle_side).toBe("Mod+Shift+X");
+    // Now release the pending global ack for U -> BOTH show_app=U and toggle_side=X MUST survive!
+    releaseGlobalU();
+    expect((await pendingGlobalU).ok).toBe(true);
+    expect(getKeyboardShortcuts().show_app).toBe("Mod+Shift+U");
+    expect(getKeyboardShortcuts().toggle_side).toBe("Mod+Shift+X");
+    expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!)).toMatchObject({
+      show_app: "Mod+Shift+U",
+      toggle_side: "Mod+Shift+X",
+    });
+
     // 4. Reset one & reset all
     const resetOne = await resetKeyboardShortcut("voice_message");
     expect(resetOne.ok).toBe(true);
