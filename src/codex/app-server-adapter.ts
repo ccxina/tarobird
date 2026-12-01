@@ -1136,11 +1136,24 @@ export class CodexAppServerAdapter implements CodexAdapter {
           : this.buildPrompt(input, instructions);
         let effectiveTurnSettings = turnSettings;
         let effortChange: "override" | "restore" | undefined = turnSettings.effort ? "override" : undefined;
-        if (!turnSettings.effort && this.threadOverriddenEffort.has(threadId)) {
-          const baselineEffort = this.currentModelSettings.effort || runtimeOptions.effort || this.threadBaselineEffort.get(threadId);
-          if (baselineEffort) {
-            effectiveTurnSettings = { ...turnSettings, effort: baselineEffort };
-            effortChange = "restore";
+        if (!turnSettings.effort) {
+          // If the Bot's default effort changed while another thread kept the
+          // shared app-server busy, ensureInitialized deferred restarting the
+          // child. Apply the newly committed default on turn/start (when the
+          // model matches) so cleared overrides and idle threads do not stick
+          // to the stale spawn default.
+          const committedDefaultEffort = (turnSettings.model || runtimeOptions.model === this.currentModelSettings.model)
+            ? runtimeOptions.effort
+            : undefined;
+          if (committedDefaultEffort && (this.threadOverriddenEffort.has(threadId) || committedDefaultEffort !== this.currentModelSettings.effort)) {
+            effectiveTurnSettings = { ...turnSettings, effort: committedDefaultEffort };
+            effortChange = committedDefaultEffort === this.currentModelSettings.effort ? "restore" : "override";
+          } else if (this.threadOverriddenEffort.has(threadId)) {
+            const baselineEffort = this.currentModelSettings.effort || this.threadBaselineEffort.get(threadId);
+            if (baselineEffort) {
+              effectiveTurnSettings = { ...turnSettings, effort: baselineEffort };
+              effortChange = "restore";
+            }
           }
         }
         const turn = await this.startTurn(
