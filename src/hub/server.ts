@@ -458,6 +458,7 @@ export class HubServer {
         ).catch(() => undefined));
       }
     };
+    this.conversationFolders = new ConversationFolders(store.db);
     this.botMessages = new BotMessages(store, auth, this.network, attachments, undefined,
       botId => { const connection = this.bots.get(botId); return connection?.ready ? connection.botMessages : undefined; },
       (userId, conversation) => conversationsCreated(userId, [conversation]),
@@ -467,7 +468,9 @@ export class HubServer {
         status: (botId, conversationId) => this.callBot(botId, "botMessage.steer.status", { conversationId }, STEER_STATUS_TIMEOUT_MS),
         steer: (botId, call) => this.callBot(botId, "botMessage.steer", call, STEER_CALL_TIMEOUT_MS),
         reconcile: (botId, call) => this.callBot(botId, "botMessage.steer.reconcile", call, STEER_RECONCILE_TIMEOUT_MS),
-        dispatch: botId => { this.trackTask(this.dispatchPending(botId).catch(() => options.onWarning?.("queue_dispatch_failed"))); } });
+        dispatch: botId => { this.trackTask(this.dispatchPending(botId).catch(() => options.onWarning?.("queue_dispatch_failed"))); } },
+      this.conversationFolders,
+      (userId, folders) => { for (const client of this.clients) if (client.session?.userId === userId) this.publishClient(client, { v: 1, type: "conversation-folders.updated", folders }); });
     this.dispatch = new HubDispatch(store, {
       source: () => this.botMessages.ownSource(),
       conversationCreated: (userId, conversation) => conversationsCreated(userId, [conversation]),
@@ -605,7 +608,6 @@ export class HubServer {
         await Promise.allSettled(targets.map((t) => this.callBot(t.botId, "stop", { conversationId: t.conversationId }).catch(() => undefined)));
       },
     });
-    this.conversationFolders = new ConversationFolders(store.db);
     this.conversationPins = new ConversationPins(store.db);
     this.crossHostFolderOrder = new CrossHostFolderOrder(store.db);
     this.avatars = new HubAvatars(store);

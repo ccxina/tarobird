@@ -4,6 +4,9 @@ import { conversationFolderOrder, conversationFoldersSchema, emptyConversationFo
 import type { HubDatabase } from './database.js';
 import { HubError } from './store.js';
 
+export const BOT_COMMS_SHARED_FOLDER_NAME = 'Bot 协作';
+export const botCommsSharedFolderKey = (userId: string) => `bot-comms-shared-folder:${userId}`;
+
 const atomicFolderChangeSchema = z.union([folderChangeSchema,
   folderCreateSchema.omit({ conversationId: true }).extend({ type: z.literal('create-many'), conversationIds: conversationIdsSchema }),
   folderMoveSchema.omit({ conversationId: true }).extend({ type: z.literal('move-many'), conversationIds: conversationIdsSchema }),
@@ -91,6 +94,15 @@ export class ConversationFolders {
           state.assignments = state.assignments.filter(a => a.folderId !== input.id);
           if (state.pinnedFolderIds) state.pinnedFolderIds = state.pinnedFolderIds.filter(id => id !== input.id);
           if (state.unfiledIndex === state.folders.length) delete state.unfiledIndex;
+          const sharedKey = botCommsSharedFolderKey(userId);
+          const sharedRow = await this.db.get<{ value: string }>('SELECT value FROM meta WHERE key=?', [sharedKey]);
+          if (sharedRow) {
+            try {
+              if ((JSON.parse(sharedRow.value) as { folderId?: unknown })?.folderId === input.id) {
+                await this.db.run('DELETE FROM meta WHERE key=?', [sharedKey]);
+              }
+            } catch { /* ignore malformed pointer */ }
+          }
         }
       }
       if (input.type === 'move' || input.type === 'move-many' || isCreate && conversationIds.length) {
@@ -118,5 +130,53 @@ export class ConversationFolders {
       state.revision++;
       await this.db.run('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [`conversation-folders:${userId}`, JSON.stringify({ ...state, ...(pins.size ? { unpinnedOrder } : {}) })]);
       return state;
+  }
+  /** Idempotently create or reuse one host-local shared folder inside the caller's
+   * transaction and assign a newly created conversation to it. Existing conversations
+   * are never touched; if folder/assignment capacity is already full, conversation
+   * creation still succeeds cleanly in Unfiled rather than aborting communication. */
+  async ensureAndAssignSharedFolderInTransaction(
+    userId: string,
+    conversationId: string,
+    options: { metaKey: string; defaultName: string; createId: () => string },
+  ): Promise<{ folders: ConversationFoldersState; folderId: string } | undefined> {
+    const { state } = await this.load(userId);
+    const pointerRow = await this.db.get<{ value: string }>('SELECT value FROM meta WHERE key=?', [options.metaKey]);
+    let existingId: string | undefined;
+    if (pointerRow) {
+      try {
+        const parsed = JSON.parse(pointerRow.value) as { folderId?: unknown };
+        if (typeof parsed?.folderId === 'string' && state.folders.some(f => f.id === parsed.folderId)) {
+          existingId = parsed.folderId;
+        }
+      } catch { /* ignore malformed pointer and recreate cleanly */ }
+    }
+    if (existingId) {
+      const alreadyAssigned = state.assignments.some(a => a.conversationId === conversationId);
+      if (!alreadyAssigned && state.assignments.length >= 2048) return undefined;
+      const folders = await this.changeInTransaction(userId, { type: 'move', conversationId, folderId: existingId, revision: state.revision });
+      return { folders, folderId: existingId };
+    }
+    if (state.folders.length >= 64 || state.assignments.length >= 2048) return undefined;
+    const usedNames = new Set(state.folders.map(f => f.name.normalize('NFKC').toLowerCase()));
+    const baseName = options.defaultName.trim().slice(0, 48);
+    let name = baseName;
+    if (usedNames.has(name.normalize('NFKC').toLowerCase())) {
+      let suffix = 2;
+      const withSuffix = (n: number) => `${baseName.slice(0, Math.max(1, 48 - String(n).length - 1)).trimEnd()} ${n}`;
+      while (usedNames.has(withSuffix(suffix).normalize('NFKC').toLowerCase())) suffix++;
+      name = withSuffix(suffix);
+    }
+    let folderId = options.createId();
+    while (state.folders.some(f => f.id === folderId)) folderId = options.createId();
+    const folders = await this.changeInTransaction(userId, {
+      type: 'create',
+      id: folderId,
+      name,
+      conversationId,
+      revision: state.revision,
+    });
+    await this.db.run('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [options.metaKey, JSON.stringify({ folderId })]);
+    return { folders, folderId };
   }
 }

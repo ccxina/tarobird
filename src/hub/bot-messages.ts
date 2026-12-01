@@ -18,6 +18,8 @@ import { hasPendingCardAction } from "../client-protocol/message-clear.js";
 import { BOT_COMMS_LIMIT, botCommDeliverySchema, botCommItemSchema, conversationBotCommsSchema, type BotCommDelivery, type BotCommItem, type BotCommPendingApproval, type BotCommStatus, type ConversationBotComms } from "../client-protocol/workspace-comms.js";
 import type { Message } from "../client-protocol/index.js";
 import { STEER_EDGE_LIMIT, STEER_EDGE_WINDOW_MS, STEER_TURN_LIMIT, offlineSteering, steerFallbackNotice, steeringDisabledKey, type BotMessageSteeringHooks, type IncomingMemo } from "./bot-message-steering.js";
+import { BOT_COMMS_SHARED_FOLDER_NAME, ConversationFolders, botCommsSharedFolderKey } from "./conversation-folders.js";
+import type { ConversationFoldersState } from "../client-protocol/conversation-folders.js";
 import { REMOTE_DISPATCH_TARGET_BOT } from "../client-protocol/dispatch.js";
 
 export const messageHostId = (key: string) => `hub_${createHash("sha256").update(Buffer.from(key, "base64")).digest("hex")}`;
@@ -131,7 +133,10 @@ export class BotMessages {
     // other creation path; otherwise a delegated chat stays hidden until reconnect.
     readonly conversationCreated: (userId: string, conversation: Conversation) => void = () => undefined,
     /** Hub → Gateway calls for steered delivery (issue #62); HubServer owns them. */
-    public steering: BotMessageSteeringHooks = offlineSteering) {}
+    public steering: BotMessageSteeringHooks = offlineSteering,
+    /** Host-local folder service and live-client broadcast for new Bot communication chats (#335). */
+    readonly folders: ConversationFolders = new ConversationFolders(store.db),
+    readonly foldersUpdated: (userId: string, folders: ConversationFoldersState) => void = () => undefined) {}
   /** Cross-host Superagent dispatch handler (issue #86); HubServer wires it. */
   public remoteDispatch?: (passport: BotPassport, routePath: string, data: Record<string, unknown>, localAdmission?: Guard) => Promise<unknown>;
   /** Steer records whose Gateway call this process is still awaiting: they are
@@ -498,6 +503,8 @@ export class BotMessages {
         const name = z.string().min(1).max(256).optional().parse(data.newConversation);
         const key = memoKey(name ? "new-conversation" : "collaboration", p.sourceKey, p.source.botId, bot.id, name ? p.source.requestId : "default");
         const actionId = `bm_${hashSecret(key)}`;
+        let createdNow = false;
+        let updatedFolders: ConversationFoldersState | undefined;
         const c = await this.store.createConversation("owner", [bot.id], name ?? `来自 ${p.source.botName} 的协作`.slice(0, 256), actionId, {}, async () => {
           await guard(); await localAdmission?.();
           if (await this.store.db.get("SELECT 1 FROM conversations WHERE owner_id='owner' AND client_action_id=?", [actionId])) return;
@@ -505,10 +512,23 @@ export class BotMessages {
           const times = (await this.memo<number[]>(rateKey) ?? []).filter(t => t > Date.now() - 60_000);
           if (times.length >= 10) throw new HubError("bot_message_rate_limit", 429);
           await this.put(rateKey, [...times, Date.now()]);
+          createdNow = true;
+        }, async (created) => {
+          // Assign ONLY genuinely newly created conversations into this host's single
+          // host-local shared Bot communications folder inside the same transaction (#335).
+          // Existing conversations (including retries, replays, manual moves, or Unfiled) are untouched.
+          if (!createdNow) return;
+          const assigned = await this.folders.ensureAndAssignSharedFolderInTransaction("owner", created.id, {
+            metaKey: botCommsSharedFolderKey("owner"),
+            defaultName: BOT_COMMS_SHARED_FOLDER_NAME,
+            createId: () => `bc_${hashSecret(`${this.auth.publicKey}:${randomUUID()}`).slice(0, 24)}`,
+          });
+          updatedFolders = assigned?.folders;
         });
         // Never rotate or unarchive the owner's archived default chat. A
         // per-request chat replays only so its own request can be reconciled.
         if (c.archived && !name) throw new HubError("bot_message_collaboration_archived", 409);
+        if (updatedFolders) this.foldersUpdated("owner", updatedFolders);
         if (!c.archived) this.conversationCreated("owner", c);
         conversation = { id: c.id, name: c.title };
       } else throw new HubError("bot_message_conversation_required", 400);
