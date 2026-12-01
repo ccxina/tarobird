@@ -381,6 +381,15 @@ describe('cross-host folder order resolution and merging', () => {
     // Filtered: hides every folder with zero matching rows.
     expect(visibleCrossHostFolders(items, counts, true).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
       .toEqual(['a/unfiled']);
+
+    // When all Unfiled conversations on a foldered host move into a custom folder (count=0 for Unfiled),
+    // Unfiled stays visible in unfiltered lists and hides only while filtered (#332).
+    const emptyUnfiledCounts = (hostId: string, folderId: string | null) =>
+      hostId === 'a' && folderId === 'a1' ? 2 : hostId === 'a' && folderId === null ? 0 : 1;
+    expect(visibleCrossHostFolders(items, emptyUnfiledCounts, false).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
+      .toEqual(['a/a1', 'a/unfiled', 'b/unfiled']);
+    expect(visibleCrossHostFolders(items, emptyUnfiledCounts, true).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
+      .toEqual(['a/a1', 'b/unfiled']);
   });
 });
 
