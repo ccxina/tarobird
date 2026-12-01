@@ -37,7 +37,7 @@ import type { AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { groupDiscussionPrompt } from "./group-discussion.js";
 import type { CronExecutor } from "../runtime/cron-scheduler.js";
 
-const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void }>();
+const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void; turnConfigReady?: () => void }>();
 const inputSchema = z.object({ widget: z.unknown().optional(), text: z.string().optional(), markdown: z.string().optional(), card: z.unknown().optional(), post: z.unknown().optional(), image: z.unknown().optional(), file: z.unknown().optional(), audio: z.unknown().optional(), video: z.unknown().optional() });
 /** Upload failed before any publish request. Safe to repair with a new call ID. */
 export class GatewayArtifactUploadError extends Error {
@@ -73,6 +73,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   isConversationProcessing(conversationId: string): boolean { return [...this.processingConversations.values()].includes(conversationId); }
   private readonly processingAgentBus = new Map<string, string>();
   private readonly admissions = new Map<string, Promise<void>>();
+  private readonly pendingTurnStartups = new Map<string, Promise<void>>();
   private readonly receipts: GatewayReceipts;
   private runWriter: GatewayRunWriter;
   private scopedRunWriter: GatewayRunWriter;
@@ -103,6 +104,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       const admitted = new Promise<void>((resolve) => { release = resolve; });
       this.admissions.set(conversation.id, admitted);
       const admit = () => { release(); if (this.admissions.get(conversation.id) === admitted) this.admissions.delete(conversation.id); };
+      let releaseConfigReady!: () => void;
+      const turnStartup = new Promise<void>((resolve) => { releaseConfigReady = resolve; });
+      this.pendingTurnStartups.set(message.id, turnStartup);
+      const turnConfigReady = () => {
+        if (this.pendingTurnStartups.get(message.id) === turnStartup) this.pendingTurnStartups.delete(message.id);
+        releaseConfigReady();
+      };
       // Only a Hub-dispatched turn record selects discussion execution, and only
       // for the conversation the Hub froze it for.
       const discussion = groupDiscussion?.conversationId === conversation.id && conversation.type === "group" ? groupDiscussion : undefined;
@@ -112,7 +120,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       const resolvedTicketNotice = typeof ticketNotice === "boolean"
         ? ticketNotice
         : message.authorType === "user" && !!message.botSource && /^tn_/.test(message.clientMsgId ?? "") && /^tk_/.test(message.botSource.requestId);
-      const task = withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit }, async () => {
+      const task = withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit, turnConfigReady }, async () => {
         try {
           await previous;
           let executed = false;
@@ -160,7 +168,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           transport.reconnectAfterDeliveryFailure();
           this.events.emit("error", error instanceof Error ? error : new Error("gateway_message_failed"));
         }
-        finally { admit(); this.processing.delete(message.id); this.processingConversations.delete(message.id); this.processingAgentBus.delete(message.id); await transport.refreshStatus(); }
+        finally { admit(); turnConfigReady(); this.processing.delete(message.id); this.processingConversations.delete(message.id); this.processingAgentBus.delete(message.id); await transport.refreshStatus(); }
       }));
       this.tasks.add(task);
       void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
@@ -272,6 +280,14 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   currentGroupDiscussion(): GroupDiscussionDispatch | undefined { return context.getStore()?.groupDiscussion; }
   currentGroupSession(): GroupLocalSessionDispatch | undefined { return context.getStore()?.groupSession; }
   releaseMessageAdmission(): void { context.getStore()?.admit?.(); }
+  markTurnConfigReady(): void { context.getStore()?.turnConfigReady?.(); }
+  async waitForPendingTurnStartups(): Promise<void> {
+    for (;;) {
+      const pending = [...this.pendingTurnStartups.values()];
+      if (pending.length === 0) return;
+      await Promise.all(pending);
+    }
+  }
   /** Read-only: an input for this conversation was received but its Core turn
    * has not been admitted to the Core queue yet. */
   hasPendingAdmission(conversationId: string): boolean { return this.admissions.has(conversationId); }
@@ -317,10 +333,14 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     return task;
   }
   async takeQueued(conversationId: string): Promise<boolean> {
-    const next = await this.transport.takeQueued(conversationId);
+    let task: Promise<void> | undefined;
+    const next = await this.transport.takeQueued(conversationId, (payload) => {
+      if (payload.conversation.id !== conversationId || payload.message.conversationId !== conversationId) return;
+      task = this.receiveMessage(payload.message, payload.conversation, undefined, undefined, true, payload.workbench, payload.workbenchContextOmitted, payload.ticketNotice, payload.groupSession, payload.canvasConnected);
+    });
     if (!next) return false;
     if (next.conversation.id !== conversationId || next.message.conversationId !== conversationId) throw new Error("gateway_queue_scope_mismatch");
-    await this.receiveMessage(next.message, next.conversation, undefined, undefined, true, next.workbench, next.workbenchContextOmitted, next.ticketNotice, next.groupSession, next.canvasConnected);
+    await task;
     return true;
   }
   async disconnect(): Promise<void> {

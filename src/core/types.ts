@@ -49,6 +49,8 @@ export interface CoreChannelLike {
   supportsScopedRunPresentation?(): boolean;
   /** Release ordered ingress once a message has reserved its queue/batch slot. */
   releaseMessageAdmission?(): void;
+  /** Signal that this turn has either captured initial config or been deferred behind active work. */
+  markTurnConfigReady?(): void;
   /** A Gateway pull may already own this exact message's execution slot. */
   ownsMessageQueueSlot?(chatId: string, messageId: string): boolean;
   /** Prepare the authenticated session inside the queue. A group routed to a

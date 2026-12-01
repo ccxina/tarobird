@@ -269,8 +269,15 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
           executionInstructions: !discussionTurn && config.role === "dispatcher" ? dispatcherExecutionInstructions(channel.currentMessageId(), dispatcherContext) : workerInstructions,
           turnInstructions: mergeTurnInstructions(botContext, input.turnInstructions?.replace(/Delivery follow-up for THIS turn:[^\n]*/gu, "Delivery follow-up: verify the file and send with the available native App delivery tools if the user requested it again. Report the current receipt or the exact failure; never claim delivery from session memory.")),
           onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
+      let configReadyTimer: ReturnType<typeof setTimeout> | undefined;
+      const markTurnConfigReady = () => {
+        if (configReadyTimer) { clearTimeout(configReadyTimer); configReadyTimer = undefined; }
+        channel.markTurnConfigReady();
+      };
       try {
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
+        configReadyTimer = setTimeout(markTurnConfigReady, 250);
+        configReadyTimer.unref();
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
@@ -284,10 +291,11 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
               await input.onHistoryAnchor?.(evidence);
             } : input.onHistoryAnchor,
           extraEnv: { ...input.extraEnv, TAROBOT_MESSAGE_ID: discussionTurn ? "" : channel.currentMessageId() ?? "", TAROBOT_HOST_DIR: process.env.TAROBOT_HOST_DIR ?? "", TAROBOT_CLI_ENTRYPOINT: process.env.TAROBOT_CLI_ENTRYPOINT ?? "", TAROBOT_NODE_EXECUTABLE: process.env.TAROBOT_NODE_EXECUTABLE ?? "" },
-          onEngineEvent: onEngineEvent ? event => withChannelProfile("gateway", () => onEngineEvent(event)) : undefined,
+          onEngineEvent: onEngineEvent ? event => { markTurnConfigReady(); return withChannelProfile("gateway", () => onEngineEvent(event)); } : undefined,
           onNativeGoal: input.onNativeGoal ? update => withChannelProfile("gateway", () => input.onNativeGoal!(update)) : undefined,
           onApprovalRequest: input.onApprovalRequest ? request => withChannelProfile("gateway", () => input.onApprovalRequest!(request)) : undefined,
           turnInstructions: mergeTurnInstructions(botContext, mergeTurnInstructions(input.turnInstructions, appTurnInstructions(capabilityText, instructionOptions))) });
+        markTurnConfigReady();
         if (discussionTurn) {
           const parsed = parseGroupStance(response.text);
           // A reply that is only a position block still shows that position.
@@ -312,7 +320,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         // An empty final would make the shared handler recover raw streamed
         // text, potentially reintroducing a duplicate delivery marker.
         return delivered.length ? { ...response, text: await stripAlreadyDeliveredAppArtifacts(response.text, delivered) || hostT(input.locale, "附件已发送。"), appDeliveries: delivered } : response;
-      } finally { lifetime.abort(); }
+      } finally { markTurnConfigReady(); lifetime.abort(); }
     };
     const value: unknown = Reflect.get(target, key, receiver);
     return typeof value === "function" ? value.bind(target) : value;
@@ -393,6 +401,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     }
     if (method === "effort.get" || method === "effort.set") {
       if (method === "effort.get") z.object({}).strict().parse(raw);
+      else await channel.waitForPendingTurnStartups();
       return z.json().parse(await effortSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "effort.set" ? raw : undefined));
     }
     if (method === "chrome.get" || method === "chrome.set") {
@@ -401,6 +410,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     }
     if (method === "model.get" || method === "model.set") {
       if (method === "model.get") z.object({}).strict().parse(raw);
+      else await channel.waitForPendingTurnStartups();
       return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined));
     }
     if (method === "steer" || method === "steer.status" || method === "input.control" || method === "botMessage.steer" || method === "botMessage.steer.status" || method === "botMessage.steer.reconcile") return z.json().parse(await steering(method, raw));

@@ -232,6 +232,7 @@ export class HubServer {
   private readonly dispatchTails = new Map<string, Promise<void>>();
   private permissionOperations = new Map<string, Promise<void>>();
   private effortOperations = new Map<string, Promise<void>>();
+  private readonly activeBotDispatches = new Map<string, Set<Promise<void>>>();
   private workspaceOperations = new Map<string, Promise<void>>();
   private pendingRpc = new Map<string, Rpc>();
   private actionDispatch = new Set<string>();
@@ -1585,21 +1586,56 @@ export class HubServer {
     const ids = botId ? [botId] : [...this.bots.keys()];
     return Promise.all(ids.map(id => this.dispatchBot(id))).then(() => undefined);
   }
-  /** Waits until any in-flight global model/effort commit or compensation on `botId`
-   * settles so new turns never observe uncommitted Gateway state (#343). */
-  private async waitForPendingBotSettings(botId: string): Promise<void> {
+  /** Acquires a per-Bot turn-dispatch barrier shared with `runBotSettingsOperation` (#343):
+   * - If a settings operation is already queued/running, waits until it commits or compensates.
+   * - Once acquired, any subsequent global settings write waits until this dispatch completes
+   *   delivering under the prior committed config before mutating Gateway. */
+  private async acquireBotDispatch(botId: string): Promise<() => void> {
     for (;;) {
       const pending = this.effortOperations.get(botId);
-      if (!pending) return;
+      if (!pending) {
+        let release!: () => void;
+        const token = new Promise<void>((resolve) => { release = resolve; });
+        let set = this.activeBotDispatches.get(botId);
+        if (!set) { set = new Set(); this.activeBotDispatches.set(botId, set); }
+        set.add(token);
+        return () => {
+          set!.delete(token);
+          if (set!.size === 0 && this.activeBotDispatches.get(botId) === set) {
+            this.activeBotDispatches.delete(botId);
+          }
+          release();
+        };
+      }
       await pending.catch(() => undefined);
-      if (this.effortOperations.get(botId) === pending) return;
     }
+  }
+  private async waitForActiveBotDispatches(botId: string): Promise<void> {
+    for (;;) {
+      const set = this.activeBotDispatches.get(botId);
+      if (!set || set.size === 0) return;
+      await Promise.all([...set]);
+    }
+  }
+  private runBotSettingsOperation(botId: string, fn: () => Promise<void>, barrier = false): Promise<void> {
+    const prev = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined);
+    let tracked!: Promise<void>;
+    const body = prev.then(async () => {
+      if (barrier) await this.waitForActiveBotDispatches(botId);
+      await fn();
+    });
+    tracked = body.finally(() => {
+      if (this.effortOperations.get(botId) === tracked) this.effortOperations.delete(botId);
+    });
+    this.effortOperations.set(botId, tracked);
+    return tracked;
   }
   private dispatchBot(id: string): Promise<void> {
     // One slow socket must not block other Bots. Each Bot still claims/sends in
     // order, and every accepted dispatch remains part of shutdown's task set.
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
-      await this.waitForPendingBotSettings(id);
+      const releaseDispatch = await this.acquireBotDispatch(id);
+      try {
       await this.reconcilePendingGlobalOverrides(id).catch(() => undefined);
       if (this.stopping || this.hostDrainStatus().draining) return;
       const connection = this.bots.get(id); if (!connection) return;
@@ -1657,6 +1693,9 @@ export class HubServer {
         connection.replayQueue = true;
         if (this.bots.get(id) === connection) connection.ws.terminate();
         this.options.onWarning?.("queue_dispatch_failed");
+      }
+      } finally {
+        releaseDispatch();
       }
     });
     const tail = work.catch(() => undefined); this.dispatchTails.set(id, tail);
@@ -1839,7 +1878,23 @@ export class HubServer {
           if (frame.error) pending.reject(new HubError("bot_request_failed", 502)); else pending.resolve(frame.result ?? null); return;
         }
         if (frame.type === "instance.request") {
-          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.") || frame.method === "queue.take") {
+          if (frame.method === "queue.take") {
+            const owner = botId;
+            this.trackTask((async () => {
+              const releaseDispatch = await this.acquireBotDispatch(owner);
+              try {
+                try {
+                  const result = await this.instanceRequest(owner, frame.method, frame.params, ws);
+                  await this.send(ws, { v: 1, type: "instance.result", id: frame.id, result });
+                } catch (error) {
+                  await this.send(ws, { v: 1, type: "instance.result", id: frame.id, error: error instanceof HubError ? error.code : "invalid_request" });
+                }
+              } finally {
+                releaseDispatch();
+              }
+            })().catch(() => undefined)); return;
+          }
+          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.")) {
             // Waiting for an App receipt must not block this Bot's other turns,
             // heartbeat/status or a user's stop acknowledgement.
             const owner = botId;
@@ -1969,7 +2024,6 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
-      await this.waitForPendingBotSettings(botId);
       await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
@@ -3350,7 +3404,7 @@ export class HubServer {
         if (!(await this.store.bots(userId)).some(bot => bot.id === botId)) throw new HubError("bot_forbidden", 403);
         const input = req.method === "PUT" ? modelPatchSchema.parse(await this.jsonBody(req)) : {};
         // Share the queue with effort: model changes may also change effort.
-        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session); await requireOwner();
           const result = modelResultSchema.parse(await this.callBot(botId, req.method === "PUT" ? "model.set" : "model.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
@@ -3358,9 +3412,7 @@ export class HubServer {
           await this.store.botStatus(botId, { engine, model: value, effort }); await this.broadcastBotStatus(botId);
           if (req.method === "PUT") await this.store.audit("bot.model_updated", session.deviceId, { botId, model: value, effort });
           await reply(200, result.settings);
-        });
-        this.effortOperations.set(botId, operation);
-        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        }, req.method === "PUT");
         return;
       }
       const effort = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/effort$/);
@@ -3369,7 +3421,7 @@ export class HubServer {
         const botId = effort[1]!;
         if (!(await this.store.bots(userId)).some((bot) => bot.id === botId)) throw new HubError("bot_forbidden", 403);
         const input = req.method === "PUT" ? effortPatchSchema.parse(await this.jsonBody(req)) : {};
-        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
           const result = effortResultSchema.parse(await this.callBot(botId, req.method === "PUT" ? "effort.set" : "effort.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
@@ -3379,9 +3431,7 @@ export class HubServer {
           await this.broadcastBotStatus(botId);
           if (req.method === "PUT") await this.store.audit("bot.effort_updated", session.deviceId, { botId, effort: value });
           await reply(200, result.settings);
-        });
-        this.effortOperations.set(botId, operation);
-        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        }, req.method === "PUT");
         return;
       }
       const conversationModel = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/model$/);
@@ -3394,7 +3444,7 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
-        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
           const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
@@ -3540,9 +3590,7 @@ export class HubServer {
           await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
           await this.store.audit("conversation.model_updated", session.deviceId, { conversationId, botId, model: input.model });
           await reply(200, { conversation: updated, scope: "conversation" });
-        });
-        this.effortOperations.set(botId, operation);
-        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        }, scope === "global");
         return;
       }
       const conversationEffort = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/effort$/);
@@ -3555,7 +3603,7 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
-        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
           const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
@@ -3694,9 +3742,7 @@ export class HubServer {
           await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
           await this.store.audit("conversation.effort_updated", session.deviceId, { conversationId, botId, effort: input.effort });
           await reply(200, { conversation: updated, scope: "conversation" });
-        });
-        this.effortOperations.set(botId, operation);
-        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        }, scope === "global");
         return;
       }
       if (route === "/api/agent-buses" && (req.method === "GET" || req.method === "POST")) {

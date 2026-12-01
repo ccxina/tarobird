@@ -1210,4 +1210,225 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(retiredMarker).toBeUndefined();
     expect((await hub.store.conversation("owner", convA.id)).modelOverrides).toBeUndefined();
   });
+
+  it("blocks global settings mutation until an already-entered group-chat dispatch finishes reading config on Gateway (#343 R8)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r8-343-"));
+    const botADir = path.join(root, "bot-r8-a");
+    await mkdir(botADir, { recursive: true });
+    const configPath = path.join(botADir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    const secretA = randomBytes(16).toString("hex");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r8_a", "Bot R8 A", hashSecret(secretA)],
+    );
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r8_b", "Bot R8 B", hashSecret(randomBytes(16).toString("hex"))],
+    );
+
+    const seenModelsAtTurn: string[] = [];
+    const gw = await attachGateway({
+      stateDir: botADir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret: secretA,
+      botId: "bot_r8_a",
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async () => {
+          // Small async yield mimicking real engine config read latency after dispatch
+          await new Promise((r) => setTimeout(r, 15));
+          const cfg = JSON.parse(await readFile(configPath, "utf8")) as { model?: string };
+          seenModelsAtTurn.push(cfg.model ?? "");
+          return { text: `r8-ok:${cfg.model}` };
+        },
+      },
+    });
+    const owner = await pairWs(hub, "owner_r8");
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      owner.close();
+      await gw.disconnect().catch(() => undefined);
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const groupConv = await hub.store.createConversation("owner", ["bot_r8_a", "bot_r8_b"], "Group R8", "r8-group", { type: "group" });
+    const convOther = await hub.store.createConversation("owner", ["bot_r8_a"], "Conv Other R8", "r8-other");
+
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${owner.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    // Wait for bot_r8_a to complete instance.hello (ready + initial dispatch settled) before hooking.
+    await vi.waitFor(async () => {
+      expect((hub as any).bots.get("bot_r8_a")?.ready).toBe(true);
+      expect(Boolean((await hub.store.bots("owner")).find((b) => b.id === "bot_r8_a")?.online)).toBe(true);
+    }, { timeout: 5_000 });
+    await new Promise((r) => setTimeout(r, 30));
+    await (hub as any).dispatchPending("bot_r8_a");
+
+    // Pause ONLY our explicit group-chat dispatchBot("bot_r8_a") inside reconcilePendingGlobalOverrides!
+    const origReconcile = (hub as any).reconcilePendingGlobalOverrides.bind(hub);
+    let armReconcilePause = false;
+    let enteredReconcile!: () => void;
+    const reconcileEntered = new Promise<void>((r) => { enteredReconcile = r; });
+    let releaseReconcile!: () => void;
+    const reconcileGate = new Promise<void>((r) => { releaseReconcile = r; });
+    (hub as any).reconcilePendingGlobalOverrides = async (id: string) => {
+      if (id === "bot_r8_a" && armReconcilePause) {
+        armReconcilePause = false;
+        enteredReconcile();
+        await reconcileGate;
+      }
+      return origReconcile(id);
+    };
+
+    // Inject SQLite failure + brief ack hold on the subsequent global Astra save
+    const origCallBot = (hub as any).callBot.bind(hub);
+    const origUpdateClear = hub.store.updateBotAndClearConversationOverrides.bind(hub.store);
+    let modelSetAttempted = false;
+    let modelSetPersisted!: () => void;
+    const persistedPromise = new Promise<void>((r) => { modelSetPersisted = r; });
+    let releaseModelSetAck!: () => void;
+    const ackGate = new Promise<void>((r) => { releaseModelSetAck = r; });
+    let holdFirstModelSet = true;
+    (hub as any).callBot = async (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r8_a" && method === "model.set") modelSetAttempted = true;
+      const res = await origCallBot(id, method, params, timeoutMs);
+      if (id === "bot_r8_a" && method === "model.set" && holdFirstModelSet) {
+        holdFirstModelSet = false;
+        modelSetPersisted();
+        await ackGate;
+      }
+      return res;
+    };
+    let failDbOnce = true;
+    hub.store.updateBotAndClearConversationOverrides = async (...args) => {
+      if (failDbOnce) {
+        failDbOnce = false;
+        throw new Error("simulated_sqlite_busy_r8");
+      }
+      return origUpdateClear(...args);
+    };
+
+    // 1. Send a group-chat message to bot_r8_a; arm pause before triggering dispatch so the
+    //    exact push dispatch for this message pauses inside reconcilePendingGlobalOverrides.
+    await hub.store.sendMessage("owner", {
+      conversationId: groupConv.id,
+      clientMsgId: "r8_group_turn",
+      text: "@Bot R8 A hello before global save",
+      mentions: ["bot_r8_a"],
+      attachments: [],
+    });
+    armReconcilePause = true;
+    const dispatchPromise = (hub as any).dispatchPending("bot_r8_a");
+    await reconcileEntered;
+
+    // 2. While dispatchBot is paused inside reconcilePendingGlobalOverrides, launch the failing global Astra save!
+    const failingGlobal = api(`/api/conversations/${convOther.id}/model`, "PUT", { botId: "bot_r8_a", model: "gpt-6-astra", scope: "global" });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Global save MUST be blocked behind the already-entered dispatch: Gateway config.json is STILL Sol!
+    expect(modelSetAttempted).toBe(false);
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+
+    // 3. Release the paused dispatch -> Hub sends instance.message AND immediately sends model.set(Astra) right behind it.
+    //    Gateway MUST wait for the already-dispatched turn to read committed Sol BEFORE applying model.set(Astra)!
+    releaseReconcile();
+    await persistedPromise;
+    // By the time model.set(Astra) wrote Astra to config.json, the group turn MUST ALREADY have read Sol!
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6-astra");
+    expect(seenModelsAtTurn).toEqual(["gpt-6.1-sol"]);
+
+    // 4. Release model.set ack -> SQLite fails -> HTTP 500 -> Gateway compensates back to Sol!
+    releaseModelSetAck();
+    const failingRes = await failingGlobal;
+    await dispatchPromise;
+    expect(failingRes.status).toBe(500);
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+    expect(seenModelsAtTurn).toEqual(["gpt-6.1-sol"]);
+
+    // 5. Same race on direct-chat pull path (queue.take): pause inside instanceRequest("queue.take")
+    //    (which runs inside acquireBotDispatch on Hub), launch failing global Astra save, verify
+    //    Gateway waits for the pulled turn to read committed Sol BEFORE applying model.set(Astra)!
+    await new Promise((r) => setTimeout(r, 40));
+    await (hub as any).dispatchPending("bot_r8_a");
+    let enteredPullTake!: () => void;
+    const pullTakeEntered = new Promise<void>((r) => { enteredPullTake = r; });
+    let releasePullTake!: () => void;
+    const pullTakeGate = new Promise<void>((r) => { releasePullTake = r; });
+    let armPullPause = false;
+    const origInstanceRequest = (hub as any).instanceRequest.bind(hub);
+    (hub as any).instanceRequest = async (id: string, method: string, params: unknown, ws: unknown) => {
+      if (id === "bot_r8_a" && method === "queue.take" && armPullPause) {
+        armPullPause = false;
+        enteredPullTake();
+        await pullTakeGate;
+      }
+      return origInstanceRequest(id, method, params, ws);
+    };
+    (hub as any).reconcilePendingGlobalOverrides = origReconcile;
+    modelSetAttempted = false;
+    holdFirstModelSet = true;
+    failDbOnce = true;
+    let pullModelSetPersisted!: () => void;
+    const pullPersistedPromise = new Promise<void>((r) => { pullModelSetPersisted = r; });
+    let releasePullModelSetAck!: () => void;
+    const pullAckGate = new Promise<void>((r) => { releasePullModelSetAck = r; });
+    (hub as any).callBot = async (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r8_a" && method === "model.set") modelSetAttempted = true;
+      const res = await origCallBot(id, method, params, timeoutMs);
+      if (id === "bot_r8_a" && method === "model.set" && holdFirstModelSet) {
+        holdFirstModelSet = false;
+        pullModelSetPersisted();
+        await pullAckGate;
+      }
+      return res;
+    };
+
+    try {
+      armPullPause = true;
+      await hub.store.sendMessage("owner", {
+        conversationId: convOther.id,
+        clientMsgId: "r8_direct_pull_turn",
+        text: "direct pull turn before global save",
+        attachments: [],
+      });
+      await (hub as any).dispatchPending("bot_r8_a");
+      await pullTakeEntered;
+
+      const failingGlobalPull = api(`/api/conversations/${groupConv.id}/model`, "PUT", { botId: "bot_r8_a", model: "gpt-6-astra", scope: "global" });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(modelSetAttempted).toBe(false);
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+
+      releasePullTake();
+      await pullPersistedPromise;
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6-astra");
+      expect(seenModelsAtTurn).toEqual(["gpt-6.1-sol", "gpt-6.1-sol"]);
+
+      releasePullModelSetAck();
+      const failingPullRes = await failingGlobalPull;
+      expect(failingPullRes.status).toBe(500);
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+      expect(seenModelsAtTurn).toEqual(["gpt-6.1-sol", "gpt-6.1-sol"]);
+    } finally {
+      releasePullTake();
+      releasePullModelSetAck();
+    }
+  });
 });

@@ -60,6 +60,8 @@ export class GatewayTransport {
   private statusTail: Promise<void> = Promise.resolve();
   private pending = new Map<string, { resolve: (result: Json) => void; reject: (error: Error) => void }>();
   private readonly transient = new Set<string>();
+  private readonly pendingDispatchHandoffs = new Set<Promise<void>>();
+  private readonly pullResultHandoffs = new Map<string, () => void>();
   private receiving = 0;
   private deliveryRecoveryAttempt = 0;
   private readyAt = 0;
@@ -127,6 +129,8 @@ export class GatewayTransport {
       this.partialFrame = false;
       for (const id of this.transient) { this.pending.get(id)?.reject(new Error("gateway_disconnected")); this.pending.delete(id); }
       this.transient.clear();
+      for (const release of this.pullResultHandoffs.values()) release();
+      this.pullResultHandoffs.clear();
       // A hello followed immediately by Hub-side dispatch failure is not a
       // recovered connection. Retain backoff across these rapid attachments.
       if (this.ready && !this.deliveryRecoveryAttempt && Date.now() - this.readyAt >= 30_000) this.attempt = 0;
@@ -167,6 +171,21 @@ export class GatewayTransport {
       if (!this.stopped && this.ready) this.send({ v: 1, type: "ping", status: this.status });
     });
     this.statusTail = update.catch(() => undefined); return this.statusTail;
+  }
+  private beginDispatchHandoff(): () => void {
+    let done!: () => void;
+    const handoff = new Promise<void>((resolve) => { done = resolve; });
+    this.pendingDispatchHandoffs.add(handoff);
+    return () => {
+      if (this.pendingDispatchHandoffs.delete(handoff)) done();
+    };
+  }
+  private async waitForPendingDispatchHandoffs(): Promise<void> {
+    for (;;) {
+      const pending = [...this.pendingDispatchHandoffs];
+      if (pending.length === 0) return;
+      await Promise.all(pending);
+    }
   }
   private async receive(value: unknown, ws = this.ws): Promise<void> {
     if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
@@ -211,6 +230,9 @@ export class GatewayTransport {
       const pending = this.pending.get(frame.id);
       if (this.transient.delete(frame.id)) {
         this.pending.delete(frame.id);
+        if (!frame.error && frame.id.startsWith("pull_") && frame.result !== null && frame.result !== undefined) {
+          this.pullResultHandoffs.set(frame.id, this.beginDispatchHandoff());
+        }
         if (frame.error) pending?.reject(new Error(frame.error)); else pending?.resolve(frame.result ?? null);
         return;
       }
@@ -220,14 +242,24 @@ export class GatewayTransport {
       if (frame.error) pending?.reject(new Error(frame.error)); else pending?.resolve(frame.result ?? null); return;
     }
     if (frame.type === "instance.message" || frame.type === "instance.queue") {
-      await this.replay; await this.boot;
-      // The replacement connection redelivers pending input. Do not let an
-      // old callback cross the boot barrier after shutdown or reconnect.
-      if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
-      if (frame.type === "instance.queue") { this.onQueue?.(frame.conversationId); return; }
-      await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected); return;
+      const releaseHandoff = frame.type === "instance.message" ? this.beginDispatchHandoff() : undefined;
+      try {
+        await this.replay; await this.boot;
+        // The replacement connection redelivers pending input. Do not let an
+        // old callback cross the boot barrier after shutdown or reconnect.
+        if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
+        if (frame.type === "instance.queue") { this.onQueue?.(frame.conversationId); return; }
+        await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected); return;
+      } finally {
+        releaseHandoff?.();
+      }
     }
     if (frame.type === "instance.call") {
+      if (frame.method === "model.set" || frame.method === "effort.set") {
+        await this.replay; await this.boot;
+        await this.waitForPendingDispatchHandoffs();
+        if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
+      }
       try { const result = await this.onCall?.(frame.method, frame.params); if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, result: result ?? null }); }
       catch { if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, error: "gateway_call_failed" }); }
       finally { await this.refreshStatus(); }
@@ -262,7 +294,10 @@ export class GatewayTransport {
   /** A pull is a live execution-slot reservation, never a durable command to
    * replay after that slot is gone. A lost claim is recovered as fenced input
    * on reattachment through GatewayReceipts, just like a lost push delivery. */
-  async takeQueued(conversationId: string): Promise<{ message: Message; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean } | null> {
+  async takeQueued(
+    conversationId: string,
+    onAccepted?: (payload: { message: Message; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean }) => void,
+  ): Promise<{ message: Message; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean } | null> {
     this.throwIfStopped();
     if (!this.capabilities.includes(PROMPT_QUEUE_PULL_CAPABILITY)) throw new Error("queue_unsupported");
     const ws = this.ws;
@@ -271,8 +306,18 @@ export class GatewayTransport {
     const result = new Promise<Json>((resolve, reject) => { this.pending.set(id, { resolve, reject }); this.transient.add(id); });
     const timer = setTimeout(() => { this.pending.get(id)?.reject(new Error("gateway_queue_timeout")); this.pending.delete(id); this.transient.delete(id); ws.terminate(); }, 10_000); timer.unref();
     this.send({ v: 1, type: "instance.request", id, method: "queue.take", params: { conversationId } });
-    try { return z.object({ message: messageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }).nullable().parse(await result); }
-    finally { clearTimeout(timer); }
+    try {
+      const parsed = z.object({ message: messageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }).nullable().parse(await result);
+      if (parsed) onAccepted?.(parsed);
+      return parsed;
+    } finally {
+      clearTimeout(timer);
+      const releaseHandoff = this.pullResultHandoffs.get(id);
+      if (releaseHandoff) {
+        this.pullResultHandoffs.delete(id);
+        releaseHandoff();
+      }
+    }
   }
   /** Separates durable outbox acceptance from the Hub's response. Requests are
    * journaled, sent and replayed in call order, so once `persisted` resolves a
