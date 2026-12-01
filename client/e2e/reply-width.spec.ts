@@ -384,7 +384,7 @@ test("the control follows actual main-pane room across desktop, iPad, large phon
 
       // Collapse sidebar: chat pane grows to full landscape width and widened reply expands with it.
       await sidebarToggle.click();
-      await expect(page.locator(".app-shell > .sidebar")).toHaveCount(0);
+      await expect(page.locator(".app-shell > .sidebar")).toBeHidden();
       await expect(page.getByRole("button", { name: "展开侧栏", exact: true })).toBeVisible();
       await expect.poll(async () => {
         const now = await layout(page);
@@ -420,18 +420,111 @@ test("the control follows actual main-pane room across desktop, iPad, large phon
       await expect(toggle(page, "main")).toBeVisible();
       await expect(toggle(page, "main")).toHaveAttribute("aria-pressed", "true");
 
-      // Large phone in landscape (932x430) with sidebar closed gains usable width; portrait (430x932) withdraws it.
+      // Large phone in landscape (932x430) with its own iPhone navigator: with zero safe-area insets
+      // and sidebar collapsed, usable width exceeds 856px; with realistic 59px horizontal safe-area insets,
+      // usable width drops below 856px and the control withdraws. Portrait (430x932) withdraws it too.
+      const iphoneUa = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+      await page.evaluate(value => { window.name = JSON.stringify(value); }, { userAgent: iphoneUa, platform: "iPhone", maxTouchPoints: 5, appPlatform: "ios" });
       await page.setViewportSize({ width: 932, height: 430 });
+      await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
+      await page.evaluate(() => { document.documentElement.dataset.platform = "ios"; });
+      await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
       await expect(toggle(page, "main")).toBeVisible();
+      await toggle(page, "main").click();
       await expect.poll(async () => (await layout(page)).rows.main!.width).toBeGreaterThan(856);
+      await page.evaluate(() => {
+        document.documentElement.style.setProperty("--app-safe-left", "59px");
+        document.documentElement.style.setProperty("--app-safe-right", "59px");
+      });
+      await expect(toggle(page, "main")).toBeHidden();
+      await page.evaluate(() => {
+        document.documentElement.style.removeProperty("--app-safe-left");
+        document.documentElement.style.removeProperty("--app-safe-right");
+      });
       await page.setViewportSize({ width: 430, height: 932 });
       await expect(page.locator(".native-run-width")).toHaveCount(0);
+    });
+
+    // SolXH review regressions:
+    // 1) `.rich-card.reply-card` inside a widened reply expands beyond its 680px cap;
+    // 2) full 44px vertical centerline of touch `.native-run-width` is hit-testable above table content;
+    // 3) Details/Workspace auto-hiding sidebar at 761-1100px hides `.sidebar-toggle` without losing expanded preference;
+    // 4) collapsing/expanding sidebar preserves scroll position in a long list.
+    await test.step("reply-card widening, 44px touch hit-test, 1024px details toggle, and sidebar scroll preservation", async () => {
+      await page.evaluate(value => { window.name = JSON.stringify(value); }, { userAgent: ipadUa, platform: "iPad", maxTouchPoints: 5, appPlatform: "ios" });
+      const at = Date.now(), run = { id: "run-combo", version: 1, revision: 1, phase: "done" as const, startedAt: at - 60_000, updatedAt: at, endedAt: at, count: 4, completed: 4, failed: 0, truncated: false };
+      await f.hub.store.publishBotMessage("alpha", {
+        id: "combo", conversationId: chat.id, status: "complete",
+        blocks: [
+          { type: "card", elements: [{ type: "markdown", text: "运行状态" }, { type: "markdown", text: table }], extra: { nativeRun: run } },
+          { type: "card", extra: { config: { streaming_mode: false } }, elements: [{ type: "markdown", text: report }] },
+        ],
+      });
+      // Seed 55 extra conversations so the sidebar list scrolls well past 600px.
+      for (let i = 1; i <= 55; i++) await f.chat(`长列表对话 ${i}`);
+
+      await page.setViewportSize({ width: 1366, height: 1024 });
+      await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
+      await page.evaluate(() => { document.documentElement.dataset.platform = "ios"; });
+      await expect(toggle(page, "combo")).toBeVisible();
+      await toggle(page, "combo").scrollIntoViewIfNeeded();
+      // Give the button clean clearance below the header so we test button stacking, not scroll-edge clipping.
+      await page.locator(".message-scroll").evaluate(node => { node.scrollTop = Math.max(0, node.scrollTop - 80); });
+
+      // Hit-test every pixel along the 44px vertical centerline of `.native-run-width` above the table.
+      const hitSummary = await toggle(page, "combo").evaluate(button => {
+        const rect = button.getBoundingClientRect(), cx = rect.left + rect.width / 2;
+        let hits = 0, total = 0;
+        const misses: string[] = [];
+        for (let dy = 1; dy < rect.height - 1; dy += 1) {
+          total++;
+          const el = document.elementFromPoint(cx, rect.top + dy);
+          if (el === button || button.contains(el)) hits++;
+          else misses.push(`${dy}:${el?.tagName}.${el?.className}`);
+        }
+        return { width: Math.round(rect.width), height: Math.round(rect.height), hits, total, misses, bottomClickX: cx, bottomClickY: rect.bottom - 1.5 };
+      });
+      expect(hitSummary.width).toBeGreaterThanOrEqual(44);
+      expect(hitSummary.height).toBeGreaterThanOrEqual(44);
+      expect(hitSummary.misses).toEqual([]);
+      expect(hitSummary.hits).toBe(hitSummary.total);
+
+      // Click near the bottom edge (y = bottom - 1.5px) and verify both run and reply-card widen beyond 680px.
+      await page.mouse.click(hitSummary.bottomClickX, hitSummary.bottomClickY);
+      await expect(toggle(page, "combo")).toHaveAttribute("aria-pressed", "true");
+      await expect.poll(async () => row(page, "combo").evaluate(article => {
+        const replyCard = article.querySelector<HTMLElement>(".rich-card.reply-card");
+        return replyCard ? Math.round(replyCard.getBoundingClientRect().width) : 0;
+      })).toBeGreaterThan(850);
+
+      // Preserve sidebar scroll position across collapse and expand.
+      const list = page.locator(".sidebar .host-directory, .sidebar .conversation-list").first();
+      await list.evaluate(node => { node.scrollTop = 620; });
+      await expect.poll(() => list.evaluate(node => node.scrollTop)).toBeGreaterThan(500);
+      await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeHidden();
+      await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      expect(await list.evaluate(node => node.scrollTop)).toBeGreaterThan(500);
+
+      // At 1024x900, opening Details auto-hides the sidebar and must also hide `.sidebar-toggle`;
+      // closing Details restores both the sidebar and `.sidebar-toggle` (`aria-expanded="true"`).
+      await page.setViewportSize({ width: 1024, height: 900 });
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      await expect(page.getByRole("button", { name: "收起侧栏", exact: true })).toHaveAttribute("aria-expanded", "true");
+      await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
+      await expect(page.locator(".conversation-details")).toBeVisible();
+      await expect(page.locator(".app-shell > .sidebar")).toBeHidden();
+      await expect(page.locator(".conversation-header > .sidebar-toggle")).toHaveCount(0);
+      await page.getByRole("button", { name: "关闭对话详情", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      await expect(page.getByRole("button", { name: "收起侧栏", exact: true })).toHaveAttribute("aria-expanded", "true");
     });
 
     // Back on an ordinary desktop the control returns; ADHD panes still never offer it.
     await page.evaluate(() => { window.name = ""; }); await page.setViewportSize({ width: 1600, height: 1000 });
     await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
-    await expect(toggle(page, "main")).toBeVisible(); await expect(page.locator(".native-run-width")).toHaveCount(2);
+    await expect(toggle(page, "main")).toBeVisible(); await expect(page.locator(".native-run-width")).toHaveCount(3);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
     await page.getByRole("checkbox", { name: `加入面板：演示主机 · ${chat.title}`, exact: true }).check();
     await expect(page.locator(".adhd-card .native-run").first()).toBeVisible();

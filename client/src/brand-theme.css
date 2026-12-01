@@ -1432,6 +1432,7 @@ dialog:focus{outline:none}
   .conversation-header>.mobile-chat-more{color:var(--grey)}
   .conversation-header>.sidebar-toggle{margin-left:-4px;color:var(--muted)}
   .conversation-header>.sidebar-toggle:hover:not(:disabled){background:var(--hover);color:var(--text)}
+  .app-shell>.sidebar[hidden]{display:none}
   .conversation-header>.header-group-back{margin-right:-2px;color:var(--muted)}
   .conversation-header>.header-group-back:hover:not(:disabled){background:var(--hover);color:var(--text)}
   .chat-menu{right:8px;min-width:288px}

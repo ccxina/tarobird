@@ -53,10 +53,10 @@
       padding-left: max(24px, var(--app-safe-left));
       padding-right: max(24px, var(--app-safe-right));
     }
-    :root .app-shell:has(> .sidebar) > .conversation-main > :is(.message-scroll, .composer-wrap) {
+    :root .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > :is(.message-scroll, .composer-wrap) {
       padding-left: 24px;
     }
-    :root .app-shell:has(> .sidebar) > .conversation-main > .conversation-header {
+    :root .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > .conversation-header {
       padding-left: 16px;
     }
   }
