@@ -337,26 +337,39 @@ test("phone portrait Overview groups multi-host chats with same-ID isolation, li
     await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(80);
     const savedScroll = await scroller.evaluate(el => el.scrollTop);
 
+    const hostCard = (host: string) => overviewRoot().locator(`section.overview-host[aria-label="${host}"]`);
+
     // Tap Host B's conversation NAME (inside the tile) to open it on Host B.
     const bTile = tile(group("示例主机乙", "已完成 · 未读"), "主机乙同号会话");
     await bTile.locator(".overview-name").click();
     await expect(workspace(page).getByRole("heading", { name: "主机乙同号会话", exact: true })).toBeVisible();
 
-    // Tap Back to return from Host B's conversation: must resume browsing Overview with fold & scroll state retained!
+    // Tap Back immediately to return from Host B's conversation: must resume browsing Overview with fold & scroll
+    // state retained and Host B's conversation selected (matched by Host + conversation identity without racing
+    // the 250ms read-receipt timer).
     await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
     await expect(home().getByRole("heading", { name: "对话全览", exact: true })).toBeVisible();
     await expect(group("示例主机甲", "工作中").getByRole("button", { name: /^工作中/ })).toHaveAttribute("aria-expanded", "false");
-    await expect(tile(group("示例主机乙", "待机中"), "主机乙同号会话")).toHaveAttribute("aria-current", "page");
+    await expect(hostCard("示例主机乙").locator(`[data-conversation-id="${bShared.id}"]`)).toHaveAttribute("aria-current", "page");
+    await expect(hostCard("示例主机甲").locator(`[data-conversation-id="${aShared.id}"]`)).not.toHaveAttribute("aria-current", "page");
     await expect.poll(() => home().locator(".mh-body").evaluate(el => el.scrollTop)).toBeGreaterThan(Math.min(savedScroll - 40, 80));
 
-    // Tap Host A's conversation AVATAR to switch back to Host A's identically-ID'd conversation!
+    // Tap Host A's conversation AVATAR to switch back to Host A's identically-ID'd conversation,
+    // wait for the read receipt to commit, and verify explicit movement from 已完成 · 未读 to 待机中.
     const aSharedTile = tile(group("示例主机甲", "已完成 · 未读"), "主机甲同号会话");
     await aSharedTile.locator(".overview-picture").click();
     await expect(workspace(page).getByRole("heading", { name: "主机甲同号会话", exact: true })).toBeVisible();
+    await expect.poll(async () => (await a.store.db.get<{ seq: number }>(
+      "SELECT seq FROM reads WHERE user_id='owner' AND conversation_id=?",
+      [aShared.id],
+    ))?.seq ?? 0).toBeGreaterThan(0);
 
-    // Returning resumes Overview again; tapping 返回消息列表 exits Overview back to ordinary Messages list.
+    // Returning resumes Overview again; Host A's read conversation is now in 待机中 and selected.
     await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
     await expect(home().getByRole("heading", { name: "对话全览", exact: true })).toBeVisible();
+    await expect(tile(group("示例主机甲", "待机中"), "主机甲同号会话")).toHaveAttribute("aria-current", "page");
+    await expect(group("示例主机甲", "已完成 · 未读").getByRole("button", { name: /^主机甲同号会话，/ })).toHaveCount(0);
+    await expect(hostCard("示例主机乙").locator(`[data-conversation-id="${bShared.id}"]`)).not.toHaveAttribute("aria-current", "page");
     await home().getByRole("button", { name: "返回消息列表", exact: true }).click();
     await expect(home().getByRole("heading", { name: "消息", exact: true })).toBeVisible();
     await expect(home().getByRole("group", { name: "筛选会话", exact: true })).toBeVisible();
