@@ -473,6 +473,121 @@ export class HubStore {
       return updated;
     });
   }
+  /** List all conversations (including archived) for a Bot that hold an explicit model override (#343). */
+  async botConversationModelOverrides(botId: string): Promise<Array<{ conversationId: string; model: string }>> {
+    return this.db.serial(async () => {
+      const rows = await this.db.all<{ id: string; model_overrides_json: string | null }>(
+        `SELECT c.id, c.model_overrides_json
+         FROM conversations c
+         INNER JOIN conversation_members m ON m.conversation_id = c.id
+         WHERE m.member_type = 'bot' AND m.member_id = ? AND c.model_overrides_json IS NOT NULL`,
+        [botId],
+      );
+      const result: Array<{ conversationId: string; model: string }> = [];
+      for (const row of rows) {
+        const overrides = parseConversationModelOverrides(row.model_overrides_json);
+        const model = overrides?.[botId];
+        if (model) result.push({ conversationId: row.id, model });
+      }
+      return result;
+    });
+  }
+  /** Atomically update a Bot's Hub defaults AND clear matching per-conversation overrides in ONE
+   * SQLite transaction, returning the prior snapshot so a failed Gateway RPC can roll back cleanly (#343). */
+  async updateBotAndClearConversationOverrides(
+    userId: string,
+    botId: string,
+    botPatch: { engine: string; model: string; effort: string },
+    field: "model" | "effort",
+    options: { isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean } = {},
+    validate?: TransactionGuard,
+  ): Promise<{
+    priorBot: { engine: string; model: string; effort: string };
+    priorOverrides: Array<{ id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }>;
+    cleared: Conversation[];
+  }> {
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      const botRow = await this.db.get<{ engine: string; model: string; effort: string }>(
+        "SELECT engine, model, effort FROM bots WHERE id=?",
+        [botId],
+      );
+      if (!botRow) throw new HubError("bot_forbidden", 403);
+      const priorBot = { engine: botRow.engine, model: botRow.model, effort: botRow.effort };
+      await this.db.run(
+        "UPDATE bots SET engine=?, model=?, effort=? WHERE id=?",
+        [botPatch.engine, botPatch.model, botPatch.effort, botId],
+      );
+      const rows = await this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+        `SELECT c.id, c.model_overrides_json, c.effort_overrides_json
+         FROM conversations c
+         INNER JOIN conversation_members m ON m.conversation_id = c.id
+         WHERE m.member_type = 'bot' AND m.member_id = ?`,
+        [botId],
+      );
+      const priorOverrides: Array<{ id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }> = [];
+      const changedIds: string[] = [];
+      for (const row of rows) {
+        const modelOverrides = parseConversationModelOverrides(row.model_overrides_json) ?? {};
+        const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+        let modified = false;
+        if (field === "model") {
+          if (botId in modelOverrides) {
+            delete modelOverrides[botId];
+            modified = true;
+          }
+          const existingEffort = effortOverrides[botId];
+          if (existingEffort && options.isEffortSupported && !options.isEffortSupported(existingEffort)) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        } else {
+          if (botId in effortOverrides) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        }
+        if (!modified) continue;
+        priorOverrides.push({
+          id: row.id,
+          modelOverridesJson: row.model_overrides_json ?? null,
+          effortOverridesJson: row.effort_overrides_json ?? null,
+        });
+        const nextModelJson = Object.keys(modelOverrides).length ? JSON.stringify(modelOverrides) : null;
+        const nextEffortJson = Object.keys(effortOverrides).length ? JSON.stringify(effortOverrides) : null;
+        await this.db.run(
+          "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
+          [nextModelJson, nextEffortJson, row.id],
+        );
+        changedIds.push(row.id);
+      }
+      const cleared: Conversation[] = [];
+      for (const id of changedIds) {
+        cleared.push(await this.conversationRow(id));
+      }
+      return { priorBot, priorOverrides, cleared };
+    });
+  }
+  /** Compensating SQLite rollback if a Gateway RPC fails after an atomic global update (#343). */
+  async restoreBotAndConversationOverrides(
+    botId: string,
+    priorBot: { engine: string; model: string; effort: string },
+    priorOverrides: readonly { id: string; modelOverridesJson: string | null; effortOverridesJson: string | null }[],
+  ): Promise<void> {
+    await this.db.transaction(async () => {
+      await this.db.run(
+        "UPDATE bots SET engine=?, model=?, effort=? WHERE id=?",
+        [priorBot.engine, priorBot.model, priorBot.effort, botId],
+      );
+      for (const row of priorOverrides) {
+        await this.db.run(
+          "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
+          [row.modelOverridesJson, row.effortOverridesJson, row.id],
+        );
+      }
+    });
+  }
   /** Persist or clear a single Bot's reasoning-effort override on one conversation (#343).
    * Never mutates Bot defaults or any other conversation. */
   async updateConversationEffort(userId: string, conversationId: string, botId: string, effort: string, validate?: TransactionGuard): Promise<Conversation> {

@@ -5,7 +5,7 @@ import { EFFORT_LEVELS } from "../state/config-file-schema.js";
 
 export type DiscoveredModel = { id: string; label?: string; efforts: string[] };
 /** `defaultLabel` names what the CLI's own default resolves to, when it says. */
-export type DiscoveredModels = { models: DiscoveredModel[]; defaultLabel?: string };
+export type DiscoveredModels = { models: DiscoveredModel[]; defaultLabel?: string; defaultModel?: string };
 type DiscoveryEngine = "claude" | "codex";
 
 // One deadline for initialization and every model/list page. Settings reads
@@ -62,7 +62,7 @@ export function parseClaudeModels(payload: unknown): DiscoveredModels {
 export function parseCodexModels(rows: unknown[]): DiscoveredModels {
   const result: DiscoveredModels = { models: [] };
   const seen = new Set<string>();
-  type Row = { id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; supportedReasoningEfforts?: unknown };
+  type Row = { id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown; supportedReasoningEfforts?: unknown };
   for (const row of rows as Row[]) {
     const id = validId(row?.model) ? row.model : validId(row?.id) ? row.id : undefined;
     if (!id || row.hidden === true || seen.has(id)) continue;
@@ -72,6 +72,10 @@ export function parseCodexModels(rows: unknown[]): DiscoveredModels {
       : [];
     const label = text(row.displayName);
     result.models.push({ id, ...(label ? { label } : {}), efforts: efforts(levels) });
+    if (row.isDefault === true && !result.defaultModel) {
+      result.defaultModel = id;
+      if (label) result.defaultLabel = label;
+    }
   }
   return result;
 }

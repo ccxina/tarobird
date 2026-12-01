@@ -32,10 +32,10 @@ describe("installed CLI model discovery", () => {
     expect(args).not.toContain("--model");
   });
 
-  it("adds Codex models the CLI gained, offering only efforts TaroBird will run", async () => {
+  it("uses Codex CLI's answered model list exclusively, offering only efforts TaroBird will run", async () => {
     const choices = await modelCatalog("codex", env({ CODEX_EXECUTABLE: path.resolve("tests/fixtures/codex-models.mjs") }));
-    const fixed = (await builtIn("codex")).map(choice => choice.id).filter(id => id && !["gpt-6.1-sol", "gpt-6-luna"].includes(id));
-    expect(choices.map(choice => choice.id)).toEqual(["", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna", ...fixed]);
+    expect(choices.map(choice => choice.id)).toEqual(["", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna"]);
+    expect(choices.some(choice => choice.id === "gpt-6-astra")).toBe(false);
     expect(choices.find(choice => choice.id === "gpt-6.2-sol")).toEqual({ id: "gpt-6.2-sol", label: "GPT-6.2-Sol", efforts: ["", "low", "medium", "high", "xhigh"] });
     expect(choices.find(choice => choice.id === "gpt-6.1-sol")?.efforts).toEqual([...all, "ultra"]);
     expect(choices.find(choice => choice.id === "gpt-6-luna")?.efforts).toEqual(all);

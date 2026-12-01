@@ -80,16 +80,34 @@ async function legacyModelCatalog(engine: InstanceEngine, env: NodeJS.ProcessEnv
   // the built-in list stands unchanged.
   const discovered = await (reread ? discoverCliModels(engine, env, true) : discoverCliModels(engine, env));
   if (!discovered) return { choices: fixed, answered: false };
-  const choices: ModelSettings["choices"] = [{ id: "", ...(discovered.defaultLabel ? { label: discovered.defaultLabel } : {}), efforts: fixed[0]!.efforts }];
+  const discoveredChoices: ModelSettings["choices"] = [];
   for (const model of discovered.models) {
-    if (!model.id || choices.some(choice => choice.id === model.id)) continue;
+    if (!model.id || discoveredChoices.some(choice => choice.id === model.id)) continue;
     // Offer only levels TaroBird will also run, so a choice is never dropped later.
     const allowed = modelEffortChoices(engine, model.id);
-    choices.push({ id: model.id, ...(model.label ? { label: model.label } : {}), efforts: allowed.filter(level => level === "" || model.efforts.includes(level)) });
+    discoveredChoices.push({ id: model.id, ...(model.label ? { label: model.label } : {}), efforts: allowed.filter(level => level === "" || model.efforts.includes(level)) });
   }
-  // Built-in entries the CLI did not list (e.g. "claude-opus-5-5[1m]") stay selectable.
-  for (const choice of fixed) if (!choices.some(existing => existing.id === choice.id)) choices.push(choice);
-  return { choices, answered: true };
+  const defaultDiscovered = discovered.defaultModel
+    ? discoveredChoices.find((choice) => choice.id === discovered.defaultModel)
+    : undefined;
+  const discoveredEffortUnion = new Set<string>([""]);
+  for (const choice of discoveredChoices) {
+    for (const level of choice.efforts) discoveredEffortUnion.add(level);
+  }
+  const defaultEfforts = engine === "codex" && discoveredChoices.length > 0
+    ? (defaultDiscovered?.efforts ?? fixed[0]!.efforts.filter((level) => discoveredEffortUnion.has(level)))
+    : fixed[0]!.efforts;
+  const choices: ModelSettings["choices"] = [
+    { id: "", ...(discovered.defaultLabel ? { label: discovered.defaultLabel } : {}), efforts: defaultEfforts },
+    ...discoveredChoices,
+  ];
+  // When Codex CLI answered `model/list`, its answered catalog governs selectable models
+  // (never merge unlisted built-in Codex entries back in, #343). For Claude Code, keep
+  // built-in suffix/alias entries the CLI omits (e.g. "claude-opus-5-5[1m]").
+  if (engine === "claude") {
+    for (const choice of fixed) if (!choices.some(existing => existing.id === choice.id)) choices.push(choice);
+  }
+  return { choices, answered: true, ...(engine === "codex" ? { status: "ready" as const } : {}) };
 }
 
 /** What an engine offers when its catalog cannot be read in time: the same

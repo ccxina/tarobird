@@ -305,7 +305,7 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
   id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean; globalChanges: boolean;
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (effort: EffortValue) => void;
 }) {
-  const { settings, loading, saving, error, load, save } = useConversationEffortState({
+  const { settings, botModelOverrides, loading, saving, error, load, save } = useConversationEffortState({
     connection,
     conversation,
     bot,
@@ -322,6 +322,11 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
   const engine = settings?.engine ?? bot.engine;
   const targetModelId = globalChanges ? (settings?.model ?? bot.model) : (modelOverride || settings?.model || bot.model);
   const levels = activeModelConversationEffortLevels(settings, targetModelId);
+  const globalIncompatibleLevel = (level: Exclude<EffortValue, "">): boolean =>
+    Boolean(globalChanges && settings && botModelOverrides.some((m) => !activeModelConversationEffortLevels(settings, m).includes(level)));
+  const hasGlobalIncompatible = globalChanges && levels.some(globalIncompatibleLevel);
+  const inheritedBotEffort = (settings?.effort ?? bot.effort ?? "") as EffortValue;
+  const botDefaultIncompatible = Boolean(!globalChanges && modelOverride && settings && inheritedBotEffort && !activeModelConversationEffortLevels(settings, modelOverride).includes(inheritedBotEffort as Exclude<EffortValue, "">));
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
   const defaultDisplay = settings?.effort || botDefault || t("跟随默认");
@@ -356,7 +361,7 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
           type="button"
           data-menu-keep=""
           aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
-          disabled={saving || (globalChanges ? !online : (!online && !override))}
+          disabled={saving || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
@@ -368,13 +373,14 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
       )}
       {settings && !catalogBlocked && levels.map((level) => {
         const pressed = globalChanges ? (settings.effort === level && !override) : override === level;
+        const levelIncompatible = globalIncompatibleLevel(level);
         return (
           <button
             key={level}
             type="button"
             data-menu-keep=""
             aria-pressed={pressed}
-            disabled={busy || !online || (defaultUnavailable && targetModelId === "")}
+            disabled={busy || !online || levelIncompatible || (defaultUnavailable && targetModelId === "")}
             onClick={() => void choose(level)}
           >
             <span className="quick-setting-check">{pressed && <Check size={14}/>}</span>
@@ -382,6 +388,12 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
           </button>
         );
       })}
+      {botDefaultIncompatible && (
+        <p className="desktop-menu-note" role="status">{t("当前对话模型不支持 Bot 默认思考强度（{0}），原有覆盖已保留。", defaultDisplay)}</p>
+      )}
+      {hasGlobalIncompatible && (
+        <p className="desktop-menu-note" role="status">{t("部分对话单独指定了其他模型，不支持的思考强度已禁用。")}</p>
+      )}
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
         <p className="desktop-menu-note" role="status">{t("当前模型不支持调节思考强度")}</p>
       )}

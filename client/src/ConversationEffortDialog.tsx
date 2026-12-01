@@ -45,7 +45,7 @@ export function conversationEffortErrorText(error: unknown): string {
   }
   switch (error instanceof Error ? error.message : "") {
     case "effort_incompatible":
-      return t("当前模型不支持此思考强度，请重新读取可用档位或改回使用 Bot 默认。");
+      return t("当前模型或此 Bot 其他对话所选模型不支持此思考强度，原有设置未被更改。");
     case "effort_pi_session_managed":
       return t("Pi 对话请在「Pi 对话设置」中按当前会话模型调整思考强度。");
     case "effort_catalog_unavailable":
@@ -133,6 +133,10 @@ export function useConversationEffortState({ connection, conversation, bot, onli
   active?: boolean;
 }) {
   const [settings, setSettings] = useState<ModelSettings>();
+  const [botModelOverrides, setBotModelOverrides] = useState<string[]>(() => {
+    const own = conversation.modelOverrides?.[bot.id];
+    return own ? [own] : [];
+  });
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -147,6 +151,27 @@ export function useConversationEffortState({ connection, conversation, bot, onli
       abortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    const own = conversation.modelOverrides?.[bot.id];
+    const seed = new Set<string>(own ? [own] : []);
+    setBotModelOverrides([...seed]);
+    const listFn = (connection as unknown as { cache?: { listConversations?: () => Promise<Conversation[]>; conversations?: () => Promise<Conversation[]> } }).cache;
+    const reader = listFn?.listConversations ?? listFn?.conversations;
+    if (typeof reader === "function") {
+      void reader.call(listFn).then((rows) => {
+        if (cancelled || !alive.current || !Array.isArray(rows)) return;
+        for (const row of rows) {
+          const override = row.modelOverrides?.[bot.id];
+          if (override) seed.add(override);
+        }
+        setBotModelOverrides([...seed]);
+      }).catch(() => undefined);
+    }
+    return () => { cancelled = true; };
+  }, [active, bot.id, connection, conversation]);
 
   const load = useCallback(async () => {
     if (!active) return;
@@ -213,7 +238,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     }
   }, [bot.id, connection, conversation.id, saving]);
 
-  return { settings, loading, saving, error, load, save, saveModel };
+  return { settings, botModelOverrides, loading, saving, error, load, save, saveModel };
 }
 
 export function ConversationModelDialog({ connection, conversation, bot, online, globalChanges = false, returnFocus, close }: {
@@ -339,7 +364,7 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
   close: () => void;
 }) {
   useLocale();
-  const { settings, loading, saving, error, load, save } = useConversationEffortState({
+  const { settings, botModelOverrides, loading, saving, error, load, save } = useConversationEffortState({
     connection,
     conversation,
     bot,
@@ -352,6 +377,11 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
   const exactChoice = settings?.choices.find((choice) => choice.id === targetModelId);
   const activeModel = exactChoice ? modelOptionLabel(exactChoice, t("引擎默认模型")) : effectiveModel || settings?.model || bot.model || t("引擎默认模型");
   const levels = activeModelConversationEffortLevels(settings, targetModelId);
+  const globalIncompatibleLevel = (level: Exclude<EffortValue, "">): boolean =>
+    Boolean(globalChanges && settings && botModelOverrides.some((m) => !activeModelConversationEffortLevels(settings, m).includes(level)));
+  const hasGlobalIncompatible = globalChanges && levels.some(globalIncompatibleLevel);
+  const inheritedBotEffort = (settings?.effort ?? bot.effort ?? "") as EffortValue;
+  const botDefaultIncompatible = Boolean(!globalChanges && modelOverride && settings && inheritedBotEffort && !activeModelConversationEffortLevels(settings, modelOverride).includes(inheritedBotEffort as Exclude<EffortValue, "">));
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
   const defaultDisplay = settings?.effort || botDefault || t("跟随默认");
@@ -380,7 +410,7 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
           type="button"
           className="conversation-effort-option"
           aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
-          disabled={saving || (globalChanges ? !online : (!online && !override))}
+          disabled={saving || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
@@ -393,13 +423,14 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
         </button>
         {settings && !catalogBlocked && levels.map((level) => {
           const pressed = globalChanges ? (settings.effort === level && !override) : override === level;
+          const levelIncompatible = globalIncompatibleLevel(level);
           return (
             <button
               key={level}
               type="button"
               className="conversation-effort-option"
               aria-pressed={pressed}
-              disabled={saving || loading || !online || (defaultUnavailable && targetModelId === "")}
+              disabled={saving || loading || !online || levelIncompatible || (defaultUnavailable && targetModelId === "")}
               onClick={() => void choose(level)}
             >
               <span className="quick-setting-check">{pressed && <Check size={16} aria-hidden="true"/>}</span>
@@ -408,6 +439,12 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
           );
         })}
       </div>
+      {botDefaultIncompatible && (
+        <p className="muted" role="status">{t("当前对话模型不支持 Bot 默认思考强度（{0}），原有覆盖已保留。", defaultDisplay)}</p>
+      )}
+      {hasGlobalIncompatible && (
+        <p className="muted" role="status">{t("部分对话单独指定了其他模型，不支持的思考强度已禁用。")}</p>
+      )}
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
         <p className="muted" role="status">{t("当前模型不支持调节思考强度")}</p>
       )}

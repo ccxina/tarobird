@@ -3346,30 +3346,40 @@ export class HubServer {
             }
             const nextSupported = supportedEffortsFor(settings, input.model);
             const nextBotEffort: EffortValue = nextSupported.includes(settings.effort) ? settings.effort : "";
-            const setRes = modelResultSchema.parse(await this.callBot(
-              botId,
-              "model.set",
-              { revision: settings.revision, model: input.model, effort: nextBotEffort },
-              BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-            ));
-            if (!setRes.ok) throw new HubError(setRes.error, 409);
-            const { engine, model: value, effort: appliedEffort } = setRes.settings;
-            await this.store.botStatus(botId, { engine, model: value, effort: appliedEffort });
-            await this.broadcastBotStatus(botId);
-            // Always clear every conversation's model override for this Bot (even if value already
-            // matched the Bot default) while preserving each conversation's supported effort override.
-            const cleared = await this.store.clearBotConversationOverrides(
+            // Commit Hub Bot defaults + clearing matching conversation overrides in ONE SQLite transaction
+            // BEFORE mutating Gateway config.json so a DB failure leaves config.json/bots/conversations
+            // untouched, and roll back SQLite if the Gateway RPC fails (#343).
+            const tx = await this.store.updateBotAndClearConversationOverrides(
               userId,
               botId,
+              { engine: settings.engine, model: input.model, effort: nextBotEffort },
               "model",
               { isEffortSupported: (eff) => nextSupported.includes(eff) },
               validateInQueue,
             );
-            for (const changed of cleared) {
+            let setRes;
+            try {
+              setRes = modelResultSchema.parse(await this.callBot(
+                botId,
+                "model.set",
+                { revision: settings.revision, model: input.model, effort: nextBotEffort },
+                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+              ));
+              if (!setRes.ok) throw new HubError(setRes.error, 409);
+            } catch (err) {
+              await this.store.restoreBotAndConversationOverrides(botId, tx.priorBot, tx.priorOverrides).catch(() => undefined);
+              throw err;
+            }
+            const { engine, model: value, effort: appliedEffort } = setRes.settings;
+            if (engine !== settings.engine || value !== input.model || appliedEffort !== nextBotEffort) {
+              await this.store.botStatus(botId, { engine, model: value, effort: appliedEffort });
+            }
+            await this.broadcastBotStatus(botId);
+            for (const changed of tx.cleared) {
               await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
             }
-            const currentConv = cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
-            await this.store.audit("bot.model_updated", session.deviceId, { botId, conversationId, scope: "global", model: value, effort: appliedEffort, clearedConversations: cleared.length });
+            const currentConv = tx.cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
+            await this.store.audit("bot.model_updated", session.deviceId, { botId, conversationId, scope: "global", model: value, effort: appliedEffort, clearedConversations: tx.cleared.length });
             await reply(200, { conversation: currentConv, settings: setRes.settings, scope: "global" });
             return;
           }
@@ -3448,32 +3458,61 @@ export class HubServer {
           if (!bot) throw new HubError("bot_forbidden", 403);
 
           if (scope === "global") {
-            const getRes = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
-            if (!getRes.ok) throw new HubError(getRes.error, 409);
-            if (getRes.settings.engine === "deepseek" && getRes.settings.catalogStatus === "unavailable") {
+            const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            if (!modelRes.ok) throw new HubError(modelRes.error, 409);
+            const settings = modelRes.settings;
+            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
               throw new HubError("effort_catalog_unavailable", 409);
             }
-            if (input.effort && !getRes.settings.choices.includes(input.effort)) {
+            const supportedEffortsFor = (modelId: string): EffortValue[] => {
+              const exact = settings.choices.find((choice) => choice.id === modelId);
+              return exact ? exact.efforts : settings.customEfforts;
+            };
+            if (input.effort && !supportedEffortsFor(settings.model).includes(input.effort)) {
               throw new HubError("effort_incompatible", 409);
             }
-            const setRes = effortResultSchema.parse(await this.callBot(
+            // Global effort preserves each conversation's independent model override, so validate
+            // the requested effort against EVERY conversation model override on this Bot (including
+            // archived chats) before writing anything (#343).
+            if (input.effort) {
+              const convModels = await this.store.botConversationModelOverrides(botId);
+              for (const entry of convModels) {
+                if (!supportedEffortsFor(entry.model).includes(input.effort)) {
+                  throw new HubError("effort_incompatible", 409);
+                }
+              }
+            }
+            const tx = await this.store.updateBotAndClearConversationOverrides(
+              userId,
               botId,
-              "effort.set",
-              { revision: getRes.settings.revision, effort: input.effort },
-              BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-            ));
-            if (!setRes.ok) throw new HubError(setRes.error, 409);
+              { engine: settings.engine, model: settings.model, effort: input.effort },
+              "effort",
+              {},
+              validateInQueue,
+            );
+            let setRes;
+            try {
+              setRes = effortResultSchema.parse(await this.callBot(
+                botId,
+                "effort.set",
+                { revision: settings.revision, effort: input.effort },
+                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+              ));
+              if (!setRes.ok) throw new HubError(setRes.error, 409);
+            } catch (err) {
+              await this.store.restoreBotAndConversationOverrides(botId, tx.priorBot, tx.priorOverrides).catch(() => undefined);
+              throw err;
+            }
             const { engine, model: botModel, effort: appliedEffort } = setRes.settings;
-            await this.store.botStatus(botId, { engine, model: botModel, effort: appliedEffort });
+            if (engine !== settings.engine || botModel !== settings.model || appliedEffort !== input.effort) {
+              await this.store.botStatus(botId, { engine, model: botModel, effort: appliedEffort });
+            }
             await this.broadcastBotStatus(botId);
-            // Always clear every conversation's effort override for this Bot while
-            // preserving each conversation's independent model override.
-            const cleared = await this.store.clearBotConversationOverrides(userId, botId, "effort", {}, validateInQueue);
-            for (const changed of cleared) {
+            for (const changed of tx.cleared) {
               await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
             }
-            const currentConv = cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
-            await this.store.audit("bot.effort_updated", session.deviceId, { botId, conversationId, scope: "global", effort: appliedEffort, clearedConversations: cleared.length });
+            const currentConv = tx.cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
+            await this.store.audit("bot.effort_updated", session.deviceId, { botId, conversationId, scope: "global", effort: appliedEffort, clearedConversations: tx.cleared.length });
             await reply(200, { conversation: currentConv, settings: setRes.settings, scope: "global" });
             return;
           }
@@ -3483,11 +3522,11 @@ export class HubServer {
             // conversation's active model; never store a competing Hub effort override.
             throw new HubError("effort_pi_session_managed", 409);
           }
+          const freshConv = await this.store.conversation(userId, conversationId);
+          const effectiveOverrideModel = freshConv.modelOverrides?.[botId];
           if (input.effort) {
             // Validate against this conversation's EFFECTIVE model (model override or Bot default),
             // not only the Bot default model (#343).
-            const freshConv = await this.store.conversation(userId, conversationId);
-            const effectiveOverrideModel = freshConv.modelOverrides?.[botId];
             if (effectiveOverrideModel) {
               const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
               if (!modelRes.ok) throw new HubError(modelRes.error, 409);
@@ -3506,6 +3545,20 @@ export class HubServer {
                 throw new HubError("effort_catalog_unavailable", 409);
               }
               if (!result.settings.choices.includes(input.effort)) {
+                throw new HubError("effort_incompatible", 409);
+              }
+            }
+          } else if (effectiveOverrideModel) {
+            // Resetting to "Use Bot default" makes this conversation inherit the Bot's current
+            // default effort: validate that inherited effort against this conversation's model
+            // override so resetting cannot leave an unrunnable combination (#343).
+            const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            if (!modelRes.ok) throw new HubError(modelRes.error, 409);
+            const inheritedEffort = modelRes.settings.effort;
+            if (inheritedEffort) {
+              const exact = modelRes.settings.choices.find((choice) => choice.id === effectiveOverrideModel);
+              const supported = exact ? exact.efforts : modelRes.settings.customEfforts;
+              if (!supported.includes(inheritedEffort)) {
                 throw new HubError("effort_incompatible", 409);
               }
             }

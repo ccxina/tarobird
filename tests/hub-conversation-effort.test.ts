@@ -838,4 +838,133 @@ describe("per-conversation reasoning effort override (#343)", () => {
     await sendAndWait(convB.id, "turn-10-b-global-model-kept-high");
     expect(recordedRequests[9]).toMatchObject({ model: "gpt-6.1-sol", effort: "high" });
   }, 60_000);
+
+  it("validates cross-conversation model compatibility on global effort & local effort reset, keeps global save atomic on DB failure, and enforces answered Codex CLI catalog (#343 R5)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r5-343-"));
+    const botDir = path.join(root, "bot-codex");
+    await mkdir(botDir, { recursive: true });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    cleanups.push(async () => {
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const owner = await pairWs(hub, "owner_r5");
+    cleanups.push(async () => { owner.close(); });
+
+    const bot = { id: "bot_r5" };
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      [bot.id, "Codex R5", hashSecret(randomBytes(16).toString("hex"))],
+    );
+    const convA = await hub.store.createConversation("owner", [bot.id], "Chat A", "r5-chat-a");
+    const convB = await hub.store.createConversation("owner", [bot.id], "Chat B", "r5-chat-b");
+
+    // Wire real modelSettings / effortSettings against botDir/config.json via stub callBot RPC.
+    const { modelSettings } = await import("../src/runtime/model-settings.js");
+    const { effortSettings } = await import("../src/runtime/effort-settings.js");
+    const origCallBot = (hub as any).callBot.bind(hub);
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    const prevCodexExec = process.env.CODEX_EXECUTABLE;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      if (prevCodexExec === undefined) delete process.env.CODEX_EXECUTABLE;
+      else process.env.CODEX_EXECUTABLE = prevCodexExec;
+    });
+    (hub as any).callBot = async (id: string, method: string, params: unknown) => {
+      if (id === bot.id) {
+        if (method === "model.get") return modelSettings(botDir, "codex", 0);
+        if (method === "model.set") return modelSettings(botDir, "codex", 0, params);
+        if (method === "effort.get") return effortSettings(botDir, "codex", 0);
+        if (method === "effort.set") return effortSettings(botDir, "codex", 0, params);
+      }
+      return origCallBot(id, method, params);
+    };
+
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${owner.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    // 1. Conversation B overrides model to gpt-6-luna (does NOT support "ultra") with effort "high".
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: bot.id, model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: bot.id, effort: "high", scope: "conversation" })).status).toBe(200);
+
+    // Global effort = "ultra" from A MUST be rejected (409 effort_incompatible) because B's preserved gpt-6-luna cannot run ultra!
+    const badGlobalEffort = await api(`/api/conversations/${convA.id}/effort`, "PUT", { botId: bot.id, effort: "ultra", scope: "global" });
+    expect(badGlobalEffort.status).toBe(409);
+    expect(badGlobalEffort.json?.error).toBe("effort_incompatible");
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+    expect((await hub.store.conversationForBot(bot.id, convB.id)).effortOverrides?.[bot.id]).toBe("high");
+
+    // 2. If Bot default is separately changed to Sol/Ultra via Bot settings, B's local reset to "Use Bot default" ("")
+    //    MUST ALSO be rejected (409 effort_incompatible) and preserve B's "high"!
+    const effBefore = await api(`/api/bots/${bot.id}/effort`, "GET");
+    expect((await api(`/api/bots/${bot.id}/effort`, "PUT", { revision: effBefore.json.revision, effort: "ultra" })).status).toBe(200);
+    const badLocalReset = await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: bot.id, effort: "", scope: "conversation" });
+    expect(badLocalReset.status).toBe(409);
+    expect(badLocalReset.json?.error).toBe("effort_incompatible");
+    expect((await hub.store.conversationForBot(bot.id, convB.id)).effortOverrides?.[bot.id]).toBe("high");
+    // Reset Bot default back to medium for next check.
+    const effUltra = await api(`/api/bots/${bot.id}/effort`, "GET");
+    expect((await api(`/api/bots/${bot.id}/effort`, "PUT", { revision: effUltra.json.revision, effort: "medium" })).status).toBe(200);
+
+    // 3. Atomic Global save: inject SQLite failure on updating conversations during Global model = gpt-6-astra!
+    //    Response MUST be 500 AND config.json, bots table, AND convB's override MUST ALL stay untouched!
+    const origDbRun = hub.store.db.run.bind(hub.store.db);
+    let failOnce = true;
+    (hub.store.db as any).run = async (sql: string, params?: unknown[]) => {
+      if (failOnce && sql.includes("UPDATE conversations SET model_overrides_json")) {
+        failOnce = false;
+        throw new Error("injected_sqlite_failure");
+      }
+      return origDbRun(sql, params as any);
+    };
+    const failedGlobal = await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: bot.id, model: "gpt-6-astra", scope: "global" });
+    (hub.store.db as any).run = origDbRun;
+    expect(failedGlobal.status).toBe(500);
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+    expect((await hub.store.bots("owner")).find((b) => b.id === bot.id)?.model).toBe("gpt-6.1-sol");
+    expect((await hub.store.conversationForBot(bot.id, convB.id)).modelOverrides?.[bot.id]).toBe("gpt-6-luna");
+
+    // 4. Answered Codex CLI `model/list` returning ONLY Sol/Medium MUST govern selectable models and reject unlisted gpt-6-astra!
+    const mockCodex = path.join(root, "mock-codex-subset.mjs");
+    await writeFile(mockCodex, `#!/usr/bin/env node
+import readline from "node:readline";
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  else if (msg.method === "model/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { data: [{ model: "gpt-6.1-sol", displayName: "Custom Sol Only", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }] },
+    }) + "\\n");
+  }
+});
+`, "utf8");
+    const { chmod } = await import("node:fs/promises");
+    await chmod(mockCodex, 0o755);
+    const { resetModelDiscoveryCacheForTest } = await import("../src/runtime/cli-model-discovery.js");
+    resetModelDiscoveryCacheForTest();
+    process.env.TAROBOT_MODEL_DISCOVERY = "1";
+    process.env.CODEX_EXECUTABLE = mockCodex;
+
+    const getCatalog = await api(`/api/bots/${bot.id}/model`, "GET");
+    expect(getCatalog.status).toBe(200);
+    expect(getCatalog.json.choices.map((c: { id: string }) => c.id)).toEqual(["", "gpt-6.1-sol"]);
+    expect(getCatalog.json.choices[1]).toMatchObject({ id: "gpt-6.1-sol", label: "Custom Sol Only", efforts: ["", "medium"] });
+    const unlistedAttempt = await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: bot.id, model: "gpt-6-astra", scope: "conversation" });
+    expect(unlistedAttempt.status).toBe(409);
+    expect(unlistedAttempt.json?.error).toBe("model_unavailable");
+  });
 });
