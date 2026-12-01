@@ -308,9 +308,11 @@ test('running-app shutdown targets only this exe via Restart Manager, guides Tas
   assert.match(zhMap.get('birdCloseApp'), /任务管理器/);
   assert.match(zhMap.get('birdCloseApp'), /重试/);
 
-  // Every BirdProblem and consent MessageBox carries /SD and is gated against Silent + Passive mode.
+  // Every BirdProblem, BirdNoticeProblem and consent MessageBox carries /SD and is gated against Silent + Passive mode.
   assert.match(diag, /MessageBox MB_ICONSTOP\|MB_OK "\$BirdMessage" \/SD IDOK/);
   assert.match(diag, /MessageBox MB_ICONEXCLAMATION\|MB_RETRYCANCEL\|MB_DEFBUTTON2 "\$BirdMessage" \/SD IDCANCEL IDRETRY \$\{RETRY\}/);
+  assert.match(diag, /MessageBox MB_ICONEXCLAMATION\|MB_YESNO\|MB_DEFBUTTON2 "\$BirdMessage" \/SD IDYES IDYES \$\{CONTINUE\}/);
+  assert.match(diag, /MessageBox MB_ICONEXCLAMATION\|MB_ABORTRETRYIGNORE\|MB_DEFBUTTON2 "\$BirdMessage" \/SD IDIGNORE IDRETRY \$\{RETRY\} IDIGNORE \$\{CONTINUE\}/);
   assert.match(hooks, /MessageBox MB_ICONQUESTION\|MB_YESNOCANCEL\|MB_DEFBUTTON2 "\$\(birdInstallConsent\)" \/SD IDCANCEL/);
   assert.match(hooks, /MessageBox MB_ICONQUESTION\|MB_YESNO\|MB_DEFBUTTON2 "\$\(birdUninstallConsent\)" \/SD IDNO/);
   assert.match(nsi, /\$\{IfNot\} \$\{Silent\}\n\s+\$\{AndIf\} \$PassiveMode != 1\n\s+MessageBox MB_ICONEXCLAMATION "\$\(unableToUninstall\)" \/SD IDOK/);
@@ -319,9 +321,10 @@ test('running-app shutdown targets only this exe via Restart Manager, guides Tas
   for (const [label, map] of [['EN', enMap], ['ZH', zhMap]]) {
     const maxLen = keys => Math.max(...keys.map(k => map.get(k).length));
     const dialogKeys = [...map.keys()].filter(k => k.startsWith('bird') && !k.endsWith('Consent') && !k.startsWith('birdNote'));
+    const worstNotice = maxLen(['birdNoticeCleared', 'birdNoticeClearedEarlier', 'birdNoticeNone', 'birdNoticeNotCleared']);
     const worst = maxLen(['birdInstall', 'birdUninstall']) + 3
       + maxLen(['birdHostStage', 'birdAppStage', 'birdInstallBackup', 'birdUninstallBackup', 'birdNoticeStage', 'birdNoticeRegStage', 'birdFilesStage']) + 2
-      + maxLen(dialogKeys) * 3 + map.get('birdNoticeCleared').length + 14 + 'TaroBird 99.99.99 · TB-HOST-UNCONFIRMED · '.length + map.get('birdCopy').length
+      + maxLen(dialogKeys) * 3 + worstNotice + 14 + 'TaroBird 99.99.99 · TB-HOST-UNCONFIRMED · '.length + map.get('birdCopy').length
       + 2 + map.get('birdNoteKept').length;
     assert.ok(worst < 900, `${label} worst-case BirdMessage length (${worst}) must stay below NSIS_MAX_STRLEN (1024)`);
   }
@@ -371,7 +374,7 @@ test('a backup refusal after notification cleanup reports the completed cleanup 
   const backup = uninstall.indexOf('!insertmacro BirdBackup');
   const clearSettings = uninstall.indexOf('StrCpy $TaroBotClearSettings 1');
   assert.ok(notice < noticeReceipt && noticeReceipt < backup && backup < clearSettings);
-  assert.match(uninstall.slice(notice, noticeReceipt), /BirdProblem .*"NOTICE-CLEAR" bird_notice_retry/);
+  assert.match(uninstall.slice(notice, noticeReceipt), /BirdNoticeProblem .*"NOTICE-CLEAR" bird_notice_retry bird_notice_skipped/);
   const backupMacro = hooks.split('!macro BirdBackup')[1].split('!macroend')[0];
   assert.match(backupMacro, /BirdProblem/);
   assert.match(diagnostics, /StrCpy \$BirdMessage .*\$BirdNoticeState/);
@@ -415,10 +418,11 @@ test('a rerun after a partial uninstall skips only notification cleanup an earli
   ordered(uninstall, 'StrCpy $TaroBotNoticesCleared 0', 'bird_notice_retry:');
   const notice = between(uninstall, 'bird_notice_retry:', '; Back up only after');
   ordered(notice, 'ReadRegStr $R0 SHCTX "Software\\Classes\\tarocub\\shell\\open\\command"',
-    '${AndIf} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"', '--clear-notification-history', '"NOTICE-CLEAR" bird_notice_retry',
+    '${AndIf} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"', '--clear-notification-history', '"NOTICE-CLEAR" bird_notice_retry bird_notice_skipped',
     'StrCpy $TaroBotNoticesCleared 1', '${ElseIf} $R0 ==', 'ReadRegStr $R0 SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}"',
-    '${If} $R0 == "1"', '$(birdNoticeClearedEarlier)', 'StrCpy $TaroBotNoticesCleared 1', '${Else}', '"NOTICE-MISSING" ""');
-  // A missing program is never executed, and an unproven state stops without a futile retry.
+    '${If} $R0 == "1"', '$(birdNoticeClearedEarlier)', 'StrCpy $TaroBotNoticesCleared 1', '${Else}', '"NOTICE-MISSING" "" bird_notice_skipped',
+    'bird_notice_skipped:', 'StrCpy $BirdNoticeState "$(birdNoticeNotCleared)"', 'StrCpy $TaroBotNoticesCleared 0');
+  // A missing program is never executed, and NOTICE-MISSING never offers a futile retry.
   assert.doesNotMatch(notice.slice(notice.indexOf('${ElseIf} $R0 ==')), /ExecWait|bird_notice_retry/);
   const section = nsi.split('Section Uninstall')[1];
   // The program is the first file removed, and the marker is written only once it is gone (review N1):
@@ -859,4 +863,80 @@ test('an installed uninstaller the installer runs in place finds the language al
     assert.notEqual(candidate + candidateLanguage, nsi + language, `${label}: mutation applied`);
     assert.throws(() => checkLentLanguage(candidate, candidateLanguage), error => error instanceof assert.AssertionError && error.message.includes(property), label);
   }
+});
+
+// Issue #345: Windows notification history cleanup failure must be recoverable
+// without blurring Host shutdown or backup failures, must report whether
+// notifications were cleared accurately, and interactive upgrades over older
+// released versions (such as 1.6.0) must pass /UPDATE to the old uninstaller.
+test('#345: notification cleanup failure is recoverable, reports state accurately, keeps Host/backup stops distinct, and upgrades pass /UPDATE to older uninstallers', async () => {
+  const [nsi, hooks, diag, en, zh] = await templates('installer.nsi', 'installer-hooks.nsh', 'installer-diagnostics.nsh', 'English.nsh', 'SimpChinese.nsh');
+
+  // 1. BirdNoticeProblem records setup notes, prints Details one row each (no birdCopy),
+  //    offers Retry/Ignore/Abort (NOTICE-CLEAR) or Yes/No (NOTICE-MISSING) interactively,
+  //    and continues in /S and /P mode without blocking.
+  const noticeProblem = between(diag, '!macro BirdNoticeProblem', '!macroend');
+  ordered(noticeProblem,
+    'StrCpy $BirdNotePhase "${PHASE}"', 'StrCpy $BirdNoteCode "${CODE}"', '!insertmacro BirdNoteCall',
+    'StrCpy $BirdMessage "$BirdOperation — ${PHASE}$\\r$\\n${REASON}$\\r$\\n$BirdBackupState$\\r$\\n$BirdNoticeState$\\r$\\n$\\r$\\n${ACTION}$\\r$\\n$\\r$\\nTaroBird ${VERSION} · TB-${CODE} · $(birdCopy)"',
+    '${IfNot} ${Silent}', '${AndIf} $PassiveMode != 1',
+    'MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$BirdMessage" /SD IDYES IDYES ${CONTINUE}',
+    'Abort "$BirdOperation — ${PHASE} (TB-${CODE})"',
+    'MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE|MB_DEFBUTTON2 "$BirdMessage" /SD IDIGNORE IDRETRY ${RETRY} IDIGNORE ${CONTINUE}',
+    'Abort "$BirdOperation — ${PHASE} (TB-${CODE})"',
+    'Goto ${CONTINUE}');
+  const noticeRows = [...noticeProblem.matchAll(/^\s*DetailPrint "(.*)"$/gm)].map(m => m[1]);
+  assert.deepEqual(noticeRows, ['$BirdOperation — ${PHASE}', '${REASON}', '$BirdBackupState', '$BirdNoticeState', '${ACTION}', 'TaroBird ${VERSION} · TB-${CODE}', '$(birdNoteKept)']);
+
+  // 2. PREUNINSTALL handles exit 0 (cleared), exit 10 (ERROR_NOT_FOUND -> none registered),
+  //    and launch/other non-zero failures (recoverable BirdNoticeProblem). Skipping sets
+  //    $BirdNoticeState to birdNoticeNotCleared and keeps $TaroBotNoticesCleared = 0 so
+  //    Section Uninstall never writes TaroBirdNoticesCleared = "1".
+  const uninstall = between(hooks, '!macro NSIS_HOOK_PREUNINSTALL', '!macroend');
+  const noticeBlock = between(uninstall, 'bird_notice_retry:', '; Back up only after');
+  ordered(noticeBlock,
+    'StrCpy $BirdNoticeState ""', 'StrCpy $TaroBotNoticesCleared 0',
+    'ExecWait \'"$INSTDIR\\${MAINBINARYNAME}.exe" --clear-notification-history\' $R0',
+    '${If} ${Errors}', 'StrCpy $R0 1',
+    '${If} $R0 <> 0', '${AndIf} $R0 <> 10',
+    '!insertmacro BirdNoticeProblem "$(birdNoticeStage)" "$(birdNotice)" "$(birdNoticeStep)" "NOTICE-CLEAR" bird_notice_retry bird_notice_skipped',
+    '${If} $R0 = 0', 'StrCpy $BirdNoticeState "$(birdNoticeCleared)"',
+    '${Else}', 'StrCpy $BirdNoticeState "$(birdNoticeNone)"',
+    'StrCpy $TaroBotNoticesCleared 1', 'Goto bird_notice_done',
+    'bird_notice_skipped:', 'StrCpy $BirdNoticeState "$(birdNoticeNotCleared)"', 'StrCpy $TaroBotNoticesCleared 0',
+    'DetailPrint "$BirdOperation — $(birdNoticeStage) — $BirdNoticeState"', 'bird_notice_done:');
+  // Selected data backup option ($TaroBotBackupRequested) is untouched by bird_notice_skipped
+  // and still runs immediately after bird_notice_done.
+  assert.doesNotMatch(noticeBlock, /TaroBotBackupRequested|DeleteAppDataCheckboxState|BirdBackup/);
+  ordered(uninstall, 'bird_notice_done:', '${If} $TaroBotBackupRequested = 1', '!insertmacro BirdBackup');
+
+  // 3. Genuine Host shutdown, App close, Backup and File removal remain fail-closed BirdProblem.
+  for (const [label, macroSrc] of [
+    ['TaroBotStopLocalHost', between(hooks, '!macro TaroBotStopLocalHost', '!macroend')],
+    ['BirdBackup', between(hooks, '!macro BirdBackup', '!macroend')],
+    ['BirdDeleteOwnedFile', between(diag, '!macro BirdDeleteOwnedFile', '!macroend')],
+  ]) {
+    assert.ok(macroSrc.includes('!insertmacro BirdProblem'), `${label} keeps BirdProblem`);
+    assert.ok(!macroSrc.includes('BirdNoticeProblem'), `${label} must never use recoverable BirdNoticeProblem`);
+  }
+
+  // 4. Interactive upgrade ($R0 = 1) appends /UPDATE when invoking an existing NSIS uninstaller
+  //    so released 1.6.0 uninstallers skip TB-NOTICE-CLEAR and keep user data, shortcuts and Run key.
+  const leave = nsisCode(between(nsi, 'Function PageLeaveReinstall', 'FunctionEnd'));
+  const reinst = between(leave, 'reinst_uninstall:', 'reinst_done:');
+  ordered(reinst, 'ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"', '${If} $UpdateMode = 1', '${OrIf} $R0 = 1', 'StrCpy $R1 "$R1 /UPDATE"', '${EndIf}', 'StrCpy $R1 "$R1 _?=$4"');
+
+  // 5. New #345 strings exist, are path-free, and describe retry/ignore/abort clearly in both languages.
+  const newKeys = ['birdNoticeStep', 'birdNoticeMissingStep', 'birdNoticeNone', 'birdNoticeNotCleared'];
+  for (const [lang, src] of [['EN', en], ['ZH', zh]]) {
+    const strings = new Map([...src.matchAll(/^LangString (bird\w+) \S+ "(.+)"$/gm)].map(m => [m[1], m[2]]));
+    for (const key of newKeys) {
+      assert.ok(strings.has(key), `${lang} has ${key}`);
+      assert.doesNotMatch(strings.get(key), /\$|[\\/]/, `${lang} ${key} is path-free`);
+    }
+  }
+  assert.match(en, /Ignore.*continue uninstalling without clearing notifications/i);
+  assert.match(zh, /忽略.*跳过通知清理并继续卸载/);
+  const doc = await readFile(path.join(client, '..', 'docs/client/windows-fresh-install-2026-10-16.md'), 'utf8');
+  assert.ok(doc.includes('Recovering existing Windows 1.6.0 installations') && doc.includes('TB-NOTICE-CLEAR'));
 });

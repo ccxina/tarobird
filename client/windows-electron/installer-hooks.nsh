@@ -154,6 +154,7 @@ FunctionEnd
       ExecWait '"$TaroBotHostStopper" --stop-desktop-host' $R0
       SetDetailsPrint lastused
       ${If} ${Errors}
+        ClearErrors
         StrCpy $R0 1
       ${EndIf}
     ${EndIf}
@@ -307,6 +308,8 @@ FunctionEnd
   ${If} $UpdateMode <> 1
     Push $R0
     bird_notice_retry:
+    StrCpy $BirdNoticeState ""
+    StrCpy $TaroBotNoticesCleared 0
     ReadRegStr $R0 SHCTX "Software\Classes\tarocub\shell\open\command" ""
     ${If} $R0 == '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\"'
     ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -317,28 +320,48 @@ FunctionEnd
       ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --clear-notification-history' $R0
       SetDetailsPrint lastused
       ${If} ${Errors}
-      ${OrIf} $R0 <> 0
-        !insertmacro BirdProblem "$(birdNoticeStage)" "$(birdNotice)" "$(birdNoticeStep)" "NOTICE-CLEAR" bird_notice_retry
+        ClearErrors
+        StrCpy $R0 1
       ${EndIf}
-      StrCpy $BirdNoticeState "$(birdNoticeCleared)"
+      ${If} $R0 <> 0
+      ${AndIf} $R0 <> 10
+        !insertmacro BirdNoticeProblem "$(birdNoticeStage)" "$(birdNotice)" "$(birdNoticeStep)" "NOTICE-CLEAR" bird_notice_retry bird_notice_skipped
+      ${EndIf}
+      ${If} $R0 = 0
+        StrCpy $BirdNoticeState "$(birdNoticeCleared)"
+      ${Else}
+        StrCpy $BirdNoticeState "$(birdNoticeNone)"
+        DetailPrint "$BirdOperation — $(birdNoticeStage) — $BirdNoticeState"
+      ${EndIf}
       StrCpy $TaroBotNoticesCleared 1
+      Goto bird_notice_done
     ${ElseIf} $R0 == '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\"'
       ; The program is gone, so it cannot clear notifications. Only an earlier
       ; attempt of this uninstaller deletes it, after clearing them and
-      ; recording that (Section Uninstall). Anything else needs a repair.
+      ; recording that (Section Uninstall). If not recorded, allow continuing
+      ; while accurately reporting that notifications were not cleared (#345).
       ReadRegStr $R0 SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}"
       ${If} $R0 == "1"
         StrCpy $BirdNoticeState "$(birdNoticeClearedEarlier)"
         StrCpy $TaroBotNoticesCleared 1
         DetailPrint "$BirdOperation — $(birdNoticeStage) — $BirdNoticeState"
       ${Else}
-        !insertmacro BirdProblem "$(birdNoticeStage)" "$(birdNoticeMissing)" "$(birdRepairThenUninstall)" "NOTICE-MISSING" ""
+        !insertmacro BirdNoticeProblem "$(birdNoticeStage)" "$(birdNoticeMissing)" "$(birdNoticeMissingStep)" "NOTICE-MISSING" "" bird_notice_skipped
       ${EndIf}
+      Goto bird_notice_done
     ${EndIf}
+    Goto bird_notice_done
+    bird_notice_skipped:
+    ClearErrors
+    StrCpy $BirdNoticeState "$(birdNoticeNotCleared)"
+    StrCpy $TaroBotNoticesCleared 0
+    DetailPrint "$BirdOperation — $(birdNoticeStage) — $BirdNoticeState"
+    bird_notice_done:
     Pop $R0
   ${EndIf}
-  ; Back up only after notification cleanup has succeeded. A later backup
-  ; refusal reports the cleared-notification state but leaves program files.
+  ; Back up only after notification cleanup has settled. A later backup refusal
+  ; accurately reports whether notifications were cleared or not, while leaving
+  ; program files intact.
   ${If} $TaroBotBackupRequested = 1
     !insertmacro BirdBackup "$INSTDIR\${TAROBOTHELPER}" "$(birdUninstallBackup)" "un."
     ; Clear installer settings only after the backup returned a known success.

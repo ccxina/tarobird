@@ -108,6 +108,46 @@ use the new uninstaller. Existing old uninstallers also retain their old optiona
 recursive-delete behavior, so do not use their data-delete checkbox on a shared
 CLI host.
 
+### Recovering existing Windows 1.6.0 installations (`TB-NOTICE-CLEAR`, #345)
+
+Released Windows 1.6.0's uninstaller treats any failure of
+`tarocub-client.exe --clear-notification-history` (including Windows returning
+`ERROR_NOT_FOUND` when no notification profile was registered, or an unavailable
+notification platform) as a blocking `TB-NOTICE-CLEAR` abort with only Retry and
+Cancel. Its already-shipped `uninstall.exe` cannot be changed retrospectively,
+and earlier installers did not pass `/UPDATE` when running an older uninstaller
+during an interactive upgrade.
+
+- **Upgrading an existing 1.6.0 installation (preserves local data):** run the
+  newer TaroBird installer. Keeping the default **Uninstall before installing**
+  option now passes `/UPDATE` to 1.6.0's uninstaller so 1.6.0 skips
+  `--clear-notification-history`, keeps user data, shortcuts and login items,
+  and lets the new installer finish. If 1.6.0's uninstaller itself is damaged
+  (for example after an interrupted uninstall with a missing helper), choose
+  **Do not uninstall** (or run the new installer with `/UPDATE`) to install over
+  1.6.0 in place; the new installer confirms Host shutdown read-only, replaces
+  `uninstall.exe`, and keeps all local data in `%APPDATA%\com.tarobot.client`
+  and `%LOCALAPPDATA%\com.tarobot.client`.
+- **Removing an existing 1.6.0 installation whose uninstaller stops at
+  `TB-NOTICE-CLEAR`:** first quit TaroBird from the system tray (confirm no
+  `tarocub-client.exe` remains in Task Manager) and retry once. If 1.6.0 still
+  stops at `TB-NOTICE-CLEAR`, install the newer version over 1.6.0 using the
+  keep-data path above so the fixed uninstaller replaces 1.6.0's `uninstall.exe`,
+  then uninstall normally (do not invoke 1.6.0's `uninstall.exe /UPDATE` on its
+  own as a full removal, because `/UPDATE` intentionally leaves shortcuts and
+  the `Run\TaroBot` login item in place).
+- **New uninstaller behavior (`#345`):** `--clear-notification-history` exits
+  `0` when Windows clears history, `10` when Windows reports `ERROR_NOT_FOUND`
+  (no notification profile registered — recorded accurately without an error
+  dialog), and non-zero (`1`/`2`) on real failures. On failure (`TB-NOTICE-CLEAR`)
+  or a missing program (`TB-NOTICE-MISSING`), interactive uninstall offers Retry
+  (for `TB-NOTICE-CLEAR`), continuing without clearing notifications, or
+  aborting before data moves; `/S` and `/P` continue while recording the `TB-`
+  code and un-cleared notification state in Details and `setup-notes.txt` and
+  leaving `TaroBirdNoticesCleared` unset. Genuine Host shutdown (`TB-HOST-*` /
+  `TB-H*`), App close (`TB-APP-*`), backup (`TB-B*`) and file-removal
+  (`TB-FILES-REMOVE`) failures remain blocking `BirdProblem` stops.
+
 ## Verification boundary
 
 The native backup/rollback tests use isolated temporary directories. Chromium
