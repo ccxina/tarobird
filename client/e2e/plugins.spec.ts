@@ -817,6 +817,14 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
     await expect(scratchCard.locator(".plugin-card-capabilities")).toContainText("写入剪贴板");
     await maybeShot(page, "desktop-zh-plugins.png");
 
+    // 1b. Search matches visible localized trust & capability labels (zh) as well as internal IDs
+    const searchBox = modal.getByRole("searchbox");
+    for (const term of ["官方插件", "工作台画布扩展", "canvas.agent"]) {
+      await searchBox.fill(term);
+      await expect(officialSection.locator('[data-plugin-id="tarobird.infinite-canvas"]')).toBeVisible();
+    }
+    await searchBox.fill("");
+
     // 2. Third-party switch OFF by default with explicit security warning before turning ON
     const thirdPartyToggle = thirdPartySection.getByRole("checkbox", { name: "允许第三方插件" });
     await expect(thirdPartyToggle).not.toBeChecked();
@@ -890,6 +898,11 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
     await expect(modal.locator('section[data-plugin-section="third-party"]').getByRole("heading", { name: "Third-party plugins", level: 4 })).toBeVisible();
     await expect(modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"] .plugin-card-capabilities')).toContainText("Workbench canvas extension");
     await maybeShot(page, "desktop-en-plugins.png");
+    for (const term of ["Official plugins", "Workbench canvas extension"]) {
+      await searchBox.fill(term);
+      await expect(modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"]')).toBeVisible();
+    }
+    await searchBox.fill("");
     await modal.getByRole("button", { name: "Close plugins", exact: true }).click();
 
     // 6. Phone 390x844 (zh & en): desktop-only Infinite Canvas hidden; Official & Third-party sections clean

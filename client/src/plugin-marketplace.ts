@@ -20,7 +20,11 @@ export function pluginPublisherLabel(
   return manifest.source.repository.split("/")[0] || manifest.source.repository;
 }
 
-export function matchesPluginMarketplaceQuery(manifest: PluginManifest, query: string): boolean {
+export function matchesPluginMarketplaceQuery(
+  manifest: PluginManifest,
+  query: string,
+  extraTerms: readonly string[] = [],
+): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   return [
@@ -30,8 +34,9 @@ export function matchesPluginMarketplaceQuery(manifest: PluginManifest, query: s
     manifest.description,
     manifest.descriptionZh ?? "",
     manifest.source.repository,
-    manifest.official ? "tarobird official 官方" : "community third-party 第三方",
+    manifest.official ? "tarobird official 官方 官方插件 official plugins" : "community third-party 第三方 第三方插件 third-party plugins",
     ...manifest.capabilities,
+    ...extraTerms,
   ].some((value) => value.toLowerCase().includes(needle));
 }
 

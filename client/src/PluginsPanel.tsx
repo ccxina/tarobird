@@ -329,7 +329,17 @@ export function PluginsView({
 
   const matchesFilters = (entry: MarketplaceEntry) => {
     if (activeCategory !== "all" && pluginMarketplaceCategory(entry.manifest) !== activeCategory) return false;
-    return matchesPluginMarketplaceQuery(entry.manifest, needle);
+    const isOfficial = entry.installed ? entry.installed.sourceKind === "official" : entry.manifest.official;
+    const uiTerms = [
+      isOfficial ? t("官方插件") : entry.installed?.sourceKind === "local-dev" ? t("本地开发") : t("第三方插件"),
+      isOfficial ? t("官方") : t("第三方"),
+      pluginPublisherLabel(entry.manifest, entry.installed?.sourceKind),
+      categoryLabel(pluginMarketplaceCategory(entry.manifest)),
+      ...(entry.manifest.capabilities.length > 0
+        ? entry.manifest.capabilities.map(capabilityLabel)
+        : [t("仅基础隔离运行")]),
+    ];
+    return matchesPluginMarketplaceQuery(entry.manifest, needle, uiTerms);
   };
 
   const discoverEntries = useMemo(() => allEntries.filter(matchesFilters), [allEntries, activeCategory, needle]);
@@ -352,7 +362,12 @@ export function PluginsView({
     [installedList, catalog, activeCategory, needle],
   );
   const filteredLocalDev = useMemo(
-    () => localDevInstalled.filter((item) => matchesPluginMarketplaceQuery(item.manifest, needle)),
+    () => localDevInstalled.filter((item) => matchesPluginMarketplaceQuery(item.manifest, needle, [
+      t("本地开发"),
+      ...(item.manifest.capabilities.length > 0
+        ? item.manifest.capabilities.map(capabilityLabel)
+        : [t("仅基础隔离运行")]),
+    ])),
     [localDevInstalled, needle],
   );
 
@@ -733,7 +748,7 @@ export function PluginsView({
         <AlertTriangle size={18}/>
         <div>
           <strong>{t("开启第三方插件前的安全提示")}</strong>
-          <p>{t("第三方插件不由 TaroBird 签名审核。它们运行在独立 opaque-origin iframe 沙箱中，无法读取 App 令牌或调用主机 API，但仍可能访问已批准的外部域名，且浏览器框架隔离不等同于系统级防火墙。请只安装你信任来源的插件。")}</p>
+          <p>{t("第三方插件不在 TaroBird 内置官方审核目录内（当前仅对官方内置目录进行打包审核与 SHA-256 校验，第三方扩展未经 TaroBird 审核或签名）。它们运行在独立 opaque-origin iframe 沙箱中，无法读取 App 令牌或调用主机 API，但仍可能访问已批准的外部域名，且浏览器框架隔离不等同于系统级防火墙。请只安装你信任来源的插件。")}</p>
         </div>
       </div>
       <div className="plugin-consent-actions">
@@ -758,7 +773,7 @@ export function PluginsView({
         <Puzzle size={17} aria-hidden="true"/>
         <div>
           <strong>{t("第三方插件默认关闭")}</strong>
-          <p>{t("社区扩展不由 TaroBird 签名审核。开启后可安装受信任的第三方目录插件。")}</p>
+          <p>{t("社区扩展不在 TaroBird 内置官方审核目录内，也未经 TaroBird 签名审核。开启后可安装受信任的第三方目录插件。")}</p>
         </div>
       </div>
       <button type="button" className="secondary" onClick={() => setConfirmThirdParty(true)}>
