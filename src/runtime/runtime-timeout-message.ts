@@ -1,7 +1,7 @@
 import { hostT } from "../locales/index.js";
 import type { Locale } from "./locale.js";
 
-export type RuntimeTimeoutEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp";
+export type RuntimeTimeoutEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
 export type RuntimeTimeoutAction = "status" | "on" | "off";
 
 export function renderRuntimeTimeoutMessage(

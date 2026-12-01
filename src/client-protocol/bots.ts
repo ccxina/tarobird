@@ -4,13 +4,15 @@ import { z } from "zod";
 import { EFFORT_LEVELS } from "../state/config-file-schema.js";
 import { idSchema } from "./index.js";
 import { botRoleSchema, dispatcherSettingsSchema } from "./dispatch.js";
+import { customAgentIdSchema, type CustomAgentEntry } from "./custom-agents.js";
 
 // Shared HTTP contract. Keep host process, database and filesystem imports out
 // of this module so clients can build with only their own dependencies.
 export const createBotSchema = z.object({
   requestId: idSchema,
   name: z.string().trim().min(1).max(100),
-  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"]),
+  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "custom-acp"]),
+  customAgentId: customAgentIdSchema.optional(),
   model: z.string().trim().max(512),
   effort: z.enum(["", ...EFFORT_LEVELS]),
   permission: permissionChoiceSchema.optional(),
@@ -20,7 +22,8 @@ export const createBotSchema = z.object({
   role: botRoleSchema.optional(),
   dispatcher: dispatcherSettingsSchema.optional(),
 }).strict().refine(input => input.engine === "pi" || input.engine === "omp" || input.engine === "deepseek" || input.model.length <= 128, { message: "model_id_too_long", path: ["model"] })
-  .refine(input => (input.engine !== "pi" && input.engine !== "omp") || input.role !== "dispatcher", { message: "pi_dispatcher_unsupported", path: ["role"] })
+  .refine(input => (input.engine !== "pi" && input.engine !== "omp" && input.engine !== "custom-acp") || input.role !== "dispatcher", { message: "pi_dispatcher_unsupported", path: ["role"] })
+  .refine(input => input.engine === "custom-acp" ? Boolean(input.customAgentId) : !input.customAgentId, { message: "custom_agent_id_mismatch", path: ["customAgentId"] })
   .refine(input => !input.dispatcher || input.role === "dispatcher", { message: "dispatcher_settings_require_role", path: ["dispatcher"] });
 
 export type CreateBotInput = z.infer<typeof createBotSchema>;
@@ -39,6 +42,7 @@ export type BotCatalog = {
     catalogStatus?: "ready" | "no-models" | "unavailable";
     permissions?: { defaultChoice: PermissionChoice; choices: PermissionOption[] };
   }[];
+  customAgents?: CustomAgentEntry[];
 };
 
 /** The confirmation is bound to the name the owner actually reviewed. */

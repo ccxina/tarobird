@@ -24,6 +24,8 @@ import { nativeInputControlRequestSchema } from "../client-protocol/steering.js"
 import { NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, nativeInputControlResultSchema } from "../client-protocol/native-input.js";
 import { STEERING_OUTCOME_CAPABILITY } from "../client-protocol/steering-outcome.js";
 import { HubEngineSettings } from "./engine-settings.js";
+import { HubCustomAgents } from "./custom-agents.js";
+import { customAgentDeleteInputSchema, customAgentProbeInputSchema, customAgentSaveInputSchema } from "../client-protocol/custom-agents.js";
 import { engineSettingsUpdateSchema } from "../client-protocol/engine-settings.js";
 import { HubWidgetSettings } from "./widget-settings.js";
 import { automaticBackupSummary, readBackupSettings, updateBackupSettings } from "./backup-settings.js";
@@ -200,6 +202,7 @@ export class HubServer {
   readonly workspaceFiles: HubWorkspaceFiles;
   readonly runChanges: HubRunChanges;
   readonly engineSettings: HubEngineSettings;
+  readonly customAgents: HubCustomAgents;
   readonly widgetSettings: HubWidgetSettings;
   private readonly sideSessions: HubSideSessions;
   readonly voiceSettings: HubVoiceSettings;
@@ -417,6 +420,7 @@ export class HubServer {
     this.runChanges = new HubRunChanges(store);
     this.relaySources = options.relaySources ?? new RelaySources();
     this.engineSettings = new HubEngineSettings(options.stateDir, () => options.managedBots?.env ?? process.env);
+    this.customAgents = new HubCustomAgents(options.stateDir, () => this.engineSettings.environment());
     this.widgetSettings = new HubWidgetSettings(options.stateDir);
     this.sideSessions = new HubSideSessions(store, auth, (botId, method, params, timeout) => this.callBot(botId, method, params, timeout), botId => this.bots.get(botId)?.audioRecording ?? false);
     this.disposers.push(() => this.sideSessions.dispose());
@@ -817,7 +821,7 @@ export class HubServer {
       }, 30_000); retryListeners.unref(); hub.disposers.push(() => clearInterval(retryListeners));
       if (options.managedBots) {
         const running = hub;
-        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
+        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings, customAgents: hub.customAgents }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
         hub.dispatch.workers = hub.botManager;
         await hub.botManager.restore();
       }
@@ -2267,6 +2271,46 @@ export class HubServer {
         const includeOmp = url.searchParams.get("includeOmp") === "1";
         await reply(200, { ...view, engines: view.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) }); return;
       }
+      if (route === "/api/settings/custom-agents" && ["GET", "PUT"].includes(req.method ?? "")) {
+        await requireOwner();
+        if (req.method === "PUT") {
+          const command = customAgentSaveInputSchema.parse(await this.jsonBody(req, 16_384));
+          const { state, probe } = await this.customAgents.save(command);
+          await serial(async () => {
+            await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [
+              Date.now(), session.deviceId, "custom_agents.saved",
+              JSON.stringify({ requestId: command.requestId, id: command.agent.id, name: command.agent.name }),
+            ]);
+          });
+          await reply(200, { ...state, probe });
+        } else {
+          const requestId = idSchema.optional().parse(url.searchParams.get("requestId") ?? undefined);
+          await reply(200, this.customAgents.list(requestId));
+        }
+        return;
+      }
+      if (route === "/api/settings/custom-agents/test" && req.method === "POST") {
+        await requireOwner();
+        const input = customAgentProbeInputSchema.parse(await this.jsonBody(req, 16_384));
+        const probe = await this.customAgents.test(input);
+        await reply(200, probe);
+        return;
+      }
+      const deleteCustomAgentRoute = route.match(/^\/api\/settings\/custom-agents\/([a-z0-9][a-z0-9_-]{0,47})$/);
+      if (deleteCustomAgentRoute && req.method === "DELETE") {
+        await requireOwner();
+        const agentId = deleteCustomAgentRoute[1]!;
+        const input = customAgentDeleteInputSchema.parse(await this.jsonBody(req, 4096));
+        const state = await this.customAgents.remove(agentId, input);
+        await serial(async () => {
+          await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [
+            Date.now(), session.deviceId, "custom_agents.deleted",
+            JSON.stringify({ requestId: input.requestId, id: agentId }),
+          ]);
+        });
+        await reply(200, state);
+        return;
+      }
       if (route === "/api/settings/widgets" && ["GET", "PUT"].includes(req.method ?? "")) {
         await requireOwner();
         let view;
@@ -2894,9 +2938,10 @@ export class HubServer {
           // window that keeps an unanswered read from starting the CLI on every look.
           const refresh = createBotSchema.shape.engine.optional().parse(url.searchParams.get("refresh") ?? undefined);
           const redetect = url.searchParams.get("redetect") === "1";
-          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect });
+          const includeCustomAgents = url.searchParams.get("includeCustomAgents") === "1";
+          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, includeCustomAgents });
           // Existing clients validate closed engine enums (five pre-Pi, six in v1.6.0).
-          // Gate Pi on includePi=1 and omp on includeOmp=1 independently.
+          // Gate Pi on includePi=1, omp on includeOmp=1, and customAgents on includeCustomAgents=1 independently.
           const includePi = url.searchParams.get("includePi") === "1";
           const includeOmp = url.searchParams.get("includeOmp") === "1";
           await reply(200, { ...catalog, engines: catalog.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) });
