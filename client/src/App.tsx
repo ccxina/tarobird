@@ -134,7 +134,7 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEff
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { createReadingScroll } from "./reading-scroll.js";
 import { useConnectionSelection } from "./connection-selection.js";
-import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, MonitorPlay, PanelRight, Pencil, Pin, Plug, Plus, Puzzle, Store, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog } from "lucide-react";
+import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, MonitorPlay, PanelLeftClose, PanelLeftOpen, PanelRight, Pencil, Pin, Plug, Plus, Puzzle, Store, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog } from "lucide-react";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import { getPluginRegistry, resolvePluginScopeId, type PluginStoreState } from "./plugin-registry.js";
 import { PluginsModal, PluginGlyph } from "./PluginsPanel.js";
@@ -152,7 +152,7 @@ import { WorkspaceMessageRow } from "./WorkspaceMessageRow.js";
 import { MessageOverlayContext, useMessageOverlayRows } from "./message-overlay.js";
 import { GoogleExport } from "./Content.js";
 import { ConversationMessageContent } from "./ConversationMessageContent.js";
-import { ReplyWidthContext, desktopReplyWidth, observeReplyWidthRoom } from "./reply-width.js";
+import { ReplyWidthContext, observeReplyWidthRoom } from "./reply-width.js";
 import { cache, defaultPreferences, type Preferences, type ConversationActivity } from "./storage.js";
 import { uploadFile } from "./files.js";
 import { ConnectionPanel } from "./ConnectionPanel.js";
@@ -316,6 +316,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   };
   const [manage, setManage] = useState(false); const [operations, setOperations] = useState(false); const [resourcesOpen, setResourcesOpen] = useState(false); const resourcesDialogId = useId(); const resourcesTriggerRef = useRef<HTMLButtonElement>(null); const resourcesReturnFocus = useRef<HTMLButtonElement | null>(null); const [pins, setPins] = useState<string[]>([]); const [globalPins, setGlobalPins] = useState<string[]>([]);
   const [settings, setSettings] = useState(false); const [settingsSection, setSettingsSection] = useState<"general" | "notifications" | "connection" | "screen" | "devices" | "pairing" | "workbench">("general"); const [sidebar, setSidebar] = useState(() => matchMedia("(max-width:760px)").matches);
+  const [localSidebarCollapsed, setLocalSidebarCollapsed] = useState(false);
+  const wideSidebarCollapsed = !pane && !phone && (shell?.sidebarCollapsed ?? localSidebarCollapsed);
+  const toggleWideSidebar = shell?.toggleSidebar ?? (() => setLocalSidebarCollapsed(old => !old));
   const [mobileTab, setMobileTab] = useState<MobileTab>("messages");
   const [localMobileInbox, setLocalMobileInbox] = useState<MobileInboxState>({ query: "", filter: "all" });
   const localMobileScroll = useRef<MobileScrollPositions>({ messages: 0, bots: 0, me: 0 });
@@ -846,12 +849,12 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const followingTail = chatVisible && followLatest.current && !focusTarget && !searchResults;
   const readingScroll = useMemo(() => createReadingScroll(() => historyRows.current), [connection]);
   useLayoutEffect(() => readingScroll.reset(), [readingScroll, selected, chatVisible]);
-  // One reply can be widened in the desktop main chat: never in an ADHD pane,
-  // the phone layout or on a touch platform, whatever the window width.
-  const replyWidthDesktop = !pane && desktopReplyWidth(nativePlatform());
+  // One reply can be widened in the main chat whenever the actual chat pane
+  // offers enough extra room beyond the reading width (never in an ADHD pane).
+  const replyWidthEnabled = !pane;
   const virtualizer = useVirtualizer({
     count: displayedMessages.length, getItemKey: messageKey,
-    ...(replyWidthDesktop ? { observeElementRect: observeReplyWidthRoom } : {}),
+    ...(replyWidthEnabled ? { observeElementRect: observeReplyWidthRoom } : {}),
     getScrollElement: () => chatVisible ? scroll.current : null,
     estimateSize: () => 160, overscan: 4, anchorTo: followingTail && !readingScroll.ios ? "end" : "start",
     observeElementOffset: readingScroll.observe,
@@ -889,11 +892,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   };
   // measureElement() answers a known row from its cache; a row that has just
   // changed width needs the size its resize observer would report next frame.
-  const replyWidth = useMemo(() => replyWidthDesktop && !phone ? { measure: (row: Element | null | undefined) => {
+  const replyWidth = useMemo(() => replyWidthEnabled && !phone ? { measure: (row: Element | null | undefined) => {
     if (!(row instanceof HTMLElement) || !row.isConnected) return;
     const index = virtualizer.indexFromElement(row);
     if (index >= 0) virtualizer.resizeItem(index, row.offsetHeight);
-  } } : undefined, [replyWidthDesktop, phone, virtualizer]);
+  } } : undefined, [replyWidthEnabled, phone, virtualizer]);
   const messageHeight = virtualizer.getTotalSize();
   const tailMessageId = displayedMessages.at(-1)?.id;
   const [tailElement, setTailElement] = useState<HTMLElement | null>(null);
@@ -1962,7 +1965,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       followLatest.current = false; setShowLatest(true); setFocusTarget({ conversationId, messageId });
     }).catch(error => setError(error instanceof Error ? error.message : String(error)));
   }, [cache]);
-  const railEnabled = !phone && !pane && replyWidthDesktop && !coarseTouch;
+  const desktopInputDevice = !["ios", "android"].includes(nativePlatform()) && !/Android|iPhone|iPad|iPod/.test(navigator.userAgent) && !(navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const railEnabled = !phone && !pane && desktopInputDevice && !coarseTouch;
   const railItems = useMemo(() => !railEnabled ? [] : buildMessageRailItems(displayedMessages, {
     attachmentFallback: t("附件消息"),
     cardFallback: t("卡片消息"),
@@ -2345,9 +2349,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // Desktop header (owner-approved mockups 25a-c): the three right panels share one icon-only slider, then plugins, then tools.
   // Every icon is 18px with 18px between glyphs; dividers sit 14px from the glyphs (from the slider's edge on its side).
   const groupedActions = !phone && !pane;
+  const sidebarToggleButton = groupedActions ? <button type="button" className="icon-button sidebar-toggle" aria-expanded={!wideSidebarCollapsed} aria-label={wideSidebarCollapsed ? t("展开侧栏") : t("收起侧栏")} title={wideSidebarCollapsed ? t("展开侧栏") : t("收起侧栏")} onClick={toggleWideSidebar}>{wideSidebarCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button> : null;
   const panelSlider = groupedActions && (workbenchButton || filesButton || workspaceButton) ? <span className="header-panel-slider" role="group" aria-label={t("右侧面板")}>{workbenchButton}{filesButton}{workspaceButton}</span> : null;
   const pluginGroup = groupedActions && ((pinnedPluginButtons && pinnedPluginButtons.length > 0) || pluginMenu) ? <span className="header-action-group header-plugin-group">{pinnedPluginButtons}{pluginMenu}</span> : null;
-  return <RunChangesEntryContext.Provider value={openRunChangesInFiles}><WorkbenchEntryContext.Provider value={workbenchEntry}><NativeInputContext.Provider value={nativeContext}><DesktopMenuPortalContext.Provider value={!!pane}><RuntimeHostActiveContext.Provider value={visible}><RuntimeHostContext.Provider value={shell?.host.name ?? pane?.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={botDirectory}><BotReferences bots={botDirectory}><div ref={backRoot} data-side-window={sideWindowLayout} data-widget-owner={widgetOwner} className={`app-shell ${sideVisible || screenVisible || pluginSideVisible || terminalVisible || (workbenchVisible || filesVisible) && !phone ? "has-side-panel" : ""} ${workbenchVisible && workbenchExpanded ? "workbench-expanded" : ""} ${workbenchVisible && phone ? "workbench-phone" : ""} ${pane ? "conversation-pane" : ""} ${sidebar ? "mobile-home-open" : "mobile-chat-open"}`}>{!pane && !phone && <><Sidebar shown={sidebar} active={visible && !phone}><div className="brand"><BrandName/>{shell?.openAgentBus && <button className="agent-bus-entry" aria-label={t("打开 Agent Bus")} title="Agent Bus" disabled={paneBusy || shell.adhdBlocked} onClick={shell.openAgentBus}><AgentBusIcon size={17}/></button>}<button ref={createTrigger} className="icon-button sidebar-create-trigger" aria-label={t("新建")} title={t("新建")} aria-expanded={menu === "create"} aria-controls={menu === "create" ? `${menuId}-create` : undefined} onClick={() => toggleMenu("create")}><Plus size={20}/></button><DesktopMenu id={`${menuId}-create`} label={t("新建")} open={menu === "create"} close={closeMenu} trigger={createTrigger} placement="down-end" className="create-menu">{([
+  return <RunChangesEntryContext.Provider value={openRunChangesInFiles}><WorkbenchEntryContext.Provider value={workbenchEntry}><NativeInputContext.Provider value={nativeContext}><DesktopMenuPortalContext.Provider value={!!pane}><RuntimeHostActiveContext.Provider value={visible}><RuntimeHostContext.Provider value={shell?.host.name ?? pane?.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={botDirectory}><BotReferences bots={botDirectory}><div ref={backRoot} data-side-window={sideWindowLayout} data-widget-owner={widgetOwner} className={`app-shell ${sideVisible || screenVisible || pluginSideVisible || terminalVisible || (workbenchVisible || filesVisible) && !phone ? "has-side-panel" : ""} ${workbenchVisible && workbenchExpanded ? "workbench-expanded" : ""} ${workbenchVisible && phone ? "workbench-phone" : ""} ${pane ? "conversation-pane" : ""} ${wideSidebarCollapsed ? "is-sidebar-collapsed" : ""} ${sidebar ? "mobile-home-open" : "mobile-chat-open"}`}>{!pane && !phone && !wideSidebarCollapsed && <><Sidebar shown={sidebar} active={visible && !phone}><div className="brand"><BrandName/>{shell?.openAgentBus && <button className="agent-bus-entry" aria-label={t("打开 Agent Bus")} title="Agent Bus" disabled={paneBusy || shell.adhdBlocked} onClick={shell.openAgentBus}><AgentBusIcon size={17}/></button>}<button ref={createTrigger} className="icon-button sidebar-create-trigger" aria-label={t("新建")} title={t("新建")} aria-expanded={menu === "create"} aria-controls={menu === "create" ? `${menuId}-create` : undefined} onClick={() => toggleMenu("create")}><Plus size={20}/></button><DesktopMenu id={`${menuId}-create`} label={t("新建")} open={menu === "create"} close={closeMenu} trigger={createTrigger} placement="down-end" className="create-menu">{([
     ["direct", MessageSquarePlus, t("新建对话"), t("为已有 Bot 开一个独立对话"), () => shell ? shell.create("direct") : setNewChat({ kind: "direct", ...(choosableBot ? { botId: choosableBot.id } : {}) })],
     ["bot", BotIcon, t("新建 Bot"), t("独立的工作区、人设与记忆"), () => shell ? shell.create("bot") : setNewBot(true)],
     ["group", Users, t("新建群组"), t("多个 Bot 同群，按话题分开讨论"), () => shell ? shell.create("group") : setNewChat({ kind: "group", ...(activeBot ? { botId: activeBot.id } : {}) })],
@@ -2373,9 +2378,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     openPluginContribution={pluginRuntimeAvailable ? openPluginContribution : undefined}
     searchHistory={(text) => { setSearchConversation(undefined); setQuery(text); setSearchBot(""); setSearchFrom(""); setSearchTo(""); setSearchFiles(false); setSidebar(false); setFocusTarget(undefined); historySearch.start(new URLSearchParams({ q: text }).toString(), ""); }}/></Suspense>}
   <main ref={attachmentDrop.ref} className={`conversation-main${attachmentDrop.hover ? " is-file-drop-target" : ""}`} {...attachmentDrop.events}>{searching ? <header className="conversation-header history-search-header">
-    {phone ? <button className="icon-button" aria-label={t("打开会话列表")} onClick={exitHistorySearch}><ChevronLeft size={24}/></button> : <Search className="history-search-symbol" size={20} aria-hidden="true"/>}
+    {phone ? <button className="icon-button" aria-label={t("打开会话列表")} onClick={exitHistorySearch}><ChevronLeft size={24}/></button> : <>{sidebarToggleButton}<Search className="history-search-symbol" size={20} aria-hidden="true"/></>}
     {pane?.headerLeading}<div className="header-title"><h1>{searchConversation ? t("搜索当前对话") : t("搜索历史消息")}</h1><span title={searchScope}>{searchScope}</span></div>{side.shown && sideButton}{pane?.headerTrailing}
-  </header> : <header className="conversation-header"><button className="icon-button mobile-menu" aria-label={t("打开会话列表")} onClick={openMobileHome}><ChevronLeft size={24}/></button>{!phone && group && current?.parentId && <button className="icon-button header-group-back" aria-label={t("返回群组「{0}」", group.title)} title={t("返回群组「{0}」", group.title)} onClick={() => selectChat(group.id)}><ArrowLeft size={18}/></button>}{pane?.headerLeading}<div className="header-title">
+  </header> : <header className="conversation-header"><button className="icon-button mobile-menu" aria-label={t("打开会话列表")} onClick={openMobileHome}><ChevronLeft size={24}/></button>{sidebarToggleButton}{!phone && group && current?.parentId && <button className="icon-button header-group-back" aria-label={t("返回群组「{0}」", group.title)} title={t("返回群组「{0}」", group.title)} onClick={() => selectChat(group.id)}><ArrowLeft size={18}/></button>}{pane?.headerLeading}<div className="header-title">
     <div className="header-heading-row"><h1 aria-label={current?.title}>{current ? <button ref={detailTrigger} className="chat-identity" aria-label={t("查看对话详情")} aria-expanded={details} onClick={() => setDetails(value => !value)}><ConversationAvatar conversation={current} size={30}/><span title={current.title}>{current.title}</span><ChevronDown size={14}/></button> : t("欢迎回来")}</h1>
       {pane?.headerMeta}
       {!phone && directBotName && <span className="header-bot-name" title={directBotName}><BotName id={directBotId!} name={directBotName} compact/></span>}

@@ -7360,5 +7360,7 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "收起侧栏": "Hide sidebar",
+  "展开侧栏": "Show sidebar"
 }

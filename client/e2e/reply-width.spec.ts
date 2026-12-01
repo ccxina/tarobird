@@ -29,7 +29,12 @@ async function start() {
   await hub.profile.update({ name: "演示主机", revision: (await hub.profile.read()).revision });
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','资料助手','fixture',1)");
   const chat = (title: string) => hub.store.createConversation("owner", ["alpha"], title, title);
-  const reply = (conversationId: string, id: string, text: string, { phase = "done", revision = 1, scoped = false }: Reply = {}) => {
+  let lastReplyAt = 0;
+  const reply = async (conversationId: string, id: string, text: string, { phase = "done", revision = 1, scoped = false }: Reply = {}) => {
+    if (revision === 1) {
+      while (Date.now() <= lastReplyAt) await new Promise(resolve => setTimeout(resolve, 2));
+      lastReplyAt = Date.now();
+    }
     const at = Date.now(), run = { id: `run-${id}`, version: 1, revision, phase, startedAt: at - 128_000, updatedAt: at, ...(phase === "done" ? { endedAt: at } : {}), count: 12, completed: phase === "done" ? 12 : 3, failed: 0, truncated: false };
     return hub.store.publishBotMessage("alpha", { id, conversationId, status: phase === "done" ? "complete" : "streaming", blocks: [{ type: "card", elements: [{ type: "markdown", text: "运行状态" }, { type: "markdown", text }],
       extra: scoped ? { scopedRun: run, backgroundTask: { version: 1, origin: "bound" } } : { nativeRun: run } }] });
@@ -231,6 +236,18 @@ test("toggling keeps the reader's place in history and at the tail, through a st
     // Reading history: the toggled reply keeps its top edge; nothing jumps to the latest message.
     await wheel(page, -2600);
     const latest = page.getByRole("button", { name: "回到最新消息", exact: true }); await expect(latest).toBeVisible();
+    // Wait for the wheel scroll and newly mounted virtual rows to settle before picking the anchored row.
+    await page.evaluate(async () => {
+      const scroll = document.querySelector<HTMLElement>(".message-scroll")!;
+      let last = "", stable = 0;
+      for (let i = 0; i < 40 && stable < 4; i++) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+        const ids = [...scroll.querySelectorAll<HTMLElement>("article[data-message-id]")].map(node => node.dataset.messageId).join(",");
+        const sig = `${Math.round(scroll.scrollTop)}:${Math.round(scroll.scrollHeight)}:${ids}`;
+        stable = sig === last ? stable + 1 : 1;
+        last = sig;
+      }
+    });
     // A reply whose heading, and so its control, is on screen with rows below it.
     const target = await page.evaluate(() => { const view = document.querySelector(".message-scroll")!.getBoundingClientRect(); return [...document.querySelectorAll<HTMLElement>("article[data-message-id]")].find(node => { const top = node.getBoundingClientRect().top; return top > view.top + 20 && top < view.top + view.height / 2; })!.dataset.messageId!; });
     for (const pressed of ["true", "false"]) {
@@ -262,45 +279,159 @@ test("toggling keeps the reader's place in history and at the tail, through a st
   } finally { await page.close(); await f.close(); }
 });
 
-test("the control is offered only for main replies in the desktop main chat", async ({ page }) => {
+test("the control follows actual main-pane room across desktop, iPad, large phone and ADHD panes", async ({ page }, info) => {
   const f = await start();
   // One paired page plays every device: the choice survives a reload in window.name.
   await page.addInitScript(() => {
-    const device = JSON.parse(window.name || "null") as { userAgent?: string; platform?: string; maxTouchPoints?: number } | null;
-    for (const [name, value] of Object.entries(device ?? {})) Object.defineProperty(Navigator.prototype, name, { configurable: true, get: () => value });
+    const device = JSON.parse(window.name || "null") as { userAgent?: string; platform?: string; maxTouchPoints?: number; appPlatform?: string } | null;
+    if (!device) return;
+    const { appPlatform, ...nav } = device;
+    for (const [name, value] of Object.entries(nav)) Object.defineProperty(Navigator.prototype, name, { configurable: true, get: () => value });
+    if (appPlatform) {
+      const apply = () => { document.documentElement.dataset.platform = appPlatform; };
+      if (document.documentElement) apply();
+      window.addEventListener("DOMContentLoaded", apply);
+    }
   });
   try {
     const chat = await f.chat("范围检查");
-    await f.reply(chat.id, "main", filler(1)); await f.reply(chat.id, "task", filler(2, 1), { scoped: true });
+    await f.reply(chat.id, "main", `${report}\n\n\`\`\`ts\nexport function longSignatureExample(firstColumnWidth: number, secondColumnWidth: number, sidebarCollapsed: boolean) { return firstColumnWidth + secondColumnWidth + (sidebarCollapsed ? 272 : 0); }\n\`\`\``);
+    await f.reply(chat.id, "neighbour", filler(2, 1));
+    await f.reply(chat.id, "task", filler(3, 1), { scoped: true });
     await page.setViewportSize({ width: 1600, height: 1000 }); await pair(page, f.hub); await selectConversation(page, chat.title);
-    // Desktop: the main reply has it; a subagent / background card never does.
+    // Desktop: main replies have it; a subagent / background card never does.
     await expect(toggle(page, "main")).toBeVisible();
-    await expect(page.locator(".message-scroll").getByText("第 2 条记录").first()).toBeVisible();
-    await expect(page.locator(".native-run-width")).toHaveCount(1);
+    await expect(page.locator(".message-scroll").getByText("第 3 条记录").first()).toBeVisible();
+    await expect(page.locator(".native-run-width")).toHaveCount(2);
     await toggle(page, "main").click(); await expect.poll(async () => (await layout(page)).rows.main!.width).toBeGreaterThan(856);
+    await toggle(page, "main").click(); await expect(toggle(page, "main")).toHaveAttribute("aria-pressed", "false");
 
-    // The phone layout, and touch platforms whose window is as wide as a desktop's.
     const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+    const ipadUa = "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+    const androidUa = "Mozilla/5.0 (Linux; Android 15; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+    // Narrow panes (portrait phone, Split View) offer no extra room, so the control stays hidden.
     for (const device of [
-      { name: "phone layout", viewport: { width: 390, height: 844 }, navigator: null },
-      { name: "iPad", viewport: { width: 1366, height: 1024 }, navigator: { userAgent: "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", platform: "iPad", maxTouchPoints: 5 } },
-      { name: "iPad desktop-class browser", viewport: { width: 1366, height: 1024 }, navigator: { userAgent: mac, platform: "MacIntel", maxTouchPoints: 5 } },
-      { name: "Android tablet", viewport: { width: 1600, height: 1000 }, navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", platform: "Linux armv81", maxTouchPoints: 5 } },
+      { name: "phone portrait", viewport: { width: 390, height: 844 }, navigator: null },
+      { name: "large phone portrait", viewport: { width: 430, height: 932 }, navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", platform: "iPhone", maxTouchPoints: 5, appPlatform: "ios" } },
+      { name: "iPad Split View narrow", viewport: { width: 680, height: 1024 }, navigator: { userAgent: ipadUa, platform: "iPad", maxTouchPoints: 5, appPlatform: "ios" } },
     ]) await test.step(device.name, async () => {
       await page.evaluate(value => { window.name = JSON.stringify(value); }, device.navigator);
       await page.setViewportSize(device.viewport); await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
-      if (device.navigator) expect(await page.evaluate(() => navigator.userAgent)).toBe(device.navigator.userAgent);
       await expect(row(page, "main").locator(".native-run")).toBeVisible();
       await expect(page.locator(".native-run-width")).toHaveCount(0);
       expect(await page.locator(".message-scroll").evaluate(node => node.hasAttribute("data-reply-width-room"))).toBe(false);
-      expect(await row(page, "main").evaluate(node => node.getBoundingClientRect().width)).toBeLessThanOrEqual(760.5);
     });
 
-    // Back on an ordinary desktop the control returns.
+    // Wide touch panes (13-inch iPad landscape, iPad desktop-class Safari, Android tablet): control appears,
+    // widens only the selected reply, keeps neighbouring replies at reading width, and withdraws when narrow.
+    for (const device of [
+      { name: "13-inch iPad landscape (iOS)", viewport: { width: 1366, height: 1024 }, navigator: { userAgent: ipadUa, platform: "iPad", maxTouchPoints: 5, appPlatform: "ios" }, touchTarget: true },
+      { name: "iPad desktop-class browser", viewport: { width: 1366, height: 1024 }, navigator: { userAgent: mac, platform: "MacIntel", maxTouchPoints: 5 }, touchTarget: false },
+      { name: "Android tablet", viewport: { width: 1600, height: 1000 }, navigator: { userAgent: androidUa, platform: "Linux armv81", maxTouchPoints: 5, appPlatform: "android" }, touchTarget: true },
+    ]) await test.step(device.name, async () => {
+      await page.evaluate(value => { window.name = JSON.stringify(value); }, device.navigator);
+      await page.setViewportSize(device.viewport); await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
+      if (device.navigator.appPlatform) {
+        await page.evaluate(platform => { document.documentElement.dataset.platform = platform; }, device.navigator.appPlatform);
+      }
+      await expect(toggle(page, "main")).toBeVisible();
+      if (device.touchTarget) {
+        const box = (await toggle(page, "main").boundingBox())!;
+        expect(box.width).toBeGreaterThanOrEqual(44);
+        expect(box.height).toBeGreaterThanOrEqual(44);
+      }
+      const before = await layout(page);
+      expect(before.room).toBe(true);
+      expect(before.rows.main!.width).toBeCloseTo(760, 0);
+      expect(before.rows.neighbour!.width).toBeCloseTo(760, 0);
+      await toggle(page, "main").click();
+      await expect(toggle(page, "main")).toHaveAttribute("aria-pressed", "true");
+      await expect.poll(async () => {
+        const now = await layout(page);
+        return [Math.round(now.rows.main!.width) === Math.round(now.list.width), now.rows.main!.width > 950, Math.round(now.rows.neighbour!.width), now.overflow <= 0, now.seam < 1];
+      }).toEqual([true, true, 760, true, true]);
+      await toggle(page, "main").click();
+      await expect(toggle(page, "main")).toHaveAttribute("aria-pressed", "false");
+      await expect.poll(async () => Math.round((await layout(page)).rows.main!.width)).toBe(760);
+    });
+
+    // 13-inch iPad landscape layout: sidebar open/closed, keyboard shown/hidden, portrait rotation, and side panel.
+    await test.step("13-inch iPad landscape sidebar, keyboard and rotation", async () => {
+      await page.evaluate(value => { window.name = JSON.stringify(value); }, { userAgent: ipadUa, platform: "iPad", maxTouchPoints: 5, appPlatform: "ios" });
+      await page.setViewportSize({ width: 1366, height: 1024 }); await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
+      await page.evaluate(() => { document.documentElement.dataset.platform = "ios"; });
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      const sidebarToggle = page.getByRole("button", { name: "收起侧栏", exact: true });
+      await expect(sidebarToggle).toBeVisible();
+      await toggle(page, "main").click();
+      const openWide = await layout(page);
+      expect(openWide.rows.main!.width).toBeGreaterThan(1000);
+      expect(openWide.overflow).toBeLessThanOrEqual(0);
+      // Composer actions stay touch-friendly and model/effort sit grouped beside Send on the right.
+      const toolbar = await page.evaluate(() => {
+        const send = document.querySelector(".composer-toolbar .send-button")!.getBoundingClientRect();
+        const effort = document.querySelector(".composer-toolbar .composer-effort-trigger")!.getBoundingClientRect();
+        const attach = document.querySelector(".composer-toolbar .icon-button")!.getBoundingClientRect();
+        return { sendW: Math.round(send.width), sendH: Math.round(send.height), effortH: Math.round(effort.height), effortNearSend: send.left - effort.right, attachToEffort: effort.left - attach.right };
+      });
+      expect(toolbar.sendW).toBeGreaterThanOrEqual(44);
+      expect(toolbar.sendH).toBeGreaterThanOrEqual(44);
+      expect(toolbar.effortH).toBeGreaterThanOrEqual(44);
+      expect(toolbar.effortNearSend).toBeLessThan(32);
+      expect(toolbar.attachToEffort).toBeGreaterThan(100);
+      await page.screenshot({ path: info.outputPath("ipad-13-landscape-sidebar-open.png"), animations: "disabled" });
+
+      // Collapse sidebar: chat pane grows to full landscape width and widened reply expands with it.
+      await sidebarToggle.click();
+      await expect(page.locator(".app-shell > .sidebar")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "展开侧栏", exact: true })).toBeVisible();
+      await expect.poll(async () => {
+        const now = await layout(page);
+        return [now.list.width > openWide.list.width + 200, Math.round(now.rows.main!.width) === Math.round(now.list.width), now.overflow <= 0];
+      }).toEqual([true, true, true]);
+      await page.screenshot({ path: info.outputPath("ipad-13-landscape-sidebar-closed.png"), animations: "disabled" });
+
+      // Keyboard open: composer and Send stay fully inside the visible keyboard band.
+      await page.evaluate(() => {
+        document.documentElement.dataset.keyboardResize = "overlay";
+        document.documentElement.dataset.keyboardOpen = "true";
+        document.documentElement.style.setProperty("--app-height", "620px");
+      });
+      await expect.poll(async () => page.evaluate(() => {
+        const send = document.querySelector(".composer-toolbar .send-button")!.getBoundingClientRect();
+        const scroll = document.querySelector(".message-scroll")!.getBoundingClientRect();
+        return [send.bottom <= 620.5 && send.top >= 0, scroll.height > 200, document.documentElement.scrollWidth <= window.innerWidth];
+      })).toEqual([true, true, true]);
+      await page.screenshot({ path: info.outputPath("ipad-13-landscape-keyboard.png"), animations: "disabled" });
+      await page.evaluate(() => {
+        document.documentElement.dataset.keyboardOpen = "false";
+        document.documentElement.style.removeProperty("--app-height");
+        delete document.documentElement.dataset.keyboardResize;
+      });
+
+      // Reopen sidebar, then rotate to portrait (1024x1366): with sidebar open chat pane is < 856px so control hides;
+      // closing sidebar in portrait exposes enough room again.
+      await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
+      await expect(page.locator(".app-shell > .sidebar")).toBeVisible();
+      await page.setViewportSize({ width: 1024, height: 1366 });
+      await expect(toggle(page, "main")).toBeHidden();
+      await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
+      await expect(toggle(page, "main")).toBeVisible();
+      await expect(toggle(page, "main")).toHaveAttribute("aria-pressed", "true");
+
+      // Large phone in landscape (932x430) with sidebar closed gains usable width; portrait (430x932) withdraws it.
+      await page.setViewportSize({ width: 932, height: 430 });
+      await expect(toggle(page, "main")).toBeVisible();
+      await expect.poll(async () => (await layout(page)).rows.main!.width).toBeGreaterThan(856);
+      await page.setViewportSize({ width: 430, height: 932 });
+      await expect(page.locator(".native-run-width")).toHaveCount(0);
+    });
+
+    // Back on an ordinary desktop the control returns; ADHD panes still never offer it.
     await page.evaluate(() => { window.name = ""; }); await page.setViewportSize({ width: 1600, height: 1000 });
     await page.reload(); await waitForClientOnline(page); await selectConversation(page, chat.title);
-    await expect(toggle(page, "main")).toBeVisible(); await expect(page.locator(".native-run-width")).toHaveCount(1);
-    // The ADHD board renders the same replies in panes, at any width.
+    await expect(toggle(page, "main")).toBeVisible(); await expect(page.locator(".native-run-width")).toHaveCount(2);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
     await page.getByRole("checkbox", { name: `加入面板：演示主机 · ${chat.title}`, exact: true }).check();
     await expect(page.locator(".adhd-card .native-run").first()).toBeVisible();
