@@ -589,5 +589,69 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     expect(afterSweep2.attempts).toHaveLength(1);
     expect(afterSweep2.attempts[0]?.hostId).toBe(idB);
     expect(afterSweep2.attempts[0]?.hostSelectionReason).toBe("manual");
+
+    // --- 4. R3: In-flight remote dispatch/run (Host C already accepted, ack delayed) AND uncertain lost ack
+    //        MUST reject pre-start redirect with 409 ticket_working so Host A never claims queued/B! ---
+    const inFlightTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r3_inflight",
+      title: "In-flight remote job",
+      request: "Execute on C",
+      conversationId: home.id,
+    });
+    const origCallPeer = hubA.dispatch.remote!.callPeer.bind(hubA.dispatch.remote!);
+    let enteredC!: () => void;
+    const enteredCPromise = new Promise<void>(r => { enteredC = r; });
+    let releaseCAck!: () => void;
+    const cAckGate = new Promise<void>(r => { releaseCAck = r; });
+    let delayOnce = true;
+    let dropUncertainOnce = false;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && delayOnce) {
+        delayOnce = false;
+        // Let Host C genuinely accept and start the remote ticket first, THEN hold the reply!
+        const realReply = await origCallPeer(host, sourceBot, routePath, data, requestId);
+        enteredC();
+        await cAckGate;
+        return realReply;
+      }
+      if (routePath === "/api/bot-messages/dispatch/run" && dropUncertainOnce) {
+        dropUncertainOnce = false;
+        await origCallPeer(host, sourceBot, routePath, data, requestId);
+        throw new Error("simulated_transport_reset_after_remote_accept");
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    const dispatchingC = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r3_go_c",
+      ticketId: inFlightTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await enteredCPromise;
+    // Host C already accepted the ticket and started working; redirect MUST fail with 409 ticket_working!
+    await expect(hubA.dispatch.redirect(owner, "disp", { ticketId: inFlightTicket.id, hostId: idB }))
+      .rejects.toMatchObject({ code: "ticket_working", status: 409 });
+    releaseCAck();
+    const committedC = await dispatchingC;
+    expect(committedC.status).toBe("working");
+    expect(committedC.hostId).toBe(idC);
+
+    // Uncertain transport failure after remote C accepted -> redirect MUST STILL reject with 409 ticket_working!
+    const uncertainTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r3_uncertain",
+      title: "Uncertain remote ack job",
+      request: "Execute on C with lost ack",
+      conversationId: home.id,
+    });
+    dropUncertainOnce = true;
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r3_go_uncertain",
+      ticketId: uncertainTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_transport_reset_after_remote_accept");
+    await expect(hubA.dispatch.redirect(owner, "disp", { ticketId: uncertainTicket.id, hostId: idB }))
+      .rejects.toMatchObject({ code: "ticket_working", status: 409 });
   });
 });
