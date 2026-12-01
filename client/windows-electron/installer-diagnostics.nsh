@@ -52,8 +52,15 @@ Var BirdMessage
 ; uninstalling without clearing notifications, or stop; /S and /P continue while
 ; recording the TB code and un-cleared notification state in Details and notes.
 !macro BirdNoticeProblem PHASE REASON ACTION CODE RETRY CONTINUE
+  !define _TB_NOTICE_ID ${__COUNTER__}
   StrCpy $BirdNotePhase "${PHASE}"
   StrCpy $BirdNoteCode "${CODE}"
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    StrCpy $BirdNoticeState "$(birdNoticeNotCleared)"
+  ${Else}
+    StrCpy $BirdNoticeState "$(birdNoticeSkipped)"
+  ${EndIf}
   !insertmacro BirdNoteCall
   StrCpy $BirdMessage "$BirdOperation — ${PHASE}$\r$\n${REASON}$\r$\n$BirdBackupState$\r$\n$BirdNoticeState$\r$\n$\r$\n${ACTION}$\r$\n$\r$\nTaroBird ${VERSION} · TB-${CODE} · $(birdCopy)"
   ${If} $BirdNoteKept = 1
@@ -77,14 +84,19 @@ Var BirdMessage
   ${IfNot} ${Silent}
   ${AndIf} $PassiveMode != 1
     !if "${RETRY}" == ""
-      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$BirdMessage" /SD IDYES IDYES ${CONTINUE}
+      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$BirdMessage" /SD IDYES IDYES bird_notice_cont_${_TB_NOTICE_ID}
       Abort "$BirdOperation — ${PHASE} (TB-${CODE})"
     !else
-      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE|MB_DEFBUTTON2 "$BirdMessage" /SD IDIGNORE IDRETRY ${RETRY} IDIGNORE ${CONTINUE}
+      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE|MB_DEFBUTTON2 "$BirdMessage" /SD IDIGNORE IDRETRY ${RETRY} IDIGNORE bird_notice_cont_${_TB_NOTICE_ID}
       Abort "$BirdOperation — ${PHASE} (TB-${CODE})"
     !endif
+    bird_notice_cont_${_TB_NOTICE_ID}:
+    StrCpy $BirdNoticeState "$(birdNoticeSkipped)"
+    !insertmacro BirdNoteCall
+    DetailPrint "$BirdOperation — ${PHASE} — $BirdNoticeState"
   ${EndIf}
   Goto ${CONTINUE}
+  !undef _TB_NOTICE_ID
 !macroend
 
 ; Only fixed files in this version's install manifest use this macro. NSIS

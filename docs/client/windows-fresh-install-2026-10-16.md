@@ -139,14 +139,24 @@ during an interactive upgrade.
 - **New uninstaller behavior (`#345`):** `--clear-notification-history` exits
   `0` when Windows clears history, `10` when Windows reports `ERROR_NOT_FOUND`
   (no notification profile registered — recorded accurately without an error
-  dialog), and non-zero (`1`/`2`) on real failures. On failure (`TB-NOTICE-CLEAR`)
-  or a missing program (`TB-NOTICE-MISSING`), interactive uninstall offers Retry
-  (for `TB-NOTICE-CLEAR`), continuing without clearing notifications, or
-  aborting before data moves; `/S` and `/P` continue while recording the `TB-`
-  code and un-cleared notification state in Details and `setup-notes.txt` and
-  leaving `TaroBirdNoticesCleared` unset. Genuine Host shutdown (`TB-HOST-*` /
-  `TB-H*`), App close (`TB-APP-*`), backup (`TB-B*`) and file-removal
-  (`TB-FILES-REMOVE`) failures remain blocking `BirdProblem` stops.
+  dialog), and non-zero (`1`/`2`) on real failures. Once `tarocub-client.exe`
+  is removed, `TaroBirdNoticesCleared` stores `"1"` for exit `0` and `"none"`
+  for exit `10` (while remaining backwards-compatible with legacy `"1"`), so a
+  retry after an interrupted file removal reports each state accurately without
+  misreporting `"none"` as cleared or raising a false `TB-NOTICE-MISSING`.
+  Failures are classified into finite, path-free allowlisted codes:
+  `TB-NOTICE-CLEAR-LAUNCH` (launch failure), `TB-NOTICE-CLEAR-1` (exit `1`),
+  `TB-NOTICE-CLEAR-2` (exit `2`, notification service unavailable),
+  `TB-NOTICE-CLEAR-OTHER` (any other non-zero exit), and `TB-NOTICE-MISSING`
+  (program missing without a prior `"1"`/`"none"` marker). Interactive uninstall
+  offers Retry (for `TB-NOTICE-CLEAR-*`), continuing without clearing
+  notifications, or aborting before data moves; choosing to skip (or running
+  with `/S` or `/P`) immediately writes the fixed, path-free skipped outcome
+  and code to `setup-notes.txt` and Details, keeps `TaroBirdNoticesCleared`
+  unset/removed, and preserves a subsequent Retry's final succeeded state if
+  the user retried instead. Genuine Host shutdown (`TB-HOST-*` / `TB-H*`), App
+  close (`TB-APP-*`), backup (`TB-B*`) and file-removal (`TB-FILES-REMOVE`)
+  failures remain blocking `BirdProblem` stops.
 
 ## Verification boundary
 

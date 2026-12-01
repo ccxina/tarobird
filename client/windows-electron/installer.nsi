@@ -820,11 +820,15 @@ Section Uninstall
   !insertmacro BirdDeleteOwnedFile "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Now the program cannot run again, so a later attempt cannot clear
-  ; notifications itself. Record that this attempt already cleared them.
-  ; Written only once the program is gone: a cancelled removal leaves a
-  ; runnable App and no record (that App clears its own notifications).
-  ${If} $TaroBotNoticesCleared = 1
-    WriteRegStr SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}" "1"
+  ; notifications itself. Record the settled outcome ("1" cleared, "none"
+  ; nothing registered) only once the program is gone: a cancelled removal
+  ; leaves a runnable App and no record, and a skipped cleanup writes no marker.
+  ${If} $TaroBotNoticesCleared == "1"
+  ${OrIf} $TaroBotNoticesCleared == "none"
+    WriteRegStr SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}" "$TaroBotNoticesCleared"
+  ${Else}
+    DeleteRegValue SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}"
+    ClearErrors
   ${EndIf}
 
   ; Delete resources (generated: exactly the files this version installed)
