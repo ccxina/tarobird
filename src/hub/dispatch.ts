@@ -196,6 +196,7 @@ export class HubDispatch {
   private readonly remoteMissedPolls = new Map<string, number>();
   private readonly pendingRemoteSlots = new Map<string, number>();
   private readonly startInFlight = new Set<string>();
+  private readonly startInFlightMeta = new Map<string, UncertainRemoteStart>();
   private readonly uncertainRemoteStarts = new Set<string>();
   private readonly reconcilingUncertain = new Map<string, Promise<void>>();
   private readonly autoAdvanceNextProbe = new Map<string, number>();
@@ -949,6 +950,23 @@ export class HubDispatch {
         this.pendingRemoteSlots.set(slotKey, pendingOnNode + 1);
         slotReserved = true;
         this.startInFlight.add(input.ticketId);
+        const inFlightReason: TicketHostSelectionReason = hostSelectionReason
+          ?? (current.hostId === remoteHostId ? current.hostSelectionReason : undefined)
+          ?? "manual";
+        this.startInFlightMeta.set(input.ticketId, {
+          hostId: remoteHostId,
+          hostName: peer.name,
+          remoteRequestId: expectedRemoteRequestId,
+          requestId: input.requestId,
+          engine: input.engine,
+          model: input.model ?? "",
+          effort: input.effort ?? "",
+          title: current.title,
+          request: effectiveRequest,
+          hostSelectionReason: inFlightReason,
+          ...(selectionNote ? { selectionNote } : {}),
+          at: uncertain?.at ?? Date.now(),
+        });
         startReserved = true;
         return { dispatcher, current, retryingUncertain };
       });
@@ -979,7 +997,26 @@ export class HubDispatch {
           // 403 after temporary grant revocation) only rejects the second call and MUST NOT clear
           // the original uncertain identity or any persisted pause/cancel intent (#88).
           const definiteRejection = rpcErr instanceof HubError && rpcErr.status >= 400 && rpcErr.status < 500;
-          if (!definiteRejection) {
+          if (definiteRejection) {
+            if (!prep.retryingUncertain) {
+              // Initial remote call was definitively rejected before running: settle any stop
+              // requested while the initial RPC was in flight and clear its uncertain marker (#88).
+              await this.db.transaction(async () => {
+                const existing = await this.readUncertainRemoteStart(input.ticketId);
+                if (!existing) return;
+                if (existing.stopRequested) {
+                  const latest = this.ticket(await this.requireTicket(input.ticketId));
+                  await this.save({
+                    ...latest,
+                    status: existing.stopRequested === "cancel" ? "cancelled" : "queued",
+                    paused: existing.stopRequested === "pause",
+                    updatedAt: Date.now(),
+                  });
+                }
+                await this.clearUncertainRemoteStart(input.ticketId);
+              }).catch(() => undefined);
+            }
+          } else {
             const effectiveReason: TicketHostSelectionReason = hostSelectionReason
               ?? (prep.current.hostId === remoteHostId ? prep.current.hostSelectionReason : undefined)
               ?? "manual";
@@ -1095,21 +1132,82 @@ export class HubDispatch {
               a => a.remoteTicketId === remoteReply.remoteTicketId && a.hostId === remoteHostId,
             );
             const uncertain = await this.readUncertainRemoteStart(input.ticketId);
-            return { owned, action: uncertain?.stopRequested ?? ("cancel" as const) };
-          }).catch(() => ({ owned: true, action: "cancel" as const }));
+            return { owned, uncertain };
+          }).catch(() => ({ owned: true, uncertain: undefined }));
           if (!abortState.owned) {
-            await this.remote.callPeer(
-              peer,
-              { id: prep.dispatcher.id, name: prep.dispatcher.name },
-              "/api/bot-messages/dispatch/stop",
-              { remoteTicketId: remoteReply.remoteTicketId, action: abortState.action },
-              derivedRequestId(`abort_${abortState.action}_`, remoteReply.remoteTicketId),
-            ).catch(() => undefined);
+            if (abortState.uncertain?.stopRequested) {
+              // Owner requested pause/cancel while this remote start was in flight: record the
+              // accepted remoteTicketId with durable stopRequested and delegate to retryable
+              // notifyStop() so transient/403 stop failures stay pending until confirmed (#88).
+              const stopIntent = abortState.uncertain.stopRequested;
+              const effectiveReason: TicketHostSelectionReason = abortState.uncertain.hostSelectionReason
+                ?? hostSelectionReason
+                ?? (prep.current.hostId === remoteHostId ? prep.current.hostSelectionReason : undefined)
+                ?? "manual";
+              const recorded = await this.db.transaction(async () => {
+                const latestRow = await this.db.get<TicketRow>("SELECT * FROM dispatch_tickets WHERE id=?", [input.ticketId]);
+                if (!latestRow) return undefined;
+                const current = this.ticket(latestRow);
+                const latestUncertain = await this.readUncertainRemoteStart(input.ticketId);
+                const mergedIntent: "pause" | "cancel" = latestUncertain?.stopRequested === "cancel" ? "cancel" : stopIntent;
+                const alreadyHas = current.attempts.some(a => a.remoteTicketId === remoteReply.remoteTicketId && a.hostId === remoteHostId);
+                const attempt: TicketAttempt = {
+                  id: newId("ta"),
+                  botId: remoteReply.botId,
+                  engine: input.engine,
+                  model: input.model ?? "",
+                  effort: (input.effort ?? "") as TicketTarget["effort"],
+                  conversationId: remoteReply.conversationId,
+                  inputMessageId: remoteReply.messageId,
+                  hostId: remoteHostId,
+                  hostName: peer.name,
+                  hostSelectionReason: effectiveReason,
+                  remoteTicketId: remoteReply.remoteTicketId,
+                  remoteConversationId: remoteReply.conversationId,
+                  remoteMessageId: remoteReply.messageId,
+                  remoteBotName: remoteReply.botName,
+                  startedAt: latestUncertain?.at ?? Date.now(),
+                  stopRequested: mergedIntent,
+                };
+                const nextAttempts: TicketAttempt[] = alreadyHas
+                  ? current.attempts.map(a => a.remoteTicketId === remoteReply.remoteTicketId && a.hostId === remoteHostId
+                    ? { ...a, stopRequested: (a.stopRequested === "cancel" || mergedIntent === "cancel") ? "cancel" : mergedIntent }
+                    : a)
+                  : [...current.attempts, attempt].slice(-32);
+                const next: DispatchTicket = {
+                  ...current,
+                  status: "working",
+                  paused: true,
+                  hostId: remoteHostId,
+                  hostName: peer.name,
+                  hostSelectionReason: effectiveReason,
+                  attempts: nextAttempts,
+                  updatedAt: Date.now(),
+                };
+                await this.save(next);
+                await this.clearUncertainRemoteStart(current.id);
+                return next;
+              }).catch(() => undefined);
+              if (recorded) {
+                await this.notifyStop(recorded).catch(() => undefined);
+              }
+            } else {
+              await this.remote.callPeer(
+                peer,
+                { id: prep.dispatcher.id, name: prep.dispatcher.name },
+                "/api/bot-messages/dispatch/stop",
+                { remoteTicketId: remoteReply.remoteTicketId, action: "cancel" },
+                derivedRequestId("abort_", remoteReply.remoteTicketId),
+              ).catch(() => undefined);
+            }
           }
           throw error;
         }
       } finally {
-        if (startReserved) this.startInFlight.delete(input.ticketId);
+        if (startReserved) {
+          this.startInFlight.delete(input.ticketId);
+          this.startInFlightMeta.delete(input.ticketId);
+        }
         if (slotReserved) {
           const left = (this.pendingRemoteSlots.get(slotKey) ?? 1) - 1;
           if (left <= 0) this.pendingRemoteSlots.delete(slotKey);
@@ -1372,7 +1470,7 @@ export class HubDispatch {
     // A working ticket whose attempt ended is between a parent's yield and its
     // helper's start: a pause releases the slot (save() ends the request).
     if (!last || last.endedAt) {
-      const uncertain = await this.readUncertainRemoteStart(ticket.id);
+      const uncertain = (await this.readUncertainRemoteStart(ticket.id)) ?? this.startInFlightMeta.get(ticket.id);
       if (uncertain) {
         const intent = uncertain.stopRequested === "cancel" ? "cancel" : action;
         await this.writeUncertainRemoteStart(ticket.id, { ...uncertain, stopRequested: intent });

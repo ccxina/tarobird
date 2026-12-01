@@ -1218,5 +1218,87 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     await hubA.dispatch.sweep();
     expect((await hubA.dispatch.show(owner, r7DeniedRetryTicket.id)).status).toBe("cancelled");
-  }, 35_000);
+
+    // --- 11. R8: Owner cancel while the FIRST /dispatch/run reply is still in flight MUST NOT
+    //         publish premature cancelled; even if compensation stop hits 403, late reply records
+    //         a durable attempt with stopRequested='cancel' so sweep retries after auth recovery! ---
+    const r8FirstStartTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r8_first_start_create",
+      title: "Cancel during first in-flight start",
+      request: "Execute on C, hold first ack, cancel while in flight, 403 on stop, then recover",
+      conversationId: home.id,
+    });
+    let r8FirstRunEntered!: () => void;
+    const r8FirstRunEnteredPromise = new Promise<void>(r => { r8FirstRunEntered = r; });
+    let r8ReleaseFirstRun!: () => void;
+    const r8FirstRunGate = new Promise<void>(r => { r8ReleaseFirstRun = r; });
+    let r8HoldFirstRun = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r8HoldFirstRun) {
+        r8HoldFirstRun = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        r8FirstRunEntered();
+        await r8FirstRunGate;
+        return accepted;
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    const firstStartDispatch = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r8_first_start_go",
+      ticketId: r8FirstStartTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await r8FirstRunEnteredPromise;
+
+    // Owner cancels while first /dispatch/run reply is still in flight -> MUST return working/paused (NOT cancelled!)
+    const cancelledInFlight = await hubA.dispatch.action("owner", r8FirstStartTicket.id, {
+      requestId: "req_r8_cancel_first_inflight",
+      action: "cancel",
+    });
+    expect(cancelledInFlight.status).toBe("working");
+    expect(cancelledInFlight.paused).toBe(true);
+
+    // Temporarily revoke remote grant on Host C BEFORE releasing the late first reply -> compensation stop hits 403!
+    await updateCrossHostDispatchGrants(
+      { store: hubC.store, auth: hubC.auth, network: hubC.network, attachments: hubC.attachments, conversationCreated: () => {}, stop: async () => undefined },
+      "owner", "dev_c",
+      { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: false },
+      async () => undefined, async () => undefined,
+    );
+    r8ReleaseFirstRun();
+    await expect(firstStartDispatch).rejects.toMatchObject({ code: "ticket_paused", status: 409 });
+
+    // Source MUST STILL be working/paused with durable remoteTicketId + stopRequested='cancel' (NOT premature cancelled)!
+    const after403Stop = await hubA.dispatch.show(owner, r8FirstStartTicket.id);
+    expect(after403Stop.status).toBe("working");
+    expect(after403Stop.paused).toBe(true);
+    expect(after403Stop.attempts.at(-1)?.remoteTicketId).toBeTruthy();
+    expect(after403Stop.attempts.at(-1)?.stopRequested).toBe("cancel");
+
+    // Restore grant on Host C -> sweep retries /dispatch/stop(cancel) -> Host C records cancel -> settles after worker stops!
+    await updateCrossHostDispatchGrants(
+      { store: hubC.store, auth: hubC.auth, network: hubC.network, attachments: hubC.attachments, conversationCreated: () => {}, stop: async () => undefined },
+      "owner", "dev_c",
+      { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: true },
+      async () => undefined, async () => undefined,
+    );
+    await hubA.dispatch.sweep();
+    const r8Remote = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, hold first ack, cancel while in flight, 403 on stop, then recover"],
+    );
+    expect(r8Remote?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r8Remote!.input_message_id, r8Remote!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r8FirstStartTicket.id)).status).toBe("cancelled");
+  }, 40_000);
 });
