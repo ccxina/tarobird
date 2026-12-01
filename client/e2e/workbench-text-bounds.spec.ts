@@ -450,7 +450,8 @@ test("fixed-width center/right anchors stay aligned and single wide glyphs expan
           { op: "add", id: "right_fixed", type: "text", x: 550, y: 80, width: 130, textAlign: "right", text: longCjk, fontSize: 16, fontFamily: 5 },
           { op: "add", id: "center_auto", type: "text", x: 550, y: 260, textAlign: "center", text: "居中标题", fontSize: 18, fontFamily: 5 },
           { op: "add", id: "wide_glyph", type: "text", x: 60, y: 360, width: 30, text: "标", fontSize: 96, fontFamily: 5 },
-          { op: "add", id: "wide_glyph_ref", type: "text", x: 260, y: 360, text: "标", fontSize: 96, fontFamily: 5 },
+          { op: "add", id: "zero_glyph", type: "text", x: 180, y: 360, width: 0, text: "标", fontSize: 96, fontFamily: 5 },
+          { op: "add", id: "wide_glyph_ref", type: "text", x: 300, y: 360, text: "标", fontSize: 96, fontFamily: 5 },
         ],
       },
     });
@@ -467,10 +468,12 @@ test("fixed-width center/right anchors stay aligned and single wide glyphs expan
     expect(Number(byId1("right_fixed").x) + Number(byId1("right_fixed").width)).toBeCloseTo(550, 1);
     expect(Number(byId1("center_fixed").x) + Number(byId1("center_fixed").width)).toBeLessThan(Number(byId1("right_fixed").x));
 
-    // Single wide glyph requested at width=30 expands to fit the natural 96px glyph width without right-edge clipping.
+    // Single wide glyph requested at width=30 or width=0 expands to fit the natural 96px glyph width without right-edge clipping.
     expect(Number(byId1("wide_glyph").width)).toBeGreaterThanOrEqual(Number(byId1("wide_glyph_ref").width) - 1);
+    expect(Number(byId1("zero_glyph").width)).toBeGreaterThanOrEqual(Number(byId1("wide_glyph_ref").width) - 1);
 
-    // Updating an auto-resizing centered label to fixed width without x preserves its center at x=550.
+    // Updating an auto-resizing centered label to fixed width without x preserves its center at x=550,
+    // and updating an existing glyph to width=0 also expands to the natural renderable glyph width.
     const updated = await f.command({
       requestId: "wb-align-update",
       operation: "whiteboard.patch",
@@ -479,14 +482,18 @@ test("fixed-width center/right anchors stay aligned and single wide glyphs expan
       payload: {
         ops: [
           { op: "update", id: "center_auto", changes: { width: 130, text: longCjk } },
+          { op: "update", id: "wide_glyph_ref", changes: { width: 0 } },
         ],
       },
     });
     expect(updated).toMatchObject({ status: "applied", saved: true });
     const r2 = await f.command({ requestId: "wb-align-r2", operation: "whiteboard.read", target });
-    const centerAuto = (r2.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements.find(el => el.id === "center_auto")!;
+    const els2 = (r2.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements;
+    const centerAuto = els2.find(el => el.id === "center_auto")!;
+    const updatedZero = els2.find(el => el.id === "wide_glyph_ref")!;
     expect(Number(centerAuto.width)).toBe(130);
     expect(Number(centerAuto.x) + Number(centerAuto.width) / 2).toBeCloseTo(550, 1);
+    expect(Number(updatedZero.width)).toBeGreaterThanOrEqual(Number(byId1("wide_glyph_ref").width) - 1);
   } finally {
     await f.close();
   }

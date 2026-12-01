@@ -284,6 +284,24 @@ describe("whiteboard revision and save boundary", () => {
 
     expect(() => patchBoardScene(boundScene, [{ op: "update", id: "locked_text", changes: { text: "试图改锁定容器标签" } }], measuringCreate)).toThrow("whiteboard_element_locked");
     expect(() => patchBoardScene(boundScene, [{ op: "delete", id: "locked_text" }], measuringCreate)).toThrow("whiteboard_element_locked");
+
+    // 4. Zero-width fixed text (protocol allows width >= 0) expands to fit the minimum glyph width on both add and update instead of saving 0px clipped text.
+    const zeroAdded = patchBoardScene({ elements: [], appState: {} }, [
+      { op: "add", id: "zero_add", type: "text", x: 10, y: 10, width: 0, text: "标", fontSize: 96, fontFamily: 5 },
+      { op: "add", id: "zero_ref", type: "text", x: 200, y: 10, text: "标", fontSize: 96, fontFamily: 5 },
+      { op: "add", id: "zero_upd", type: "text", x: 10, y: 180, text: "标", fontSize: 96, fontFamily: 5 },
+    ], measuringCreate);
+    const zAdd = zeroAdded.elements.find(el => el.id === "zero_add")!;
+    const zRef = zeroAdded.elements.find(el => el.id === "zero_ref")!;
+    expect(zAdd.autoResize).toBe(false);
+    expect(Number(zAdd.width)).toBeGreaterThanOrEqual(Number(zRef.width) - 1);
+
+    const zeroUpdated = patchBoardScene(zeroAdded, [
+      { op: "update", id: "zero_upd", changes: { width: 0 } },
+    ], measuringCreate);
+    const zUpd = zeroUpdated.elements.find(el => el.id === "zero_upd")!;
+    expect(zUpd.autoResize).toBe(false);
+    expect(Number(zUpd.width)).toBeGreaterThanOrEqual(Number(zRef.width) - 1);
   });
 
   it("awaits prepareFonts before measuring and fails closed on font load failure or concurrent user draft", async () => {

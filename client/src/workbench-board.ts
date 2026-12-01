@@ -267,8 +267,9 @@ function applyTextLayout(previous: JsonObject, changed: JsonObject, changes: Jso
   if (explicitWidth || previous.autoResize === false) {
     const targetWidth = explicitWidth ? Number(changes.width) : Number(previous.width);
     const next: JsonObject = { ...changed, autoResize: false };
-    if (Number.isFinite(targetWidth) && targetWidth > 0) {
-      const measured = measureWrappedText(create, { ...next, width: targetWidth }, sourceText, targetWidth, preserveLineHeight);
+    if (Number.isFinite(targetWidth) && targetWidth >= 0) {
+      const wrapWidth = Math.max(1, targetWidth);
+      const measured = measureWrappedText(create, { ...next, width: wrapWidth }, sourceText, wrapWidth, preserveLineHeight);
       const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
       next.width = finalWidth;
       if (measured) {
@@ -368,8 +369,9 @@ export function patchBoardScene(scene: BoardScene, raw: unknown, create: BoardAd
         const sourceText = String(skeleton.text);
         const rawWidth = typeof element.width === "number" ? element.width : targetWidth;
         const rawHeight = typeof element.height === "number" ? element.height : 0;
-        const measured = Number.isFinite(targetWidth) && targetWidth > 0
-          ? measureWrappedText(create, element, sourceText, targetWidth, true)
+        const wrapWidth = Math.max(1, targetWidth);
+        const measured = Number.isFinite(targetWidth) && targetWidth >= 0
+          ? measureWrappedText(create, element, sourceText, wrapWidth, true)
           : undefined;
         const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
         const finalHeight = skeleton.height !== undefined
