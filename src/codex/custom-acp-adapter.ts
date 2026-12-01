@@ -66,17 +66,35 @@ export class AcpRpcError extends Error {
 function isUnrecoverableMissingSessionError(error: unknown, sessionId: string): boolean {
   if (!(error instanceof AcpRpcError)) return false;
   if (error.isTimeout) return false;
-  // Standard JSON-RPC method-not-found (-32601), invalid-request/params (-32600/-32602),
-  // and internal errors (-32603) MUST preserve the bound session rather than silently rebinding.
-  if (error.code === -32600 || error.code === -32601 || error.code === -32602 || error.code === -32603) {
+  // Standard JSON-RPC errors (-32700..-32603) and ACP auth (-32000) / request-cancelled (-32800)
+  // MUST preserve the bound session rather than silently rebinding to a fresh session.
+  if (
+    error.code === -32700
+    || error.code === -32600
+    || error.code === -32601
+    || error.code === -32602
+    || error.code === -32603
+    || error.code === -32000
+    || error.code === -32800
+  ) {
     return false;
   }
   const msg = error.message || "";
-  if (/\b(unauthori[sz]ed|unauthenticated|forbidden|auth|token|timeout|timed\s+out|unavailable|storage|database|busy|temporary|transient|rate\s*limit|internal\s+error|method\s+not\s+found|file\s+not\s+found|path\s+not\s+found|directory\s+not\s+found|enoent)\b/i.test(msg)) {
+  if (/\b(cancel(?:led|ed)?|abort(?:ed)?|unauthori[sz]ed|unauthenticated|forbidden|auth|token|timeout|timed\s+out|unavailable|storage|database|busy|temporary|transient|rate\s*limit|internal\s+error|method\s+not\s+found|file\s+not\s+found|path\s+not\s+found|directory\s+not\s+found|enoent)\b/i.test(msg)) {
     return false;
   }
   if (error.data && typeof error.data === "object" && !Array.isArray(error.data)) {
     const rec = error.data as Record<string, unknown>;
+    // If error.data identifies a DIFFERENT session/resource ID, never rebind the requested session!
+    const dataSessionIds = [rec.sessionId, rec.session_id, rec.resourceId]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
+    if (dataSessionIds.some((id) => id !== sessionId)) {
+      return false;
+    }
+    if (typeof rec.uri === "string" && rec.uri.startsWith("session://") && rec.uri !== `session://${sessionId}`) {
+      return false;
+    }
     // If error.data points to a missing filesystem path/file/cwd rather than a session, preserve the bound session!
     const hasNonSessionPath = ["path", "file", "filePath", "cwd", "dir", "directory"].some(
       (key) => typeof rec[key] === "string" && String(rec[key]).trim().length > 0,
@@ -91,12 +109,17 @@ function isUnrecoverableMissingSessionError(error: unknown, sessionId: string): 
     if (typeof rec.resource === "string" && rec.resource.toLowerCase() !== "session" && rec.resource !== sessionId) {
       return false;
     }
+    // Only treat -32002 (Resource not found) with matching session identity/type as missing session.
     if (
-      rec.sessionId === sessionId
-      || rec.uri === sessionId
-      || rec.uri === `session://${sessionId}`
-      || rec.resourceType === "session"
-      || rec.resource === "session"
+      error.code === -32002
+      && (
+        rec.sessionId === sessionId
+        || rec.session_id === sessionId
+        || rec.resourceId === sessionId
+        || rec.uri === sessionId
+        || rec.uri === `session://${sessionId}`
+        || (dataSessionIds.length === 0 && (rec.resourceType === "session" || rec.resource === "session"))
+      )
     ) {
       return true;
     }
@@ -407,14 +430,26 @@ export class CustomAcpAdapter implements CodexAdapter {
       : [];
     // Strict exact-kind lookup: never widen an owner's one-time approval to
     // allow_always and never fall back to unknown option kinds.
-    const pickExactKind = (kind: string): string | undefined => {
-      const found = options.find((opt) => opt.kind === kind && typeof opt.optionId === "string" && opt.optionId.length > 0);
-      return found ? (found.optionId as string) : undefined;
-    };
-    const allowOnceId = pickExactKind("allow_once");
-    const allowAlwaysId = pickExactKind("allow_always");
-    const rejectOnceId = pickExactKind("reject_once");
-    const rejectAlwaysId = pickExactKind("reject_always");
+    const validKindOptions = (kind: string): Record<string, unknown>[] =>
+      options.filter((opt) => opt.kind === kind && typeof opt.optionId === "string" && opt.optionId.length > 0);
+    const allowOnceOptions = validKindOptions("allow_once");
+    const allowAlwaysOptions = validKindOptions("allow_always");
+    const rejectOnceOptions = validKindOptions("reject_once");
+    const rejectAlwaysOptions = validKindOptions("reject_always");
+    const allowOnceId = allowOnceOptions[0]?.optionId as string | undefined;
+    // Only expose persistent `allow_always` when the Agent offers ONE unambiguous
+    // persistent option with a non-empty descriptive name so the approval card
+    // can show the exact option name and scope. If multiple persistent options
+    // exist or no name is provided, omit the persistent option instead of
+    // silently picking the first one (#339).
+    const uniqueAllowAlways = allowAlwaysOptions.length === 1
+      && typeof allowAlwaysOptions[0]?.name === "string"
+      && String(allowAlwaysOptions[0].name).trim().length > 0
+      ? allowAlwaysOptions[0]
+      : undefined;
+    const allowAlwaysId = uniqueAllowAlways?.optionId as string | undefined;
+    const rejectOnceId = rejectOnceOptions[0]?.optionId as string | undefined;
+    const rejectAlwaysId = rejectAlwaysOptions[0]?.optionId as string | undefined;
     const denyOutcome = (): Record<string, unknown> => {
       const rejectId = rejectOnceId ?? rejectAlwaysId;
       return rejectId ? { outcome: "selected", optionId: rejectId } : { outcome: "cancelled" };
@@ -424,7 +459,7 @@ export class CustomAcpAdapter implements CodexAdapter {
     if (!turn) {
       outcome = denyOutcome();
     } else if (turn.approvalMode === "bypass") {
-      const bypassId = allowOnceId ?? allowAlwaysId;
+      const bypassId = allowOnceId ?? (allowAlwaysOptions[0]?.optionId as string | undefined);
       outcome = bypassId ? { outcome: "selected", optionId: bypassId } : { outcome: "cancelled" };
     } else if (turn.onApprovalRequest) {
       const approvalScopes: EngineApprovalRequest["approvalScopes"] = {
@@ -432,25 +467,41 @@ export class CustomAcpAdapter implements CodexAdapter {
         ...(allowAlwaysId ? { session: "always" as const } : {}),
       };
       if (!allowOnceId && !allowAlwaysId) {
-        // No supported positive ACP option kind was offered: fail closed without presenting a misleading approval card.
+        // No unambiguous positive ACP option kind was offered: fail closed without presenting a misleading approval card.
         outcome = denyOutcome();
       } else {
         const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
         const toolName = typeof toolCall.title === "string" && toolCall.title.trim()
           ? toolCall.title.trim()
           : typeof toolCall.kind === "string" ? toolCall.kind : this.agent.name;
+        const baseInput = toolCall.rawInput ?? toolCall;
+        // Surface the exact Agent-provided persistent option name & scope inside
+        // toolInput (rendered verbatim on the approval card) so the owner always
+        // sees what ACP `allow_always` actually grants before approving.
+        const toolInput = uniqueAllowAlways
+          ? {
+              ...(baseInput && typeof baseInput === "object" && !Array.isArray(baseInput)
+                ? (baseInput as Record<string, unknown>)
+                : { input: baseInput }),
+              acpPersistentPermission: {
+                optionId: allowAlwaysId,
+                name: String(uniqueAllowAlways.name).trim(),
+                kind: "allow_always",
+              },
+            }
+          : baseInput;
         try {
           const decision = await turn.onApprovalRequest({
             engine: "custom-acp",
             toolName,
-            toolInput: toolCall.rawInput ?? toolCall,
+            toolInput,
             sessionId,
             abortSignal: turn.abortSignal,
             permissionSuggestions: options,
             approvalScopes,
           });
           if (decision.behavior === "allow") {
-            // Owner "session" scope maps to ACP allow_always (advertised as persistent "always" scope);
+            // Owner "session" scope maps ONLY to the unique named ACP allow_always;
             // owner "once" scope MUST ONLY pick allow_once (never escalate to allow_always).
             const selectedAllowId = decision.scope === "session"
               ? (allowAlwaysId ?? allowOnceId)

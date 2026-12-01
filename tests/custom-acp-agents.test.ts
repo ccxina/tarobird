@@ -693,6 +693,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } }) + "\\n");
     } else if (mode === "missing-path") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found", data: { path: "/tmp/missing-cwd" } } }) + "\\n");
+    } else if (mode === "cancelled-same-session") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32800, message: "Request cancelled", data: { sessionId: msg.params.sessionId } } }) + "\\n");
+    } else if (mode === "missing-other-session") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found", data: { resourceType: "session", sessionId: "separate" } } }) + "\\n");
     } else if (mode === "empty-envelope-load") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id }) + "\\n");
     } else if (mode === "missing") {
@@ -740,6 +744,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await writeFile(loadStateFile, "missing-path", "utf8");
       await expect(loadAdapter.sendUserMessage("bound_history", {
         text: "hello-3",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/Resource not found/i);
+      // -32800 Request cancelled with matching sessionId MUST preserve bound session (never rebind!)
+      await writeFile(loadStateFile, "cancelled-same-session", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello-cancel",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/Request cancelled/i);
+      // -32002 with resourceType="session" but mismatched sessionId="separate" MUST preserve bound session!
+      await writeFile(loadStateFile, "missing-other-session", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello-other-session",
         files: [],
         onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
       })).rejects.toThrow(/Resource not found/i);
@@ -809,6 +827,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         { optionId: "opt_always", name: "Always", kind: "allow_always" },
         { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
       ];
+    } else if (text.includes("MULTI_ALWAYS")) {
+      options = [
+        { optionId: "opt_always_dir", name: "Always in this directory", kind: "allow_always" },
+        { optionId: "opt_always_global", name: "Always globally", kind: "allow_always" },
+        { optionId: "opt_once", name: "Once", kind: "allow_once" },
+        { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
+      ];
     } else if (text.includes("ONLY_ONCE")) {
       options = [
         { optionId: "opt_once", name: "Once", kind: "allow_once" },
@@ -862,16 +887,32 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(p2.text).toBe("selected:opt_always");
 
       // Agent offers ONLY allow_always -> approvalScopes omits `once` (only { session: "always" }), and a stray once approval refuses to escalate!
+      // Agent offers ONLY allow_always (unique named) -> approvalScopes exposes { session: "always" } AND toolInput surfaces the exact Agent option name!
+      let alwaysToolInput: unknown;
       const p3 = await permAdapter.sendUserMessage(p1.sessionId!, {
         text: "ONLY_ALWAYS",
         files: [],
         onApprovalRequest: async (req) => {
           seenScopes.push(req.approvalScopes);
+          alwaysToolInput = req.toolInput;
           return { behavior: "allow", scope: "once" };
         },
       });
       expect(seenScopes.at(-1)).toEqual({ session: "always" });
+      expect(alwaysToolInput).toMatchObject({ acpPersistentPermission: { optionId: "opt_always", name: "Always", kind: "allow_always" } });
       expect(p3.text).toBe("selected:opt_reject");
+
+      // Agent offers MULTIPLE allow_always options with different scopes -> omits ambiguous persistent `session` scope and keeps only `once`!
+      const pMulti = await permAdapter.sendUserMessage(p1.sessionId!, {
+        text: "MULTI_ALWAYS",
+        files: [],
+        onApprovalRequest: async (req) => {
+          seenScopes.push(req.approvalScopes);
+          return { behavior: "allow", scope: "session" };
+        },
+      });
+      expect(seenScopes.at(-1)).toEqual({ once: "once" });
+      expect(pMulti.text).toBe("selected:opt_once");
 
       // Agent offers ONLY allow_once -> approvalScopes omits `session` (only { once: "once" }), and session narrows safely to opt_once!
       const p4 = await permAdapter.sendUserMessage(p1.sessionId!, {
