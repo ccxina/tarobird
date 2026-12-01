@@ -531,7 +531,7 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
         nodes: [
           { hostId: idA, enabled: false, maxConcurrent: 1, preference: "manual_only" },
           { hostId: idB, enabled: true, maxConcurrent: 2, preference: "less_often" },
-          { hostId: idC, enabled: true, maxConcurrent: 2, preference: "normal" },
+          { hostId: idC, enabled: true, maxConcurrent: 4, preference: "normal" },
         ],
       },
       expectedRevision: (await hubA.dispatch.settings("owner", "disp")).revision,
@@ -653,5 +653,114 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     })).rejects.toThrow("simulated_transport_reset_after_remote_accept");
     await expect(hubA.dispatch.redirect(owner, "disp", { ticketId: uncertainTicket.id, hostId: idB }))
       .rejects.toMatchObject({ code: "ticket_working", status: 409 });
-  });
+
+    // --- 5. R4: Same requestId + same input retry recovers the existing remote attempt without duplicate execution;
+    //        different requestId still rejects with 409 ticket_already_working! ---
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r4_different_id",
+      ticketId: uncertainTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "ticket_already_working", status: 409 });
+
+    const remoteRowsBeforeRetry = await hubC.store.db.all<{ id: string }>(
+      "SELECT id FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C with lost ack"],
+    );
+    expect(remoteRowsBeforeRetry).toHaveLength(1);
+    const recovered = await hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r3_go_uncertain",
+      ticketId: uncertainTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    expect(recovered.status).toBe("working");
+    expect(recovered.hostId).toBe(idC);
+    expect(recovered.attempts).toHaveLength(1);
+    expect(recovered.attempts[0]?.remoteTicketId).toBe(remoteRowsBeforeRetry[0]!.id);
+    const remoteRowsAfterRetry = await hubC.store.db.all<{ id: string }>(
+      "SELECT id FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C with lost ack"],
+    );
+    expect(remoteRowsAfterRetry).toHaveLength(1);
+
+    // --- 6. R4: Cancelling an uncertain remote start sends /dispatch/stop to Host C, keeps pending-confirmation
+    //        state (status='working', paused=true) until Host C confirms stop, and retries across transient errors! ---
+    const cancelUncertainTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r4_cancel_uncertain",
+      title: "Uncertain cancel job",
+      request: "Execute on C then cancel after lost ack",
+      conversationId: home.id,
+    });
+    let stopCallsToC = 0;
+    let failStopOnce = false;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && dropUncertainOnce) {
+        dropUncertainOnce = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        // Mark the remote delivery as already dispatched to Gateway (active running turn on Host C!)
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new Error("simulated_lost_ack_active_remote_turn");
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop") {
+        stopCallsToC += 1;
+        if (failStopOnce) {
+          failStopOnce = false;
+          throw new Error("simulated_transient_stop_network_error");
+        }
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    dropUncertainOnce = true;
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r4_go_cancel",
+      ticketId: cancelUncertainTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_lost_ack_active_remote_turn");
+
+    // (a) Cancel while Host C stop RPC hits transient error -> MUST stay status='working', paused=true (pending!)
+    //     and MUST retain durable marker (NOT falsely report cancelled!).
+    failStopOnce = true;
+    const cancelPendingNet = await hubA.dispatch.update(owner, "disp", {
+      ticketId: cancelUncertainTicket.id,
+      status: "cancelled",
+    });
+    expect(stopCallsToC).toBe(1);
+    expect(cancelPendingNet.status).toBe("working");
+    expect(cancelPendingNet.paused).toBe(true);
+    const markerKept = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${cancelUncertainTicket.id}`],
+    );
+    expect(markerKept).toBeTruthy();
+
+    // (b) Sweep retries /dispatch/stop -> Host C records stop_requested='cancel' on the active remote ticket;
+    //     source reconciles remoteTicketId and STILL stays working/paused until worker confirms stop!
+    await hubA.dispatch.sweep();
+    expect(stopCallsToC).toBeGreaterThanOrEqual(2);
+    const remoteCancelRow = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C then cancel after lost ack"],
+    );
+    expect(remoteCancelRow?.stop_requested).toBe("cancel");
+    const afterStopSent = await hubA.dispatch.show(owner, cancelUncertainTicket.id);
+    expect(afterStopSent.status).toBe("working");
+    expect(afterStopSent.paused).toBe(true);
+    expect(afterStopSent.attempts.at(-1)?.remoteTicketId).toBe(remoteCancelRow!.id);
+    expect(afterStopSent.attempts.at(-1)?.stopRequested).toBe("cancel");
+
+    // (c) Worker on Host C finishes stopping (delivery failed/interrupted) -> next sweep confirms and settles to cancelled!
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [remoteCancelRow!.input_message_id, remoteCancelRow!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    const settledCancelled = await hubA.dispatch.show(owner, cancelUncertainTicket.id);
+    expect(settledCancelled.status).toBe("cancelled");
+  }, 20_000);
 });

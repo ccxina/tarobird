@@ -396,17 +396,28 @@ export const remoteDispatchStatusResponseSchema = z.object({
   failure: ticketFailureSchema.optional(),
   artifacts: z.array(ticketArtifactSchema).max(64),
   updatedAt: z.number().int(),
+  conversationId: id.optional(),
+  messageId: id.optional(),
+  botId: id.optional(),
+  botName: z.string().max(128).optional(),
 }).strict();
 export type RemoteDispatchStatusResponse = z.infer<typeof remoteDispatchStatusResponseSchema>;
 
 export const remoteDispatchStopRequestSchema = z.object({
-  remoteTicketId: id,
+  remoteTicketId: id.optional(),
+  remoteRequestId: id.optional(),
   action: z.enum(["pause", "cancel"]),
-}).strict();
+}).strict().refine(value => Boolean(value.remoteTicketId || value.remoteRequestId), {
+  message: "remoteTicketId or remoteRequestId is required",
+});
 
 export const remoteDispatchStopResponseSchema = z.object({
   remoteTicketId: id,
   status: z.enum(["queued", "working", "needs_answer", "completed", "failed", "cancelled"]),
   stopped: z.boolean(),
+  conversationId: id.optional(),
+  messageId: id.optional(),
+  botId: id.optional(),
+  botName: z.string().max(128).optional(),
 }).strict();
 export type RemoteDispatchStopResponse = z.infer<typeof remoteDispatchStopResponseSchema>;

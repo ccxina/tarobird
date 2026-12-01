@@ -56,6 +56,21 @@ function derivedRequestId(base: string, suffix: string): string {
 const PENDING_BATCH_SUMMARY_PREFIX = "dispatch:pending-batch-summary:";
 const PENDING_NOTICE_PREFIX = "dispatch:pending-notice:";
 const UNCERTAIN_REMOTE_START_PREFIX = "dispatch:uncertain-start:";
+type UncertainRemoteStart = {
+  hostId: string;
+  hostName: string;
+  remoteRequestId: string;
+  requestId: string;
+  engine: DispatchEngine;
+  model: string;
+  effort: string;
+  title: string;
+  request: string;
+  hostSelectionReason?: TicketHostSelectionReason;
+  selectionNote?: string;
+  stopRequested?: "pause" | "cancel";
+  at: number;
+};
 const RECOVERABLE_NOTICE_ERRORS = new Set([
   "conversation_archived",
   "group_discussion_active",
@@ -182,11 +197,34 @@ export class HubDispatch {
   private readonly pendingRemoteSlots = new Map<string, number>();
   private readonly startInFlight = new Set<string>();
   private readonly uncertainRemoteStarts = new Set<string>();
+  private readonly reconcilingUncertain = new Map<string, Promise<void>>();
   private readonly autoAdvanceNextProbe = new Map<string, number>();
   private generation = 0;
   private sweepCursor = "";
   constructor(readonly store: HubStore, readonly options: DispatchOptions) {}
   private get db() { return this.store.db; }
+  private async readUncertainRemoteStart(ticketId: string): Promise<UncertainRemoteStart | undefined> {
+    const row = await this.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [`${UNCERTAIN_REMOTE_START_PREFIX}${ticketId}`]);
+    if (!row) return undefined;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<UncertainRemoteStart>;
+      if (!parsed || typeof parsed !== "object" || typeof parsed.hostId !== "string" || typeof parsed.remoteRequestId !== "string") return undefined;
+      return parsed as UncertainRemoteStart;
+    } catch {
+      return undefined;
+    }
+  }
+  private async writeUncertainRemoteStart(ticketId: string, record: UncertainRemoteStart): Promise<void> {
+    this.uncertainRemoteStarts.add(ticketId);
+    await this.db.run(
+      "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [`${UNCERTAIN_REMOTE_START_PREFIX}${ticketId}`, JSON.stringify(record)],
+    );
+  }
+  private async clearUncertainRemoteStart(ticketId: string): Promise<void> {
+    this.uncertainRemoteStarts.delete(ticketId);
+    await this.db.run("DELETE FROM meta WHERE key=?", [`${UNCERTAIN_REMOTE_START_PREFIX}${ticketId}`]);
+  }
   private markAutoAdvanceDirty(dispatcherBotId?: string): void {
     if (dispatcherBotId) this.autoAdvanceNextProbe.delete(dispatcherBotId);
     else this.autoAdvanceNextProbe.clear();
@@ -884,8 +922,22 @@ export class HubDispatch {
         if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
         if (current.paused) throw new HubError("ticket_paused", 409);
         if (current.status === "working") throw new HubError("ticket_already_working", 409);
-        if (this.startInFlight.has(input.ticketId) || this.uncertainRemoteStarts.has(input.ticketId)
-          || await this.db.get("SELECT 1 FROM meta WHERE key=?", [uncertainKey])) {
+        if (this.startInFlight.has(input.ticketId)) throw new HubError("ticket_already_working", 409);
+        const expectedRemoteRequestId = derivedRequestId(input.ticketId, `_${input.requestId}`);
+        const effectiveRequest = input.text ?? current.request;
+        const uncertain = await this.readUncertainRemoteStart(input.ticketId);
+        let retryingUncertain = false;
+        if (uncertain) {
+          const sameRetry = !uncertain.stopRequested
+            && uncertain.hostId === remoteHostId
+            && uncertain.remoteRequestId === expectedRemoteRequestId
+            && uncertain.engine === input.engine
+            && uncertain.model === (input.model ?? "")
+            && uncertain.effort === (input.effort ?? "")
+            && uncertain.request === effectiveRequest;
+          if (!sameRetry) throw new HubError("ticket_already_working", 409);
+          retryingUncertain = true;
+        } else if (this.uncertainRemoteStarts.has(input.ticketId)) {
           throw new HubError("ticket_already_working", 409);
         }
         if (guardOptions?.expectedRouteVersion !== undefined && (row.route_version ?? 0) !== guardOptions.expectedRouteVersion) {
@@ -898,7 +950,7 @@ export class HubDispatch {
         slotReserved = true;
         this.startInFlight.add(input.ticketId);
         startReserved = true;
-        return { dispatcher, current };
+        return { dispatcher, current, retryingUncertain };
       });
 
       let ticket: DispatchTicket;
@@ -924,14 +976,31 @@ export class HubDispatch {
         } catch (rpcErr) {
           // A definite 4xx HubError means the remote Host rejected dispatch before running.
           // Any transport/timeout/5xx error is uncertain: the remote Host may already have
-          // accepted and delivered the turn, so keep pre-start redirect fenced off (#88).
+          // accepted and delivered the turn, so persist enough identity to reconcile on
+          // idempotent retry or remote stop while fencing off pre-start redirect (#88).
           const definiteRejection = rpcErr instanceof HubError && rpcErr.status >= 400 && rpcErr.status < 500;
-          if (!definiteRejection) {
-            this.uncertainRemoteStarts.add(input.ticketId);
-            await this.db.serial(() => this.db.run(
-              "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-              [uncertainKey, JSON.stringify({ hostId: remoteHostId, remoteRequestId: remoteRequest.remoteRequestId, at: Date.now() })],
-            )).catch(() => undefined);
+          if (definiteRejection) {
+            if (prep.retryingUncertain) {
+              await this.db.serial(() => this.clearUncertainRemoteStart(input.ticketId)).catch(() => undefined);
+            }
+          } else {
+            const effectiveReason: TicketHostSelectionReason = hostSelectionReason
+              ?? (prep.current.hostId === remoteHostId ? prep.current.hostSelectionReason : undefined)
+              ?? "manual";
+            await this.db.serial(() => this.writeUncertainRemoteStart(input.ticketId, {
+              hostId: remoteHostId,
+              hostName: peer.name,
+              remoteRequestId: remoteRequest.remoteRequestId,
+              requestId: input.requestId,
+              engine: input.engine,
+              model: input.model ?? "",
+              effort: input.effort ?? "",
+              title: prep.current.title,
+              request: input.text ?? prep.current.request,
+              hostSelectionReason: effectiveReason,
+              ...(selectionNote ? { selectionNote } : {}),
+              at: Date.now(),
+            })).catch(() => undefined);
           }
           throw rpcErr;
         }
@@ -988,6 +1057,7 @@ export class HubDispatch {
                 updatedAt: Date.now(),
               };
               await this.save(next);
+              await this.clearUncertainRemoteStart(current.id);
               return next;
             });
           });
@@ -1129,25 +1199,33 @@ export class HubDispatch {
   async update(actor: DispatchActor, dispatcherBotId: string, raw: unknown): Promise<DispatchTicket> {
     const input = updateTicketSchema.parse(raw);
     const events: HubEvent[] = [];
-    const ticket = await this.db.transaction(async () => {
+    let needsUncertainReconcile = false;
+    let ticket = await this.db.transaction(async () => {
       const auth = await this.authorize(actor, dispatcherBotId, true);
       const current = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
       if (auth.conversationId && current.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
       if (current.status === "cancelled" || current.status === "done" && input.status !== "done") throw new HubError("ticket_closed", 409);
+      const uncertain = await this.readUncertainRemoteStart(current.id);
       let next: DispatchTicket = { ...current, ...(input.note !== undefined ? { note: input.note || undefined } : {}), updatedAt: Date.now() };
       if (input.status) {
-        if (current.status === "working" && input.status !== "cancelled") throw new HubError("ticket_working", 409);
+        if ((current.status === "working" || uncertain) && input.status !== "cancelled") throw new HubError("ticket_working", 409);
         next = input.status === "cancelled" ? await this.requestStop(next, "cancel", events) : { ...next, status: input.status };
       }
       await this.save(next);
       if (next.status === "cancelled" || next.status === "done") {
-        this.uncertainRemoteStarts.delete(current.id);
-        await this.db.run("DELETE FROM meta WHERE key=?", [`${UNCERTAIN_REMOTE_START_PREFIX}${current.id}`]);
+        await this.clearUncertainRemoteStart(current.id);
+      } else if (uncertain && input.status === "cancelled") {
+        needsUncertainReconcile = true;
       }
       return next;
     });
     this.store.emitCommitted(events);
-    void this.notifyStop(ticket);
+    if (needsUncertainReconcile) {
+      await this.reconcileUncertainStart(ticket.id);
+      ticket = await this.db.serial(async () => this.ticket(await this.requireTicket(ticket.id, dispatcherBotId)));
+    } else {
+      void this.notifyStop(ticket);
+    }
     this.markAutoAdvanceDirty(dispatcherBotId);
     this.options.changed?.(dispatcherBotId);
     if (ticket.batchId && (ticket.status === "done" || ticket.status === "cancelled" || ticket.status === "needs_review")) {
@@ -1257,7 +1335,22 @@ export class HubDispatch {
     const last = ticket.attempts.at(-1);
     // A working ticket whose attempt ended is between a parent's yield and its
     // helper's start: a pause releases the slot (save() ends the request).
-    if (!last || last.endedAt) return { ...ticket, ...(action === "pause" ? { paused: true, ...(ticket.status === "working" ? { status: "queued" as const } : {}) } : { status: "cancelled" }) };
+    if (!last || last.endedAt) {
+      const uncertain = await this.readUncertainRemoteStart(ticket.id);
+      if (uncertain) {
+        const intent = uncertain.stopRequested === "cancel" ? "cancel" : action;
+        await this.writeUncertainRemoteStart(ticket.id, { ...uncertain, stopRequested: intent });
+        return {
+          ...ticket,
+          paused: true,
+          status: "working",
+          hostId: uncertain.hostId,
+          hostName: uncertain.hostName,
+          ...(uncertain.hostSelectionReason ? { hostSelectionReason: uncertain.hostSelectionReason } : {}),
+        };
+      }
+      return { ...ticket, ...(action === "pause" ? { paused: true, ...(ticket.status === "working" ? { status: "queued" as const } : {}) } : { status: "cancelled" }) };
+    }
     const intent = last.stopRequested === "cancel" ? "cancel" : action;
     // Remote attempt: keep status='working' + stopRequested until notifyStop confirms with remote Host.
     if (last.remoteTicketId && last.hostId) {
@@ -1315,11 +1408,247 @@ export class HubDispatch {
     }
     return downloaded;
   }
+  /** Reconciles an uncertain remote dispatch start (whose `/dispatch/run` ack was lost/errored)
+   * against the remote Host via idempotent `remoteRequestId` stop/status RPCs (#88). */
+  private async reconcileUncertainStart(ticketId: string): Promise<void> {
+    if (this.startInFlight.has(ticketId)) return;
+    const inflight = this.reconcilingUncertain.get(ticketId);
+    if (inflight) return inflight;
+    const work = (async () => {
+      if (!this.remote || this.startInFlight.has(ticketId)) return;
+      const snap = await this.db.serial(async () => {
+        const uncertain = await this.readUncertainRemoteStart(ticketId);
+        if (!uncertain) return undefined;
+        const row = await this.db.get<TicketRow>("SELECT * FROM dispatch_tickets WHERE id=?", [ticketId]);
+        if (!row) {
+          await this.clearUncertainRemoteStart(ticketId);
+          return undefined;
+        }
+        const current = this.ticket(row);
+        if (current.status === "done" || current.status === "cancelled") {
+          await this.clearUncertainRemoteStart(ticketId);
+          return undefined;
+        }
+        const dispatcher = await this.dispatcher(current.dispatcherBotId);
+        const home = await this.conversationStateOf(current.dispatcherBotId, current.conversationId);
+        return { current, uncertain, dispatcher, home };
+      });
+      if (!snap || this.startInFlight.has(ticketId)) return;
+      const peers = await this.remote.networkPeers();
+      const peer = peers.find(p => `hub_${createHash("sha256").update(Buffer.from(p.publicKey, "base64")).digest("hex")}` === snap.uncertain.hostId);
+
+      if (snap.uncertain.stopRequested) {
+        const intent = snap.uncertain.stopRequested;
+        if (!peer) {
+          if (intent === "cancel") {
+            const batchId = await this.db.transaction(async () => {
+              const latest = await this.readUncertainRemoteStart(ticketId);
+              if (!latest) return undefined;
+              const current = this.ticket(await this.requireTicket(ticketId));
+              const next: DispatchTicket = { ...current, status: "cancelled", paused: false, updatedAt: Date.now() };
+              await this.save(next);
+              await this.clearUncertainRemoteStart(ticketId);
+              return next.batchId;
+            });
+            this.markAutoAdvanceDirty(snap.current.dispatcherBotId);
+            this.options.changed?.(snap.current.dispatcherBotId);
+            if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+          }
+          return;
+        }
+        let reply: z.infer<typeof remoteDispatchStopResponseSchema> | undefined;
+        let notFound = false;
+        try {
+          reply = remoteDispatchStopResponseSchema.parse(await this.remote.callPeer(
+            peer,
+            { id: snap.dispatcher.id, name: snap.dispatcher.name },
+            "/api/bot-messages/dispatch/stop",
+            { remoteRequestId: snap.uncertain.remoteRequestId, action: intent },
+            derivedRequestId(`stop_req_${snap.uncertain.remoteRequestId}_`, intent),
+          ));
+        } catch (error) {
+          if (error instanceof HubError && [403, 404, 410].includes(error.status)) {
+            notFound = true;
+          } else {
+            // Transient transport/5xx error: keep status='working', paused=true and marker
+            // intact so subsequent sweeps keep retrying until remote stop is confirmed.
+            return;
+          }
+        }
+        if (notFound) {
+          const batchId = await this.db.transaction(async () => {
+            const latest = await this.readUncertainRemoteStart(ticketId);
+            if (!latest) return undefined;
+            const current = this.ticket(await this.requireTicket(ticketId));
+            const next: DispatchTicket = {
+              ...current,
+              status: intent === "cancel" ? "cancelled" : "queued",
+              paused: intent === "pause",
+              updatedAt: Date.now(),
+            };
+            await this.save(next);
+            await this.clearUncertainRemoteStart(ticketId);
+            return next.batchId;
+          });
+          this.markAutoAdvanceDirty(snap.current.dispatcherBotId);
+          this.options.changed?.(snap.current.dispatcherBotId);
+          if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+          return;
+        }
+        if (!reply) return;
+        const reconciledAttempt: TicketAttempt = {
+          id: newId("ta"),
+          botId: reply.botId ?? "remote",
+          engine: snap.uncertain.engine,
+          model: snap.uncertain.model,
+          effort: snap.uncertain.effort as TicketTarget["effort"],
+          conversationId: reply.conversationId ?? snap.current.conversationId,
+          inputMessageId: reply.messageId ?? snap.uncertain.remoteRequestId,
+          hostId: snap.uncertain.hostId,
+          hostName: snap.uncertain.hostName,
+          ...(snap.uncertain.hostSelectionReason ? { hostSelectionReason: snap.uncertain.hostSelectionReason } : {}),
+          remoteTicketId: reply.remoteTicketId,
+          ...(reply.conversationId ? { remoteConversationId: reply.conversationId } : {}),
+          ...(reply.messageId ? { remoteMessageId: reply.messageId } : {}),
+          ...(reply.botName ? { remoteBotName: reply.botName } : {}),
+          startedAt: snap.uncertain.at,
+          stopRequested: intent,
+        };
+        const settled = reply.stopped || reply.status === "cancelled" || reply.status === "completed" || reply.status === "failed";
+        let downloadedArtifacts: TicketArtifact[] = [];
+        let remoteResult: string | undefined;
+        if (settled && reply.status === "completed") {
+          const st = await this.remote.callPeer(
+            peer,
+            { id: snap.dispatcher.id, name: snap.dispatcher.name },
+            "/api/bot-messages/dispatch/status",
+            { remoteTicketId: reply.remoteTicketId },
+            derivedRequestId(`st_${reconciledAttempt.id}_`, `${Date.now()}`),
+          ).then(r => remoteDispatchStatusResponseSchema.parse(r)).catch(() => undefined);
+          if (st?.result) remoteResult = st.result.slice(-RESULT_CHARS);
+          if (st?.artifacts.length) {
+            downloadedArtifacts = await this.downloadRemoteArtifacts(peer, snap.dispatcher, snap.current.conversationId, snap.home?.ownerId ?? "owner", reconciledAttempt, st.artifacts);
+          }
+        }
+        const batchId = await this.db.transaction(async () => {
+          const latest = await this.readUncertainRemoteStart(ticketId);
+          if (!latest) return undefined;
+          const current = this.ticket(await this.requireTicket(ticketId));
+          const alreadyHasAttempt = current.attempts.some(a => a.remoteTicketId === reply!.remoteTicketId);
+          const attemptEntry: TicketAttempt = settled
+            ? { ...reconciledAttempt, endedAt: Date.now(), outcome: reply!.status === "completed" ? "completed" : "cancelled" }
+            : reconciledAttempt;
+          const nextAttempts = alreadyHasAttempt
+            ? current.attempts.map(a => a.remoteTicketId === reply!.remoteTicketId ? { ...a, ...attemptEntry, id: a.id } : a)
+            : [...current.attempts, attemptEntry].slice(-32);
+          const nextStatus: TicketStatus = settled
+            ? (intent === "cancel" ? "cancelled" : reply!.status === "completed" ? "needs_review" : "queued")
+            : "working";
+          const next: DispatchTicket = {
+            ...current,
+            status: nextStatus,
+            paused: settled ? intent === "pause" : true,
+            hostId: snap.uncertain.hostId,
+            hostName: snap.uncertain.hostName,
+            ...(snap.uncertain.hostSelectionReason ? { hostSelectionReason: snap.uncertain.hostSelectionReason } : {}),
+            ...(remoteResult ? { result: remoteResult } : {}),
+            ...(downloadedArtifacts.length ? { artifacts: downloadedArtifacts } : {}),
+            attempts: nextAttempts,
+            updatedAt: Date.now(),
+          };
+          await this.save(next);
+          await this.clearUncertainRemoteStart(ticketId);
+          return settled ? next.batchId : undefined;
+        });
+        this.markAutoAdvanceDirty(snap.current.dispatcherBotId);
+        this.options.changed?.(snap.current.dispatcherBotId);
+        if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+        return;
+      }
+
+      // No stop requested yet: read-only status probe by remoteRequestId to recover accepted attempt.
+      if (!peer) return;
+      let statusResp: z.infer<typeof remoteDispatchStatusResponseSchema> | undefined;
+      let notFound = false;
+      try {
+        statusResp = remoteDispatchStatusResponseSchema.parse(await this.remote.callPeer(
+          peer,
+          { id: snap.dispatcher.id, name: snap.dispatcher.name },
+          "/api/bot-messages/dispatch/status",
+          { remoteRequestId: snap.uncertain.remoteRequestId },
+          derivedRequestId(`st_req_${snap.uncertain.remoteRequestId}_`, `${Date.now()}`),
+        ));
+      } catch (error) {
+        if (error instanceof HubError && error.status === 404) notFound = true;
+        else return;
+      }
+      if (notFound) {
+        if (!this.startInFlight.has(ticketId)) {
+          await this.db.serial(async () => {
+            const latest = await this.readUncertainRemoteStart(ticketId);
+            if (latest && !latest.stopRequested) await this.clearUncertainRemoteStart(ticketId);
+          });
+          this.options.changed?.(snap.current.dispatcherBotId);
+        }
+        return;
+      }
+      if (!statusResp) return;
+      const attempt: TicketAttempt = {
+        id: newId("ta"),
+        botId: statusResp.botId ?? "remote",
+        engine: snap.uncertain.engine,
+        model: snap.uncertain.model,
+        effort: snap.uncertain.effort as TicketTarget["effort"],
+        conversationId: statusResp.conversationId ?? snap.current.conversationId,
+        inputMessageId: statusResp.messageId ?? snap.uncertain.remoteRequestId,
+        hostId: snap.uncertain.hostId,
+        hostName: snap.uncertain.hostName,
+        ...(snap.uncertain.hostSelectionReason ? { hostSelectionReason: snap.uncertain.hostSelectionReason } : {}),
+        remoteTicketId: statusResp.remoteTicketId,
+        ...(statusResp.conversationId ? { remoteConversationId: statusResp.conversationId } : {}),
+        ...(statusResp.messageId ? { remoteMessageId: statusResp.messageId } : {}),
+        ...(statusResp.botName ? { remoteBotName: statusResp.botName } : {}),
+        startedAt: snap.uncertain.at,
+      };
+      await this.db.transaction(async () => {
+        const latest = await this.readUncertainRemoteStart(ticketId);
+        if (!latest || latest.stopRequested) return;
+        const current = this.ticket(await this.requireTicket(ticketId));
+        if (current.status === "done" || current.status === "cancelled") {
+          await this.clearUncertainRemoteStart(ticketId);
+          return;
+        }
+        const alreadyHas = current.attempts.some(a => a.remoteTicketId === statusResp!.remoteTicketId);
+        const next: DispatchTicket = {
+          ...current,
+          status: "working",
+          hostId: snap.uncertain.hostId,
+          hostName: snap.uncertain.hostName,
+          ...(snap.uncertain.hostSelectionReason ? { hostSelectionReason: snap.uncertain.hostSelectionReason } : {}),
+          ...(snap.uncertain.selectionNote ? { note: snap.uncertain.selectionNote } : {}),
+          attempts: alreadyHas ? current.attempts : [...current.attempts, attempt].slice(-32),
+          updatedAt: Date.now(),
+        };
+        await this.save(next);
+        await this.clearUncertainRemoteStart(ticketId);
+      });
+      this.options.changed?.(snap.current.dispatcherBotId);
+    })().finally(() => {
+      if (this.reconcilingUncertain.get(ticketId) === work) this.reconcilingUncertain.delete(ticketId);
+    });
+    this.reconcilingUncertain.set(ticketId, work);
+    return work;
+  }
   /** Retry only the same, still-current attempt. Its exact message target keeps
    * delayed replies/duplicate controls from stopping a later worker turn. */
   private async notifyStop(ticket: DispatchTicket): Promise<void> {
     const attempt = ticket.attempts.at(-1);
-    if (!attempt?.stopRequested || attempt.endedAt) return;
+    if (!attempt?.stopRequested || attempt.endedAt) {
+      if (await this.db.serial(() => this.readUncertainRemoteStart(ticket.id))) {
+        await this.reconcileUncertainStart(ticket.id);
+      }
+      return;
+    }
     const pending = this.stoppingAttempts.get(attempt.id);
     if (pending) return pending;
     const work = (async () => {
@@ -1453,12 +1782,13 @@ export class HubDispatch {
           return current;
         }
         if (current.status === "cancelled" || current.status === "done") throw new HubError("ticket_closed", 409);
+        const uncertain = await this.readUncertainRemoteStart(current.id);
         let next: DispatchTicket;
         switch (input.action) {
           case "pause":
             next = await this.requestStop({ ...current, updatedAt: now }, "pause", events); break;
           case "resume":
-            if (current.attempts.at(-1)?.stopRequested && !current.attempts.at(-1)?.endedAt) throw new HubError("ticket_stop_pending", 409);
+            if (uncertain || (current.attempts.at(-1)?.stopRequested && !current.attempts.at(-1)?.endedAt)) throw new HubError("ticket_stop_pending", 409);
             {
               // An owner resume is refused while the ticket's conversation is
               // archived; only settlement notices are deferred.
@@ -1478,14 +1808,24 @@ export class HubDispatch {
       });
     });
     this.store.emitCommitted(events);
-    if (input.action !== "remove") void this.notifyStop(ticket);
-    await this.store.audit("dispatch.ticket_action", userId, { ticketId, action: input.action });
-    this.markAutoAdvanceDirty(ticket.dispatcherBotId);
-    this.options.changed?.(ticket.dispatcherBotId);
-    if (ticket.batchId && (ticket.status === "done" || ticket.status === "cancelled")) {
-      void this.maybePublishBatchSummary(ticket.batchId, source ?? await this.options.source()).catch(() => undefined);
+    let finalTicket = ticket;
+    if (input.action === "cancel" || input.action === "pause") {
+      if (await this.db.serial(() => this.readUncertainRemoteStart(ticket.id))) {
+        await this.reconcileUncertainStart(ticket.id);
+        finalTicket = await this.db.serial(async () => this.ticket(await this.requireTicket(ticket.id)));
+      } else {
+        void this.notifyStop(ticket);
+      }
+    } else if (input.action !== "remove") {
+      void this.notifyStop(ticket);
     }
-    return ticket;
+    await this.store.audit("dispatch.ticket_action", userId, { ticketId, action: input.action });
+    this.markAutoAdvanceDirty(finalTicket.dispatcherBotId);
+    this.options.changed?.(finalTicket.dispatcherBotId);
+    if (finalTicket.batchId && (finalTicket.status === "done" || finalTicket.status === "cancelled")) {
+      void this.maybePublishBatchSummary(finalTicket.batchId, source ?? await this.options.source()).catch(() => undefined);
+    }
+    return finalTicket;
   }
   /** Owner bulk pause / resume / cancel across all Hosts (or scoped to a hostId / batchId). */
   async bulkAction(userId: string, dispatcherBotId: string, raw: unknown, validate?: TransactionGuard): Promise<{ updated: DispatchTicket[] }> {
@@ -1607,6 +1947,13 @@ export class HubDispatch {
   }
   private async sweepOnce(): Promise<void> {
     const generation = this.generation;
+    const uncertainKeys = await this.db.serial(() => this.db.all<{ key: string }>(
+      "SELECT key FROM meta WHERE key LIKE ? ORDER BY key LIMIT 64",
+      [`${UNCERTAIN_REMOTE_START_PREFIX}%`],
+    ));
+    if (uncertainKeys.length) {
+      await Promise.allSettled(uncertainKeys.map(row => this.reconcileUncertainStart(row.key.slice(UNCERTAIN_REMOTE_START_PREFIX.length))));
+    }
     const { rows, hasPendingNotices, hasPendingSummaries, hasQueuedBatches } = await this.db.serial(async () => {
       const batch = await this.db.all<TicketRow>("SELECT * FROM dispatch_tickets WHERE status='working' AND id>? ORDER BY id LIMIT 64", [this.sweepCursor]);
       const rows = batch.length || !this.sweepCursor ? batch : await this.db.all<TicketRow>("SELECT * FROM dispatch_tickets WHERE status='working' ORDER BY id LIMIT 64");
@@ -1632,6 +1979,7 @@ export class HubDispatch {
       const ticket = this.ticket(row);
       const last = ticket.attempts.at(-1);
       if (last?.remoteTicketId && last.hostId && last.hostId !== source.hostId) remoteRows.push(row);
+      else if (!last && ticket.hostId && ticket.hostId !== source.hostId) continue;
       else localRows.push(row);
     }
     for (const row of localRows) {
@@ -2030,7 +2378,7 @@ export class HubDispatch {
     const settled = await this.db.transaction(async (): Promise<{ ticket: DispatchTicket; startAssist?: string } | undefined> => {
       let current = this.ticket(await this.requireTicket(ticketId));
       let attempt = current.attempts.at(-1);
-      if (current.status !== "working" || !attempt) return undefined;
+      if (current.status !== "working" || !attempt || attempt.remoteTicketId) return undefined;
       if (attempt.endedAt) {
         // Between a parent's yield and its helper's start. A deleted dispatcher
         // ends the ticket (save() ends the request); otherwise worker creation

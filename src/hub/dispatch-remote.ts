@@ -531,16 +531,32 @@ export async function handleRemoteDispatchRequest(
   }
 
   if (routePath === "/api/bot-messages/dispatch/status") {
-    const { remoteTicketId } = z.object({ remoteTicketId: idSchema }).strict().parse(data);
+    const query = z.object({ remoteTicketId: idSchema.optional(), remoteRequestId: idSchema.optional() })
+      .strict()
+      .refine(v => Boolean(v.remoteTicketId || v.remoteRequestId), { message: "remoteTicketId or remoteRequestId is required" })
+      .parse(data);
     return ctx.store.db.serial(async () => {
       if (!await isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot)) throw new HubError("bot_message_not_authorized", 403);
-      const row = await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [remoteTicketId]);
+      const row = query.remoteTicketId
+        ? await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [query.remoteTicketId])
+        : await ctx.store.db.get<RemoteTicketRow>(
+            "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
+            [sourceKey, source.botId, query.remoteRequestId!],
+          );
       if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) throw new HubError("ticket_not_found", 404);
       const result = await inspectRemoteTicketState(ctx, row);
       if (result.status !== row.status && ["completed", "failed", "cancelled"].includes(result.status)) {
         await ctx.store.db.run("UPDATE remote_dispatch_tickets SET status=?,updated_at=? WHERE id=?", [result.status, Date.now(), row.id]);
       }
-      return result;
+      if (!query.remoteRequestId) return result;
+      const bot = await ctx.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [row.bot_id]);
+      return remoteDispatchStatusResponseSchema.parse({
+        ...result,
+        conversationId: row.conversation_id,
+        messageId: row.input_message_id,
+        botId: row.bot_id,
+        botName: bot?.name ?? row.bot_id,
+      });
     });
   }
 
@@ -549,7 +565,12 @@ export async function handleRemoteDispatchRequest(
     const events: HubEvent[] = [];
     const prep = await ctx.store.db.transaction(async () => {
       if (!await isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot)) throw new HubError("bot_message_not_authorized", 403);
-      const row = await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [input.remoteTicketId]);
+      const row = input.remoteTicketId
+        ? await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [input.remoteTicketId])
+        : await ctx.store.db.get<RemoteTicketRow>(
+            "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
+            [sourceKey, source.botId, input.remoteRequestId!],
+          );
       if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) throw new HubError("ticket_not_found", 404);
       const before = await inspectRemoteTicketState(ctx, row);
       if (before.status === "completed" || before.status === "failed" || before.status === "cancelled") {
@@ -577,18 +598,22 @@ export async function handleRemoteDispatchRequest(
     if (prep.needRpc) {
       await ctx.stop(prep.row.bot_id, prep.row.conversation_id, "owner", prep.row.input_message_id).catch(() => undefined);
     }
-    const latest = await ctx.store.db.serial(async () => {
-      const row = (await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [input.remoteTicketId]))!;
+    const { latest, botName } = await ctx.store.db.serial(async () => {
+      const row = (await ctx.store.db.get<RemoteTicketRow>("SELECT * FROM remote_dispatch_tickets WHERE id=?", [prep.row.id]))!;
       const state = await inspectRemoteTicketState(ctx, row);
       if (state.status !== row.status && ["completed", "failed", "cancelled"].includes(state.status)) {
         await ctx.store.db.run("UPDATE remote_dispatch_tickets SET status=?,updated_at=? WHERE id=?", [state.status, Date.now(), row.id]);
       }
-      return state;
+      const bot = input.remoteRequestId ? await ctx.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [row.bot_id]) : undefined;
+      return { latest: state, botName: bot?.name ?? row.bot_id };
     });
     return remoteDispatchStopResponseSchema.parse({
-      remoteTicketId: input.remoteTicketId,
+      remoteTicketId: prep.row.id,
       status: latest.status,
       stopped: latest.status === "cancelled" || latest.status === "failed" || latest.status === "completed",
+      ...(input.remoteRequestId
+        ? { conversationId: prep.row.conversation_id, messageId: prep.row.input_message_id, botId: prep.row.bot_id, botName }
+        : {}),
     } satisfies RemoteDispatchStopResponse);
   }
 
