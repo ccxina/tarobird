@@ -1729,4 +1729,214 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     const interruptedForM2 = timelineFinal.split("\n").filter(Boolean).some(line => line.includes(msg2.id) && line.includes('"outcome":"interrupted"'));
     expect(interruptedForM2).toBe(false);
   }, 60_000);
+
+  it("defers a Core-queued group-chat /q turn even when idle restart confirms during async startup preparation (prepareConversation RPC)", async () => {
+    const root = await makeTempDir("cli-update-prep-race-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "prep-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "prep-old", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 100, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-prep-race", name: "Prep Race", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "prep_bot_online");
+    const group = await hub.store.createConversation("owner", [bot.id], "Prep Group", "conv-prep-group", { type: "group" });
+
+    // Hold Turn 1 in group chat on prep-old.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "pr-1", text: "HOLD_TURN_PREP_1", attachments: [], mentions: [bot.id] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_PREP_1")), 15_000, "prep_turn1_held");
+
+    // Submit Turn 2 via /q and wait until it is waiting inside Core's chatQueue.
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "pr-2", text: "/q PREP_RACE_M2", attachments: [], mentions: [bot.id] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const timelinePath = path.join(hostDir, "bots", bot.id, "timeline.log.jsonl");
+    await until(async () => {
+      try {
+        const raw = await readFile(timelinePath, "utf8");
+        return raw.includes("engine.lock.waiting") && raw.includes(msg2.id);
+      } catch {
+        return false;
+      }
+    }, 15_000, "prep_turn2_waiting");
+
+    // Intercept Turn 2's Hub `conversation` RPC inside runNormalizedCoreMessage -> prepareConversation.
+    let prepareReached!: () => void;
+    const prepareReachedPromise = new Promise<void>(resolve => { prepareReached = resolve; });
+    let releasePrepare!: () => void;
+    const releasePreparePromise = new Promise<void>(resolve => { releasePrepare = resolve; });
+    let interceptNextConversationRpc = true;
+    const originalConversationForBot = hub.store.conversationForBot.bind(hub.store);
+    const spy = vi.spyOn(hub.store, "conversationForBot").mockImplementation(async (botId, conversationId) => {
+      const value = await originalConversationForBot(botId, conversationId);
+      if (interceptNextConversationRpc && botId === bot.id && conversationId === group.id) {
+        interceptNextConversationRpc = false;
+        prepareReached();
+        await releasePreparePromise;
+      }
+      return value;
+    });
+    cleanups.push(async () => { releasePrepare(); spy.mockRestore(); });
+
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    // Release Turn 1 -> Turn 1 completes on prep-old -> Turn 2 acquires chatQueue slot, enters
+    // runNormalizedCoreMessage, and suspends on its Hub `conversation` RPC before starting engine!
+    await unlink(gateFile);
+    await prepareReachedPromise;
+    await until(async () => (await botRepliesInConversation(hub, group.id)).some(t => t.includes("HOLD_TURN_PREP_1")), 15_000, "prep_turn1_replied");
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("PREP_RACE_M2"))).toBe(false);
+
+    // Replace the CLI while Turn 2 is paused mid-prepareConversation and wait until idle restart is confirmed.
+    await writeSyntheticCodexCli(codexBin, { gen: "prep-new", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "prep_restart_confirmed");
+    expect(mgr.childPids().get(bot.id)).toBe(pid1);
+
+    // Release prepareConversation -> Turn 2 must defer BEFORE any command/engine side effect,
+    // old worker exits 75, and replacement worker runs Turn 2 strictly once on prep-new!
+    releasePrepare();
+
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "prep_bot_restarted");
+    await until(async () => (await botRepliesInConversation(hub, group.id)).some(t => t.includes("PREP_RACE_M2")), 20_000, "prep_turn2_completed");
+
+    const replies = await botRepliesInConversation(hub, group.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_PREP_1"))).toContain("CODEX_REPLY[prep-old|");
+    const m2Replies = replies.filter(t => t.includes("PREP_RACE_M2"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[prep-new|");
+
+    const events = await readEventLog(logFile);
+    const m2Events = events.filter(e => e.event === "turn.completed" && String(e.prompt).includes("PREP_RACE_M2"));
+    expect(m2Events).toHaveLength(1);
+    expect(m2Events[0]).toMatchObject({ gen: "prep-new" });
+
+    const timelineFinal = await readFile(timelinePath, "utf8");
+    const interruptedForM2 = timelineFinal.split("\n").filter(Boolean).some(line => line.includes(msg2.id) && line.includes('"outcome":"interrupted"'));
+    expect(interruptedForM2).toBe(false);
+  }, 60_000);
+
+  it("holds replacement worker respawn when a second reinstall removes the CLI after idle restart was confirmed, preserving queued turns for the latest CLI", async () => {
+    const root = await makeTempDir("cli-update-respawn-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "gap-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "gap-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-gap", name: "Respawn Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "gap_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Gap Conv", "conv-gap");
+
+    // Hold Turn 1 on gap-v1 and queue Turn 2.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "gap-1", text: "HOLD_TURN_GAP_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_GAP_1")), 15_000, "gap_turn1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "gap-2", text: "MUST_RUN_ON_V3_AFTER_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    // First reinstall (v1 -> v2) settles and confirms idle restart while Turn 1 is still active.
+    await writeSyntheticCodexCli(codexBin, { gen: "gap-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "gap_v2_restart_confirmed");
+    expect(mgr.childPids().get(bot.id)).toBe(pid1);
+
+    // Second reinstall starts before Turn 1 finishes: CLI binary is temporarily absent (fingerprint === null).
+    await unlink(codexBin);
+
+    // Release Turn 1 -> finishes cleanly on gap-v1 and old worker exits 75.
+    await unlink(gateFile);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("HOLD_TURN_GAP_1")), 15_000, "gap_turn1_replied");
+    await until(() => mgr.childPids().get(bot.id) === undefined, 15_000, "gap_old_worker_exited");
+
+    // Wait well past the normal 500ms respawn delay while the CLI is still absent:
+    // replacement worker MUST NOT boot, ZERO error replies may be posted, and Turn 2 MUST remain pending!
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(mgr.serviceStatus(bot.id).text).toContain("等待引擎 CLI 安装完成");
+
+    const errorMsgsDuringGap = await hub.store.db.all<{ id: string }>(
+      "SELECT id FROM messages WHERE conversation_id=? AND status='error'",
+      [conv.id],
+    );
+    expect(errorMsgsDuringGap).toHaveLength(0);
+
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap?.status).toBe("pending");
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("MUST_RUN_ON_V3_AFTER_GAP"))).toBe(false);
+
+    // Finish the second reinstall by installing gap-v3 -> replacement worker spawns after settle
+    // and executes the preserved queued Turn 2 strictly once on gap-v3!
+    await writeSyntheticCodexCli(codexBin, { gen: "gap-v3", logFile, gateFile, atomicReplace: true });
+
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "gap_replacement_spawned_on_v3");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("MUST_RUN_ON_V3_AFTER_GAP")), 20_000, "gap_turn2_completed_on_v3");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_GAP_1"))).toContain("CODEX_REPLY[gap-v1|");
+    const m2Replies = replies.filter(t => t.includes("MUST_RUN_ON_V3_AFTER_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[gap-v3|");
+
+    const events = await readEventLog(logFile);
+    const m2Events = events.filter(e => e.event === "turn.completed" && String(e.prompt).includes("MUST_RUN_ON_V3_AFTER_GAP"));
+    expect(m2Events).toHaveLength(1);
+    expect(m2Events[0]).toMatchObject({ gen: "gap-v3" });
+
+    const errorMsgsFinal = await hub.store.db.all<{ id: string }>(
+      "SELECT id FROM messages WHERE conversation_id=? AND status='error'",
+      [conv.id],
+    );
+    expect(errorMsgsFinal).toHaveLength(0);
+  }, 60_000);
 });

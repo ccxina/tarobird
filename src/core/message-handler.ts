@@ -427,6 +427,10 @@ async function runAcceptedCoreMessage(
   },
   normalized: CoreNormalizedBridgeMessage,
 ): Promise<boolean> {
+  const commandText = extractCoreMessageBody(normalized.text);
+  if (input.channel.shouldDeferNewInput?.() && !isStopCommand(commandText)) {
+    throw new ReceiptDeferredError();
+  }
   await recordKnownCoreChat(input.stateDir, normalized);
   await appendCoreTimelineEvent(input.stateDir, normalized, {
     type: "input.received",
@@ -438,7 +442,6 @@ async function runAcceptedCoreMessage(
   });
   await verifyCoreNumericIds(input.stateDir, normalized);
 
-  const commandText = extractCoreMessageBody(normalized.text);
   const messageLocale = await resolveCoreLocale(input.stateDir);
   if (normalized.agentBus) {
     // A Hub-owned Agent Bus input is likewise always a new queued task, but its
@@ -522,6 +525,9 @@ async function runAcceptedCoreMessage(
       : { kind: "allow" as const };
     if (accessDecision.kind === "allow") {
       return true;
+    }
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
     }
     await input.channel.send(normalized.chatId, {
       text: formatCoreDeniedAccessReply(accessDecision.text ?? renderCoreChatAccessDenied(messageLocale), normalized, messageLocale),
@@ -823,6 +829,10 @@ async function runAcceptedCoreMessage(
   const effectiveNormalized = queueEscape
     ? { ...normalized, text: stripCoreQueuePrefix(normalized.text) }
     : normalized;
+
+  if (input.channel.shouldDeferNewInput?.()) {
+    await deferCoreQueuedTurn(input, effectiveNormalized);
+  }
 
   // FIFO: /q and quoted replies deliberately never JOIN an attachment burst
   // (shouldBatchLarkMessage excludes both), so with a burst still parked in its
@@ -1739,6 +1749,9 @@ async function runNormalizedCoreMessage(
     })
     : { kind: "allow" as const };
   if (accessDecision.kind !== "allow") {
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
+    }
     await input.channel.send(normalized.chatId, { text: formatCoreDeniedAccessReply(accessDecision.text ?? renderCoreChatAccessDenied(locale), normalized, locale) }, {
       replyTo: normalized.messageId,
       replyInThread: Boolean(normalized.threadId),
@@ -1764,6 +1777,9 @@ async function runNormalizedCoreMessage(
   let preparedConversation: Awaited<ReturnType<NonNullable<CoreChannelLike["prepareConversation"]>>>;
   try { preparedConversation = await input.channel.prepareConversation?.(normalized.chatId); }
   catch (error) {
+    if (error instanceof ReceiptDeferredError) {
+      await deferCoreQueuedTurn(input, normalized);
+    }
     await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "error", detail: redactCoreErrorDetail(error), metadata: { phase: "conversation-prepare" } });
     const queued = input.runtime.queueCards.get(normalized.messageId);
     input.runtime.queueCards.delete(normalized.messageId);
@@ -1796,6 +1812,12 @@ async function runNormalizedCoreMessage(
   );
 
   for (let pause; (pause = input.runtime.chatQueue.pausedUntil(normalized.conversationKey));) await pause;
+  // Final admission boundary after all async startup preparation (config,
+  // access, conversation prepare RPC, session reads) and before any command
+  // or engine side effect starts.
+  if (input.channel.shouldDeferNewInput?.()) {
+    await deferCoreQueuedTurn(input, normalized);
+  }
   const commandText = extractCoreMessageBody(normalized.text);
 
   // Claim the conversation's activeRuns slot — or, when a live /goal pursuit
@@ -1840,6 +1862,10 @@ async function runNormalizedCoreMessage(
       createRunCard: createCoreRunCardController,
     }, normalized, commandText)) {
       return true;
+    }
+
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
     }
 
     const runController = activateRun();

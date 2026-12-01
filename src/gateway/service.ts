@@ -334,6 +334,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       ? channel.currentGroupSession() : undefined;
     const targetId = groupSession?.sessionId ?? conversationId;
     const conversation = conversationSchema.parse(await channel.transport.request("conversation", { conversationId: targetId }));
+    if (channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
     await prepareGatewaySessionBinding(options.stateDir, conversation);
     if (groupSession) return {
       boundConversationId: targetId,
@@ -364,7 +365,10 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       }
     }
     let failure: unknown;
-    try { await handleCoreMessage({ channel, bridge: agentBus?.bridge ?? bridge, runtime: agentBus?.runtime ?? messageRuntime, stateDir: options.stateDir, instanceName: options.botId, message, requireMentionInGroup: options.requireMentionInGroup ?? true, ...(sessionWorkspaceOverride ? { workspaceOverride: sessionWorkspaceOverride } : {}) }); }
+    try {
+      if (channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+      await handleCoreMessage({ channel, bridge: agentBus?.bridge ?? bridge, runtime: agentBus?.runtime ?? messageRuntime, stateDir: options.stateDir, instanceName: options.botId, message, requireMentionInGroup: options.requireMentionInGroup ?? true, ...(sessionWorkspaceOverride ? { workspaceOverride: sessionWorkspaceOverride } : {}) });
+    }
     catch (error) {
       failure = error;
       if (!(error instanceof GatewaySessionBindingError)) throw error;
