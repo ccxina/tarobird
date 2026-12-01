@@ -996,7 +996,18 @@ export class HubDispatch {
           // before running. On a retry of an uncertain start (`retryingUncertain`), a 4xx (such as
           // 403 after temporary grant revocation) only rejects the second call and MUST NOT clear
           // the original uncertain identity or any persisted pause/cancel intent (#88).
-          const definiteRejection = rpcErr instanceof HubError && rpcErr.status >= 400 && rpcErr.status < 500;
+          // Only genuine peer-reported pre-execution 4xx errors prove the remote Host never started.
+          // Local post-transmission reply-integrity failures (e.g. bot_message_reply_signature_invalid)
+          // occur after the remote Host may already have accepted and started the turn and MUST stay
+          // uncertain so stop/status reconciliation runs over the verified channel (#88).
+          const uncertainClient4xx = rpcErr instanceof HubError
+            && (rpcErr.code === "bot_message_reply_signature_invalid"
+              || rpcErr.code === "network_peer_identity_mismatch"
+              || rpcErr.code === "bot_message_peer_rejected");
+          const definiteRejection = rpcErr instanceof HubError
+            && rpcErr.status >= 400
+            && rpcErr.status < 500
+            && !uncertainClient4xx;
           if (definiteRejection) {
             if (!prep.retryingUncertain) {
               // Initial remote call was definitively rejected before running: settle any stop

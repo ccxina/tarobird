@@ -1300,5 +1300,77 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     await hubA.dispatch.sweep();
     expect((await hubA.dispatch.show(owner, r8FirstStartTicket.id)).status).toBe("cancelled");
-  }, 40_000);
+
+    // --- 12. R9: Local reply-signature verification 403 (bot_message_reply_signature_invalid) after
+    //         Host C already accepted MUST NOT be treated as a definite pre-execution rejection:
+    //         an in-flight cancel MUST retain working/paused + marker so sweep stops Host C! ---
+    const r9SigTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r9_sig_create",
+      title: "Reply signature 403 after remote accept",
+      request: "Execute on C, cancel while in flight, then fail local reply signature check",
+      conversationId: home.id,
+    });
+    let r9HoldOnce = true;
+    let r9Entered!: () => void;
+    const r9EnteredPromise = new Promise<void>(r => { r9Entered = r; });
+    let r9Release!: () => void;
+    const r9Gate = new Promise<void>(r => { r9Release = r; });
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r9HoldOnce) {
+        r9HoldOnce = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        r9Entered();
+        await r9Gate;
+        // Simulate local post-transmission reply signature check failure (bot-message-transport.ts:86)
+        throw new HubError("bot_message_reply_signature_invalid", 403);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    const r9Dispatch = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r9_sig_go",
+      ticketId: r9SigTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await r9EnteredPromise;
+
+    const r9CancelledPending = await hubA.dispatch.action("owner", r9SigTicket.id, {
+      requestId: "req_r9_sig_cancel",
+      action: "cancel",
+    });
+    expect(r9CancelledPending.status).toBe("working");
+    expect(r9CancelledPending.paused).toBe(true);
+
+    r9Release();
+    await expect(r9Dispatch).rejects.toMatchObject({ code: "bot_message_reply_signature_invalid", status: 403 });
+
+    // MUST stay working/paused with durable cancel marker intact (NEVER premature cancelled!)
+    const r9AfterSigErr = await hubA.dispatch.show(owner, r9SigTicket.id);
+    expect(r9AfterSigErr.status).toBe("working");
+    expect(r9AfterSigErr.paused).toBe(true);
+    const r9Marker = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r9SigTicket.id}`],
+    );
+    expect(JSON.parse(r9Marker!.value).stopRequested).toBe("cancel");
+
+    // Sweep sends verified /dispatch/stop(cancel) to Host C and settles only after C confirms stop!
+    await hubA.dispatch.sweep();
+    const r9Remote = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, cancel while in flight, then fail local reply signature check"],
+    );
+    expect(r9Remote?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r9Remote!.input_message_id, r9Remote!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r9SigTicket.id)).status).toBe("cancelled");
+  }, 45_000);
 });
