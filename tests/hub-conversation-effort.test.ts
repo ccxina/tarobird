@@ -1076,4 +1076,138 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect((await hub.store.bots("owner")).find((b) => b.id === "bot_a")?.model).toBe("gpt-6-astra");
     expect((await hub.store.conversationForBot("bot_a", groupConv.id)).modelOverrides).toEqual({ bot_b: "gpt-6-astra" });
   });
+
+  it("retains pending global reconciliation markers across transient SQLite errors and holds Bot turns until global save settles/compensates (#343 R7)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r7-343-"));
+    const botDir = path.join(root, "bot-r7");
+    await mkdir(botDir, { recursive: true });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    const secret = randomBytes(16).toString("hex");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r7", "Bot R7", hashSecret(secret)],
+    );
+
+    const seenModelsAtTurn: string[] = [];
+    const gw = await attachGateway({
+      stateDir: botDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "bot_r7",
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async () => {
+          const cfg = JSON.parse(await readFile(configPath, "utf8")) as { model?: string };
+          seenModelsAtTurn.push(cfg.model ?? "");
+          return { text: `ok:${cfg.model}` };
+        },
+      },
+    });
+    const owner = await pairWs(hub, "owner_r7");
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      owner.close();
+      await gw.disconnect().catch(() => undefined);
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convA = await hub.store.createConversation("owner", ["bot_r7"], "Conv A R7", "r7-a");
+    const convNoOverride = await hub.store.createConversation("owner", ["bot_r7"], "Conv Plain R7", "r7-plain");
+
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${owner.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    // --- Part 1: Global save persists Astra on Gateway, ack pauses while a plain-chat turn is submitted,
+    //     then SQLite fails -> Hub compensates Gateway back to Sol BEFORE dispatching the queued turn! ---
+    const origCallBot = (hub as any).callBot.bind(hub);
+    const origUpdateClear = hub.store.updateBotAndClearConversationOverrides.bind(hub.store);
+    let pauseFirstModelSetAck = true;
+    let modelSetPersisted!: () => void;
+    const persistedPromise = new Promise<void>((r) => { modelSetPersisted = r; });
+    let releaseModelSetAck!: () => void;
+    const ackGate = new Promise<void>((r) => { releaseModelSetAck = r; });
+
+    (hub as any).callBot = async (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      const res = await origCallBot(id, method, params, timeoutMs);
+      if (id === "bot_r7" && method === "model.set" && pauseFirstModelSetAck) {
+        pauseFirstModelSetAck = false;
+        modelSetPersisted();
+        await ackGate;
+      }
+      return res;
+    };
+    let failDbOnce = true;
+    hub.store.updateBotAndClearConversationOverrides = async (...args) => {
+      if (failDbOnce) {
+        failDbOnce = false;
+        throw new Error("simulated_sqlite_busy");
+      }
+      return origUpdateClear(...args);
+    };
+
+    const failingGlobal = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r7", model: "gpt-6-astra", scope: "global" });
+    await persistedPromise;
+    // Gateway config.json temporarily has Astra right now while the ack is suspended:
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6-astra");
+
+    // Submit a user turn on convNoOverride DURING the pending global save!
+    await hub.store.sendMessage("owner", { conversationId: convNoOverride.id, clientMsgId: "r7_mid_turn", text: "Hello mid-save", attachments: [] });
+    const pendingTurnDispatch = (hub as any).dispatchPending("bot_r7");
+    await new Promise((r) => setTimeout(r, 60));
+    // Turn MUST still be held (NOT dispatched with uncommitted Astra)!
+    expect(seenModelsAtTurn).toEqual([]);
+
+    // Release ack -> SQLite fails -> HTTP 500 -> Gateway compensates back to Sol -> turn dispatches on Sol!
+    releaseModelSetAck();
+    const failingRes = await failingGlobal;
+    expect(failingRes.status).toBe(500);
+    await pendingTurnDispatch;
+    await vi.waitFor(() => {
+      expect(seenModelsAtTurn).toEqual(["gpt-6.1-sol"]);
+    }, { timeout: 5_000 });
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+
+    // Restore original hooks
+    (hub as any).callBot = origCallBot;
+    hub.store.updateBotAndClearConversationOverrides = origUpdateClear;
+
+    // --- Part 2: Pending reconciliation marker survives a transient SQLite failure and succeeds on retry ---
+    expect((await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r7", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    await hub.store.botStatus("bot_r7", { engine: "codex", model: "gpt-6-astra", effort: "medium" });
+    const markerKey = "pending-global-clear:bot_r7:model";
+    await hub.store.db.serial(() => hub.store.db.run(
+      "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [markerKey, JSON.stringify({ model: "gpt-6-astra", effort: "medium", priorModel: "gpt-6.1-sol" })],
+    ));
+
+    // Inject transient SQLite error on first reconciliation attempt -> marker MUST be preserved!
+    hub.store.updateBotAndClearConversationOverrides = async () => { throw new Error("transient_sqlite_io"); };
+    await (hub as any).reconcilePendingGlobalOverrides("bot_r7");
+    const keptMarker = await hub.store.db.serial(() => hub.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [markerKey]));
+    expect(keptMarker).toBeTruthy();
+    expect((await hub.store.conversation("owner", convA.id)).modelOverrides).toEqual({ bot_r7: "gpt-6-luna" });
+
+    // Clear fault and retry reconciliation -> Luna override cleared and marker retired!
+    hub.store.updateBotAndClearConversationOverrides = origUpdateClear;
+    await (hub as any).reconcilePendingGlobalOverrides("bot_r7");
+    const retiredMarker = await hub.store.db.serial(() => hub.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [markerKey]));
+    expect(retiredMarker).toBeUndefined();
+    expect((await hub.store.conversation("owner", convA.id)).modelOverrides).toBeUndefined();
+  });
 });

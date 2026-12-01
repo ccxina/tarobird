@@ -1585,10 +1585,22 @@ export class HubServer {
     const ids = botId ? [botId] : [...this.bots.keys()];
     return Promise.all(ids.map(id => this.dispatchBot(id))).then(() => undefined);
   }
+  /** Waits until any in-flight global model/effort commit or compensation on `botId`
+   * settles so new turns never observe uncommitted Gateway state (#343). */
+  private async waitForPendingBotSettings(botId: string): Promise<void> {
+    for (;;) {
+      const pending = this.effortOperations.get(botId);
+      if (!pending) return;
+      await pending.catch(() => undefined);
+      if (this.effortOperations.get(botId) === pending) return;
+    }
+  }
   private dispatchBot(id: string): Promise<void> {
     // One slow socket must not block other Bots. Each Bot still claims/sends in
     // order, and every accepted dispatch remains part of shutdown's task set.
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
+      await this.waitForPendingBotSettings(id);
+      await this.reconcilePendingGlobalOverrides(id).catch(() => undefined);
       if (this.stopping || this.hostDrainStatus().draining) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store);
@@ -1694,7 +1706,8 @@ export class HubServer {
     }
   }
   /** Reconciles any durable pending global model/effort clear marker left behind by an
-   * unreachable lost-ack RPC once Gateway reports its committed Bot status (#343). */
+   * unreachable lost-ack RPC once Gateway reports its committed Bot status (#343).
+   * Retains the marker on transient SQLite failures so subsequent retries succeed. */
   private async reconcilePendingGlobalOverrides(botId: string): Promise<void> {
     const bot = await this.store.db.serial(() =>
       this.store.db.get<{ engine: string; model: string; effort: string }>("SELECT engine,model,effort FROM bots WHERE id=? AND deleted_at IS NULL", [botId]),
@@ -1704,15 +1717,24 @@ export class HubServer {
       const key = `pending-global-clear:${botId}:${field}`;
       const row = await this.store.db.serial(() => this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [key]));
       if (!row) continue;
+      let marker: { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string };
       try {
-        const marker = JSON.parse(row.value) as { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string };
-        const committed = field === "model"
-          ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
-          : bot.effort === (marker.effort ?? "");
-        const unchanged = field === "model"
-          ? bot.model === (marker.priorModel ?? "")
-          : bot.effort === (marker.priorEffort ?? "");
-        if (committed) {
+        const parsed: unknown = JSON.parse(row.value);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_marker");
+        marker = parsed as typeof marker;
+      } catch {
+        // Unparseable/corrupt marker cannot be reconciled; retire it.
+        await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+        continue;
+      }
+      const committed = field === "model"
+        ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
+        : bot.effort === (marker.effort ?? "");
+      const unchanged = field === "model"
+        ? bot.model === (marker.priorModel ?? "")
+        : bot.effort === (marker.priorEffort ?? "");
+      if (committed) {
+        try {
           const supported = Array.isArray(marker.supportedEfforts) ? marker.supportedEfforts : undefined;
           const tx = await this.store.updateBotAndClearConversationOverrides(
             "owner",
@@ -1725,10 +1747,15 @@ export class HubServer {
           for (const changed of tx.cleared) {
             await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
           }
-        } else if (unchanged) {
-          await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
+        } catch {
+          // Transient SQLite failure: keep the durable marker intact so a later retry
+          // (next ping, reconnect, or turn dispatch) completes reconciliation cleanly.
         }
-      } catch {
+      } else if (unchanged) {
+        // Definite non-commit: Gateway still holds the prior committed value.
+        await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
+      } else {
+        // Gateway has moved to a newer unrelated value; retire the superseded marker.
         await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
       }
     }
@@ -1800,6 +1827,8 @@ export class HubServer {
               await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
               await this.broadcastBotStatus(botId);
               if (change.meta) this.scheduleDispatch(botId);
+            } else {
+              await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
             }
           }
           this.send(ws, { v: 1, type: "pong" }); return;
@@ -1810,7 +1839,7 @@ export class HubServer {
           if (frame.error) pending.reject(new HubError("bot_request_failed", 502)); else pending.resolve(frame.result ?? null); return;
         }
         if (frame.type === "instance.request") {
-          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.")) {
+          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.") || frame.method === "queue.take") {
             // Waiting for an App receipt must not block this Bot's other turns,
             // heartbeat/status or a user's stop acknowledgement.
             const owner = botId;
@@ -1940,6 +1969,8 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
+      await this.waitForPendingBotSettings(botId);
+      await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
       const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
@@ -3415,10 +3446,10 @@ export class HubServer {
                 if (!probe?.ok) {
                   // Gateway unreachable after uncertain ack: record durable pending clear so
                   // the next botStatus sync reconciles SQLite if Gateway did persist the change.
-                  await this.store.db.run(
+                  await this.store.db.serial(() => this.store.db.run(
                     "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [`pending-global-clear:${botId}:model`, JSON.stringify({ model: input.model, effort: nextBotEffort, supportedEfforts: nextSupported, priorModel: settings.model })],
-                  ).catch(() => undefined);
+                  )).catch(() => undefined);
                 }
                 throw err;
               }
@@ -3574,10 +3605,10 @@ export class HubServer {
                 setRes = probe;
               } else {
                 if (!probe?.ok) {
-                  await this.store.db.run(
+                  await this.store.db.serial(() => this.store.db.run(
                     "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [`pending-global-clear:${botId}:effort`, JSON.stringify({ effort: input.effort, priorEffort: settings.effort })],
-                  ).catch(() => undefined);
+                  )).catch(() => undefined);
                 }
                 throw err;
               }
