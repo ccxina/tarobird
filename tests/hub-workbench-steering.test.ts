@@ -265,5 +265,108 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
     const replay = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: patchReq });
     expect(replay.error).toBeUndefined();
     expect(replay.result).toMatchObject({ status: 'applied', saved: true, revision: 3 });
+
+    // Target-less saved command replay: submit target-less patch on A -> start in-flight steer to B ->
+    // replay during in-flight returns saved receipt (not workbench_input_pending) -> accept B ->
+    // replay after B returns saved receipt (not request_id_conflict), while a changed payload still conflicts
+    // and a genuinely new target-less request routes to B.
+    const targetlessReq = { requestId: 'patch-targetless-1', operation: 'whiteboard.patch', expectedRevision: 3, payload: { ops: [{ op: 'add', id: 'el2', type: 'text', text: 'B-targetless' }] } };
+    const tlFirst = botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: targetlessReq });
+    const tlCmd = await desktop.peer.next('workbench.command', frame => frame.request?.requestId === 'patch-targetless-1');
+    expect(tlCmd.target).toEqual(boardB.target);
+    expect((await fetch(`${hub.url}/api/workbench/admit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${desktop.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dispatchId: tlCmd.dispatchId }),
+    })).status).toBe(200);
+    desktop.peer.send({ type: 'workbench.receipt', dispatchId: tlCmd.dispatchId, receipt: { requestId: 'patch-targetless-1', target: tlCmd.target, status: 'applied', saved: true, revision: 4 } });
+    expect((await tlFirst).result).toMatchObject({ status: 'applied', saved: true, revision: 4 });
+
+    // Hold a steer back to board A in flight.
+    const backSteer = steer({ requestId: 'steer-back-a', workbench: boardA });
+    const backCall = await worker.next('instance.call', frame => frame.method === 'steer' && frame.params.requestId === 'steer-back-a');
+    // Re-reading already-saved target-less requestId while steer is in flight returns its saved receipt.
+    const replayDuringFlight = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: targetlessReq });
+    expect(replayDuringFlight.error).toBeUndefined();
+    expect(replayDuringFlight.result).toMatchObject({ status: 'applied', saved: true, revision: 4 });
+    // A brand-new target-less requestId while steer is in flight still fails closed.
+    const freshDuringFlight = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: { requestId: 'fresh-during-flight', operation: 'whiteboard.read' } });
+    expect(freshDuringFlight.error).toBe('workbench_input_pending');
+    // Accept steer back to board A.
+    worker.send({ type: 'instance.result', id: backCall.id, result: { outcome: 'accepted', sourceMessageId: turnMessageId } });
+    expect((await backSteer).status).toBe(200);
+    // Re-reading original target-less requestId after switching to A returns saved receipt without request_id_conflict.
+    const replayAfterSwitch = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: targetlessReq });
+    expect(replayAfterSwitch.error).toBeUndefined();
+    expect(replayAfterSwitch.result).toMatchObject({ status: 'applied', saved: true, revision: 4 });
+    // Reusing the same requestId with modified payload still throws request_id_conflict.
+    const conflicted = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: { ...targetlessReq, expectedRevision: 99 } });
+    expect(conflicted.error).toBe('request_id_conflict');
+  });
+
+  it('Gateway app_capability reads updated steered board context via workbench.context and fails closed while pending', async () => {
+    const { GatewayChannel } = await import('../src/gateway/channel.js');
+    const { createAppPlatformTools } = await import('../src/gateway/app-tools.js');
+    const { STEERING_WORKBENCH_CAPABILITY } = await import('../src/client-protocol/steering.js');
+    const { WORKBENCH_CAPABILITY } = await import('../src/client-protocol/workbench.js');
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'gateway-wb-cap-'));
+    try {
+      let liveContext: unknown = { target: { deviceId: 'dev1', windowId: 'win1' }, openTarget: { deviceId: 'dev1', windowId: 'win1' } };
+      let pending = false;
+      const transport: any = {
+        options: { stateDir: dir },
+        capabilities: [WORKBENCH_CAPABILITY, STEERING_WORKBENCH_CAPABILITY],
+        onMessage: null,
+        onCall: null,
+        connect: async () => undefined,
+        request: async () => null,
+        requestLive: async (method: string) => {
+          if (method === 'workbench.context') {
+            if (pending) throw new Error('workbench_input_pending');
+            return liveContext;
+          }
+          return null;
+        },
+        ack: async () => undefined,
+        reconnectAfterDeliveryFailure: () => undefined,
+      };
+      const channel = new GatewayChannel(transport);
+      const boardB = { target: { deviceId: 'dev1', windowId: 'win1', tabId: 'board-b' }, kind: 'whiteboard', title: '白板 B', revision: 2 };
+      let initialText = '';
+      let pendingText = '';
+      let updatedText = '';
+      channel.on('message', async () => {
+        const abortSignal = new AbortController().signal;
+        const tools = createAppPlatformTools({
+          channel,
+          stateDir: dir,
+          conversationId: 'conv1',
+          receipts: { run: async (_k, fn) => fn() },
+          signal: abortSignal,
+        });
+        initialText = (await tools.call({ name: 'app_capability', arguments: { topic: 'browser' }, sessionId: 's1', callId: 'c1', abortSignal })).text;
+        pending = true;
+        pendingText = (await tools.call({ name: 'app_capability', arguments: { topic: 'browser' }, sessionId: 's1', callId: 'c2', abortSignal })).text;
+        pending = false;
+        liveContext = boardB;
+        updatedText = (await tools.call({ name: 'app_capability', arguments: { topic: 'browser' }, sessionId: 's1', callId: 'c3', abortSignal })).text;
+      });
+      await transport.onMessage(
+        { id: 'msg1', conversationId: 'conv1', authorType: 'user', authorId: 'owner', blocks: [{ type: 'text', text: 'start' }], createdAt: Date.now(), status: 'complete' },
+        { id: 'conv1', type: 'direct', title: 'Chat', ownerId: 'owner', botIds: ['alpha'], createdAt: Date.now(), archived: false },
+        undefined,
+        undefined,
+        liveContext,
+      );
+      await until(() => updatedText || undefined);
+      expect(initialText).toContain('"openTarget":{"deviceId":"dev1","windowId":"win1"}');
+      expect(initialText).not.toContain('board-b');
+      expect(pendingText).toContain('"workbenchContextPending":true');
+      expect(pendingText).toContain('"operationsAllowed":false');
+      expect(updatedText).toContain('"tabId":"board-b"');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
