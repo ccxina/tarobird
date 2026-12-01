@@ -1350,7 +1350,7 @@ export class HubDispatch {
       const current = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
       if (auth.conversationId && current.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
       if (current.status === "cancelled" || current.status === "done" && input.status !== "done") throw new HubError("ticket_closed", 409);
-      const uncertain = await this.readUncertainRemoteStart(current.id);
+      const uncertain = (await this.readUncertainRemoteStart(current.id)) ?? this.startInFlightMeta.get(current.id);
       let next: DispatchTicket = { ...current, ...(input.note !== undefined ? { note: input.note || undefined } : {}), updatedAt: Date.now() };
       if (input.status) {
         if ((current.status === "working" || uncertain) && input.status !== "cancelled") throw new HubError("ticket_working", 409);
@@ -1714,9 +1714,13 @@ export class HubDispatch {
       }
 
       // No stop requested yet: read-only status probe by remoteRequestId to recover accepted attempt.
+      // Never clear the uncertain-start marker on a read-only 404 ticket_not_found: an earlier
+      // in-flight /dispatch/run that timed out on the source may still be delayed in transit or
+      // peer middleware before remote handler registration. Only an explicit attempt recovery,
+      // a confirmed same-requestId retry, or a confirmed /dispatch/stop (which persists a durable
+      // stop tombstone on the remote Host before returning 404 ticket_not_found) may clear it (#88).
       if (!peer) return;
       let statusResp: z.infer<typeof remoteDispatchStatusResponseSchema> | undefined;
-      let notFound = false;
       try {
         statusResp = remoteDispatchStatusResponseSchema.parse(await this.remote.callPeer(
           peer,
@@ -1725,18 +1729,7 @@ export class HubDispatch {
           { remoteRequestId: snap.uncertain.remoteRequestId },
           derivedRequestId(`st_req_${snap.uncertain.remoteRequestId}_`, `${Date.now()}`),
         ));
-      } catch (error) {
-        if (error instanceof HubError && error.status === 404 && error.code === "ticket_not_found") notFound = true;
-        else return;
-      }
-      if (notFound) {
-        if (!this.startInFlight.has(ticketId)) {
-          await this.db.serial(async () => {
-            const latest = await this.readUncertainRemoteStart(ticketId);
-            if (latest && !latest.stopRequested) await this.clearUncertainRemoteStart(ticketId);
-          });
-          this.options.changed?.(snap.current.dispatcherBotId);
-        }
+      } catch {
         return;
       }
       if (!statusResp) return;
@@ -1949,7 +1942,7 @@ export class HubDispatch {
           return current;
         }
         if (current.status === "cancelled" || current.status === "done") throw new HubError("ticket_closed", 409);
-        const uncertain = await this.readUncertainRemoteStart(current.id);
+        const uncertain = (await this.readUncertainRemoteStart(current.id)) ?? this.startInFlightMeta.get(current.id);
         let next: DispatchTicket;
         switch (input.action) {
           case "pause":

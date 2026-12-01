@@ -1565,6 +1565,72 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     expect(r10GhostChats).toHaveLength(0);
 
+    // --- 15. R11: Read-only /dispatch/status 404 ticket_not_found while an earlier /dispatch/run is
+    //         still delayed BEFORE Host C's dispatch handler MUST NOT clear uncertain-start:
+    //         owner cancel afterward MUST still send /dispatch/stop so Host C persists the stop
+    //         tombstone and rejects the late /dispatch/run with 409 ticket_cancelled (#88). ---
+    const r11DelayedTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r11_delayed_create",
+      title: "Delayed before remote handler",
+      request: "Delay run before C handler, read-only status 404, cancel, then deliver late run",
+      conversationId: home.id,
+    });
+    let r11LateRunArgs: Parameters<typeof origCallPeer> | undefined;
+    let r11Status404Seen = false;
+    let r11DelayOnce = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r11DelayOnce) {
+        r11DelayOnce = false;
+        // Hold the exact request before it ever reaches Host C's handler; source times out.
+        r11LateRunArgs = [host, sourceBot, routePath, data, requestId];
+        throw new HubError("bot_message_transport_timeout", 504);
+      }
+      if (routePath === "/api/bot-messages/dispatch/status") {
+        try {
+          return await origCallPeer(host, sourceBot, routePath, data, requestId);
+        } catch (err) {
+          if (err instanceof HubError && err.status === 404 && err.code === "ticket_not_found") {
+            r11Status404Seen = true;
+          }
+          throw err;
+        }
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r11_delayed_go",
+      ticketId: r11DelayedTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "bot_message_transport_timeout", status: 504 });
+
+    // Read-only sweep gets genuine 404 ticket_not_found from Host C -> MUST NOT clear uncertain-start!
+    await hubA.dispatch.sweep();
+    expect(r11Status404Seen).toBe(true);
+    const r11MarkerAfterReadOnly404 = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r11DelayedTicket.id}`],
+    );
+    expect(r11MarkerAfterReadOnly404).toBeTruthy();
+
+    // Owner cancels afterward -> MUST still send /dispatch/stop to Host C (writing durable tombstone) and settle cancelled!
+    await hubA.dispatch.action("owner", r11DelayedTicket.id, {
+      requestId: "req_r11_delayed_cancel",
+      action: "cancel",
+    });
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r11DelayedTicket.id)).status).toBe("cancelled");
+
+    // Late arrival of the original /dispatch/run on Host C MUST reject with 409 ticket_cancelled and create ZERO ticket/chat!
+    await expect(origCallPeer(...r11LateRunArgs!)).rejects.toMatchObject({ code: "ticket_cancelled", status: 409 });
+    expect(await hubC.store.db.all(
+      "SELECT id FROM remote_dispatch_tickets WHERE request=?",
+      ["Delay run before C handler, read-only status 404, cancel, then deliver late run"],
+    )).toHaveLength(0);
+    expect(await hubC.store.db.all(
+      "SELECT id FROM conversations WHERE title='Delayed before remote handler'",
+    )).toHaveLength(0);
+
     // Restore workers & callPeer cleanly
     (hubC.dispatch as { workers: unknown }).workers = origWorkersC;
     hubA.dispatch.remote!.callPeer = origCallPeer;
