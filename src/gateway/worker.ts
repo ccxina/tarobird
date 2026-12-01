@@ -26,6 +26,7 @@ import { gatewayActiveWorkCount, gatewayDrainBlockers } from "./activity.js";
 import { createIdleWatch } from "./idle-watch.js";
 import { migrateManagedLegacyAntigravityRuntime } from "./antigravity-runtime-migration.js";
 import { settleProcessTreeKills } from "../codex/process-tree.js";
+import { inspectEngineCli } from "../runtime/engine-cli-fingerprint.js";
 
 export async function createGatewayBridge(env: EnvSource) {
  const { config, bridge } = await createBridgeDependencies(env, { transport: "gateway", startupInstructions: appAgentInstructions });
@@ -60,7 +61,8 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
       draining = false; drainId = undefined; drainCommitted = false; restarting = restartRequested;
       idleWatch.want(restartRequested);
       restartReceipts++;
-      void Promise.resolve(scheduler?.resumeAdmission()).then(() => true, error => { console.error(error instanceof Error ? error.message : "cron_resume_failed"); return false; }).then(ok => {
+      const resume = restartRequested ? Promise.resolve(true) : Promise.resolve(scheduler?.resumeAdmission()).then(() => { channel?.resumeQueueAdmission?.(); return true; }, error => { console.error(error instanceof Error ? error.message : "cron_resume_failed"); return false; });
+      void resume.then(ok => {
         if (cancel.data.requestId && process.send) {
           try { process.send({ type: "drain.cancelled", requestId: cancel.data.requestId, pid: process.pid, ok }, () => { restartReceipts--; }); }
           catch { restartReceipts--; }
@@ -74,8 +76,10 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
     if (commit.success) { if (draining && commit.data.drainId === drainId) drainCommitted = true; return; }
     const request = restartRequestSchema.safeParse(value); if (!request.success) return;
     restarting = true;
-    if (request.data.type === "drain.whenIdle") { draining = true; drainId = request.data.requestId; drainCommitted = false; scheduler?.pauseAdmission(); }
+    if (request.data.type === "drain.whenIdle") { draining = true; drainId = request.data.requestId; drainCommitted = false; }
     else restartRequested = true;
+    scheduler?.pauseAdmission();
+    channel?.pauseQueueAdmission?.();
     idleWatch.want(true);
     if (request.data.requestId && process.send) {
       restartReceipts++;
@@ -114,15 +118,23 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           });
         }
         if (stopRequested) break startup;
+        const startupConfig = await loadInstanceConfig(stateDir);
+        // Snapshot the concrete CLI installation immediately before adapter creation
+        // and report it to the supervising Hub so startup races never miss an update.
+        const cliSnapshot = inspectEngineCli(startupConfig.engine, process.env);
+        if (process.send) {
+          try { process.send({ type: "worker.cli", pid: process.pid, ...cliSnapshot }); }
+          catch { /* parent supervisor already stopped or standalone run */ }
+        }
         const { bridge } = await createGatewayBridge(process.env);
         workerBridge = bridge;
         const config = await loadInstanceConfig(stateDir), runtime = createCoreServiceRuntime({ transcribeMedia: createDefaultTranscribeVoice({ stateDir, ...(process.env.ASR_MAX_AUDIO_SECONDS ? { maxAudioSeconds: Number(process.env.ASR_MAX_AUDIO_SECONDS) } : {}) }) });
         // Gateway warnings are static codes, never transport payloads or secrets.
-        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
+        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
         if (stopRequested) break startup;
         const store = new CronStore(stateDir, { defaultTimezone: config.timezone });
         scheduler = new CronScheduler({ store, stateDir, instanceName: botId, executorManagesAdmission: true, executor: (job, signal, lifecycle) => channel!.runCron!(job, signal, lifecycle), onJobFailure: async (job, detail) => { await channel!.inConversation(job.larkChatId ?? "", () => sendCoreCronFailureNotification(channel!, job, detail)); } });
-        if (draining) scheduler.pauseAdmission();
+        if (draining || restartRequested) { scheduler.pauseAdmission(); channel.pauseQueueAdmission?.(); }
         await scheduler.start(); runtime.cronRuntime = { store, scheduler };
         if (stopRequested) break startup;
         bus = await startGatewayBus(stateDir, botId, bridge);

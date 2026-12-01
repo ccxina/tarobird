@@ -817,7 +817,7 @@ export class HubServer {
       }, 30_000); retryListeners.unref(); hub.disposers.push(() => clearInterval(retryListeners));
       if (options.managedBots) {
         const running = hub;
-        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
+        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings, onRestartAdmissionResumed: id => running.scheduleDispatch(id) }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
         hub.dispatch.workers = hub.botManager;
         await hub.botManager.restore();
       }
@@ -1589,10 +1589,10 @@ export class HubServer {
     // One slow socket must not block other Bots. Each Bot still claims/sends in
     // order, and every accepted dispatch remains part of shutdown's task set.
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
-      if (this.stopping || this.hostDrainStatus().draining) return;
+      if (this.stopping || this.hostDrainStatus().draining || this.botManager?.isRestartPending(id)) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store);
-      const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(id) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
+      const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(id) && this.bots.get(id) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       let messages: Message[];
       const pull = connection.queuePull && connection.queueCapable ? { ready: new Set<string>() } : undefined;
       // An older worker fails each Agent Bus input in the claim transaction
@@ -1900,7 +1900,7 @@ export class HubServer {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
-      const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
+      const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(botId) && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       const queue = new HubPromptQueue(this.store);
       for (;;) {
         const message = await queue.take(botId, conversationId, active, connection.botMessages);

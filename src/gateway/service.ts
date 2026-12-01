@@ -60,7 +60,7 @@ import { boundedReportText, groupDiscussionInstructions, groupDiscussionReferenc
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
-export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number }
+export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean }
 /** A surface adapter, not another engine/runtime. All maps, the queue, session
  * store, usage ledger, cron runtime and native session lock stay shared. */
 const SWARM_PROBE_NEGATIVE_TTL_MS = 60_000;
@@ -106,10 +106,20 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   const quotaEngine = quotaEngineSchema.safeParse(options.engine);
   const channel = new GatewayChannel(new GatewayTransport({ ...options, engineQuotaAccountMatch: quotaEngine.success }));
   let disconnecting = false;
+  let queueAdmissionPaused = false;
+  const admissionPaused = () => queueAdmissionPaused || options.isQueueAdmissionPaused?.() === true;
   const blockedPulls = new Map<string, ReturnType<typeof setTimeout>>();
   const activePulls = new Set<Promise<void>>();
   let sideSessions: ReturnType<typeof gatewaySideSessions> | undefined;
   const activeWorkCount = () => Math.max(gatewayActiveWorkCount(options.runtime), options.getActiveWorkCount?.() ?? 0) + (sideSessions?.activeCount() ?? 0);
+  channel.pauseQueueAdmission = () => {
+    queueAdmissionPaused = true;
+    for (const timer of blockedPulls.values()) clearTimeout(timer);
+    blockedPulls.clear();
+  };
+  channel.resumeQueueAdmission = () => {
+    queueAdmissionPaused = false;
+  };
   channel.beforeDisconnect = async () => {
     disconnecting = true; for (const timer of blockedPulls.values()) clearTimeout(timer); blockedPulls.clear();
     options.runtime.chatQueue.abortPauses(key => typeof key === "string" && key.startsWith("lark:gw_"));
@@ -126,14 +136,14 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   const runtime = Object.assign(Object.create(options.runtime) as CoreServiceRuntime, { queuePolicy: { ...options.runtime.queuePolicy, preempt: false }, appInfo: undefined, commentClient: undefined, meetingSupport: undefined, detectLarkCli: async () => ({ available: false, error: "Gateway uses native operations" }), createChat: unavailable, createDocument: unavailable });
   const pulls = new Map<string, { dirty: boolean }>();
   channel.transport.onQueue = conversationId => {
-    if (disconnecting) return;
+    if (disconnecting || admissionPaused()) return;
     clearTimeout(blockedPulls.get(conversationId)); blockedPulls.delete(conversationId);
     const existing = pulls.get(conversationId);
     if (existing) { existing.dirty = true; return; }
     const pull = { dirty: false }; pulls.set(conversationId, pull);
     let again = false, blocked = false;
     const execute = async () => {
-      if (disconnecting) return;
+      if (disconnecting || admissionPaused()) return;
       const work = (async () => {
         channel.transport.throwIfStopped();
         const conversationKey = buildCoreConversationKey(conversationId);
@@ -143,7 +153,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         // A newly selected session must reach normal binding preparation instead
         // of waiting indefinitely on the superseded session's fence.
         blocked = inputBlocked && await channel.canSteerConversation?.(conversationId) !== false;
-        if (!blocked && !disconnecting) again = await channel.takeQueued(conversationId);
+        if (!blocked && !disconnecting && !admissionPaused()) again = await channel.takeQueued(conversationId);
       })();
       activePulls.add(work);
       try { await work; } finally { activePulls.delete(work); }
@@ -155,7 +165,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       .catch(() => { again = false; pull.dirty = false; channel.transport.reconnectAfterDeliveryFailure(); })
       .finally(() => {
         pulls.delete(conversationId);
-        if (disconnecting) return;
+        if (disconnecting || admissionPaused()) return;
         if (blocked) {
           const timer = setTimeout(() => { blockedPulls.delete(conversationId); channel.transport.onQueue?.(conversationId); }, 2000);
           timer.unref(); blockedPulls.set(conversationId, timer);

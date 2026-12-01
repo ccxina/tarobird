@@ -88,6 +88,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   beforeDisconnect?: () => void | Promise<void>;
   /** Drain service-owned work after pending transport requests are cancelled. */
   afterDisconnect?: () => void | Promise<void>;
+  /** Stops pulling new queued prompts while waiting for an idle restart or drain. */
+  pauseQueueAdmission?: () => void;
+  /** Resumes pulling queued prompts if a drain is cancelled with no restart pending. */
+  resumeQueueAdmission?: () => void;
   /** A successful durable receipt can outlive its final run-card publication. */
   onRecoveredDelivery?: () => Promise<void>;
   isBusy(): boolean { return this.processing.size > 0 || this.tasks.size > 0 || this.updates.size > 0 || this.runWriter.isBusy() || this.scopedRunWriter.isBusy() || this.transport.isBusy(); }

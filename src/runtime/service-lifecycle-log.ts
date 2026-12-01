@@ -11,6 +11,7 @@ export interface ServiceLifecycleEvent {
     | "service.started"
     | "service.stopped"
     | "service.startup_maintenance"
+    | "service.cli_update_restart"
     | "service.shutdown_cleanup"
     | "service.fatal"
     | "process.signal"

@@ -12,9 +12,14 @@ import { isRunActive, runSummarySchema } from "../client-protocol/run.js";
 import { antigravityEffortChoices, preferredAntigravityModel, type AntigravityModel } from "../codex/antigravity-models.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fork, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { hostEngineSchema } from "../client-protocol/engine-settings.js";
+import { parseCoreEnvFile } from "../core/env-parser.js";
+import { inspectEngineCli } from "../runtime/engine-cli-fingerprint.js";
+import { EngineCliWatcher } from "../runtime/engine-cli-watcher.js";
 import { RedactedLogTail } from "../runtime/redacted-log-tail.js";
 import { idSchema } from "../client-protocol/index.js";
 import { createBotSchema, type CreateBotInput, type BotCatalog } from "../client-protocol/bots.js";
@@ -34,19 +39,49 @@ import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 import { DEFAULT_UNCLEAN_BOOT_WINDOW_MS } from "../runtime/restart-loop-guard.js";
 import { appendServiceLifecycleEventSync } from "../runtime/service-lifecycle-log.js";
 import { GatewayReceipts } from "../gateway/receipts.js";
-import { drainCancelledSchema, drainStatusReceiptSchema, restartQueuedSchema, type DrainBlocker } from "../gateway/control.js";
+import { drainCancelledSchema, drainStatusReceiptSchema, restartQueuedSchema, workerCliBindingSchema, type DrainBlocker } from "../gateway/control.js";
 
 export { createBotSchema, type CreateBotInput, type BotCatalog } from "../client-protocol/bots.js";
 type Managed = { bot_id: string; owner_id: string; request_id: string; specification_json: string };
 type CatalogEngine = BotCatalog["engines"][number];
 /** Internal only: whether the list came from an earlier answer still being replaced. */
 type EngineRead = CatalogEngine & { stale?: true; readAt: number };
-export interface BotManagerOptions { entrypoint: string; env?: NodeJS.ProcessEnv; engineSettings?: HubEngineSettings }
+export interface BotManagerOptions {
+  entrypoint: string;
+  env?: NodeJS.ProcessEnv;
+  engineSettings?: HubEngineSettings;
+  /** Called if a pending idle restart fails to confirm so the Hub resumes withheld dispatch. */
+  onRestartAdmissionResumed?: (botId: string) => void;
+  cliWatch?: {
+    enabled?: boolean;
+    pollIntervalMs?: number;
+    settleMs?: number;
+  };
+}
 const restartResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), result: z.object({ text: z.string() }) }),
   z.object({ ok: z.literal(false), error: z.enum(["hub_stopping", "bot_worker_stopping", "restart_send_failed", "restart_confirmation_unavailable", "operation_failed", "operation_interrupted", "engine_settings_unavailable"]) }),
 ]);
 type RestartResult = z.infer<typeof restartResultSchema>;
+function readBotEngineAndEnvSync(stateDir: string, hostEnv: NodeJS.ProcessEnv): { engine: InstanceEngine; env: NodeJS.ProcessEnv } {
+  let engine: InstanceEngine = "codex";
+  try {
+    const raw = JSON.parse(readFileSync(path.join(stateDir, "config.json"), "utf8")) as { engine?: unknown };
+    const parsed = hostEngineSchema.safeParse(raw?.engine);
+    if (parsed.success) engine = parsed.data;
+  } catch { /* fallback to codex */ }
+  const env: NodeJS.ProcessEnv = { ...hostEnv };
+  // Mirror loadGatewayEnvironment() precedence for per-Bot executable overrides.
+  for (const filename of ["bot.env", "lark.env"]) {
+    try {
+      const parsed = parseCoreEnvFile(readFileSync(path.join(stateDir, filename), "utf8"));
+      for (const key of ["DSH_EXECUTABLE", "KIMI_EXECUTABLE"] as const) {
+        if (env[key] === undefined && parsed[key] !== undefined) env[key] = parsed[key];
+      }
+    } catch { /* optional per-bot env file */ }
+  }
+  return { engine, env };
+}
 /** Each Bot owns a normal TaroCub config, workspace, session store and process.
  * Only newly created instances under this Hub's directory are managed here. */
 export class BotManager {
@@ -66,8 +101,10 @@ export class BotManager {
   private logs = new Map<string, RedactedLogTail>();
   private restartReceipts = new Map<string, GatewayReceipts>();
   private restartPending = new Map<string, Promise<RestartResult>>();
+  private restartAdmissionPaused = new WeakSet<ChildProcess>();
   private restartQueued = new WeakSet<ChildProcess>();
   private restartTasks = new Set<Promise<RestartResult>>();
+  private readonly cliWatcher: EngineCliWatcher;
   /** Bots whose last launch was refused because the engine path settings were unreadable. */
   private settingsBlocked = new Set<string>();
   /** Engine model lists shared by every catalog reader of this Hub. */
@@ -76,6 +113,11 @@ export class BotManager {
   private get catalogs(): ModelCatalogCache { return this.catalogCache ??= new ModelCatalogCache({ deepseekCatalogHome: deepseekCatalogHome(this.directory) }); }
   constructor(readonly store: HubStore, readonly directory: string, readonly options: BotManagerOptions, readonly instanceUrl: () => string, readonly changed: (id: string) => Promise<void>, readonly warn?: (line: string) => void) {
     this.engineSettings = options.engineSettings ?? new HubEngineSettings(directory, () => options.env ?? process.env);
+    this.cliWatcher = new EngineCliWatcher({
+      ...options.cliWatch,
+      isPaused: () => this.stopping || this.draining,
+      onUpdateDetected: ({ botId, child, engine }) => this.requestCliUpdateRestart(botId, child, engine),
+    });
   }
   private get baseEnv(): NodeJS.ProcessEnv { return this.options.env ?? process.env; }
   private get env(): NodeJS.ProcessEnv {
@@ -406,14 +448,36 @@ export class BotManager {
       return;
     }
     const stateDir = path.join(this.directory, "bots", botId);
+    const { engine: botEngine, env: botLaunchEnv } = readBotEngineAndEnvSync(stateDir, env);
+    const launchSnapshot = inspectEngineCli(botEngine, botLaunchEnv);
     const child = fork(this.options.entrypoint, ["gateway", "run", "--state-dir", stateDir, "--bot-id", botId, "--hub-url", this.instanceUrl().replace(/^http/, "ws") + "/instance"], { env: { ...env, TAROBOT_CLI_ENTRYPOINT: this.options.entrypoint, TAROBOT_NODE_EXECUTABLE: process.execPath, TAROBOT_HOST_DIR: this.directory, TAROBOT_INSTANCE: botId, TAROBOT_STATE_DIR: stateDir }, execArgv: [], ...{ windowsHide: true }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
     this.children.set(botId, child);
+    this.cliWatcher.track(botId, child, botEngine, botLaunchEnv, launchSnapshot);
+    const onWorkerCli = (value: unknown) => {
+      const binding = workerCliBindingSchema.safeParse(value);
+      if (binding.success && binding.data.pid === child.pid) {
+        this.cliWatcher.updateBaseline(botId, child, {
+          engine: binding.data.engine,
+          command: binding.data.command,
+          ...(binding.data.resolvedPath ? { resolvedPath: binding.data.resolvedPath } : {}),
+          ...(binding.data.realPath ? { realPath: binding.data.realPath } : {}),
+          installationId: binding.data.installationId,
+          fingerprint: binding.data.fingerprint,
+          watchDirs: binding.data.watchDirs,
+        });
+      }
+    };
+    child.on("message", onWorkerCli);
     const log = new RedactedLogTail(this.logs.get(botId)?.text()); this.logs.set(botId, log);
     child.stderr?.on("data", (chunk: Buffer) => log.write(chunk));
     child.stderr?.once("close", () => log.end());
     let finished = false;
     const exit = (code: number | null) => {
-      if (finished) return; finished = true; this.children.delete(botId);
+      if (finished) return; finished = true;
+      child.off("message", onWorkerCli);
+      this.cliWatcher.untrack(botId, child);
+      this.restartAdmissionPaused.delete(child);
+      this.children.delete(botId);
       if (this.stopping || this.draining || this.deleted.has(botId)) return;
       const now = Date.now();
       const failures = code === 75 ? [] : [...(this.failures.get(botId) ?? []).filter((at) => at >= now - DEFAULT_UNCLEAN_BOOT_WINDOW_MS && at <= now), now];
@@ -446,6 +510,46 @@ export class BotManager {
     const status = child?.pid ? `PID: ${child.pid}${child.connected ? "" : "\n进程通信已断开，正在等待退出。"}` : this.timers.has(botId) ? (this.failures.get(botId)?.length ?? 0) > 3 ? "近期连续异常退出，正在慢速重试（间隔 1–5 分钟）。也可查看日志后点击空闲后重启。" : "正在等待自动重启。" : "进程尚未运行，可点击空闲后重启。";
     return { text: [`TaroBird Hub 管理的独立 Bot`, status, this.logs.get(botId)?.text() ?? ""].filter(Boolean).join("\n") };
   }
+  /** True while this Bot's active worker is waiting to restart when idle, so the
+   * Hub holds new queued deliveries for the replacement process instead of dispatching
+   * them onto the retiring CLI process. */
+  isRestartPending(botId: string): boolean {
+    const child = this.children.get(botId);
+    return !!child && (this.restartAdmissionPaused.has(child) || this.restartQueued.has(child));
+  }
+  /** Triggers an immediate check of tracked engine CLI installations. */
+  checkCliUpdates(): void {
+    this.cliWatcher.checkNow();
+  }
+  private async requestCliUpdateRestart(botId: string, child: ChildProcess, engine: InstanceEngine): Promise<boolean> {
+    if (this.stopping || this.draining || this.deleted.has(botId) || this.children.get(botId) !== child) return false;
+    if (this.restartQueued.has(child)) return true;
+    let task = this.restartPending.get(botId);
+    if (!task) {
+      task = this.performRestart(botId, false, child);
+      this.restartPending.set(botId, task);
+      void task.finally(() => { if (this.restartPending.get(botId) === task) this.restartPending.delete(botId); }).catch(() => undefined);
+    }
+    this.restartTasks.add(task);
+    void task.finally(() => this.restartTasks.delete(task)).catch(() => undefined);
+    try {
+      const result = await task;
+      if (!result.ok) return false;
+      if (engine === "antigravity") this.agyAcp = undefined;
+      // Executable paths are private host diagnostics, never audit payloads.
+      void this.store.audit("bot.cli_update_restart_scheduled", null, { botId, engine }).catch(() => undefined);
+      appendServiceLifecycleEventSync(path.join(this.directory, "bots", botId), {
+        type: "service.cli_update_restart",
+        instanceName: botId,
+        outcome: "success",
+        detail: `Scheduled idle restart after ${engine} CLI installation changed.`,
+        metadata: { engine, pid: child.pid },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   restart(botId: string, receiptId = `restart_${randomUUID()}`, authorize?: () => Promise<void>): Promise<RestartResult> {
     if (this.stopping || this.draining) return Promise.resolve({ ok: false, error: "hub_stopping" });
     const task = this.restartOnce(botId, receiptId, authorize); this.restartTasks.add(task);
@@ -467,17 +571,29 @@ export class BotManager {
     }, 0, authorize);
     return restartResultSchema.parse(receipt.ok ? receipt.result : receipt);
   }
-  private async performRestart(botId: string, drain: false | string = false): Promise<RestartResult> {
+  private async performRestart(botId: string, drain: false | string = false, expectedChild?: ChildProcess): Promise<RestartResult> {
     if (this.deleted.has(botId) || !await this.owns(botId)) throw new HubError("bot_deleted", 410);
     if (this.stopping) return { ok: false, error: "hub_stopping" };
     const child = this.children.get(botId);
+    if (expectedChild && child !== expectedChild) return { ok: false, error: "bot_worker_stopping" };
     if (child) {
       if (!drain && this.restartQueued.has(child)) return { ok: true, result: { text: "已安排空闲后重启" } };
       if (!child.connected) return { ok: false, error: "bot_worker_stopping" };
       const requestId = drain || `ipc_${randomUUID()}`;
+      if (!drain) this.restartAdmissionPaused.add(child);
       return new Promise<RestartResult>((resolve) => {
         let settled = false;
-        const finish = (result: RestartResult) => { if (settled) return; settled = true; clearTimeout(timer); child.off("message", message); child.off("exit", exit); resolve(result); };
+        const finish = (result: RestartResult) => {
+          if (settled) return; settled = true;
+          clearTimeout(timer); child.off("message", message); child.off("exit", exit);
+          if (!drain && !result.ok && !this.restartQueued.has(child)) {
+            this.restartAdmissionPaused.delete(child);
+            if (this.children.get(botId) === child && child.exitCode === null && child.signalCode === null) {
+              this.options.onRestartAdmissionResumed?.(botId);
+            }
+          }
+          resolve(result);
+        };
         const exit = () => finish({ ok: false, error: "restart_confirmation_unavailable" });
         const message = (value: unknown) => {
           const receipt = restartQueuedSchema.safeParse(value);
@@ -530,7 +646,8 @@ export class BotManager {
   }
   beginShutdown(): void {
     clearTimeout(this.drainTimer); this.drainId = undefined;
-    this.stopping = true; for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear();
+    this.stopping = true; this.cliWatcher.close();
+    for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear();
   }
   get shutdownComplete(): boolean { return this.stopping && this.children.size === 0; }
   async close(): Promise<void> {
@@ -603,6 +720,7 @@ export class BotManager {
       this.drainBlockers.clear();
       this.drainId = undefined;
       await this.restore();
+      this.cliWatcher.checkNow();
     });
   }
   /** Keep idle peers alive until the whole fleet is quiet: a running turn may

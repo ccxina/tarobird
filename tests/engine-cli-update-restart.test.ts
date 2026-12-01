@@ -1,0 +1,997 @@
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { inspectEngineCli } from "../src/runtime/engine-cli-fingerprint.js";
+import { EngineCliWatcher } from "../src/runtime/engine-cli-watcher.js";
+import { HubServer } from "../src/hub/server.js";
+import { BotManager } from "../src/hub/bot-manager.js";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup().catch(() => undefined);
+  }
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function until(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 25_000,
+  label = "condition_timeout",
+  onTimeout?: () => Promise<string> | string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) {
+      const detail = onTimeout ? `\n${await onTimeout()}` : "";
+      throw new Error(`${label}${detail}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 35));
+  }
+}
+
+function fakeChild(pid = 10_000): ChildProcess {
+  const child = new EventEmitter() as ChildProcess;
+  Object.assign(child, { pid, exitCode: null, signalCode: null, connected: true });
+  return child;
+}
+
+/** Writes an executable synthetic Codex app-server CLI script.
+ * Keeps version string constant ("0.172.0") so same-path, same-version reinstalls
+ * are genuinely tested; `gen` identifies which installed generation ran each turn. */
+async function writeSyntheticCodexCli(
+  filePath: string,
+  options: { gen: string; logFile: string; gateFile?: string; atomicReplace?: boolean },
+): Promise<void> {
+  const script = `#!/usr/bin/env node
+import { appendFileSync, existsSync } from "node:fs";
+import readline from "node:readline";
+
+const GEN = ${JSON.stringify(options.gen)};
+const LOG_FILE = ${JSON.stringify(options.logFile)};
+const GATE_FILE = ${JSON.stringify(options.gateFile ?? "")};
+
+if (process.argv.includes("--version") || process.argv.includes("-V")) {
+  process.stdout.write("codex-cli 0.172.0\\n");
+  process.exit(0);
+}
+
+const log = (entry) => appendFileSync(LOG_FILE, JSON.stringify({ engine: "codex", gen: GEN, pid: process.pid, ...entry }) + "\\n");
+const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+let threadSeq = 0;
+let turnSeq = 0;
+
+function extractPrompt(params) {
+  const input = Array.isArray(params?.input) ? params.input : [];
+  return input.map((item) => typeof item?.text === "string" ? item.text : "").join("\\n").trim();
+}
+
+async function waitForGateIfNeeded(prompt) {
+  if (!GATE_FILE || !prompt.includes("HOLD_TURN")) return;
+  log({ event: "turn.held", prompt });
+  while (existsSync(GATE_FILE)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  log({ event: "turn.released", prompt });
+}
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "codex-cli/0.172.0" } });
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [{
+          id: "gpt-6-astra",
+          model: "gpt-6-astra",
+          displayName: "GPT-6 Astra",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "" }],
+        }],
+        nextCursor: null,
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    const threadId = "thr_fixture_" + process.pid + "_" + (++threadSeq);
+    log({ event: "thread.start", threadId });
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === "thread/resume") {
+    const threadId = msg.params?.threadId;
+    log({ event: "thread.resume", threadId });
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const threadId = msg.params?.threadId ?? "thr_unknown";
+    const turnId = "turn_" + (++turnSeq);
+    const prompt = extractPrompt(msg.params);
+    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
+    send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId } } });
+    void (async () => {
+      await waitForGateIfNeeded(prompt);
+      const reply = \`CODEX_REPLY[\${GEN}|pid=\${process.pid}|thread=\${threadId}|prompt=\${prompt}]\`;
+      log({ event: "turn.completed", threadId, turnId, prompt, reply });
+      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "msg_" + turnId, delta: reply } });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    })();
+    return;
+  }
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`;
+  await mkdir(path.dirname(filePath), { recursive: true });
+  if (options.atomicReplace) {
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    await writeFile(tmp, script, "utf8");
+    await chmod(tmp, 0o755);
+    await rename(tmp, filePath);
+  } else {
+    await writeFile(filePath, script, "utf8");
+    await chmod(filePath, 0o755);
+  }
+}
+
+/** Writes an executable synthetic Claude stream-json CLI script.
+ * Keeps version string constant ("2.1.333") so same-path, same-version reinstalls
+ * are genuinely tested; preserves `-r <sessionId>` across restarts. */
+async function writeSyntheticClaudeCli(
+  filePath: string,
+  options: { gen: string; logFile: string; gateFile?: string; atomicReplace?: boolean },
+): Promise<void> {
+  const script = `#!/usr/bin/env node
+import { appendFileSync, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import readline from "node:readline";
+
+const GEN = ${JSON.stringify(options.gen)};
+const LOG_FILE = ${JSON.stringify(options.logFile)};
+const GATE_FILE = ${JSON.stringify(options.gateFile ?? "")};
+
+if (process.argv.includes("--version") || process.argv.includes("-v")) {
+  process.stdout.write("2.1.333 (Claude Code)\\n");
+  process.exit(0);
+}
+
+const resumeIdx = process.argv.indexOf("-r");
+const resumedId = resumeIdx >= 0 ? process.argv[resumeIdx + 1] : undefined;
+let sessionId = resumedId || randomUUID();
+const log = (entry) => appendFileSync(LOG_FILE, JSON.stringify({ engine: "claude", gen: GEN, pid: process.pid, ...entry }) + "\\n");
+const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+
+function extractText(msg) {
+  const content = msg?.message?.content;
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content.map((item) => (typeof item?.text === "string" ? item.text : "")).join("\\n").trim();
+  }
+  return "";
+}
+
+async function waitForGateIfNeeded(prompt) {
+  if (!GATE_FILE || !prompt.includes("HOLD_TURN")) return;
+  log({ event: "turn.held", sessionId, prompt });
+  while (existsSync(GATE_FILE)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  log({ event: "turn.released", sessionId, prompt });
+}
+
+emit({ type: "system", subtype: "init", session_id: sessionId, capabilities: [], slash_commands: [] });
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    emit({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          models: [{
+            value: "default",
+            resolvedModel: "claude-fable-5-2",
+            displayName: "Default",
+            description: "",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high"],
+          }],
+          unavailable_models: [],
+        },
+      },
+    });
+    emit({
+      type: "control_request",
+      request_id: "mcp-tools-list-1",
+      request: {
+        subtype: "mcp_message",
+        server_name: "tarocub_app",
+        message: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      },
+    });
+    return;
+  }
+  if (msg.type === "user") {
+    const prompt = extractText(msg);
+    void (async () => {
+      await waitForGateIfNeeded(prompt);
+      const reply = \`CLAUDE_REPLY[\${GEN}|pid=\${process.pid}|session=\${sessionId}|resumed=\${Boolean(resumedId)}|prompt=\${prompt}]\`;
+      log({ event: "turn.completed", sessionId, resumed: Boolean(resumedId), prompt, reply });
+      emit({
+        type: "assistant",
+        session_id: sessionId,
+        message: { id: "msg_" + Date.now(), role: "assistant", model: "claude-fable-5-2", content: [{ type: "text", text: reply }] },
+      });
+      emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: sessionId,
+        result: reply,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    })();
+  }
+});
+`;
+  await mkdir(path.dirname(filePath), { recursive: true });
+  if (options.atomicReplace) {
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    await writeFile(tmp, script, "utf8");
+    await chmod(tmp, 0o755);
+    await rename(tmp, filePath);
+  } else {
+    await writeFile(filePath, script, "utf8");
+    await chmod(filePath, 0o755);
+  }
+}
+
+async function readEventLog(logFile: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    const raw = await readFile(logFile, "utf8");
+    return raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
+
+async function readPrimarySessionId(sessionFile: string): Promise<string | undefined> {
+  const data = JSON.parse(await readFile(sessionFile, "utf8")) as { chats?: Array<{ codexSessionId?: string }> };
+  return data.chats?.[0]?.codexSessionId;
+}
+
+async function botRepliesInConversation(hub: HubServer, conversationId: string): Promise<string[]> {
+  const rows = await hub.store.db.all<{ status: string; blocks_json: string }>(
+    "SELECT status, blocks_json FROM messages WHERE conversation_id=? AND author_type='bot' AND status='complete' ORDER BY rowid ASC",
+    [conversationId],
+  );
+  type BlockLike = { type?: string; text?: string; summary?: string; elements?: BlockLike[]; children?: BlockLike[] };
+  const extract = (items: BlockLike[]): string[] => {
+    const out: string[] = [];
+    for (const item of items) {
+      if (typeof item.text === "string" && item.text) out.push(item.text);
+      if (Array.isArray(item.elements)) out.push(...extract(item.elements));
+      if (Array.isArray(item.children)) out.push(...extract(item.children));
+    }
+    return out;
+  };
+  return rows.map(row => extract(JSON.parse(row.blocks_json) as BlockLike[]).join("\n"));
+}
+
+describe("engine CLI installation fingerprinting", () => {
+  it("detects same-path, same-version, same-content reinstalls (atomic rename and in-place overwrite)", async () => {
+    const dir = await makeTempDir("cli-fp-reinstall-");
+    const bin = path.join(dir, "codex");
+    const payload = "#!/bin/sh\necho codex-cli 0.172.0\n";
+    await writeFile(bin, payload, "utf8");
+    await chmod(bin, 0o755);
+    const env = { PATH: dir, CODEX_EXECUTABLE: bin };
+
+    const first = inspectEngineCli("codex", env);
+    expect(first.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(first.installationId).toBe(`codex:${first.realPath}`);
+    // Repeated inspection without disk changes stays 100% deterministic.
+    expect(inspectEngineCli("codex", env).fingerprint).toBe(first.fingerprint);
+
+    // 1) Atomic rename replacement with byte-identical content (same path, same version).
+    const staged = path.join(dir, "codex.new");
+    await writeFile(staged, payload, "utf8");
+    await chmod(staged, 0o755);
+    await rename(staged, bin);
+    const afterAtomic = inspectEngineCli("codex", env);
+    expect(afterAtomic.fingerprint).not.toBeNull();
+    expect(afterAtomic.fingerprint).not.toBe(first.fingerprint);
+    expect(afterAtomic.installationId).toBe(first.installationId);
+
+    // 2) In-place overwrite keeping same inode/content but advancing mtime/ctime.
+    const nextSec = Math.floor(Date.now() / 1000) + 10;
+    await writeFile(bin, payload, "utf8");
+    await utimes(bin, nextSec, nextSec);
+    const afterOverwrite = inspectEngineCli("codex", env);
+    expect(afterOverwrite.fingerprint).not.toBe(afterAtomic.fingerprint);
+
+    // 3) Temporary ENOENT mid-reinstall returns null fingerprint (never triggers spurious restart).
+    await unlink(bin);
+    const missing = inspectEngineCli("codex", env);
+    expect(missing.fingerprint).toBeNull();
+  });
+
+  it("detects symlink repoints, @openai/codex vendor binary swaps (nested and hoisted), and POSIX wrapper targets", async () => {
+    const dir = await makeTempDir("cli-fp-layout-");
+    const triple = process.platform === "darwin" && process.arch === "arm64"
+      ? { pkg: "@openai/codex-darwin-arm64", triple: "aarch64-apple-darwin" }
+      : process.platform === "darwin" && process.arch === "x64"
+        ? { pkg: "@openai/codex-darwin-x64", triple: "x86_64-apple-darwin" }
+        : process.platform === "linux" && process.arch === "arm64"
+          ? { pkg: "@openai/codex-linux-arm64", triple: "aarch64-unknown-linux-musl" }
+          : { pkg: "@openai/codex-linux-x64", triple: "x86_64-unknown-linux-musl" };
+
+    // Nested npm/Homebrew layout: symlink -> @openai/codex/bin/codex.js -> nested vendor binaries.
+    const pkgRoot = path.join(dir, "lib", "node_modules", "@openai", "codex");
+    const entryJs = path.join(pkgRoot, "bin", "codex.js");
+    const vendorBinDir = path.join(pkgRoot, "node_modules", ...triple.pkg.split("/"), "vendor", triple.triple, "bin");
+    const vendorCodex = path.join(vendorBinDir, "codex");
+    const vendorCodeMode = path.join(vendorBinDir, "codex-code-mode-host");
+    await mkdir(path.dirname(entryJs), { recursive: true });
+    await mkdir(vendorBinDir, { recursive: true });
+    await writeFile(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "@openai/codex", version: "0.172.0" }));
+    await writeFile(entryJs, "#!/usr/bin/env node\nconsole.log('v');\n");
+    await chmod(entryJs, 0o755);
+    await writeFile(vendorCodex, "binary-v1");
+    await chmod(vendorCodex, 0o755);
+    await writeFile(vendorCodeMode, "host-v1");
+    await chmod(vendorCodeMode, 0o755);
+    const linkBin = path.join(dir, "bin", "codex");
+    await mkdir(path.dirname(linkBin), { recursive: true });
+    await symlink(entryJs, linkBin);
+
+    const env = { PATH: path.dirname(linkBin), CODEX_EXECUTABLE: linkBin };
+    const snap1 = inspectEngineCli("codex", env);
+    expect(snap1.watchDirs).toContain(path.dirname(linkBin));
+    expect(snap1.watchDirs).toContain(vendorBinDir);
+
+    // Replacing ONLY the nested vendor binary (leaving symlink + codex.js untouched) changes fingerprint.
+    const tmpBin = path.join(vendorBinDir, "codex.next");
+    await writeFile(tmpBin, "binary-v1");
+    await chmod(tmpBin, 0o755);
+    await rename(tmpBin, vendorCodex);
+    const snap2 = inspectEngineCli("codex", env);
+    expect(snap2.fingerprint).not.toBe(snap1.fingerprint);
+
+    // Replacing ONLY codex-code-mode-host also changes fingerprint.
+    const tmpHost = path.join(vendorBinDir, "host.next");
+    await writeFile(tmpHost, "host-v1");
+    await chmod(tmpHost, 0o755);
+    await rename(tmpHost, vendorCodeMode);
+    const snap3 = inspectEngineCli("codex", env);
+    expect(snap3.fingerprint).not.toBe(snap2.fingerprint);
+
+    // Hoisted optionalDependency sibling layout also detected.
+    const hoistedBinDir = path.join(dir, "lib", "node_modules", ...triple.pkg.split("/"), "vendor", triple.triple, "bin");
+    await mkdir(hoistedBinDir, { recursive: true });
+    const hoistedCodex = path.join(hoistedBinDir, "codex");
+    await writeFile(hoistedCodex, "hoisted-v1");
+    await chmod(hoistedCodex, 0o755);
+    const snap4 = inspectEngineCli("codex", env);
+    expect(snap4.fingerprint).not.toBe(snap3.fingerprint);
+
+    // POSIX shell wrapper delegating to `exec node "/abs/target.js"` detects target replacement.
+    const wrapTarget = path.join(dir, "real-claude.mjs");
+    const wrapper = path.join(dir, "claude-wrapper");
+    await writeFile(wrapTarget, "console.log('1');\n");
+    await writeFile(wrapper, `#!/bin/sh\nexec node "${wrapTarget}" "$@"\n`);
+    await chmod(wrapper, 0o755);
+    const claudeEnv = { PATH: dir, CLAUDE_EXECUTABLE: wrapper };
+    const c1 = inspectEngineCli("claude", claudeEnv);
+    const stagedTarget = path.join(dir, "real-claude.next.mjs");
+    await writeFile(stagedTarget, "console.log('1');\n");
+    await rename(stagedTarget, wrapTarget);
+    const c2 = inspectEngineCli("claude", claudeEnv);
+    expect(c2.fingerprint).not.toBe(c1.fingerprint);
+
+    // Separate installation path has independent installationId and fingerprint.
+    const otherBin = path.join(dir, "other-codex");
+    await writeFile(otherBin, "#!/bin/sh\necho other\n");
+    await chmod(otherBin, 0o755);
+    const otherSnap = inspectEngineCli("codex", { PATH: dir, CODEX_EXECUTABLE: otherBin });
+    expect(otherSnap.installationId).not.toBe(snap4.installationId);
+  });
+});
+
+describe("EngineCliWatcher unit behavior", () => {
+  it("debounces consecutive replacements into one restart on the latest version and ignores mid-reinstall ENOENT", async () => {
+    const dir = await makeTempDir("cli-watch-coalesce-");
+    const bin = path.join(dir, "codex");
+    await writeFile(bin, "#!/bin/sh\necho v1\n");
+    await chmod(bin, 0o755);
+    let clock = 1_000;
+    const triggered: Array<{ botId: string; fingerprint: string | null }> = [];
+    const watcher = new EngineCliWatcher({
+      pollIntervalMs: 60_000,
+      settleMs: 500,
+      now: () => clock,
+      onUpdateDetected: async (ev) => {
+        triggered.push({ botId: ev.botId, fingerprint: ev.current.fingerprint });
+        return true;
+      },
+    });
+    cleanups.push(async () => watcher.close());
+
+    const child = fakeChild(4242);
+    const env = { PATH: dir, CODEX_EXECUTABLE: bin };
+    watcher.track("bot_1", child, "codex", env);
+
+    // Mid-reinstall ENOENT never triggers.
+    await unlink(bin);
+    watcher.checkNow();
+    expect(triggered).toHaveLength(0);
+
+    // Write v2 -> observed at t=1000.
+    await writeFile(bin, "#!/bin/sh\necho v2\n");
+    await chmod(bin, 0o755);
+    watcher.checkNow();
+    expect(triggered).toHaveLength(0);
+
+    // Before settle window expires (t=1300), overwrite with v3 -> timer resets to t=1300.
+    clock = 1_300;
+    const staged = path.join(dir, "codex.v3");
+    await writeFile(staged, "#!/bin/sh\necho v3\n");
+    await chmod(staged, 0o755);
+    await rename(staged, bin);
+    const v3Fp = inspectEngineCli("codex", env).fingerprint;
+    watcher.checkNow();
+    expect(triggered).toHaveLength(0);
+
+    // Still within settle window for v3 (t=1600 -> elapsed 300 < 500).
+    clock = 1_600;
+    watcher.checkNow();
+    expect(triggered).toHaveLength(0);
+
+    // Past settle window for v3 (t=1850 -> elapsed 550 >= 500) -> fires ONCE with v3!
+    clock = 1_850;
+    watcher.checkNow();
+    await until(() => triggered.length === 1, 2_000);
+    expect(triggered).toEqual([{ botId: "bot_1", fingerprint: v3Fp }]);
+  });
+
+  it("refreshes directory watchers after parent directory replacement, respects pause/drain, retries unconfirmed IPC, and skips null baselines", async () => {
+    const dir = await makeTempDir("cli-watch-edge-");
+    const pkgDir = path.join(dir, "pkg");
+    const bin = path.join(pkgDir, "codex");
+    await mkdir(pkgDir, { recursive: true });
+    await writeFile(bin, "#!/bin/sh\necho v1\n");
+    await chmod(bin, 0o755);
+
+    let paused = false;
+    let confirmNext = false;
+    const calls: string[] = [];
+    const watcher = new EngineCliWatcher({
+      pollIntervalMs: 60_000,
+      settleMs: 0,
+      isPaused: () => paused,
+      onUpdateDetected: async (ev) => {
+        calls.push(ev.botId);
+        return confirmNext;
+      },
+    });
+    cleanups.push(async () => watcher.close());
+
+    const childA = fakeChild(5001);
+    const envA = { PATH: pkgDir, CODEX_EXECUTABLE: bin };
+    watcher.track("bot_a", childA, "codex", envA);
+
+    // Track a Bot whose CLI was absent at launch (null baseline) -> must not spuriously restart.
+    const missingBin = path.join(dir, "not-installed-yet");
+    const childB = fakeChild(5002);
+    watcher.track("bot_b", childB, "codex", { PATH: dir, CODEX_EXECUTABLE: missingBin });
+    await writeFile(missingBin, "#!/bin/sh\necho appeared\n");
+    await chmod(missingBin, 0o755);
+    watcher.checkNow();
+    expect(calls).toHaveLength(0);
+
+    // While paused (host draining), delete and recreate parent directory (npm i -g style directory swap).
+    paused = true;
+    await rm(pkgDir, { recursive: true, force: true });
+    await mkdir(pkgDir, { recursive: true });
+    await writeFile(bin, "#!/bin/sh\necho v1\n");
+    await chmod(bin, 0o755);
+    watcher.checkNow();
+    expect(calls).toHaveLength(0);
+
+    // Unpause with unconfirmed IPC -> fires once and refreshes stale dir watcher onto recreated pkgDir.
+    paused = false;
+    watcher.checkNow();
+    await until(() => calls.length === 1, 2_000);
+    // Flush microtasks so restartInFlight clears deterministically before confirming retry.
+    await new Promise(resolve => setImmediate(resolve));
+    confirmNext = true;
+    watcher.checkNow();
+    await until(() => calls.length === 2, 2_000);
+    await new Promise(resolve => setImmediate(resolve));
+    // Once confirmed, subsequent checks do not re-trigger on the same child.
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(calls).toEqual(["bot_a", "bot_a"]);
+
+    // Verify the refreshed fs.watch on the recreated pkgDir automatically detects a subsequent
+    // replacement on a newly tracked child without any manual checkNow() or poll tick.
+    const childA2 = fakeChild(5003);
+    watcher.track("bot_a", childA2, "codex", envA);
+    const staged = path.join(pkgDir, "codex.v2");
+    await writeFile(staged, "#!/bin/sh\necho v2\n");
+    await chmod(staged, 0o755);
+    await rename(staged, bin);
+    await until(() => calls.length === 3, 5_000, "refreshed_dir_watcher_detected_update");
+    expect(calls).toEqual(["bot_a", "bot_a", "bot_a"]);
+  });
+});
+
+describe("automatic idle restart on local engine CLI update (end-to-end Hub + BotManager + real gateway workers)", () => {
+  const entrypoint = path.resolve("dist/src/index.js");
+
+  it("restarts idle and busy Codex Bots sharing a replaced CLI (same path & same version), executes queued turns once on the new CLI, preserves sessions, and leaves other CLIs and Hosts untouched", async () => {
+    const root = await makeTempDir("cli-update-e2e-codex-");
+    const host1Dir = path.join(root, "host1");
+    const host2Dir = path.join(root, "host2");
+    const cliDir1 = path.join(root, "cli-host1");
+    const cliDir2 = path.join(root, "cli-host2");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([host1Dir, host2Dir, cliDir1, cliDir2, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const codexLog1 = path.join(root, "codex-host1.jsonl");
+    const claudeLog1 = path.join(root, "claude-host1.jsonl");
+    const codexLog2 = path.join(root, "codex-host2.jsonl");
+    const gateFile = path.join(root, "hold-turn.gate");
+
+    const codexBin1 = path.join(cliDir1, "codex");
+    const claudeBin1 = path.join(cliDir1, "claude");
+    const codexBin2 = path.join(cliDir2, "codex");
+
+    await writeSyntheticCodexCli(codexBin1, { gen: "codex-gen1", logFile: codexLog1, gateFile });
+    await writeSyntheticClaudeCli(claudeBin1, { gen: "claude-gen1", logFile: claudeLog1 });
+    await writeSyntheticCodexCli(codexBin2, { gen: "host2-codex-gen1", logFile: codexLog2 });
+
+    const baseEnv = {
+      PATH: process.env.PATH,
+      HOME: path.join(root, "home"),
+      TAROBOT_MODEL_DISCOVERY: "0",
+    };
+    await mkdir(baseEnv.HOME, { recursive: true });
+
+    const hub1 = await HubServer.start({
+      stateDir: host1Dir,
+      managedBots: {
+        entrypoint,
+        env: { ...baseEnv, CODEX_EXECUTABLE: codexBin1, CLAUDE_EXECUTABLE: claudeBin1 },
+        cliWatch: { pollIntervalMs: 120, settleMs: 150 },
+      },
+    });
+    cleanups.push(() => hub1.close());
+    const hub2 = await HubServer.start({
+      stateDir: host2Dir,
+      managedBots: {
+        entrypoint,
+        env: { ...baseEnv, CODEX_EXECUTABLE: codexBin2 },
+        cliWatch: { pollIntervalMs: 120, settleMs: 150 },
+      },
+    });
+    cleanups.push(() => hub2.close());
+
+    const mgr1 = hub1.dispatch.workers as BotManager;
+    const mgr2 = hub2.dispatch.workers as BotManager;
+
+    // Host 1: Bot A (Codex, will be idle), Bot B (Codex, sharing same CLI, will be busy + queued), Bot C (Claude, different CLI).
+    const botA = await mgr1.create("owner", { requestId: "req-a", name: "Codex Idle", engine: "codex", model: "", effort: "", workspace });
+    const botB = await mgr1.create("owner", { requestId: "req-b", name: "Codex Busy", engine: "codex", model: "", effort: "", workspace });
+    const botC = await mgr1.create("owner", { requestId: "req-c", name: "Claude Other", engine: "claude", model: "", effort: "", workspace });
+    // Host 2: Bot D (Codex on separate Host & separate CLI installation).
+    const botD = await mgr2.create("owner", { requestId: "req-d", name: "Host2 Codex", engine: "codex", model: "", effort: "", workspace });
+
+    await until(async () => {
+      const bots1 = await hub1.store.bots("owner");
+      const bots2 = await hub2.store.bots("owner");
+      return bots1.filter(b => b.online === 1).length === 3 && bots2.filter(b => b.online === 1).length === 1;
+    }, 20_000, "bots_initial_online");
+
+    const convA = await hub1.store.createConversation("owner", [botA.id], "Conv A", "conv-a");
+    const convB = await hub1.store.createConversation("owner", [botB.id], "Conv B", "conv-b");
+    const convC = await hub1.store.createConversation("owner", [botC.id], "Conv C", "conv-c");
+    const convD = await hub2.store.createConversation("owner", [botD.id], "Conv D", "conv-d");
+
+    // Warm up every Bot so each spawns its real engine CLI process and saves its native session binding.
+    await hub1.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "a0", text: "WARMUP_A", attachments: [] });
+    await hub1.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "b0", text: "WARMUP_B", attachments: [] });
+    await hub1.store.sendMessage("owner", { conversationId: convC.id, clientMsgId: "c0", text: "WARMUP_C", attachments: [] });
+    await hub2.store.sendMessage("owner", { conversationId: convD.id, clientMsgId: "d0", text: "WARMUP_D", attachments: [] });
+    await Promise.all([
+      (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botA.id),
+      (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botB.id),
+      (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botC.id),
+      (hub2 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botD.id),
+    ]);
+
+    await until(async () => (
+      (await botRepliesInConversation(hub1, convA.id)).some(t => t.includes("WARMUP_A"))
+      && (await botRepliesInConversation(hub1, convB.id)).some(t => t.includes("WARMUP_B"))
+      && (await botRepliesInConversation(hub1, convC.id)).some(t => t.includes("WARMUP_C"))
+      && (await botRepliesInConversation(hub2, convD.id)).some(t => t.includes("WARMUP_D"))
+    ), 20_000, "warmup_turns_completed");
+
+    const initialPids1 = mgr1.childPids();
+    const initialPids2 = mgr2.childPids();
+    const pidA1 = initialPids1.get(botA.id)!;
+    const pidB1 = initialPids1.get(botB.id)!;
+    const pidC1 = initialPids1.get(botC.id)!;
+    const pidD1 = initialPids2.get(botD.id)!;
+    expect(pidA1).toBeGreaterThan(0);
+    expect(pidB1).toBeGreaterThan(0);
+    expect(pidC1).toBeGreaterThan(0);
+    expect(pidD1).toBeGreaterThan(0);
+
+    // Record saved native session IDs before CLI update.
+    const sessionFileA = path.join(host1Dir, "bots", botA.id, "session.json");
+    const sessionFileB = path.join(host1Dir, "bots", botB.id, "session.json");
+    const threadA = await readPrimarySessionId(sessionFileA);
+    const threadB = await readPrimarySessionId(sessionFileB);
+    expect(threadA).toMatch(/^thr_fixture_/);
+    expect(threadB).toMatch(/^thr_fixture_/);
+
+    // Start a held busy turn on Bot B (Turn 1), then queue Message 2 behind it.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub1.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "b1", text: "HOLD_TURN_B1", attachments: [] });
+    (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botB.id);
+    await until(async () => (await readEventLog(codexLog1)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_B1")), 15_000, "bot_b_turn_held");
+
+    // Queue Message 2 while Bot B is busy in Turn 1.
+    await hub1.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "b2", text: "QUEUED_AFTER_UPDATE_B2", attachments: [] });
+    (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botB.id);
+
+    // Replace Host 1's shared Codex CLI at the EXACT SAME PATH and SAME VERSION (0.172.0 -> 0.172.0).
+    await writeSyntheticCodexCli(codexBin1, { gen: "codex-gen2", logFile: codexLog1, gateFile, atomicReplace: true });
+
+    // 1. Idle Bot A restarts promptly onto a new worker PID without waiting for Bot B!
+    await until(() => {
+      const current = mgr1.childPids().get(botA.id);
+      return current !== undefined && current !== pidA1;
+    }, 15_000, "bot_a_idle_restarted");
+    await until(async () => (await hub1.store.bots("owner")).find(b => b.id === botA.id)?.online === 1, 15_000, "bot_a_back_online");
+
+    // 2. Busy Bot B has restart pending, has NOT been killed mid-turn, and still holds its original PID.
+    await until(() => mgr1.isRestartPending(botB.id), 10_000, "bot_b_restart_pending");
+    expect(mgr1.childPids().get(botB.id)).toBe(pidB1);
+
+    // Verify Bot A already runs on codex-gen2 AND resumed its original thread!
+    await hub1.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "a1", text: "POST_UPDATE_A1", attachments: [] });
+    (hub1 as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botA.id);
+    await until(async () => (await botRepliesInConversation(hub1, convA.id)).some(t => t.includes("POST_UPDATE_A1")), 15_000, "bot_a_post_update_reply");
+    const repliesA = await botRepliesInConversation(hub1, convA.id);
+    const replyA1 = repliesA.find(t => t.includes("POST_UPDATE_A1"))!;
+    expect(replyA1).toContain("codex-gen2");
+    expect(replyA1).toContain(`thread=${threadA}`);
+
+    // 3. Release Bot B's active Turn 1 -> Turn 1 must finish cleanly on codex-gen1,
+    //    then Bot B restarts onto a new PID, resumes threadB, and runs queued Message 2 ONCE on codex-gen2!
+    await unlink(gateFile);
+
+    await until(() => {
+      const current = mgr1.childPids().get(botB.id);
+      return current !== undefined && current !== pidB1;
+    }, 15_000, "bot_b_restarted_after_idle");
+    await until(async () => (await botRepliesInConversation(hub1, convB.id)).some(t => t.includes("QUEUED_AFTER_UPDATE_B2")), 20_000, "bot_b_queued_turn_completed");
+
+    const repliesB = await botRepliesInConversation(hub1, convB.id);
+    const replyB1 = repliesB.find(t => t.includes("HOLD_TURN_B1"))!;
+    const replyB2List = repliesB.filter(t => t.includes("QUEUED_AFTER_UPDATE_B2"));
+    expect(replyB1).toContain("codex-gen1");
+    expect(replyB1).toContain(`thread=${threadB}`);
+    expect(replyB2List).toHaveLength(1);
+    expect(replyB2List[0]).toContain("codex-gen2");
+    expect(replyB2List[0]).toContain(`thread=${threadB}`);
+
+    // Also verify from the engine CLI event log that QUEUED_AFTER_UPDATE_B2 executed strictly ONCE, only on codex-gen2.
+    const codexEvents = await readEventLog(codexLog1);
+    const b2Executions = codexEvents.filter(e => e.event === "turn.completed" && String(e.prompt).includes("QUEUED_AFTER_UPDATE_B2"));
+    expect(b2Executions).toHaveLength(1);
+    expect(b2Executions[0]).toMatchObject({ gen: "codex-gen2", threadId: threadB });
+
+    // Session bindings remain intact on disk.
+    expect(await readPrimarySessionId(sessionFileB)).toBe(threadB);
+
+    // 4. Bot C (different CLI on Host 1) and Bot D (separate Host 2) NEVER restarted.
+    expect(mgr1.childPids().get(botC.id)).toBe(pidC1);
+    expect(mgr2.childPids().get(botD.id)).toBe(pidD1);
+
+    // 5. Audit log recorded CLI update restarts with zero raw file path leakage.
+    const auditRows = await hub1.store.db.all<{ detail_json: string }>("SELECT detail_json FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+    expect(auditRows.length).toBeGreaterThanOrEqual(2);
+    const auditBlob = JSON.stringify(auditRows);
+    expect(auditBlob).not.toContain(codexBin1);
+    expect(auditBlob).not.toContain(cliDir1);
+  }, 60_000);
+
+  it("handles consecutive CLI replacements while a Bot is busy and boots directly into the latest installation", async () => {
+    const root = await makeTempDir("cli-update-e2e-consecutive-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hostDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "v1", logFile, gateFile });
+
+    const home = path.join(root, "home");
+    await mkdir(home, { recursive: true });
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 100, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-consec", name: "Consecutive", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner"))[0]?.online === 1, 20_000, "consec_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Consec Conv", "conv-consec");
+
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "m1", text: "HOLD_TURN_M1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_M1")), 15_000, "m1_held");
+
+    const pid1 = mgr.childPids().get(bot.id)!;
+    // Queue M2 while busy.
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "m2", text: "RUN_ON_V3", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+
+    // Replacement 1: v1 -> v2 while busy, wait until restart is pending.
+    await writeSyntheticCodexCli(codexBin, { gen: "v2", logFile, gateFile, atomicReplace: true });
+    await until(() => mgr.isRestartPending(bot.id), 10_000, "v2_restart_pending");
+
+    // Replacement 2: v2 -> v3 while STILL busy in M1!
+    await writeSyntheticCodexCli(codexBin, { gen: "v3", logFile, gateFile, atomicReplace: true });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    expect(mgr.childPids().get(bot.id)).toBe(pid1);
+
+    // Release M1 -> Bot restarts straight onto v3 and executes queued M2 once on v3!
+    await unlink(gateFile);
+    await until(
+      async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("RUN_ON_V3")),
+      12_000,
+      "m2_completed_on_v3",
+      async () => JSON.stringify({
+        pids: Object.fromEntries(mgr.childPids()),
+        pending: mgr.isRestartPending(bot.id),
+        status: mgr.serviceStatus(bot.id).text,
+        events: await readEventLog(logFile),
+        messages: await hub.store.db.all("SELECT id, author_type, status, blocks_json FROM messages WHERE conversation_id=?", [conv.id]),
+        deliveries: await hub.store.db.all("SELECT message_id, status, dispatched FROM deliveries WHERE bot_id=?", [bot.id]),
+      }, null, 2),
+    );
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_M1"))).toContain("CODEX_REPLY[v1|");
+    const m2Replies = replies.filter(t => t.includes("RUN_ON_V3"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[v3|");
+  }, 60_000);
+
+  it("supports a second engine (Claude): same-path, same-version reinstall restarts busy Claude Bot when idle, preserves session resume, executes queued message once, and leaves Codex Bot untouched", async () => {
+    const root = await makeTempDir("cli-update-e2e-claude-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hostDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const claudeLog = path.join(root, "claude.jsonl");
+    const codexLog = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "claude-hold.gate");
+    const claudeBin = path.join(cliDir, "claude");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-v1", logFile: claudeLog, gateFile });
+    await writeSyntheticCodexCli(codexBin, { gen: "codex-v1", logFile: codexLog });
+
+    const home = path.join(root, "home");
+    await mkdir(home, { recursive: true });
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CLAUDE_EXECUTABLE: claudeBin, CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 120, settleMs: 150 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const claudeBot = await mgr.create("owner", { requestId: "req-cl", name: "Claude Bot", engine: "claude", model: "", effort: "", workspace });
+    const codexBot = await mgr.create("owner", { requestId: "req-cx", name: "Codex Bystander", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).filter(b => b.online === 1).length === 2, 20_000, "claude_and_codex_online");
+
+    const convCl = await hub.store.createConversation("owner", [claudeBot.id], "Claude Conv", "conv-cl");
+    const convCx = await hub.store.createConversation("owner", [codexBot.id], "Codex Conv", "conv-cx");
+
+    // Warmup turn to establish native Claude session ID.
+    await hub.store.sendMessage("owner", { conversationId: convCl.id, clientMsgId: "cl0", text: "CLAUDE_WARMUP", attachments: [] });
+    await hub.store.sendMessage("owner", { conversationId: convCx.id, clientMsgId: "cx0", text: "CODEX_WARMUP", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(claudeBot.id);
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(codexBot.id);
+    await until(
+      async () => (
+        (await botRepliesInConversation(hub, convCl.id)).some(t => t.includes("CLAUDE_WARMUP"))
+        && (await botRepliesInConversation(hub, convCx.id)).some(t => t.includes("CODEX_WARMUP"))
+      ),
+      12_000,
+      "claude_warmup_done",
+      async () => JSON.stringify({
+        claudeStatus: mgr.serviceStatus(claudeBot.id).text,
+        codexStatus: mgr.serviceStatus(codexBot.id).text,
+        claudeEvents: await readEventLog(claudeLog),
+        codexEvents: await readEventLog(codexLog),
+        claudeMsgs: await hub.store.db.all("SELECT id, author_type, status, blocks_json FROM messages WHERE conversation_id=?", [convCl.id]),
+        codexMsgs: await hub.store.db.all("SELECT id, author_type, status, blocks_json FROM messages WHERE conversation_id=?", [convCx.id]),
+        deliveries: await hub.store.db.all("SELECT bot_id, message_id, status, dispatched FROM deliveries"),
+      }, null, 2),
+    );
+
+    const claudePid1 = mgr.childPids().get(claudeBot.id)!;
+    const codexPid1 = mgr.childPids().get(codexBot.id)!;
+    const claudeSessionId = await readPrimarySessionId(path.join(hostDir, "bots", claudeBot.id, "session.json"));
+    expect(claudeSessionId).toBeTruthy();
+
+    // Hold Turn 1 on Claude Bot and queue Turn 2.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: convCl.id, clientMsgId: "cl1", text: "HOLD_TURN_CL1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(claudeBot.id);
+    await until(async () => (await readEventLog(claudeLog)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_CL1")), 15_000, "claude_turn_held");
+
+    await hub.store.sendMessage("owner", { conversationId: convCl.id, clientMsgId: "cl2", text: "CLAUDE_QUEUED_AFTER_REINSTALL", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(claudeBot.id);
+
+    // Same-path, same-version reinstall of Claude CLI.
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-v2", logFile: claudeLog, gateFile, atomicReplace: true });
+    await until(() => mgr.isRestartPending(claudeBot.id), 10_000, "claude_restart_pending");
+    expect(mgr.childPids().get(claudeBot.id)).toBe(claudePid1);
+
+    // Release Turn 1 -> finishes on claude-v1 -> restarts onto claude-v2 -> resumes session -> executes queued Turn 2 ONCE on claude-v2.
+    await unlink(gateFile);
+    await until(() => {
+      const pid = mgr.childPids().get(claudeBot.id);
+      return pid !== undefined && pid !== claudePid1;
+    }, 15_000, "claude_restarted");
+    await until(async () => (await botRepliesInConversation(hub, convCl.id)).some(t => t.includes("CLAUDE_QUEUED_AFTER_REINSTALL")), 20_000, "claude_queued_done");
+
+    const claudeReplies = await botRepliesInConversation(hub, convCl.id);
+    expect(claudeReplies.find(t => t.includes("HOLD_TURN_CL1"))).toContain("CLAUDE_REPLY[claude-v1|");
+    const queuedReplies = claudeReplies.filter(t => t.includes("CLAUDE_QUEUED_AFTER_REINSTALL"));
+    expect(queuedReplies).toHaveLength(1);
+    expect(queuedReplies[0]).toContain("CLAUDE_REPLY[claude-v2|");
+    expect(queuedReplies[0]).toContain(`session=${claudeSessionId}`);
+    expect(queuedReplies[0]).toContain("resumed=true");
+
+    // Codex bystander Bot was completely unaffected.
+    expect(mgr.childPids().get(codexBot.id)).toBe(codexPid1);
+  }, 60_000);
+
+  it("isolates two Bots of the same engine bound to different CLI installation paths on the same Host", async () => {
+    const root = await makeTempDir("cli-update-same-engine-paths-");
+    const hostDir = path.join(root, "host");
+    const dirAlpha = path.join(root, "codex-alpha");
+    const dirBeta = path.join(root, "codex-beta");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, dirAlpha, dirBeta, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logAlpha = path.join(root, "alpha.jsonl");
+    const logBeta = path.join(root, "beta.jsonl");
+    const binAlpha = path.join(dirAlpha, "codex");
+    const binBeta = path.join(dirBeta, "codex");
+    await writeSyntheticCodexCli(binAlpha, { gen: "alpha-v1", logFile: logAlpha });
+    await writeSyntheticCodexCli(binBeta, { gen: "beta-v1", logFile: logBeta });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: binAlpha },
+        cliWatch: { pollIntervalMs: 100, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    // Launch Bot Alpha bound to binAlpha.
+    const botAlpha = await mgr.create("owner", { requestId: "req-alpha", name: "Codex Alpha", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botAlpha.id && b.online === 1), 20_000, "alpha_online");
+    const pidAlpha1 = mgr.childPids().get(botAlpha.id)!;
+
+    // Point host engine settings to binBeta (leaves running Bot Alpha untouched), then launch Bot Beta bound to binBeta.
+    await hub.engineSettings.update({ engine: "codex", path: binBeta, revision: "default", requestId: "set-beta" }, apply => apply());
+    const botBeta = await mgr.create("owner", { requestId: "req-beta", name: "Codex Beta", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botBeta.id && b.online === 1), 20_000, "beta_online");
+    const pidBeta1 = mgr.childPids().get(botBeta.id)!;
+    expect(mgr.childPids().get(botAlpha.id)).toBe(pidAlpha1);
+
+    // Replace ONLY binBeta -> Bot Beta restarts while Bot Alpha (same engine, different install path) stays untouched!
+    await writeSyntheticCodexCli(binBeta, { gen: "beta-v2", logFile: logBeta, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(botBeta.id);
+      return pid !== undefined && pid !== pidBeta1;
+    }, 15_000, "beta_restarted");
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botBeta.id && b.online === 1), 15_000, "beta_back_online");
+
+    expect(mgr.childPids().get(botAlpha.id)).toBe(pidAlpha1);
+  }, 45_000);
+
+  it("resumes withheld Hub dispatch admission when a worker fails to confirm an idle restart IPC", async () => {
+    const root = await makeTempDir("cli-update-unconfirmed-ipc-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    await Promise.all([hostDir, cliDir].map(d => mkdir(d, { recursive: true })));
+    const bin = path.join(cliDir, "codex");
+    await writeFile(bin, "#!/bin/sh\necho v1\n");
+    await chmod(bin, 0o755);
+
+    const hub = await HubServer.start({ stateDir: hostDir });
+    cleanups.push(() => hub.close());
+    const resumed: string[] = [];
+    const manager = new BotManager(
+      hub.store,
+      hostDir,
+      {
+        entrypoint: path.resolve("tests/fixtures/managed-bot-worker.mjs"),
+        env: { PATH: process.env.PATH, CODEX_EXECUTABLE: bin, TAROCUB_FIXTURE_ACK: "none" },
+        onRestartAdmissionResumed: (id) => { resumed.push(id); },
+        cliWatch: { pollIntervalMs: 60_000, settleMs: 0 },
+      },
+      () => hub.instanceUrl,
+      async () => {},
+    );
+    cleanups.push(() => manager.close());
+
+    const bot = await manager.create("owner", { requestId: "req-noack", name: "NoAck", engine: "codex", model: "", effort: "", workspace: "" });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 15_000, "noack_online");
+
+    // Replace binary and trigger check -> restartAdmissionPaused sets true during IPC wait,
+    // then clears and fires onRestartAdmissionResumed after 3s IPC timeout!
+    const next = path.join(cliDir, "codex.next");
+    await writeFile(next, "#!/bin/sh\necho v2\n");
+    await chmod(next, 0o755);
+    await rename(next, bin);
+
+    manager.checkCliUpdates();
+    await until(() => manager.isRestartPending(bot.id), 2_000, "admission_paused");
+    await until(() => resumed.includes(bot.id), 8_000, "admission_resumed");
+    expect(manager.isRestartPending(bot.id)).toBe(false);
+  }, 20_000);
+});
