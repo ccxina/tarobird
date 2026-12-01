@@ -73,10 +73,27 @@ export const hostResourcesSummarySchema = z.object({
 }).strict();
 export type HostResourcesSummary = z.infer<typeof hostResourcesSummarySchema>;
 
+export const resourceCpuScaleSchema = z.enum(["single_core"]);
+export type ResourceCpuScale = z.infer<typeof resourceCpuScaleSchema>;
+
+export const resourceSampleMethodSchema = z.enum([
+  "ps_bsd_decay",
+  "proc_tick_delta",
+  "ps_lifetime_avg",
+  "win_perf_counter",
+  "fallback_self",
+]);
+export type ResourceSampleMethod = z.infer<typeof resourceSampleMethodSchema>;
+
 export const hostResourcesSnapshotSchema = z.object({
   v: z.literal(1),
   sampledAt: z.number().int().nonnegative(),
   platform: z.string().min(1).max(32),
+  cpuCores: z.number().int().positive().max(1024).optional(),
+  cpuScale: resourceCpuScaleSchema.optional(),
+  sampleMethod: resourceSampleMethodSchema.optional(),
+  sampleCached: z.boolean().optional(),
+  cacheTtlMs: z.number().int().nonnegative().max(60_000).optional(),
   canStop: z.boolean(),
   summary: hostResourcesSummarySchema,
   history: z.array(resourceSparklinePointSchema).max(32),

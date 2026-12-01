@@ -7360,5 +7360,16 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "按单核等效百分比计（100% = 1 核，共 {0} 逻辑核，多核合计可超过 100%）": "Single-core equivalent % (100% = 1 core across {0} logical cores; totals can exceed 100%)",
+  "按单核等效百分比计（100% = 1 核，多核合计可超过 100%）": "Single-core equivalent % (100% = 1 core; multi-core totals can exceed 100%)",
+  "整机约 {0}%": "~{0}% total machine",
+  "CPU 按单核计（100% = 1 核 · 共 {0} 核）": "CPU per-core scale (100% = 1 core · {0} cores)",
+  "CPU 按单核计（100% = 1 核）": "CPU per-core scale (100% = 1 core)",
+  "采样于 {0}": "Sampled at {0}",
+  "复用短时间内的进程采样缓存，避免高频轮询开销": "Reusing a short-TTL process sample cache to avoid heavy polling",
+  "缓存快照": "Cached sample",
+  "当前环境回退到 ps 进程生命期平均 CPU，仅供参考": "Fell back to lifetime-average ps CPU%; approximate only",
+  "进程表暂不可用，仅显示主机自身内存估算": "OS process table unavailable; showing Host self-memory fallback only",
+  "估算值": "Estimated"
 }

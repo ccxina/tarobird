@@ -384,7 +384,99 @@ describe("Auto-select Host load balancing (#88)", () => {
         state: samplerState,
       });
       expect(second.cpuPercent).toBe(50);
+      expect(second.cpuSource).toBe("cpu_ticks");
       expect(delay).toHaveBeenCalledTimes(1); // Reuses previous snapshot without sleeping
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("uses os.cpus() tick deltas consistently even on POSIX with nonzero loadavg, discards stale multi-minute gaps, and falls back to loadavg_estimate only when ticks stall (#333)", async () => {
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), "host-res-audit-"));
+    tempDirs.push(stateDir);
+    const hub = await HubServer.start({ stateDir });
+    try {
+      const total = 16 * 1024 ** 3;
+      const samplerState: CpuSamplerState = {};
+      let fakeNow = 1_700_000_000_000;
+      const snaps = [
+        // Idle 4-core POSIX host with high stale loadavg=4.0 (would have falsely reported 100% under old loadavg/cores!)
+        [
+          { model: "cpu", speed: 3000, times: { user: 1_000, nice: 0, sys: 0, idle: 100_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_000, nice: 0, sys: 0, idle: 100_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_000, nice: 0, sys: 0, idle: 100_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_000, nice: 0, sys: 0, idle: 100_000, irq: 0 } },
+        ],
+        // 200ms later: only 5% busy across 4 cores
+        [
+          { model: "cpu", speed: 3000, times: { user: 1_010, nice: 0, sys: 0, idle: 100_190, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_010, nice: 0, sys: 0, idle: 100_190, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_010, nice: 0, sys: 0, idle: 100_190, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 1_010, nice: 0, sys: 0, idle: 100_190, irq: 0 } },
+        ],
+        // 10 minutes later (stale gap > MAX_DELTA_AGE_MS=5s): host is now 100% saturated, MUST take a fresh sample instead of averaging over 10 min!
+        [
+          { model: "cpu", speed: 3000, times: { user: 2_000, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_000, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_000, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_000, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+        ],
+        [
+          { model: "cpu", speed: 3000, times: { user: 2_200, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_200, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_200, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+          { model: "cpu", speed: 3000, times: { user: 2_200, nice: 0, sys: 0, idle: 700_000, irq: 0 } },
+        ],
+      ];
+      let idx = 0;
+      const delay = vi.fn(async (ms: number) => { fakeNow += ms; });
+
+      const idleReading = await readHostBalanceResources(hub.store, {
+        cpus: () => snaps[Math.min(idx++, snaps.length - 1)]!,
+        loadavg: () => [4.0, 2.0, 1.0],
+        totalmem: () => total,
+        availableMemory: () => 8 * 1024 ** 3,
+        delay,
+        sampleWindowMs: 200,
+        now: () => fakeNow,
+        state: samplerState,
+      });
+      expect(idleReading.cpuPercent).toBe(5);
+      expect(idleReading.cpuSource).toBe("cpu_ticks");
+      expect(idleReading.loadAvg1m).toBe(4);
+      expect(delay).toHaveBeenCalledTimes(1);
+
+      // Jump forward 10 minutes: stale previousTotals MUST NOT produce an averaged ~0% reading!
+      fakeNow += 600_000;
+      const burstReading = await readHostBalanceResources(hub.store, {
+        cpus: () => snaps[Math.min(idx++, snaps.length - 1)]!,
+        loadavg: () => [0.5, 0.5, 0.5],
+        totalmem: () => total,
+        availableMemory: () => 8 * 1024 ** 3,
+        delay,
+        sampleWindowMs: 200,
+        now: () => fakeNow,
+        state: samplerState,
+      });
+      expect(burstReading.cpuPercent).toBe(100);
+      expect(burstReading.cpuSource).toBe("cpu_ticks");
+      expect(delay).toHaveBeenCalledTimes(2);
+
+      // Fallback to loadavg_estimate ONLY when os.cpus() ticks literally fail to advance.
+      const stalledSnap = [{ model: "cpu", speed: 3000, times: { user: 500, nice: 0, sys: 0, idle: 500, irq: 0 } }];
+      const fallbackState: CpuSamplerState = {};
+      const fallback = await readHostBalanceResources(hub.store, {
+        cpus: () => stalledSnap,
+        loadavg: () => [0.6, 0.5, 0.4],
+        totalmem: () => total,
+        availableMemory: () => 8 * 1024 ** 3,
+        delay,
+        sampleWindowMs: 50,
+        now: () => fakeNow,
+        state: fallbackState,
+      });
+      expect(fallback.cpuPercent).toBe(60);
+      expect(fallback.cpuSource).toBe("loadavg_estimate");
     } finally {
       await hub.close();
     }
@@ -448,6 +540,18 @@ describe("Auto-select Host load balancing (#88)", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const loadAvgSpy = vi.spyOn(os, "loadavg").mockReturnValue([1.2, 1.0, 0.8]);
+    let cpuBusyTicks = 1_000;
+    let cpuIdleTicks = 100_000;
+    let overloadedCpu = false;
+    const cpusSpy = vi.spyOn(os, "cpus").mockImplementation(() => {
+      if (overloadedCpu) {
+        cpuBusyTicks += 500;
+      } else {
+        cpuBusyTicks += 50;
+        cpuIdleTicks += 450;
+      }
+      return [{ model: "cpu", speed: 3000, times: { user: cpuBusyTicks, nice: 0, sys: 0, idle: cpuIdleTicks, irq: 0 } }];
+    });
     try {
       await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,online,role) VALUES('bot_disp','Chief','x','claude','','',1,'dispatcher')");
       await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,online,role) VALUES('bot_claude','Claude Bot','x','claude','','',1,'')");
@@ -490,6 +594,7 @@ describe("Auto-select Host load balancing (#88)", () => {
       expect(stored.some((conv) => conv.id === created.conversation.id && conv.title === "Real CLI Auto Chat")).toBe(true);
 
       // Overloaded host is rejected cleanly by --host auto
+      overloadedCpu = true;
       loadAvgSpy.mockReturnValue([999, 999, 999]);
       await expect(runHostCli([
         "conversations", "create",
@@ -499,6 +604,7 @@ describe("Auto-select Host load balancing (#88)", () => {
         "--json",
       ])).rejects.toThrow("overloaded");
     } finally {
+      cpusSpy.mockRestore();
       loadAvgSpy.mockRestore();
       log.mockRestore();
       err.mockRestore();

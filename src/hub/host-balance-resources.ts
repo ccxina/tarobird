@@ -1,5 +1,9 @@
 import os from "node:os";
-import { hostBalanceResourcesSchema, type HostBalanceResources } from "../client-protocol/host-balance-resources.js";
+import {
+  hostBalanceResourcesSchema,
+  type HostBalanceCpuSource,
+  type HostBalanceResources,
+} from "../client-protocol/host-balance-resources.js";
 import type { HubStore } from "./store.js";
 
 export interface CpuTotals {
@@ -9,7 +13,8 @@ export interface CpuTotals {
 
 export interface CpuSamplerState {
   previousTotals?: CpuTotals;
-  lastDeltaSample?: { percent: number; at: number };
+  previousAt?: number;
+  lastDeltaSample?: { percent: number; at: number; windowMs: number };
 }
 
 export interface HostBalanceSamplerOptions {
@@ -24,8 +29,12 @@ export interface HostBalanceSamplerOptions {
   state?: CpuSamplerState;
 }
 
-const DEFAULT_CPU_SAMPLE_WINDOW_MS = 100;
+const DEFAULT_CPU_SAMPLE_WINDOW_MS = 200;
 const DELTA_CACHE_TTL_MS = 2_000;
+/** Never compute a "current" utilization delta across a stale multi-minute gap. */
+const MAX_DELTA_AGE_MS = 5_000;
+/** Minimum total CPU tick delta (ms across all cores) to trust a rapid reuse without re-sleeping. */
+const MIN_REUSE_TOTAL_DELTA = 100;
 const defaultSamplerState: CpuSamplerState = {};
 
 export function sumCpuTimes(cpus: readonly Pick<os.CpuInfo, "times">[]): CpuTotals {
@@ -75,45 +84,87 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface SampledCpuReading {
+  percent: number;
+  source: HostBalanceCpuSource;
+  windowMs?: number;
+}
+
+/**
+ * Measure whole-system CPU utilization (0..100%) consistently across macOS, Linux,
+ * and Windows using `os.cpus()` kernel tick deltas rather than mixing POSIX 1-minute
+ * load averages (`loadavg[0] / cores`, which lag bursts and count Linux I/O wait)
+ * with tick deltas (#333). Falls back to `loadavg[0] / cores` ONLY if `os.cpus()`
+ * ticks fail to advance, explicitly tagging `source: "loadavg_estimate"`.
+ */
 async function sampleCpuPercent(
   cores: number,
   loadAvg1m: number,
   initialCpus: readonly os.CpuInfo[],
   options: Required<Pick<HostBalanceSamplerOptions, "cpus" | "delay" | "sampleWindowMs" | "now" | "state">>,
-): Promise<number> {
-  if (cores <= 0) return 0;
+): Promise<SampledCpuReading> {
+  if (cores <= 0) return { percent: 0, source: "unavailable" };
   const currentTotals = sumCpuTimes(initialCpus);
-
-  // On POSIX, loadavg[0] / cores gives a smooth 1-minute utilization estimate.
-  if (loadAvg1m > 0) {
-    options.state.previousTotals = currentTotals;
-    return Math.min(100, Math.max(0, Math.round((loadAvg1m / cores) * 100)));
-  }
-
-  // On Windows (where os.loadavg() is always [0, 0, 0]) or idle POSIX hosts with 0.00 load,
-  // compute live utilization from deltas between os.cpus() snapshots rather than since-boot totals.
   const now = options.now();
+
   if (options.state.previousTotals) {
-    const delta = computeCpuDeltaPercent(options.state.previousTotals, currentTotals);
-    options.state.previousTotals = currentTotals;
-    if (delta !== undefined) {
-      options.state.lastDeltaSample = { percent: delta, at: now };
-      return delta;
-    }
-    if (options.state.lastDeltaSample && now - options.state.lastDeltaSample.at < DELTA_CACHE_TTL_MS) {
-      return options.state.lastDeltaSample.percent;
+    const prevAt = options.state.previousAt;
+    const elapsedMs = prevAt !== undefined ? Math.max(0, now - prevAt) : undefined;
+    const freshEnough = elapsedMs === undefined || elapsedMs <= MAX_DELTA_AGE_MS;
+    const totalDelta = currentTotals.total - options.state.previousTotals.total;
+    if (freshEnough && totalDelta > 0) {
+      const sufficientWindow = elapsedMs === undefined
+        || elapsedMs >= options.sampleWindowMs
+        || totalDelta >= MIN_REUSE_TOTAL_DELTA;
+      if (sufficientWindow) {
+        const delta = computeCpuDeltaPercent(options.state.previousTotals, currentTotals);
+        options.state.previousTotals = currentTotals;
+        options.state.previousAt = now;
+        if (delta !== undefined) {
+          const windowMs = elapsedMs ?? options.sampleWindowMs;
+          options.state.lastDeltaSample = { percent: delta, at: now, windowMs };
+          return { percent: delta, source: "cpu_ticks", windowMs };
+        }
+      } else if (options.state.lastDeltaSample && now - options.state.lastDeltaSample.at < DELTA_CACHE_TTL_MS) {
+        return {
+          percent: options.state.lastDeltaSample.percent,
+          source: "cpu_ticks",
+          windowMs: options.state.lastDeltaSample.windowMs,
+        };
+      }
+    } else if (
+      freshEnough
+      && totalDelta === 0
+      && options.state.lastDeltaSample
+      && now - options.state.lastDeltaSample.at < DELTA_CACHE_TTL_MS
+    ) {
+      return {
+        percent: options.state.lastDeltaSample.percent,
+        source: "cpu_ticks",
+        windowMs: options.state.lastDeltaSample.windowMs,
+      };
     }
   }
 
+  const startedAt = now;
   await options.delay(options.sampleWindowMs);
+  const afterAt = options.now();
   const nextTotals = sumCpuTimes(options.cpus());
   options.state.previousTotals = nextTotals;
+  options.state.previousAt = afterAt;
   const delta = computeCpuDeltaPercent(currentTotals, nextTotals);
   if (delta !== undefined) {
-    options.state.lastDeltaSample = { percent: delta, at: options.now() };
-    return delta;
+    const windowMs = Math.max(0, Math.min(60_000, Math.round(afterAt - startedAt) || options.sampleWindowMs));
+    options.state.lastDeltaSample = { percent: delta, at: afterAt, windowMs };
+    return { percent: delta, source: "cpu_ticks", windowMs };
   }
-  return 0;
+  if (loadAvg1m > 0) {
+    return {
+      percent: Math.min(100, Math.max(0, Math.round((loadAvg1m / cores) * 100))),
+      source: "loadavg_estimate",
+    };
+  }
+  return { percent: 0, source: "unavailable" };
 }
 
 export async function readHostBalanceResources(
@@ -133,7 +184,7 @@ export async function readHostBalanceResources(
   const cpus = readCpus();
   const cpuCores = Math.max(1, cpus.length || 1);
   const loadAvg1m = Math.max(0, Math.round((readLoadAvg()[0] ?? 0) * 100) / 100);
-  const cpuPercent = await sampleCpuPercent(cpuCores, loadAvg1m, cpus, {
+  const cpuReading = await sampleCpuPercent(cpuCores, loadAvg1m, cpus, {
     cpus: readCpus,
     delay,
     sampleWindowMs,
@@ -159,9 +210,11 @@ export async function readHostBalanceResources(
   });
 
   return hostBalanceResourcesSchema.parse({
-    cpuPercent,
+    cpuPercent: cpuReading.percent,
     cpuCores,
     loadAvg1m,
+    cpuSource: cpuReading.source,
+    ...(cpuReading.windowMs !== undefined ? { cpuWindowMs: cpuReading.windowMs } : {}),
     memoryUsedPercent,
     memoryFreeBytes,
     memoryTotalBytes,

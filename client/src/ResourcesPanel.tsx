@@ -217,6 +217,7 @@ function ResourceTreeBody({
   error,
   sort,
   forceReadOnly = false,
+  serverTimeOffset = 0,
   stoppingKey,
   onRequestStop,
 }: {
@@ -228,9 +229,11 @@ function ResourceTreeBody({
   error: string;
   sort: ResourceSortKey;
   forceReadOnly?: boolean;
+  serverTimeOffset?: number;
   stoppingKey?: string;
   onRequestStop?: (target: PendingStop) => void;
 }) {
+  const locale = localeIntlTag(useLocale());
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const sortedBots = useMemo(() => sortResourceBots(snapshot?.bots ?? [], sort), [snapshot?.bots, sort]);
 
@@ -253,6 +256,17 @@ function ResourceTreeBody({
   const readOnly = forceReadOnly || !snapshot.canStop;
   const canStop = !readOnly;
   const toggleBot = (botId: string) => setCollapsed((old) => ({ ...old, [botId]: !old[botId] }));
+  const cpuCores = snapshot.cpuCores;
+  const systemNormalizedPct = cpuCores && cpuCores > 1
+    ? Math.min(100, Math.round((snapshot.summary.totalCpuPercent / cpuCores) * 10) / 10)
+    : undefined;
+  const sampleAgeMs = Math.max(0, Date.now() + serverTimeOffset - snapshot.sampledAt);
+  const sampleStale = !!error || sampleAgeMs >= Math.max(2 * POLL_OPEN_MS, (snapshot.cacheTtlMs ?? 2_500) * 3);
+  const sampleEstimated = snapshot.sampleMethod === "fallback_self" || snapshot.sampleMethod === "ps_lifetime_avg";
+  const sampledTimeLabel = new Intl.DateTimeFormat(locale, { timeStyle: "medium" }).format(snapshot.sampledAt);
+  const cpuBasisTitle = cpuCores
+    ? t("按单核等效百分比计（100% = 1 核，共 {0} 逻辑核，多核合计可超过 100%）", cpuCores)
+    : t("按单核等效百分比计（100% = 1 核，多核合计可超过 100%）");
 
   return (
     <div className="resources-body">
@@ -265,10 +279,40 @@ function ResourceTreeBody({
             </span>
           </div>
           <div className="resources-card-totals">
-            <span className="resources-metric-pill">{formatCpuPercent(snapshot.summary.totalCpuPercent)} CPU</span>
+            <span className="resources-metric-pill" title={cpuBasisTitle}>
+              {formatCpuPercent(snapshot.summary.totalCpuPercent)} CPU
+              {snapshot.summary.totalCpuPercent > 100 && systemNormalizedPct !== undefined && (
+                <small className="resources-pill-note"> · {t("整机约 {0}%", systemNormalizedPct)}</small>
+              )}
+            </span>
             <span className="resources-metric-pill">{formatMemoryBytes(snapshot.summary.totalMemoryBytes)}</span>
           </div>
         </header>
+        <div className="resources-meta-row">
+          <span className="resources-meta-item" title={cpuBasisTitle}>
+            {cpuCores
+              ? t("CPU 按单核计（100% = 1 核 · 共 {0} 核）", cpuCores)
+              : t("CPU 按单核计（100% = 1 核）")}
+          </span>
+          <span className="resources-meta-item">
+            {t("采样于 {0}", sampledTimeLabel)}
+          </span>
+          {snapshot.sampleCached && (
+            <span className="resources-meta-badge" title={t("复用短时间内的进程采样缓存，避免高频轮询开销")}>
+              {t("缓存快照")}
+            </span>
+          )}
+          {sampleStale && (
+            <span className="resources-meta-badge is-warn">
+              {t("旧读数")}
+            </span>
+          )}
+          {sampleEstimated && (
+            <span className="resources-meta-badge is-warn" title={snapshot.sampleMethod === "ps_lifetime_avg" ? t("当前环境回退到 ps 进程生命期平均 CPU，仅供参考") : t("进程表暂不可用，仅显示主机自身内存估算")}>
+              {t("估算值")}
+            </span>
+          )}
+        </div>
         <div className="resources-sparkline-row">
           <div className="resources-sparkline-box">
             <span>{t("内存趋势")}</span>
@@ -675,6 +719,7 @@ function ResourcesDialog({
           loading={loading}
           error={error}
           sort={sort}
+          serverTimeOffset={targetHost.connection.state.serverTimeOffset ?? 0}
           stoppingKey={stoppingKey}
           onRequestStop={onRequestStop}
         />
@@ -937,6 +982,7 @@ export function MobileResourcesDialog({
         loading={loading}
         error={error}
         sort={sort}
+        serverTimeOffset={targetHost.connection.state.serverTimeOffset ?? 0}
         forceReadOnly
       />
     </CreationDialog>

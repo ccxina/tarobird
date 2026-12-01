@@ -12,10 +12,15 @@ export const HOST_BALANCE_RESOURCES_PATH = "/api/host-balance-resources";
  * Intentionally contains only CPU, memory, and active task counts — no hostnames,
  * paths, environment variables, or conversation contents.
  */
+export const hostBalanceCpuSourceSchema = z.enum(["cpu_ticks", "loadavg_estimate", "unavailable"]);
+export type HostBalanceCpuSource = z.infer<typeof hostBalanceCpuSourceSchema>;
+
 export const hostBalanceResourcesSchema = z.object({
   cpuPercent: z.number().min(0).max(100),
   cpuCores: z.number().int().positive().max(1024),
   loadAvg1m: z.number().min(0).max(10_000),
+  cpuSource: hostBalanceCpuSourceSchema.optional(),
+  cpuWindowMs: z.number().int().nonnegative().max(60_000).optional(),
   memoryUsedPercent: z.number().min(0).max(100),
   memoryFreeBytes: z.number().int().nonnegative().safe(),
   memoryTotalBytes: z.number().int().positive().safe(),
