@@ -249,13 +249,16 @@ export function NotificationSettings({ connection, dirtyChange, busyChange }: { 
 }
 
 
+import { formatShortcut, useKeyboardShortcuts } from "./keyboard-shortcuts.js";
+
 export function DesktopPreferences() {
   const platform = nativePlatform(), desktop = platform === "macos" || platform === "windows";
+  const shortcuts = useKeyboardShortcuts();
   const [autostart, setAuto] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   useEffect(() => { if (desktop) void autostartEnabled().then(setAuto).catch(() => undefined); }, [desktop]);
   if (!desktop) return null;
   return <><SettingsGroupHeading scope="device">{t("桌面")}</SettingsGroupHeading><div className="settings-group"><label className="settings-row"><span>{t("登录电脑时自动启动")}</span><input type="checkbox" checked={autostart} disabled={busy} onChange={(e) => {
     const enabled = e.target.checked; setBusy(true); setError("");
     void setAutostart(enabled).then(() => setAuto(enabled)).catch(() => setError(t("设置失败"))).finally(() => setBusy(false));
-  }}/></label></div><p className="settings-note muted">{t("全局快捷键：")}{platform === "macos" ? "⌘" : "Ctrl"} + Shift + T</p>{error && <p role="alert" className="error-text">{error}</p>}</>;
+  }}/></label></div><p className="settings-note muted">{t("全局快捷键：")}{formatShortcut(shortcuts.show_app, platform === "macos")}</p>{error && <p role="alert" className="error-text">{error}</p>}</>;
 }

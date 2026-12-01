@@ -27,6 +27,36 @@ mod navigation;
 mod fresh_install;
 use window_activation::show;
 
+struct GlobalShortcutState(std::sync::Mutex<Option<String>>);
+
+#[tauri::command]
+fn desktop_set_global_shortcut(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, GlobalShortcutState>,
+    action: String,
+    accelerator: String,
+) -> Result<serde_json::Value, String> {
+    if action != "show_app" || accelerator.trim().is_empty() || accelerator.len() > 80 {
+        return Err("invalid_shortcut".into());
+    }
+    let next = accelerator.trim().to_string();
+    if next == "Control+Alt+Command+Escape" {
+        return Err("shortcut_reserved".into());
+    }
+    let mut guard = state.0.lock().map_err(|_| "shortcut_state_unavailable".to_string())?;
+    if guard.as_deref() == Some(next.as_str()) {
+        return Ok(serde_json::json!({ "ok": true, "registered": true, "accelerator": next }));
+    }
+    if app.global_shortcut().register(next.as_str()).is_err() {
+        return Err("shortcut_registration_failed".into());
+    }
+    if let Some(old) = guard.take() {
+        let _ = app.global_shortcut().unregister(old.as_str());
+    }
+    *guard = Some(next.clone());
+    Ok(serde_json::json!({ "ok": true, "registered": true, "accelerator": next }))
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceIdentity { device_id: String, key_ref: String, public_key: String }
@@ -187,7 +217,7 @@ fn main() {
             notifications::desktop_notifications_supported, notifications::desktop_notification_permission,
             notifications::desktop_notification_context,
             notifications::desktop_notification_show, notifications::desktop_notification_peek,
-            notifications::desktop_notification_ack, notifications::desktop_notification_clear, notifications::desktop_notification_settings, desktop_network_settings,
+            notifications::desktop_notification_ack, notifications::desktop_notification_clear, notifications::desktop_notification_settings, desktop_network_settings, desktop_set_global_shortcut,
             transport::net_document, transport::net_allocate, transport::net_cancel, transport::net_http_open, transport::net_http_read,
             transport::net_socket_open, transport::net_socket_send, transport::net_socket_ack, transport::net_socket_close])
         .setup(|app| {
@@ -208,10 +238,20 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
             tray.build(app)?;
+            let mut initial_registered = false;
             optional_shortcut::register(
-                || app.global_shortcut().register("CommandOrControl+Shift+T"),
+                || {
+                    let result = app.global_shortcut().register("CommandOrControl+Shift+T");
+                    if result.is_ok() { initial_registered = true; }
+                    result
+                },
                 |message| optional_shortcut::warn(std::io::stderr(), message),
             );
+            app.manage(GlobalShortcutState(std::sync::Mutex::new(if initial_registered {
+                Some("CommandOrControl+Shift+T".to_string())
+            } else {
+                None
+            })));
             Ok(())
         })
         .build(tauri::generate_context!()).expect("TaroBird desktop startup failed")

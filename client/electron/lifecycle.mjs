@@ -9,6 +9,7 @@ export function installDesktopLifecycle(electron, { createWindow, addon, icon, p
   addon?.initializeNotifications();
   let window, creating, tray, quitting = false, registered = false, restarting = false, prepared = false, preparing, sharing = [], emergency = false;
   const STOP_SHORTCUT = 'Control+Alt+Command+Escape';
+  let currentShowShortcut = 'CommandOrControl+Shift+T';
   const links = [];
   const remember = raw => {
     if (typeof raw !== 'string' || raw.length > 2048) return;
@@ -154,10 +155,44 @@ export function installDesktopLifecycle(electron, { createWindow, addon, icon, p
     ]));
     if (production) {
       app.setAsDefaultProtocolClient('tarocub');
-      registered = globalShortcut.register('CommandOrControl+Shift+T', () => void show());
+      registered = globalShortcut.register(currentShowShortcut, () => void show());
     }
     await show();
     return { window, shortcutRegistered: registered };
   };
-  return { start, show, handleArgs, setSharing, restart: () => { restarting = true; app.quit(); }, get quitting() { return quitting; }, get window() { return window; } };
+  /** Rebind the global show-window shortcut without dropping the previous
+   * binding when OS registration fails or the accelerator collides with
+   * the screen-sharing emergency stop shortcut. */
+  const setGlobalShortcut = (action, accelerator) => {
+    if (action !== 'show_app' || typeof accelerator !== 'string' || !accelerator.trim() || accelerator.length > 80) {
+      throw new Error('invalid_shortcut');
+    }
+    const next = accelerator.trim();
+    if (next === STOP_SHORTCUT) throw new Error('shortcut_reserved');
+    if (next === currentShowShortcut && registered) {
+      return { ok: true, registered: true, accelerator: currentShowShortcut };
+    }
+    if (!app.isReady() || !globalShortcut?.register) {
+      currentShowShortcut = next;
+      return { ok: true, registered: false, accelerator: currentShowShortcut };
+    }
+    let nextOk = false;
+    try {
+      nextOk = Boolean(globalShortcut.register(next, () => void show()));
+    } catch {
+      nextOk = false;
+    }
+    if (!nextOk) {
+      return { ok: false, registered, accelerator: currentShowShortcut };
+    }
+    const previous = currentShowShortcut;
+    const wasRegistered = registered;
+    currentShowShortcut = next;
+    registered = true;
+    if (wasRegistered && previous !== next) {
+      try { globalShortcut.unregister(previous); } catch {}
+    }
+    return { ok: true, registered: true, accelerator: currentShowShortcut };
+  };
+  return { start, show, handleArgs, setSharing, setGlobalShortcut, restart: () => { restarting = true; app.quit(); }, get quitting() { return quitting; }, get window() { return window; } };
 }
