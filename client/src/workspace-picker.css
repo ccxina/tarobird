@@ -1,35 +1,3 @@
-/* Header workspace indicator (desktop only: on phones it crowded the title and Host; 对话详情 still shows it). */
-.header-workspace-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 11em;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.4;
-  font-weight: 500;
-}
-.header-workspace-name > svg {
-  flex: 0 0 auto;
-  opacity: 0.78;
-}
-.header-workspace-name > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-@media (max-width: 760px) {
-  .header-workspace-name {
-    display: none;
-  }
-}
-
 /* BotSettings workspace trigger */
 .bot-workspace-trigger {
   max-width: 100%;
