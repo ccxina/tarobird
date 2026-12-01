@@ -2335,7 +2335,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       key: string;
       otherKey?: string;
       answerKey: string;
-      questionIndex: number;
+      renderedQuestionIndex?: number;
       type: "string" | "number" | "integer" | "boolean" | "array";
       required: boolean;
       constrained: boolean;
@@ -2344,7 +2344,9 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       minItems?: number;
       maxItems?: number;
       options: ElicitationOption[];
+      renderedOptions: ElicitationOption[];
     }> = [];
+    let nextRenderedQuestionIndex = 0;
     const questions: Array<{
       question: string;
       header: string;
@@ -2415,11 +2417,20 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         if (typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems)) maxItems = schema.maxItems;
       }
       const multiSelect = schemaType === "array";
+      const allowFreeText = !constrained || Boolean(otherKey);
+      // Mirror card-actions.ts normalizeAskUserQuestions: blank option labels are
+      // dropped before rendering, and a constrained question with zero non-blank
+      // options is omitted from the rendered card. Track the exact rendered option
+      // list and rendered question index so structured selection indices stay aligned.
+      const renderedOptions = options.filter((opt) => opt.label.trim().length > 0);
+      const renderedQuestionIndex = Boolean(answerKey.trim()) && (renderedOptions.length > 0 || allowFreeText)
+        ? nextRenderedQuestionIndex++
+        : undefined;
       fieldMap.push({
         key,
         ...(otherKey ? { otherKey } : {}),
         answerKey,
-        questionIndex,
+        ...(renderedQuestionIndex !== undefined ? { renderedQuestionIndex } : {}),
         type: schemaType,
         required: required.has(key),
         constrained,
@@ -2428,16 +2439,17 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         ...(minItems !== undefined ? { minItems } : {}),
         ...(maxItems !== undefined ? { maxItems } : {}),
         options,
+        renderedOptions,
       });
       questions.push({
         question: answerKey,
         header,
         multi_select: multiSelect,
         required: required.has(key),
-        allowFreeText: !constrained || Boolean(otherKey),
+        allowFreeText,
         ...(multiSelect && minItems !== undefined ? { min_selections: minItems } : {}),
         ...(multiSelect && maxItems !== undefined ? { max_selections: maxItems } : {}),
-        options: options.map(({ label, description }) => ({ label, ...(description ? { description } : {}) })),
+        options: renderedOptions.map(({ label, description }) => ({ label, ...(description ? { description } : {}) })),
       });
     }
 
@@ -2482,8 +2494,20 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       const explicitOtherRaw = answers[otherKey];
       return typeof explicitOtherRaw === "string" ? explicitOtherRaw.trim() : "";
     };
+    const selectionsByQuestion = new Map<string, Record<string, unknown>>();
+    if (rawSelections) {
+      for (const entry of rawSelections) {
+        const rec = asRecord(entry);
+        const qKey = typeof rec?.question === "string" ? rec.question : "";
+        if (qKey && !selectionsByQuestion.has(qKey)) selectionsByQuestion.set(qKey, rec!);
+      }
+    }
     for (const field of fieldMap) {
-      const selObj = rawSelections ? asRecord(rawSelections[field.questionIndex]) : null;
+      const selObj = selectionsByQuestion.size > 0
+        ? selectionsByQuestion.get(field.answerKey) ?? null
+        : rawSelections && field.renderedQuestionIndex !== undefined
+          ? asRecord(rawSelections[field.renderedQuestionIndex])
+          : null;
       const selOptionsRaw = selObj && Array.isArray(selObj.options) ? selObj.options : undefined;
       const selText = typeof selObj?.text === "string" ? selObj.text.trim() : "";
       const hasStructuredEntry = Boolean(selOptionsRaw);
@@ -2491,10 +2515,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       if (hasStructuredEntry && selOptionsRaw) {
         structuredOptionValues = [];
         for (const pos of selOptionsRaw) {
-          if (typeof pos !== "number" || !Number.isInteger(pos) || pos < 0 || pos >= field.options.length) {
+          if (typeof pos !== "number" || !Number.isInteger(pos) || pos < 0 || pos >= field.renderedOptions.length) {
             return { action: "decline" };
           }
-          structuredOptionValues.push(field.options[pos]!.value);
+          structuredOptionValues.push(field.renderedOptions[pos]!.value);
         }
       }
 

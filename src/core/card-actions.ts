@@ -373,7 +373,7 @@ function askFormPiSelections(questions: AskUserQuestionCardQuestion[], formValue
 function askFormAntigravitySelections(
   questions: AskUserQuestionCardQuestion[],
   formValue: Record<string, unknown>,
-): Array<{ options: number[]; text?: string } | null> {
+): Array<{ question: string; options: number[]; text?: string } | null> {
   return questions.map((question, index) => {
     const selectedRaw = askFormSelectedValues(formValue[askFormFieldName(index)])
       .map((value) => value.trim())
@@ -406,7 +406,7 @@ function askFormAntigravitySelections(
     }
     const raw = formValue[askFormOtherFieldName(index)];
     const text = !question.allowFreeText ? undefined : question.input && typeof raw === "string" ? raw : stringValue(raw);
-    return { options: [...new Set(positions)], ...(text !== undefined ? { text } : {}) };
+    return { question: question.question, options: [...new Set(positions)], ...(text !== undefined ? { text } : {}) };
   });
 }
 

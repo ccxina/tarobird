@@ -1961,6 +1961,49 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
       },
     });
 
+    // 5. Blank enum option labels (and a preceding constrained question with only blank labels that
+    //    card normalization omits) must NOT shift structured option or question indices.
+    const beforeBlankCards = sentCards.length;
+    const elicitBlankOptions = server.requestElicitation({
+      message: "Blank option alignment",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0_blank: { type: "string", title: "All blank?", enum: ["", "   "] },
+          q1: { type: "string", title: "Choose color", enum: ["", "Blue", "Green"] },
+        },
+      },
+    });
+    await waitFor(() => sentCards.length > beforeBlankCards);
+    const blankCardEntry = sentCards.at(-1)!;
+    const blankCard = blankCardEntry.card as {
+      body: { elements: Array<{ elements: Array<{ name?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> }> };
+    };
+    const blankSubmitBtn = blankCard.body.elements[0]!.elements.find((el) => el.name === "askq_submit");
+    const blankCallbackValue = blankSubmitBtn?.behaviors?.[0]?.value as Record<string, unknown>;
+    await handleCoreCardAction({
+      channel,
+      runtime,
+      locale: "en",
+      event: {
+        chatId: "chat-reg-1",
+        messageId: blankCardEntry.messageId,
+        operator: { openId: "owner-1" },
+        action: {
+          value: blankCallbackValue,
+          formValue: {
+            q0: "0", // First rendered question = q1 ("Choose color"), first rendered option = "Blue"
+          },
+        },
+      },
+      config: { allowedOpenIds: ["owner-1"] },
+    });
+    await waitFor(() => server.clientResponses.has(elicitBlankOptions));
+    expect(server.clientResponses.get(elicitBlankOptions)?.result).toEqual({
+      action: "accept",
+      content: { q1: "Blue" },
+    });
+
     server.text("Edge cases verified.");
     server.respondPrompt();
     const res = await turn;
