@@ -7405,5 +7405,7 @@
   "系统未能注册全局快捷键 {0}，当前未启用全局唤出。": "System could not register global shortcut {0}; global summon is currently inactive.",
   "当前快捷键：未注册": "Current shortcut: Not registered",
   "未注册": "Not registered",
-  "重试注册": "Retry registration"
+  "重试注册": "Retry registration",
+  "未能注册已保存的全局快捷键 {0}，当前回退生效的 {1} 与「{2}」重叠；请点击重试注册，或修改/恢复任一方快捷键。": "Could not register saved global shortcut {0}. Active fallback {1} overlaps with \"{2}\"; retry registration or change/reset either shortcut.",
+  "此项已保存的快捷键与当前回退生效的全局快捷键 {0} 重叠；你的设置已保留，请修改此项或在「唤出主窗口」点击重试注册。": "This saved shortcut overlaps with the active global fallback {0}. Your binding is preserved; change this shortcut or retry registration on \"Summon main window\"."
 }

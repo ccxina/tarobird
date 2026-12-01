@@ -353,6 +353,23 @@ export function toDesktopAccelerator(binding: string): string {
   }).join("+");
 }
 
+export function findGlobalFallbackConflict(
+  current: KeyboardShortcutMap,
+  runtime: GlobalShortcutRuntimeState,
+  isMac: boolean = isMacKeyboard(),
+): ShortcutId | null {
+  if (runtime.status !== "failed" || !runtime.activeBinding) return null;
+  const active = normalizeShortcut(runtime.activeBinding);
+  if (!active) return null;
+  const activeSig = platformSignature(active, isMac);
+  for (const def of SHORTCUT_DEFINITIONS) {
+    if (def.id === "show_app") continue;
+    const other = normalizeShortcut(current[def.id]);
+    if (other && platformSignature(other, isMac) === activeSig) return def.id;
+  }
+  return null;
+}
+
 export function findShortcutConflict(
   id: ShortcutId,
   binding: string,

@@ -6,6 +6,7 @@ import {
   DEFAULT_KEYBOARD_SHORTCUTS,
   SCREEN_EMERGENCY_STOP_BINDING,
   SHORTCUT_DEFINITIONS,
+  findGlobalFallbackConflict,
   formatShortcut,
   isMacKeyboard,
   resetAllKeyboardShortcuts,
@@ -102,6 +103,10 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
   }, [active, capturing]);
 
   const hasCustom = SHORTCUT_DEFINITIONS.some((def) => shortcuts[def.id] !== DEFAULT_KEYBOARD_SHORTCUTS[def.id]);
+  const fallbackConflictId = findGlobalFallbackConflict(shortcuts, globalRuntime, isMac);
+  const fallbackConflictDef = fallbackConflictId
+    ? SHORTCUT_DEFINITIONS.find((item) => item.id === fallbackConflictId)
+    : undefined;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -265,13 +270,20 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
         ) : filtered.map((def) => {
           const savedBinding = shortcuts[def.id];
           const isGlobalFailed = def.id === "show_app" && globalRuntime.status === "failed";
+          const isFallbackOverlap = def.id === fallbackConflictId && globalRuntime.status === "failed" && !!globalRuntime.activeBinding;
           const displayedBinding = def.id === "show_app" && globalRuntime.status !== "idle"
             ? globalRuntime.activeBinding
             : savedBinding;
           const customized = savedBinding !== def.defaultBinding;
           const isCapturing = capturing === def.id;
           return (
-            <div key={def.id} className={`settings-row shortcut-row${isCapturing ? " is-capturing" : ""}`} role="listitem" data-shortcut-id={def.id}>
+            <div
+              key={def.id}
+              className={`settings-row shortcut-row${isCapturing ? " is-capturing" : ""}`}
+              role="listitem"
+              data-shortcut-id={def.id}
+              data-runtime-conflict={isFallbackOverlap ? "show_app" : undefined}
+            >
               <div className="settings-row-text shortcut-info">
                 <div className="shortcut-title-line">
                   <span className="shortcut-title">{shortcutLabel(def)}</span>
@@ -286,8 +298,15 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
                 {isGlobalFailed && (
                   <small className="error-text shortcut-registration-alert" role="alert">
                     {globalRuntime.activeBinding
-                      ? t("未能注册已保存的全局快捷键 {0}，当前仍生效 {1}。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac), formatShortcut(globalRuntime.activeBinding, isMac))
+                      ? (fallbackConflictDef
+                        ? t("未能注册已保存的全局快捷键 {0}，当前回退生效的 {1} 与「{2}」重叠；请点击重试注册，或修改/恢复任一方快捷键。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac), formatShortcut(globalRuntime.activeBinding, isMac), shortcutLabel(fallbackConflictDef))
+                        : t("未能注册已保存的全局快捷键 {0}，当前仍生效 {1}。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac), formatShortcut(globalRuntime.activeBinding, isMac)))
                       : t("系统未能注册全局快捷键 {0}，当前未启用全局唤出。", formatShortcut(globalRuntime.failedBinding ?? savedBinding, isMac))}
+                  </small>
+                )}
+                {isFallbackOverlap && globalRuntime.activeBinding && (
+                  <small className="error-text shortcut-runtime-conflict" role="alert">
+                    {t("此项已保存的快捷键与当前回退生效的全局快捷键 {0} 重叠；你的设置已保留，请修改此项或在「唤出主窗口」点击重试注册。", formatShortcut(globalRuntime.activeBinding, isMac))}
                   </small>
                 )}
               </div>

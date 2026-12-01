@@ -3,6 +3,7 @@ import {
   DEFAULT_KEYBOARD_SHORTCUTS,
   KEYBOARD_SHORTCUTS_STORAGE_KEY,
   SCREEN_EMERGENCY_STOP_BINDING,
+  findGlobalFallbackConflict,
   findShortcutConflict,
   formatShortcut,
   getGlobalShortcutRuntimeState,
@@ -295,5 +296,13 @@ describe("keyboard-shortcuts (#191)", () => {
     expect(resetAll.ok).toBe(true);
     expect(reloadKeyboardShortcutsFromStorage()).toEqual(DEFAULT_KEYBOARD_SHORTCUTS);
     expect(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)).toBeNull();
+  });
+
+  it("detects runtime overlap when boot global fallback collides with a legally saved in-app shortcut (#191 R7)", () => {
+    const saved = { ...DEFAULT_KEYBOARD_SHORTCUTS, show_app: "Mod+Shift+U", toggle_side: "Mod+Shift+T" };
+    expect(findGlobalFallbackConflict(saved, { status: "failed", activeBinding: "Mod+Shift+T", failedBinding: "Mod+Shift+U" }, true)).toBe("toggle_side");
+    expect(findGlobalFallbackConflict(saved, { status: "ok", activeBinding: "Mod+Shift+U", failedBinding: null }, true)).toBeNull();
+    expect(findGlobalFallbackConflict(saved, { status: "failed", activeBinding: null, failedBinding: "Mod+Shift+U" }, true)).toBeNull();
+    expect(findGlobalFallbackConflict({ ...saved, toggle_side: "Mod+Shift+K" }, { status: "failed", activeBinding: "Mod+Shift+T", failedBinding: "Mod+Shift+U" }, true)).toBeNull();
   });
 });

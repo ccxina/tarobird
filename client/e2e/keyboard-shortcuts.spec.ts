@@ -374,3 +374,56 @@ test("preserves in-app edits made after closing and reopening Settings while a g
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("detects and resolves overlap when boot global fallback collides with a previously saved in-app shortcut (#191 R7)", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-fallback-overlap-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+
+  try {
+    // Session 1 legally saved show_app=U and toggle_side=T.
+    // On restart, OS rejects U and falls back to default T!
+    await page.addInitScript(() => {
+      const w = window as unknown as Record<string, any>;
+      localStorage.setItem("tarobot.keyboard-shortcuts.v1", JSON.stringify({
+        show_app: "Mod+Shift+U",
+        toggle_side: "Mod+Shift+T",
+      }));
+      w.__allowU = false;
+      w.__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+        if (accelerator === "CommandOrControl+Shift+U" && !w.__allowU) {
+          return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+        }
+        return { ok: true, registered: true, accelerator };
+      };
+    });
+
+    await pairDesktop(page, hub);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settingsDialog = page.locator("dialog.preferences-dialog");
+    await settingsDialog.locator('button[data-section="shortcuts"]').click();
+
+    const globalRow = settingsDialog.locator('[data-shortcut-id="show_app"]');
+    const sideRow = settingsDialog.locator('[data-shortcut-id="toggle_side"]');
+
+    // Both rows preserve the user's saved binding AND clearly flag the resolvable runtime overlap!
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("T");
+    await expect(sideRow.locator(".shortcut-kbd")).toContainText("T");
+    await expect(sideRow).toHaveAttribute("data-runtime-conflict", "show_app");
+    await expect(globalRow.getByRole("alert")).toContainText("重叠");
+    await expect(sideRow.getByRole("alert")).toContainText("重叠");
+
+    // Resolve via Retry once U becomes available -> conflict clears while toggle_side=T stays preserved!
+    await page.evaluate(() => { (window as unknown as Record<string, any>).__allowU = true; });
+    await globalRow.getByRole("button", { name: "重试注册", exact: true }).click();
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("U");
+    await expect(sideRow.locator(".shortcut-kbd")).toContainText("T");
+    await expect(sideRow).not.toHaveAttribute("data-runtime-conflict", "show_app");
+    await expect(sideRow.getByRole("alert")).toHaveCount(0);
+    await expect(globalRow.getByRole("alert")).toHaveCount(0);
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
