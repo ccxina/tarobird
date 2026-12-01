@@ -233,6 +233,7 @@ export class HubServer {
   private permissionOperations = new Map<string, Promise<void>>();
   private effortOperations = new Map<string, Promise<void>>();
   private readonly activeBotDispatches = new Map<string, Set<Promise<void>>>();
+  private readonly deferredQueuePullBots = new Set<string>();
   private workspaceOperations = new Map<string, Promise<void>>();
   private pendingRpc = new Map<string, Rpc>();
   private actionDispatch = new Set<string>();
@@ -1592,24 +1593,45 @@ export class HubServer {
    * - If a settings operation is already queued/running, waits until it commits or compensates.
    * - Once acquired, any subsequent global settings write waits until this dispatch completes
    *   delivering under the prior committed config before mutating Gateway. */
+  private registerBotDispatch(botId: string): () => void {
+    let release!: () => void;
+    const token = new Promise<void>((resolve) => { release = resolve; });
+    let set = this.activeBotDispatches.get(botId);
+    if (!set) { set = new Set(); this.activeBotDispatches.set(botId, set); }
+    set.add(token);
+    return () => {
+      set!.delete(token);
+      if (set!.size === 0 && this.activeBotDispatches.get(botId) === set) {
+        this.activeBotDispatches.delete(botId);
+      }
+      release();
+    };
+  }
   private async acquireBotDispatch(botId: string): Promise<() => void> {
     for (;;) {
       const pending = this.effortOperations.get(botId);
-      if (!pending) {
-        let release!: () => void;
-        const token = new Promise<void>((resolve) => { release = resolve; });
-        let set = this.activeBotDispatches.get(botId);
-        if (!set) { set = new Set(); this.activeBotDispatches.set(botId, set); }
-        set.add(token);
-        return () => {
-          set!.delete(token);
-          if (set!.size === 0 && this.activeBotDispatches.get(botId) === set) {
-            this.activeBotDispatches.delete(botId);
-          }
-          release();
-        };
-      }
+      if (!pending) return this.registerBotDispatch(botId);
       await pending.catch(() => undefined);
+    }
+  }
+  /** Bounded variant of `acquireBotDispatch` for live `queue.take` pulls (#343):
+   * returns `undefined` if a settings operation holds the barrier past `deadlineAt`,
+   * so the pull returns `null` before Gateway's 10s timeout and never later claims a turn. */
+  private async tryAcquireBotDispatch(botId: string, deadlineAt: number): Promise<(() => void) | undefined> {
+    for (;;) {
+      const pending = this.effortOperations.get(botId);
+      if (!pending) return this.registerBotDispatch(botId);
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) return undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        pending.then(() => true, () => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), remaining);
+          timer.unref();
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      if (!settled) return undefined;
     }
   }
   private async waitForActiveBotDispatches(botId: string): Promise<void> {
@@ -1632,7 +1654,12 @@ export class HubServer {
       await fn();
     });
     tracked = body.finally(() => {
-      if (this.effortOperations.get(botId) === tracked) this.effortOperations.delete(botId);
+      if (this.effortOperations.get(botId) === tracked) {
+        this.effortOperations.delete(botId);
+        if (this.deferredQueuePullBots.delete(botId)) {
+          this.scheduleDispatch(botId);
+        }
+      }
     });
     this.effortOperations.set(botId, tracked);
     return tracked;
@@ -1892,7 +1919,10 @@ export class HubServer {
       ),
     );
     const settled = (remaining?.n ?? 0) === 0;
-    if (settled) this.scheduleDispatch(botId);
+    if (settled) {
+      this.deferredQueuePullBots.delete(botId);
+      this.scheduleDispatch(botId);
+    }
     return settled;
   }
   private instanceSocket(ws: WebSocket): void {
@@ -1901,6 +1931,7 @@ export class HubServer {
     const active = () => !rejected && !this.stopping && ws.readyState === WebSocket.OPEN;
     const timeout = setTimeout(() => { if (!botId) ws.close(4001, "auth_timeout"); }, 10_000); timeout.unref();
     ws.on("message", (data) => {
+      const receivedAt = Date.now();
       tail = tail.then(async () => {
         if (!active() || botId && this.bots.get(botId)?.ws !== ws) return;
         const decoded = botId ? reader.read(data.toString()) : JSON.parse(data.toString()); if (decoded === undefined) return;
@@ -1981,11 +2012,23 @@ export class HubServer {
         if (frame.type === "instance.request") {
           if (frame.method === "queue.take") {
             const owner = botId;
+            const pullDeadlineAt = receivedAt + 2_000;
             this.trackTask((async () => {
-              const releaseDispatch = await this.acquireBotDispatch(owner);
+              const releaseDispatch = await this.tryAcquireBotDispatch(owner, pullDeadlineAt);
+              if (!releaseDispatch) {
+                this.deferredQueuePullBots.add(owner);
+                await this.send(ws, { v: 1, type: "instance.result", id: frame.id, result: null });
+                // Guard against the boundary race where the settings operation finished
+                // between tryAcquireBotDispatch timing out and deferredQueuePullBots.add (#343).
+                if (!this.effortOperations.has(owner) && this.deferredQueuePullBots.delete(owner)) {
+                  this.scheduleDispatch(owner);
+                }
+                return;
+              }
               try {
+                if (!active() || this.bots.get(owner)?.ws !== ws) return;
                 try {
-                  const result = await this.instanceRequest(owner, frame.method, frame.params, ws);
+                  const result = await this.instanceRequest(owner, frame.method, frame.params, ws, pullDeadlineAt);
                   await this.send(ws, { v: 1, type: "instance.result", id: frame.id, result });
                 } catch (error) {
                   await this.send(ws, { v: 1, type: "instance.result", id: frame.id, error: error instanceof HubError ? error.code : "invalid_request" });
@@ -2014,7 +2057,7 @@ export class HubServer {
     ws.on("close", () => {
       clearTimeout(timeout); reader.clear();
       for (const [id, lease] of this.nativeTurns) if (lease.connection.ws === ws) this.nativeTurns.delete(id);
-      if (botId && this.bots.get(botId)?.ws === ws) { this.bots.delete(botId); this.quotaAccountProofs.delete(botId); this.trackTask(this.store.botStatus(botId, { online: 0 }).then(() => this.broadcastBotStatus(botId!)).catch(() => undefined)); }
+      if (botId && this.bots.get(botId)?.ws === ws) { this.bots.delete(botId); this.quotaAccountProofs.delete(botId); this.deferredQueuePullBots.delete(botId); this.trackTask(this.store.botStatus(botId, { online: 0 }).then(() => this.broadcastBotStatus(botId!)).catch(() => undefined)); }
       for (const [id, rpc] of this.pendingRpc) if (rpc.ws === ws) { clearTimeout(rpc.timer); this.pendingRpc.delete(id); rpc.reject(new HubError("bot_offline", 503)); }
     });
   }
@@ -2075,7 +2118,7 @@ export class HubServer {
     return bot?.engine === "pi" && !bot.role && conversation.type === "direct" && !conversation.hidden;
   }
 
-  private async instanceRequest(botId: string, method: string, params: unknown, socket?: WebSocket): Promise<unknown> {
+  private async instanceRequest(botId: string, method: string, params: unknown, socket?: WebSocket, deadlineAt?: number): Promise<unknown> {
     if (method.startsWith("history.")) {
       if (!this.bots.get(botId)?.history) throw new HubError("history_unsupported", 409);
       if (method === "history.authorize") return this.conversationHistory.authorizeWorker(botId, params);
@@ -2125,21 +2168,32 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
-      // Bound how long a live pull waits on pending global reconciliation strictly below
-      // Gateway's 10s `takeQueued` timeout so a slow config rename never tears down the
-      // healthy Bot WebSocket: return null if still pending and let the background
-      // reconciliation + `scheduleDispatch` wake the queue once settled (#343).
+      // Bound the total live pull wait (settings barrier + pending global reconciliation)
+      // strictly below Gateway's 10s `takeQueued` timeout so slow config commits or ongoing
+      // settings operations never tear down the healthy Bot WebSocket: return null if still
+      // pending and wake the queue once settings/reconciliation settle (#343).
+      const remaining = Math.max(0, (deadlineAt ?? (Date.now() + 2_000)) - Date.now());
       const reconcileWork = this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => false);
       this.trackTask(reconcileWork.then(() => undefined));
+      const deferPull = () => {
+        this.deferredQueuePullBots.add(botId);
+        this.trackTask(reconcileWork.then((settled) => {
+          if (settled && !this.effortOperations.has(botId) && this.deferredQueuePullBots.delete(botId)) {
+            this.scheduleDispatch(botId);
+          }
+        }));
+        return null;
+      };
+      if (remaining <= 0) return deferPull();
       let pullWaitTimer: ReturnType<typeof setTimeout> | undefined;
       const reconciled = await Promise.race([
         reconcileWork,
         new Promise<boolean>((resolve) => {
-          pullWaitTimer = setTimeout(() => resolve(false), 2_000);
+          pullWaitTimer = setTimeout(() => resolve(false), remaining);
           pullWaitTimer.unref();
         }),
       ]).finally(() => { if (pullWaitTimer) clearTimeout(pullWaitTimer); });
-      if (!reconciled) return null;
+      if (!reconciled || (deadlineAt !== undefined && Date.now() >= deadlineAt)) return deferPull();
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
       const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;

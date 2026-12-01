@@ -580,5 +580,90 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       overrideModel: undefined,
       overrideEffort: "low",
     });
-  }, 60_000);
+
+    // --- Case 8 (#343 R15): Ongoing settings PUT holding `effortOperations` during production 18s
+    //     reconcile probe: live `queue.take` MUST bound its total wait (including settings-lock wait)
+    //     from frame receipt, return null in ~2s without entering `instanceRequest("queue.take")` or
+    //     closing the healthy WS, keep the settings PUT alive (200, not 503), and once rename settles
+    //     dispatch the held message ONCE over the SAME WebSocket with cleared Luna & preserved low! ---
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    let r15ShortenInitial = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        r15ShortenInitial = true;
+        return origCallBot(id, method, params, 350);
+      }
+      if (id === "bot_r11" && method === "model.get" && r15ShortenInitial) {
+        r15ShortenInitial = false;
+        return origCallBot(id, method, params, 350);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+    let enteredRename9!: () => void;
+    const rename9Entered = new Promise<void>((r) => { enteredRename9 = r; });
+    let releaseRename9!: () => void;
+    const rename9Gate = new Promise<void>((r) => { releaseRename9 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename9();
+      await rename9Gate;
+    };
+
+    const r15Global = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-astra", scope: "global" });
+    await rename9Entered;
+    expect((await r15Global).status).toBe(504);
+
+    // Restore PRODUCTION 18s callBot timeout and start a subsequent conversation effort PUT
+    // which enters `effortOperations` and waits on the 18s `model.get` reconcile probe!
+    (hub as any).callBot = origCallBot;
+    const wsBeforeSettingsLockPull = (hub as any).bots.get("bot_r11").ws;
+    const r15EffortPut = api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" });
+    await vi.waitFor(() => {
+      expect((hub as any).effortOperations.has("bot_r11")).toBe(true);
+      expect((hub as any).pendingGlobalReconcileProbes.has("bot_r11")).toBe(true);
+    }, { timeout: 5_000 });
+
+    // Spy on instanceRequest("queue.take") entries during the blocked pull
+    const origInstanceRequest = (hub as any).instanceRequest.bind(hub);
+    let queueTakeEntriesDuringLock = 0;
+    (hub as any).instanceRequest = (botId: string, method: string, params: unknown, socket?: unknown, deadlineAt?: number) => {
+      if (method === "queue.take" && (hub as any).effortOperations.has("bot_r11")) queueTakeEntriesDuringLock += 1;
+      return origInstanceRequest(botId, method, params, socket, deadlineAt);
+    };
+
+    receivedTurns.length = 0;
+    const r15Sent = await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "r15_pull_while_settings_locked", text: "r15 live pull while settings lock held", attachments: [] });
+
+    const r15PullStartedAt = Date.now();
+    const r15PullResult = await gw.transport.takeQueued(convB.id);
+    const r15PullElapsedMs = Date.now() - r15PullStartedAt;
+    expect(r15PullResult).toBeNull();
+    expect(r15PullElapsedMs).toBeLessThan(5_000);
+    expect(queueTakeEntriesDuringLock).toBe(0);
+    // Healthy Bot WebSocket MUST remain open (same socket instance, zero 1006 disconnect)!
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsBeforeSettingsLockPull);
+    expect(wsBeforeSettingsLockPull.readyState).toBe(WebSocket.OPEN);
+    // Queued message MUST remain unclaimed (pending/dispatched=0) and zero turns delivered!
+    const r15Delivery = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status,dispatched FROM deliveries WHERE message_id=? AND bot_id=?",
+      [r15Sent.message.id, "bot_r11"],
+    );
+    expect(r15Delivery).toEqual({ status: "pending", dispatched: 0 });
+    expect(receivedTurns).toEqual([]);
+
+    // Release slow rename -> ongoing effort PUT succeeds (200, NOT 503!), Luna override clears,
+    // and the deferred pull wakes to dispatch the held message ONCE over the SAME WebSocket!
+    releaseRename9();
+    expect((await r15EffortPut).status).toBe(200);
+    await vi.waitFor(async () => {
+      expect(receivedTurns).toHaveLength(1);
+    }, { timeout: 10_000 });
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsBeforeSettingsLockPull);
+    expect(receivedTurns[0]).toMatchObject({
+      text: "r15 live pull while settings lock held",
+      committedModel: "gpt-6-astra",
+      overrideModel: undefined,
+      overrideEffort: "low",
+    });
+    (hub as any).instanceRequest = origInstanceRequest;
+  }, 75_000);
 });
