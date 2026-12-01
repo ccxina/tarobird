@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { hashSecret } from "../src/hub/auth.js";
 import { messageHostId } from "../src/hub/bot-messages.js";
 import { desktopTls } from "../src/hub/desktop-tls.js";
@@ -962,5 +962,98 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     await hubA.dispatch.sweep();
     expect((await hubA.dispatch.show(owner, missingPeerTicket.id)).status).toBe("cancelled");
+
+    // --- 9. R6: Pause then Cancel while the pause /dispatch/stop reply is in flight MUST preserve
+    //        cancel intent, send /dispatch/stop(action='cancel') to Host C, and settle to cancelled! ---
+    const pauseThenCancelTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r6_pause_cancel_create",
+      title: "Pause overtaken by cancel job",
+      request: "Execute on C, lose ack, pause then cancel before pause ack returns",
+      conversationId: home.id,
+    });
+    let r6DropRun = true;
+    let r6HoldPauseStop = true;
+    let r6PauseAckEntered!: () => void;
+    const r6PauseAckEnteredPromise = new Promise<void>(r => { r6PauseAckEntered = r; });
+    let r6ReleasePauseAck!: () => void;
+    const r6PauseAckGate = new Promise<void>(r => { r6ReleasePauseAck = r; });
+    const r6StopActions: string[] = [];
+
+    hubA.dispatch.remote!.networkPeers = origNetworkPeers;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r6DropRun) {
+        r6DropRun = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new Error("simulated_r6_lost_ack");
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop") {
+        const stopBody = data as { action?: string };
+        r6StopActions.push(String(stopBody.action));
+        const reply = await origCallPeer(host, sourceBot, routePath, data, requestId);
+        if (stopBody.action === "pause" && r6HoldPauseStop) {
+          r6HoldPauseStop = false;
+          r6PauseAckEntered();
+          await r6PauseAckGate;
+        }
+        return reply;
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r6_pause_cancel_go",
+      ticketId: pauseThenCancelTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_r6_lost_ack");
+
+    // Step 1: Owner clicks pause -> Host C receives pause, pause reply is held on the wire.
+    const pausePromise = hubA.dispatch.action("owner", pauseThenCancelTicket.id, {
+      requestId: "req_r6_action_pause",
+      action: "pause",
+    });
+    await r6PauseAckEnteredPromise;
+
+    // Step 2: Before pause reply returns, owner clicks cancel -> durable marker upgrades pause -> cancel!
+    const cancelPromise = hubA.dispatch.action("owner", pauseThenCancelTicket.id, {
+      requestId: "req_r6_action_cancel",
+      action: "cancel",
+    });
+    await vi.waitFor(async () => {
+      const m = await hubA.store.db.get<{ value: string }>(
+        "SELECT value FROM meta WHERE key=?",
+        [`dispatch:uncertain-start:${pauseThenCancelTicket.id}`],
+      );
+      expect(JSON.parse(m!.value).stopRequested).toBe("cancel");
+    }, { timeout: 3_000 });
+
+    // Step 3: Release the older pause reply -> MUST preserve cancel intent and send action='cancel' to Host C!
+    r6ReleasePauseAck();
+    await Promise.all([pausePromise, cancelPromise]);
+
+    const afterPauseCancel = await hubA.dispatch.show(owner, pauseThenCancelTicket.id);
+    expect(afterPauseCancel.status).toBe("working");
+    expect(afterPauseCancel.paused).toBe(true);
+    expect(afterPauseCancel.attempts.at(-1)?.stopRequested).toBe("cancel");
+    expect(r6StopActions).toContain("cancel");
+    const r6RemoteRow = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, lose ack, pause then cancel before pause ack returns"],
+    );
+    expect(r6RemoteRow?.stop_requested).toBe("cancel");
+
+    // Step 4: Sweep also sends cancel (never downgrades to pause), and once C worker stops it settles to cancelled!
+    await hubA.dispatch.sweep();
+    expect(r6StopActions.at(-1)).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r6RemoteRow!.input_message_id, r6RemoteRow!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, pauseThenCancelTicket.id)).status).toBe("cancelled");
   }, 30_000);
 });

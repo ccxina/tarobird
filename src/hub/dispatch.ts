@@ -1484,11 +1484,12 @@ export class HubDispatch {
           const batchId = await this.db.transaction(async () => {
             const latest = await this.readUncertainRemoteStart(ticketId);
             if (!latest) return undefined;
+            const effectiveIntent = latest.stopRequested === "cancel" ? "cancel" : intent;
             const current = this.ticket(await this.requireTicket(ticketId));
             const next: DispatchTicket = {
               ...current,
-              status: intent === "cancel" ? "cancelled" : "queued",
-              paused: intent === "pause",
+              status: effectiveIntent === "cancel" ? "cancelled" : "queued",
+              paused: effectiveIntent === "pause",
               updatedAt: Date.now(),
             };
             await this.save(next);
@@ -1535,24 +1536,29 @@ export class HubDispatch {
             downloadedArtifacts = await this.downloadRemoteArtifacts(peer, snap.dispatcher, snap.current.conversationId, snap.home?.ownerId ?? "owner", reconciledAttempt, st.artifacts);
           }
         }
-        const batchId = await this.db.transaction(async () => {
+        const commit = await this.db.transaction(async () => {
           const latest = await this.readUncertainRemoteStart(ticketId);
           if (!latest) return undefined;
+          // Merge any stronger stop intent (pause -> cancel) persisted while the network RPC was in flight (#88).
+          const effectiveIntent: "pause" | "cancel" = latest.stopRequested === "cancel" ? "cancel" : intent;
           const current = this.ticket(await this.requireTicket(ticketId));
           const alreadyHasAttempt = current.attempts.some(a => a.remoteTicketId === reply!.remoteTicketId);
+          const mergedAttempt: TicketAttempt = { ...reconciledAttempt, stopRequested: effectiveIntent };
           const attemptEntry: TicketAttempt = settled
-            ? { ...reconciledAttempt, endedAt: Date.now(), outcome: reply!.status === "completed" ? "completed" : "cancelled" }
-            : reconciledAttempt;
-          const nextAttempts = alreadyHasAttempt
-            ? current.attempts.map(a => a.remoteTicketId === reply!.remoteTicketId ? { ...a, ...attemptEntry, id: a.id } : a)
+            ? { ...mergedAttempt, endedAt: Date.now(), outcome: reply!.status === "completed" ? "completed" : "cancelled" }
+            : mergedAttempt;
+          const nextAttempts: TicketAttempt[] = alreadyHasAttempt
+            ? current.attempts.map(a => a.remoteTicketId === reply!.remoteTicketId
+              ? { ...a, ...attemptEntry, id: a.id, stopRequested: (a.stopRequested === "cancel" || effectiveIntent === "cancel") ? "cancel" : effectiveIntent }
+              : a)
             : [...current.attempts, attemptEntry].slice(-32);
           const nextStatus: TicketStatus = settled
-            ? (intent === "cancel" ? "cancelled" : reply!.status === "completed" ? "needs_review" : "queued")
+            ? (effectiveIntent === "cancel" ? "cancelled" : reply!.status === "completed" ? "needs_review" : "queued")
             : "working";
           const next: DispatchTicket = {
             ...current,
             status: nextStatus,
-            paused: settled ? intent === "pause" : true,
+            paused: settled ? effectiveIntent === "pause" : true,
             hostId: snap.uncertain.hostId,
             hostName: snap.uncertain.hostName,
             ...(snap.uncertain.hostSelectionReason ? { hostSelectionReason: snap.uncertain.hostSelectionReason } : {}),
@@ -1563,11 +1569,18 @@ export class HubDispatch {
           };
           await this.save(next);
           await this.clearUncertainRemoteStart(ticketId);
-          return settled ? next.batchId : undefined;
+          return {
+            batchId: settled ? next.batchId : undefined,
+            needsEscalatedStop: !settled && effectiveIntent === "cancel" && intent !== "cancel",
+            ticket: next,
+          };
         });
+        if (commit?.needsEscalatedStop) {
+          await this.notifyStop(commit.ticket);
+        }
         this.markAutoAdvanceDirty(snap.current.dispatcherBotId);
         this.options.changed?.(snap.current.dispatcherBotId);
-        if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+        if (commit?.batchId) await this.maybePublishBatchSummary(commit.batchId, await this.options.source());
         return;
       }
 
@@ -1657,105 +1670,123 @@ export class HubDispatch {
     const pending = this.stoppingAttempts.get(attempt.id);
     if (pending) return pending;
     const work = (async () => {
-      if (attempt.remoteTicketId && attempt.hostId && this.remote) {
-        const info = await this.db.serial(async () => {
-          const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
-          if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
-          const dispatcher = await this.dispatcher(ticket.dispatcherBotId);
-          const home = await this.conversationStateOf(ticket.dispatcherBotId, current.conversationId);
-          return { current, last, dispatcher, home };
-        });
-        if (!info) return;
-        const peers = await this.remote.networkPeers();
-        const peer = peers.find(p => `hub_${createHash("sha256").update(Buffer.from(p.publicKey, "base64")).digest("hex")}` === attempt.hostId);
-        let stoppedRemote = false;
-        let remoteStatus: string | undefined;
-        if (!peer) {
-          // Peer temporarily missing from directory cannot confirm remote stop:
-          // keep working/paused and stopRequested until peer returns and confirms (#88).
-          return;
-        }
-        try {
-          const reply = remoteDispatchStopResponseSchema.parse(await this.remote.callPeer(
-            peer,
-            { id: info.dispatcher.id, name: info.dispatcher.name },
-            "/api/bot-messages/dispatch/stop",
-            { remoteTicketId: attempt.remoteTicketId, action: info.last.stopRequested! },
-            derivedRequestId(`stop_${attempt.id}_`, info.last.stopRequested!),
-          ));
-          stoppedRemote = reply.stopped || reply.status === "cancelled";
-          remoteStatus = reply.status;
-        } catch (error) {
-          // Only 404 (ticket_not_found) confirms the remote ticket does not exist on the peer;
-          // transport/5xx and 403/410 auth/membership errors cannot confirm a live task stopped (#88).
-          if (error instanceof HubError && error.status === 404 && info.last.stopRequested === "cancel") {
-            stoppedRemote = true;
-          } else {
+        if (attempt.remoteTicketId && attempt.hostId && this.remote) {
+          for (let pass = 0; pass < 2; pass++) {
+            const info = await this.db.serial(async () => {
+              const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
+              if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
+              const dispatcher = await this.dispatcher(ticket.dispatcherBotId);
+              const home = await this.conversationStateOf(ticket.dispatcherBotId, current.conversationId);
+              return { current, last, dispatcher, home };
+            });
+            if (!info) return;
+            const sentIntent = info.last.stopRequested!;
+            const peers = await this.remote.networkPeers();
+            const peer = peers.find(p => `hub_${createHash("sha256").update(Buffer.from(p.publicKey, "base64")).digest("hex")}` === attempt.hostId);
+            let stoppedRemote = false;
+            let remoteStatus: string | undefined;
+            if (!peer) {
+              // Peer temporarily missing from directory cannot confirm remote stop:
+              // keep working/paused and stopRequested until peer returns and confirms (#88).
+              return;
+            }
+            try {
+              const reply = remoteDispatchStopResponseSchema.parse(await this.remote.callPeer(
+                peer,
+                { id: info.dispatcher.id, name: info.dispatcher.name },
+                "/api/bot-messages/dispatch/stop",
+                { remoteTicketId: attempt.remoteTicketId, action: sentIntent },
+                derivedRequestId(`stop_${attempt.id}_`, sentIntent),
+              ));
+              stoppedRemote = reply.stopped || reply.status === "cancelled";
+              remoteStatus = reply.status;
+            } catch (error) {
+              // Only 404 (ticket_not_found) confirms the remote ticket does not exist on the peer;
+              // transport/5xx and 403/410 auth/membership errors cannot confirm a live task stopped (#88).
+              if (error instanceof HubError && error.status === 404) {
+                const latestStop = await this.db.serial(async () => {
+                  const current = this.ticket(await this.requireTicket(ticket.id));
+                  return current.attempts.at(-1)?.stopRequested;
+                });
+                if (latestStop === "cancel") stoppedRemote = true;
+                else return;
+              } else {
+                return;
+              }
+            }
+            if (remoteStatus === "completed" || remoteStatus === "failed") {
+              if (!peer) return;
+              let statusResp: ReturnType<typeof remoteDispatchStatusResponseSchema.parse>;
+              try {
+                statusResp = remoteDispatchStatusResponseSchema.parse(await this.remote.callPeer(
+                  peer,
+                  { id: info.dispatcher.id, name: info.dispatcher.name },
+                  "/api/bot-messages/dispatch/status",
+                  { remoteTicketId: attempt.remoteTicketId },
+                  derivedRequestId(`st_${attempt.id}_`, `${Date.now()}`),
+                ));
+              } catch {
+                return; // Transient read failure: retry on next sweep instead of dropping completed work.
+              }
+              const downloadedArtifacts = statusResp.status === "completed"
+                ? await this.downloadRemoteArtifacts(peer, info.dispatcher, info.current.conversationId, info.home?.ownerId ?? "owner", info.last, statusResp.artifacts)
+                : [];
+              const batchId = await this.db.transaction(async () => {
+                const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
+                if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
+                const { waitingFor: _w, ...endedBase } = last;
+                const finished = statusResp.status === "completed";
+                const status: TicketStatus = last.stopRequested === "cancel" ? "cancelled" : finished ? "needs_review" : "queued";
+                const next: DispatchTicket = {
+                  ...current,
+                  status,
+                  paused: last.stopRequested === "pause",
+                  ...(statusResp.result ? { result: statusResp.result.slice(-RESULT_CHARS) } : {}),
+                  ...(downloadedArtifacts.length ? { artifacts: downloadedArtifacts } : {}),
+                  attempts: [...current.attempts.slice(0, -1), { ...endedBase, endedAt: Date.now(), outcome: finished ? "completed" : "cancelled" }],
+                  updatedAt: Date.now(),
+                };
+                await this.save(next);
+                return next.batchId;
+              });
+              this.markAutoAdvanceDirty(ticket.dispatcherBotId);
+              this.options.changed?.(ticket.dispatcherBotId);
+              if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+              return;
+            }
+            if (stoppedRemote) {
+              const batchId = await this.db.transaction(async () => {
+                const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
+                if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
+                const { waitingFor: _w, ...endedBase } = last;
+                const status: TicketStatus = last.stopRequested === "cancel" ? "cancelled" : "queued";
+                const next: DispatchTicket = {
+                  ...current,
+                  status,
+                  paused: last.stopRequested === "pause",
+                  attempts: [...current.attempts.slice(0, -1), { ...endedBase, endedAt: Date.now(), outcome: "cancelled" }],
+                  updatedAt: Date.now(),
+                };
+                await this.save(next);
+                return next.batchId;
+              });
+              this.markAutoAdvanceDirty(ticket.dispatcherBotId);
+              this.options.changed?.(ticket.dispatcherBotId);
+              if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
+              return;
+            }
+            // If owner escalated pause -> cancel while our pause RPC was in flight, immediately send cancel (#88).
+            if (sentIntent === "pause") {
+              const escalated = await this.db.serial(async () => {
+                const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
+                return last?.id === attempt.id && !last.endedAt && last.stopRequested === "cancel";
+              });
+              if (escalated) continue;
+            }
             return;
           }
-        }
-        if (remoteStatus === "completed" || remoteStatus === "failed") {
-          if (!peer) return;
-          let statusResp: ReturnType<typeof remoteDispatchStatusResponseSchema.parse>;
-          try {
-            statusResp = remoteDispatchStatusResponseSchema.parse(await this.remote.callPeer(
-              peer,
-              { id: info.dispatcher.id, name: info.dispatcher.name },
-              "/api/bot-messages/dispatch/status",
-              { remoteTicketId: attempt.remoteTicketId },
-              derivedRequestId(`st_${attempt.id}_`, `${Date.now()}`),
-            ));
-          } catch {
-            return; // Transient read failure: retry on next sweep instead of dropping completed work.
-          }
-          const downloadedArtifacts = statusResp.status === "completed"
-            ? await this.downloadRemoteArtifacts(peer, info.dispatcher, info.current.conversationId, info.home?.ownerId ?? "owner", info.last, statusResp.artifacts)
-            : [];
-          const batchId = await this.db.transaction(async () => {
-            const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
-            if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
-            const { waitingFor: _w, ...endedBase } = last;
-            const finished = statusResp.status === "completed";
-            const status: TicketStatus = last.stopRequested === "cancel" ? "cancelled" : finished ? "needs_review" : "queued";
-            const next: DispatchTicket = {
-              ...current,
-              status,
-              paused: last.stopRequested === "pause",
-              ...(statusResp.result ? { result: statusResp.result.slice(-RESULT_CHARS) } : {}),
-              ...(downloadedArtifacts.length ? { artifacts: downloadedArtifacts } : {}),
-              attempts: [...current.attempts.slice(0, -1), { ...endedBase, endedAt: Date.now(), outcome: finished ? "completed" : "cancelled" }],
-              updatedAt: Date.now(),
-            };
-            await this.save(next);
-            return next.batchId;
-          });
-          this.markAutoAdvanceDirty(ticket.dispatcherBotId);
-          this.options.changed?.(ticket.dispatcherBotId);
-          if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
           return;
         }
-        if (stoppedRemote) {
-          const batchId = await this.db.transaction(async () => {
-            const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
-            if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
-            const { waitingFor: _w, ...endedBase } = last;
-            const status: TicketStatus = last.stopRequested === "cancel" ? "cancelled" : "queued";
-            const next: DispatchTicket = {
-              ...current,
-              status,
-              paused: last.stopRequested === "pause",
-              attempts: [...current.attempts.slice(0, -1), { ...endedBase, endedAt: Date.now(), outcome: "cancelled" }],
-              updatedAt: Date.now(),
-            };
-            await this.save(next);
-            return next.batchId;
-          });
-          this.markAutoAdvanceDirty(ticket.dispatcherBotId);
-          this.options.changed?.(ticket.dispatcherBotId);
-          if (batchId) await this.maybePublishBatchSummary(batchId, await this.options.source());
-        }
-        return;
-      }
       const ownerId = await this.db.serial(async () => {
         const current = this.ticket(await this.requireTicket(ticket.id)), last = current.attempts.at(-1);
         if (last?.id !== attempt.id || last.endedAt || !last.stopRequested) return undefined;
