@@ -190,4 +190,35 @@ describe("in-flight input delivery receipts", () => {
     expect(f.posts).toEqual([]);
   });
 
+  it("clears uncreated local attempt on pre-delivery invalid_workbench_context so closing the board allows retrying the same draft (#336)", async () => {
+    const records = new Map<string, string>();
+    const cache = {
+      operationRecord: async (key: string) => records.get(key) ?? "",
+      updateOperationIfMatches: async (key: string, expected: string, next: string) => { if ((records.get(key) ?? "") !== expected) return false; records.set(key, next); return true; },
+      clearOperationIfMatches: async (key: string, expected: string) => { if (records.get(key) === expected) records.delete(key); return true; },
+    };
+    const posts: any[] = [];
+    const { HubHttpError } = await import("../client/src/http-error.js");
+    const http = vi.fn(async (_route: string, init?: RequestInit) => {
+      if (init?.method !== "POST") return { supported: true, targetId: "run_1" };
+      const body = JSON.parse(String(init.body));
+      posts.push(body);
+      if (body.workbench) throw new HubHttpError(400, "invalid_workbench_context");
+      return { id: "msg_retry_ok", conversationId: "chat", clientMsgId: body.requestId, authorType: "user", authorId: "owner", blocks: [{ type: "text", text: body.text }, { type: "steering", botId: "bot", targetId: body.targetId, outcome: "accepted" }], status: "complete", createdAt: 1, version: 1 };
+    });
+    const connection = { http, cache } as unknown as HubConnection;
+    const openBoard = { target: { deviceId: "dev", windowId: "wb", tabId: "board-1" }, kind: "whiteboard" as const, revision: 1 };
+
+    // Pre-delivery 400 from an older Hub must not lock the draft in cache.
+    await expect(sendSteering(connection, "chat", "bot", "同一句草稿", () => true, false, false, openBoard, "run_1")).rejects.toMatchObject({ reason: "not_ready" });
+    expect(records.size).toBe(0);
+
+    // Retrying the exact same draft after closing the board sends cleanly with a fresh requestId and no stale workbench.
+    const receipt = await sendSteering(connection, "chat", "bot", "同一句草稿", () => true, false, false, undefined, "run_1");
+    expect(receipt?.id).toBe("msg_retry_ok");
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).not.toHaveProperty("workbench");
+    expect(posts[1].requestId).not.toBe(posts[0].requestId);
+  });
+
 });

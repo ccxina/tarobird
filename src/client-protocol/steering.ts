@@ -9,8 +9,8 @@ export const steerReasonSchema = z.enum(["unsupported", "idle", "stale", "bindin
 /** `background-review` is only an input target: Claude is reviewing a finished
  * background task and no foreground run exists. It carries no Stop authority. */
 export const steerStatusSchema = z.object({ supported: z.boolean(), targetId: idSchema.optional(), targetKind: z.literal("background-review").optional(), reason: steerReasonSchema.optional(), sendBehavior: z.literal("steer").optional(), nativeInput: nativeInputCapabilitySchema.optional() });
-/** Gateway advertises this when its `steer` call accepts an open Workbench context. */
-export const STEERING_WORKBENCH_CAPABILITY = "steering.workbench.v1";
+/** Re-exported from steering-outcome.ts so client-protocol/index.ts stays acyclic. */
+export { STEERING_WORKBENCH_CAPABILITY } from "./steering-outcome.js";
 /** `workbench`: opener-only context for native inputs (`mode: "message"`), or
  * either opener-only or an open Workbench panel context (never `imageEdit`)
  * for explicit in-turn steering. Opener-only contexts never reach a Gateway. */

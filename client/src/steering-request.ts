@@ -3,6 +3,7 @@ import { workbenchContextSchema, type WorkbenchContext } from "../../src/client-
 import { messageSchema, type Message } from "../../src/client-protocol/index.js";
 import { steerStatusSchema } from "../../src/client-protocol/steering.js";
 import type { HubConnection } from "./connection.js";
+import { HubHttpError } from "./http-error.js";
 import { randomNonce } from "./identity.js";
 import { queueRequest } from "./prompt-queue-request.js";
 import { steerReason, nativeInputReason } from "./steering-reason.js";
@@ -97,6 +98,21 @@ export async function sendSteering(connection: HubConnection, conversationId: st
   return receipt;
 }
 
+/** Definite pre-delivery Hub validation errors returned before any steering
+ * record is written or forwarded to a Gateway. Clearing the uncreated local
+ * envelope lets the user retry cleanly instead of locking the draft as uncertain. */
+const PRE_DELIVERY_REFUSAL_CODES = new Set([
+  "invalid_workbench_context",
+  "workbench_target_unavailable",
+  "workbench_target_closed",
+  "workbench_open_target_unavailable",
+  "workbench_source_unavailable",
+  "invalid_workbench_source",
+  "attachment_not_found",
+  "conversation_archived",
+  "history_message_excluded",
+]);
+
 async function deliverAttempt(connection: HubConnection, conversationId: string, attempt: Attempt, ordinary: boolean): Promise<Message> {
   const botId = attempt.botId, store = pending.get(connection), key = `${conversationId}:${botId}`;
   const persistedKey = ordinary ? draftKey(conversationId, botId) : steeringDraftKey(conversationId, botId);
@@ -115,7 +131,15 @@ async function deliverAttempt(connection: HubConnection, conversationId: string,
       await connection.cache.updateOperationIfMatches(persistedKey, saved, JSON.stringify({ ...attempt, settled: true }));
     }
     return receipt;
-  } catch { throw new Error(ordinary ? nativeInputReason("uncertain") : steerReason("uncertain")); }
+  } catch (error) {
+    if (error instanceof HubHttpError && PRE_DELIVERY_REFUSAL_CODES.has(error.code)) {
+      if (store?.get(key)?.requestId === attempt.requestId) store.delete(key);
+      if (attempt.mode) await clearNativeInputDraft(connection, conversationId, botId, attempt.requestId);
+      if (!ordinary) await clearSteeringDraft(connection, conversationId, botId, attempt.requestId);
+      throw new SteeringNotDeliveredError("not_ready", ordinary);
+    }
+    throw new Error(ordinary ? nativeInputReason("uncertain") : steerReason("uncertain"));
+  }
   finally { request.dispose(); }
 }
 
@@ -136,7 +160,7 @@ export async function recoverSteeringDraft(connection: HubConnection, conversati
     const receipt = await deliverAttempt(connection, conversationId, attempt, false);
     const outcome = receipt.blocks.find(block => block.type === "steering")?.outcome;
     return outcome === "accepted" || outcome === "rejected" ? outcome : "pending";
-  } catch { return "pending"; }
+  } catch (error) { return error instanceof SteeringNotDeliveredError ? "rejected" : "pending"; }
   finally { request.dispose(); }
 }
 

@@ -175,4 +175,95 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
     expect(formatted).toContain('"revision":5');
     expect(formatted.endsWith('\n把标题改成新版')).toBe(true);
   });
+
+  it('fails closed with workbench_input_pending while open-board steer B is in flight or uncertain instead of falling back to board A', async () => {
+    desktop.peer.send({
+      type: 'workbench.register',
+      registration: {
+        windowId: 'desktop-wb', generation: 'g2', conversationId, capabilities: ['whiteboard.v1'],
+        tabs: [
+          { id: 'board-a', kind: 'whiteboard', title: '白板 A', revision: 1 },
+          { id: 'board-b', kind: 'whiteboard', title: '白板 B', revision: 3 },
+        ],
+        activeTabId: 'board-b', visible: true,
+      },
+    });
+    await until(async () => {
+      const list = await (await fetch(`${hub.url}/api/conversations/${conversationId}/workbench/targets`, { headers: { Authorization: `Bearer ${desktop.token}` } })).json();
+      return list.some((w: any) => w.tabs.some((t: any) => t.id === 'board-b')) || undefined;
+    });
+
+    const boardA = boardContext('board-a', 1);
+    const boardB = { ...boardContext('board-b', 3), title: '白板 B' };
+    desktop.peer.send({ type: 'message.send', conversationId, clientMsgId: 'turn-ab', text: '先画白板 A', attachments: [], workbench: boardA });
+    const turnMessageId = (await worker.next('instance.message')).message.id as string;
+
+    // Start steer with board B, hold Gateway reply so B is in flight.
+    const steerPromise = steer({ requestId: 'steer-b-inflight', workbench: boardB });
+    const call = await worker.next('instance.call', frame => frame.method === 'steer' && frame.params.requestId === 'steer-b-inflight');
+
+    // While B is in flight, neither workbench.context nor target-less commands may fall back to board A.
+    expect((await botRequest(worker, 'workbench.context', { conversationId, contextMessageId: turnMessageId })).error).toBe('workbench_input_pending');
+    expect((await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: { requestId: 'read-pending', operation: 'whiteboard.read' } })).error).toBe('workbench_input_pending');
+    expect(desktop.peer.frames.filter(frame => frame.type === 'workbench.command')).toEqual([]);
+
+    // Once accepted, queries resolve to board B.
+    worker.send({ type: 'instance.result', id: call.id, result: { outcome: 'accepted', sourceMessageId: turnMessageId } });
+    expect((await steerPromise).status).toBe(200);
+    expect((await botRequest(worker, 'workbench.context', { conversationId, contextMessageId: turnMessageId })).result).toEqual(boardB);
+
+    // An uncertain (unknown) open-board steer also fails closed instead of returning an older board.
+    const uncertainPromise = steer({ requestId: 'steer-b-unknown', workbench: boardA });
+    const unknownCall = await worker.next('instance.call', frame => frame.method === 'steer' && frame.params.requestId === 'steer-b-unknown');
+    worker.send({ type: 'instance.result', id: unknownCall.id, error: 'gateway_call_failed' });
+    expect((await uncertainPromise).status).toBe(200);
+    expect((await botRequest(worker, 'workbench.context', { conversationId, contextMessageId: turnMessageId })).error).toBe('workbench_input_pending');
+  });
+
+  it('retains explicit-target saved receipt idempotency on board A after switching to board B via steer', async () => {
+    desktop.peer.send({
+      type: 'workbench.register',
+      registration: {
+        windowId: 'desktop-wb', generation: 'g2', conversationId, capabilities: ['whiteboard.v1'],
+        tabs: [
+          { id: 'board-a', kind: 'whiteboard', title: '白板 A', revision: 2 },
+          { id: 'board-b', kind: 'whiteboard', title: '白板 B', revision: 1 },
+        ],
+        activeTabId: 'board-b', visible: true,
+      },
+    });
+    await until(async () => {
+      const list = await (await fetch(`${hub.url}/api/conversations/${conversationId}/workbench/targets`, { headers: { Authorization: `Bearer ${desktop.token}` } })).json();
+      return list.some((w: any) => w.tabs.some((t: any) => t.id === 'board-b')) || undefined;
+    });
+
+    const boardA = boardContext('board-a', 2);
+    const boardB = { ...boardContext('board-b', 1), title: '白板 B' };
+    desktop.peer.send({ type: 'message.send', conversationId, clientMsgId: 'turn-receipt', text: '编辑白板 A', attachments: [], workbench: boardA });
+    const turnMessageId = (await worker.next('instance.message')).message.id as string;
+
+    const patchReq = { requestId: 'patch-a-1', operation: 'whiteboard.patch', target: boardA.target, expectedRevision: 2, payload: { ops: [{ op: 'add', id: 'el1', type: 'text', text: 'A' }] } };
+    const firstPatch = botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: patchReq });
+    const cmd = await desktop.peer.next('workbench.command');
+    // Admit and settle with saved: true receipt.
+    const admitRes = await fetch(`${hub.url}/api/workbench/admit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${desktop.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dispatchId: cmd.dispatchId }),
+    });
+    expect(admitRes.status).toBe(200);
+    desktop.peer.send({ type: 'workbench.receipt', dispatchId: cmd.dispatchId, receipt: { requestId: 'patch-a-1', target: cmd.target, status: 'applied', saved: true, revision: 3 } });
+    expect((await firstPatch).result).toMatchObject({ status: 'applied', saved: true, revision: 3 });
+
+    // Accept a mid-turn steer pointing to board B.
+    const steerPromise = steer({ requestId: 'steer-switch-b', workbench: boardB });
+    const call = await worker.next('instance.call', frame => frame.method === 'steer' && frame.params.requestId === 'steer-switch-b');
+    worker.send({ type: 'instance.result', id: call.id, result: { outcome: 'accepted', sourceMessageId: turnMessageId } });
+    expect((await steerPromise).status).toBe(200);
+
+    // Re-reading the original explicit-target requestId on board A must return its saved receipt without request_id_conflict.
+    const replay = await botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: patchReq });
+    expect(replay.error).toBeUndefined();
+    expect(replay.result).toMatchObject({ status: 'applied', saved: true, revision: 3 });
+  });
 });

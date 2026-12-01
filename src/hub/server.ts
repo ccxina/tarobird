@@ -241,7 +241,7 @@ export class HubServer {
   readonly canvasAgent: CanvasAgentBroker;
   /** /steer calls awaiting their Bot, by steering record. A review turn may
    * begin once, only while its own call is in flight on the same socket. */
-  private readonly steersInFlight = new Map<string, { botId: string; conversationId: string; connection: BotConnection; calls: number; begun: boolean; ended: boolean }>();
+  private readonly steersInFlight = new Map<string, { botId: string; conversationId: string; connection: BotConnection; calls: number; begun: boolean; ended: boolean; openWorkbench?: boolean }>();
   /** Native review turns started from a steering record: live until the
    * Gateway ends them or its socket closes. Records never self-authorize. */
   private readonly nativeTurns = new Map<string, { botId: string; conversationId: string; connection: BotConnection }>();
@@ -1839,19 +1839,28 @@ export class HubServer {
   }
   /** Latest non-opener Workbench context frozen by an accepted explicit steer
    * bound to this live run (issue #336), so mid-turn follow-ups preserve an
-   * open board target for workbench.context and target-less workbench.command. */
+   * open board target for workbench.context and target-less workbench.command.
+   * Fails closed with workbench_input_pending while an open-board steer is
+   * in flight or its outcome is uncertain so queries never fall back to an old board. */
   private async latestSteeringWorkbenchContext(botId: string, actor: WorkbenchActor): Promise<WorkbenchContext | undefined> {
-    const { inputs } = await this.store.runInputs(actor.sourceMessageId!);
+    for (const [id, flight] of this.steersInFlight) {
+      if (flight.botId === botId && flight.conversationId === actor.conversationId && id !== actor.sourceMessageId && flight.openWorkbench) {
+        throw new HubError("workbench_input_pending", 409);
+      }
+    }
+    const { inputs, truncated } = await this.store.runInputs(actor.sourceMessageId!);
     for (const input of inputs.reverse()) {
       const control = input.blocks.find(block => block.type === "steering");
-      if (!control || control.botId !== botId || control.mode || control.outcome !== "accepted" || control.application?.status === "dropped") continue;
+      if (!control || control.botId !== botId || control.mode || control.outcome === "rejected" || control.application?.status === "dropped") continue;
       if (input.authorId !== actor.userId || input.conversationId !== actor.conversationId) continue;
       const metadata = await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, input.id));
       if (!metadata.workbenchContextOmitted && (!metadata.workbench || workbenchOpenerOnly(metadata.workbench))) continue;
+      if (control.outcome !== "accepted") throw new HubError("workbench_input_pending", 409);
       if (input.status === "deleted" || await this.store.db.serial(() => this.store.db.get("SELECT 1 FROM message_deletions WHERE message_id=? AND user_id=?", [input.id, actor.userId]))) throw new HubError("workbench_context_unavailable", 409);
       if (metadata.workbenchContextOmitted) throw new HubError("workbench_context_unavailable", 409);
       return metadata.workbench;
     }
+    if (truncated) throw new HubError("workbench_input_pending", 409);
     return undefined;
   }
   /** Called in the database queue on both the HTTP and authenticated worker paths. */
@@ -1911,7 +1920,7 @@ export class HubServer {
       if (method === "workbench.targets") return this.workbench.list(actor);
       if (!input.request) throw new HubError("invalid_request");
       if (input.request.operation === "design.open") actor.context = await this.adoptedOpenContext(botId, actor);
-      else actor.context = (await this.latestSteeringWorkbenchContext(botId, actor)) ?? actor.context;
+      else if (!input.request.target) actor.context = (await this.latestSteeringWorkbenchContext(botId, actor)) ?? actor.context;
       return this.workbench.request(actor, input.request);
     }
     if (method === "queue.take") {
@@ -2841,12 +2850,15 @@ export class HubServer {
         // A review-capable worker gets this exact record's ID: an input to a
         // background-review target becomes a new turn replying to it.
         const exact = prior.mode && this.bots.get(botId)?.nativeReviewInput ? { messageId: message.id } : {};
-        // In flight until its run binding is durable: design.open waits meanwhile.
-        const connection = this.bots.get(botId), current = this.steersInFlight.get(message.id);
-        const flight = current && current.connection === connection ? current : { botId, conversationId, connection: connection!, calls: 0, begun: false, ended: false };
-        if (connection) { flight.calls++; this.steersInFlight.set(message.id, flight); }
         const storedWorkbench = context ? await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)) : undefined;
         const openSteerContext = !prior.mode && storedWorkbench?.workbench && !workbenchOpenerOnly(storedWorkbench.workbench) && !storedWorkbench.workbenchContextOmitted ? storedWorkbench.workbench : undefined;
+        const hasOpenWorkbench = Boolean(openSteerContext || !prior.mode && storedWorkbench?.workbenchContextOmitted);
+        // In flight until its run binding is durable: design.open and open-board
+        // workbench queries wait meanwhile rather than falling back to an old board.
+        const connection = this.bots.get(botId), current = this.steersInFlight.get(message.id);
+        const flight = current && current.connection === connection ? current : { botId, conversationId, connection: connection!, calls: 0, begun: false, ended: false, openWorkbench: hasOpenWorkbench };
+        if (hasOpenWorkbench) flight.openWorkbench = true;
+        if (connection) { flight.calls++; this.steersInFlight.set(message.id, flight); }
         const steerWorkbench = connection?.steeringWorkbench && openSteerContext ? { workbench: openSteerContext } : {};
         try {
           try { result = steerResultSchema.parse(await this.callBot(botId, "steer", { conversationId, userId, requestId: input.requestId, targetId: input.targetId, text: input.text, ...(prior.mode ? { mode: prior.mode } : {}), ...exact, ...steerWorkbench })); }
