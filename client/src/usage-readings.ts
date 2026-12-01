@@ -70,6 +70,7 @@ export function hasUnresetQuotaData(scope: QuotaScope, now: number): boolean {
     for (const window of pool.windows) {
       if (window.metric === "percent" && !(window.resetsAt && Date.parse(window.resetsAt) <= now)) return true;
     }
+    if (pool.balances && pool.balances.length > 0) return true;
   }
   return false;
 }
