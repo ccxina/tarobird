@@ -25,7 +25,7 @@ function stateLabel(state: AgentState) {
 
 function Tile({ row, size, current, open }: { row: InboxRow; size: number; current: boolean; open: () => void }) {
   const title = row.conversation.title;
-  return <button type="button" className="overview-tile" data-tile={row.key} data-conversation-id={row.conversation.id} aria-current={current ? "page" : undefined} title={title} aria-label={t("{0}，{1}", title, stateLabel(row.agent.state))} onClick={open}>
+  return <button type="button" className="overview-tile" data-tile={row.key} data-host-id={row.hostId} data-conversation-id={row.conversation.id} aria-current={current ? "page" : undefined} title={title} aria-label={t("{0}，{1}", title, stateLabel(row.agent.state))} onClick={open}>
     <span className="overview-picture">
       <AgentAvatar signal={row.agent} size={size} className={`avatar ${row.conversation.type}`}><ConversationAvatar conversation={row.conversation} size={size}/></AgentAvatar>
       {row.agent.state === "ask" && <i className="overview-ask" aria-hidden="true">?</i>}
@@ -95,4 +95,13 @@ export function OverviewBoard({ hosts, showDisconnectedBots, open, collapse }: {
     {hosts.map(host => <HostSection key={host.id} host={host} groups={groupsOf(host)} size={52} current={undefined} open={open} lanes/>)}
     {!hosts.length && <p className="overview-empty">{t("暂无对话")}</p>}
   </main>;
+}
+
+/** Phone portrait: touch-friendly single-column list by Host, reusing desktop grouping, status, and fold rules. */
+export function OverviewPhone({ hosts, showDisconnectedBots, current, open }: { hosts: OverviewHost[]; showDisconnectedBots: boolean; current: OverviewSelection; open: (hostId: string, conversationId: string) => void }) {
+  const groupsOf = useOverviewGroups(showDisconnectedBots);
+  return <div className="conversation-overview is-mobile" aria-label={t("对话全览")}>
+    {hosts.map(host => <HostSection key={host.id} host={host} groups={groupsOf(host)} size={48} current={current} open={open}/>)}
+    {!hosts.length && <p className="overview-empty">{t("暂无对话")}</p>}
+  </div>;
 }

@@ -204,3 +204,166 @@ test("全览 lists every conversation by Host and state, moves tiles live, and o
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("phone portrait Overview groups multi-host chats with same-ID isolation, live updates, fold state, and resumes Overview on return (#325)", async ({ page }) => {
+  test.setTimeout(150_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "phone-conversation-overview-"));
+  const a = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
+  const b = await HubServer.start({ stateDir: path.join(root, "b"), origins: [a.url] });
+  try {
+    await a.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1),('beta','Beta Bot','fixture',1)");
+    await b.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('gamma','Gamma Bot','fixture',1)");
+    // Intentionally reuse identical conversation ID ("gw_shared_conv_1") on both hosts to verify cross-host isolation.
+    const aSharedRaw = await a.store.createConversation("owner", ["alpha"], "主机甲同号会话", "shared_conv_1");
+    await a.store.db.run("PRAGMA foreign_keys = OFF");
+    await a.store.db.run("UPDATE conversations SET id='gw_shared_conv_1' WHERE id=?", [aSharedRaw.id]);
+    await a.store.db.run("UPDATE conversation_members SET conversation_id='gw_shared_conv_1' WHERE conversation_id=?", [aSharedRaw.id]);
+    await a.store.db.run("PRAGMA foreign_keys = ON");
+    const aShared = { ...aSharedRaw, id: "gw_shared_conv_1" };
+    const aWorking = await a.store.createConversation("owner", ["beta"], "主机甲进行中任务", "a_working");
+    const aAsking = await a.store.createConversation("owner", ["alpha"], "主机甲待处理问题", "a_asking");
+    for (let i = 0; i < 16; i++) await a.store.createConversation("owner", ["alpha"], `主机甲待机对话 ${i + 1}`, `a_idle_${i}`);
+
+    const bSharedRaw = await b.store.createConversation("owner", ["gamma"], "主机乙同号会话", "shared_conv_1");
+    await b.store.db.run("PRAGMA foreign_keys = OFF");
+    await b.store.db.run("UPDATE conversations SET id='gw_shared_conv_1' WHERE id=?", [bSharedRaw.id]);
+    await b.store.db.run("UPDATE conversation_members SET conversation_id='gw_shared_conv_1' WHERE conversation_id=?", [bSharedRaw.id]);
+    await b.store.db.run("PRAGMA foreign_keys = ON");
+    const bShared = { ...bSharedRaw, id: "gw_shared_conv_1" };
+    const bIdle = await b.store.createConversation("owner", ["gamma"], "主机乙常规对话", "b_idle_1");
+
+    await a.store.db.run(
+      "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [HOST_PROFILE_KEY, JSON.stringify({ name: "示例主机甲", revision: 1 })],
+    );
+    await b.store.db.run(
+      "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [HOST_PROFILE_KEY, JSON.stringify({ name: "示例主机乙", revision: 1 })],
+    );
+
+    // Pair Host A first in portrait phone viewport.
+    await page.goto(a.url);
+    await page.getByLabel("主机名称", { exact: true }).fill("示例主机甲");
+    await page.getByLabel("Hub 地址", { exact: true }).fill(a.url);
+    await preparePairing(page, a);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await a.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+
+    // Pair Host B via Me -> 设备与网络 -> 此设备连接另一台主机.
+    const home = () => page.locator(".host-workspace:not([hidden]) .mobile-home");
+    await expect(home()).toBeVisible();
+    await home().getByRole("button", { name: "我的", exact: true }).click();
+    await home().getByRole("button", { name: "设备与网络", exact: true }).click();
+    await page.getByRole("dialog", { name: "设备与网络", exact: true }).getByRole("button", { name: /^此设备连接另一台主机/ }).click();
+    await page.getByLabel("主机名称", { exact: true }).fill("示例主机乙");
+    await page.getByLabel("Hub 地址", { exact: true }).fill(b.url);
+    await preparePairing(page, b);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await b.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+
+    // Return to Messages tab on phone home screen.
+    await expect(home()).toBeVisible();
+    await home().getByRole("button", { name: "消息", exact: true }).click();
+
+    // Publish live activity across both hosts.
+    const stream = await a.store.publishBotMessage("beta", { conversationId: aWorking.id, blocks: [{ type: "text", text: "正在运行。" }], status: "streaming" });
+    await a.store.publishBotMessage("alpha", { conversationId: aAsking.id, blocks: question("请确认手机端全览？") });
+    await a.store.publishBotMessage("alpha", { conversationId: aShared.id, blocks: [{ type: "text", text: "主机甲已完成。" }] });
+    await b.store.publishBotMessage("gamma", { conversationId: bShared.id, blocks: [{ type: "text", text: "主机乙已完成。" }] });
+
+    // Tap the Overview entry on the phone home screen (44x44 touch target).
+    const overviewBtn = home().getByRole("button", { name: "对话全览", exact: true });
+    await expect(overviewBtn).toBeVisible();
+    const btnBox = (await overviewBtn.boundingBox())!;
+    expect(btnBox.width).toBeGreaterThanOrEqual(44);
+    expect(btnBox.height).toBeGreaterThanOrEqual(44);
+    await overviewBtn.click();
+
+    await expect(home().getByRole("heading", { name: "对话全览", exact: true })).toBeVisible();
+    await expect(overviewBtn).toHaveAttribute("aria-pressed", "true");
+    // Desktop board shell is never mounted on phone width.
+    await expect(page.locator(".overview-shell")).toHaveCount(0);
+
+    const overviewRoot = () => home().locator(".conversation-overview.is-mobile");
+    const group = (host: string, name: string) => overviewRoot().getByRole("group", { name: `${host} · ${name}`, exact: true });
+    const tile = (scope: ReturnType<typeof group>, title: string) => scope.getByRole("button", { name: new RegExp(`^${title}，`) });
+
+    // Verify both hosts, identical conversation IDs isolated per host, and all three status groups.
+    await expect(tile(group("示例主机甲", "工作中"), "主机甲进行中任务")).toHaveAccessibleName("主机甲进行中任务，工作中");
+    await expect(tile(group("示例主机甲", "工作中"), "主机甲待处理问题")).toHaveAccessibleName("主机甲待处理问题，等你处理");
+    await expect(tile(group("示例主机甲", "工作中"), "主机甲待处理问题").locator(".overview-ask")).toBeVisible();
+    await expect(tile(group("示例主机甲", "已完成 · 未读"), "主机甲同号会话")).toHaveAttribute("data-conversation-id", aShared.id);
+    await expect(tile(group("示例主机乙", "已完成 · 未读"), "主机乙同号会话")).toHaveAttribute("data-conversation-id", bShared.id);
+    await expect(tile(group("示例主机乙", "待机中"), "主机乙常规对话")).toHaveAttribute("data-conversation-id", bIdle.id);
+    expect(aShared.id).toBe(bShared.id);
+
+    // Zero horizontal overflow in portrait layout and touch-friendly group fold buttons (>= 44px height).
+    const layoutMetrics = await home().locator(".mh-body").evaluate(body => {
+      const head = body.querySelector<HTMLElement>(".overview-group-head");
+      return {
+        overflowX: body.scrollWidth > body.clientWidth + 1,
+        scrollableY: body.scrollHeight > body.clientHeight + 20,
+        groupHeadHeight: head ? Math.round(head.getBoundingClientRect().height) : 0,
+      };
+    });
+    expect(layoutMetrics.overflowX).toBe(false);
+    expect(layoutMetrics.scrollableY).toBe(true);
+    expect(layoutMetrics.groupHeadHeight).toBeGreaterThanOrEqual(44);
+
+    // Live status change moves Host A's working task to 已完成 · 未读 immediately.
+    await a.store.publishBotMessage("beta", { id: stream.id, conversationId: aWorking.id, blocks: [{ type: "text", text: "任务已完成。" }] });
+    await expect(tile(group("示例主机甲", "已完成 · 未读"), "主机甲进行中任务")).toBeVisible();
+    await expect(group("示例主机甲", "工作中").getByRole("button", { name: /^主机甲进行中任务，/ })).toHaveCount(0);
+
+    // Collapse Host A's 待机中 group without collapsing Host B's 待机中 group.
+    const aIdleHead = group("示例主机甲", "待机中").getByRole("button", { name: /^待机中/ });
+    const bIdleHead = group("示例主机乙", "待机中").getByRole("button", { name: /^待机中/ });
+    await aIdleHead.click();
+    await expect(aIdleHead).toHaveAttribute("aria-expanded", "false");
+    await expect(bIdleHead).toHaveAttribute("aria-expanded", "true");
+
+    // Re-expand Host A's 待机中 briefly to scroll deep down to Host B, then collapse Host A's 工作中 to verify fold persistence too.
+    await aIdleHead.click();
+    await expect(aIdleHead).toHaveAttribute("aria-expanded", "true");
+    const aWorkingHead = group("示例主机甲", "工作中").getByRole("button", { name: /^工作中/ });
+    await aWorkingHead.click();
+    await expect(aWorkingHead).toHaveAttribute("aria-expanded", "false");
+
+    const scroller = home().locator(".mh-body");
+    await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(80);
+    const savedScroll = await scroller.evaluate(el => el.scrollTop);
+
+    // Tap Host B's conversation NAME (inside the tile) to open it on Host B.
+    const bTile = tile(group("示例主机乙", "已完成 · 未读"), "主机乙同号会话");
+    await bTile.locator(".overview-name").click();
+    await expect(workspace(page).getByRole("heading", { name: "主机乙同号会话", exact: true })).toBeVisible();
+
+    // Tap Back to return from Host B's conversation: must resume browsing Overview with fold & scroll state retained!
+    await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
+    await expect(home().getByRole("heading", { name: "对话全览", exact: true })).toBeVisible();
+    await expect(group("示例主机甲", "工作中").getByRole("button", { name: /^工作中/ })).toHaveAttribute("aria-expanded", "false");
+    await expect(tile(group("示例主机乙", "待机中"), "主机乙同号会话")).toHaveAttribute("aria-current", "page");
+    await expect.poll(() => home().locator(".mh-body").evaluate(el => el.scrollTop)).toBeGreaterThan(Math.min(savedScroll - 40, 80));
+
+    // Tap Host A's conversation AVATAR to switch back to Host A's identically-ID'd conversation!
+    const aSharedTile = tile(group("示例主机甲", "已完成 · 未读"), "主机甲同号会话");
+    await aSharedTile.locator(".overview-picture").click();
+    await expect(workspace(page).getByRole("heading", { name: "主机甲同号会话", exact: true })).toBeVisible();
+
+    // Returning resumes Overview again; tapping 返回消息列表 exits Overview back to ordinary Messages list.
+    await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
+    await expect(home().getByRole("heading", { name: "对话全览", exact: true })).toBeVisible();
+    await home().getByRole("button", { name: "返回消息列表", exact: true }).click();
+    await expect(home().getByRole("heading", { name: "消息", exact: true })).toBeVisible();
+    await expect(home().getByRole("group", { name: "筛选会话", exact: true })).toBeVisible();
+  } finally {
+    await page.close();
+    await a.close();
+    await b.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

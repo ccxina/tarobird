@@ -176,10 +176,17 @@
     background-color: var(--selected-row);
   }
 
+  .mobile-home .mh-icon-button[aria-pressed='true'] {
+    background-color: var(--accent-soft);
+    color: var(--accent);
+    background-clip: padding-box;
+  }
+
   /* styles.css `button:hover` uses the background shorthand; keep the disc clipped. */
   .mobile-home .mh-icon-button:hover:not(:disabled),
   .mobile-home .mh-icon-button:active:not(:disabled),
-  .mobile-home .mh-icon-button[aria-expanded='true'] {
+  .mobile-home .mh-icon-button[aria-expanded='true'],
+  .mobile-home .mh-icon-button[aria-pressed='true'] {
     background-clip: padding-box;
   }
 
