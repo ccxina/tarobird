@@ -4,7 +4,7 @@ import type { CustomAgentCapabilities } from "../client-protocol/custom-agents.j
 import {
   SUPPORTED_ACP_PROTOCOL_VERSION,
   createUtf8LineDecoder,
-  isValidAcpJsonRpcEnvelope,
+  isValidAcpJsonRpcResponse,
   parseAcpInitializeCapabilities,
 } from "../runtime/custom-acp-agents.js";
 import { resolveEngineExecutable } from "../runtime/engine-process.js";
@@ -63,17 +63,46 @@ export class AcpRpcError extends Error {
   }
 }
 
-function isUnrecoverableMissingSessionError(error: unknown): boolean {
+function isUnrecoverableMissingSessionError(error: unknown, sessionId: string): boolean {
   if (!(error instanceof AcpRpcError)) return false;
   if (error.isTimeout) return false;
-  // Standard JSON-RPC internal error (-32603) / transient storage / auth / timeout MUST preserve bound session.
-  if (error.code === -32603) return false;
-  const msg = error.message || "";
-  if (/\b(unauthori[sz]ed|unauthenticated|forbidden|auth|token|timeout|timed\s+out|unavailable|storage|database|busy|temporary|transient|rate\s*limit|internal\s+error)\b/i.test(msg)) {
+  // Standard JSON-RPC method-not-found (-32601), invalid-request/params (-32600/-32602),
+  // and internal errors (-32603) MUST preserve the bound session rather than silently rebinding.
+  if (error.code === -32600 || error.code === -32601 || error.code === -32602 || error.code === -32603) {
     return false;
   }
-  if (error.code === -32002) return true;
-  return /\b(session\s+not\s+found|unknown\s+session|no\s+such\s+session|session\s+does\s+not\s+exist|session\s+expired|not\s+found)\b/i.test(msg);
+  const msg = error.message || "";
+  if (/\b(unauthori[sz]ed|unauthenticated|forbidden|auth|token|timeout|timed\s+out|unavailable|storage|database|busy|temporary|transient|rate\s*limit|internal\s+error|method\s+not\s+found|file\s+not\s+found|path\s+not\s+found|directory\s+not\s+found|enoent)\b/i.test(msg)) {
+    return false;
+  }
+  if (error.data && typeof error.data === "object" && !Array.isArray(error.data)) {
+    const rec = error.data as Record<string, unknown>;
+    // If error.data points to a missing filesystem path/file/cwd rather than a session, preserve the bound session!
+    const hasNonSessionPath = ["path", "file", "filePath", "cwd", "dir", "directory"].some(
+      (key) => typeof rec[key] === "string" && String(rec[key]).trim().length > 0,
+    );
+    if (hasNonSessionPath) return false;
+    if (typeof rec.uri === "string" && (rec.uri.startsWith("file://") || rec.uri.startsWith("/"))) {
+      return false;
+    }
+    if (typeof rec.resourceType === "string" && rec.resourceType.toLowerCase() !== "session") {
+      return false;
+    }
+    if (typeof rec.resource === "string" && rec.resource.toLowerCase() !== "session" && rec.resource !== sessionId) {
+      return false;
+    }
+    if (
+      rec.sessionId === sessionId
+      || rec.uri === sessionId
+      || rec.uri === `session://${sessionId}`
+      || rec.resourceType === "session"
+      || rec.resource === "session"
+    ) {
+      return true;
+    }
+  }
+  // Never match bare "not found" (which conflates file/method/resource errors); require explicit session wording.
+  return /\b(session\s+not\s+found|unknown\s+session|no\s+such\s+session|session\s+does\s+not\s+exist|session\s+expired|missing\s+session)\b/i.test(msg);
 }
 
 /**
@@ -266,14 +295,14 @@ export class CustomAcpAdapter implements CodexAdapter {
         if (!pending) continue;
         this.pendingRpcs.delete(msg.id);
         if (pending.timer) clearTimeout(pending.timer);
-        if (!isValidAcpJsonRpcEnvelope(msg)) {
-          pending.reject(new AcpRpcError(`Custom ACP agent "${this.agent.name}" returned an invalid JSON-RPC 2.0 response envelope.`));
+        if (!isValidAcpJsonRpcResponse(msg)) {
+          pending.reject(new AcpRpcError(`Custom ACP agent "${this.agent.name}" returned an invalid JSON-RPC 2.0 response envelope (must contain either result or a valid error).`));
           continue;
         }
-        if (msg.error && typeof msg.error === "object") {
+        if ("error" in msg) {
           const errRec = msg.error as Record<string, unknown>;
-          const errMsg = typeof errRec.message === "string" ? errRec.message : "ACP JSON-RPC error";
-          const code = typeof errRec.code === "number" && Number.isInteger(errRec.code) ? errRec.code : undefined;
+          const errMsg = String(errRec.message);
+          const code = errRec.code as number;
           pending.reject(new AcpRpcError(errMsg, { code, data: errRec.data }));
         } else {
           pending.resolve(msg.result);
@@ -398,32 +427,43 @@ export class CustomAcpAdapter implements CodexAdapter {
       const bypassId = allowOnceId ?? allowAlwaysId;
       outcome = bypassId ? { outcome: "selected", optionId: bypassId } : { outcome: "cancelled" };
     } else if (turn.onApprovalRequest) {
-      const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
-      const toolName = typeof toolCall.title === "string" && toolCall.title.trim()
-        ? toolCall.title.trim()
-        : typeof toolCall.kind === "string" ? toolCall.kind : this.agent.name;
-      try {
-        const decision = await turn.onApprovalRequest({
-          engine: "custom-acp",
-          toolName,
-          toolInput: toolCall.rawInput ?? toolCall,
-          sessionId,
-          abortSignal: turn.abortSignal,
-        });
-        if (decision.behavior === "allow") {
-          // Owner "session" scope may pick allow_always or narrower allow_once;
-          // owner "once" scope MUST ONLY pick allow_once (never escalate to allow_always).
-          const selectedAllowId = decision.scope === "session"
-            ? (allowAlwaysId ?? allowOnceId)
-            : allowOnceId;
-          outcome = selectedAllowId
-            ? { outcome: "selected", optionId: selectedAllowId }
-            : denyOutcome();
-        } else {
-          outcome = denyOutcome();
+      const approvalScopes: EngineApprovalRequest["approvalScopes"] = {
+        ...(allowOnceId ? { once: "once" as const } : {}),
+        ...(allowAlwaysId ? { session: "always" as const } : {}),
+      };
+      if (!allowOnceId && !allowAlwaysId) {
+        // No supported positive ACP option kind was offered: fail closed without presenting a misleading approval card.
+        outcome = denyOutcome();
+      } else {
+        const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
+        const toolName = typeof toolCall.title === "string" && toolCall.title.trim()
+          ? toolCall.title.trim()
+          : typeof toolCall.kind === "string" ? toolCall.kind : this.agent.name;
+        try {
+          const decision = await turn.onApprovalRequest({
+            engine: "custom-acp",
+            toolName,
+            toolInput: toolCall.rawInput ?? toolCall,
+            sessionId,
+            abortSignal: turn.abortSignal,
+            permissionSuggestions: options,
+            approvalScopes,
+          });
+          if (decision.behavior === "allow") {
+            // Owner "session" scope maps to ACP allow_always (advertised as persistent "always" scope);
+            // owner "once" scope MUST ONLY pick allow_once (never escalate to allow_always).
+            const selectedAllowId = decision.scope === "session"
+              ? (allowAlwaysId ?? allowOnceId)
+              : allowOnceId;
+            outcome = selectedAllowId
+              ? { outcome: "selected", optionId: selectedAllowId }
+              : denyOutcome();
+          } else {
+            outcome = denyOutcome();
+          }
+        } catch {
+          outcome = { outcome: "cancelled" };
         }
-      } catch {
-        outcome = { outcome: "cancelled" };
       }
     } else {
       // Fail closed when normal mode has no interactive owner approval handler.
@@ -447,9 +487,9 @@ export class CustomAcpAdapter implements CodexAdapter {
         return sessionId;
       } catch (error) {
         // Only fall back to session/new when the agent explicitly reports that the
-        // session does not exist; preserve the bound session on transient errors
-        // (-32603, storage failures, auth errors, timeouts, or disconnects).
-        if (!isUnrecoverableMissingSessionError(error)) {
+        // session itself does not exist; preserve the bound session on -32601,
+        // non-session -32002 (e.g. missing path), -32603, storage/auth/timeout errors.
+        if (!isUnrecoverableMissingSessionError(error, sessionId)) {
           throw error;
         }
       }

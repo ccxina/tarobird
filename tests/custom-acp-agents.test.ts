@@ -689,8 +689,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const mode = fs.readFileSync(stateFile, "utf8").trim();
     if (mode === "transient") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "temporary storage unavailable" } }) + "\\n");
+    } else if (mode === "method-not-found") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } }) + "\\n");
+    } else if (mode === "missing-path") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found", data: { path: "/tmp/missing-cwd" } } }) + "\\n");
+    } else if (mode === "empty-envelope-load") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id }) + "\\n");
     } else if (mode === "missing") {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "session not found" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found", data: { sessionId: msg.params.sessionId } } }) + "\\n");
     } else {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }) + "\\n");
     }
@@ -698,6 +704,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     newCalls += 1;
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "fresh_" + newCalls } }) + "\\n");
   } else if (msg.method === "session/prompt") {
+    const mode = fs.readFileSync(stateFile, "utf8").trim();
+    if (mode === "empty-envelope-prompt") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id }) + "\\n");
+      return;
+    }
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       method: "session/update",
@@ -712,12 +723,34 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const loadAdapter = new CustomAcpAdapter({ id: "load-agent", name: "Load Agent", executable: process.execPath, args: [loadScript, loadStateFile] });
     try {
       const seenSessions: string[] = [];
+      // -32603 transient storage error preserves bound session
       await expect(loadAdapter.sendUserMessage("bound_history", {
         text: "hello",
         files: [],
         onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
       })).rejects.toThrow(/temporary storage unavailable/i);
-      // MUST NOT have created or emitted a fresh session!
+      // -32601 Method not found preserves bound session (no silent session/new!)
+      await writeFile(loadStateFile, "method-not-found", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello-2",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/Method not found/i);
+      // -32002 pointing at a missing filesystem path preserves bound session (no silent session/new!)
+      await writeFile(loadStateFile, "missing-path", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello-3",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/Resource not found/i);
+      // Incomplete JSON-RPC response envelope (missing both result and error) on session/load rejects and preserves bound session!
+      await writeFile(loadStateFile, "empty-envelope-load", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", {
+        text: "hello-4",
+        files: [],
+        onEngineEvent: (ev) => { if (ev.type === "session" && ev.sessionId) seenSessions.push(ev.sessionId); },
+      })).rejects.toThrow(/invalid JSON-RPC 2\.0 response envelope/i);
+      // MUST NOT have created or emitted a fresh session across any of the above!
       expect(seenSessions).toEqual([]);
 
       // Once storage recovers, same bound_history resumes cleanly with zero session/new calls!
@@ -731,7 +764,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(seenSessions).toEqual(["bound_history"]);
       expect(resumed.text).toBe("sid=bound_history;newCalls=0");
 
-      // Explicit session-not-found on a different missing ID falls back to session/new.
+      // Incomplete JSON-RPC response envelope on session/prompt MUST reject instead of synthesizing "Session ... completed."!
+      await writeFile(loadStateFile, "empty-envelope-prompt", "utf8");
+      await expect(loadAdapter.sendUserMessage("bound_history", { text: "bad-prompt-resp", files: [] }))
+        .rejects.toThrow(/invalid JSON-RPC 2\.0 response envelope/i);
+
+      // Explicit session-not-found identifying the missing sessionId falls back to session/new.
       await writeFile(loadStateFile, "missing", "utf8");
       const recreated = await loadAdapter.sendUserMessage("gone_history", { text: "recreate", files: [] });
       expect(recreated.sessionId).toBe("fresh_1");
@@ -802,15 +840,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 
     const permAdapter = new CustomAcpAdapter({ id: "perm-agent", name: "Perm Agent", executable: process.execPath, args: [permScript] });
     try {
-      // allow_always listed BEFORE allow_once -> owner once approval MUST pick opt_once!
+      const seenScopes: Array<Record<string, unknown> | undefined> = [];
+      // allow_always listed BEFORE allow_once -> advertises { once: "once", session: "always" } and owner once approval picks opt_once!
       const p1 = await permAdapter.sendUserMessage("tarobot-p", {
         text: "ALWAYS_FIRST",
         files: [],
-        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+        onApprovalRequest: async (req) => {
+          seenScopes.push(req.approvalScopes);
+          return { behavior: "allow", scope: "once" };
+        },
       });
       expect(p1.text).toBe("selected:opt_once");
+      expect(seenScopes.at(-1)).toEqual({ once: "once", session: "always" });
 
-      // Owner session approval picks opt_always
+      // Owner session approval picks opt_always (labeled as persistent "always" scope, never turn-only!)
       const p2 = await permAdapter.sendUserMessage(p1.sessionId!, {
         text: "ALWAYS_FIRST",
         files: [],
@@ -818,28 +861,41 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       });
       expect(p2.text).toBe("selected:opt_always");
 
-      // Agent offers ONLY allow_always -> owner once approval MUST NOT escalate (rejects/cancels)!
+      // Agent offers ONLY allow_always -> approvalScopes omits `once` (only { session: "always" }), and a stray once approval refuses to escalate!
       const p3 = await permAdapter.sendUserMessage(p1.sessionId!, {
         text: "ONLY_ALWAYS",
         files: [],
-        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+        onApprovalRequest: async (req) => {
+          seenScopes.push(req.approvalScopes);
+          return { behavior: "allow", scope: "once" };
+        },
       });
+      expect(seenScopes.at(-1)).toEqual({ session: "always" });
       expect(p3.text).toBe("selected:opt_reject");
 
-      // Agent offers ONLY allow_once -> owner session approval safely narrows to opt_once!
+      // Agent offers ONLY allow_once -> approvalScopes omits `session` (only { once: "once" }), and session narrows safely to opt_once!
       const p4 = await permAdapter.sendUserMessage(p1.sessionId!, {
         text: "ONLY_ONCE",
         files: [],
-        onApprovalRequest: async () => ({ behavior: "allow", scope: "session" }),
+        onApprovalRequest: async (req) => {
+          seenScopes.push(req.approvalScopes);
+          return { behavior: "allow", scope: "session" };
+        },
       });
+      expect(seenScopes.at(-1)).toEqual({ once: "once" });
       expect(p4.text).toBe("selected:opt_once");
 
-      // Agent offers ONLY unknown option kind -> owner allow fails closed (cancelled)!
+      // Agent offers ONLY unknown option kind -> fails closed immediately without even showing a misleading approval card!
+      let unknownPrompted = false;
       const p5 = await permAdapter.sendUserMessage(p1.sessionId!, {
         text: "UNKNOWN_ONLY",
         files: [],
-        onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+        onApprovalRequest: async () => {
+          unknownPrompted = true;
+          return { behavior: "allow", scope: "once" };
+        },
       });
+      expect(unknownPrompted).toBe(false);
       expect(p5.text).toBe("cancelled:none");
     } finally {
       await permAdapter.destroy();

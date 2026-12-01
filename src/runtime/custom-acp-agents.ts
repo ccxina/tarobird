@@ -162,6 +162,26 @@ export function isValidAcpJsonRpcEnvelope(parsed: Record<string, unknown>): bool
   return true;
 }
 
+/**
+ * Strict JSON-RPC 2.0 §5 response validation: a response object MUST have
+ * `jsonrpc: "2.0"` and MUST contain EITHER `result` OR a well-formed `error`
+ * (`{ code: integer, message: string }`), never both and never neither.
+ */
+export function isValidAcpJsonRpcResponse(parsed: Record<string, unknown>): boolean {
+  if (parsed.jsonrpc !== "2.0") return false;
+  const hasResult = Object.prototype.hasOwnProperty.call(parsed, "result");
+  const hasError = Object.prototype.hasOwnProperty.call(parsed, "error");
+  if (hasResult === hasError) return false;
+  if (hasError) {
+    const err = parsed.error;
+    if (!err || typeof err !== "object" || Array.isArray(err)) return false;
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.code !== "number" || !Number.isInteger(rec.code)) return false;
+    if (typeof rec.message !== "string") return false;
+  }
+  return true;
+}
+
 export function parseAcpInitializeCapabilities(result: Record<string, unknown>): CustomAgentCapabilities | null {
   const pv = result.protocolVersion;
   const protocolVersion = typeof pv === "number" && Number.isInteger(pv) && SUPPORTED_ACP_PROTOCOL_VERSIONS.has(pv)
@@ -351,6 +371,15 @@ export async function probeCustomAcpAgent(
           return;
         }
         if (parsed.id !== 1) continue;
+        if (!isValidAcpJsonRpcResponse(parsed)) {
+          finish({
+            ok: false,
+            code: "protocol_incompatible",
+            message: "ACP initialize response must contain either a result or a valid JSON-RPC 2.0 error object.",
+            ...(stderrBuf ? { stderrTail: sanitizeText(stderrBuf) } : {}),
+          });
+          return;
+        }
         if (parsed.error && typeof parsed.error === "object") {
           const errMsg = typeof (parsed.error as Record<string, unknown>).message === "string"
             ? String((parsed.error as Record<string, unknown>).message)
