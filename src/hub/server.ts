@@ -251,7 +251,7 @@ export class HubServer {
   private closing?: Promise<void>;
   private readonly httpTasks = new Set<Promise<unknown>>();
   private readonly confirmedGatewayTimeouts = new WeakSet<Error>();
-  private readonly pendingGlobalReconcileProbes = new Map<string, Promise<boolean>>();
+  private readonly pendingGlobalReconciles = new Map<string, { promise: Promise<boolean>; probed: boolean }>();
   private readonly connections = new Set<Socket>();
   private botManager?: BotManager;
   private hostDrainControl: Promise<void> = Promise.resolve();
@@ -1785,30 +1785,43 @@ export class HubServer {
    * Retains the marker on transient SQLite failures and NEVER retires an unchanged marker
    * based solely on cached/hello/ping status — only after an authoritative config-mutex
    * `model.get` / `effort.get` probe confirms `priorRevision` is unchanged! */
-  private async reconcilePendingGlobalOverrides(botId: string, options?: { probeIfUnchanged?: boolean }): Promise<boolean> {
-    if (options?.probeIfUnchanged) {
-      const inflight = this.pendingGlobalReconcileProbes.get(botId);
-      if (inflight) return inflight;
-      const run = this.reconcilePendingGlobalOverridesInner(botId, true).finally(() => {
-        if (this.pendingGlobalReconcileProbes.get(botId) === run) this.pendingGlobalReconcileProbes.delete(botId);
-      });
-      this.pendingGlobalReconcileProbes.set(botId, run);
-      return run;
+  private reconcilePendingGlobalOverrides(botId: string, options?: { probeIfUnchanged?: boolean }): Promise<boolean> {
+    const wantProbe = options?.probeIfUnchanged === true;
+    const inflight = this.pendingGlobalReconciles.get(botId);
+    if (inflight) {
+      if (!wantProbe || inflight.probed) return inflight.promise;
+      // Join the in-flight non-probing reconciliation first so concurrent hello/ping/pull
+      // callers never duplicate override-clear writes; if markers remain unresolved afterward,
+      // escalate to an authoritative config-mutex probe (#343).
+      return inflight.promise.then((settled) => settled ? true : this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }));
     }
-    return this.reconcilePendingGlobalOverridesInner(botId, false);
+    const entry: { promise: Promise<boolean>; probed: boolean } = { promise: Promise.resolve(true), probed: wantProbe };
+    const run = this.reconcilePendingGlobalOverridesInner(botId, wantProbe).then(({ settled, scheduleProbe }) => {
+      if (this.pendingGlobalReconciles.get(botId) === entry) this.pendingGlobalReconciles.delete(botId);
+      if (scheduleProbe && this.bots.get(botId)?.ready) {
+        this.trackTask(this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined));
+      }
+      return settled;
+    }, (error) => {
+      if (this.pendingGlobalReconciles.get(botId) === entry) this.pendingGlobalReconciles.delete(botId);
+      throw error;
+    });
+    entry.promise = run;
+    this.pendingGlobalReconciles.set(botId, entry);
+    return run;
   }
-  private async reconcilePendingGlobalOverridesInner(botId: string, probeIfUnchanged: boolean): Promise<boolean> {
+  private async reconcilePendingGlobalOverridesInner(botId: string, probeIfUnchanged: boolean): Promise<{ settled: boolean; scheduleProbe: boolean }> {
     const markerRows = await this.store.db.serial(() =>
       this.store.db.all<{ key: string; value: string }>(
         "SELECT key,value FROM meta WHERE key IN (?,?)",
         [`pending-global-clear:${botId}:model`, `pending-global-clear:${botId}:effort`],
       ),
     );
-    if (!markerRows.length) return true;
+    if (!markerRows.length) return { settled: true, scheduleProbe: false };
     const bot = await this.store.db.serial(() =>
       this.store.db.get<{ engine: string; model: string; effort: string }>("SELECT engine,model,effort FROM bots WHERE id=? AND deleted_at IS NULL", [botId]),
     );
-    if (!bot) return true;
+    if (!bot) return { settled: true, scheduleProbe: false };
     let scheduleBackgroundProbe = false;
     for (const field of ["model", "effort"] as const) {
       const key = `pending-global-clear:${botId}:${field}`;
@@ -1909,9 +1922,6 @@ export class HubServer {
         await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key])).catch(() => undefined);
       }
     }
-    if (scheduleBackgroundProbe && this.bots.get(botId)?.ready) {
-      this.trackTask(this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => undefined));
-    }
     const remaining = await this.store.db.serial(() =>
       this.store.db.get<{ n: number }>(
         "SELECT COUNT(*) AS n FROM meta WHERE key IN (?,?)",
@@ -1923,7 +1933,7 @@ export class HubServer {
       this.deferredQueuePullBots.delete(botId);
       this.scheduleDispatch(botId);
     }
-    return settled;
+    return { settled, scheduleProbe: scheduleBackgroundProbe };
   }
   private instanceSocket(ws: WebSocket): void {
     let botId: string | undefined; let tail = Promise.resolve(); const reader = nodeFrameReader();
@@ -1964,9 +1974,16 @@ export class HubServer {
           // Issue #62: open Bot steers learn their journaled outcome now, not on the sender's next wait.
           if (connection.botSteer) this.trackTask(this.botMessages.reconcileForBot(botId).catch(() => this.options.onWarning?.("bot_steer_reconcile_failed")));
           else this.trackTask(this.botMessages.closeOpenSteersForBot(botId, "worker_without_steer").catch(() => this.options.onWarning?.("bot_steer_close_failed")));
-          await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
-          this.scheduleDispatch(botId);
-          await this.broadcastBotStatus(botId); return;
+          // Run pending override reconciliation and status broadcasts off the WS frame chain
+          // after instance.ready so slow override clears never block incoming queue.take pulls
+          // or instance.result frames (#343).
+          const readyBotId = botId;
+          this.trackTask((async () => {
+            await this.reconcilePendingGlobalOverrides(readyBotId).catch(() => undefined);
+            this.scheduleDispatch(readyBotId);
+          })());
+          this.trackTask(this.broadcastBotStatus(readyBotId).catch(() => undefined));
+          return;
         }
         if (!botId) throw new HubError("instance_unauthorized", 401);
         if (frame.type === "ping") {
@@ -1982,19 +1999,23 @@ export class HubServer {
               await this.store.db.run("UPDATE bots SET engine=?,model=?,effort=?,workspace_path=? WHERE id=?", [status.engine, status.model, status.effort, nextWorkspace ?? current.workspace_path, botId!]);
               return { meta, workspace };
             });
+            const pingBotId = botId;
             if (change.meta || change.workspace) {
               if (change.meta) {
-                const connection = this.bots.get(botId);
+                const connection = this.bots.get(pingBotId);
                 if (connection?.ws === ws) {
                   connection.queueCapable = connection.queueAdvertised && supportsPromptQueueEngine(status.engine);
-                  await new HubPromptQueue(this.store).registerWorker(botId, connection.queueCapable, () => active() && this.bots.get(botId!) === connection);
+                  await new HubPromptQueue(this.store).registerWorker(pingBotId, connection.queueCapable, () => active() && this.bots.get(pingBotId) === connection);
                 }
               }
-              await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
-              await this.broadcastBotStatus(botId);
-              if (change.meta) this.scheduleDispatch(botId);
+              const metaChanged = change.meta;
+              this.trackTask((async () => {
+                await this.reconcilePendingGlobalOverrides(pingBotId).catch(() => undefined);
+                await this.broadcastBotStatus(pingBotId).catch(() => undefined);
+                if (metaChanged) this.scheduleDispatch(pingBotId);
+              })());
             } else {
-              await this.reconcilePendingGlobalOverrides(botId).catch(() => undefined);
+              this.trackTask(this.reconcilePendingGlobalOverrides(pingBotId).catch(() => undefined));
             }
           }
           this.send(ws, { v: 1, type: "pong" }); return;

@@ -619,7 +619,7 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
     const r15EffortPut = api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" });
     await vi.waitFor(() => {
       expect((hub as any).effortOperations.has("bot_r11")).toBe(true);
-      expect((hub as any).pendingGlobalReconcileProbes.has("bot_r11")).toBe(true);
+      expect((hub as any).pendingGlobalReconciles.has("bot_r11")).toBe(true);
     }, { timeout: 5_000 });
 
     // Spy on instanceRequest("queue.take") entries during the blocked pull
@@ -665,5 +665,95 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
       overrideEffort: "low",
     });
     (hub as any).instanceRequest = origInstanceRequest;
-  }, 75_000);
+
+    // --- Case 9 (#343 R16): Disconnect during irrevocable global model rename, complete rename
+    //     on disk, then suspend the reconnect-handshake override clear (`updateBotAndClearConversationOverrides`)
+    //     after `instance.ready`: incoming `queue.take` MUST NOT block behind `instance.hello`'s WS tail!
+    //     It MUST enter `tryAcquireBotDispatch` immediately, return `null` within ~2s without 1006 disconnect,
+    //     keep the message pending, and dispatch ONCE over the SAME WS once override clear unblocks! ---
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    let enteredRename10!: () => void;
+    const rename10Entered = new Promise<void>((r) => { enteredRename10 = r; });
+    let releaseRename10!: () => void;
+    const rename10Gate = new Promise<void>((r) => { releaseRename10 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename10();
+      await rename10Gate;
+    };
+
+    const r16Global = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6.1-sol", scope: "global" });
+    await rename10Entered;
+    // Disconnect the Bot socket mid-rename -> Hub returns 503 and persists pending-global-clear marker
+    const wsBeforeDisconnect = (hub as any).bots.get("bot_r11").ws;
+    wsBeforeDisconnect.terminate();
+    expect((await r16Global).status).toBe(503);
+
+    // Pause the reconnect-handshake override clear before releasing rename and letting Gateway reconnect
+    const origUpdateClear = hub.store.updateBotAndClearConversationOverrides.bind(hub.store);
+    let r16ClearEntered!: () => void;
+    const r16ClearEnteredPromise = new Promise<void>((r) => { r16ClearEntered = r; });
+    let r16ReleaseClear!: () => void;
+    const r16ClearGate = new Promise<void>((r) => { r16ReleaseClear = r; });
+    let r16PauseClearOnce = true;
+    hub.store.updateBotAndClearConversationOverrides = async (...args) => {
+      if (r16PauseClearOnce) {
+        r16PauseClearOnce = false;
+        r16ClearEntered();
+        await r16ClearGate;
+      }
+      return origUpdateClear(...args);
+    };
+
+    // Complete rename on disk so reconnecting Gateway reports committed `gpt-6.1-sol` in instance.hello
+    releaseRename10();
+    await r16ClearEnteredPromise;
+    await vi.waitFor(() => {
+      const conn = (hub as any).bots.get("bot_r11");
+      expect(conn?.ready).toBe(true);
+      expect(conn.ws).not.toBe(wsBeforeDisconnect);
+      expect(conn.ws.readyState).toBe(WebSocket.OPEN);
+    }, { timeout: 10_000 });
+    const wsAfterReconnect = (hub as any).bots.get("bot_r11").ws;
+
+    const origTryAcquire = (hub as any).tryAcquireBotDispatch.bind(hub);
+    let tryAcquireCount = 0;
+    (hub as any).tryAcquireBotDispatch = (botId: string, deadlineAt: number) => {
+      tryAcquireCount += 1;
+      return origTryAcquire(botId, deadlineAt);
+    };
+
+    receivedTurns.length = 0;
+    const r16Sent = await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "r16_pull_during_hello_clear", text: "r16 pull during hello slow clear", attachments: [] });
+
+    const r16PullStartedAt = Date.now();
+    const r16PullResult = await gw.transport.takeQueued(convB.id);
+    const r16PullElapsedMs = Date.now() - r16PullStartedAt;
+    expect(r16PullResult).toBeNull();
+    expect(r16PullElapsedMs).toBeLessThan(5_000);
+    // Pull MUST reach tryAcquireBotDispatch immediately instead of stalling behind instance.hello!
+    expect(tryAcquireCount).toBeGreaterThanOrEqual(1);
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsAfterReconnect);
+    expect(wsAfterReconnect.readyState).toBe(WebSocket.OPEN);
+    const r16Delivery = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status,dispatched FROM deliveries WHERE message_id=? AND bot_id=?",
+      [r16Sent.message.id, "bot_r11"],
+    );
+    expect(r16Delivery).toEqual({ status: "pending", dispatched: 0 });
+    expect(receivedTurns).toEqual([]);
+
+    // Release handshake override clear -> clears Luna (keeps low), wakes queue over SAME WebSocket once!
+    r16ReleaseClear();
+    await vi.waitFor(async () => {
+      expect(receivedTurns).toHaveLength(1);
+    }, { timeout: 10_000 });
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsAfterReconnect);
+    expect(receivedTurns[0]).toMatchObject({
+      text: "r16 pull during hello slow clear",
+      committedModel: "gpt-6.1-sol",
+      overrideModel: undefined,
+      overrideEffort: "low",
+    });
+    hub.store.updateBotAndClearConversationOverrides = origUpdateClear;
+    (hub as any).tryAcquireBotDispatch = origTryAcquire;
+  }, 90_000);
 });
