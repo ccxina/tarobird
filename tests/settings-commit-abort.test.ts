@@ -520,5 +520,65 @@ describe("settings pre-rename abort checks and irrevocable commit reconciliation
     const groupTurn = receivedTurns.find((t) => t.text.includes("group held"));
     expect(directTurn).toMatchObject({ committedModel: "gpt-6-astra", overrideModel: undefined, overrideEffort: "low" });
     expect(groupTurn).toMatchObject({ committedModel: "gpt-6-astra", overrideModel: undefined, overrideEffort: "low" });
+
+    // --- Case 7 (#343 R14): Production 18s reconcile RPC + production 10s Gateway takeQueued():
+    //     a live pull while rename is slow MUST return null within ~2s (NEVER triggering
+    //     gateway_queue_timeout / WS 1006 disconnect!), leave the message queued, and once
+    //     rename finishes auto-clear Luna & dispatch once over the SAME healthy WebSocket! ---
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    let r14ShortenInitial = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        r14ShortenInitial = true;
+        return origCallBot(id, method, params, 350);
+      }
+      if (id === "bot_r11" && method === "model.get" && r14ShortenInitial) {
+        r14ShortenInitial = false;
+        return origCallBot(id, method, params, 350);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+    let enteredRename8!: () => void;
+    const rename8Entered = new Promise<void>((r) => { enteredRename8 = r; });
+    let releaseRename8!: () => void;
+    const rename8Gate = new Promise<void>((r) => { releaseRename8 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename8();
+      await rename8Gate;
+    };
+
+    const r14Global = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6.1-sol", scope: "global" });
+    await rename8Entered;
+    expect((await r14Global).status).toBe(504);
+
+    // Restore PRODUCTION 18s callBot timeout before issuing real takeQueued()!
+    (hub as any).callBot = origCallBot;
+    const wsBeforePull = (hub as any).bots.get("bot_r11").ws;
+    receivedTurns.length = 0;
+    await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "r14_pull_no_disconnect", text: "r14 live pull stays connected", attachments: [] });
+
+    const pullStartedAt = Date.now();
+    const pullResult = await gw.transport.takeQueued(convB.id);
+    const pullElapsedMs = Date.now() - pullStartedAt;
+    expect(pullResult).toBeNull();
+    expect(pullElapsedMs).toBeLessThan(5_000);
+    // Healthy Bot WebSocket MUST remain open (same socket instance, zero 1006 disconnect)!
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsBeforePull);
+    expect(wsBeforePull.readyState).toBe(WebSocket.OPEN);
+    expect(receivedTurns).toEqual([]);
+
+    // Release slow rename -> background reconcile finishes on 18s RPC, clears Luna (keeps low),
+    // and wakes queue over the SAME WebSocket to deliver the held turn once!
+    releaseRename8();
+    await vi.waitFor(async () => {
+      expect(receivedTurns).toHaveLength(1);
+    }, { timeout: 10_000 });
+    expect((hub as any).bots.get("bot_r11")?.ws).toBe(wsBeforePull);
+    expect(receivedTurns[0]).toMatchObject({
+      text: "r14 live pull stays connected",
+      committedModel: "gpt-6.1-sol",
+      overrideModel: undefined,
+      overrideEffort: "low",
+    });
   }, 60_000);
 });

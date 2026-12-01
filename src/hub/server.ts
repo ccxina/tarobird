@@ -2125,7 +2125,20 @@ export class HubServer {
     }
     if (method === "queue.take") {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
-      const reconciled = await this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => false);
+      // Bound how long a live pull waits on pending global reconciliation strictly below
+      // Gateway's 10s `takeQueued` timeout so a slow config rename never tears down the
+      // healthy Bot WebSocket: return null if still pending and let the background
+      // reconciliation + `scheduleDispatch` wake the queue once settled (#343).
+      const reconcileWork = this.reconcilePendingGlobalOverrides(botId, { probeIfUnchanged: true }).catch(() => false);
+      this.trackTask(reconcileWork.then(() => undefined));
+      let pullWaitTimer: ReturnType<typeof setTimeout> | undefined;
+      const reconciled = await Promise.race([
+        reconcileWork,
+        new Promise<boolean>((resolve) => {
+          pullWaitTimer = setTimeout(() => resolve(false), 2_000);
+          pullWaitTimer.unref();
+        }),
+      ]).finally(() => { if (pullWaitTimer) clearTimeout(pullWaitTimer); });
       if (!reconciled) return null;
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
