@@ -26,7 +26,7 @@ import { gatewayActiveWorkCount, gatewayDrainBlockers } from "./activity.js";
 import { createIdleWatch } from "./idle-watch.js";
 import { migrateManagedLegacyAntigravityRuntime } from "./antigravity-runtime-migration.js";
 import { settleProcessTreeKills } from "../codex/process-tree.js";
-import { inspectEngineCli } from "../runtime/engine-cli-fingerprint.js";
+import { inspectEngineCli, pickEngineLaunchEnv } from "../runtime/engine-cli-fingerprint.js";
 
 export async function createGatewayBridge(env: EnvSource) {
  const { config, bridge } = await createBridgeDependencies(env, { transport: "gateway", startupInstructions: appAgentInstructions });
@@ -119,11 +119,13 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         }
         if (stopRequested) break startup;
         const startupConfig = await loadInstanceConfig(stateDir);
-        // Snapshot the concrete CLI installation immediately before adapter creation
-        // and report it to the supervising Hub so startup races never miss an update.
-        const cliSnapshot = inspectEngineCli(startupConfig.engine, process.env);
+        // Snapshot the concrete CLI installation and its minimal launch env
+        // immediately before adapter creation so parent watching stays locked
+        // to the exact installation this worker bound to.
+        const cliLaunchEnv = pickEngineLaunchEnv(process.env);
+        const cliSnapshot = inspectEngineCli(startupConfig.engine, cliLaunchEnv);
         if (process.send) {
-          try { process.send({ type: "worker.cli", pid: process.pid, ...cliSnapshot }); }
+          try { process.send({ type: "worker.cli", pid: process.pid, ...cliSnapshot, launchEnv: cliLaunchEnv }); }
           catch { /* parent supervisor already stopped or standalone run */ }
         }
         const { bridge } = await createGatewayBridge(process.env);

@@ -17,8 +17,8 @@ import { lstat, mkdir, readFile, rmdir, stat, writeFile } from "node:fs/promises
 import path from "node:path";
 import { z } from "zod";
 import { hostEngineSchema } from "../client-protocol/engine-settings.js";
-import { parseCoreEnvFile } from "../core/env-parser.js";
-import { inspectEngineCli } from "../runtime/engine-cli-fingerprint.js";
+import { CORE_BRIDGE_RUNTIME_ENV_KEYS, parseCoreEnvExtras, parseCoreEnvFile } from "../core/env-parser.js";
+import { inspectEngineCli, pickEngineLaunchEnv } from "../runtime/engine-cli-fingerprint.js";
 import { EngineCliWatcher } from "../runtime/engine-cli-watcher.js";
 import { RedactedLogTail } from "../runtime/redacted-log-tail.js";
 import { idSchema } from "../client-protocol/index.js";
@@ -70,15 +70,30 @@ function readBotEngineAndEnvSync(stateDir: string, hostEnv: NodeJS.ProcessEnv): 
     const parsed = hostEngineSchema.safeParse(raw?.engine);
     if (parsed.success) engine = parsed.data;
   } catch { /* fallback to codex */ }
-  const env: NodeJS.ProcessEnv = { ...hostEnv };
-  // Mirror loadGatewayEnvironment() precedence for per-Bot executable overrides.
-  for (const filename of ["bot.env", "lark.env"]) {
-    try {
-      const parsed = parseCoreEnvFile(readFileSync(path.join(stateDir, filename), "utf8"));
-      for (const key of ["DSH_EXECUTABLE", "KIMI_EXECUTABLE"] as const) {
-        if (env[key] === undefined && parsed[key] !== undefined) env[key] = parsed[key];
+  const env: NodeJS.ProcessEnv = pickEngineLaunchEnv(hostEnv);
+  // Mirror loadGatewayEnvironment() precedence for all CLI-resolution keys
+  // (including PI_EXECUTABLE, OMP_EXECUTABLE, DSH_EXECUTABLE, KIMI_EXECUTABLE, etc.)
+  // while keeping all non-CLI/secret keys out of parent watcher state.
+  const home = hostEnv.HOME ?? hostEnv.USERPROFILE;
+  const files = [
+    path.join(stateDir, "bot.env"),
+    path.join(stateDir, "lark.env"),
+    ...(home ? [path.join(home, ".tarobot", "integrations.env"), path.join(home, ".cctb", "shared.env")] : []),
+  ];
+  for (const [index, file] of files.entries()) {
+    let text: string;
+    try { text = readFileSync(file, "utf8"); } catch { continue; }
+    const values: Record<string, string | undefined> = parseCoreEnvExtras(text);
+    if (index < 2) {
+      const settings = parseCoreEnvFile(text);
+      for (const key of CORE_BRIDGE_RUNTIME_ENV_KEYS) {
+        if (settings[key] !== undefined) values[key] = settings[key];
       }
-    } catch { /* optional per-bot env file */ }
+    }
+    for (const [key, value] of Object.entries(pickEngineLaunchEnv(values))) {
+      const exists = env[key] !== undefined || (process.platform === "win32" && Object.keys(env).some(existing => existing.toUpperCase() === key.toUpperCase()));
+      if (!exists && value !== undefined) env[key] = value;
+    }
   }
   return { engine, env };
 }
@@ -464,7 +479,7 @@ export class BotManager {
           installationId: binding.data.installationId,
           fingerprint: binding.data.fingerprint,
           watchDirs: binding.data.watchDirs,
-        });
+        }, binding.data.launchEnv);
       }
     };
     child.on("message", onWorkerCli);

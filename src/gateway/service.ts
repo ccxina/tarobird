@@ -120,6 +120,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   channel.resumeQueueAdmission = () => {
     queueAdmissionPaused = false;
   };
+  channel.shouldDeferNewInput = () => disconnecting || admissionPaused();
   channel.beforeDisconnect = async () => {
     disconnecting = true; for (const timer of blockedPulls.values()) clearTimeout(timer); blockedPulls.clear();
     options.runtime.chatQueue.abortPauses(key => typeof key === "string" && key.startsWith("lark:gw_"));

@@ -92,15 +92,35 @@ export class EngineCliWatcher {
   }
 
   /** Accepts the worker's own startup snapshot (taken right before adapter init)
-   * to close any race between parent fork and engine initialization. */
-  updateBaseline(botId: string, child: ChildProcess, snapshot: EngineCliSnapshot): void {
+   * and authoritative launch environment so parent watching always re-resolves
+   * the exact CLI installation the running worker bound to. */
+  updateBaseline(
+    botId: string,
+    child: ChildProcess,
+    snapshot: EngineCliSnapshot,
+    launchEnv?: NodeJS.ProcessEnv,
+  ): void {
     const entry = this.tracked.get(botId);
     if (!entry || entry.child !== child || entry.restartRequested || entry.restartInFlight) return;
-    if (!snapshot.fingerprint) return;
+    let envChanged = false;
+    if (launchEnv) {
+      const nextLaunchEnv = pickEngineLaunchEnv(launchEnv);
+      const nextEnvKey = JSON.stringify([snapshot.engine, Object.entries(nextLaunchEnv).sort(([a], [b]) => a.localeCompare(b))]);
+      if (nextEnvKey !== entry.envKey) {
+        entry.launchEnv = nextLaunchEnv;
+        entry.envKey = nextEnvKey;
+        envChanged = true;
+      }
+    }
     entry.engine = snapshot.engine;
-    entry.baseline = snapshot;
     entry.watchDirs = [...snapshot.watchDirs];
-    if (entry.pending?.fingerprint === snapshot.fingerprint) entry.pending = undefined;
+    if (snapshot.fingerprint) {
+      entry.baseline = snapshot;
+      if (envChanged || entry.pending?.fingerprint === snapshot.fingerprint) entry.pending = undefined;
+    } else if (envChanged) {
+      entry.baseline = snapshot;
+      entry.pending = undefined;
+    }
     this.syncWatchers();
   }
 

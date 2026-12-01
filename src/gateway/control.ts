@@ -23,6 +23,7 @@ export const workerCliBindingSchema = z.object({
   installationId: z.string().min(1).max(4200).nullable(),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   watchDirs: z.array(z.string().min(1).max(4096)).max(64),
+  launchEnv: z.record(z.string().min(1).max(64), z.string().max(32_768)).optional(),
 }).strict();
 
 export const shutdownRequestSchema = z.object({ type: z.literal("shutdown.now") }).strict();

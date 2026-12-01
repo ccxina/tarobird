@@ -6,6 +6,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inspectEngineCli } from "../src/runtime/engine-cli-fingerprint.js";
 import { EngineCliWatcher } from "../src/runtime/engine-cli-watcher.js";
+import { GatewayChannel } from "../src/gateway/channel.js";
+import type { GatewayTransport } from "../src/gateway/transport.js";
 import { HubServer } from "../src/hub/server.js";
 import { BotManager } from "../src/hub/bot-manager.js";
 
@@ -550,6 +552,178 @@ describe("EngineCliWatcher unit behavior", () => {
     await until(() => calls.length === 3, 5_000, "refreshed_dir_watcher_detected_update");
     expect(calls).toEqual(["bot_a", "bot_a", "bot_a"]);
   });
+
+  it("treats wrappers and @openai/codex packages with temporarily missing required targets as incomplete installations until restored", async () => {
+    const dir = await makeTempDir("cli-watch-missing-target-");
+
+    // 1) POSIX shell wrapper whose explicit exec target is temporarily removed mid-reinstall.
+    const wrapper = path.join(dir, "claude-launcher");
+    const targetBin = path.join(dir, "libexec", "claude-real");
+    await mkdir(path.dirname(targetBin), { recursive: true });
+    await writeFile(targetBin, "#!/bin/sh\necho v1\n");
+    await chmod(targetBin, 0o755);
+    await writeFile(wrapper, `#!/bin/sh\nexec "${targetBin}" "$@"\n`);
+    await chmod(wrapper, 0o755);
+
+    let clock = 1_000;
+    const triggered: Array<{ botId: string; fingerprint: string | null }> = [];
+    const watcher = new EngineCliWatcher({
+      pollIntervalMs: 60_000,
+      settleMs: 1_000,
+      now: () => clock,
+      onUpdateDetected: async (ev) => {
+        triggered.push({ botId: ev.botId, fingerprint: ev.current.fingerprint });
+        return true;
+      },
+    });
+    cleanups.push(async () => watcher.close());
+
+    const wrapperEnv = { PATH: dir, CLAUDE_EXECUTABLE: wrapper };
+    const initialWrapperSnap = inspectEngineCli("claude", wrapperEnv);
+    expect(initialWrapperSnap.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    watcher.track("bot_wrap", fakeChild(6001), "claude", wrapperEnv, initialWrapperSnap);
+
+    // Remove ONLY the delegated target while keeping the wrapper script intact; advance past 1.5s (> 1s settle).
+    await unlink(targetBin);
+    expect(inspectEngineCli("claude", wrapperEnv).fingerprint).toBeNull();
+    watcher.checkNow();
+    clock = 2_600;
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(triggered).toHaveLength(0);
+
+    // Restore a replacement target binary -> settles cleanly onto the new complete installation.
+    await writeFile(targetBin, "#!/bin/sh\necho v2\n");
+    await chmod(targetBin, 0o755);
+    const restoredFp = inspectEngineCli("claude", wrapperEnv).fingerprint;
+    expect(restoredFp).toMatch(/^[a-f0-9]{64}$/);
+    expect(restoredFp).not.toBe(initialWrapperSnap.fingerprint);
+    clock = 3_000;
+    watcher.checkNow();
+    expect(triggered).toHaveLength(0);
+    clock = 4_100;
+    watcher.checkNow();
+    await until(() => triggered.length === 1, 2_000);
+    expect(triggered[0]).toEqual({ botId: "bot_wrap", fingerprint: restoredFp });
+
+    // 2) @openai/codex package declaring platform optionalDependencies whose vendor binary is temporarily absent.
+    const triple = process.platform === "darwin" && process.arch === "arm64"
+      ? { pkg: "@openai/codex-darwin-arm64", triple: "aarch64-apple-darwin" }
+      : process.platform === "darwin" && process.arch === "x64"
+        ? { pkg: "@openai/codex-darwin-x64", triple: "x86_64-apple-darwin" }
+        : process.platform === "linux" && process.arch === "arm64"
+          ? { pkg: "@openai/codex-linux-arm64", triple: "aarch64-unknown-linux-musl" }
+          : { pkg: "@openai/codex-linux-x64", triple: "x86_64-unknown-linux-musl" };
+    const pkgRoot = path.join(dir, "npm", "node_modules", "@openai", "codex");
+    const entryJs = path.join(pkgRoot, "bin", "codex.js");
+    const vendorBin = path.join(pkgRoot, "node_modules", ...triple.pkg.split("/"), "vendor", triple.triple, "bin", "codex");
+    await mkdir(path.dirname(entryJs), { recursive: true });
+    await mkdir(path.dirname(vendorBin), { recursive: true });
+    await writeFile(path.join(pkgRoot, "package.json"), JSON.stringify({
+      name: "@openai/codex",
+      version: "0.172.0",
+      optionalDependencies: { [triple.pkg]: "0.172.0" },
+    }));
+    await writeFile(entryJs, "#!/usr/bin/env node\nconsole.log('codex');\n");
+    await chmod(entryJs, 0o755);
+    await writeFile(vendorBin, "vendor-v1");
+    await chmod(vendorBin, 0o755);
+
+    const codexEnv = { PATH: path.dirname(entryJs), CODEX_EXECUTABLE: entryJs };
+    const codexSnap1 = inspectEngineCli("codex", codexEnv);
+    expect(codexSnap1.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    watcher.track("bot_codex_pkg", fakeChild(6002), "codex", codexEnv, codexSnap1);
+
+    // Temporarily unlink the platform vendor binary while package.json + bin/codex.js stay on disk.
+    await unlink(vendorBin);
+    expect(inspectEngineCli("codex", codexEnv).fingerprint).toBeNull();
+    clock = 5_000;
+    watcher.checkNow();
+    clock = 6_600;
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(triggered).toHaveLength(1);
+
+    // Restore the vendor binary -> triggers restart cleanly onto the new complete package.
+    await writeFile(vendorBin, "vendor-v2");
+    await chmod(vendorBin, 0o755);
+    const codexSnap2 = inspectEngineCli("codex", codexEnv);
+    expect(codexSnap2.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    clock = 7_000;
+    watcher.checkNow();
+    clock = 8_100;
+    watcher.checkNow();
+    await until(() => triggered.length === 2, 2_000);
+    expect(triggered[1]).toEqual({ botId: "bot_codex_pkg", fingerprint: codexSnap2.fingerprint });
+  });
+
+  it("defers in-flight takeQueued and queued receiveMessage inputs on GatewayChannel once shouldDeferNewInput flips true", async () => {
+    const stateDir = await makeTempDir("gw-defer-boundary-");
+    let defer = false;
+    let releaseTake!: (value: unknown) => void;
+    const takePromise = new Promise(resolve => { releaseTake = resolve; });
+    const acked: string[] = [];
+    const transport = {
+      options: { stateDir, botId: "bot_defer", url: "ws://127.0.0.1:1/instance", secret: "s", engine: "codex" },
+      capabilities: [],
+      isBusy: () => false,
+      refreshStatus: async () => {},
+      deliverySettled: () => {},
+      reconnectAfterDeliveryFailure: () => {},
+      request: async (method: string, params: { messageId?: string }) => {
+        if (method === "ack" && params.messageId) acked.push(params.messageId);
+        return null;
+      },
+      takeQueued: async () => takePromise,
+    } as unknown as GatewayTransport & { onMessage: (...args: unknown[]) => Promise<void> };
+
+    const channel = new GatewayChannel(transport);
+    channel.shouldDeferNewInput = () => defer;
+
+    const handled: string[] = [];
+    let releaseTurn1!: () => void;
+    const turn1Gate = new Promise<void>(resolve => { releaseTurn1 = resolve; });
+    channel.on("message", async (msg) => {
+      handled.push(msg.content);
+      if (msg.content === "TURN_1") await turn1Gate;
+    });
+
+    const conv = { id: "conv_1", type: "direct", title: "Direct", updatedAt: Date.now() };
+    const mkMsg = (id: string, text: string) => ({
+      id,
+      conversationId: conv.id,
+      authorId: "owner",
+      authorType: "user",
+      blocks: [{ type: "text", text }],
+      status: "complete",
+      version: 1,
+      createdAt: Date.now(),
+    });
+
+    // Start Turn 1 (already admitted) and enqueue a second pushed message behind Turn 1's admission slot.
+    void transport.onMessage(mkMsg("msg_1", "TURN_1"), conv);
+    await until(() => handled.includes("TURN_1"), 2_000);
+    void transport.onMessage(mkMsg("msg_2", "PUSH_QUEUED_M2"), conv);
+
+    // Start an in-flight takeQueued RPC before restart pauses admission.
+    const inflightTake = channel.takeQueued(conv.id);
+
+    // Flip shouldDeferNewInput (simulating restart.whenIdle arriving while Turn 1 runs and takeQueued is in flight).
+    defer = true;
+
+    // Complete the in-flight takeQueued RPC and a fresh push arrival AFTER admission paused.
+    releaseTake({ message: mkMsg("msg_3", "INFLIGHT_TAKE_M3"), conversation: conv });
+    expect(await inflightTake).toBe(false);
+    await transport.onMessage(mkMsg("msg_4", "LATE_PUSH_M4"), conv);
+
+    // Finish Turn 1 -> Turn 1 completes and acks normally; msg_2, msg_3, msg_4 are NEVER executed or acked!
+    releaseTurn1();
+    await until(() => acked.includes("msg_1"), 2_000);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(handled).toEqual(["TURN_1"]);
+    expect(acked).toEqual(["msg_1"]);
+    expect(channel.isBusy()).toBe(false);
+  });
 });
 
 describe("automatic idle restart on local engine CLI update (end-to-end Hub + BotManager + real gateway workers)", () => {
@@ -994,4 +1168,168 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     await until(() => resumed.includes(bot.id), 8_000, "admission_resumed");
     expect(manager.isRestartPending(bot.id)).toBe(false);
   }, 20_000);
+
+  it("defers an already-claimed in-flight queue.take handoff when idle restart confirms and executes it once on the new CLI", async () => {
+    const root = await makeTempDir("cli-update-inflight-take-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "loaded-old", logFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 100, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-take-race", name: "Take Race", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "take_race_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Take Race Conv", "conv-take-race");
+
+    // Warmup so the old Codex app-server process is live and session.json is persisted.
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "tr-w0", text: "WARMUP_RACE", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("WARMUP_RACE")), 20_000, "take_race_warmup");
+
+    const pid1 = mgr.childPids().get(bot.id)!;
+    const threadBefore = await readPrimarySessionId(path.join(hostDir, "bots", bot.id, "session.json"));
+    expect(threadBefore).toMatch(/^thr_fixture_/);
+
+    // Pause Hub's queue.take AFTER HubPromptQueue.take durably marked dispatched=1 and BEFORE returning to the old socket.
+    let pausedReached!: () => void;
+    const pausedPromise = new Promise<void>(resolve => { pausedReached = resolve; });
+    let releasePause!: () => void;
+    const releasePromise = new Promise<void>(resolve => { releasePause = resolve; });
+    let interceptOnce = true;
+    const originalConversationForBot = hub.store.conversationForBot.bind(hub.store);
+    const spy = vi.spyOn(hub.store, "conversationForBot").mockImplementation(async (...args) => {
+      const value = await originalConversationForBot(...args);
+      if (interceptOnce) {
+        interceptOnce = false;
+        pausedReached();
+        await releasePromise;
+      }
+      return value;
+    });
+    cleanups.push(async () => { releasePause(); spy.mockRestore(); });
+
+    // Send M2 -> worker calls queue.take -> SQLite claims dispatched=1 -> pauses inside Hub before reply!
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "tr-m2", text: "INFLIGHT_TAKE_M2", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await pausedPromise;
+
+    // Replace the CLI while queue.take is suspended mid-flight, and wait until idle restart is confirmed on the old worker.
+    await writeSyntheticCodexCli(codexBin, { gen: "loaded-new", logFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "take_race_restart_confirmed");
+
+    // Release the paused queue.take -> Hub withholds delivery & marks replayQueue, old worker exits 75,
+    // new worker boots loaded-new and replays M2 exactly once on loaded-new!
+    releasePause();
+
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "take_race_restarted");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("INFLIGHT_TAKE_M2")), 20_000, "take_race_m2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    const m2Replies = replies.filter(t => t.includes("INFLIGHT_TAKE_M2"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[loaded-new|");
+    expect(m2Replies[0]).toContain(`thread=${threadBefore}`);
+
+    const events = await readEventLog(logFile);
+    const m2Events = events.filter(e => e.event === "turn.completed" && String(e.prompt).includes("INFLIGHT_TAKE_M2"));
+    expect(m2Events).toHaveLength(1);
+    expect(m2Events[0]).toMatchObject({ gen: "loaded-new", threadId: threadBefore });
+  }, 60_000);
+
+  it("keeps a Pi Bot with per-Bot bot.env PI_EXECUTABLE stable across idle intervals and manual restart, ignores PATH pi changes, and restarts only when its bound Pi CLI changes", async () => {
+    const root = await makeTempDir("cli-update-pi-per-bot-");
+    const hostDir = path.join(root, "host");
+    const pathBinDir = path.join(root, "path-bin");
+    const customPiDir = path.join(root, "custom-pi");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, pathBinDir, customPiDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const pathPi = path.join(pathBinDir, "pi");
+    const botPi = path.join(customPiDir, "pi");
+    const piScript = (ver: string) => `#!/usr/bin/env node\nconsole.log(${JSON.stringify(ver)});\n`;
+    await writeFile(pathPi, piScript("path-pi-v1"), "utf8");
+    await chmod(pathPi, 0o755);
+    await writeFile(botPi, piScript("bot-pi-v1"), "utf8");
+    await chmod(botPi, 0o755);
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: `${pathBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TAROBOT_MODEL_DISCOVERY: "0" },
+        cliWatch: { pollIntervalMs: 80, settleMs: 100 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-pi-bot", name: "Pi Per-Bot", engine: "pi", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "pi_bot_initial_online");
+
+    // Configure per-Bot PI_EXECUTABLE in bot.env (distinct from PATH pi) and perform one normal manual idle restart.
+    await writeFile(path.join(hostDir, "bots", bot.id, "bot.env"), `PI_EXECUTABLE=${botPi}\n`, "utf8");
+    const pidBeforeManual = mgr.childPids().get(bot.id)!;
+    const manual = await mgr.restart(bot.id, "manual_apply_bot_env");
+    expect(manual.ok).toBe(true);
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pidBeforeManual;
+    }, 15_000, "pi_bot_manual_restarted");
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 15_000, "pi_bot_reonline");
+
+    const stablePid = mgr.childPids().get(bot.id)!;
+
+    // 1) With neither CLI changing, wait across many watcher poll intervals: ZERO automatic restarts!
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    expect(mgr.childPids().get(bot.id)).toBe(stablePid);
+    const zeroAudits = await hub.store.db.all("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+    expect(zeroAudits).toHaveLength(0);
+
+    // 2) Replace the unused PATH pi binary: STILL zero restarts!
+    const stagedPathPi = `${pathPi}.v2`;
+    await writeFile(stagedPathPi, piScript("path-pi-v2"), "utf8");
+    await chmod(stagedPathPi, 0o755);
+    await rename(stagedPathPi, pathPi);
+    await new Promise(resolve => setTimeout(resolve, 700));
+    expect(mgr.childPids().get(bot.id)).toBe(stablePid);
+    expect(await hub.store.db.all("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'")).toHaveLength(0);
+
+    // 3) Replace the Bot's bound per-Bot PI_EXECUTABLE -> restarts cleanly ONCE!
+    const stagedBotPi = `${botPi}.v2`;
+    await writeFile(stagedBotPi, piScript("bot-pi-v2"), "utf8");
+    await chmod(stagedBotPi, 0o755);
+    await rename(stagedBotPi, botPi);
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== stablePid;
+    }, 15_000, "pi_bot_restarted_on_bound_cli_update");
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 15_000, "pi_bot_post_update_online");
+
+    const updatedPid = mgr.childPids().get(bot.id)!;
+    await new Promise(resolve => setTimeout(resolve, 700));
+    expect(mgr.childPids().get(bot.id)).toBe(updatedPid);
+    expect(await hub.store.db.all("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'")).toHaveLength(1);
+  }, 60_000);
 });

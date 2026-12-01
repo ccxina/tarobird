@@ -220,7 +220,8 @@ function traceSymlinkChain(startPath: string, records: StatRecord[], watchDirs: 
 }
 
 /** Recognizes simple POSIX shell wrapper scripts (`exec "/abs/path"` or `exec "$(dirname "$0")/..."`)
- * so updating either the wrapper or its delegated target binary invalidates the fingerprint. */
+ * so updating either the wrapper or its delegated target binary invalidates the fingerprint,
+ * and a temporarily missing delegated target is treated as an incomplete installation. */
 function posixWrapperTarget(scriptPath: string): string | undefined {
   try {
     const info = statSync(scriptPath);
@@ -245,13 +246,48 @@ function posixWrapperTarget(scriptPath: string): string | undefined {
         matchTarget = path.resolve(dir, relMatch[1]);
       }
     }
-    if (matchTarget && matchTarget !== scriptPath && statSync(matchTarget).isFile()) {
+    if (matchTarget && matchTarget !== scriptPath && !/[$`]/.test(matchTarget)) {
       return matchTarget;
     }
   } catch {
-    // Non-shell or unreadable target; ignore safely.
+    // Non-shell or unreadable wrapper; ignore safely.
   }
   return undefined;
+}
+
+/** Extracts required delegated file paths from Windows `.cmd` shims even if a
+ * target is temporarily missing mid-reinstall. */
+function declaredCmdTargets(shimPath: string, platform: NodeJS.Platform): string[] {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const targets: string[] = [];
+  try {
+    const info = statSync(shimPath);
+    if (!info.isFile() || info.size === 0 || info.size > MAX_WRAPPER_BYTES) return targets;
+    const body = readFileSync(shimPath, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+    if (p.basename(shimPath).toLowerCase() === "dsh.cmd") {
+      const expected = [
+        "@echo off",
+        "setlocal DisableDelayedExpansion",
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        '"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals "%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*',
+        "exit /b %errorlevel%",
+      ].join("\n");
+      if (body === expected) {
+        targets.push(
+          p.resolve(p.dirname(shimPath), "../../../..", "DeepSeek Harness.exe"),
+          p.resolve(p.dirname(shimPath), "../../..", "app.asar"),
+        );
+        return targets;
+      }
+    }
+    const match = body.match(/"%~?dp0%?[\\/]([^"\r\n]+\.(?:js|mjs|cjs))"/i);
+    if (match?.[1] && !/[%$`]/.test(match[1])) {
+      targets.push(p.resolve(p.dirname(shimPath), ...match[1].split(/[\\/]/)));
+    }
+  } catch {
+    // Unreadable shim; ignore safely.
+  }
+  return targets;
 }
 
 function findNearestPackageRoot(entryFile: string, platform: NodeJS.Platform): string | undefined {
@@ -267,42 +303,65 @@ function findNearestPackageRoot(entryFile: string, platform: NodeJS.Platform): s
   return undefined;
 }
 
+interface CompanionPlan {
+  companions: Array<{ path: string; required: boolean }>;
+  requiredAnyOf: Array<{ candidates: string[]; watchHintDirs: string[] }>;
+}
+
+function codexPackageRequiresPlatformBinary(pkgRoot: string, targetPkg: string, platform: NodeJS.Platform): boolean {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  try {
+    const pkg = JSON.parse(readFileSync(p.join(pkgRoot, "package.json"), "utf8")) as {
+      name?: unknown;
+      optionalDependencies?: Record<string, unknown>;
+      dependencies?: Record<string, unknown>;
+    };
+    if (pkg.name !== "@openai/codex") return false;
+    return Boolean(pkg.optionalDependencies?.[targetPkg] || pkg.dependencies?.[targetPkg]);
+  } catch {
+    return false;
+  }
+}
+
 function collectCompanionFiles(
   engine: InstanceEngine,
   realPath: string,
   platform: NodeJS.Platform,
   arch: string,
-): string[] {
+): CompanionPlan {
   const p = platform === "win32" ? path.win32 : path.posix;
-  const companions: string[] = [];
+  const companions: Array<{ path: string; required: boolean }> = [];
+  const requiredAnyOf: Array<{ candidates: string[]; watchHintDirs: string[] }> = [];
 
   if (/\.cmd$/i.test(realPath)) {
+    const declared = declaredCmdTargets(realPath, platform);
+    for (const target of declared) companions.push({ path: target, required: true });
     const desktop = deepseekDesktopLauncher(realPath);
     if (desktop) {
-      companions.push(desktop.executable);
+      companions.push({ path: desktop.executable, required: true });
       const asar = p.resolve(p.dirname(realPath), "../../..", "app.asar");
-      if (existsSync(asar)) companions.push(asar);
+      companions.push({ path: asar, required: true });
     }
     const npmEntry = npmShimEntrypoint(realPath);
-    if (npmEntry) companions.push(npmEntry);
+    if (npmEntry) companions.push({ path: npmEntry, required: true });
   }
 
   if (platform !== "win32") {
     const shellTarget = posixWrapperTarget(realPath);
-    if (shellTarget) companions.push(shellTarget);
+    if (shellTarget) companions.push({ path: shellTarget, required: true });
   }
 
   const jsEntry = /\.(?:[cm]?js)$/i.test(realPath)
     ? realPath
-    : companions.find(file => /\.(?:[cm]?js)$/i.test(file));
+    : companions.find(file => /\.(?:[cm]?js)$/i.test(file.path))?.path;
 
-  if (jsEntry) {
+  if (jsEntry && existsSync(jsEntry)) {
     let resolvedJs = jsEntry;
     try { resolvedJs = realpathSync(jsEntry); } catch { /* keep jsEntry */ }
-    if (resolvedJs !== realPath) companions.push(resolvedJs);
+    if (resolvedJs !== realPath) companions.push({ path: resolvedJs, required: true });
     const pkgRoot = findNearestPackageRoot(resolvedJs, platform);
     if (pkgRoot) {
-      companions.push(p.join(pkgRoot, "package.json"));
+      companions.push({ path: p.join(pkgRoot, "package.json"), required: false });
       if (engine === "codex") {
         const target = CODEX_TARGET_INFO[`${platform}:${arch}`];
         if (target) {
@@ -314,14 +373,27 @@ function collectCompanionFiles(
             p.resolve(pkgRoot, "..", "..", ...pkgSegments),
             pkgRoot,
           ];
+          const primaryBinCandidates = vendorRoots.map(root => p.join(root, "vendor", target.triple, "bin", binName));
+          if (codexPackageRequiresPlatformBinary(pkgRoot, target.pkg, platform)) {
+            requiredAnyOf.push({
+              candidates: primaryBinCandidates,
+              watchHintDirs: [
+                pkgRoot,
+                ...vendorRoots.map(root => p.join(root, "vendor", target.triple, "bin")),
+              ],
+            });
+          } else {
+            for (const candidate of primaryBinCandidates) {
+              if (existsSync(candidate)) companions.push({ path: candidate, required: false });
+            }
+          }
           for (const vendorRoot of vendorRoots) {
-            const vendorCandidates = [
+            const optionalCandidates = [
               p.join(vendorRoot, "package.json"),
-              p.join(vendorRoot, "vendor", target.triple, "bin", binName),
               p.join(vendorRoot, "vendor", target.triple, "bin", codeModeHostName),
             ];
-            for (const candidate of vendorCandidates) {
-              if (existsSync(candidate)) companions.push(candidate);
+            for (const candidate of optionalCandidates) {
+              if (existsSync(candidate)) companions.push({ path: candidate, required: false });
             }
           }
         }
@@ -329,11 +401,25 @@ function collectCompanionFiles(
     }
     if (engine === "pi") {
       const sibling = p.join(p.dirname(resolvedJs), "cli-runtime.js");
-      if (existsSync(sibling)) companions.push(sibling);
+      if (existsSync(sibling)) companions.push({ path: sibling, required: false });
     }
   }
 
-  return companions;
+  return { companions, requiredAnyOf };
+}
+
+function addNearestExistingWatchDir(targetPath: string, watchDirs: Set<string>, platform: NodeJS.Platform): void {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  let dir = p.dirname(targetPath);
+  for (let depth = 0; depth < 4; depth++) {
+    if (existsSync(dir)) {
+      watchDirs.add(dir);
+      return;
+    }
+    const parent = p.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
 }
 
 /** Captures the concrete on-disk CLI installation fingerprint for `engine` under `env`.
@@ -373,15 +459,55 @@ export function inspectEngineCli(
   records.push(primary);
 
   const seenFiles = new Set<string>([platform === "win32" ? realPath.toLowerCase() : realPath]);
-  for (const companion of collectCompanionFiles(engine, realPath, platform, arch)) {
-    const key = platform === "win32" ? companion.toLowerCase() : companion;
-    if (seenFiles.has(key)) continue;
+  const plan = collectCompanionFiles(engine, realPath, platform, arch);
+  let missingRequired = false;
+
+  const inspectCompanion = (companionPath: string): boolean => {
+    const key = platform === "win32" ? companionPath.toLowerCase() : companionPath;
+    if (seenFiles.has(key)) return existsSync(companionPath);
     seenFiles.add(key);
-    const compReal = traceSymlinkChain(companion, records, watchDirs, platform);
+    addNearestExistingWatchDir(companionPath, watchDirs, platform);
+    const compReal = traceSymlinkChain(companionPath, records, watchDirs, platform);
     const compKey = platform === "win32" ? compReal.toLowerCase() : compReal;
     seenFiles.add(compKey);
     const stat = statFileRecord(compReal, compReal.endsWith("package.json") || /\.(?:[cm]?js|sh|cmd|ps1)$/i.test(compReal));
-    if (stat) records.push(stat);
+    if (stat) {
+      records.push(stat);
+      return true;
+    }
+    addNearestExistingWatchDir(compReal, watchDirs, platform);
+    return false;
+  };
+
+  for (const companion of plan.companions) {
+    const ok = inspectCompanion(companion.path);
+    if (!ok && companion.required) missingRequired = true;
+  }
+
+  for (const group of plan.requiredAnyOf) {
+    let matched = 0;
+    for (const candidate of group.candidates) {
+      if (existsSync(candidate) && inspectCompanion(candidate)) matched++;
+    }
+    if (matched === 0) {
+      missingRequired = true;
+      for (const dir of group.watchHintDirs) {
+        if (existsSync(dir)) watchDirs.add(dir);
+        else addNearestExistingWatchDir(dir, watchDirs, platform);
+      }
+    }
+  }
+
+  if (missingRequired) {
+    return {
+      engine,
+      command,
+      resolvedPath,
+      realPath,
+      installationId: null,
+      fingerprint: null,
+      watchDirs: [...watchDirs].filter(dir => existsSync(dir)),
+    };
   }
 
   const normalizedReal = platform === "win32" ? realPath.toLowerCase() : realPath;

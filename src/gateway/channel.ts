@@ -92,6 +92,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   pauseQueueAdmission?: () => void;
   /** Resumes pulling queued prompts if a drain is cancelled with no restart pending. */
   resumeQueueAdmission?: () => void;
+  /** True when the worker is retiring/draining and must defer unstarted inputs for replay. */
+  shouldDeferNewInput?: () => boolean;
   /** A successful durable receipt can outlive its final run-card publication. */
   onRecoveredDelivery?: () => Promise<void>;
   isBusy(): boolean { return this.processing.size > 0 || this.tasks.size > 0 || this.updates.size > 0 || this.runWriter.isBusy() || this.scopedRunWriter.isBusy() || this.transport.isBusy(); }
@@ -100,6 +102,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
     this.receiveMessage = async (message, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected) => {
+      if (this.shouldDeferNewInput?.()) return;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
       this.processing.add(message.id); this.processingConversations.set(message.id, conversation.id); if (agentBus) this.processingAgentBus.set(message.id, agentBus.runId); this.rememberMessage(message); this.conversations.set(conversation.id, conversation);
       const previous = this.admissions.get(conversation.id);
@@ -119,6 +122,9 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       const task = withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit }, async () => {
         try {
           await previous;
+          // If restart/drain paused admission while waiting behind an earlier
+          // turn's admission slot, leave this input un-acked for the replacement worker.
+          if (this.shouldDeferNewInput?.()) return;
           let executed = false;
           const receipt = await this.receipts.run(`message:${message.id}`, async () => {
           executed = true;
@@ -323,6 +329,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   async takeQueued(conversationId: string): Promise<boolean> {
     const next = await this.transport.takeQueued(conversationId);
     if (!next) return false;
+    // An in-flight queue.take response that lands after restart/drain paused
+    // admission must not start on this retiring CLI; Hub replay delivers it once
+    // to the replacement worker (or on drain cancel).
+    if (this.shouldDeferNewInput?.()) return false;
     if (next.conversation.id !== conversationId || next.message.conversationId !== conversationId) throw new Error("gateway_queue_scope_mismatch");
     await this.receiveMessage(next.message, next.conversation, undefined, undefined, true, next.workbench, next.workbenchContextOmitted, next.ticketNotice, next.groupSession, next.canvasConnected);
     return true;
