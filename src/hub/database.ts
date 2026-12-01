@@ -143,6 +143,7 @@ export class HubDatabase {
         if (!ticketColumns.some((c) => c.name === "host_id")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN host_id TEXT");
         if (!ticketColumns.some((c) => c.name === "host_name")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN host_name TEXT");
         if (!ticketColumns.some((c) => c.name === "host_selection_reason")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN host_selection_reason TEXT");
+        if (!ticketColumns.some((c) => c.name === "route_version")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN route_version INTEGER NOT NULL DEFAULT 0");
         if (!ticketColumns.some((c) => c.name === "artifacts_json")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN artifacts_json TEXT");
         if (!ticketColumns.some((c) => c.name === "plan_json")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN plan_json TEXT");
         await result.exec("CREATE INDEX IF NOT EXISTS dispatch_tickets_batch ON dispatch_tickets(batch_id,batch_index) WHERE batch_id IS NOT NULL");

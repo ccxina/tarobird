@@ -80,7 +80,7 @@ function normalizeHostSelectionReason(value: string | null | undefined): TicketH
   return parsed.success ? parsed.data : undefined;
 }
 
-type TicketRow = { id: string; dispatcher_bot_id: string; conversation_id: string; request_id: string; title: string; request: string; status: string; paused: number; attempts_json: string; result: string | null; note: string | null; batch_id: string | null; batch_index: number | null; batch_total: number | null; host_id: string | null; host_name: string | null; host_selection_reason?: string | null; artifacts_json: string | null; plan_json?: string | null; created_at: number; updated_at: number };
+type TicketRow = { id: string; dispatcher_bot_id: string; conversation_id: string; request_id: string; title: string; request: string; status: string; paused: number; attempts_json: string; result: string | null; note: string | null; batch_id: string | null; batch_index: number | null; batch_total: number | null; host_id: string | null; host_name: string | null; host_selection_reason?: string | null; route_version?: number | null; artifacts_json: string | null; plan_json?: string | null; created_at: number; updated_at: number };
 type BotRow = { id: string; name: string; engine: string; model: string; effort: string; online: number; role: string };
 type Source = { hostId: string; hostName: string };
 type NoticeSender = { botId: string; botName: string; host?: Source };
@@ -813,12 +813,18 @@ export class HubDispatch {
     await this.store.audit("dispatch.ticket_created", actor.kind === "owner" ? actor.userId : actor.botId, { ticketId: ticket.id, dispatcherBotId });
     this.options.changed?.(dispatcherBotId); return ticket;
   }
-  async dispatch(actor: DispatchActor, dispatcherBotId: string, raw: unknown): Promise<DispatchTicket> {
+  async dispatch(
+    actor: DispatchActor,
+    dispatcherBotId: string,
+    raw: unknown,
+    guardOptions?: { expectedRouteVersion?: number },
+  ): Promise<DispatchTicket> {
     const input = dispatchTicketRequestSchema.parse(raw);
     const source = await this.options.source();
     const { settings: allowed, receipt } = await this.db.serial(async () => {
       const auth = await this.authorize(actor, dispatcherBotId, true);
-      const current = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
+      const row = await this.requireTicket(input.ticketId, dispatcherBotId);
+      const current = this.ticket(row);
       if (auth.conversationId && current.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
       const prior = await this.db.get<{ payload_hash: string; result_json: string }>("SELECT payload_hash,result_json FROM dispatch_requests WHERE actor_id=? AND request_id=?", [actor.kind === "owner" ? actor.userId : actor.botId, input.requestId]);
       const settings = await this.settingsRow(dispatcherBotId);
@@ -827,6 +833,9 @@ export class HubDispatch {
         if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
         if (current.paused) throw new HubError("ticket_paused", 409);
         if (current.status === "working") throw new HubError("ticket_already_working", 409);
+        if (guardOptions?.expectedRouteVersion !== undefined && (row.route_version ?? 0) !== guardOptions.expectedRouteVersion) {
+          throw new HubError("ticket_route_changed", 409);
+        }
         if ((input.model || input.effort) && getEngineEffortValidationError(input.engine, input.effort || undefined, input.model || undefined)) throw new HubError("dispatch_effort_incompatible", 409);
       }
       return { ...settings, receipt: prior ? dispatchTicketSchema.parse(JSON.parse(prior.result_json)) : undefined };
@@ -864,11 +873,15 @@ export class HubDispatch {
         if (nodeAllowedEngines && !nodeAllowedEngines.includes(input.engine)) throw new HubError("dispatch_engine_not_allowed", 409);
         const nodeMax = nodeCfg.maxConcurrent ?? latestSettings.maxConcurrent;
         const dispatcher = await this.dispatcher(dispatcherBotId);
-        const current = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
+        const row = await this.requireTicket(input.ticketId, dispatcherBotId);
+        const current = this.ticket(row);
         if (auth.conversationId && auth.conversationId !== current.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
         if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
         if (current.paused) throw new HubError("ticket_paused", 409);
         if (current.status === "working") throw new HubError("ticket_already_working", 409);
+        if (guardOptions?.expectedRouteVersion !== undefined && (row.route_version ?? 0) !== guardOptions.expectedRouteVersion) {
+          throw new HubError("ticket_route_changed", 409);
+        }
         const workingOnNode = (await this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM dispatch_tickets WHERE dispatcher_bot_id=? AND status='working' AND host_id=?", [dispatcherBotId, remoteHostId]))!.n;
         const pendingOnNode = this.pendingRemoteSlots.get(slotKey) ?? 0;
         if (workingOnNode + pendingOnNode >= nodeMax) throw new HubError("dispatch_concurrency_limit", 429);
@@ -906,11 +919,15 @@ export class HubDispatch {
               const effAllowed = effNodeCfg.allowedEngines ?? latestSettings.allowedEngines;
               if (effAllowed && !effAllowed.includes(input.engine)) throw new HubError("dispatch_engine_not_allowed", 409);
               const effMax = effNodeCfg.maxConcurrent ?? latestSettings.maxConcurrent;
-              const current = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
+              const latestRow = await this.requireTicket(input.ticketId, dispatcherBotId);
+              const current = this.ticket(latestRow);
               if (auth.conversationId && auth.conversationId !== current.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
               if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
               if (current.paused) throw new HubError("ticket_paused", 409);
               if (current.status === "working") throw new HubError("ticket_already_working", 409);
+              if (guardOptions?.expectedRouteVersion !== undefined && (latestRow.route_version ?? 0) !== guardOptions.expectedRouteVersion) {
+                throw new HubError("ticket_route_changed", 409);
+              }
               const workingOnNode = (await this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM dispatch_tickets WHERE dispatcher_bot_id=? AND status='working' AND host_id=?", [dispatcherBotId, remoteHostId]))!.n;
               if (workingOnNode >= effMax) throw new HubError("dispatch_concurrency_limit", 429);
               const effectiveReason: TicketHostSelectionReason = hostSelectionReason
@@ -988,13 +1005,17 @@ export class HubDispatch {
     const created: Created = { ownerId: "", events: [] };
     const ticket = await this.db.transaction(async () => {
       const auth = await this.authorize(actor, dispatcherBotId, true);
-      const scoped = this.ticket(await this.requireTicket(input.ticketId, dispatcherBotId));
+      const scopedRow = await this.requireTicket(input.ticketId, dispatcherBotId);
+      const scoped = this.ticket(scopedRow);
       if (auth.conversationId && scoped.conversationId !== auth.conversationId) throw new HubError("dispatch_conversation_mismatch", 403);
       return this.idempotent(actor.kind === "owner" ? actor.userId : actor.botId, input.requestId, input, async () => {
         const dispatcher = await this.dispatcher(dispatcherBotId), current = scoped;
         if (current.status === "done" || current.status === "cancelled") throw new HubError("ticket_closed", 409);
         if (current.paused) throw new HubError("ticket_paused", 409);
         if (current.status === "working") throw new HubError("ticket_already_working", 409);
+        if (guardOptions?.expectedRouteVersion !== undefined && (scopedRow.route_version ?? 0) !== guardOptions.expectedRouteVersion) {
+          throw new HubError("ticket_route_changed", 409);
+        }
         const { settings } = await this.settingsRow(dispatcherBotId), engine = input.engine;
         const effNodeCfg = settings.nodes?.find(n => n.hostId === source.hostId);
         if (effNodeCfg?.enabled === false) throw new HubError("dispatch_node_disabled", 409);
@@ -1139,6 +1160,7 @@ export class HubDispatch {
         updatedAt: Date.now(),
       };
       await this.save(next);
+      const nextRouteVersion = (row.route_version ?? 0) + 1;
       const latestPlan = parsePlannedBatchMeta(row.plan_json);
       if (latestPlan) {
         const { hostIds: _oldHostIds, ...basePlan } = latestPlan;
@@ -1147,7 +1169,9 @@ export class HubDispatch {
           ...(input.hostId === "auto" ? {} : { hostIds: [chosenHostId] }),
           reason: chosenReason,
         };
-        await this.db.run("UPDATE dispatch_tickets SET plan_json=? WHERE id=?", [JSON.stringify(nextPlan), latest.id]);
+        await this.db.run("UPDATE dispatch_tickets SET plan_json=?, route_version=? WHERE id=?", [JSON.stringify(nextPlan), nextRouteVersion, latest.id]);
+      } else {
+        await this.db.run("UPDATE dispatch_tickets SET route_version=? WHERE id=?", [nextRouteVersion, latest.id]);
       }
       return next;
     });
@@ -1158,6 +1182,7 @@ export class HubDispatch {
       hostId: chosenHostId,
       reason: chosenReason,
     });
+    this.autoAdvanceNextProbe.delete(dispatcherBotId);
     this.markAutoAdvanceDirty(dispatcherBotId);
     this.options.changed?.(dispatcherBotId);
     return updated;
@@ -1755,7 +1780,7 @@ export class HubDispatch {
       const { settings, eligible } = await this.db.serial(async () => {
         const { settings } = await this.settingsRow(dispatcherBotId);
         const batchStarted = new Map<string, boolean>();
-        const eligible: { row: TicketRow; ticket: DispatchTicket; wasOffline: boolean; planMeta?: PlannedBatchMeta }[] = [];
+        const eligible: { row: TicketRow; ticket: DispatchTicket; wasOffline: boolean; planMeta?: PlannedBatchMeta; expectedRouteVersion: number }[] = [];
         for (const row of rows) {
           const ticket = this.ticket(row);
           const wasOffline = ticket.attempts.at(-1)?.failure?.category === "host-offline";
@@ -1768,7 +1793,7 @@ export class HubDispatch {
             }
             if (!started) continue;
           }
-          eligible.push({ row, ticket, wasOffline, planMeta: parsePlannedBatchMeta(row.plan_json) });
+          eligible.push({ row, ticket, wasOffline, planMeta: parsePlannedBatchMeta(row.plan_json), expectedRouteVersion: row.route_version ?? 0 });
         }
         return { settings, eligible };
       });
@@ -1783,7 +1808,8 @@ export class HubDispatch {
         continue;
       }
       let dispatchedAny = false;
-      for (const { ticket, wasOffline, planMeta } of eligible) {
+      let routeChanged = false;
+      for (const { ticket, wasOffline, planMeta, expectedRouteVersion } of eligible) {
         if (generation !== this.generation) return;
         const lastAttempt = ticket.attempts.at(-1);
         const noteEngine = ticket.note?.split(" · ", 1)[0] as DispatchEngine | undefined;
@@ -1824,20 +1850,23 @@ export class HubDispatch {
         }
         try {
           await this.dispatch(actor, dispatcherBotId, {
-            requestId: derivedRequestId(`auto_${ticket.id}_`, `${ticket.attempts.length}`),
+            requestId: derivedRequestId(`auto_${ticket.id}_`, `${ticket.attempts.length}_r${expectedRouteVersion}`),
             ticketId: ticket.id,
             hostId: chosenHostId ?? source.hostId,
             engine,
             ...(model ? { model } : {}),
             ...(effort ? { effort } : {}),
             ...(force ? { force: true } : {}),
-          });
+          }, { expectedRouteVersion });
           dispatchedAny = true;
           const nodeRef = nodesSnapshot.nodes.find(n => n.hostId === (chosenHostId ?? source.hostId));
           if (nodeRef) nodeRef.activeOnNode += 1;
-        } catch { /* Capacity or transient error: retry after backoff or next capacity change. */ }
+        } catch (err) {
+          if (err instanceof HubError && err.code === "ticket_route_changed") routeChanged = true;
+          /* Capacity or transient error: retry after backoff or next capacity change. */
+        }
       }
-      if (dispatchedAny) this.autoAdvanceNextProbe.delete(dispatcherBotId);
+      if (dispatchedAny || routeChanged) this.autoAdvanceNextProbe.delete(dispatcherBotId);
       else this.autoAdvanceNextProbe.set(dispatcherBotId, Date.now() + AUTO_ADVANCE_PROBE_BACKOFF_MS);
     }
   }

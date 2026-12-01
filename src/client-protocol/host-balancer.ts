@@ -349,6 +349,7 @@ export function evaluateHostEngineCandidate(params: {
   requestedModel?: string;
   bots: readonly BalanceHostBot[];
   canCreateBot: boolean;
+  requireOnlineBot?: boolean;
   catalog?: BotCatalog;
   quotas?: QuotaDirectory;
   now?: number;
@@ -356,7 +357,7 @@ export function evaluateHostEngineCandidate(params: {
   const now = params.now ?? Date.now();
   const requestedModel = params.requestedModel?.trim() ?? "";
   const usableBots = params.bots.filter(
-    (bot) => !bot.deletedAt && bot.role !== "worker" && bot.role !== "dispatcher",
+    (bot) => !bot.deletedAt && bot.role !== "worker" && bot.role !== "dispatcher" && (!params.requireOnlineBot || Boolean(bot.online)),
   );
   const matchingBots = usableBots.filter(
     (bot) => bot.engine === params.engine && (!requestedModel || (bot.model ?? "") === requestedModel),

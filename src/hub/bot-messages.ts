@@ -398,30 +398,45 @@ export class BotMessages {
       await guard?.();
       await this.network.requireMessagePeerInTransaction(sourceKey);
       const rows = await this.store.db.all<{ id: string; name: string; engine: string; model: string; online: number; role: string | null }>(
-        "SELECT id,name,engine,model,online,role FROM bots WHERE deleted_at IS NULL AND (role IS NULL OR role NOT IN ('worker','dispatcher')) ORDER BY name,id",
+        "SELECT id,name,engine,model,online,role FROM bots WHERE deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher')) ORDER BY name,id",
       );
       const allowed: Array<{ id: string; name: string; engine: string; model: string; online: boolean }> = [];
       for (const bot of rows) {
         const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, bot.id));
         if (grant && !grant.revoked) {
-          allowed.push({ id: bot.id, name: bot.name, engine: bot.engine, model: bot.model, online: !!bot.online });
+          allowed.push({ id: bot.id, name: bot.name, engine: bot.engine, model: bot.model, online: true });
         }
       }
       return allowed;
     });
+    if (!grantedBots.length) return { eligible: false };
     const quotas = await this.readQuotaDirectory?.().catch(() => undefined);
     const evaluated = evaluateHostEngineCandidate({
       engine,
       requestedModel: model,
       bots: grantedBots,
       canCreateBot: false,
+      requireOnlineBot: true,
       quotas,
     });
-    if (!evaluated.matchingBot) return { eligible: false };
+    if (!evaluated.matchingBot || !evaluated.matchingBot.online) return { eligible: false };
     const [profile, resources] = await Promise.all([
       this.network.view(guard),
       this.readBalanceResources(),
     ]);
+    // Final authorization fence before returning Host/Bot metadata and load (#88):
+    // re-verify active peer membership, exact (sourceKey, sourceBotId, targetBotId) grant, and online status.
+    const verifiedBot = await this.store.db.serial(async () => {
+      await guard?.();
+      await this.network.requireMessagePeerInTransaction(sourceKey);
+      const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, evaluated.matchingBot!.id));
+      if (!grant || grant.revoked) return null;
+      return this.store.db.get<{ id: string; name: string }>(
+        "SELECT id,name FROM bots WHERE id=? AND deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher'))",
+        [evaluated.matchingBot!.id],
+      );
+    });
+    if (!verifiedBot) return { eligible: false };
     return {
       eligible: true,
       hostId: messageHostId(this.auth.publicKey),
@@ -431,8 +446,8 @@ export class BotMessages {
       loginRequired: evaluated.loginRequired,
       quotaExhausted: evaluated.quotaExhausted,
       resources,
-      matchingBotId: evaluated.matchingBot.id,
-      matchingBotName: evaluated.matchingBot.name,
+      matchingBotId: verifiedBot.id,
+      matchingBotName: verifiedBot.name,
     };
   }
   /** Only local instance auth or the enrolled owner controller may invoke this. */

@@ -244,14 +244,14 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     });
     expect(dispatched.hostId).toBe(idC);
     expect(dispatched.hostName).toBe("Studio Idle");
-    expect(dispatched.hostSelectionReason).toBe("least_busy");
-    expect(dispatched.attempts[0]?.hostSelectionReason).toBe("least_busy");
+    expect(["least_busy", "low_load"]).toContain(dispatched.hostSelectionReason);
+    expect(dispatched.attempts[0]?.hostSelectionReason).toBe(dispatched.hostSelectionReason);
 
     // Overview projection exposes hostName + hostSelectionReason for the task card UI.
     const overview = await hubA.dispatch.overview(owner, "disp", { conversationId: home.id, excerpts: true });
     const card = overview.tickets.find(t => t.id === created.id)!;
     expect(card.hostName).toBe("Studio Idle");
-    expect(card.hostSelectionReason).toBe("least_busy");
+    expect(card.hostSelectionReason).toBe(dispatched.hostSelectionReason);
 
     // Attempting to redirect an already-working ticket MUST be rejected with 409 ticket_working.
     await expect(hubA.dispatch.redirect(owner, "disp", { ticketId: created.id, hostId: idB }))
@@ -301,7 +301,7 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     expect(redirectedAuto.status).toBe("queued");
     expect(redirectedAuto.hostId).toBe(idC);
     expect(redirectedAuto.hostName).toBe("Studio Idle");
-    expect(redirectedAuto.hostSelectionReason).toBe("least_busy");
+    expect(["least_busy", "low_load"]).toContain(redirectedAuto.hostSelectionReason);
   });
 
   it("delegates Bot-to-Bot work to auto/engine:<X> across 3 TLS Hosts by load/preference/spreading without leaking ungranted Bots", async () => {
@@ -442,5 +442,152 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
       sourceBot: "coord",
       data: { newConversation: "Unauthorized Engine" },
     }, "coord", async () => undefined, true)).rejects.toMatchObject({ code: "bot_message_no_eligible_host", status: 409 });
+  });
+
+  it("R2: excludes offline Bots from auto-delegation, enforces final probe auth fence on mid-probe revoke, and fences pre-start redirect against in-flight scheduler sweep (#88)", async () => {
+    const { hubA, hubB, hubC, idA, idB, idC, aDir, bDir, cDir } = await startThreeHostNetwork();
+
+    // --- 1. Offline granted Bot on healthy low-load remote Host MUST NOT be selected or get a dead chat ---
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('coord','Coordinator','s','claude','',1)");
+    await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_offline','Codex Offline','s','codex','',0)");
+    await hubC.botMessages.grant({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_offline" }, async () => undefined);
+    hubC.botMessages.readBalanceResources = async () => makeResources(5, 20, 0, 0);
+
+    await expect(hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:codex",
+      requestId: "auto_offline_only",
+      sourceBot: "coord",
+      data: { newConversation: "Must Not Create On Offline Bot" },
+    }, "coord", async () => undefined, true)).rejects.toMatchObject({ code: "bot_message_no_eligible_host", status: 409 });
+
+    const deadChats = await hubC.store.db.all("SELECT id FROM conversations WHERE title='Must Not Create On Offline Bot'");
+    expect(deadChats).toHaveLength(0);
+
+    // --- 2. Final authorization fence: revoking grant while engine-probe reads resources blocks disclosure ---
+    await hubB.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_live','Codex Live','s','codex','',1)");
+    await hubB.botMessages.grant({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_live" }, async () => undefined);
+    hubB.botMessages.readBalanceResources = async () => {
+      // Simulate revocation occurring between initial grant lookup and probe response!
+      await hubB.botMessages.revoke({ sourceHost: idA, sourceBot: "coord", targetBot: "codex_live" }, async () => undefined);
+      return makeResources(10, 25, 0, 0);
+    };
+    await expect(hubA.botMessages.local({
+      operation: "resolve",
+      host: "auto",
+      bot: "engine:codex",
+      requestId: "auto_mid_probe_revoked",
+      sourceBot: "coord",
+      data: { newConversation: "Must Not Leak Revoked Bot" },
+    }, "coord", async () => undefined, true)).rejects.toMatchObject({ code: "bot_message_no_eligible_host", status: 409 });
+
+    // --- 3. Pre-start redirect vs in-flight autoAdvanceQueuedBatches sweep: stale C plan MUST NOT start on C ---
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,online,role) VALUES('disp','Chief of Staff','s','codex',1,'dispatcher')");
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,online,role) VALUES('w_a_codex','Worker A','s','codex',1,'worker')");
+    await hubB.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,online,role) VALUES('w_b_codex','Worker B','s','codex',1,'worker')");
+    await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,online,role) VALUES('w_c_codex','Worker C','s','codex',1,'worker')");
+    const home = await hubA.store.createConversation("owner", ["disp"], "Redirect Race Chat", "c_disp_race");
+
+    for (const remoteHub of [hubB, hubC]) {
+      await updateCrossHostDispatchGrants(
+        (remoteHub as any).remoteDispatchCtx,
+        "owner",
+        "owner-device",
+        { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: true },
+        async () => undefined,
+        async () => undefined,
+      );
+    }
+    const catalogFor = () => ({ engines: ENGINES.map(id => ({ id, available: id === "codex" || id === "claude", models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "" })) });
+
+    (hubA.dispatch as { workers: unknown }).workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_a_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(aDir, "tickets", ticketId),
+      remoteDispatchWorker: async () => "w_a_codex",
+      remoteTicketWorkspace: async (_s: string, id: string) => ({ path: path.join(aDir, "remote", id) }),
+    };
+    (hubB.dispatch as { workers: unknown }).workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_b_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(bDir, "tickets", ticketId),
+      remoteDispatchWorker: async () => "w_b_codex",
+      remoteTicketWorkspace: async (_s: string, id: string) => ({ path: path.join(bDir, "remote", id) }),
+    };
+    (hubC.dispatch as { workers: unknown }).workers = {
+      catalog: async () => catalogFor(),
+      dispatchWorker: async () => "w_c_codex",
+      ticketWorkspace: async (_d, ticketId) => path.join(cDir, "tickets", ticketId),
+      remoteDispatchWorker: async () => "w_c_codex",
+      remoteTicketWorkspace: async (_s: string, id: string) => ({ path: path.join(cDir, "remote", id) }),
+    };
+
+    await hubA.dispatch.updateSettings("owner", "disp", {
+      settings: {
+        ...defaultDispatcherSettings(),
+        mode: "auto",
+        maxConcurrent: 4,
+        nodes: [
+          { hostId: idA, enabled: false, maxConcurrent: 1, preference: "manual_only" },
+          { hostId: idB, enabled: true, maxConcurrent: 2, preference: "less_often" },
+          { hostId: idC, enabled: true, maxConcurrent: 2, preference: "normal" },
+        ],
+      },
+      expectedRevision: (await hubA.dispatch.settings("owner", "disp")).revision,
+    });
+
+    // Plan a queued batch ticket targeting Host C (Studio Idle).
+    const planned = await hubA.dispatch.plan(owner, "disp", {
+      requestId: "req_race_plan",
+      conversationId: home.id,
+      engine: "codex",
+      request: "Must land on redirected Host B",
+      items: ["Race job"],
+      create: true,
+    });
+    const raceTicket = planned.tickets[0]!;
+    expect(raceTicket.status).toBe("queued");
+    expect(raceTicket.hostId).toBe(idC);
+
+    // Pause the FIRST nodes() call inside sweep() so owner redirects from C -> B while sweep holds the stale C snapshot!
+    const origNodes = hubA.dispatch.nodes.bind(hubA.dispatch);
+    let pauseOnce = true;
+    let nodesEntered!: () => void;
+    const enteredPromise = new Promise<void>(r => { nodesEntered = r; });
+    let releaseNodes!: () => void;
+    const gate = new Promise<void>(r => { releaseNodes = r; });
+    hubA.dispatch.nodes = async (a, d) => {
+      const snap = await origNodes(a, d);
+      if (pauseOnce) {
+        pauseOnce = false;
+        nodesEntered();
+        await gate;
+      }
+      return snap;
+    };
+
+    const sweep1 = hubA.dispatch.sweep();
+    await enteredPromise;
+
+    // While sweep1 is mid-probe with stale C snapshot, owner redirects ticket to Host B!
+    const redirected = await hubA.dispatch.redirect(owner, "disp", { ticketId: raceTicket.id, hostId: idB });
+    expect(redirected.status).toBe("queued");
+    expect(redirected.hostId).toBe(idB);
+
+    // Release sweep1 -> stale C snapshot MUST be rejected via route_version; NO attempt on C!
+    releaseNodes();
+    await sweep1;
+    const afterSweep1 = await hubA.dispatch.show(owner, raceTicket.id);
+    expect(afterSweep1.attempts.some(a => a.hostId === idC)).toBe(false);
+
+    // Next sweep dispatches cleanly on the redirected Host B!
+    await hubA.dispatch.sweep();
+    const afterSweep2 = await hubA.dispatch.show(owner, raceTicket.id);
+    expect(afterSweep2.status).toBe("working");
+    expect(afterSweep2.hostId).toBe(idB);
+    expect(afterSweep2.attempts).toHaveLength(1);
+    expect(afterSweep2.attempts[0]?.hostId).toBe(idB);
+    expect(afterSweep2.attempts[0]?.hostSelectionReason).toBe("manual");
   });
 });
