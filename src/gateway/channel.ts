@@ -29,7 +29,7 @@ import { withChannelProfile } from "./platform-profile.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
 import { translateCard } from "./card-translator.js";
 import { GatewayTransport } from "./transport.js";
-import { GatewayReceipts } from "./receipts.js";
+import { GatewayReceipts, ReceiptDeferredError } from "./receipts.js";
 import { GatewayRunWriter } from "./run-writer.js";
 import type { GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
 import type { GroupLocalSessionDispatch } from "../client-protocol/group-members.js";
@@ -124,7 +124,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           await previous;
           // If restart/drain paused admission while waiting behind an earlier
           // turn's admission slot, leave this input un-acked for the replacement worker.
-          if (this.shouldDeferNewInput?.()) return;
+          const assertAdmitted = async () => {
+            if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+          };
+          await assertAdmitted();
           let executed = false;
           const receipt = await this.receipts.run(`message:${message.id}`, async () => {
           executed = true;
@@ -151,9 +154,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
               for (const resource of previous) if (!normalized.resources.some((r) => r.fileKey === resource.fileKey)) normalized.resources.push(resource);
             }
           }
+          // Final synchronous admission boundary immediately before invoking listeners:
+          // if restart/drain paused during receipt read/write or read-only reply/workspace
+          // lookups, abort without side effects and restore the prior receipt state.
+          if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
           for (const listener of this.events.listeners("message")) await (listener as (value: NormalizedMessage) => Promise<void>)(normalized);
           return null;
-          });
+          }, 0, assertAdmitted);
           if (!receipt.ok) {
             await transport.request("delivery.fail", { messageId: message.id, reason: receipt.error === "operation_interrupted" ? "interrupted" : "failed" });
           }
@@ -165,6 +172,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           // turns and autonomous work from this worker remain untouched.
           if (!executed && receipt.ok) await this.onRecoveredDelivery?.();
         } catch (error) {
+          if (error instanceof ReceiptDeferredError) return;
           // A receipt/outbox write may have failed after execution. Reattach so
           // the durable receipt can settle the fence without repeating work.
           transport.reconnectAfterDeliveryFailure();

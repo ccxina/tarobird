@@ -7,6 +7,12 @@ import { JsonStore } from "../state/json-store.js";
 const resultSchema = z.object({ ok: z.boolean(), result: jsonSchema.optional(), error: z.enum(["operation_failed", "operation_interrupted"]).optional() });
 const receiptSchema = z.object({ state: z.enum(["running", "complete"]), result: resultSchema.optional(), retryUntil: z.number().optional() });
 export type ReceiptResult = z.infer<typeof resultSchema>;
+/** Thrown by an admission/authorization check (or pre-side-effect setup) when
+ * a message must be deferred without consuming or failing its receipt so a
+ * replacement worker can replay it cleanly. */
+export class ReceiptDeferredError extends Error {
+  constructor(message = "receipt_deferred") { super(message); }
+}
 /** One fsynced receipt per operation avoids loading an unbounded history into
  * memory. An interrupted side effect needs an explicit user retry: replaying it
  * automatically could repeat an approval, a shell command, or a payment. */
@@ -64,7 +70,15 @@ export class GatewayReceipts {
     }
     let result: ReceiptResult;
     try { result = { ok: true, result: await operation() }; }
-    catch { result = { ok: false, error: "operation_failed" }; }
+    catch (error) {
+      if (error instanceof ReceiptDeferredError) {
+        // Pre-side-effect deferral: restore the previous receipt state so the
+        // message remains replayable on the replacement worker.
+        await file.write(old);
+        throw error;
+      }
+      result = { ok: false, error: "operation_failed" };
+    }
     await file.write({ state: "complete", result, retryUntil }); return result;
   }
 }

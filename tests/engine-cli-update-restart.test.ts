@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -7,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { inspectEngineCli } from "../src/runtime/engine-cli-fingerprint.js";
 import { EngineCliWatcher } from "../src/runtime/engine-cli-watcher.js";
 import { GatewayChannel } from "../src/gateway/channel.js";
+import { GatewayReceipts } from "../src/gateway/receipts.js";
 import type { GatewayTransport } from "../src/gateway/transport.js";
+import { JsonStore } from "../src/state/json-store.js";
 import { HubServer } from "../src/hub/server.js";
 import { BotManager } from "../src/hub/bot-manager.js";
 
@@ -723,6 +726,233 @@ describe("EngineCliWatcher unit behavior", () => {
     expect(handled).toEqual(["TURN_1"]);
     expect(acked).toEqual(["msg_1"]);
     expect(channel.isBusy()).toBe(false);
+  });
+
+  it("defers without executing, consuming a receipt, or acking when admission pauses during receipt read or reply lookup, preserving replay and deduplication", async () => {
+    const stateDir = await makeTempDir("gw-receipt-defer-");
+    let defer = false;
+    const acked: string[] = [];
+    const failed: string[] = [];
+    let releaseParentFetch!: () => void;
+    const parentFetchGate = new Promise<void>(resolve => { releaseParentFetch = resolve; });
+    let parentFetchReached!: () => void;
+    const parentFetchSeen = new Promise<void>(resolve => { parentFetchReached = resolve; });
+
+    const conv = { id: "conv_r", type: "direct", title: "Direct", updatedAt: Date.now() };
+    const parentMsg = {
+      id: "msg_parent",
+      conversationId: conv.id,
+      authorId: "owner",
+      authorType: "user",
+      blocks: [{ type: "text", text: "PARENT" }],
+      status: "complete",
+      version: 1,
+      createdAt: Date.now(),
+    };
+    const mkMsg = (id: string, text: string, replyTo?: string) => ({
+      id,
+      conversationId: conv.id,
+      authorId: "owner",
+      authorType: "user",
+      blocks: [{ type: "text", text }],
+      ...(replyTo ? { replyTo } : {}),
+      status: "complete",
+      version: 1,
+      createdAt: Date.now(),
+    });
+
+    const makeTransport = () => ({
+      options: { stateDir, botId: "bot_r", url: "ws://127.0.0.1:1/instance", secret: "s", engine: "codex" },
+      capabilities: [],
+      isBusy: () => false,
+      refreshStatus: async () => {},
+      deliverySettled: () => {},
+      reconnectAfterDeliveryFailure: () => {},
+      request: async (method: string, params: { messageId?: string; id?: string }) => {
+        if (method === "ack" && params.messageId) { acked.push(params.messageId); return null; }
+        if (method === "delivery.fail" && params.messageId) { failed.push(params.messageId); return null; }
+        if (method === "fetch" && params.messageId === "msg_parent") {
+          parentFetchReached();
+          await parentFetchGate;
+          return parentMsg;
+        }
+        return null;
+      },
+      takeQueued: async () => null,
+    }) as unknown as GatewayTransport & { onMessage: (...args: unknown[]) => Promise<void> };
+
+    const t1 = makeTransport();
+    const channel1 = new GatewayChannel(t1);
+    channel1.shouldDeferNewInput = () => defer;
+    const handled1: string[] = [];
+    channel1.on("message", async (msg) => { handled1.push(msg.content); });
+
+    // 1) Pause during initial JsonStore.read() inside GatewayReceipts.perform(), flip defer=true, then release!
+    let readPaused!: () => void;
+    const readPausedSeen = new Promise<void>(resolve => { readPaused = resolve; });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    let interceptRead = true;
+    const origRead = JsonStore.prototype.read;
+    const readSpy = vi.spyOn(JsonStore.prototype, "read").mockImplementation(async function (this: JsonStore<unknown>, defaultValue: unknown) {
+      if (interceptRead) {
+        interceptRead = false;
+        readPaused();
+        await readGate;
+      }
+      return origRead.call(this, defaultValue);
+    });
+    cleanups.push(async () => { releaseRead(); releaseParentFetch(); readSpy.mockRestore(); });
+
+    void t1.onMessage(mkMsg("msg_read_pause", "DEFER_ON_READ"), conv);
+    await readPausedSeen;
+    defer = true;
+    releaseRead();
+    await until(() => !channel1.isBusy(), 2_000);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    expect(handled1).toEqual([]);
+    expect(acked).toEqual([]);
+    expect(failed).toEqual([]);
+    expect(await new GatewayReceipts(stateDir).inspect("message:msg_read_pause")).toBeNull();
+
+    // 2) Pause during read-only replyTo parent fetch (after running receipt was written, BEFORE listener runs!).
+    defer = false;
+    void t1.onMessage(mkMsg("msg_reply_pause", "DEFER_ON_REPLY", "msg_parent"), conv);
+    await parentFetchSeen;
+    defer = true;
+    releaseParentFetch();
+    await until(() => !channel1.isBusy(), 2_000);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    expect(handled1).toEqual([]);
+    expect(acked).toEqual([]);
+    expect(failed).toEqual([]);
+    // Running receipt was cleanly rolled back to null, never marked complete/failed!
+    expect(await new GatewayReceipts(stateDir).inspect("message:msg_reply_pause")).toBeNull();
+
+    // 3) Replacement worker replays both messages -> each executes ONCE, persists complete receipt, and acks;
+    //    a subsequent replay of msg_read_pause hits the cached complete receipt without re-executing.
+    defer = false;
+    const t2 = makeTransport();
+    const channel2 = new GatewayChannel(t2);
+    channel2.shouldDeferNewInput = () => false;
+    const handled2: string[] = [];
+    channel2.on("message", async (msg) => { handled2.push(msg.content); });
+
+    void t2.onMessage(mkMsg("msg_read_pause", "DEFER_ON_READ"), conv);
+    await until(() => acked.includes("msg_read_pause"), 2_000);
+    void t2.onMessage(mkMsg("msg_reply_pause", "DEFER_ON_REPLY", "msg_parent"), conv);
+    await until(() => acked.includes("msg_reply_pause"), 2_000);
+    expect(handled2).toEqual(["DEFER_ON_READ", "DEFER_ON_REPLY"]);
+    expect(failed).toEqual([]);
+    expect(await new GatewayReceipts(stateDir).inspect("message:msg_read_pause")).toMatchObject({ state: "complete", result: { ok: true } });
+
+    // Replay msg_read_pause -> deduplicated (no second execution), still acks.
+    void t2.onMessage(mkMsg("msg_read_pause", "DEFER_ON_READ"), conv);
+    await until(() => acked.filter(id => id === "msg_read_pause").length === 2, 2_000);
+    expect(handled2).toEqual(["DEFER_ON_READ", "DEFER_ON_REPLY"]);
+  });
+
+  it("parses POSIX wrappers with spaces in quoted/escaped/relative paths and treats temporarily missing targets as incomplete until restored", async () => {
+    const dir = await makeTempDir("cli-wrapper-spaces-");
+    const spacedDir = path.join(dir, "Application Support", "My Codex CLI");
+    await mkdir(spacedDir, { recursive: true });
+    const targetBin = path.join(spacedDir, "codex-real");
+    await writeFile(targetBin, "#!/bin/sh\necho v1\n");
+    await chmod(targetBin, 0o755);
+
+    const doubleQuoted = path.join(dir, "wrap-double");
+    const singleQuoted = path.join(dir, "wrap-single");
+    const escapedSpace = path.join(dir, "wrap-escaped");
+    const relCmdSub = path.join(dir, "wrap-rel-cmdsub");
+    const relVar = path.join(dir, "wrap-rel-var");
+    const dynamicWrapper = path.join(dir, "wrap-dynamic");
+
+    await writeFile(doubleQuoted, `#!/bin/sh\nexec "${targetBin}" "$@"\n`);
+    await writeFile(singleQuoted, `#!/bin/sh\nexec '${targetBin}' "$@"\n`);
+    await writeFile(escapedSpace, `#!/bin/sh\nexec ${targetBin.replace(/ /g, "\\ ")} "$@"\n`);
+    await writeFile(relCmdSub, '#!/bin/sh\nexec "$(dirname "$0")/Application Support/My Codex CLI/codex-real" "$@"\n');
+    await writeFile(relVar, '#!/bin/sh\nDIR="$(cd "$(dirname "$0")" && pwd)"\nexec "$DIR/Application Support/My Codex CLI/codex-real" "$@"\n');
+    await writeFile(dynamicWrapper, '#!/bin/sh\nexec "$RUNTIME_BIN" "$@"\n');
+    for (const w of [doubleQuoted, singleQuoted, escapedSpace, relCmdSub, relVar, dynamicWrapper]) {
+      await chmod(w, 0o755);
+    }
+
+    // Confirm real /bin/sh runs the spaced-path wrapper cleanly.
+    expect(execFileSync("/bin/sh", [doubleQuoted], { encoding: "utf8" }).trim()).toBe("v1");
+    expect(execFileSync("/bin/sh", [relCmdSub], { encoding: "utf8" }).trim()).toBe("v1");
+    expect(execFileSync("/bin/sh", [relVar], { encoding: "utf8" }).trim()).toBe("v1");
+
+    // All 5 static-target wrappers resolve a non-null fingerprint AND watch the real spaced target directory!
+    const initialFps = new Map<string, string>();
+    for (const w of [doubleQuoted, singleQuoted, escapedSpace, relCmdSub, relVar]) {
+      const snap = inspectEngineCli("codex", { PATH: dir, CODEX_EXECUTABLE: w });
+      expect(snap.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(snap.watchDirs).toContain(spacedDir);
+      initialFps.set(w, snap.fingerprint!);
+    }
+    // Dynamic unresolvable wrapper does not produce a false null fingerprint.
+    expect(inspectEngineCli("codex", { PATH: dir, CODEX_EXECUTABLE: dynamicWrapper }).fingerprint).toMatch(/^[a-f0-9]{64}$/);
+
+    // Watch the double-quoted spaced wrapper through v1 -> v2 replacement, then missing -> restored v3!
+    let clock = 1_000;
+    const triggered: Array<{ botId: string; fingerprint: string | null }> = [];
+    const watcher = new EngineCliWatcher({
+      pollIntervalMs: 60_000,
+      settleMs: 500,
+      now: () => clock,
+      onUpdateDetected: async (ev) => {
+        triggered.push({ botId: ev.botId, fingerprint: ev.current.fingerprint });
+        return true;
+      },
+    });
+    cleanups.push(async () => watcher.close());
+    const env = { PATH: dir, CODEX_EXECUTABLE: doubleQuoted };
+    watcher.track("bot_spaced", fakeChild(7001), "codex", env);
+
+    // Replace target in place at the exact same spaced path (v1 -> v2).
+    const stagedV2 = path.join(spacedDir, "codex-real.v2");
+    await writeFile(stagedV2, "#!/bin/sh\necho v2\n");
+    await chmod(stagedV2, 0o755);
+    await rename(stagedV2, targetBin);
+    expect(execFileSync("/bin/sh", [doubleQuoted], { encoding: "utf8" }).trim()).toBe("v2");
+
+    for (const w of [doubleQuoted, singleQuoted, escapedSpace, relCmdSub, relVar]) {
+      const next = inspectEngineCli("codex", { PATH: dir, CODEX_EXECUTABLE: w });
+      expect(next.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(next.fingerprint).not.toBe(initialFps.get(w));
+    }
+
+    const fpV2 = inspectEngineCli("codex", env).fingerprint;
+    watcher.checkNow();
+    clock = 1_600;
+    watcher.checkNow();
+    await until(() => triggered.length === 1, 2_000);
+    expect(triggered[0]).toEqual({ botId: "bot_spaced", fingerprint: fpV2 });
+
+    // Temporarily remove the spaced target -> incomplete (null fingerprint), zero restarts past settle window -> restore v3 -> restarts cleanly!
+    watcher.track("bot_spaced", fakeChild(7002), "codex", env);
+    await unlink(targetBin);
+    expect(inspectEngineCli("codex", env).fingerprint).toBeNull();
+    expect(inspectEngineCli("codex", { PATH: dir, CODEX_EXECUTABLE: relCmdSub }).fingerprint).toBeNull();
+    clock = 2_000;
+    watcher.checkNow();
+    clock = 3_500;
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(triggered).toHaveLength(1);
+
+    await writeFile(targetBin, "#!/bin/sh\necho v3\n");
+    await chmod(targetBin, 0o755);
+    const fpV3 = inspectEngineCli("codex", env).fingerprint;
+    expect(fpV3).toMatch(/^[a-f0-9]{64}$/);
+    clock = 4_000;
+    watcher.checkNow();
+    clock = 4_600;
+    watcher.checkNow();
+    await until(() => triggered.length === 2, 2_000);
+    expect(triggered[1]).toEqual({ botId: "bot_spaced", fingerprint: fpV3 });
   });
 });
 

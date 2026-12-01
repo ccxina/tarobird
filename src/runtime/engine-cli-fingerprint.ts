@@ -219,40 +219,275 @@ function traceSymlinkChain(startPath: string, records: StatRecord[], watchDirs: 
   }
 }
 
-/** Recognizes simple POSIX shell wrapper scripts (`exec "/abs/path"` or `exec "$(dirname "$0")/..."`)
- * so updating either the wrapper or its delegated target binary invalidates the fingerprint,
- * and a temporarily missing delegated target is treated as an incomplete installation. */
-function posixWrapperTarget(scriptPath: string): string | undefined {
-  try {
-    const info = statSync(scriptPath);
-    if (!info.isFile() || info.size === 0 || info.size > MAX_WRAPPER_BYTES) return undefined;
-    const text = readFileSync(scriptPath, "utf8");
-    if (!text.startsWith("#!") || text.includes("\0")) return undefined;
-    const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-    if (!/\b(?:sh|bash|zsh|dash)\b/i.test(firstLine)) return undefined;
-    const dir = path.dirname(scriptPath);
-    // Match the last explicit `exec` target (either absolute or relative to $0's directory).
-    let matchTarget: string | undefined;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const absMatch = line.match(/^exec\s+(?:--?\S+\s+)*(?:(?:node|bun|deno|python3?)\s+)?["']?(\/[^"'\s]+)["']?/);
-      if (absMatch?.[1]) {
-        matchTarget = absMatch[1];
+interface ShellWordPart {
+  kind: "literal" | "cmdsub" | "var";
+  text: string;
+  quoted: boolean;
+}
+
+/** Parses one simple POSIX shell command line into words while honoring single
+ * quotes, double quotes, backslash escapes, and nested `$(...)` command
+ * substitutions. Returns `undefined` on syntax/unclosed quotes or unsupported
+ * dynamic expansions (`\`` or unparseable syntax). */
+function parsePosixShellWords(line: string): ShellWordPart[][] | undefined {
+  const words: ShellWordPart[][] = [];
+  let i = 0;
+  const n = line.length;
+
+  const consumeCmdSub = (start: number): { text: string; end: number } | undefined => {
+    // `start` points at `$` of `$(` — each nested `$(...)` opens its own quoting context.
+    let pos = start + 2;
+    const quoteStack: Array<"'" | '"' | null> = [null];
+    while (pos < n && quoteStack.length > 0) {
+      const ch = line[pos]!;
+      const quote = quoteStack[quoteStack.length - 1]!;
+      if (quote === "'") {
+        if (ch === "'") quoteStack[quoteStack.length - 1] = null;
+        pos++;
         continue;
       }
-      const relMatch = line.match(/^exec\s+(?:--?\S+\s+)*(?:(?:node|bun|deno|python3?)\s+)?["'](?:\$\(dirname\s+["']?\$0["']?\)|\$[{]?(?:DIR|SCRIPT_DIR|BASEDIR|HERE)[}]?)\/([^"'\s]+)["']/);
-      if (relMatch?.[1]) {
-        matchTarget = path.resolve(dir, relMatch[1]);
+      if (quote === '"') {
+        if (ch === "\\" && pos + 1 < n) { pos += 2; continue; }
+        if (ch === '"') { quoteStack[quoteStack.length - 1] = null; pos++; continue; }
+        if (ch === "$" && line[pos + 1] === "(") { quoteStack.push(null); pos += 2; continue; }
+        pos++;
+        continue;
+      }
+      if (ch === "\\" && pos + 1 < n) { pos += 2; continue; }
+      if (ch === "'" || ch === '"') { quoteStack[quoteStack.length - 1] = ch; pos++; continue; }
+      if (ch === "$" && line[pos + 1] === "(") { quoteStack.push(null); pos += 2; continue; }
+      if (ch === "(") { quoteStack.push(null); pos++; continue; }
+      if (ch === ")") { quoteStack.pop(); pos++; continue; }
+      pos++;
+    }
+    if (quoteStack.length !== 0) return undefined;
+    return { text: line.slice(start, pos), end: pos };
+  };
+
+  while (i < n) {
+    while (i < n && (line[i] === " " || line[i] === "\t")) i++;
+    if (i >= n || line[i] === "#") break;
+    // Stop at shell command separators/redirections.
+    if (";&|<>".includes(line[i]!)) break;
+
+    const parts: ShellWordPart[] = [];
+    const pushLiteral = (text: string, quoted: boolean) => {
+      if (!text) return;
+      const last = parts.at(-1);
+      if (last && last.kind === "literal" && last.quoted === quoted) last.text += text;
+      else parts.push({ kind: "literal", text, quoted });
+    };
+
+    while (i < n) {
+      const ch = line[i]!;
+      if (ch === " " || ch === "\t" || ";&|<>".includes(ch)) break;
+      if (ch === "'") {
+        const close = line.indexOf("'", i + 1);
+        if (close === -1) return undefined;
+        pushLiteral(line.slice(i + 1, close), true);
+        i = close + 1;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        let closed = false;
+        while (i < n) {
+          const dch = line[i]!;
+          if (dch === '"') { i++; closed = true; break; }
+          if (dch === "\\" && i + 1 < n) {
+            const next = line[i + 1]!;
+            if ('"$`\\'.includes(next)) { pushLiteral(next, true); i += 2; continue; }
+            pushLiteral("\\" + next, true);
+            i += 2;
+            continue;
+          }
+          if (dch === "`") return undefined;
+          if (dch === "$") {
+            if (line[i + 1] === "(") {
+              const sub = consumeCmdSub(i);
+              if (!sub) return undefined;
+              parts.push({ kind: "cmdsub", text: sub.text, quoted: true });
+              i = sub.end;
+              continue;
+            }
+            const varMatch = line.slice(i).match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/);
+            if (varMatch) {
+              parts.push({ kind: "var", text: varMatch[1] ?? varMatch[2]!, quoted: true });
+              i += varMatch[0].length;
+              continue;
+            }
+            // Any other `$` expansion (e.g. `$@`, `$1`, `${VAR:-default}`): mark as unresolvable var.
+            parts.push({ kind: "var", text: "", quoted: true });
+            i++;
+            continue;
+          }
+          pushLiteral(dch, true);
+          i++;
+        }
+        if (!closed) return undefined;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= n) return undefined;
+        pushLiteral(line[i + 1]!, false);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") return undefined;
+      if (ch === "$") {
+        if (line[i + 1] === "(") {
+          const sub = consumeCmdSub(i);
+          if (!sub) return undefined;
+          parts.push({ kind: "cmdsub", text: sub.text, quoted: false });
+          i = sub.end;
+          continue;
+        }
+        const varMatch = line.slice(i).match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/);
+        if (varMatch) {
+          parts.push({ kind: "var", text: varMatch[1] ?? varMatch[2]!, quoted: false });
+          i += varMatch[0].length;
+          continue;
+        }
+        parts.push({ kind: "var", text: "", quoted: false });
+        i++;
+        continue;
+      }
+      pushLiteral(ch, false);
+      i++;
+    }
+
+    words.push(parts);
+  }
+  return words;
+}
+
+const SCRIPT_DIR_CMDSUB_RE = /^\$\(\s*(?:dirname\s+(?:--\s+)?(?:["']?\$0["']?)|cd\s+(?:--\s+)?["']?\$\(\s*dirname\s+(?:--\s+)?["']?\$0["']?\s*\)["']?(?:\s*>\s*\/dev\/null(?:\s+2>&1)?)?\s*&&\s*pwd(?:\s+-[LP])?)\s*\)$/;
+const INTERPRETER_BASENAMES = new Set(["node", "bun", "deno", "python", "python3"]);
+
+function resolveStaticShellWord(
+  parts: ShellWordPart[],
+  scriptDir: string,
+  staticVars: Map<string, string>,
+): string | undefined {
+  if (parts.length === 0) return undefined;
+  let resolved = "";
+  for (const part of parts) {
+    if (part.kind === "literal") {
+      // Unquoted glob wildcards are dynamic expansions, not a static file path.
+      if (!part.quoted && /[*?[\]]/.test(part.text)) return undefined;
+      resolved += part.text;
+    } else if (part.kind === "cmdsub") {
+      if (SCRIPT_DIR_CMDSUB_RE.test(part.text)) resolved += scriptDir;
+      else return undefined;
+    } else {
+      if (!part.text || !staticVars.has(part.text)) return undefined;
+      resolved += staticVars.get(part.text)!;
+    }
+  }
+  if (!resolved || /[\x00-\x1f\x7f]/.test(resolved)) return undefined;
+  return resolved;
+}
+
+/** Recognizes POSIX shell wrapper scripts (`exec "/abs/path with spaces"`,
+ * `exec "$(dirname "$0")/..."`, `DIR="$(dirname "$0")"; exec "$DIR/..."`,
+ * `exec node "/abs/cli.js"`) with full POSIX quoting support so updating either
+ * the wrapper or its delegated target invalidates the fingerprint, and a
+ * temporarily missing delegated target is treated as an incomplete installation. */
+function posixWrapperTargets(scriptPath: string, invocationPath?: string): string[] {
+  try {
+    const info = statSync(scriptPath);
+    if (!info.isFile() || info.size === 0 || info.size > MAX_WRAPPER_BYTES) return [];
+    const text = readFileSync(scriptPath, "utf8");
+    if (!text.startsWith("#!") || text.includes("\0")) return [];
+    const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
+    if (!/\b(?:sh|bash|zsh|dash)\b/i.test(firstLine)) return [];
+
+    const dirs = [path.dirname(scriptPath)];
+    if (invocationPath) {
+      const invDir = path.dirname(invocationPath);
+      if (invDir !== dirs[0]) dirs.push(invDir);
+    }
+    const targets: string[] = [];
+    const seen = new Set<string>();
+
+    for (const dir of dirs) {
+      const staticVars = new Map<string, string>();
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+
+        // Track simple static variable assignments such as `DIR="$(cd "$(dirname "$0")" && pwd)"`
+        // or `BIN="/path/with spaces/bin"`.
+        const assignMatch = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+        if (assignMatch) {
+          const name = assignMatch[1]!;
+          const rhsWords = parsePosixShellWords(assignMatch[2]!);
+          const value = rhsWords?.length === 1 ? resolveStaticShellWord(rhsWords[0]!, dir, staticVars) : undefined;
+          if (value && path.isAbsolute(value)) staticVars.set(name, path.resolve(value));
+          else staticVars.delete(name);
+          continue;
+        }
+
+        if (!/^exec(?:\s|$)/.test(line)) continue;
+        const words = parsePosixShellWords(line);
+        if (!words || words.length < 2) continue;
+
+        // Skip `exec` flags (`-c`, `-l`, `-a <argv0>`, `--`).
+        let idx = 1;
+        while (idx < words.length) {
+          const flag = resolveStaticShellWord(words[idx]!, dir, staticVars);
+          if (flag === "--") { idx++; break; }
+          if (flag === "-a") { idx += 2; continue; }
+          if (flag && /^-[cl]+$/.test(flag)) { idx++; continue; }
+          break;
+        }
+        if (idx >= words.length) continue;
+
+        let cmd = resolveStaticShellWord(words[idx]!, dir, staticVars);
+        if (!cmd) continue;
+
+        // Unwrap optional `env` / `/usr/bin/env` before interpreter.
+        if (cmd === "env" || cmd === "/usr/bin/env") {
+          idx++;
+          while (idx < words.length) {
+            const next = resolveStaticShellWord(words[idx]!, dir, staticVars);
+            if (next && (next.startsWith("-") || next.includes("="))) { idx++; continue; }
+            break;
+          }
+          if (idx >= words.length) continue;
+          cmd = resolveStaticShellWord(words[idx]!, dir, staticVars);
+          if (!cmd) continue;
+        }
+
+        // If `exec` invokes a JS/Python interpreter, inspect its script argument instead.
+        const base = path.basename(cmd);
+        let candidatePath: string | undefined;
+        if (INTERPRETER_BASENAMES.has(base)) {
+          idx++;
+          while (idx < words.length) {
+            const arg = resolveStaticShellWord(words[idx]!, dir, staticVars);
+            if (!arg) { candidatePath = undefined; break; }
+            if (arg === "--") { idx++; continue; }
+            if (arg.startsWith("-")) { idx++; continue; }
+            candidatePath = arg;
+            break;
+          }
+        } else {
+          candidatePath = cmd;
+        }
+
+        if (!candidatePath || !path.isAbsolute(candidatePath)) continue;
+        const normalized = path.resolve(candidatePath);
+        if (normalized === scriptPath || normalized === invocationPath || seen.has(normalized)) continue;
+        seen.add(normalized);
+        targets.push(normalized);
       }
     }
-    if (matchTarget && matchTarget !== scriptPath && !/[$`]/.test(matchTarget)) {
-      return matchTarget;
-    }
+    return targets;
   } catch {
     // Non-shell or unreadable wrapper; ignore safely.
   }
-  return undefined;
+  return [];
 }
 
 /** Extracts required delegated file paths from Windows `.cmd` shims even if a
@@ -326,6 +561,7 @@ function codexPackageRequiresPlatformBinary(pkgRoot: string, targetPkg: string, 
 function collectCompanionFiles(
   engine: InstanceEngine,
   realPath: string,
+  resolvedPath: string,
   platform: NodeJS.Platform,
   arch: string,
 ): CompanionPlan {
@@ -347,8 +583,15 @@ function collectCompanionFiles(
   }
 
   if (platform !== "win32") {
-    const shellTarget = posixWrapperTarget(realPath);
-    if (shellTarget) companions.push({ path: shellTarget, required: true });
+    const shellTargets = posixWrapperTargets(realPath, resolvedPath);
+    if (shellTargets.length === 1) {
+      companions.push({ path: shellTargets[0]!, required: true });
+    } else if (shellTargets.length > 1) {
+      requiredAnyOf.push({
+        candidates: shellTargets,
+        watchHintDirs: shellTargets.map(target => p.dirname(target)),
+      });
+    }
   }
 
   const jsEntry = /\.(?:[cm]?js)$/i.test(realPath)
@@ -459,7 +702,7 @@ export function inspectEngineCli(
   records.push(primary);
 
   const seenFiles = new Set<string>([platform === "win32" ? realPath.toLowerCase() : realPath]);
-  const plan = collectCompanionFiles(engine, realPath, platform, arch);
+  const plan = collectCompanionFiles(engine, realPath, resolvedPath, platform, arch);
   let missingRequired = false;
 
   const inspectCompanion = (companionPath: string): boolean => {
