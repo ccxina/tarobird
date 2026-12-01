@@ -544,7 +544,10 @@ fn classify_error_chain(
                     | rustls::CertificateError::NotValidForNameContext { .. },
                 ) => tls_hostname_mismatch = true,
                 rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::Expired | rustls::CertificateError::NotValidYet,
+                    rustls::CertificateError::Expired
+                    | rustls::CertificateError::ExpiredContext { .. }
+                    | rustls::CertificateError::NotValidYet
+                    | rustls::CertificateError::NotValidYetContext { .. },
                 ) => tls_cert_expired = true,
                 rustls::Error::InvalidCertificate(_) => tls_untrusted = true,
                 rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired) => {
@@ -662,6 +665,24 @@ mod tests {
         );
         assert_eq!(classify_error_chain(&expired, false, "tls_connection_failed"), "native_tls_cert_expired");
 
+        let expired_ctx = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time: UnixTime::since_unix_epoch(Duration::from_secs(200)),
+                not_after: UnixTime::since_unix_epoch(Duration::from_secs(100)),
+            }),
+        );
+        assert_eq!(classify_error_chain(&expired_ctx, false, "tls_connection_failed"), "native_tls_cert_expired");
+
+        let not_valid_yet_ctx = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYetContext {
+                time: UnixTime::since_unix_epoch(Duration::from_secs(50)),
+                not_before: UnixTime::since_unix_epoch(Duration::from_secs(100)),
+            }),
+        );
+        assert_eq!(classify_error_chain(&not_valid_yet_ctx, false, "tls_connection_failed"), "native_tls_cert_expired");
+
         let pin_mismatch = io::Error::new(
             io::ErrorKind::InvalidData,
             rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError)))),
@@ -670,5 +691,106 @@ mod tests {
 
         let unknown = io::Error::other("something else");
         assert_eq!(classify_error_chain(&unknown, false, "native_request_failed"), "native_request_failed");
+    }
+
+    #[test]
+    fn classify_real_webpki_verifier_date_and_name_rejections() {
+        use rustls::{client::WebPkiServerVerifier, RootCertStore};
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("tb-tls-date-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ca_key = dir.join("ca.key");
+        let ca_pem = dir.join("ca.pem");
+        let ca_der = dir.join("ca.der");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_ext = dir.join("leaf.ext");
+        let leaf_der = dir.join("leaf.der");
+        let other_ca_key = dir.join("other-ca.key");
+        let other_ca_der = dir.join("other-ca.der");
+
+        std::fs::write(
+            &leaf_ext,
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:hub.example.org,IP:127.0.0.1\n",
+        )
+        .expect("write ext");
+
+        let run = |args: &[&str]| {
+            let status = Command::new("openssl")
+                .args(args)
+                .status()
+                .expect("spawn openssl");
+            assert!(status.success(), "openssl failed: {:?}", args);
+        };
+
+        run(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", ca_key.to_str().unwrap(), "-out", ca_pem.to_str().unwrap(), "-days", "30", "-subj", "/CN=Test CA"]);
+        run(&["x509", "-in", ca_pem.to_str().unwrap(), "-outform", "DER", "-out", ca_der.to_str().unwrap()]);
+        run(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", other_ca_key.to_str().unwrap(), "-outform", "DER", "-out", other_ca_der.to_str().unwrap(), "-days", "30", "-subj", "/CN=Other CA"]);
+        run(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", leaf_key.to_str().unwrap(), "-out", leaf_csr.to_str().unwrap(), "-subj", "/CN=hub.example.org"]);
+        run(&["x509", "-req", "-in", leaf_csr.to_str().unwrap(), "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(), "-CAcreateserial", "-outform", "DER", "-out", leaf_der.to_str().unwrap(), "-days", "1", "-extfile", leaf_ext.to_str().unwrap()]);
+
+        let ca_bytes = std::fs::read(&ca_der).expect("read ca der");
+        let other_ca_bytes = std::fs::read(&other_ca_der).expect("read other ca der");
+        let leaf_bytes = std::fs::read(&leaf_der).expect("read leaf der");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_bytes)).expect("add ca");
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .expect("build verifier");
+
+        let leaf = CertificateDer::from(leaf_bytes);
+        let good_name = ServerName::try_from("hub.example.org").unwrap();
+        let bad_name = ServerName::try_from("wrong.example.org").unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(now_secs));
+        let past = UnixTime::since_unix_epoch(Duration::from_secs(now_secs.saturating_sub(2 * 86_400)));
+        let future = UnixTime::since_unix_epoch(Duration::from_secs(now_secs + 3 * 86_400));
+
+        verifier.verify_server_cert(&leaf, &[], &good_name, &[], now).expect("valid now");
+
+        let not_valid_yet_err = verifier
+            .verify_server_cert(&leaf, &[], &good_name, &[], past)
+            .expect_err("must reject before notBefore");
+        let wrapped_past = io::Error::new(io::ErrorKind::InvalidData, not_valid_yet_err);
+        assert_eq!(classify_error_chain(&wrapped_past, false, "tls_connection_failed"), "native_tls_cert_expired");
+
+        let expired_err = verifier
+            .verify_server_cert(&leaf, &[], &good_name, &[], future)
+            .expect_err("must reject after notAfter");
+        let wrapped_future = io::Error::new(io::ErrorKind::InvalidData, expired_err);
+        assert_eq!(classify_error_chain(&wrapped_future, false, "tls_connection_failed"), "native_tls_cert_expired");
+
+        let bad_name_err = verifier
+            .verify_server_cert(&leaf, &[], &bad_name, &[], now)
+            .expect_err("must reject wrong hostname");
+        let wrapped_name = io::Error::new(io::ErrorKind::InvalidData, bad_name_err);
+        assert_eq!(classify_error_chain(&wrapped_name, false, "tls_connection_failed"), "native_tls_hostname_mismatch");
+
+        let mut other_roots = RootCertStore::empty();
+        other_roots.add(CertificateDer::from(other_ca_bytes)).expect("add other ca");
+        let other_verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(other_roots), provider)
+            .build()
+            .expect("build other verifier");
+        let untrusted_err = other_verifier
+            .verify_server_cert(&leaf, &[], &good_name, &[], now)
+            .expect_err("must reject untrusted CA");
+        let wrapped_untrusted = io::Error::new(io::ErrorKind::InvalidData, untrusted_err);
+        assert_eq!(classify_error_chain(&wrapped_untrusted, false, "tls_connection_failed"), "native_tls_untrusted");
+
+        // Identity pin mismatch remains highest precedence when leaf cert is otherwise valid.
+        let pinned = PinnedVerifier { normal: verifier, leaf: [0u8; 32] };
+        let pin_err = pinned
+            .verify_server_cert(&leaf, &[], &good_name, &[], now)
+            .expect_err("must reject mismatched pin");
+        let wrapped_pin = io::Error::new(io::ErrorKind::InvalidData, pin_err);
+        assert_eq!(classify_error_chain(&wrapped_pin, false, "tls_connection_failed"), "tls_identity_mismatch");
     }
 }
