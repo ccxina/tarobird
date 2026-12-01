@@ -193,4 +193,28 @@ describe('conversation folders', () => {
     expect(result.filter(r => r.status === 'fulfilled')).toHaveLength(1);
     expect((await folders.read('owner')).revision).toBe(2);
   });
+  it('rejects direct rename or delete targeting system Unfiled while preserving custom rename and membership (#334)', async () => {
+    const seeded = await folders.change('owner', { type: 'create', id: 'work', name: 'Work', conversationId: chat, revision: 0 });
+    const unfiledChat = (await store.createConversation('owner', ['bot'], 'Still Unfiled', 'unfiled-chat')).id;
+
+    // Direct protocol/service rename and delete requests targeting null, empty string, or synthetic "unfiled" are rejected without mutation.
+    for (const badId of [null, '', 'unfiled']) {
+      await expect(folders.change('owner', { type: 'rename', id: badId, name: 'Hijacked', revision: seeded.revision })).rejects.toThrow();
+      await expect(folders.change('owner', { type: 'delete', id: badId, revision: seeded.revision })).rejects.toThrow();
+    }
+    expect(await folders.read('owner')).toEqual(seeded);
+    expect(conversationFolderOrder(await folders.read('owner'))).toEqual(['work', null]);
+
+    // Ordinary custom folder rename still succeeds and preserves assignments and single Unfiled identity across reopen.
+    const renamed = await folders.change('owner', { type: 'rename', id: 'work', name: 'Projects', revision: seeded.revision });
+    expect(renamed.folders).toEqual([{ id: 'work', name: 'Projects' }]);
+    expect(renamed.assignments).toEqual([{ conversationId: chat, folderId: 'work' }]);
+    expect(renamed.assignments.some(a => a.conversationId === unfiledChat)).toBe(false);
+    expect(conversationFolderOrder(renamed).filter(id => id === null)).toHaveLength(1);
+
+    await db.close(); db = await HubDatabase.open(root); store = new HubStore(db); folders = new ConversationFolders(db);
+    const reloaded = await folders.read('owner');
+    expect(reloaded).toEqual(renamed);
+    expect(conversationFolderOrder(reloaded).filter(id => id === null)).toHaveLength(1);
+  });
 });
