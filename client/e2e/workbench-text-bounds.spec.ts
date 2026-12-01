@@ -382,6 +382,12 @@ test("cold-start unloaded font waits before measuring and font load failure fail
     expect(Math.abs(headingW - refW)).toBeLessThanOrEqual(1);
 
     // Aborted Cascadia font must fail closed instead of saving fallback-measured bounds.
+    let cascadiaBlocked = true;
+    await page.unroute("**/excalidraw/0.18.1/**/*Cascadia*");
+    await page.route("**/excalidraw/0.18.1/**/*Cascadia*", async route => {
+      if (cascadiaBlocked) await route.abort("failed");
+      else await route.continue();
+    });
     const cascadiaFail = await f.command({
       requestId: "wb-font-cascadia-fail",
       operation: "whiteboard.patch",
@@ -394,6 +400,93 @@ test("cold-start unloaded font waits before measuring and font load failure fail
     const headingAfterFail = (read2.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements.find(el => el.id === "heading")!;
     expect(headingAfterFail.fontFamily).toBe(1);
     expect(Number(headingAfterFail.width)).toBe(headingW);
+
+    // Once the font asset recovers, retrying with a new requestId succeeds without reloading the page.
+    cascadiaBlocked = false;
+    const cascadiaRecover = await f.command({
+      requestId: "wb-font-cascadia-recover",
+      operation: "whiteboard.patch",
+      target,
+      expectedRevision: read1.revision,
+      payload: { ops: [{ op: "update", id: "heading", changes: { fontFamily: 3 } }] },
+    });
+    expect(cascadiaRecover).toMatchObject({ status: "applied", saved: true });
+    const refCascadia = await f.command({
+      requestId: "wb-font-cascadia-ref",
+      operation: "whiteboard.patch",
+      target,
+      expectedRevision: cascadiaRecover.revision,
+      payload: { ops: [{ op: "add", id: "ref_cascadia", type: "text", x: 40, y: 200, text: sample, fontSize: 32, fontFamily: 3 }] },
+    });
+    expect(refCascadia).toMatchObject({ status: "applied", saved: true });
+    const read3 = await f.command({ requestId: "wb-font-read-3", operation: "whiteboard.read", target });
+    const els3 = (read3.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements;
+    expect(els3.find(el => el.id === "heading")!.fontFamily).toBe(3);
+    expect(Math.abs(Number(els3.find(el => el.id === "heading")!.width) - Number(els3.find(el => el.id === "ref_cascadia")!.width))).toBeLessThanOrEqual(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("fixed-width center/right anchors stay aligned and single wide glyphs expand instead of clipping (#337)", async ({ page }) => {
+  const f = await startFixture(page);
+  try {
+    const created = await f.command({ requestId: "wb-align-create", operation: "whiteboard.create", payload: { title: "对齐与最小宽度验收" } });
+    expect(created).toMatchObject({ status: "applied", saved: true });
+    const tabId = (created.result as { tabId: string }).tabId;
+    const target = { ...created.target, tabId };
+    await expect(panel(page).locator(".workbench-canvas[data-board-saved='true']")).toBeVisible();
+
+    const r0 = await f.command({ requestId: "wb-align-r0", operation: "whiteboard.read", target });
+    const longCjk = "这是一段用于验证居中与右对齐固定宽度锚点不偏移且不重叠的中文标签";
+    const added = await f.command({
+      requestId: "wb-align-add",
+      operation: "whiteboard.patch",
+      target,
+      expectedRevision: r0.revision,
+      payload: {
+        ops: [
+          { op: "add", id: "center_fixed", type: "text", x: 300, y: 80, width: 130, textAlign: "center", text: longCjk, fontSize: 16, fontFamily: 5 },
+          { op: "add", id: "right_fixed", type: "text", x: 550, y: 80, width: 130, textAlign: "right", text: longCjk, fontSize: 16, fontFamily: 5 },
+          { op: "add", id: "center_auto", type: "text", x: 550, y: 260, textAlign: "center", text: "居中标题", fontSize: 18, fontFamily: 5 },
+          { op: "add", id: "wide_glyph", type: "text", x: 60, y: 360, width: 30, text: "标", fontSize: 96, fontFamily: 5 },
+          { op: "add", id: "wide_glyph_ref", type: "text", x: 260, y: 360, text: "标", fontSize: 96, fontFamily: 5 },
+        ],
+      },
+    });
+    expect(added).toMatchObject({ status: "applied", saved: true });
+
+    const r1 = await f.command({ requestId: "wb-align-r1", operation: "whiteboard.read", target });
+    const els1 = (r1.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements;
+    const byId1 = (id: string) => els1.find(el => el.id === id)!;
+
+    // Centered fixed-width stays centered at x=300 (left=235, width=130); right-aligned stays anchored at x=550 (left=420, width=130) with zero overlap.
+    expect(Number(byId1("center_fixed").width)).toBe(130);
+    expect(Number(byId1("center_fixed").x) + Number(byId1("center_fixed").width) / 2).toBeCloseTo(300, 1);
+    expect(Number(byId1("right_fixed").width)).toBe(130);
+    expect(Number(byId1("right_fixed").x) + Number(byId1("right_fixed").width)).toBeCloseTo(550, 1);
+    expect(Number(byId1("center_fixed").x) + Number(byId1("center_fixed").width)).toBeLessThan(Number(byId1("right_fixed").x));
+
+    // Single wide glyph requested at width=30 expands to fit the natural 96px glyph width without right-edge clipping.
+    expect(Number(byId1("wide_glyph").width)).toBeGreaterThanOrEqual(Number(byId1("wide_glyph_ref").width) - 1);
+
+    // Updating an auto-resizing centered label to fixed width without x preserves its center at x=550.
+    const updated = await f.command({
+      requestId: "wb-align-update",
+      operation: "whiteboard.patch",
+      target,
+      expectedRevision: r1.revision,
+      payload: {
+        ops: [
+          { op: "update", id: "center_auto", changes: { width: 130, text: longCjk } },
+        ],
+      },
+    });
+    expect(updated).toMatchObject({ status: "applied", saved: true });
+    const r2 = await f.command({ requestId: "wb-align-r2", operation: "whiteboard.read", target });
+    const centerAuto = (r2.result as { scene: { elements: Record<string, unknown>[] } }).scene.elements.find(el => el.id === "center_auto")!;
+    expect(Number(centerAuto.width)).toBe(130);
+    expect(Number(centerAuto.x) + Number(centerAuto.width) / 2).toBeCloseTo(550, 1);
   } finally {
     await f.close();
   }

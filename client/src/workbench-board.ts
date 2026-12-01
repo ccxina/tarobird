@@ -262,13 +262,15 @@ function applyTextLayout(previous: JsonObject, changed: JsonObject, changes: Jso
   }
 
   // Explicitly sized text (already fixed-width or given an explicit width in this patch)
-  // retains its target width and ALWAYS wraps within it, even when height is also given.
+  // retains its target width (expanding only if a single glyph/token cannot fit inside
+  // targetWidth) and ALWAYS wraps within it, preserving center/right/middle alignment.
   if (explicitWidth || previous.autoResize === false) {
     const targetWidth = explicitWidth ? Number(changes.width) : Number(previous.width);
     const next: JsonObject = { ...changed, autoResize: false };
     if (Number.isFinite(targetWidth) && targetWidth > 0) {
-      next.width = targetWidth;
-      const measured = measureWrappedText(create, next, sourceText, targetWidth, preserveLineHeight);
+      const measured = measureWrappedText(create, { ...next, width: targetWidth }, sourceText, targetWidth, preserveLineHeight);
+      const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
+      next.width = finalWidth;
       if (measured) {
         if (typeof measured.text === "string") next.text = measured.text;
         next.originalText = typeof measured.originalText === "string" ? measured.originalText : sourceText;
@@ -276,6 +278,13 @@ function applyTextLayout(previous: JsonObject, changed: JsonObject, changes: Jso
         if (typeof measured.height === "number") {
           next.height = explicitHeight ? Math.max(Number(changes.height), measured.height) : measured.height;
         }
+      }
+      if (changes.x === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.width === "number") {
+        if (changed.textAlign === "center") next.x = Number(previous.x) + (previous.width - finalWidth) / 2;
+        else if (changed.textAlign === "right") next.x = Number(previous.x) + (previous.width - finalWidth);
+      }
+      if (changes.y === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.height === "number" && typeof next.height === "number" && changed.verticalAlign === "middle") {
+        next.y = Number(previous.y) + (previous.height - next.height) / 2;
       }
     }
     return { element: next };
@@ -286,18 +295,24 @@ function applyTextLayout(previous: JsonObject, changed: JsonObject, changes: Jso
   if (!typographyChanged) return { element: changed };
   const measured = measureAutoText(create, changed, sourceText, preserveLineHeight);
   if (!measured) return { element: changed };
+  const finalHeight = typeof measured.height === "number"
+    ? (explicitHeight ? Math.max(Number(changes.height), measured.height) : measured.height)
+    : undefined;
   const next: JsonObject = {
     ...changed,
     autoResize: true,
     ...(typeof measured.text === "string" ? { text: measured.text } : {}),
     originalText: typeof measured.originalText === "string" ? measured.originalText : sourceText,
     ...(typeof measured.width === "number" ? { width: measured.width } : {}),
-    ...(typeof measured.height === "number" ? { height: explicitHeight ? Math.max(Number(changes.height), measured.height) : measured.height } : {}),
+    ...(finalHeight !== undefined ? { height: finalHeight } : {}),
     ...(typeof measured.lineHeight === "number" ? { lineHeight: measured.lineHeight } : {}),
   };
   if (changes.x === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.width === "number" && typeof measured.width === "number") {
     if (changed.textAlign === "center") next.x = Number(previous.x) + (previous.width - measured.width) / 2;
     else if (changed.textAlign === "right") next.x = Number(previous.x) + (previous.width - measured.width);
+  }
+  if (changes.y === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.height === "number" && finalHeight !== undefined && changed.verticalAlign === "middle") {
+    next.y = Number(previous.y) + (previous.height - finalHeight) / 2;
   }
   return { element: next };
 }
@@ -344,28 +359,48 @@ export function patchBoardScene(scene: BoardScene, raw: unknown, create: BoardAd
       const created = create([{ ...defaults, ...skeleton }]);
       if (created.length !== 1 || created[0].id !== operation.id) throw new Error("whiteboard_element_identity_changed");
       let element = created[0];
-      // Excalidraw's newTextElement ignores skeleton width and always marks autoResize=true.
-      // Preserve explicitly sized text added via patch by wrapping at the requested width,
-      // even when an explicit height is supplied alongside width.
+      // Excalidraw's newTextElement ignores skeleton width, marks autoResize=true,
+      // and offsets x/y for center/right/middle alignment using the unwrapped width/height.
+      // Preserve explicitly sized text by wrapping at the requested width (expanding only
+      // when a single glyph/token exceeds targetWidth) and rebasing x/y to final dimensions.
       if (skeleton.type === "text" && skeleton.width !== undefined) {
         const targetWidth = Number(skeleton.width);
         const sourceText = String(skeleton.text);
+        const rawWidth = typeof element.width === "number" ? element.width : targetWidth;
+        const rawHeight = typeof element.height === "number" ? element.height : 0;
         const measured = Number.isFinite(targetWidth) && targetWidth > 0
           ? measureWrappedText(create, element, sourceText, targetWidth, true)
           : undefined;
+        const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
+        const finalHeight = skeleton.height !== undefined
+          ? (typeof measured?.height === "number" ? Math.max(Number(skeleton.height), measured.height) : Number(skeleton.height))
+          : (typeof measured?.height === "number" ? measured.height : rawHeight);
+        const textAlign = String(element.textAlign ?? skeleton.textAlign ?? "left");
+        const verticalAlign = String(element.verticalAlign ?? skeleton.verticalAlign ?? "top");
+        const nextX = typeof element.x === "number"
+          ? element.x + (textAlign === "center" ? (rawWidth - finalWidth) / 2 : textAlign === "right" ? (rawWidth - finalWidth) : 0)
+          : element.x;
+        const nextY = typeof element.y === "number" && verticalAlign === "middle"
+          ? element.y + (rawHeight - finalHeight) / 2
+          : element.y;
         element = {
           ...element,
           autoResize: false,
-          width: targetWidth,
-          ...(skeleton.height !== undefined
-            ? { height: typeof measured?.height === "number" ? Math.max(Number(skeleton.height), measured.height) : skeleton.height }
-            : typeof measured?.height === "number" ? { height: measured.height } : {}),
+          width: finalWidth,
+          height: finalHeight,
+          ...(nextX !== undefined ? { x: nextX } : {}),
+          ...(nextY !== undefined ? { y: nextY } : {}),
           ...(typeof measured?.text === "string" ? { text: measured.text } : {}),
           ...(typeof measured?.lineHeight === "number" ? { lineHeight: measured.lineHeight } : {}),
           originalText: typeof measured?.originalText === "string" ? measured.originalText : sourceText,
         };
       } else if (skeleton.type === "text" && skeleton.height !== undefined && typeof element.height === "number") {
-        element = { ...element, height: Math.max(Number(skeleton.height), element.height) };
+        const rawHeight = element.height;
+        const finalHeight = Math.max(Number(skeleton.height), rawHeight);
+        const nextY = typeof element.y === "number" && String(element.verticalAlign ?? skeleton.verticalAlign ?? "top") === "middle"
+          ? element.y + (rawHeight - finalHeight) / 2
+          : element.y;
+        element = { ...element, height: finalHeight, ...(nextY !== undefined ? { y: nextY } : {}) };
       }
       elements.push(element);
     } else {

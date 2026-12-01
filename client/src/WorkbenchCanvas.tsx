@@ -15,6 +15,24 @@ import "./workbench-canvas.css";
 // drawing service receives content or is needed to reopen an offline canvas.
 (window as Window & { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH = new URL("/excalidraw/0.18.1/", window.location.href).href;
 
+// Record bundled Excalidraw FontFace definitions so a transient load error can
+// be retried with a fresh FontFace once the asset recovers, without a page reload.
+type BundledFontSpec = { family: string; source: string | BufferSource; descriptors?: FontFaceDescriptors };
+const bundledFontSpecs = new WeakMap<FontFace, BundledFontSpec>();
+const NativeFontFace = typeof globalThis.FontFace === "function" ? globalThis.FontFace : undefined;
+if (NativeFontFace && !(NativeFontFace as { __tbTracked?: boolean }).__tbTracked) {
+  const TrackedFontFace = function (this: FontFace, family: string, source: string | BufferSource, descriptors?: FontFaceDescriptors) {
+    const face = new NativeFontFace(family, source, descriptors);
+    if (typeof source === "string" && source.includes("/excalidraw/0.18.1/")) {
+      bundledFontSpecs.set(face, { family, source, descriptors: descriptors ? { ...descriptors } : undefined });
+    }
+    return face;
+  } as unknown as typeof FontFace & { __tbTracked?: boolean };
+  TrackedFontFace.prototype = NativeFontFace.prototype;
+  TrackedFontFace.__tbTracked = true;
+  globalThis.FontFace = TrackedFontFace;
+}
+
 export type WorkbenchCanvasProps = {
   scope: string; document: BoardDocument; visible?: boolean; lang?: Locale;
   /** The stored revision of `document` (lower when it carries a retained unsaved edit). */
@@ -160,8 +178,17 @@ async function ensureBoardFonts(requests: BoardTextFontRequest[]): Promise<void>
     const codePoints = Array.from(codePointSet);
     const matching = registered.filter(face => normalizeFontFamily(face.family) === family && unicodeRangeMatchesCodePoints(face.unicodeRange, codePoints));
     for (const face of matching) {
-      if (face.status === "error") throw new Error("whiteboard_font_load_failed");
-      if (face.status !== "loaded") toLoad.push(face);
+      if (face.status === "loaded") continue;
+      if (face.status === "error") {
+        const spec = bundledFontSpecs.get(face);
+        if (!spec || typeof globalThis.FontFace !== "function") throw new Error("whiteboard_font_load_failed");
+        const fresh = new globalThis.FontFace(spec.family, spec.source, spec.descriptors);
+        fonts.delete(face);
+        fonts.add(fresh);
+        toLoad.push(fresh);
+        continue;
+      }
+      toLoad.push(face);
     }
   }
   if (!toLoad.length) return;
