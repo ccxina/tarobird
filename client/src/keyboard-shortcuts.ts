@@ -601,8 +601,17 @@ export async function updateKeyboardShortcut(
     const current = getKeyboardShortcuts();
     const conflictWith = findShortcutConflict(id, validated.binding, current, isMac);
     if (conflictWith) return { ok: false, reason: "conflict", conflictWith };
-    if (pendingGlobalTarget && platformSignature(validated.binding, isMac) === platformSignature(pendingGlobalTarget, isMac)) {
+    const candidateSig = platformSignature(validated.binding, isMac);
+    if (pendingGlobalTarget && candidateSig === platformSignature(pendingGlobalTarget, isMac)) {
       return { ok: false, reason: "conflict", conflictWith: "show_app" };
+    }
+    // Also reject conflicts with the currently active OS global shortcut (e.g. when the saved
+    // custom binding failed registration and the OS kept the fallback default binding active).
+    if (globalRuntime.activeBinding) {
+      const activeNorm = normalizeShortcut(globalRuntime.activeBinding);
+      if (activeNorm && candidateSig === platformSignature(activeNorm, isMac)) {
+        return { ok: false, reason: "conflict", conflictWith: "show_app" };
+      }
     }
     if (current[id] === validated.binding) return { ok: true, shortcuts: current };
     const next: KeyboardShortcutMap = { ...current, [id]: validated.binding };

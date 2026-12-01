@@ -248,6 +248,11 @@ describe("keyboard-shortcuts (#191)", () => {
       activeBinding: "Mod+Shift+T",
       failedBinding: "Mod+Shift+U",
     });
+    // While OS fallback binding T is actually active for show_app (even though saved is U),
+    // assigning T to an in-app action MUST be rejected as a conflict with show_app!
+    const fallbackConflict = await updateKeyboardShortcut("toggle_side", "Mod+Shift+T", true);
+    expect(fallbackConflict).toEqual({ ok: false, reason: "conflict", conflictWith: "show_app" });
+    expect(getKeyboardShortcuts().toggle_side).toBe(DEFAULT_KEYBOARD_SHORTCUTS.toggle_side);
 
     // 3c. In-app edit while global ack is pending MUST NOT be overwritten when global ack settles,
     //     and an in-app edit matching the in-flight global target is rejected as a conflict!

@@ -255,6 +255,16 @@ test("reconciles failed boot global shortcut restore (custom fallback to default
     await expect(globalRow.getByRole("alert")).toContainText("未能注册已保存的全局快捷键");
     await expect(globalRow.getByRole("button", { name: "重试注册", exact: true })).toBeVisible();
 
+    // While fallback global shortcut T is actually active in the OS, binding an in-app action
+    // (toggle_side) to Mod+Shift+T MUST be rejected as a conflict and preserve toggle_side=K!
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    const sideRow = settingsDialog.locator('[data-shortcut-id="toggle_side"]');
+    await sideRow.getByRole("button", { name: "修改", exact: true }).click();
+    await page.keyboard.press(`${modKey}+Shift+T`);
+    await expect(settingsDialog.locator(".shortcuts-feedback")).toContainText("唤出 TaroBird");
+    await page.keyboard.press("Escape");
+    await expect(sideRow.locator(".shortcut-kbd")).toContainText("K");
+
     // Once OS frees U, clicking Retry succeeds and updates displayed binding to U!
     await page.evaluate(() => { (window as unknown as Record<string, any>).__allowU = true; });
     await globalRow.getByRole("button", { name: "重试注册", exact: true }).click();
