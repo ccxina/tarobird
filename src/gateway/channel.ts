@@ -28,7 +28,7 @@ import { newId } from "../hub/store.js";
 import { withChannelProfile } from "./platform-profile.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
 import { translateCard } from "./card-translator.js";
-import { GatewayTransport } from "./transport.js";
+import { GatewayTransport, type GatewayCallMeta } from "./transport.js";
 import { GatewayReceipts } from "./receipts.js";
 import { GatewayRunWriter } from "./run-writer.js";
 import type { GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
@@ -84,7 +84,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   canSteerConversation?: (chatId: string) => Promise<boolean>;
   /** A replayed Agent Bus input can carry a stop issued while it was running. */
   onAgentBusStopRequested?: (runId: string) => void;
-  onCall?: (method: string, params: Json) => Promise<Json>;
+  onCall?: (method: string, params: Json, meta?: GatewayCallMeta) => Promise<Json>;
   runCron?: CronExecutor;
   beforeDisconnect?: () => void | Promise<void>;
   /** Drain service-owned work after pending transport requests are cancelled. */
@@ -175,7 +175,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       return task;
     };
     transport.onMessage = async (message, conversation, agentBus, groupDiscussion, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected) => { void this.receiveMessage(message, conversation, agentBus, groupDiscussion, false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected).catch(() => transport.reconnectAfterDeliveryFailure()); };
-    transport.onCall = async (method, params) => withChannelProfile("gateway", async () => {
+    transport.onCall = async (method, params, meta) => withChannelProfile("gateway", async () => {
       const p = z.record(z.string(), z.json()).parse(params);
       if (method === "interaction") {
         const data = z.object({ receiptId: z.string(), conversationId: z.string(), messageId: z.string(), userId: z.string(), actionId: z.string(), tag: z.string().default("button"), name: z.string().optional(), value: z.unknown(), values: z.record(z.string(), z.unknown()) }).parse(p);
@@ -187,9 +187,9 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         return null;
         });
       }
-      if (method === "route.alert") { const alert = routeAlertSchema.parse(params); return this.receipts.run(`route-alert:${alert.id}`, async () => { if (!this.onCall) throw new Error("route_alert_handler_unavailable"); return this.onCall(method, params); }, 45 * 60_000); }
-      if (method === "restart") { const { receiptId } = z.object({ receiptId: z.string().min(1).max(128) }).parse(params); return this.receipts.run(`restart:${receiptId}`, async () => await this.onCall?.(method, params) ?? null); }
-      return this.onCall?.(method, params) ?? null;
+      if (method === "route.alert") { const alert = routeAlertSchema.parse(params); return this.receipts.run(`route-alert:${alert.id}`, async () => { if (!this.onCall) throw new Error("route_alert_handler_unavailable"); return this.onCall(method, params, meta); }, 45 * 60_000); }
+      if (method === "restart") { const { receiptId } = z.object({ receiptId: z.string().min(1).max(128) }).parse(params); return this.receipts.run(`restart:${receiptId}`, async () => await this.onCall?.(method, params, meta) ?? null); }
+      return this.onCall?.(method, params, meta) ?? null;
     });
   }
   on(name: "message", handler: (message: NormalizedMessage) => void | Promise<void>): () => void;
@@ -281,11 +281,46 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   currentGroupSession(): GroupLocalSessionDispatch | undefined { return context.getStore()?.groupSession; }
   releaseMessageAdmission(): void { context.getStore()?.admit?.(); }
   markTurnConfigReady(): void { context.getStore()?.turnConfigReady?.(); }
-  async waitForPendingTurnStartups(): Promise<void> {
+  async waitForPendingTurnStartups(meta?: GatewayCallMeta): Promise<void> {
+    const signal = meta?.signal;
+    const deadlineAt = meta?.deadlineAt;
     for (;;) {
+      if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error("gateway_call_timeout"));
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) throw new Error("gateway_call_timeout");
       const pending = [...this.pendingTurnStartups.values()];
       if (pending.length === 0) return;
-      await Promise.all(pending);
+      if (!signal && deadlineAt === undefined) {
+        await Promise.all(pending);
+        continue;
+      }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(signal?.reason instanceof Error ? signal.reason : new Error("gateway_call_timeout"));
+        };
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        if (deadlineAt !== undefined) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error("gateway_call_timeout"));
+          }, Math.max(0, deadlineAt - Date.now()));
+          timer.unref();
+        }
+        Promise.all(pending).then(
+          () => { if (settled) return; settled = true; cleanup(); resolve(); },
+          (error) => { if (settled) return; settled = true; cleanup(); reject(error); },
+        );
+      });
     }
   }
   /** Read-only: an input for this conversation was received but its Core turn

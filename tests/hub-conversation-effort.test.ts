@@ -884,7 +884,74 @@ describe("per-conversation reasoning effort override (#343)", () => {
     }, { timeout: 25_000 });
     expect(recordedRequests[beforeR9Req]).toMatchObject({ model: "gpt-6.1-sol" });
     hub.store.updateBotAndClearConversationOverrides = origUpdateClear;
-  }, 60_000);
+
+    // Part 4 (#343 R10): When turn-startup handoff stalls past the settings RPC deadline,
+    // Gateway MUST cancel the timed-out model.set BEFORE returning 504 so releasing the
+    // stalled turn later NEVER writes Astra to config.json after Hub already returned 504!
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await hub.store.conversation("owner", convB.id)).modelOverrides).toEqual({ codex_live: "gpt-6-luna" });
+
+    let enteredR10Load!: () => void;
+    const r10LoadEntered = new Promise<void>((r) => { enteredR10Load = r; });
+    let releaseR10Load!: () => void;
+    const r10LoadGate = new Promise<void>((r) => { releaseR10Load = r; });
+    let pauseR10Once = true;
+    (adapter as any).loadRuntimeOptions = async (...args: unknown[]) => {
+      if (pauseR10Once) {
+        pauseR10Once = false;
+        enteredR10Load();
+        await r10LoadGate;
+      }
+      return origLoadRuntime(...args);
+    };
+    const origCallBot = (hub as any).callBot.bind(hub);
+    let seenDefaultModelSetTimeout: number | undefined;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "codex_live" && method === "model.set") {
+        seenDefaultModelSetTimeout = timeoutMs;
+        // Exercise the exact same wire-level timeoutMs + Gateway deadline abort quickly.
+        return origCallBot(id, method, params, 700);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+
+    try {
+      const beforeR10Req = recordedRequests.length;
+      const beforeR10Msg = await countCompletedBotMessages(convA.id);
+      await hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: `live_r10_${randomBytes(4).toString("hex")}`, text: "turn-12-a-stalled-past-rpc-timeout", attachments: [] });
+      await (hub as any).dispatchPending("codex_live");
+      await r10LoadEntered;
+
+      // Global Astra save MUST time out with HTTP 504 while loadRuntimeOptions is still paused!
+      const timedOutGlobal = await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6-astra", scope: "global" });
+      expect(seenDefaultModelSetTimeout).toBe(18_000);
+      expect(timedOutGlobal.status).toBe(504);
+      expect(JSON.parse(await readFile(botConfigPath, "utf8")).model).toBe("gpt-6.1-sol");
+      expect((await hub.store.conversation("owner", convB.id)).modelOverrides).toEqual({ codex_live: "gpt-6-luna" });
+
+      // Release the stalled turn: turn 12 sends Sol, AND Gateway MUST NEVER write Astra afterward!
+      releaseR10Load();
+      await vi.waitFor(async () => {
+        expect(recordedRequests.length).toBeGreaterThan(beforeR10Req);
+        expect(await countCompletedBotMessages(convA.id)).toBeGreaterThan(beforeR10Msg);
+      }, { timeout: 25_000 });
+      expect(recordedRequests[beforeR10Req]).toMatchObject({ model: "gpt-6.1-sol" });
+
+      // Give any hypothetical post-handoff write plenty of time to surface — config.json MUST stay Sol!
+      await new Promise((r) => setTimeout(r, 150));
+      expect(JSON.parse(await readFile(botConfigPath, "utf8")).model).toBe("gpt-6.1-sol");
+      expect((await hub.store.conversation("owner", convB.id)).modelOverrides).toEqual({ codex_live: "gpt-6-luna" });
+
+      // Follow-up real Codex CLI turn on convA MUST STILL send gpt-6.1-sol (never leaked Astra)!
+      const beforeFollowupReq = recordedRequests.length;
+      await sendAndWait(convA.id, "turn-13-a-after-504-still-sol");
+      expect(recordedRequests[beforeFollowupReq]).toMatchObject({ model: "gpt-6.1-sol" });
+    } finally {
+      releaseR10Load();
+      (adapter as any).loadRuntimeOptions = origLoadRuntime;
+      (hub as any).callBot = origCallBot;
+    }
+  }, 90_000);
 
   it("validates cross-conversation model compatibility on global effort & local effort reset, keeps global save atomic on DB failure, and enforces answered Codex CLI catalog (#343 R5)", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r5-343-"));
@@ -1477,5 +1544,97 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       releasePullTake();
       releasePullModelSetAck();
     }
+  });
+
+  it("cancels timed-out global effort.set and disconnected model.set before mutating config.json (#343 R10)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-conv-r10-343-"));
+    const botDir = path.join(root, "bot-r10");
+    await mkdir(botDir, { recursive: true });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    const secret = randomBytes(16).toString("hex");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r10", "Bot R10", hashSecret(secret)],
+    );
+
+    let enteredGate!: () => void;
+    let gateEntered = new Promise<void>((r) => { enteredGate = r; });
+    let releaseGate!: () => void;
+    let turnGate = new Promise<void>((r) => { releaseGate = r; });
+    let holdNextTurn = false;
+    const gw = await attachGateway({
+      stateDir: botDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "bot_r10",
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async () => {
+          if (holdNextTurn) {
+            holdNextTurn = false;
+            enteredGate();
+            await turnGate;
+          }
+          return { text: "r10-ok" };
+        },
+      },
+    });
+    const owner = await pairWs(hub, "owner_r10");
+    cleanups.push(async () => {
+      releaseGate();
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      owner.close();
+      await gw.disconnect().catch(() => undefined);
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convA = await hub.store.createConversation("owner", ["bot_r10"], "Conv A R10", "r10-a");
+    const convB = await hub.store.createConversation("owner", ["bot_r10"], "Conv B R10", "r10-b");
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${owner.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    await vi.waitFor(async () => {
+      expect((hub as any).bots.get("bot_r10")?.ready).toBe(true);
+    }, { timeout: 5_000 });
+
+    // Set convB effort override to low
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r10", effort: "low", scope: "conversation" })).status).toBe(200);
+
+    // Shorten effort.set RPC timeout to 500ms while turn startup is blocked
+    const origCallBot = (hub as any).callBot.bind(hub);
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) =>
+      origCallBot(id, method, params, method === "effort.set" ? 500 : timeoutMs);
+
+    holdNextTurn = true;
+    await hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "r10_eff_msg", text: "stall for effort timeout", attachments: [] });
+    await (hub as any).dispatchPending("bot_r10");
+    await gateEntered;
+
+    const effRes = await api(`/api/conversations/${convA.id}/effort`, "PUT", { botId: "bot_r10", effort: "high", scope: "global" });
+    expect(effRes.status).toBe(504);
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+
+    // Release stalled turn: config.json MUST STILL be medium (never mutated to high!) and convB keeps low!
+    releaseGate();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+    expect((await hub.store.conversation("owner", convB.id)).effortOverrides).toEqual({ bot_r10: "low" });
+    (hub as any).callBot = origCallBot;
   });
 });

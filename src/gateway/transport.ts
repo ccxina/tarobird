@@ -39,9 +39,51 @@ const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.queue"), conversationId: idSchema }),
   z.object({ v: z.literal(1), type: z.literal("instance.result"), id: idSchema, result: jsonSchema.optional(), error: z.string().optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.message"), workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), message: messageSchema, conversation: conversationSchema, ticketNotice: z.boolean().optional(), agentBus: agentBusDispatchSchema.optional(), groupDiscussion: groupDiscussionDispatchSchema.optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }),
-  z.object({ v: z.literal(1), type: z.literal("instance.call"), id: idSchema, method: z.string(), params: jsonSchema }),
+  z.object({ v: z.literal(1), type: z.literal("instance.call"), id: idSchema, method: z.string(), params: jsonSchema, timeoutMs: z.number().int().positive().optional() }),
   z.object({ v: z.literal(1), type: z.literal("pong") }),
 ]);
+export interface GatewayCallMeta {
+  signal?: AbortSignal;
+  deadlineAt?: number;
+}
+function throwIfCallAborted(signal?: AbortSignal, deadlineAt?: number): void {
+  if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error("gateway_call_timeout"));
+  if (deadlineAt !== undefined && Date.now() >= deadlineAt) throw new Error("gateway_call_timeout");
+}
+function raceCallAbort<T>(promise: Promise<T> | undefined, signal?: AbortSignal, deadlineAt?: number): Promise<T | undefined> {
+  if (!promise) return Promise.resolve(undefined);
+  throwIfCallAborted(signal, deadlineAt);
+  if (!signal && deadlineAt === undefined) return promise;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("gateway_call_timeout"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (deadlineAt !== undefined) {
+      const remaining = Math.max(0, deadlineAt - Date.now());
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("gateway_call_timeout"));
+      }, remaining);
+      timer.unref();
+    }
+    promise.then(
+      (value) => { if (settled) return; settled = true; cleanup(); resolve(value); },
+      (error) => { if (settled) return; settled = true; cleanup(); reject(error); },
+    );
+  });
+}
 export interface GatewayTransportOptions { url: string; botId: string; secret: string; stateDir: string; engine?: string; model?: string; effort?: string; engineQuotaAccountMatch?: boolean; onWarning?: (code: string) => void }
 export class GatewayTransport {
   private ws?: WebSocket; private stopped = false; private ready = false; private attempt = 0;
@@ -75,7 +117,7 @@ export class GatewayTransport {
   isBusy(): boolean { return this.receiving > 0 || this.pending.size > 0 || this.journal.length > 0 || this.bootPending || this.partialFrame; }
   onMessage?: (message: Message, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
   onQueue?: (conversationId: string) => void;
-  onCall?: (method: string, params: Json) => Promise<Json>;
+  onCall?: (method: string, params: Json, meta?: GatewayCallMeta) => Promise<Json>;
   /** Once per process attachment, after old publications and before new input. */
   onBoot?: () => Promise<void>;
   constructor(readonly options: GatewayTransportOptions) {
@@ -180,11 +222,12 @@ export class GatewayTransport {
       if (this.pendingDispatchHandoffs.delete(handoff)) done();
     };
   }
-  private async waitForPendingDispatchHandoffs(): Promise<void> {
+  private async waitForPendingDispatchHandoffs(signal?: AbortSignal, deadlineAt?: number): Promise<void> {
     for (;;) {
+      throwIfCallAborted(signal, deadlineAt);
       const pending = [...this.pendingDispatchHandoffs];
       if (pending.length === 0) return;
-      await Promise.all(pending);
+      await raceCallAbort(Promise.all(pending), signal, deadlineAt);
     }
   }
   private async receive(value: unknown, ws = this.ws): Promise<void> {
@@ -255,14 +298,44 @@ export class GatewayTransport {
       }
     }
     if (frame.type === "instance.call") {
-      if (frame.method === "model.set" || frame.method === "effort.set") {
-        await this.replay; await this.boot;
-        await this.waitForPendingDispatchHandoffs();
-        if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
+      const isSettingsMutation = frame.method === "model.set" || frame.method === "effort.set";
+      let callAbort: AbortController | undefined;
+      let deadlineAt: number | undefined;
+      let callTimer: ReturnType<typeof setTimeout> | undefined;
+      let onWsClose: (() => void) | undefined;
+      if (isSettingsMutation) {
+        const hubTimeoutMs = frame.timeoutMs ?? 18_000;
+        const marginMs = Math.min(2_000, Math.max(100, Math.floor(hubTimeoutMs * 0.2)));
+        const waitBudgetMs = Math.max(50, hubTimeoutMs - marginMs);
+        deadlineAt = Date.now() + waitBudgetMs;
+        callAbort = new AbortController();
+        callTimer = setTimeout(() => { callAbort?.abort(new Error("gateway_call_timeout")); }, waitBudgetMs);
+        callTimer.unref();
+        onWsClose = () => { callAbort?.abort(new Error("gateway_disconnected")); };
+        ws?.once("close", onWsClose);
       }
-      try { const result = await this.onCall?.(frame.method, frame.params); if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, result: result ?? null }); }
-      catch { if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, error: "gateway_call_failed" }); }
-      finally { await this.refreshStatus(); }
+      const meta: GatewayCallMeta | undefined = callAbort ? { signal: callAbort.signal, deadlineAt } : undefined;
+      try {
+        if (isSettingsMutation) {
+          await raceCallAbort(this.replay, callAbort?.signal, deadlineAt);
+          await raceCallAbort(this.boot, callAbort?.signal, deadlineAt);
+          await this.waitForPendingDispatchHandoffs(callAbort?.signal, deadlineAt);
+          if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
+          throwIfCallAborted(callAbort?.signal, deadlineAt);
+        }
+        const result = await this.onCall?.(frame.method, frame.params, meta);
+        if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, result: result ?? null });
+      } catch (err) {
+        if (!this.stopped && this.ws === ws && ws?.readyState === WebSocket.OPEN) {
+          const isTimeout = (err instanceof Error && err.message === "gateway_call_timeout")
+            || (callAbort?.signal.reason instanceof Error && callAbort.signal.reason.message === "gateway_call_timeout");
+          this.send({ v: 1, type: "instance.result", id: frame.id, error: isTimeout ? "gateway_call_timeout" : "gateway_call_failed" });
+        }
+      } finally {
+        if (callTimer) clearTimeout(callTimer);
+        if (onWsClose) ws?.off("close", onWsClose);
+        await this.refreshStatus();
+      }
     }
   }
   private persist(update: () => void): Promise<void> {

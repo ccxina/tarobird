@@ -384,7 +384,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   sideSessions = gatewaySideSessions(surface, options.stateDir, options.botId, conversationId => channel.canSteerConversation!(conversationId), instanceAttachmentDownload(channel.transport), runtime.transcribeMedia ?? createDefaultTranscribeVoice(), channel);
   const schedules = gatewaySchedules(options, channel);
   const quotas = quotaEngine.success ? gatewayEngineQuota({ botId: options.botId, engine: quotaEngine.data, read: bridge.readAccountQuota?.bind(bridge), getAccountProofKey: () => channel.transport.quotaProofKey }) : undefined;
-  channel.onCall = async (method, raw): Promise<Json> => withChannelProfile("gateway", async () => {
+  channel.onCall = async (method, raw, meta): Promise<Json> => withChannelProfile("gateway", async () => {
     if (method.startsWith("history.")) return history(method, raw);
     if (method === "quota.get") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(await quotas(raw)); }
     if (method === "quota.accountProof") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(quotas.accountProof(raw)); }
@@ -407,8 +407,8 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     }
     if (method === "effort.get" || method === "effort.set") {
       if (method === "effort.get") z.object({}).strict().parse(raw);
-      else await channel.waitForPendingTurnStartups();
-      return z.json().parse(await effortSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "effort.set" ? raw : undefined));
+      else await channel.waitForPendingTurnStartups(meta);
+      return z.json().parse(await effortSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "effort.set" ? raw : undefined, method === "effort.set" ? meta : undefined));
     }
     if (method === "chrome.get" || method === "chrome.set") {
       if (method === "chrome.get") z.object({}).strict().parse(raw);
@@ -416,8 +416,8 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     }
     if (method === "model.get" || method === "model.set") {
       if (method === "model.get") z.object({}).strict().parse(raw);
-      else await channel.waitForPendingTurnStartups();
-      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined));
+      else await channel.waitForPendingTurnStartups(meta);
+      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined, method === "model.set" ? meta : undefined));
     }
     if (method === "steer" || method === "steer.status" || method === "input.control" || method === "botMessage.steer" || method === "botMessage.steer.status" || method === "botMessage.steer.reconcile") return z.json().parse(await steering(method, raw));
     if (method === "agentBus.stop") {

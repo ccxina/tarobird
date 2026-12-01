@@ -22,14 +22,27 @@ function snapshot(config: ConfigFile, engine: InstanceEngine, activeTurns: numbe
 }
 /** Same config/mutex as /model. Persist model and its compatible effort together;
  * leave sessions and active workers intact for the next native task boundary. */
-export async function modelSettings(stateDir: string, engine: InstanceEngine, activeTurns: number | (() => number), patch?: unknown) {
+export async function modelSettings(
+  stateDir: string,
+  engine: InstanceEngine,
+  activeTurns: number | (() => number),
+  patch?: unknown,
+  cancel?: { signal?: AbortSignal; deadlineAt?: number },
+) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
+  const assertNotCancelled = () => {
+    if (cancel?.signal?.aborted) throw (cancel.signal.reason instanceof Error ? cancel.signal.reason : new Error("gateway_call_timeout"));
+    if (cancel?.deadlineAt !== undefined && Date.now() >= cancel.deadlineAt) throw new Error("gateway_call_timeout");
+  };
   try {
+    assertNotCancelled();
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
     const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), choices = catalog.choices;
+    assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
+      assertNotCancelled();
       const config = await readConfig(file), before = snapshot(config, engine, activeCount(), choices);
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
@@ -58,6 +71,7 @@ export async function modelSettings(stateDir: string, engine: InstanceEngine, ac
       if (effort) config.effort = effort; else delete config.effort;
       // Shared revision nonce also invalidates an already-open effort picker.
       config._clientEffortRevision = randomUUID();
+      assertNotCancelled();
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });

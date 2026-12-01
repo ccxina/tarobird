@@ -1732,7 +1732,7 @@ export class HubServer {
     const id = newId("rpc");
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pendingRpc.delete(id); reject(new HubError("bot_timeout", 504)); }, timeoutMs); timer.unref();
-      this.pendingRpc.set(id, { resolve, reject, timer, ws: connection.ws }); this.send(connection.ws, { v: 1, type: "instance.call", id, method, params });
+      this.pendingRpc.set(id, { resolve, reject, timer, ws: connection.ws }); this.send(connection.ws, { v: 1, type: "instance.call", id, method, params, timeoutMs });
     });
   }
   private async replayAbandonedBusStops(connection: BotConnection): Promise<void> {
@@ -1875,7 +1875,9 @@ export class HubServer {
         if (frame.type === "instance.result") {
           const pending = this.pendingRpc.get(frame.id); if (!pending || pending.ws !== ws) return;
           clearTimeout(pending.timer); this.pendingRpc.delete(frame.id);
-          if (frame.error) pending.reject(new HubError("bot_request_failed", 502)); else pending.resolve(frame.result ?? null); return;
+          if (frame.error === "gateway_call_timeout") pending.reject(new HubError("bot_timeout", 504));
+          else if (frame.error) pending.reject(new HubError("bot_request_failed", 502));
+          else pending.resolve(frame.result ?? null); return;
         }
         if (frame.type === "instance.request") {
           if (frame.method === "queue.take") {

@@ -23,14 +23,27 @@ function snapshot(config: ConfigFile, runtimeEngine: InstanceEngine, activeTurns
 }
 /** Same Bot-level config and file mutex as /effort. Never touches session bindings
  * or live workers: each native adapter reads this at its next safe boundary. */
-export async function effortSettings(stateDir: string, engine: InstanceEngine, activeTurns: number | (() => number), patch?: unknown) {
+export async function effortSettings(
+  stateDir: string,
+  engine: InstanceEngine,
+  activeTurns: number | (() => number),
+  patch?: unknown,
+  cancel?: { signal?: AbortSignal; deadlineAt?: number },
+) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
+  const assertNotCancelled = () => {
+    if (cancel?.signal?.aborted) throw (cancel.signal.reason instanceof Error ? cancel.signal.reason : new Error("gateway_call_timeout"));
+    if (cancel?.deadlineAt !== undefined && Date.now() >= cancel.deadlineAt) throw new Error("gateway_call_timeout");
+  };
   try {
+    assertNotCancelled();
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
     const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), models = catalog.choices;
+    assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
+      assertNotCancelled();
       const config = await readConfig(file), before = snapshot(config, engine, activeCount(), models);
       if (engine === "deepseek") before.catalogStatus = catalog.status;
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("effort_conflict");
@@ -47,6 +60,7 @@ export async function effortSettings(stateDir: string, engine: InstanceEngine, a
       if (update.effort === before.effort) return before;
       if (update.effort) config.effort = update.effort; else delete config.effort;
       config._clientEffortRevision = randomUUID();
+      assertNotCancelled();
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
