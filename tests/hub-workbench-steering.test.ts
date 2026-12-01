@@ -266,12 +266,11 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
     expect(replay.error).toBeUndefined();
     expect(replay.result).toMatchObject({ status: 'applied', saved: true, revision: 3 });
 
-    // Target-less saved command replay: submit target-less patch on A -> start in-flight steer to B ->
-    // replay during in-flight returns saved receipt (not workbench_input_pending) -> accept B ->
-    // replay after B returns saved receipt (not request_id_conflict), while a changed payload still conflicts
-    // and a genuinely new target-less request routes to B.
+    // Target-less saved command replay + concurrent duplicate dedup: two simultaneous calls sharing the
+    // same requestId must share a single flight without dispatching twice or writing not_executed to meta.
     const targetlessReq = { requestId: 'patch-targetless-1', operation: 'whiteboard.patch', expectedRevision: 3, payload: { ops: [{ op: 'add', id: 'el2', type: 'text', text: 'B-targetless' }] } };
     const tlFirst = botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: targetlessReq });
+    const tlConcurrent = botRequest(worker, 'workbench.command', { conversationId, contextMessageId: turnMessageId, request: targetlessReq });
     const tlCmd = await desktop.peer.next('workbench.command', frame => frame.request?.requestId === 'patch-targetless-1');
     expect(tlCmd.target).toEqual(boardB.target);
     expect((await fetch(`${hub.url}/api/workbench/admit`, {
@@ -280,7 +279,9 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
       body: JSON.stringify({ dispatchId: tlCmd.dispatchId }),
     })).status).toBe(200);
     desktop.peer.send({ type: 'workbench.receipt', dispatchId: tlCmd.dispatchId, receipt: { requestId: 'patch-targetless-1', target: tlCmd.target, status: 'applied', saved: true, revision: 4 } });
-    expect((await tlFirst).result).toMatchObject({ status: 'applied', saved: true, revision: 4 });
+    const [tlRes1, tlRes2] = await Promise.all([tlFirst, tlConcurrent]);
+    expect(tlRes1.result).toMatchObject({ status: 'applied', saved: true, revision: 4 });
+    expect(tlRes2.result).toEqual(tlRes1.result);
 
     // Hold a steer back to board A in flight.
     const backSteer = steer({ requestId: 'steer-back-a', workbench: boardA });
@@ -314,6 +315,7 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
     try {
       let liveContext: unknown = { target: { deviceId: 'dev1', windowId: 'win1' }, openTarget: { deviceId: 'dev1', windowId: 'win1' } };
       let pending = false;
+      let timeoutRpc = false;
       const transport: any = {
         options: { stateDir: dir },
         capabilities: [WORKBENCH_CAPABILITY, STEERING_WORKBENCH_CAPABILITY],
@@ -324,6 +326,7 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
         requestLive: async (method: string) => {
           if (method === 'workbench.context') {
             if (pending) throw new Error('workbench_input_pending');
+            if (timeoutRpc) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
             return liveContext;
           }
           return null;
@@ -335,6 +338,7 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
       const boardB = { target: { deviceId: 'dev1', windowId: 'win1', tabId: 'board-b' }, kind: 'whiteboard', title: '白板 B', revision: 2 };
       let initialText = '';
       let pendingText = '';
+      let timeoutText = '';
       let updatedText = '';
       channel.on('message', async () => {
         const abortSignal = new AbortController().signal;
@@ -351,6 +355,10 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
         pending = false;
         liveContext = boardB;
         updatedText = (await tools.call({ name: 'app_capability', arguments: { topic: 'browser' }, sessionId: 's1', callId: 'c3', abortSignal })).text;
+        // Inject an RPC timeout after STEERING_WORKBENCH_CAPABILITY is negotiated: must fail closed
+        // as unavailable instead of falling back to the stale Turn-1 opener-only context.
+        timeoutRpc = true;
+        timeoutText = (await tools.call({ name: 'app_capability', arguments: { topic: 'browser' }, sessionId: 's1', callId: 'c4', abortSignal })).text;
       });
       await transport.onMessage(
         { id: 'msg1', conversationId: 'conv1', authorType: 'user', authorId: 'owner', blocks: [{ type: 'text', text: 'start' }], createdAt: Date.now(), status: 'complete' },
@@ -359,12 +367,15 @@ describe('open workbench context on explicit in-turn steering (#336)', () => {
         undefined,
         liveContext,
       );
-      await until(() => updatedText || undefined);
+      await until(() => timeoutText || undefined);
       expect(initialText).toContain('"openTarget":{"deviceId":"dev1","windowId":"win1"}');
       expect(initialText).not.toContain('board-b');
       expect(pendingText).toContain('"workbenchContextPending":true');
       expect(pendingText).toContain('"operationsAllowed":false');
       expect(updatedText).toContain('"tabId":"board-b"');
+      expect(timeoutText).toContain('"workbenchContextOmitted":"unavailable"');
+      expect(timeoutText).toContain('"operationsAllowed":false');
+      expect(timeoutText).not.toContain('"openTarget"');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

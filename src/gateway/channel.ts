@@ -209,8 +209,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         const live = await this.transport.requestLive("workbench.context", { conversationId: turn.conversationId, contextMessageId: turn.messageId }, AbortSignal.timeout(5_000));
         return live == null ? undefined : workbenchContextSchema.parse(live);
       } catch (error) {
-        if (error instanceof Error && (error.message === "workbench_input_pending" || error.message === "workbench_context_unavailable")) throw error;
-        return turn.workbench;
+        if (error instanceof Error && error.message === "workbench_input_pending") throw error;
+        throw new Error("workbench_context_unavailable");
       }
     }
     return turn.workbench;
