@@ -1,0 +1,353 @@
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, writeFile as realWriteFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const fsHooks = vi.hoisted(() => ({
+  onTmpWriteAfter: undefined as undefined | ((tmpPath: string) => Promise<void>),
+  onSyncAfter: undefined as undefined | (() => Promise<void>),
+  onRenameBefore: undefined as undefined | ((from: string, to: string) => Promise<void>),
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
+      const res = await actual.writeFile(...args);
+      const target = String(args[0]);
+      if (path.basename(target).startsWith("config.json.") && target.endsWith(".tmp") && fsHooks.onTmpWriteAfter) {
+        const hook = fsHooks.onTmpWriteAfter;
+        fsHooks.onTmpWriteAfter = undefined;
+        await hook(target);
+      }
+      return res;
+    },
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const target = String(args[0]);
+      if (path.basename(target).startsWith("config.json.") && target.endsWith(".tmp") && fsHooks.onSyncAfter) {
+        const origSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await origSync();
+          if (fsHooks.onSyncAfter) {
+            const hook = fsHooks.onSyncAfter;
+            fsHooks.onSyncAfter = undefined;
+            await hook();
+          }
+        };
+      }
+      return handle;
+    },
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      const from = String(args[0]);
+      const to = String(args[1]);
+      if (path.basename(from).startsWith("config.json.") && from.endsWith(".tmp") && path.basename(to) === "config.json" && fsHooks.onRenameBefore) {
+        const hook = fsHooks.onRenameBefore;
+        fsHooks.onRenameBefore = undefined;
+        await hook(from, to);
+      }
+      return actual.rename(...args);
+    },
+  };
+});
+
+import { deviceProof, hashSecret } from "../src/hub/auth.js";
+import { HubServer } from "../src/hub/server.js";
+import { attachGateway } from "../src/gateway/service.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { modelSettings } from "../src/runtime/model-settings.js";
+import { effortSettings } from "../src/runtime/effort-settings.js";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  fsHooks.onTmpWriteAfter = undefined;
+  fsHooks.onSyncAfter = undefined;
+  fsHooks.onRenameBefore = undefined;
+  while (cleanups.length) {
+    await cleanups.pop()!().catch(() => undefined);
+  }
+});
+
+describe("settings pre-rename abort checks and irrevocable commit reconciliation (#343 R11)", () => {
+  it("aborts before rename when signal aborts during temp writeFile or handle.sync() and cleans up temp file", async () => {
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    const root = await mkdtemp(path.join(os.tmpdir(), "settings-abort-r11-"));
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const configPath = path.join(root, "config.json");
+    await realWriteFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    // 1. modelSettings aborted after temp writeFile completes, before sync/rename -> MUST reject and keep Sol!
+    const beforeModel = await modelSettings(root, "codex", 0);
+    if (!beforeModel.ok) throw new Error(beforeModel.error);
+    const modelAbort = new AbortController();
+    let enteredModelTmp!: () => void;
+    const modelTmpEntered = new Promise<void>((r) => { enteredModelTmp = r; });
+    let releaseModelTmp!: () => void;
+    const modelTmpGate = new Promise<void>((r) => { releaseModelTmp = r; });
+    fsHooks.onTmpWriteAfter = async () => {
+      enteredModelTmp();
+      await modelTmpGate;
+    };
+
+    const modelPromise = modelSettings(
+      root,
+      "codex",
+      0,
+      { revision: beforeModel.settings.revision, model: "gpt-6-astra" },
+      { signal: modelAbort.signal },
+    );
+    await modelTmpEntered;
+    modelAbort.abort(new Error("gateway_call_timeout"));
+    releaseModelTmp();
+    await expect(modelPromise).rejects.toThrow("gateway_call_timeout");
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+    expect((await readdir(root)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+
+    // 2. effortSettings aborted after handle.sync() completes, immediately before rename -> MUST reject and keep medium!
+    const beforeEffort = await effortSettings(root, "codex", 0);
+    if (!beforeEffort.ok) throw new Error(beforeEffort.error);
+    const effortAbort = new AbortController();
+    let enteredEffortSync!: () => void;
+    const effortSyncEntered = new Promise<void>((r) => { enteredEffortSync = r; });
+    let releaseEffortSync!: () => void;
+    const effortSyncGate = new Promise<void>((r) => { releaseEffortSync = r; });
+    fsHooks.onSyncAfter = async () => {
+      enteredEffortSync();
+      await effortSyncGate;
+    };
+
+    const effortPromise = effortSettings(
+      root,
+      "codex",
+      0,
+      { revision: beforeEffort.settings.revision, effort: "high" },
+      { signal: effortAbort.signal },
+    );
+    await effortSyncEntered;
+    effortAbort.abort(new Error("gateway_disconnected"));
+    releaseEffortSync();
+    await expect(effortPromise).rejects.toThrow("gateway_disconnected");
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+    expect((await readdir(root)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("prevents post-504/post-503 rename over real Hub+Gateway WS and reconciles irrevocable rename on reconnect (#343 R11)", async () => {
+    const prevDiscovery = process.env.TAROBOT_MODEL_DISCOVERY;
+    process.env.TAROBOT_MODEL_DISCOVERY = "0";
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-settings-r11-"));
+    const botDir = path.join(root, "bot-r11");
+    await mkdtemp(path.join(os.tmpdir(), "hub-settings-r11-noop-")).then((d) => rm(d, { recursive: true, force: true }));
+    await (await import("node:fs/promises")).mkdir(botDir, { recursive: true });
+    const configPath = path.join(botDir, "config.json");
+    await realWriteFile(configPath, JSON.stringify({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: root });
+    const secret = randomBytes(16).toString("hex");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["bot_r11", "Bot R11", hashSecret(secret)],
+    );
+    const gw = await attachGateway({
+      stateDir: botDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "bot_r11",
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: { handleAuthorizedMessage: async () => ({ text: "ok" }) },
+    });
+
+    // Pair an owner device token via local controller path
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const keys = generateKeyPairSync("ed25519");
+    const pub = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+    await hub.enrollLocalController({ deviceId: "owner_r11", name: "Owner R11", platform: "macos", publicKey: pub });
+    const { WebSocket } = await import("ws");
+    const ws = new WebSocket(hub.url.replace("http", "ws") + "/ws");
+    const token = await new Promise<string>((resolve, reject) => {
+      const nonce = randomBytes(32).toString("base64url");
+      ws.once("open", () => ws.send(JSON.stringify({ v: 1, type: "hello", deviceId: "owner_r11", nonce, protocolVersions: [1], capabilities: [], cursors: {} })));
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(String(raw)) as { type: string; nonce?: string; sessionToken?: string };
+        if (frame.type === "challenge" && frame.nonce) {
+          ws.send(JSON.stringify({ v: 1, type: "auth", signature: sign(null, deviceProof("owner_r11", frame.nonce, nonce), keys.privateKey).toString("base64") }));
+        } else if (frame.type === "ready" && frame.sessionToken) {
+          resolve(frame.sessionToken);
+        }
+      });
+      ws.once("close", (code, reason) => reject(new Error(`ws_closed:${code}:${reason.toString()}`)));
+      ws.once("error", reject);
+    });
+
+    cleanups.push(async () => {
+      if (prevDiscovery === undefined) delete process.env.TAROBOT_MODEL_DISCOVERY;
+      else process.env.TAROBOT_MODEL_DISCOVERY = prevDiscovery;
+      ws.terminate();
+      await gw.disconnect().catch(() => undefined);
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convA = await hub.store.createConversation("owner", ["bot_r11"], "Conv A", "r11-a");
+    const convB = await hub.store.createConversation("owner", ["bot_r11"], "Conv B", "r11-b");
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    await vi.waitFor(() => {
+      expect((hub as any).bots.get("bot_r11")?.ready).toBe(true);
+    }, { timeout: 5_000 });
+
+    // Set convB override to gpt-6-luna + low
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "bot_r11", effort: "low", scope: "conversation" })).status).toBe(200);
+
+    // --- Case 1: Model global save pauses after temp writeFile past RPC deadline -> HTTP 504 -> release -> MUST NOT rename to Astra! ---
+    const origCallBot = (hub as any).callBot.bind(hub);
+    let shortenProbe = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        shortenProbe = true;
+        return origCallBot(id, method, params, 400);
+      }
+      if (id === "bot_r11" && method === "model.get" && shortenProbe) {
+        shortenProbe = false;
+        return origCallBot(id, method, params, 400);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+
+    let enteredModelWrite!: () => void;
+    const modelWriteEntered = new Promise<void>((r) => { enteredModelWrite = r; });
+    let releaseModelWrite!: () => void;
+    const modelWriteGate = new Promise<void>((r) => { releaseModelWrite = r; });
+    fsHooks.onTmpWriteAfter = async () => {
+      enteredModelWrite();
+      await modelWriteGate;
+    };
+
+    const timedOutModelReq = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-astra", scope: "global" });
+    await modelWriteEntered;
+    // Wait for Hub 504 before releasing temp writeFile!
+    const model504 = await timedOutModelReq;
+    expect(model504.status).toBe(504);
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+
+    releaseModelWrite();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+    expect((await hub.store.conversation("owner", convB.id)).modelOverrides).toEqual({ bot_r11: "gpt-6-luna" });
+    // Marker from unreachable probe during aborted write MUST be retired by refreshStatus ping reporting Sol!
+    await vi.waitFor(async () => {
+      const m = await hub.store.db.get("SELECT value FROM meta WHERE key=?", ["pending-global-clear:bot_r11:model"]);
+      expect(m).toBeUndefined();
+    }, { timeout: 3_000 });
+    (hub as any).callBot = origCallBot;
+
+    // --- Case 2: Effort global save pauses after temp writeFile, Gateway WS drops -> HTTP 503 -> release -> MUST NOT rename to high! ---
+    let enteredEffortWrite!: () => void;
+    const effortWriteEntered = new Promise<void>((r) => { enteredEffortWrite = r; });
+    let releaseEffortWrite!: () => void;
+    const effortWriteGate = new Promise<void>((r) => { releaseEffortWrite = r; });
+    fsHooks.onTmpWriteAfter = async () => {
+      enteredEffortWrite();
+      await effortWriteGate;
+    };
+
+    const disconnectedEffortReq = api(`/api/conversations/${convA.id}/effort`, "PUT", { botId: "bot_r11", effort: "high", scope: "global" });
+    await effortWriteEntered;
+    // Drop Gateway WS while temp file write is paused before sync/rename!
+    (hub as any).bots.get("bot_r11").ws.close(4009, "simulated_disconnect_r11");
+    const effort503 = await disconnectedEffortReq;
+    expect(effort503.status).toBe(503);
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+
+    releaseEffortWrite();
+    await vi.waitFor(() => {
+      expect((hub as any).bots.get("bot_r11")?.ready).toBe(true);
+    }, { timeout: 5_000 });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(JSON.parse(await readFile(configPath, "utf8")).effort).toBe("medium");
+    expect((await hub.store.conversation("owner", convB.id)).effortOverrides).toEqual({ bot_r11: "low" });
+
+    // --- Case 3: Irrevocable rename phase hit by WS disconnect -> Hub returns 503 + writes durable marker,
+    //             rename finishes on disk -> reconnect reports Astra -> Hub reconciles & clears convB Luna override! ---
+    let enteredRename!: () => void;
+    const renameEntered = new Promise<void>((r) => { enteredRename = r; });
+    let releaseRename!: () => void;
+    const renameGate = new Promise<void>((r) => { releaseRename = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename();
+      await renameGate;
+    };
+
+    const irrevocableReq = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-astra", scope: "global" });
+    await renameEntered;
+    // Drop WS AFTER Gateway already crossed into the irrevocable rename phase!
+    (hub as any).bots.get("bot_r11").ws.close(4009, "simulated_disconnect_during_rename");
+    const irrevocable503 = await irrevocableReq;
+    expect(irrevocable503.status).toBe(503);
+
+    // Release rename so Astra commits atomically on disk; reconnect MUST read post-rename Astra and clear Luna!
+    releaseRename();
+    await vi.waitFor(async () => {
+      expect((hub as any).bots.get("bot_r11")?.ready).toBe(true);
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6-astra");
+      const bConv = await hub.store.conversation("owner", convB.id);
+      expect(bConv.modelOverrides).toBeUndefined();
+    }, { timeout: 8_000 });
+
+    // --- Case 4: Irrevocable rename hit by 504 timeout (NOT disconnect) -> Hub writes durable marker,
+    //             rename finishes on disk -> Gateway refreshStatus ping reconciles & clears convB override! ---
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6-luna", scope: "conversation" })).status).toBe(200);
+    let shortenProbe4 = false;
+    (hub as any).callBot = (id: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (id === "bot_r11" && method === "model.set") {
+        shortenProbe4 = true;
+        return origCallBot(id, method, params, 400);
+      }
+      if (id === "bot_r11" && method === "model.get" && shortenProbe4) {
+        shortenProbe4 = false;
+        return origCallBot(id, method, params, 400);
+      }
+      return origCallBot(id, method, params, timeoutMs);
+    };
+    let enteredRename4!: () => void;
+    const rename4Entered = new Promise<void>((r) => { enteredRename4 = r; });
+    let releaseRename4!: () => void;
+    const rename4Gate = new Promise<void>((r) => { releaseRename4 = r; });
+    fsHooks.onRenameBefore = async () => {
+      enteredRename4();
+      await rename4Gate;
+    };
+
+    const irrevocable504Req = api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "bot_r11", model: "gpt-6.1-sol", scope: "global" });
+    await rename4Entered;
+    const irrevocable504 = await irrevocable504Req;
+    expect(irrevocable504.status).toBe(504);
+
+    releaseRename4();
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(configPath, "utf8")).model).toBe("gpt-6.1-sol");
+      const bConv = await hub.store.conversation("owner", convB.id);
+      expect(bConv.modelOverrides).toBeUndefined();
+    }, { timeout: 8_000 });
+    (hub as any).callBot = origCallBot;
+  }, 25_000);
+});

@@ -28,7 +28,7 @@ export async function effortSettings(
   engine: InstanceEngine,
   activeTurns: number | (() => number),
   patch?: unknown,
-  cancel?: { signal?: AbortSignal; deadlineAt?: number },
+  cancel?: { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
 ) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   const assertNotCancelled = () => {
@@ -64,11 +64,24 @@ export async function effortSettings(
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-        const handle = await open(temporary, "r+"); try { await handle.sync(); } finally { await handle.close(); }
-        await rename(temporary, file);
+        assertNotCancelled();
+        const handle = await open(temporary, "r+");
+        try {
+          assertNotCancelled();
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        assertNotCancelled();
+        const endCommit = cancel?.onCommitStart?.();
+        try {
+          await rename(temporary, file);
+        } finally {
+          endCommit?.();
+        }
       } finally { await unlink(temporary).catch(() => undefined); }
       return { ...snapshot(await readConfig(file), engine, activeCount(), models), ...(engine === "deepseek" ? { catalogStatus: catalog.status } : {}) };
-    });
+    }, cancel?.signal ? { signal: cancel.signal } : undefined);
     return { ok: true as const, settings };
   } catch (error) {
     const code = effortErrorSchema.safeParse(error instanceof Error ? error.message : "");

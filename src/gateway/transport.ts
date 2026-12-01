@@ -45,6 +45,7 @@ const inboundSchema = z.discriminatedUnion("type", [
 export interface GatewayCallMeta {
   signal?: AbortSignal;
   deadlineAt?: number;
+  onCommitStart?: () => () => void;
 }
 function throwIfCallAborted(signal?: AbortSignal, deadlineAt?: number): void {
   if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error("gateway_call_timeout"));
@@ -103,6 +104,7 @@ export class GatewayTransport {
   private pending = new Map<string, { resolve: (result: Json) => void; reject: (error: Error) => void }>();
   private readonly transient = new Set<string>();
   private readonly pendingDispatchHandoffs = new Set<Promise<void>>();
+  private readonly pendingSettingsCommits = new Set<Promise<void>>();
   private readonly pullResultHandoffs = new Map<string, () => void>();
   private receiving = 0;
   private deliveryRecoveryAttempt = 0;
@@ -191,6 +193,7 @@ export class GatewayTransport {
     try {
       const file = path.join(this.options.stateDir, "config.json");
       const reading = (async () => {
+        while (this.pendingSettingsCommits.size > 0) await Promise.all([...this.pendingSettingsCommits]);
         if ((await stat(file)).size > 256 * 1024) return;
         const config = z.object({ engine: z.string().max(64).optional(), model: z.string().max(512).optional(), effort: z.string().max(32).optional(), workspacePath: z.string().max(4096).optional() }).refine(value => value.engine === "pi" || value.engine === "omp" || value.engine === "deepseek" || !value.model || value.model.length <= 128).parse(JSON.parse(await readFile(file, { encoding: "utf8", signal: controller.signal })));
         const rawWorkspace = config.workspacePath?.trim();
@@ -314,7 +317,17 @@ export class GatewayTransport {
         onWsClose = () => { callAbort?.abort(new Error("gateway_disconnected")); };
         ws?.once("close", onWsClose);
       }
-      const meta: GatewayCallMeta | undefined = callAbort ? { signal: callAbort.signal, deadlineAt } : undefined;
+      let commitStarted = false;
+      const onCommitStart = isSettingsMutation
+        ? () => {
+            commitStarted = true;
+            let done!: () => void;
+            const commit = new Promise<void>((resolve) => { done = resolve; });
+            this.pendingSettingsCommits.add(commit);
+            return () => { if (this.pendingSettingsCommits.delete(commit)) done(); };
+          }
+        : undefined;
+      const meta: GatewayCallMeta | undefined = callAbort ? { signal: callAbort.signal, deadlineAt, onCommitStart } : undefined;
       try {
         if (isSettingsMutation) {
           await raceCallAbort(this.replay, callAbort?.signal, deadlineAt);
@@ -327,9 +340,9 @@ export class GatewayTransport {
         if (!this.stopped && this.ws === ws) this.send({ v: 1, type: "instance.result", id: frame.id, result: result ?? null });
       } catch (err) {
         if (!this.stopped && this.ws === ws && ws?.readyState === WebSocket.OPEN) {
-          const isTimeout = (err instanceof Error && err.message === "gateway_call_timeout")
-            || (callAbort?.signal.reason instanceof Error && callAbort.signal.reason.message === "gateway_call_timeout");
-          this.send({ v: 1, type: "instance.result", id: frame.id, error: isTimeout ? "gateway_call_timeout" : "gateway_call_failed" });
+          // Only report confirmed pre-commit timeout when the irrevocable rename never began (#343).
+          const isPreCommitTimeout = !commitStarted && err instanceof Error && err.message === "gateway_call_timeout";
+          this.send({ v: 1, type: "instance.result", id: frame.id, error: isPreCommitTimeout ? "gateway_call_timeout" : "gateway_call_failed" });
         }
       } finally {
         if (callTimer) clearTimeout(callTimer);

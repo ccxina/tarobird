@@ -249,6 +249,7 @@ export class HubServer {
   private closed = false;
   private closing?: Promise<void>;
   private readonly httpTasks = new Set<Promise<unknown>>();
+  private readonly confirmedGatewayTimeouts = new WeakSet<Error>();
   private readonly connections = new Set<Socket>();
   private botManager?: BotManager;
   private hostDrainControl: Promise<void> = Promise.resolve();
@@ -1875,8 +1876,11 @@ export class HubServer {
         if (frame.type === "instance.result") {
           const pending = this.pendingRpc.get(frame.id); if (!pending || pending.ws !== ws) return;
           clearTimeout(pending.timer); this.pendingRpc.delete(frame.id);
-          if (frame.error === "gateway_call_timeout") pending.reject(new HubError("bot_timeout", 504));
-          else if (frame.error) pending.reject(new HubError("bot_request_failed", 502));
+          if (frame.error === "gateway_call_timeout") {
+            const err = new HubError("bot_timeout", 504);
+            this.confirmedGatewayTimeouts.add(err);
+            pending.reject(err);
+          } else if (frame.error) pending.reject(new HubError("bot_request_failed", 502));
           else pending.resolve(frame.result ?? null); return;
         }
         if (frame.type === "instance.request") {
@@ -3485,7 +3489,7 @@ export class HubServer {
               if (!rawSet.ok) throw new HubError(rawSet.error, 409);
               setRes = rawSet;
             } catch (err) {
-              if (err instanceof HubError && err.status >= 400 && err.status < 500) throw err;
+              if (err instanceof HubError && (err.status >= 400 && err.status < 500 || this.confirmedGatewayTimeouts.has(err))) throw err;
               // Lost/unknown Gateway ack: probe live Gateway state once to distinguish
               // committed vs uncommitted before deciding whether to finalize SQLite.
               const probe = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
@@ -3647,7 +3651,7 @@ export class HubServer {
               if (!rawSet.ok) throw new HubError(rawSet.error, 409);
               setRes = rawSet;
             } catch (err) {
-              if (err instanceof HubError && err.status >= 400 && err.status < 500) throw err;
+              if (err instanceof HubError && (err.status >= 400 && err.status < 500 || this.confirmedGatewayTimeouts.has(err))) throw err;
               const probe = await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
                 .then((raw) => effortResultSchema.parse(raw))
                 .catch(() => undefined);
