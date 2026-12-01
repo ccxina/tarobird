@@ -115,6 +115,26 @@ function FeaturedArtBanner({ icon }: { icon: PluginIcon }) {
   );
 }
 
+const CARD_CAPABILITY_PRIORITY: readonly PluginCapability[] = [
+  "workbench.canvas",
+  "canvas.agent",
+  "clipboard.write",
+  "files.export",
+  "network.domains",
+  "storage.device",
+  "credentials.device",
+  "chat.draft",
+  "theme.read",
+];
+
+function orderedCardCapabilities(capabilities: readonly PluginCapability[]): PluginCapability[] {
+  return [...capabilities].sort((a, b) => {
+    const ia = CARD_CAPABILITY_PRIORITY.indexOf(a);
+    const ib = CARD_CAPABILITY_PRIORITY.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+}
+
 function capabilityLabel(cap: PluginCapability): string {
   switch (cap) {
     case "theme.read": return t("读取界面主题");
@@ -313,11 +333,13 @@ export function PluginsView({
   };
 
   const discoverEntries = useMemo(() => allEntries.filter(matchesFilters), [allEntries, activeCategory, needle]);
-  const featuredEntries = useMemo(
-    () => (tab === "discover" && !needle && activeCategory === "all"
-      ? discoverEntries.filter((entry) => entry.manifest.official)
-      : []),
-    [tab, needle, activeCategory, discoverEntries],
+  const officialDiscoverEntries = useMemo(
+    () => discoverEntries.filter((entry) => (entry.installed ? entry.installed.sourceKind === "official" : entry.manifest.official)),
+    [discoverEntries],
+  );
+  const thirdPartyDiscoverEntries = useMemo(
+    () => discoverEntries.filter((entry) => !(entry.installed ? entry.installed.sourceKind === "official" : entry.manifest.official)),
+    [discoverEntries],
   );
   const installedEntries = useMemo(
     () => installedList
@@ -560,6 +582,31 @@ export function PluginsView({
     const cat = pluginMarketplaceCategory(manifest);
     const updateEntry = installed && activeRegistry ? activeRegistry.hasUpdate(manifest.id) : undefined;
 
+    const orderedCaps = orderedCardCapabilities(manifest.capabilities);
+    const visibleCaps = orderedCaps.slice(0, 4);
+    const hiddenCaps = orderedCaps.slice(4);
+    const renderCapabilitiesList = () => (
+      <div className="plugin-card-capabilities" aria-label={t("所需能力")}>
+        {visibleCaps.length > 0 ? (
+          <>
+            {visibleCaps.map((cap) => (
+              <span key={cap} className="plugin-capability-chip">{capabilityLabel(cap)}</span>
+            ))}
+            {hiddenCaps.length > 0 && (
+              <span
+                className="plugin-capability-chip"
+                title={hiddenCaps.map(capabilityLabel).join(" · ")}
+              >
+                +{hiddenCaps.length}
+              </span>
+            )}
+          </>
+        ) : (
+          <span className="plugin-capability-chip">{t("仅基础隔离运行")}</span>
+        )}
+      </div>
+    );
+
     if (variant === "featured") {
       return (
         <article
@@ -596,13 +643,14 @@ export function PluginsView({
                     <BadgeCheck className="plugin-verified-mark" size={15} aria-label={t("官方插件")}/>
                   )}
                 </div>
-                <p className="plugin-card-byline">{publisher} · v{manifest.version}</p>
+                <p className="plugin-card-byline">{publisher} · v{manifest.version} · {formatPluginSize(manifest.artifact.sizeBytes)}</p>
               </div>
               <div className="plugin-card-action-slot">
                 {renderPrimaryAction(entry, true)}
               </div>
             </div>
             <p className="plugin-card-desc">{description}</p>
+            {renderCapabilitiesList()}
             {manifest.attribution && (
               <p className="plugin-card-attribution">
                 {t("原作者：{0} · {1}", manifest.attribution.author, manifest.attribution.license)}
@@ -642,11 +690,12 @@ export function PluginsView({
                 <span className="plugin-badge is-third">{t("第三方")}</span>
               )}
             </div>
-            <p className="plugin-card-byline">{publisher} · v{manifest.version}</p>
+            <p className="plugin-card-byline">{publisher} · v{manifest.version} · {formatPluginSize(manifest.artifact.sizeBytes)}</p>
           </div>
         </div>
 
         <p className="plugin-card-desc">{description}</p>
+        {renderCapabilitiesList()}
         {manifest.attribution && (
           <p className="plugin-card-attribution">
             {t("原作者：{0} · {1}", manifest.attribution.author, manifest.attribution.license)}
@@ -1068,102 +1117,137 @@ export function PluginsView({
 
       {tab === "discover" && (
         <>
-          {featuredEntries.length > 0 && (
-            <section className="plugins-section" aria-label={t("精选推荐")}>
-              <header className="plugins-section-head">
-                <div>
-                  <h4>{t("精选推荐")}</h4>
-                  <span className="muted">{t("内置目录校验 · 隔离沙箱运行")}</span>
-                </div>
-              </header>
-              <div className="plugins-featured-grid">
-                {featuredEntries.map((entry) => renderCard(entry, "featured"))}
-              </div>
-            </section>
-          )}
-
-          {(activeCategory === "community") && (
-            <section className="plugins-section" aria-label={t("第三方安全策略")}>
-              <header className="plugins-section-head">
-                <div>
-                  <h4>{t("第三方插件")}</h4>
-                  <span className="muted">{t("社区维护的扩展，默认关闭")}</span>
-                </div>
-                <label className="plugins-switch-label">
-                  <input
-                    type="checkbox"
-                    checked={state.allowThirdParty}
-                    onChange={(e) => {
-                      if (e.target.checked) setConfirmThirdParty(true);
-                      else {
-                        setConfirmThirdParty(false);
-                        activeRegistry?.setAllowThirdParty(false);
-                      }
-                    }}
-                  />
-                  <span>{t("允许第三方插件")}</span>
-                </label>
-              </header>
-              {confirmThirdParty && !state.allowThirdParty && renderThirdPartyConfirmCard()}
-              {!state.allowThirdParty && !confirmThirdParty && renderThirdPartyOffBanner()}
-            </section>
-          )}
-
-          <section className="plugins-section" aria-label={t("全部插件")}>
-            <header className="plugins-section-head">
-              <div>
-                <h4>{activeCategory === "all" ? t("全部扩展") : categoryLabel(activeCategory)}</h4>
-                <span className="muted">{t("点击插件卡片查看权限、扩展位置与校验摘要")}</span>
-              </div>
-              {activeCategory === "all" && (
-                <label className="plugins-switch-label">
-                  <input
-                    type="checkbox"
-                    checked={state.allowThirdParty}
-                    onChange={(e) => {
-                      if (e.target.checked) setConfirmThirdParty(true);
-                      else {
-                        setConfirmThirdParty(false);
-                        activeRegistry?.setAllowThirdParty(false);
-                      }
-                    }}
-                  />
-                  <span>{t("允许第三方插件")}</span>
-                </label>
-              )}
-            </header>
-            {discoverEntries.length > 0 ? (
-              <div className="plugins-grid">
-                {discoverEntries.map((entry) => renderCard(entry, "grid"))}
-              </div>
-            ) : (
-              <div className="plugins-empty-card">
-                <p>
-                  {activeCategory === "community" && !needle
-                    ? t("当前目录暂无已上架的第三方插件。开启开关后可安装受信任的第三方目录插件，或在桌面端「开发者」标签中加载本地插件并审查权限。")
-                    : t("没有找到匹配的插件。")}
-                </p>
-                {(needle || activeCategory !== "all") && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => {
-                      setQuery("");
-                      setCategory("all");
-                    }}
-                  >
-                    {t("清除筛选")}
-                  </button>
+          {activeCategory === "all" ? (
+            <>
+              <section className="plugins-section" data-plugin-section="official" aria-label={t("官方插件")}>
+                <header className="plugins-section-head">
+                  <div>
+                    <h4>{t("官方插件")}</h4>
+                    <span className="muted">{t("内置目录校验 · 隔离沙箱运行")}</span>
+                  </div>
+                </header>
+                {officialDiscoverEntries.length > 0 ? (
+                  <div className={!needle ? "plugins-featured-grid" : "plugins-grid"}>
+                    {officialDiscoverEntries.map((entry) => renderCard(entry, !needle ? "featured" : "grid"))}
+                  </div>
+                ) : (
+                  <div className="plugins-empty-card">
+                    <p>{t("没有找到匹配的插件。")}</p>
+                    {needle && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => {
+                          setQuery("");
+                          setCategory("all");
+                        }}
+                      >
+                        {t("清除筛选")}
+                      </button>
+                    )}
+                  </div>
                 )}
-              </div>
-            )}
-          </section>
+              </section>
 
-          {activeCategory === "all" && (
-            <section className="plugins-section" aria-label={t("第三方安全策略")}>
-              {confirmThirdParty && !state.allowThirdParty && renderThirdPartyConfirmCard()}
-              {!state.allowThirdParty && !confirmThirdParty && renderThirdPartyOffBanner()}
-            </section>
+              <section className="plugins-section" data-plugin-section="third-party" aria-label={t("第三方插件")}>
+                <header className="plugins-section-head">
+                  <div>
+                    <h4>{t("第三方插件")}</h4>
+                    <span className="muted">{t("社区维护的扩展，默认关闭")}</span>
+                  </div>
+                  <label className="plugins-switch-label">
+                    <input
+                      type="checkbox"
+                      checked={state.allowThirdParty}
+                      onChange={(e) => {
+                        if (e.target.checked) setConfirmThirdParty(true);
+                        else {
+                          setConfirmThirdParty(false);
+                          activeRegistry?.setAllowThirdParty(false);
+                        }
+                      }}
+                    />
+                    <span>{t("允许第三方插件")}</span>
+                  </label>
+                </header>
+                {confirmThirdParty && !state.allowThirdParty && renderThirdPartyConfirmCard()}
+                {!state.allowThirdParty && !confirmThirdParty && renderThirdPartyOffBanner()}
+                {thirdPartyDiscoverEntries.length > 0 ? (
+                  <div className="plugins-grid">
+                    {thirdPartyDiscoverEntries.map((entry) => renderCard(entry, "grid"))}
+                  </div>
+                ) : state.allowThirdParty ? (
+                  <div className="plugins-empty-card">
+                    <p>
+                      {!needle
+                        ? t("当前目录暂无已上架的第三方插件。开启开关后可安装受信任的第三方目录插件，或在桌面端「开发者」标签中加载本地插件并审查权限。")
+                        : t("没有找到匹配的插件。")}
+                    </p>
+                  </div>
+                ) : null}
+              </section>
+            </>
+          ) : (
+            <>
+              {activeCategory === "community" && (
+                <section className="plugins-section" aria-label={t("第三方安全策略")}>
+                  <header className="plugins-section-head">
+                    <div>
+                      <h4>{t("第三方插件")}</h4>
+                      <span className="muted">{t("社区维护的扩展，默认关闭")}</span>
+                    </div>
+                    <label className="plugins-switch-label">
+                      <input
+                        type="checkbox"
+                        checked={state.allowThirdParty}
+                        onChange={(e) => {
+                          if (e.target.checked) setConfirmThirdParty(true);
+                          else {
+                            setConfirmThirdParty(false);
+                            activeRegistry?.setAllowThirdParty(false);
+                          }
+                        }}
+                      />
+                      <span>{t("允许第三方插件")}</span>
+                    </label>
+                  </header>
+                  {confirmThirdParty && !state.allowThirdParty && renderThirdPartyConfirmCard()}
+                  {!state.allowThirdParty && !confirmThirdParty && renderThirdPartyOffBanner()}
+                </section>
+              )}
+
+              <section className="plugins-section" aria-label={t("全部插件")}>
+                <header className="plugins-section-head">
+                  <div>
+                    <h4>{categoryLabel(activeCategory)}</h4>
+                    <span className="muted">{t("点击插件卡片查看权限、扩展位置与校验摘要")}</span>
+                  </div>
+                </header>
+                {discoverEntries.length > 0 ? (
+                  <div className="plugins-grid">
+                    {discoverEntries.map((entry) => renderCard(entry, "grid"))}
+                  </div>
+                ) : (
+                  <div className="plugins-empty-card">
+                    <p>
+                      {activeCategory === "community" && !needle
+                        ? t("当前目录暂无已上架的第三方插件。开启开关后可安装受信任的第三方目录插件，或在桌面端「开发者」标签中加载本地插件并审查权限。")
+                        : t("没有找到匹配的插件。")}
+                    </p>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        setQuery("");
+                        setCategory("all");
+                      }}
+                    >
+                      {t("清除筛选")}
+                    </button>
+                  </div>
+                )}
+              </section>
+            </>
           )}
         </>
       )}

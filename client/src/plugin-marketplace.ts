@@ -30,7 +30,8 @@ export function matchesPluginMarketplaceQuery(manifest: PluginManifest, query: s
     manifest.description,
     manifest.descriptionZh ?? "",
     manifest.source.repository,
-    manifest.official ? "tarobird official" : "community",
+    manifest.official ? "tarobird official 官方" : "community third-party 第三方",
+    ...manifest.capabilities,
   ].some((value) => value.toLowerCase().includes(needle));
 }
 

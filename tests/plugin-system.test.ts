@@ -693,8 +693,12 @@ describe("Plugin Marketplace categorization, filtering and local folder selectio
 
     expect(matchesPluginMarketplaceQuery(canvas, "无限画布")).toBe(true);
     expect(matchesPluginMarketplaceQuery(canvas, "tarobird")).toBe(true);
+    expect(matchesPluginMarketplaceQuery(canvas, "官方")).toBe(true);
+    expect(matchesPluginMarketplaceQuery(canvas, "workbench.canvas")).toBe(true);
     expect(matchesPluginMarketplaceQuery(canvas, "test community")).toBe(false);
     expect(matchesPluginMarketplaceQuery(community, "测试社区组件")).toBe(true);
+    expect(matchesPluginMarketplaceQuery(community, "第三方")).toBe(true);
+    expect(matchesPluginMarketplaceQuery(community, "theme.read")).toBe(true);
   });
 
   it("selects top-level manifest.json and exact relative entry HTML when loading a local folder", () => {
