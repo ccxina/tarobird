@@ -110,32 +110,53 @@ CLI host.
 
 ### Recovering existing Windows 1.6.0 installations (`TB-NOTICE-CLEAR`, #345)
 
-Released Windows 1.6.0's uninstaller treats any failure of
-`tarocub-client.exe --clear-notification-history` (including Windows returning
-`ERROR_NOT_FOUND` when no notification profile was registered, or an unavailable
-notification platform) as a blocking `TB-NOTICE-CLEAR` abort with only Retry and
-Cancel. Its already-shipped `uninstall.exe` cannot be changed retrospectively,
-and earlier installers did not pass `/UPDATE` when running an older uninstaller
-during an interactive upgrade.
+Released Windows 1.6.0's uninstaller treats any launch failure or non-zero exit
+of `tarocub-client.exe --clear-notification-history` as a blocking
+`TB-NOTICE-CLEAR` abort (Retry / Cancel only) before backup or file removal.
+Its already-shipped `uninstall.exe` cannot be changed retrospectively, and
+released 1.7.0's default interactive upgrade (**Uninstall before installing**)
+invokes that old 1.6.0 uninstaller in ordinary mode without `/UPDATE`, so the
+same `TB-NOTICE-CLEAR` stop can also block upgrading to a newer version.
+**The reporter's exact failure cause on 1.6.0 remains unknown:** an isolated
+Windows 11 test AppID WinRT clear returned `0` and historical 1.6.0 setup notes
+recorded successful clears, so the fix handles launch failure,
+`ERROR_NOT_FOUND`, platform unavailable and other non-zero exits without
+assuming which failure occurred on the reporter's machine.
 
-- **Upgrading an existing 1.6.0 installation (preserves local data):** run the
-  newer TaroBird installer. Keeping the default **Uninstall before installing**
-  option now passes `/UPDATE` to 1.6.0's uninstaller so 1.6.0 skips
-  `--clear-notification-history`, keeps user data, shortcuts and login items,
-  and lets the new installer finish. If 1.6.0's uninstaller itself is damaged
-  (for example after an interrupted uninstall with a missing helper), choose
-  **Do not uninstall** (or run the new installer with `/UPDATE`) to install over
-  1.6.0 in place; the new installer confirms Host shutdown read-only, replaces
-  `uninstall.exe`, and keeps all local data in `%APPDATA%\com.tarobot.client`
-  and `%LOCALAPPDATA%\com.tarobot.client`.
-- **Removing an existing 1.6.0 installation whose uninstaller stops at
-  `TB-NOTICE-CLEAR`:** first quit TaroBird from the system tray (confirm no
-  `tarocub-client.exe` remains in Task Manager) and retry once. If 1.6.0 still
-  stops at `TB-NOTICE-CLEAR`, install the newer version over 1.6.0 using the
-  keep-data path above so the fixed uninstaller replaces 1.6.0's `uninstall.exe`,
-  then uninstall normally (do not invoke 1.6.0's `uninstall.exe /UPDATE` on its
-  own as a full removal, because `/UPDATE` intentionally leaves shortcuts and
-  the `Run\TaroBot` login item in place).
+> **Verification boundary (source-confirmed only, not yet end-to-end verified):**
+> All three existing-1.6.0 migration/recovery paths below — candidate default
+> interactive upgrade passing `/UPDATE` to 1.6.0's uninstaller, **Do not
+> uninstall** in-place overlay, and in-app update (`/P /UPDATE /R`) — are
+> confirmed by source inspection and macOS NSIS compilation only. None has
+> completed end-to-end Windows acceptance yet; do **not** treat them as
+> verified recovery procedures until isolated Windows acceptance passes (see
+> `client/windows-electron/ACCEPTANCE.md`).
+
+- **Candidate upgrade paths over an existing 1.6.0 installation (intended to
+  preserve local data; pending isolated Windows E2E verification):**
+  1. **Default interactive upgrade (candidate installer):** keeping
+     **Uninstall before installing** passes `/UPDATE` to 1.6.0's uninstaller so
+     1.6.0's `un.onInit` enters update mode, skips
+     `--clear-notification-history` and backup/reset, retains shortcuts and
+     `Run\TaroBot`, and lets the new installer finish.
+  2. **In-place overlay (**Do not uninstall** or explicit `/UPDATE`):** skips
+     1.6.0's uninstaller (relevant when 1.6.0's uninstaller or helper is
+     damaged after an interrupted uninstall); the new installer confirms Host
+     shutdown read-only, replaces `uninstall.exe`, and leaves
+     `%APPDATA%\com.tarobot.client` and `%LOCALAPPDATA%\com.tarobot.client` in
+     place.
+  3. **In-app update (`/P /UPDATE /R`):** passes `/UPDATE` on the updater path
+     and skips the old uninstaller; likewise source-confirmed only and pending
+     end-to-end Windows acceptance.
+- **Candidate removal path for an existing 1.6.0 installation stopped at
+  `TB-NOTICE-CLEAR` (pending isolated Windows E2E verification):** first quit
+  TaroBird from the system tray (confirm no `tarocub-client.exe` remains in
+  Task Manager) and retry once. If 1.6.0 still stops at `TB-NOTICE-CLEAR`,
+  upgrading over 1.6.0 with a fixed installer replaces 1.6.0's `uninstall.exe`
+  while preserving local data, after which the new uninstaller can remove it
+  (do not invoke 1.6.0's `uninstall.exe /UPDATE` on its own as a full removal,
+  because `/UPDATE` intentionally leaves shortcuts and the `Run\TaroBot` login
+  item in place).
 - **New uninstaller behavior (`#345`):** `--clear-notification-history` exits
   `0` when Windows clears history, `10` when Windows reports `ERROR_NOT_FOUND`
   (no notification profile registered — recorded accurately without an error

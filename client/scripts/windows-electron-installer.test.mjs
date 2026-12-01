@@ -973,9 +973,13 @@ test('#345: notification cleanup failure is recoverable, reports state accuratel
   assert.match(zh, /忽略.*跳过通知清理并继续卸载/);
   const doc = await readFile(path.join(client, '..', 'docs/client/windows-fresh-install-2026-10-16.md'), 'utf8');
   assert.ok(doc.includes('Recovering existing Windows 1.6.0 installations') && doc.includes('TB-NOTICE-CLEAR'));
+  assert.ok(doc.includes('source-confirmed only') && doc.includes('exact failure cause on 1.6.0 remains unknown'));
+  assert.ok(doc.includes('Do not uninstall') && doc.includes('In-app update'));
   for (const code of ['TB-NOTICE-CLEAR-LAUNCH', 'TB-NOTICE-CLEAR-1', 'TB-NOTICE-CLEAR-2', 'TB-NOTICE-CLEAR-OTHER', 'TB-NOTICE-MISSING']) {
     assert.ok(doc.includes(code), `doc describes ${code}`);
   }
+  const acceptance = await readFile(path.join(TEMPLATE_DIR, 'ACCEPTANCE.md'), 'utf8');
+  assert.ok(acceptance.includes('TB-NOTICE-CLEAR-LAUNCH') && acceptance.includes('in-app') && acceptance.includes('source-confirmed only'));
 });
 
 // Evaluates the actual NSIS notification-cleanup block (installer-hooks.nsh),

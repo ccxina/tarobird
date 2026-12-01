@@ -190,19 +190,24 @@ and the dialog hint are described in
 - A real signed update download. `windows_runtime` covers the installer
   handoff with a stand-in installer.
 - **Issue #345 isolated Windows 1.6.0 uninstall / recovery checks** (must run on
-  a disposable Windows VM, CI runner or throwaway account; never on a daily PC):
+  a disposable Windows VM, CI runner or throwaway account; never on a daily PC;
+  all recovery paths remain source-confirmed only until these pass):
   1. Install the released `TaroBird_1.6.0_x64-setup.exe`, close TaroBird, and
      exercise ordinary uninstall for both successful notification cleanup and a
      forced cleanup failure (recording stage, exit code, dialog and `setup-notes.txt`).
-  2. Install the newer setup over released `1.6.0` (both default interactive
-     **Uninstall before installing**, which passes `/UPDATE` to `1.6.0`'s
-     uninstaller, and **Do not uninstall** after an interrupted uninstall) and
-     verify local data in `%APPDATA%\com.tarobot.client` /
-     `%LOCALAPPDATA%\com.tarobot.client` is preserved and the new App starts.
-  3. Exercise the new uninstaller's recoverable `TB-NOTICE-CLEAR` /
-     `TB-NOTICE-MISSING` paths on both keep-data and backup-requested flows,
-     confirming accurate notification-state reporting and distinct Host/backup
-     failure handling.
+  2. Migrate from released `1.6.0` to the candidate build across all three
+     paths — (a) default interactive **Uninstall before installing** (passing
+     `/UPDATE` to `1.6.0`'s uninstaller), (b) **Do not uninstall** in-place
+     overlay (including after an interrupted `1.6.0` uninstall), and (c) in-app
+     update (`/P /UPDATE /R`) — verifying `%APPDATA%\com.tarobot.client` /
+     `%LOCALAPPDATA%\com.tarobot.client` data and `Run\TaroBot` login item
+     preservation and actual new App launch.
+  3. Exercise the new uninstaller's recoverable `TB-NOTICE-CLEAR-*`
+     (`TB-NOTICE-CLEAR-LAUNCH` / `-1` / `-2` / `-OTHER`) and
+     `TB-NOTICE-MISSING` paths (including exit `0` vs exit `10` interrupted
+     rerun markers `"1"` vs `"none"`) on both keep-data and backup-requested
+     flows, confirming accurate notification-state reporting, real
+     `setup-notes.txt` entries, and distinct fail-closed Host/backup stops.
 
 ## In CI
 
