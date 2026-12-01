@@ -361,12 +361,23 @@ function parsePosixShellWords(line: string): ShellWordPart[][] | undefined {
   return words;
 }
 
-const SCRIPT_DIR_CMDSUB_RE = /^\$\(\s*(?:dirname\s+(?:--\s+)?(?:["']?\$0["']?)|cd\s+(?:--\s+)?["']?\$\(\s*dirname\s+(?:--\s+)?["']?\$0["']?\s*\)["']?(?:\s*>\s*\/dev\/null(?:\s+2>&1)?)?\s*&&\s*pwd(?:\s+-[LP])?)\s*\)$/;
+const INVOCATION_DIR_CMDSUB_RE = /^\$\(\s*(?:dirname\s+(?:--\s+)?(?:["']?\$0["']?)|cd\s+(?:--\s+)?["']?\$\(\s*dirname\s+(?:--\s+)?["']?\$0["']?\s*\)["']?(?:\s*>\s*\/dev\/null(?:\s+2>&1)?)?\s*&&\s*pwd(?:\s+-L)?)\s*\)$/;
+const INVOCATION_PHYSICAL_DIR_CMDSUB_RE = /^\$\(\s*cd\s+(?:--\s+)?["']?\$\(\s*dirname\s+(?:--\s+)?["']?\$0["']?\s*\)["']?(?:\s*>\s*\/dev\/null(?:\s+2>&1)?)?\s*&&\s*pwd\s+-P\s*\)$/;
+const REAL_SCRIPT_DIR_CMDSUB_RE = /^\$\(\s*dirname\s+(?:--\s+)?["']?\$\(\s*(?:realpath|readlink\s+-f)\s+(?:--\s+)?["']?\$0["']?\s*\)["']?\s*\)$/;
 const INTERPRETER_BASENAMES = new Set(["node", "bun", "deno", "python", "python3"]);
+
+interface PosixScriptDirs {
+  /** Logical directory of POSIX `$0` (the symlink/invocation path). */
+  invocationDir: string;
+  /** Physical `realpath` of `invocationDir` (for `cd "$(dirname "$0")" && pwd -P`). */
+  invocationPhysicalDir: string;
+  /** Physical directory of the symlink-resolved script file (for `realpath "$0"` / `readlink -f "$0"`). */
+  realScriptDir: string;
+}
 
 function resolveStaticShellWord(
   parts: ShellWordPart[],
-  scriptDir: string,
+  dirs: PosixScriptDirs,
   staticVars: Map<string, string>,
 ): string | undefined {
   if (parts.length === 0) return undefined;
@@ -377,7 +388,9 @@ function resolveStaticShellWord(
       if (!part.quoted && /[*?[\]]/.test(part.text)) return undefined;
       resolved += part.text;
     } else if (part.kind === "cmdsub") {
-      if (SCRIPT_DIR_CMDSUB_RE.test(part.text)) resolved += scriptDir;
+      if (INVOCATION_DIR_CMDSUB_RE.test(part.text)) resolved += dirs.invocationDir;
+      else if (INVOCATION_PHYSICAL_DIR_CMDSUB_RE.test(part.text)) resolved += dirs.invocationPhysicalDir;
+      else if (REAL_SCRIPT_DIR_CMDSUB_RE.test(part.text)) resolved += dirs.realScriptDir;
       else return undefined;
     } else {
       if (!part.text || !staticVars.has(part.text)) return undefined;
@@ -390,9 +403,10 @@ function resolveStaticShellWord(
 
 /** Recognizes POSIX shell wrapper scripts (`exec "/abs/path with spaces"`,
  * `exec "$(dirname "$0")/..."`, `DIR="$(dirname "$0")"; exec "$DIR/..."`,
- * `exec node "/abs/cli.js"`) with full POSIX quoting support so updating either
- * the wrapper or its delegated target invalidates the fingerprint, and a
- * temporarily missing delegated target is treated as an incomplete installation. */
+ * `exec node "/abs/cli.js"`) with full POSIX quoting and exact `$0` semantics
+ * so updating either the wrapper or its actual delegated target invalidates the
+ * fingerprint, unused bystander files are ignored, and a temporarily missing
+ * target is treated as an incomplete installation. */
 function posixWrapperTargets(scriptPath: string, invocationPath?: string): string[] {
   try {
     const info = statSync(scriptPath);
@@ -402,86 +416,87 @@ function posixWrapperTargets(scriptPath: string, invocationPath?: string): strin
     const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
     if (!/\b(?:sh|bash|zsh|dash)\b/i.test(firstLine)) return [];
 
-    const dirs = [path.dirname(scriptPath)];
-    if (invocationPath) {
-      const invDir = path.dirname(invocationPath);
-      if (invDir !== dirs[0]) dirs.push(invDir);
-    }
+    const invocationDir = path.dirname(invocationPath ?? scriptPath);
+    let invocationPhysicalDir = invocationDir;
+    try { invocationPhysicalDir = realpathSync(invocationDir); } catch { /* keep logical dir */ }
+    const dirs: PosixScriptDirs = {
+      invocationDir,
+      invocationPhysicalDir,
+      realScriptDir: path.dirname(scriptPath),
+    };
     const targets: string[] = [];
     const seen = new Set<string>();
+    const staticVars = new Map<string, string>();
 
-    for (const dir of dirs) {
-      const staticVars = new Map<string, string>();
-      for (const rawLine of text.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith("#")) continue;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
 
-        // Track simple static variable assignments such as `DIR="$(cd "$(dirname "$0")" && pwd)"`
-        // or `BIN="/path/with spaces/bin"`.
-        const assignMatch = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
-        if (assignMatch) {
-          const name = assignMatch[1]!;
-          const rhsWords = parsePosixShellWords(assignMatch[2]!);
-          const value = rhsWords?.length === 1 ? resolveStaticShellWord(rhsWords[0]!, dir, staticVars) : undefined;
-          if (value && path.isAbsolute(value)) staticVars.set(name, path.resolve(value));
-          else staticVars.delete(name);
-          continue;
-        }
+      // Track simple static variable assignments such as `DIR="$(cd "$(dirname "$0")" && pwd)"`
+      // or `BIN="/path/with spaces/bin"`.
+      const assignMatch = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+      if (assignMatch) {
+        const name = assignMatch[1]!;
+        const rhsWords = parsePosixShellWords(assignMatch[2]!);
+        const value = rhsWords?.length === 1 ? resolveStaticShellWord(rhsWords[0]!, dirs, staticVars) : undefined;
+        if (value && path.isAbsolute(value)) staticVars.set(name, path.resolve(value));
+        else staticVars.delete(name);
+        continue;
+      }
 
-        if (!/^exec(?:\s|$)/.test(line)) continue;
-        const words = parsePosixShellWords(line);
-        if (!words || words.length < 2) continue;
+      if (!/^exec(?:\s|$)/.test(line)) continue;
+      const words = parsePosixShellWords(line);
+      if (!words || words.length < 2) continue;
 
-        // Skip `exec` flags (`-c`, `-l`, `-a <argv0>`, `--`).
-        let idx = 1;
+      // Skip `exec` flags (`-c`, `-l`, `-a <argv0>`, `--`).
+      let idx = 1;
+      while (idx < words.length) {
+        const flag = resolveStaticShellWord(words[idx]!, dirs, staticVars);
+        if (flag === "--") { idx++; break; }
+        if (flag === "-a") { idx += 2; continue; }
+        if (flag && /^-[cl]+$/.test(flag)) { idx++; continue; }
+        break;
+      }
+      if (idx >= words.length) continue;
+
+      let cmd = resolveStaticShellWord(words[idx]!, dirs, staticVars);
+      if (!cmd) continue;
+
+      // Unwrap optional `env` / `/usr/bin/env` before interpreter.
+      if (cmd === "env" || cmd === "/usr/bin/env") {
+        idx++;
         while (idx < words.length) {
-          const flag = resolveStaticShellWord(words[idx]!, dir, staticVars);
-          if (flag === "--") { idx++; break; }
-          if (flag === "-a") { idx += 2; continue; }
-          if (flag && /^-[cl]+$/.test(flag)) { idx++; continue; }
+          const next = resolveStaticShellWord(words[idx]!, dirs, staticVars);
+          if (next && (next.startsWith("-") || next.includes("="))) { idx++; continue; }
           break;
         }
         if (idx >= words.length) continue;
-
-        let cmd = resolveStaticShellWord(words[idx]!, dir, staticVars);
+        cmd = resolveStaticShellWord(words[idx]!, dirs, staticVars);
         if (!cmd) continue;
-
-        // Unwrap optional `env` / `/usr/bin/env` before interpreter.
-        if (cmd === "env" || cmd === "/usr/bin/env") {
-          idx++;
-          while (idx < words.length) {
-            const next = resolveStaticShellWord(words[idx]!, dir, staticVars);
-            if (next && (next.startsWith("-") || next.includes("="))) { idx++; continue; }
-            break;
-          }
-          if (idx >= words.length) continue;
-          cmd = resolveStaticShellWord(words[idx]!, dir, staticVars);
-          if (!cmd) continue;
-        }
-
-        // If `exec` invokes a JS/Python interpreter, inspect its script argument instead.
-        const base = path.basename(cmd);
-        let candidatePath: string | undefined;
-        if (INTERPRETER_BASENAMES.has(base)) {
-          idx++;
-          while (idx < words.length) {
-            const arg = resolveStaticShellWord(words[idx]!, dir, staticVars);
-            if (!arg) { candidatePath = undefined; break; }
-            if (arg === "--") { idx++; continue; }
-            if (arg.startsWith("-")) { idx++; continue; }
-            candidatePath = arg;
-            break;
-          }
-        } else {
-          candidatePath = cmd;
-        }
-
-        if (!candidatePath || !path.isAbsolute(candidatePath)) continue;
-        const normalized = path.resolve(candidatePath);
-        if (normalized === scriptPath || normalized === invocationPath || seen.has(normalized)) continue;
-        seen.add(normalized);
-        targets.push(normalized);
       }
+
+      // If `exec` invokes a JS/Python interpreter, inspect its script argument instead.
+      const base = path.basename(cmd);
+      let candidatePath: string | undefined;
+      if (INTERPRETER_BASENAMES.has(base)) {
+        idx++;
+        while (idx < words.length) {
+          const arg = resolveStaticShellWord(words[idx]!, dirs, staticVars);
+          if (!arg) { candidatePath = undefined; break; }
+          if (arg === "--") { idx++; continue; }
+          if (arg.startsWith("-")) { idx++; continue; }
+          candidatePath = arg;
+          break;
+        }
+      } else {
+        candidatePath = cmd;
+      }
+
+      if (!candidatePath || !path.isAbsolute(candidatePath)) continue;
+      const normalized = path.resolve(candidatePath);
+      if (normalized === scriptPath || normalized === invocationPath || seen.has(normalized)) continue;
+      seen.add(normalized);
+      targets.push(normalized);
     }
     return targets;
   } catch {

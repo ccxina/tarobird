@@ -2,17 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { jsonSchema, type Json } from "../client-protocol/index.js";
+import { ReceiptDeferredError } from "../core/types.js";
 import { JsonStore } from "../state/json-store.js";
+
+export { ReceiptDeferredError };
 
 const resultSchema = z.object({ ok: z.boolean(), result: jsonSchema.optional(), error: z.enum(["operation_failed", "operation_interrupted"]).optional() });
 const receiptSchema = z.object({ state: z.enum(["running", "complete"]), result: resultSchema.optional(), retryUntil: z.number().optional() });
 export type ReceiptResult = z.infer<typeof resultSchema>;
-/** Thrown by an admission/authorization check (or pre-side-effect setup) when
- * a message must be deferred without consuming or failing its receipt so a
- * replacement worker can replay it cleanly. */
-export class ReceiptDeferredError extends Error {
-  constructor(message = "receipt_deferred") { super(message); }
-}
 /** One fsynced receipt per operation avoids loading an unbounded history into
  * memory. An interrupted side effect needs an explicit user retry: replaying it
  * automatically could repeat an approval, a shell command, or a payment. */

@@ -954,6 +954,87 @@ describe("EngineCliWatcher unit behavior", () => {
     await until(() => triggered.length === 2, 2_000);
     expect(triggered[1]).toEqual({ botId: "bot_spaced", fingerprint: fpV3 });
   });
+
+  it("resolves symlinked POSIX wrapper dirname $0 strictly against the invocation directory, ignoring unused same-name files in the target directory", async () => {
+    const dir = await makeTempDir("cli-symlink-wrapper-");
+    const linkDir = path.join(dir, "bin");
+    const srcDir = path.join(dir, "src");
+    await Promise.all([linkDir, srcDir].map(d => mkdir(d, { recursive: true })));
+
+    const srcWrapper = path.join(srcDir, "codex-wrapper.sh");
+    const linkWrapper = path.join(linkDir, "codex");
+    const actualHelper = path.join(linkDir, "helper");
+    const unusedDecoyHelper = path.join(srcDir, "helper");
+
+    await writeFile(srcWrapper, '#!/bin/sh\nexec "$(dirname "$0")/helper" "$@"\n');
+    await chmod(srcWrapper, 0o755);
+    await symlink(srcWrapper, linkWrapper);
+    await writeFile(actualHelper, "#!/bin/sh\necho link-v1\n");
+    await chmod(actualHelper, 0o755);
+    await writeFile(unusedDecoyHelper, "#!/bin/sh\necho decoy-v1\n");
+    await chmod(unusedDecoyHelper, 0o755);
+
+    // Confirm real /bin/sh invokes linkDir/helper (NEVER srcDir/helper).
+    expect(execFileSync(linkWrapper, [], { encoding: "utf8" }).trim()).toBe("link-v1");
+
+    let clock = 1_000;
+    const triggered: Array<{ botId: string; fingerprint: string | null }> = [];
+    const watcher = new EngineCliWatcher({
+      pollIntervalMs: 60_000,
+      settleMs: 500,
+      now: () => clock,
+      onUpdateDetected: async (ev) => {
+        triggered.push({ botId: ev.botId, fingerprint: ev.current.fingerprint });
+        return true;
+      },
+    });
+    cleanups.push(async () => watcher.close());
+
+    const env = { PATH: linkDir, CODEX_EXECUTABLE: linkWrapper };
+    const snap1 = inspectEngineCli("codex", env);
+    expect(snap1.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    watcher.track("bot_sym", fakeChild(8001), "codex", env, snap1);
+
+    // 1) Replace ONLY the unused same-name file in srcDir -> shell output unchanged, fingerprint unchanged, ZERO restarts!
+    const stagedDecoy = path.join(srcDir, "helper.v2");
+    await writeFile(stagedDecoy, "#!/bin/sh\necho decoy-v2\n");
+    await chmod(stagedDecoy, 0o755);
+    await rename(stagedDecoy, unusedDecoyHelper);
+    expect(execFileSync(linkWrapper, [], { encoding: "utf8" }).trim()).toBe("link-v1");
+    expect(inspectEngineCli("codex", env).fingerprint).toBe(snap1.fingerprint);
+    clock = 2_000;
+    watcher.checkNow();
+    clock = 3_000;
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(triggered).toHaveLength(0);
+
+    // 2) Temporarily remove the ACTUAL helper in linkDir while srcDir/helper still exists ->
+    //    shell fails AND fingerprint MUST be null (never masked by srcDir/helper) -> ZERO restarts!
+    await unlink(actualHelper);
+    expect(() => execFileSync(linkWrapper, [], { stdio: "pipe" })).toThrow();
+    expect(inspectEngineCli("codex", env).fingerprint).toBeNull();
+    clock = 4_000;
+    watcher.checkNow();
+    clock = 5_500;
+    watcher.checkNow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(triggered).toHaveLength(0);
+
+    // 3) Restore linkDir/helper as link-v2 -> shell runs link-v2, watcher schedules ONE clean restart!
+    await writeFile(actualHelper, "#!/bin/sh\necho link-v2\n");
+    await chmod(actualHelper, 0o755);
+    expect(execFileSync(linkWrapper, [], { encoding: "utf8" }).trim()).toBe("link-v2");
+    const snap2 = inspectEngineCli("codex", env);
+    expect(snap2.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(snap2.fingerprint).not.toBe(snap1.fingerprint);
+    clock = 6_000;
+    watcher.checkNow();
+    clock = 6_600;
+    watcher.checkNow();
+    await until(() => triggered.length === 1, 2_000);
+    expect(triggered[0]).toEqual({ botId: "bot_sym", fingerprint: snap2.fingerprint });
+  });
 });
 
 describe("automatic idle restart on local engine CLI update (end-to-end Hub + BotManager + real gateway workers)", () => {
@@ -1561,5 +1642,91 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     await new Promise(resolve => setTimeout(resolve, 700));
     expect(mgr.childPids().get(bot.id)).toBe(updatedPid);
     expect(await hub.store.db.all("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'")).toHaveLength(1);
+  }, 60_000);
+
+  it("defers a Core-queued group-chat /q turn when idle restart confirms and executes it once on the new CLI after the active turn finishes", async () => {
+    const root = await makeTempDir("cli-update-group-queue-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "group-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "group-old", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 100, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-grp-q", name: "Group Queue", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "group_bot_online");
+    const group = await hub.store.createConversation("owner", [bot.id], "Group Chat", "conv-group-q", { type: "group" });
+
+    // Hold Turn 1 in the group chat on group-old.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "gq-1", text: "HOLD_TURN_GROUP_1", attachments: [], mentions: [bot.id] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_GROUP_1")), 15_000, "group_turn1_held");
+
+    // Submit Turn 2 via /q so it is pushed into Core's chatQueue and logs engine.lock.waiting BEFORE CLI update!
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "gq-2", text: "/q GROUP_QUEUED_M2", attachments: [], mentions: [bot.id] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const timelinePath = path.join(hostDir, "bots", bot.id, "timeline.log.jsonl");
+    await until(async () => {
+      try {
+        const raw = await readFile(timelinePath, "utf8");
+        return raw.includes("engine.lock.waiting") && raw.includes(msg2.id);
+      } catch {
+        return false;
+      }
+    }, 15_000, "group_turn2_waiting_in_core_queue");
+
+    // Confirm engine has NOT started Turn 2 yet.
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("GROUP_QUEUED_M2"))).toBe(false);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    // Replace the CLI and wait until idle restart is scheduled & confirmed while old worker is still alive.
+    await writeSyntheticCodexCli(codexBin, { gen: "group-new", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "group_restart_confirmed");
+    expect(mgr.childPids().get(bot.id)).toBe(pid1);
+
+    // Release Turn 1 -> Turn 1 finishes on group-old -> Turn 2 defers out of Core queue,
+    // rolls back its receipt, old worker exits 75, new worker replays Turn 2 ONCE on group-new!
+    await unlink(gateFile);
+
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "group_bot_restarted");
+    await until(async () => (await botRepliesInConversation(hub, group.id)).some(t => t.includes("GROUP_QUEUED_M2")), 20_000, "group_turn2_completed_on_new");
+
+    const replies = await botRepliesInConversation(hub, group.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_GROUP_1"))).toContain("CODEX_REPLY[group-old|");
+    const m2Replies = replies.filter(t => t.includes("GROUP_QUEUED_M2"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[group-new|");
+
+    const events = await readEventLog(logFile);
+    const m2Events = events.filter(e => e.event === "turn.completed" && String(e.prompt).includes("GROUP_QUEUED_M2"));
+    expect(m2Events).toHaveLength(1);
+    expect(m2Events[0]).toMatchObject({ gen: "group-new" });
+
+    // Deferred Turn 2 must NOT appear as an interrupted startup-recovery failure in timeline.jsonl.
+    const timelineFinal = await readFile(timelinePath, "utf8");
+    const interruptedForM2 = timelineFinal.split("\n").filter(Boolean).some(line => line.includes(msg2.id) && line.includes('"outcome":"interrupted"'));
+    expect(interruptedForM2).toBe(false);
   }, 60_000);
 });

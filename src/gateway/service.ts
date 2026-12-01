@@ -34,6 +34,7 @@ import { GatewaySessionBindingError, gatewaySessionBindingAllowsSteering, prepar
 import { gatewayOperation } from "./operations.js";
 import { gatewaySchedules } from "./schedules.js";
 import { GatewayChannel } from "./channel.js";
+import { ReceiptDeferredError } from "./receipts.js";
 import { GatewayTransport, type GatewayTransportOptions } from "./transport.js";
 import { buildCoreCronExecutor } from "../core/cron.js";
 import { deliverCoreResponse } from "../core/delivery.js";
@@ -368,7 +369,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       failure = error;
       if (!(error instanceof GatewaySessionBindingError)) throw error;
       await channel.transport.request("publish", { id: `msg_${randomUUID()}`, conversationId: message.chatId, replyTo: message.messageId, blocks: [{ type: "text", text: error.userMessage(await resolveCoreLocale(options.stateDir)) }], version: 1, status: "error" });
-    } finally { await agentBus?.finish(failure); }
+    } finally { if (!(failure instanceof ReceiptDeferredError)) await agentBus?.finish(failure); }
   });
   channel.on("cardAction", async (event) => { await handleCoreCardAction({ channel, bridge, runtime, stateDir: options.stateDir, instanceName: options.botId, event, createRunCard: createCoreRunCardController }); });
   channel.on("error", () => options.onWarning?.("gateway_dispatch_failed"));

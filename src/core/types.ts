@@ -44,6 +44,13 @@ export interface CoreMessageResourceResponseLike {
 
 export type CardUpdateOptions = { runPlanRefresh?: true };
 
+/** Thrown before any engine side effect starts when a retiring/draining worker
+ * defers an unstarted input so its receipt rolls back cleanly and the
+ * replacement worker can replay it once. */
+export class ReceiptDeferredError extends Error {
+  constructor(message = "receipt_deferred") { super(message); }
+}
+
 export interface CoreChannelLike {
   /** Optional App protocol feature; absent for non-Gateway channels. */
   supportsScopedRunPresentation?(): boolean;
@@ -51,6 +58,8 @@ export interface CoreChannelLike {
   releaseMessageAdmission?(): void;
   /** A Gateway pull may already own this exact message's execution slot. */
   ownsMessageQueueSlot?(chatId: string, messageId: string): boolean;
+  /** True when the worker is retiring/draining and must defer unstarted inputs for replay. */
+  shouldDeferNewInput?(): boolean;
   /** Prepare the authenticated session inside the queue. A group routed to a
    * member's conversation can return that conversation for engine workspace selection. */
   prepareConversation?(chatId: string): Promise<void | { boundConversationId: string; workspacePath?: string }>;

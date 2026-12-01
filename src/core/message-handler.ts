@@ -167,7 +167,7 @@ import { isTaroCubCoreSlashCommand } from "./slash-command-registry.js";
 import { verifyCoreNumericIds } from "./id-map.js";
 import type { CoreActiveRun, CoreQueueCardRef, CoreServiceRuntime, PendingCoreBatch } from "./runtime.js";
 import { type LarkReactionSettings, withLarkMessageReactions } from "./reactions.js";
-import type { CardUpdateOptions, CoreBridgeLike, CoreChannelLike, CoreFetchedMessage, CoreSendOptions } from "./types.js";
+import { ReceiptDeferredError, type CardUpdateOptions, type CoreBridgeLike, type CoreChannelLike, type CoreFetchedMessage, type CoreSendOptions } from "./types.js";
 import { isChineseLocale, type Locale } from "../runtime/locale.js";
 import { appendCoreTimelineEvent } from "./timeline.js";
 
@@ -869,8 +869,16 @@ async function runAcceptedCoreMessage(
     return await pending;
   }
 
+  if (input.channel.shouldDeferNewInput?.()) {
+    await deferCoreQueuedTurn(input, effectiveNormalized);
+  }
+
   if (!queueEscape && await trySteerActiveCoreTurn(input, effectiveNormalized, commandText, messageLocale)) {
     return true;
+  }
+
+  if (input.channel.shouldDeferNewInput?.()) {
+    await deferCoreQueuedTurn(input, effectiveNormalized);
   }
 
   // Pass the ORIGINAL command text: a /q message stays slash-shaped here so an
@@ -922,6 +930,29 @@ function stripCoreQueuePrefix(text: string): string {
   return `${envelope}${leadingWs}${body.replace(LARK_QUEUE_PREFIX_RE, "")}`;
 }
 
+async function deferCoreQueuedTurn(
+  input: {
+    channel: CoreChannelLike;
+    runtime: CoreServiceRuntime;
+    stateDir: string;
+    instanceName?: string;
+  },
+  normalized: CoreNormalizedBridgeMessage,
+): Promise<never> {
+  const queuedRef = input.runtime.queueCards.get(normalized.messageId);
+  input.runtime.queueCards.delete(normalized.messageId);
+  if (queuedRef && input.channel.recallMessage) {
+    await input.channel.recallMessage(queuedRef.messageId).catch(() => undefined);
+  }
+  await appendCoreTimelineEvent(input.stateDir, normalized, {
+    type: "turn.completed",
+    outcome: "skipped",
+    detail: "deferred pending worker restart",
+    metadata: { phase: "restart-defer" },
+  });
+  throw new ReceiptDeferredError();
+}
+
 async function enqueueCoreTurn(
   input: {
     channel: CoreChannelLike;
@@ -939,14 +970,23 @@ async function enqueueCoreTurn(
 ): Promise<boolean> {
   if (input.channel.ownsMessageQueueSlot?.(normalized.chatId, normalized.messageId)) {
     input.channel.releaseMessageAdmission?.();
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
+    }
     return runNormalizedCoreMessage(input, normalized);
   }
   const pending = input.runtime.chatQueue.enqueue(normalized.conversationKey, async () => {
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
+    }
     return await runNormalizedCoreMessage(input, normalized);
   }, {
     taskId: normalized.messageId,
     waitNotifyAfterMs: 10_000,
-    onWait,
+    onWait: async (event) => {
+      if (input.channel.shouldDeferNewInput?.()) return;
+      await onWait(event);
+    },
     onSkipped: async () => {
       // A task the user cancelled from its card was already acknowledged (card
       // updated to "cancelled") by the stop handler — stay silent here so the
@@ -1492,6 +1532,9 @@ async function flushBatchedCoreTurn(
   }
   input.runtime.pendingBatches.delete(conversationKey);
   try {
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, batch.normalized);
+    }
     await preemptActiveCoreTurnIfEnabled(input, batch.normalized, batch.normalized.text, locale);
     const result = await enqueueCoreTurn(input, batch.normalized, locale, batch.onWait);
     await markMergedBatchMembersTerminal(input.stateDir, batch, "success");
@@ -1499,6 +1542,12 @@ async function flushBatchedCoreTurn(
       resolve(result);
     }
   } catch (error) {
+    if (error instanceof ReceiptDeferredError) {
+      // No engine turn started: roll back every member's receipt so the replacement worker replays them.
+      await markMergedBatchMembersTerminal(input.stateDir, batch, "skipped");
+      for (const reject of batch.reject) reject(error);
+      return;
+    }
     // All waiters belong to ONE merged turn; rejecting them all would make the
     // service-level catch post N identical error replies. Reject only the newest
     // waiter (the merged turn replies to its message) and settle the rest silently.
@@ -1530,6 +1579,11 @@ function queuePendingCoreBatchNow(
     await markMergedBatchMembersTerminal(input.stateDir, batch, "success");
     for (const resolve of batch.resolve) resolve(result);
   }).catch(async (error) => {
+    if (error instanceof ReceiptDeferredError) {
+      await markMergedBatchMembersTerminal(input.stateDir, batch, "skipped");
+      for (const reject of batch.reject) reject(error);
+      return;
+    }
     await markMergedBatchMembersTerminal(input.stateDir, batch, "error");
     for (const resolve of batch.resolve.slice(0, -1)) resolve(true);
     batch.reject[batch.reject.length - 1]?.(error);
@@ -1540,7 +1594,7 @@ function queuePendingCoreBatchNow(
 async function markMergedBatchMembersTerminal(
   stateDir: string,
   batch: PendingCoreBatch,
-  outcome: "success" | "error",
+  outcome: "success" | "error" | "skipped",
 ): Promise<void> {
   const mergedInto = batch.normalized.messageId;
   // The newest member owns the actual merged turn and gets its turn.completed
