@@ -1,6 +1,45 @@
 # 在浏览器中使用 TaroBird
 
-TaroBird 主机已经通过 `client/dist` 直接提供完整网页客户端。无需安装原生 App，你可以直接配对任意现代桌面或手机浏览器（Chrome、Safari、Edge、Firefox），同步与 App 一致的全部对话，并随时在设备列表中吊销该浏览器。
+TaroBird 主机已经通过 `client/dist` 直接提供完整网页客户端。启动无界面主机后，**无需先安装原生桌面或手机 App**，可以直接从主机终端签发一次性浏览器配对链接并批准首个浏览器（Chrome、Safari、Edge、Firefox），同步与 App 一致的全部对话，并随时在终端或设备列表中吊销该浏览器。
+
+## 从无界面主机终端直接打开浏览器（无需原生 App）
+
+完成安装与启动主机（`tarobot init`、`tarobot start`，如尚未登记本机控制器则运行 `tarobot enroll`）后，根据浏览器所在设备选择对应方式：
+
+### A. 浏览器就运行在主机本机（回环地址）
+
+1. 在主机终端生成一次性本机浏览器配对链接（有效期 5 分钟，仅限一台新浏览器）：
+   ```sh
+   tarobot pair --browser
+   ```
+2. 在**主机本机**的浏览器中打开输出的 `http://127.0.0.1:<端口>/#pair=...&invite=...` 链接。
+   > [!IMPORTANT]
+   > 回环地址（`127.0.0.1` 或 `localhost`）永远指向浏览器所在的那台电脑。如果在你的笔记本上打开 `http://127.0.0.1:8788/...`，它访问的是你的笔记本本身，**不是**远程服务器。要从其他设备访问远程服务器，请看下方 B 节。
+3. 在浏览器中点击 **配对此设备**，页面显示 8 位配对码。
+4. 在主机终端批准该配对码：
+   ```sh
+   tarobot devices approve <8位配对码>
+   ```
+5. 浏览器会自动连接并同步对话。后续查看或吊销已配对浏览器：
+   ```sh
+   tarobot devices list
+   tarobot devices revoke <deviceId> --yes
+   ```
+
+### B. 浏览器在另一台设备上（笔记本或手机访问远程服务器）
+
+1. 为主机配置**公共受信任 HTTPS** 入口（如 VPS 公网 HTTPS 监听、VPS 中转、`tailscale serve` 提供的 `https://<host>.<tailnet>.ts.net` 或已授权 Cloudflare Tunnel），并把精确的浏览器来源（协议、域名与非默认端口，不要写 `*`）加入主机 `config.json` 的 `"origins"` 后重启主机。
+2. 在主机终端为该受信任 HTTPS 来源生成一次性浏览器配对链接：
+   ```sh
+   tarobot pair --browser --url https://hub.example.com:8443
+   # 若已配置 Cloudflare Tunnel，也可直接运行：
+   # tarobot pair --browser --cloudflare
+   ```
+   - 命令会输出一次性 `#pair=...&invite=...` 链接和非回环 HTTPS 二维码；若 `config.json` 的 `"origins"` 中尚未包含该来源，终端会直接提示。
+   - 私有局域网或 Tailscale IP 自签名 HTTPS（`https://192.168.x.x:8788`、`https://100.64.x.x:8788`）会被浏览器拒绝，切勿手动绕过证书安全警告。
+3. 在笔记本或手机浏览器中打开该链接（或扫描二维码），点击 **配对此设备** 显示 8 位配对码。
+4. 在主机终端执行 `tarobot devices approve <8位配对码>`（或在任意已配对的管理员设备上确认）完成授权。
+5. 随时可通过 `tarobot devices revoke <deviceId> --yes` 或 **设置 → 设备与网络** 立即吊销该浏览器。
 
 ## 从已配对 App 发起浏览器配对
 

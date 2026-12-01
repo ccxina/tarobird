@@ -47,7 +47,9 @@ import { formatLocalRoutes } from "./network-local.js";
 import { tailscaleDiagnostic } from "./tailscale-status.js";
 import { isTailscaleAddress } from "../hub/network.js";
 import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, sharedRoutesSchema, unreadyRecoveryHosts, type NetworkCommand } from "../client-protocol/private-network.js";
-import { localRoutesSchema, routesSchema, type Route } from "../client-protocol/routes.js";
+import { localRoutesSchema, routesSchema, routeUrlSchema, type Route } from "../client-protocol/routes.js";
+import { isLoopbackOrUnspecified } from "../client-protocol/loopback-address.js";
+import { readHubConfig } from "../hub/config.js";
 import { selectPairingInviteRoutes, type NetworkCandidateMeta, type WindowsFirewallStatus } from "../client-protocol/network-candidates.js";
 import { createBotSchema } from "../client-protocol/bots.js";
 import { piSessionThinkingSchema, type PiSessionChange } from "../client-protocol/pi-session.js";
@@ -58,7 +60,7 @@ import { hashSecret } from "../hub/auth.js";
 import { waitForHostIdle, keepHostDrainLease, captureDrainedStopGuard } from "./lifecycle.js";
 import { captureUpdateRecovery, recoverUnchangedAutostart, recoverUnchangedRuntime } from "./update-recovery.js";
 import { runHostRuntime, isCurrentHostRuntime } from "./foreground.js";
-import { hostPairingLink, terminalPairingQr } from "./pairing.js";
+import { hostBrowserPairingLink, hostPairingLink, isBrowserTrustedRoute, terminalPairingQr } from "./pairing.js";
 import { assertHostRuntimeCompatible } from "./schema-guard.js";
 import { stageHostUpdate, preflightHostUpdate, hostUpdateStatus, resolveHostRuntime, activateHostUpdate, rollbackHostUpdate, markHostUpdateHealthy, inspectHostUpdateRecovery, pruneHostUpdates } from "./update.js";
 
@@ -68,6 +70,8 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   tarobot init --name "Mac mini"        设置主机名，不会启动或加入网络
   tarobot service install               安装当前用户的后台服务
   tarobot start                         启动主机，登记本机 CLI 控制器
+  tarobot pair --browser                生成本机浏览器一次性配对链接（无需安装原生 App）
+  tarobot pair --browser --url HTTPS    为其他设备生成受信任 HTTPS 浏览器配对链接（需在 config.json 配置 origins）
   tarobot pair --lan                    开启局域网 HTTPS 并显示连接二维码（供手机或电脑扫描）
   tarobot devices pending               查看等待批准的设备
   tarobot devices approve 12345678      核对新设备显示的 8 位码后批准
@@ -264,7 +268,10 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
                                       本机桌面端共用主机名称，请用 name <名称>
                                       撤销已入网设备会同步全网，不会让主机退出组网
   pair [--lan | --tailscale | --cloudflare | --routes FILE] [--address IP] [--v2] [--out FILE] [--wait SECONDS]
+  pair --browser [--url ORIGIN | --cloudflare | --routes FILE] [--out FILE] [--json]
     需运行新版主机并登记 CLI 控制器（tarobot enroll）；生成 5 分钟有效、仅限一台新设备的邀请。
+    --browser 输出一次性浏览器配对链接（#pair=...&invite=...）：省略 --url 时使用本机回环地址（仅限当前主机上的浏览器）；
+    其他设备浏览器请传受信任 HTTPS 地址 --url https://<host>[:port]（并在 config.json 的 origins 中加入该精确来源）或 --cloudflare。
     默认生成只含一个直连地址的 v1 连接码，所有版本的 App 都能识别；电脑有多个地址时用 --address IP 选择。
     --v2 仅用于高于 1.6.0 的 App：--lan 自动排序并写入最多 4 条直连候选和已共享的中转，新设备会同时尝试；
     1.6.0 及更早的 App 无法识别 v2 连接码。
@@ -338,7 +345,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     days: { type: "string" }, mode: { type: "string" }, adapter: { type: "string" }, "threshold-seconds": { type: "string" }, enabled: { type: "string" }, engine: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, workspace: { type: "string" }, permission: { type: "string" },
     action: { type: "string" }, anchor: { type: "string" }, cursor: { type: "string" }, "request-id": { type: "string" }, "expected-name": { type: "string" }, yes: { type: "boolean" }, force: { type: "boolean" }, abandon: { type: "boolean" },
     wait: { type: "string" }, from: { type: "string" }, out: { type: "string" }, routes: { type: "string" },
-    lan: { type: "boolean" }, tailscale: { type: "boolean" }, cloudflare: { type: "boolean" }, address: { type: "string" }, v2: { type: "boolean" }, reset: { type: "boolean" },
+    lan: { type: "boolean" }, tailscale: { type: "boolean" }, cloudflare: { type: "boolean" }, browser: { type: "boolean" }, url: { type: "string" }, address: { type: "string" }, v2: { type: "boolean" }, reset: { type: "boolean" },
     protocol: { type: "string" }, origins: { type: "string" }, "clear-origins": { type: "boolean" },
     role: { type: "string" }, "dispatch-mode": { type: "string" }, "max-concurrent": { type: "string" }, allow: { type: "string" }, assist: { type: "string" }, status: { type: "string" }, note: { type: "string" }, open: { type: "boolean" }, match: { type: "string" }, offset: { type: "string" },
     total: { type: "string" }, "per-node": { type: "string" }, create: { type: "boolean" }, dispatch: { type: "boolean" }, batch: { type: "string" }, allowed: { type: "string" },
@@ -374,7 +381,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     integrations: ["yes", "request-id", "mode", "enabled", "adapter", "threshold-seconds", "revision"], directory: ["from"], init: ["name"], stop: ["wait", "force"], restart: ["wait", "force"], enroll: ["reset", "yes"], name: ["name"], drain: ["wait"],
     service: ["yes"], bots: ["name", "engine", "model", "effort", "workspace", "permission", "request-id", "expected-name", "yes", "revision", "enabled", "role", "dispatch-mode", "max-concurrent", "allow", "from"],
     tickets: ["bot", "conversation", "match", "offset", "assist", "engine", "title", "text", "text-file", "model", "effort", "force", "status", "note", "open", "request-id", "context-message", "dispatch-mode", "max-concurrent", "allow", "revision", "host", "total", "per-node", "create", "dispatch", "action", "batch", "from", "allowed"],
-    devices: ["yes", "name"], pair: ["lan", "tailscale", "cloudflare", "address", "v2", "routes", "out", "wait"], network: ["name", "from", "out", "yes", "tailscale", "recover"], update: ["from", "yes", "wait", "dry-run", "revision", "receipt"],
+    devices: ["yes", "name"], pair: ["lan", "tailscale", "cloudflare", "browser", "url", "address", "v2", "routes", "out", "wait"], network: ["name", "from", "out", "yes", "tailscale", "recover"], update: ["from", "yes", "wait", "dry-run", "revision", "receipt"],
     folders: ["enabled", "revision", "unfiled"],
     conversations: ["host", "bot", "source-bot", "ids", "yes", "folder", "new-folder", "unfiled", "revision", "request-id", "model", "thinking", "session", "enabled", "global", "engine", "title", "workspace"],
     widgets: ["html-file", "report-file", "title", "summary", "request-id", "enabled", "revision"],
@@ -747,12 +754,98 @@ export async function runHostCli(argv: string[]): Promise<void> {
     await output(await hostUpdateStatus(directory)); return;
   }
   if (command === "pair") {
-    if (Number(!!v.lan) + Number(!!v.tailscale) + Number(!!v.cloudflare) + Number(!!v.routes) > 1) throw new Error("请选择一种配对线路来源。");
+    if (v.url && !v.browser) throw new Error("--url 仅支持与 --browser 一起使用。");
+    if (v.browser && (v.lan || v.tailscale || v.address || v.v2)) {
+      throw new Error("浏览器配对不支持 --lan、--tailscale、--address 或 --v2（私有局域网或 Tailscale IP 自签名证书会被浏览器拒绝）。主机本机浏览器请运行 tarobot pair --browser；其他设备浏览器请使用受信任 HTTPS 域名并运行 tarobot pair --browser --url https://<host>[:port] 或 --cloudflare。");
+    }
+    if (Number(!!v.lan) + Number(!!v.tailscale) + Number(!!v.cloudflare) + Number(!!v.routes) + Number(!!v.url) > 1) throw new Error("请选择一种配对线路来源。");
     if (v.address && !v.lan && !v.tailscale) throw new Error("--address 需与 --lan 或 --tailscale 一起使用。");
     const outputFile = v.out ? await open(path.resolve(v.out), "wx", 0o600) : undefined;
     let reserved: Stats | undefined, exported = false;
     try {
     reserved = await outputFile?.stat();
+    if (v.browser) {
+      const service = await inspectHubService(directory);
+      if (!service.running) throw new Error("请先启动主机。");
+      let routes: Route[];
+      let browserOrigin: string;
+      let originConfigured = false;
+      if (v.url) {
+        browserOrigin = routeUrlSchema.parse(v.url);
+        const candidate: Route = { name: "Direct", url: browserOrigin };
+        if (!isBrowserTrustedRoute(candidate)) {
+          throw new Error("浏览器仅信任主机本机回环地址（http://127.0.0.1:<端口> / http://localhost:<端口>）或具备公共受信任 HTTPS 证书的域名地址；请勿对私有局域网或 Tailscale IP 使用浏览器配对。");
+        }
+        routes = [candidate];
+      } else if (v.cloudflare) {
+        const client = await LocalHostClient.connect(directory);
+        try {
+          const cf = await runCloudflareCommand(client, "status", undefined, {});
+          const urls = [...new Set([...(cf.activeUrl ? [cf.activeUrl] : []), ...cf.origins])];
+          if (!urls.length) throw new Error("尚未配置已授权的 Cloudflare 域名或运行中的 Quick Tunnel。请先运行 tarobot cloudflare allow <HTTPS_ORIGIN> --yes 或 tarobot cloudflare quick start --yes。");
+          routes = routesSchema.parse(urls.map(url => ({ name: "Cloudflare" as const, url })));
+          browserOrigin = new URL(routes[0]!.url).origin;
+          originConfigured = true;
+        } finally { client.close(); }
+      } else if (v.routes) {
+        const parsed = routesSchema.parse(await readJson(v.routes));
+        const trusted = parsed.filter(isBrowserTrustedRoute);
+        if (!trusted.length) {
+          throw new Error("提供的线路中没有浏览器可信任的地址（仅支持本机回环 HTTP 或无自签名 CA 的公网受信任 HTTPS 域名）。");
+        }
+        routes = routesSchema.parse(trusted);
+        browserOrigin = new URL(routes[0]!.url).origin;
+      } else {
+        browserOrigin = routeUrlSchema.parse(service.url);
+        const candidate: Route = { name: "Direct", url: browserOrigin };
+        if (!isBrowserTrustedRoute(candidate)) {
+          throw new Error(`当前主机默认地址 ${browserOrigin} 不能直接用于浏览器配对；请使用 --url https://<受信任域名>[:端口] 指定浏览器的 HTTPS 地址。`);
+        }
+        routes = [candidate];
+      }
+      const loopback = isLoopbackOrUnspecified(new URL(browserOrigin).hostname);
+      if (loopback) {
+        originConfigured = true;
+      } else if (!originConfigured) {
+        const cfg = await readHubConfig(directory);
+        originConfigured = cfg.origins.includes(browserOrigin);
+      }
+      const invitation = await withHostManagement(directory, management => management.issuePairingInvite()).catch((error: unknown) => {
+        if (error instanceof Error && error.message === "pairing_invites_full") throw new Error("有效邀请或待确认设备过多。请用 tarobot devices invites 查看，再用 tarobot devices revoke-invite ID 撤销未使用的邀请，或等待 5 分钟后重试。");
+        throw error;
+      });
+      const link = hostBrowserPairingLink(browserOrigin, service.publicKey, routes, invitation.invite);
+      if (outputFile) { await outputFile.writeFile(link + "\n"); await outputFile.sync(); exported = true; }
+      if (v.json) {
+        await output({
+          mode: "browser",
+          host: await readHostProfile(directory),
+          publicKey: service.publicKey,
+          origin: browserOrigin,
+          loopback,
+          originConfigured,
+          routes,
+          link,
+          inviteId: invitation.id,
+          expiresAt: invitation.expiresAt,
+          serverTime: invitation.serverTime,
+        });
+      } else {
+        if (loopback) {
+          console.log(`一次性浏览器配对链接（有效期 5 分钟，仅限一台新浏览器；邀请 ID：${invitation.id}）：\n${link}\n`);
+          console.log(`注意：${browserOrigin} 是本机回环地址，仅能在运行此主机的同一台电脑上的浏览器中打开。在笔记本或另一台设备上打开 127.0.0.1 / localhost 会连到那台设备自身，而不是远程服务器。`);
+          console.log(`如需从其他设备的浏览器访问，请配置受信任 HTTPS 证书并在 config.json 的 "origins" 中加入精确来源后运行：\n  tarobot pair --browser --url https://<your-host>[:port]`);
+        } else {
+          if (!originConfigured) {
+            console.error(`提示：${browserOrigin} 尚未出现在主机 config.json 的 "origins" 白名单中，浏览器请求会被拒绝（403 origin_forbidden）。请将其加入 config.json 的 "origins" 并重启主机。`);
+          }
+          console.log(`一次性浏览器配对链接（有效期 5 分钟，仅限一台新浏览器；邀请 ID：${invitation.id}）：\n${link}`);
+          try { console.log(await terminalPairingQr(link)); } catch { console.error("链接超出终端二维码容量；请直接复制上面的链接在浏览器中打开。"); }
+        }
+        console.log(`\n下一步：\n  1. 在浏览器中打开上面的链接，点击「配对此设备」获取 8 位配对码\n  2. 在此终端批准配对：tarobot devices approve <8位配对码>\n  3. 后续查看或撤销已配对浏览器：tarobot devices list / tarobot devices revoke <deviceId> --yes`);
+      }
+      return;
+    }
     let routes: Route[];
     let candidates: NetworkCandidateMeta[] | undefined;
     let windowsFirewall: WindowsFirewallStatus | undefined;

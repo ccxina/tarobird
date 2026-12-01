@@ -392,7 +392,12 @@ flowchart TB
 
 ## 无界面主机（TaroBird CLI）
 
-在电脑或服务器上安装 TaroBird CLI，无需打开桌面 App 即可作为主机运行，手机照常连接、派发任务与接收文件。Dot、Grok 等能够执行命令的助手，也可以通过 CLI 调用 TaroBird 中的 Bot 完成工作。[安装与命令](docs/host-cli.md) · [详细说明](docs/details.zh-CN.md#不开桌面窗口也可以运行主机)
+在电脑或服务器上安装 TaroBird CLI，无需打开桌面 App 即可作为主机运行，也无需先安装原生客户端：主机直接提供完整网页版，可在终端生成一次性浏览器配对链接并批准首个浏览器，手机之后也可照常连接。
+
+- **在主机本机的浏览器打开**：运行 `tarobot pair --browser`，在**主机本机**浏览器打开输出的 `http://127.0.0.1:<端口>/#pair=...` 链接，点击 **配对此设备** 后运行 `tarobot devices approve <8位配对码>`（注意：在笔记本上打开 `127.0.0.1` 访问的是笔记本自身，不是远程服务器）。
+- **在其他设备的浏览器打开**：在主机 `config.json` 的 `"origins"` 中配置受信任 HTTPS 来源，运行 `tarobot pair --browser --url https://<your-host>[:port]`（或 `--cloudflare`），在笔记本或手机浏览器打开链接并用 `tarobot devices approve <8位配对码>` 批准。
+
+Dot、Grok 等能够执行命令的助手，也可以通过 CLI 调用 TaroBird 中的 Bot 完成工作。[浏览器网页版指南](docs/client/web-client.zh-CN.md) · [安装与命令](docs/host-cli.md) · [详细说明](docs/details.zh-CN.md#不开桌面窗口也可以运行主机)
 
 ## Bot 隔离与共享
 

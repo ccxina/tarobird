@@ -140,7 +140,16 @@ tarobot init --name "Mac mini"
 tarobot doctor
 tarobot service install
 tarobot start
+# 在浏览器中打开（无需先安装原生 App）：
+# 1) 浏览器在主机本机（127.0.0.1 仅在本机有效，不能从笔记本访问远程服务器）：
+tarobot pair --browser
+# 2) 浏览器在其他设备（需配置受信任 HTTPS 并在 config.json 的 origins 加入精确来源）：
+# tarobot pair --browser --url https://hub.example.com:8443
+# 打开链接点击「配对此设备」后，在终端批准 8 位配对码：
+tarobot devices approve 12345678
 ```
+
+主机已自带网页客户端，详细浏览器配对、HTTPS/`origins` 配置与吊销说明见[在浏览器中使用 TaroBird](client/web-client.zh-CN.md)。
 
 安装包从 [GitHub Releases](https://github.com/cloveric/tarobird/releases) 下载。不向 npm 公共仓库发布；这里是本地安装下载的包。需要兼容 Node（Node 22.12+；建议使用官方 Node 24）。安装该归档后可以直接执行上面的服务命令，无需从源码重新打包。后台服务会把经过验证的包和 Node 固定到专属运行时目录，不依赖源码目录或 App 自更新后的路径。
 

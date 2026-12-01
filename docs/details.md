@@ -204,12 +204,17 @@ tarobot init --name "Mac mini"
 tarobot doctor
 tarobot service install
 tarobot start
-tarobot pair --lan
+# Open in a browser on this host (no native App required; loopback 127.0.0.1 only works on the host itself):
+tarobot pair --browser
+# Or open in a browser on another device via a trusted HTTPS origin listed in config.json "origins":
+# tarobot pair --browser --url https://hub.example.com:8443
+# Or pair a phone over LAN:
+# tarobot pair --lan
 tarobot devices pending
 tarobot devices approve 12345678
 ```
 
-Replace `12345678` with the actual code displayed by your phone. `tarobot run` is the foreground alternative: closing that process stops its host. With the service installed, `tarobot start` asks the background service to run; the command can exit while the host stays online. Use `tarobot status`, `tarobot doctor` and `tarobot logs` to inspect it.
+Replace `12345678` with the actual code displayed by your browser or phone. See [Use TaroBird in a Browser](client/web-client.md) for local vs remote HTTPS/Origin setup and browser revocation (`tarobot devices revoke <deviceId> --yes`). `tarobot run` is the foreground alternative: closing that process stops its host. With the service installed, `tarobot start` asks the background service to run; the command can exit while the host stays online. Use `tarobot status`, `tarobot doctor` and `tarobot logs` to inspect it.
 
 These are current-user services, normally started at login. The computer must stay awake and reachable; shutdown or logout affects availability. Away-from-home access needs reachable Tailscale or an already configured VPS relay. Pairing commands do not deploy a relay.
 
