@@ -756,3 +756,59 @@ test('adaptive resolution: lowers resolution before coarsening QP under congesti
   assert.equal(encoders.length, encoderCountBeforeStop, 'aborted resize never creates an encoder after stop');
   assert.equal(core.sessions.size, 0);
 });
+
+test('adaptive resolution: skips unsupported ladder step to next supported rung, and falls back to full QP ramp when no lower rung is supported (#80 R2)', async () => {
+  const runCase = async (supportedWidths) => {
+    const intervals = [];
+    const sent = [], encoders = [], probed = [];
+    let clock = 1_800_000_000_000, perf = 0;
+    class Encoder {
+      static async isConfigSupported(config) {
+        probed.push(`${config.width}x${config.height}`);
+        return { supported: config.bitrateMode === 'quantizer' && supportedWidths.has(config.width) };
+      }
+      constructor({ output, error }) { this.output = output; this.error = error; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encodes = []; encoders.push(this); }
+      configure(config) { this.config = config; this.state = 'configured'; }
+      encode(frame, options) { this.encodes.push({ timestamp: frame.timestamp, options }); }
+      close() { this.state = 'closed'; }
+    }
+    const track = { stopped: false, stop() { this.stopped = true; }, getSettings: () => ({ cursor: 'always', width: 1920, height: 1080 }), addEventListener() {} };
+    class Processor {
+      constructor() {
+        this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) };
+      }
+    }
+    const core = createCaptureCore({ send: m => sent.push(m), getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
+      VideoEncoder: Encoder, VideoFrame: class { constructor(_c, o) { this.timestamp = o?.timestamp ?? 0; this.close = () => {}; } }, OffscreenCanvas: class { constructor(w, h) { this.width = w; this.height = h; } getContext() { return { drawImage() {} }; } },
+      MediaStreamTrackProcessor: Processor, writeScreenFrame, now: () => Math.round(clock), perf: () => perf,
+      timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: fn => { intervals.push(fn); return intervals.length; }, clearInterval() {} } });
+
+    await core.handle({ type: 'start', sessionId: 's1', streamGeneration: 1, geometryRevision: 1, codecs: ['h264'], encode: { width: 1920, height: 1080 }, fps: 60, profile: { qpBase: 28, qpMax: 40 }, adaptiveResolution: true });
+    await tick();
+    const adapt = intervals[0];
+    const session = core.sessions.get('s1');
+    for (let s = 0; s < 14; s++) {
+      perf += 1000; clock += 1000;
+      session.starved = 1;
+      adapt();
+      await tick(); await tick();
+    }
+    return { session, sent, encoders, probed };
+  };
+
+  // Case A: 1440x810 is unsupported, 960x540 IS supported -> skips 1440x810 cleanly, adopts 960x540, and probes 1440x810 only once (3 rates x 2 bitrateModes = 6).
+  const skipped = await runCase(new Set([1920, 960]));
+  assert.deepEqual(skipped.session.encode, { width: 960, height: 540 });
+  const streamWidths = skipped.sent.filter(m => m.type === 'stream').map(m => m.stream.width);
+  assert.deepEqual(streamWidths, [1920, 960]);
+  assert.equal(skipped.probed.filter(k => k === '1440x810').length, 6, '1440x810 is probed for one config attempt only and never re-probed');
+
+  // Case B: NO lower rung is supported -> keeps running 1920x1080 encoder AND resumes full QP ramp up to qpMax (40).
+  const qpFallback = await runCase(new Set([1920]));
+  assert.deepEqual(qpFallback.session.encode, { width: 1920, height: 1080 });
+  assert.equal(qpFallback.encoders.length, 1, 'running encoder stays alive without teardown');
+  assert.equal(qpFallback.encoders[0].state, 'configured');
+  assert.equal(qpFallback.session.qp, 40, 'full QP ramp to qpMax restored when no lower rung is supported');
+  assert.equal(qpFallback.probed.filter(k => k === '1440x810').length, 6, '1440x810 never re-probed across 14 congestion windows');
+  assert.equal(qpFallback.probed.filter(k => k === '960x540').length, 6, '960x540 never re-probed across 14 congestion windows');
+});

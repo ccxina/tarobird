@@ -133,7 +133,7 @@ export function createCaptureCore(env) {
     const baseEncode = { width: encode.width, height: encode.height };
     const ladder = adaptiveResolution === true ? screenAdaptiveResolutionLadder(baseEncode.width, baseEncode.height) : [baseEncode];
     const session = { sessionId, codecs, encode: ladder[0], baseEncode, ladder, adaptiveResolution: adaptiveResolution === true && ladder.length > 1,
-      resIndex: 0, resChangedAt: -Infinity, resCalm: 0, resizing: false, resizeToken: 0,
+      resIndex: 0, resChangedAt: -Infinity, resCalm: 0, resizing: false, resizeToken: 0, unsupportedResolutions: new Set(),
       profile: settings, interval: 1000 / settings.fps, sequence: 0, nextRtcSequence: SCREEN_RTC_SEQUENCE_START, outstanding: new Map(), pendingOutput: [],
       geometryRevision, streamGeneration: 0, paused: false, needKey: true, qp: settings.qpBase, crowded: 0, encoded: 0, calm: 0, held: undefined, dueAt: -Infinity, epoch: 0,
       // The viewer's capacity, the shortest network round trip its receipts have shown and the pace they come back at
@@ -201,30 +201,66 @@ export function createCaptureCore(env) {
     timers.clearTimeout(session.outputTimer); session.outputTimer = undefined;
     if (encoder && encoder.state !== 'closed') { try { encoder.close(); } catch { /* closed */ } }
   }
-  async function reconfigureResolution(session, nextIndex) {
+  const resolutionKey = (size) => `${size.width}x${size.height}`;
+  function nextSupportedLadderIndex(session, direction) {
+    for (let idx = session.resIndex + direction; idx >= 0 && idx < session.ladder.length; idx += direction) {
+      if (!session.unsupportedResolutions.has(resolutionKey(session.ladder[idx]))) return idx;
+    }
+    return -1;
+  }
+  async function reconfigureResolution(session, direction) {
     if (!session.adaptiveResolution || session.paused || session.rtcOnly || session.resizing || !session.chosen) return;
-    const nextEncode = session.ladder[nextIndex];
-    if (!nextEncode || (nextEncode.width === session.encode.width && nextEncode.height === session.encode.height)) return;
+    if (direction !== 1 && direction !== -1) return;
     const beforeEpoch = session.epoch, generation = session.streamGeneration, token = ++session.resizeToken;
     session.resizing = true;
     let chosen;
-    try { chosen = await config(session, nextEncode, session.chosen.codec); }
-    catch { if (session.resizeToken === token) session.resizing = false; return; }
+    let chosenIndex = -1;
+    let chosenEncode;
+    for (let idx = session.resIndex + direction; idx >= 0 && idx < session.ladder.length; idx += direction) {
+      const candidate = session.ladder[idx];
+      if (!candidate || (candidate.width === session.encode.width && candidate.height === session.encode.height)) continue;
+      const key = resolutionKey(candidate);
+      if (session.unsupportedResolutions.has(key)) continue;
+      try {
+        chosen = await config(session, candidate, session.chosen.codec);
+        chosenIndex = idx;
+        chosenEncode = candidate;
+        break;
+      } catch {
+        // Record unsupported resolution for this session so adaptive logic moves on
+        // to the next supported ladder step or falls back to normal QP adaptation.
+        session.unsupportedResolutions.add(key);
+        if (!live(session, beforeEpoch) || session.resizeToken !== token || session.paused || session.rtcOnly || session.streamGeneration !== generation) {
+          if (session.resizeToken === token) session.resizing = false;
+          return;
+        }
+      }
+    }
+    if (!chosen || !chosenEncode || chosenIndex < 0) {
+      if (session.resizeToken === token) {
+        session.resizing = false;
+        // If no lower ladder resolution is supported during step-down, resume full QP ramp immediately.
+        if (direction === 1 && nextSupportedLadderIndex(session, 1) === -1) {
+          session.qp = Math.min(session.profile.qpMax, session.qp + 3);
+        }
+      }
+      return;
+    }
     if (!live(session, beforeEpoch) || session.resizeToken !== token || session.paused || session.rtcOnly || session.streamGeneration !== generation) {
       if (session.resizeToken === token) session.resizing = false;
       return;
     }
     retire(session);
     const epoch = session.epoch;
-    session.resIndex = nextIndex;
-    session.encode = nextEncode;
+    session.resIndex = chosenIndex;
+    session.encode = chosenEncode;
     session.chosen = chosen;
     session.resChangedAt = perf();
     session.qp = session.profile.qpBase;
     session.needKey = true;
     session.chainStarted = false;
     try {
-      session.canvas = new OffscreenCanvas(nextEncode.width, nextEncode.height);
+      session.canvas = new OffscreenCanvas(chosenEncode.width, chosenEncode.height);
       session.context = session.canvas.getContext('2d', { alpha: false, desynchronized: true });
       const encoder = new VideoEncoder({
         output: chunk => output(session, epoch, generation, chunk),
@@ -233,7 +269,7 @@ export function createCaptureCore(env) {
       encoder.configure(chosen.config);
       session.encoder = encoder;
       send({ type: 'stream', sessionId: session.sessionId, stream: { type: 'stream', streamGeneration: generation, geometryRevision: session.geometryRevision, codec: chosen.codec, codecString: chosen.codecString,
-        width: nextEncode.width, height: nextEncode.height, contentRect: { x: 0, y: 0, width: nextEncode.width, height: nextEncode.height } } });
+        width: chosenEncode.width, height: chosenEncode.height, contentRect: { x: 0, y: 0, width: chosenEncode.width, height: chosenEncode.height } } });
       pump(session);
     } catch (error) {
       if (sessions.get(session.sessionId) === session) fail(session, 'screen_capture_failed', error);
@@ -442,8 +478,9 @@ export function createCaptureCore(env) {
       const elapsed = perf() - session.resChangedAt;
       if (congested) {
         session.calm = 0; session.resCalm = 0;
-        if (session.resIndex < session.ladder.length - 1) {
-          if (session.qp >= qpSoftMax && elapsed >= 2000 && !session.resizing) void reconfigureResolution(session, session.resIndex + 1);
+        const nextDown = nextSupportedLadderIndex(session, 1);
+        if (nextDown !== -1) {
+          if (session.qp >= qpSoftMax && elapsed >= 2000 && !session.resizing) void reconfigureResolution(session, 1);
           else session.qp = Math.min(qpSoftMax, session.qp + 3);
         } else {
           session.qp = Math.min(qpMax, session.qp + 3);
@@ -452,10 +489,11 @@ export function createCaptureCore(env) {
         session.calm = 0; session.resCalm = 0;
       } else {
         if (++session.calm >= 3) session.qp = Math.max(qpBase, session.qp - 1);
-        if (session.resIndex > 0 && session.qp === qpBase && session.bucket >= PACE_BURST_BYTES / 2) {
+        const nextUp = nextSupportedLadderIndex(session, -1);
+        if (nextUp !== -1 && session.qp === qpBase && session.bucket >= PACE_BURST_BYTES / 2) {
           if (++session.resCalm >= 6 && elapsed >= 6000 && !session.resizing) {
             session.resCalm = 0; session.calm = 0;
-            void reconfigureResolution(session, session.resIndex - 1);
+            void reconfigureResolution(session, -1);
           }
         } else {
           session.resCalm = 0;
