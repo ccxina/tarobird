@@ -251,10 +251,17 @@ function resolveRouteDiagnosis(
     };
   }
 
-  if (parsed.length > 0 && parsed.every((entry) => entry.reason === "tls-untrusted")) {
+  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
+  if (untrusted.length > 0) {
+    const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
+    const allRemoteUntrusted = untrusted.every((entry) => entry.kind === "public" || entry.kind === "vps");
     return {
       code: "tls-untrusted",
-      message: t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。"),
+      message: allTailscaleUntrusted
+        ? t("Tailscale 线路证书不受信任：手动修改局域网地址为 Tailscale IP 不会继承主机私有 CA。请在主机开启 Tailscale 后使用「扫描二维码更新连接」导入专用邀请，或先在局域网连上主机同步线路。")
+        : allRemoteUntrusted
+          ? t("转发或公网线路证书不受信任：请确认目标地址提供受系统信任的完整 HTTPS 证书链；若使用 Lucky 等端口转发/反向代理，TLS 透传需要主机证书覆盖该域名/IP，而反向代理终止 TLS 请改用 Tailscale、VPS 中转或 Cloudflare Tunnel。")
+          : t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。"),
       actionRequired: true,
     };
   }

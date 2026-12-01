@@ -514,6 +514,8 @@ fn classify_error_chain(
     fallback: &'static str,
 ) -> &'static str {
     let mut pin_mismatch = false;
+    let mut tls_hostname_mismatch = false;
+    let mut tls_cert_expired = false;
     let mut tls_untrusted = false;
     let mut connection_refused = false;
     let mut dns_failed = false;
@@ -537,14 +539,23 @@ fn classify_error_chain(
                 {
                     pin_mismatch = true;
                 }
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. },
+                ) => tls_hostname_mismatch = true,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired | rustls::CertificateError::NotValidYet,
+                ) => tls_cert_expired = true,
                 rustls::Error::InvalidCertificate(_) => tls_untrusted = true,
+                rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired) => {
+                    tls_cert_expired = true;
+                }
                 rustls::Error::AlertReceived(alert)
                     if matches!(
                         alert,
                         rustls::AlertDescription::BadCertificate
                             | rustls::AlertDescription::UnsupportedCertificate
                             | rustls::AlertDescription::CertificateRevoked
-                            | rustls::AlertDescription::CertificateExpired
                             | rustls::AlertDescription::CertificateUnknown
                             | rustls::AlertDescription::UnknownCA
                     ) =>
@@ -587,6 +598,10 @@ fn classify_error_chain(
 
     if pin_mismatch {
         "tls_identity_mismatch"
+    } else if tls_hostname_mismatch {
+        "native_tls_hostname_mismatch"
+    } else if tls_cert_expired {
+        "native_tls_cert_expired"
     } else if tls_untrusted {
         "native_tls_untrusted"
     } else if connection_refused {
@@ -634,6 +649,18 @@ mod tests {
             rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
         );
         assert_eq!(classify_error_chain(&untrusted, false, "tls_connection_failed"), "native_tls_untrusted");
+
+        let mismatch_name = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
+        );
+        assert_eq!(classify_error_chain(&mismatch_name, false, "tls_connection_failed"), "native_tls_hostname_mismatch");
+
+        let expired = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+        );
+        assert_eq!(classify_error_chain(&expired, false, "tls_connection_failed"), "native_tls_cert_expired");
 
         let pin_mismatch = io::Error::new(
             io::ErrorKind::InvalidData,

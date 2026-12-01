@@ -7360,5 +7360,7 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "Tailscale 线路证书不受信任：手动修改局域网地址为 Tailscale IP 不会继承主机私有 CA。请在主机开启 Tailscale 后使用「扫描二维码更新连接」导入专用邀请，或先在局域网连上主机同步线路。": "Tailscale route certificate is untrusted: manually editing a LAN URL to a Tailscale IP does not carry the host's route-scoped private CA. Enable Tailscale on the host and scan a fresh Tailscale QR code via \"Scan QR to update connection\", or reconnect on LAN once so host routes sync.",
+  "转发或公网线路证书不受信任：请确认目标地址提供受系统信任的完整 HTTPS 证书链；若使用 Lucky 等端口转发/反向代理，TLS 透传需要主机证书覆盖该域名/IP，而反向代理终止 TLS 请改用 Tailscale、VPS 中转或 Cloudflare Tunnel。": "Forwarded or public route certificate is untrusted: verify the endpoint serves a complete system-trusted HTTPS certificate chain. With port-forwarding or reverse-proxy tools (such as Lucky), TLS passthrough requires a host certificate covering that domain/IP, while TLS termination is not compatible with leaf-pinned direct routes—use Tailscale, a VPS relay, or Cloudflare Tunnel."
 }
