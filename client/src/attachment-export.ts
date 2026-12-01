@@ -16,7 +16,15 @@ export type ExportStage = "choosing" | "saving" | "preparing" | "sharing" | "han
  * download handed to the browser. "opened" only confirms launching the Android
  * chooser, not which app the user chose. No handoff confirms a file on disk. */
 export type ExportDelivery = "saved" | "shared" | "browser" | "opened";
-export type ExportReport = { browserLock?: string; savedKey?: string; stage?: (stage: ExportStage) => void; delivered?: (delivery: ExportDelivery, savedPath?: string, savedLocation?: string) => void };
+export type ExportReport = { browserLock?: string; savedKey?: string; signal?: AbortSignal; stage?: (stage: ExportStage) => void; delivered?: (delivery: ExportDelivery, savedPath?: string, savedLocation?: string) => void };
+function throwIfExportAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const error = new Error("export_aborted");
+  error.name = "AbortError";
+  throw error;
+}
 export function canRevealSavedAttachment(): boolean { return isDesktop(); }
 export const isAndroidApk = isAndroidPackage;
 /** Confirmed saves supply a desktop path or Android content URI. Native code
@@ -115,26 +123,35 @@ export async function exportAttachment(blob: Blob, rawName: string, report: Expo
     report.delivered?.("saved", savedPath); return true;
   }
   if (Capacitor.isNativePlatform()) {
+    throwIfExportAborted(report.signal);
     report.stage?.("preparing");
     const { Filesystem, Directory } = await import("@capacitor/filesystem");
+    throwIfExportAborted(report.signal);
     const base = "tarocub-exports";
     // On the next export, sweep copies older than 24h. This is not a timer or
     // a deletion deadline; receivers may read after the share sheet closes.
     const previous = await Filesystem.readdir({ path: base, directory: Directory.Cache }).catch(() => ({ files: [] }));
     for (const file of previous.files) if (/^\d+-[0-9a-f-]+$/.test(file.name) && Number(file.name.split("-")[0]) < Date.now() - 86_400_000) await Filesystem.rmdir({ path: `${base}/${file.name}`, directory: Directory.Cache, recursive: true }).catch(() => undefined);
+    throwIfExportAborted(report.signal);
     const folder = `${base}/${Date.now()}-${crypto.randomUUID()}`; const path = `${folder}/${name}`;
     await Filesystem.mkdir({ path: folder, directory: Directory.Cache, recursive: true });
     try {
+      throwIfExportAborted(report.signal);
       await Filesystem.writeFile({ path, directory: Directory.Cache, data: "" });
       for (let offset = 0; offset < blob.size; offset += CHUNK) {
+        throwIfExportAborted(report.signal);
         const bytes = new Uint8Array(await blob.slice(offset, offset + CHUNK).arrayBuffer()); let binary = "";
         for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        throwIfExportAborted(report.signal);
         await Filesystem.appendFile({ path, directory: Directory.Cache, data: btoa(binary) });
       }
+      throwIfExportAborted(report.signal);
       const { uri } = await Filesystem.getUri({ path, directory: Directory.Cache });
+      throwIfExportAborted(report.signal);
       if (action === "save") {
         report.stage?.(Capacitor.getPlatform() === "ios" ? "choosing" : "saving");
         const plugin = registerPlugin<{ save(options: { uri: string; mime: string; key?: string }): Promise<{ saved: boolean; location?: string; uri?: string }> }>("TaroBotAttachmentSaver");
+        throwIfExportAborted(report.signal);
         const result = await plugin.save({ uri, mime: blob.type, ...(report.savedKey ? { key: report.savedKey } : {}) });
         if (result.saved === false) return false;
         if (result.saved !== true) throw new Error("attachment_save_unconfirmed");
@@ -144,13 +161,19 @@ export async function exportAttachment(blob: Blob, rawName: string, report: Expo
       } else if (action === "external" && Capacitor.getPlatform() === "android") {
         report.stage?.("opening");
         const plugin = registerPlugin<{ open(options: { uri: string; mime: string; title: string }): Promise<void> }>("TaroBotAttachmentOpener");
+        throwIfExportAborted(report.signal);
         await plugin.open({ uri, mime: blob.type, title: t("用其他应用打开") });
       } else {
         report.stage?.("sharing");
         const { Share } = await import("@capacitor/share");
+        throwIfExportAborted(report.signal);
         await Share.share({ title: name, files: [uri] });
       }
     } catch (error) {
+      if (report.signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+        await Filesystem.rmdir({ path: folder, directory: Directory.Cache, recursive: true }).catch(() => undefined);
+        throw error;
+      }
       // @capacitor/share 8 rejects with exactly "Share canceled" on iOS (no completed
       // activity) and Android (chooser cancelled while this activity was not
       // stopped). A target that opens without covering the app can therefore be

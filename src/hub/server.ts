@@ -2410,6 +2410,8 @@ export class HubServer {
               };
               if (download.size === 0) {
                 await download.verifyUnchanged();
+                await authorize();
+                controller.signal.throwIfAborted();
                 writeDownloadHeaders();
                 res.end();
               } else {
@@ -2419,12 +2421,18 @@ export class HubServer {
                   const remaining = download.size - sent;
                   const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
                   const { bytesRead } = await download.handle.read(chunk, 0, chunk.length, sent);
+                  controller.signal.throwIfAborted();
                   if (bytesRead <= 0) throw new HubError("workspace_files_changed_during_read", 409);
                   const slice = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
                   sent += bytesRead;
-                  // Re-verify file identity and mtime/ctime before transmitting the
-                  // final chunk so mid-read changes never deliver a full-length body.
-                  if (sent === download.size) await download.verifyUnchanged();
+                  // Re-verify file identity/mtime, authorization, and cancellation before
+                  // transmitting the final chunk so revocation or mid-read changes never
+                  // deliver a full-length body.
+                  if (sent === download.size) {
+                    await download.verifyUnchanged();
+                    await authorize();
+                    controller.signal.throwIfAborted();
+                  }
                   writeDownloadHeaders();
                   if (!res.write(slice)) {
                     await new Promise<void>((resolve, reject) => {
@@ -2437,6 +2445,7 @@ export class HubServer {
                     });
                   }
                 }
+                controller.signal.throwIfAborted();
                 res.end();
               }
             } catch (error) {

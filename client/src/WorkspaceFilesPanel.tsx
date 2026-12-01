@@ -492,8 +492,9 @@ export function WorkspaceFilesPanel({
       );
       if (scopeGenRef.current !== gen || externalSeqRef.current !== seq || signal.aborted) return;
       await openAttachmentExternally(blob, name, {
+        signal,
         stage: (stage) => {
-          if (scopeGenRef.current !== gen || externalSeqRef.current !== seq) return;
+          if (scopeGenRef.current !== gen || externalSeqRef.current !== seq || signal.aborted) return;
           setExternalStage(stage === "preparing" ? t("正在获取文件…") : t("正在调起其他应用…"));
         },
       });
@@ -614,6 +615,22 @@ export function WorkspaceFilesPanel({
       externalSeqRef.current += 1;
     };
   }, [conversationId, botId, connection]);
+
+  // Cancel any in-flight external-app handoff when hiding the panel or leaving the selected file.
+  useEffect(() => {
+    if (!visible) {
+      externalAbortRef.current?.abort();
+      externalAbortRef.current = null;
+      externalSeqRef.current += 1;
+      setExternalBusy(false);
+      setExternalStage("");
+    }
+    return () => {
+      externalAbortRef.current?.abort();
+      externalAbortRef.current = null;
+      externalSeqRef.current += 1;
+    };
+  }, [visible, selectedPath]);
 
   // Initial load & refresh on new turns while visible
   useEffect(() => {

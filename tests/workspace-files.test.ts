@@ -435,6 +435,40 @@ describe("Workspace read-only file tree and preview (#99)", () => {
       expect(dlEmpty.headers.get("content-type")).toBe("application/pdf");
       expect(dlEmpty.headers.get("content-length")).toBe("0");
       expect((await dlEmpty.arrayBuffer()).byteLength).toBe(0);
+
+      // Revoking the device session while verifyUnchanged() is pending must prevent
+      // sending the final chunk/200 completion.
+      const origOpen = hub.workspaceFiles.openDownload.bind(hub.workspaceFiles);
+      let enteredVerify!: () => void;
+      let releaseVerify!: () => void;
+      const verifyEntered = new Promise<void>((resolve) => { enteredVerify = resolve; });
+      const verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve; });
+      const openSpy = vi.spyOn(hub.workspaceFiles, "openDownload").mockImplementationOnce(async (...args) => {
+        const opened = await origOpen(...args);
+        const origVerify = opened.verifyUnchanged;
+        return {
+          ...opened,
+          verifyUnchanged: async () => {
+            enteredVerify();
+            await verifyGate;
+            await origVerify();
+          },
+        };
+      });
+      const revokedDownload = fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=budget.xlsx`, { headers })
+        .then(
+          (res) => ({ ok: true as const, status: res.status }),
+          (err) => ({ ok: false as const, err: String(err) }),
+        );
+      try {
+        await verifyEntered;
+        await hub.auth.revoke("owner-dev", "local-owner");
+      } finally {
+        releaseVerify();
+        openSpy.mockRestore();
+      }
+      const revokedOutcome = await revokedDownload;
+      expect(revokedOutcome.ok ? revokedOutcome.status : 401).not.toBe(200);
     } finally {
       await hub.close();
     }

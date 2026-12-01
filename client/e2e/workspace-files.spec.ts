@@ -670,8 +670,12 @@ test("phone workspace files hand binary, previewable, and confirmed-sensitive fi
         platform: "android" as "android" | "ios",
         fail: "",
         files: {} as Record<string, string>,
+        removed: [] as string[],
         opened: [] as Array<{ uri: string; mime: string; title: string }>,
         shared: [] as Array<{ title: string; files: string[] }>,
+        pauseGetUri: false,
+        getUriPaused: false,
+        releaseGetUri: null as (() => void) | null,
       };
       w.__wfExternal = state;
       cap.isNativePlatform = () => true;
@@ -684,10 +688,17 @@ test("phone workspace files hand binary, previewable, and confirmed-sensitive fi
       cap.nativePromise = async (plugin: string, method: string, options: any) => {
         if (plugin === "Filesystem") {
           if (method === "readdir") return { files: [] };
-          if (method === "mkdir" || method === "rmdir") return {};
+          if (method === "mkdir") return {};
+          if (method === "rmdir") { state.removed.push(options.path); return {}; }
           if (method === "writeFile") { state.files[options.path] = options.data ?? ""; return {}; }
           if (method === "appendFile") { state.files[options.path] = (state.files[options.path] ?? "") + (options.data ?? ""); return {}; }
-          if (method === "getUri") return { uri: `file:///cache/${options.path}` };
+          if (method === "getUri") {
+            if (state.pauseGetUri) {
+              state.getUriPaused = true;
+              await new Promise<void>((resolve) => { state.releaseGetUri = resolve; });
+            }
+            return { uri: `file:///cache/${options.path}` };
+          }
         }
         if (plugin === "TaroBotAttachmentOpener" && method === "open") {
           if (state.fail) throw new Error(state.fail);
@@ -766,6 +777,30 @@ test("phone workspace files hand binary, previewable, and confirmed-sensitive fi
     await page.evaluate(() => { (window as any).__wfExternal.platform = "android"; (window as any).__wfExternal.fail = "attachment_reader_missing"; });
     await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).click();
     await expect(filesPanel.locator(".wf-external-banner.is-error")).toContainText("请安装对应的阅读应用");
+
+    // 6. Closing the Files panel while native cache preparation (`Filesystem.getUri`) is in flight aborts handoff,
+    // never invokes the external opener late, and cleans up the temporary cache folder.
+    await filesPanel.getByRole("button", { name: "返回目录", exact: true }).click();
+    await filesPanel.getByRole("button", { name: /budget\.xlsx/ }).first().click();
+    await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      s.fail = "";
+      s.pauseGetUri = true;
+      s.getUriPaused = false;
+      s.releaseGetUri = null;
+      s.removed = [];
+    });
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).last().click();
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.getUriPaused)).toBe(true);
+    await filesPanel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
+    await expect(filesPanel).toBeHidden();
+    await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      s.pauseGetUri = false;
+      s.releaseGetUri?.();
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.removed.length)).toBeGreaterThan(0);
+    expect(await page.evaluate(() => (window as any).__wfExternal.opened.length)).toBe(3);
 
     // Confirm host file bytes were never modified.
     const { readFile } = await import("node:fs/promises");
