@@ -210,11 +210,44 @@ describe("keyboard-shortcuts (#191)", () => {
     expect(order).toEqual(["start:CommandOrControl+Shift+U"]);
     releaseFirst();
     const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1).toEqual({ ok: false, reason: "superseded" });
+    expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
+    expect(order).toEqual([
+      "start:CommandOrControl+Shift+U",
+      "done:CommandOrControl+Shift+U",
+      "start:CommandOrControl+Shift+I",
+      "done:CommandOrControl+Shift+I",
+    ]);
     expect(getKeyboardShortcuts().show_app).toBe("Mod+Shift+I");
     expect(getGlobalShortcutRuntimeState().activeBinding).toBe("Mod+Shift+I");
     expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!).show_app).toBe("Mod+Shift+I");
+
+    // 3b. Slow pending boot restore failure MUST NOT be discarded when a conflicting edit is queued behind it!
+    localStorage.setItem(KEYBOARD_SHORTCUTS_STORAGE_KEY, JSON.stringify({ show_app: "Mod+Shift+U" }));
+    reloadKeyboardShortcutsFromStorage();
+    resetBootSyncForTests();
+    let releaseBoot!: () => void;
+    const bootGate = new Promise<void>((resolve) => { releaseBoot = resolve; });
+    (globalThis.window as unknown as Record<string, unknown>).__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+      if (accelerator === "CommandOrControl+Shift+U") {
+        await bootGate;
+        return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+      }
+      return { ok: true, registered: true, accelerator };
+    };
+    const bootPromise = syncDesktopGlobalShortcutsOnBoot();
+    // Queue a conflicting edit (Mod+Shift+K is used by side_chat) while boot restore is still pending:
+    const conflictingQueued = updateKeyboardShortcut("show_app", "Mod+Shift+K", true);
+    releaseBoot();
+    await bootPromise;
+    const conflictOutcome = await conflictingQueued;
+    expect(conflictOutcome).toEqual({ ok: false, reason: "conflict", conflictWith: "toggle_side" });
+    // Boot restore's real native failure state MUST be preserved (active=T, failed=U), NOT silently discarded!
+    expect(getGlobalShortcutRuntimeState()).toEqual({
+      status: "failed",
+      activeBinding: "Mod+Shift+T",
+      failedBinding: "Mod+Shift+U",
+    });
 
     // 4. Reset one & reset all
     const resetOne = await resetKeyboardShortcut("voice_message");

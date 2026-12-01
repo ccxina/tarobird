@@ -419,7 +419,6 @@ let globalRuntime: GlobalShortcutRuntimeState = {
 const listeners = new Set<() => void>();
 let storageBound = false;
 let globalMutationChain: Promise<unknown> = Promise.resolve();
-let globalMutationSeq = 0;
 
 function sameMap(a: KeyboardShortcutMap, b: KeyboardShortcutMap): boolean {
   return SHORTCUT_DEFINITIONS.every((def) => a[def.id] === b[def.id]);
@@ -575,9 +574,12 @@ async function applyGlobalShortcut(
   }
 }
 
-function enqueueGlobalShortcutTask<T>(task: (seq: number) => Promise<T>): Promise<T> {
-  const seq = ++globalMutationSeq;
-  const next = globalMutationChain.then(() => task(seq), () => task(seq));
+function enqueueGlobalShortcutTask<T>(task: () => Promise<T>): Promise<T> {
+  // Strictly FIFO-serialized: each task runs only after the prior native OS
+  // round-trip settles, so every executed task observes and applies the exact
+  // latest authoritative OS registration state even if a later queued task
+  // fails local validation/conflict or is a no-op.
+  const next = globalMutationChain.then(() => task(), () => task());
   globalMutationChain = next.then(() => undefined, () => undefined);
   return next;
 }
@@ -604,7 +606,7 @@ export async function updateKeyboardShortcut(
     return { ok: true, shortcuts: next };
   }
 
-  return enqueueGlobalShortcutTask(async (seq): Promise<ShortcutUpdateResult> => {
+  return enqueueGlobalShortcutTask(async (): Promise<ShortcutUpdateResult> => {
     const current = getKeyboardShortcuts();
     const conflictWith = findShortcutConflict(id, validated.binding, current, isMac);
     if (conflictWith) return { ok: false, reason: "conflict", conflictWith };
@@ -617,9 +619,6 @@ export async function updateKeyboardShortcut(
 
     const priorActive = globalRuntime.activeBinding;
     const outcome = await applyGlobalShortcut("show_app", validated.binding, priorActive);
-    if (seq !== globalMutationSeq) {
-      return { ok: false, reason: "superseded" };
-    }
     if (!outcome.ok) {
       // Keep the actually active OS binding synchronized in runtime state.
       const stillMatchesSaved = outcome.registered && outcome.activeBinding === current.show_app;
@@ -651,14 +650,13 @@ export async function resetKeyboardShortcut(id: ShortcutId): Promise<ShortcutUpd
 }
 
 export async function resetAllKeyboardShortcuts(): Promise<ShortcutUpdateResult> {
-  return enqueueGlobalShortcutTask(async (seq): Promise<ShortcutUpdateResult> => {
+  return enqueueGlobalShortcutTask(async (): Promise<ShortcutUpdateResult> => {
     const current = getKeyboardShortcuts();
     const needsGlobalReset = current.show_app !== DEFAULT_KEYBOARD_SHORTCUTS.show_app
       || globalRuntime.status === "failed"
       || globalRuntime.activeBinding !== DEFAULT_KEYBOARD_SHORTCUTS.show_app;
     if (needsGlobalReset) {
       const outcome = await applyGlobalShortcut("show_app", DEFAULT_KEYBOARD_SHORTCUTS.show_app, globalRuntime.activeBinding);
-      if (seq !== globalMutationSeq) return { ok: false, reason: "superseded" };
       if (!outcome.ok) {
         setGlobalRuntime({
           status: "failed",
@@ -688,10 +686,9 @@ export function syncDesktopGlobalShortcutsOnBoot(): Promise<void> {
   if (bootSynced) return Promise.resolve();
   bootSynced = true;
   if (!isDesktop() && !testGlobalShortcutUpdater()) return Promise.resolve();
-  return enqueueGlobalShortcutTask(async (seq) => {
+  return enqueueGlobalShortcutTask(async () => {
     const saved = getKeyboardShortcuts();
     const outcome = await applyGlobalShortcut("show_app", saved.show_app, DEFAULT_KEYBOARD_SHORTCUTS.show_app);
-    if (seq !== globalMutationSeq) return;
     if (outcome.ok) {
       setGlobalRuntime({
         status: "ok",

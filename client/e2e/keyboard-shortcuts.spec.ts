@@ -265,3 +265,49 @@ test("reconciles failed boot global shortcut restore (custom fallback to default
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("preserves pending boot restore failure when a conflicting global shortcut edit is queued behind it (#191)", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-boot-conflict-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+
+  try {
+    await page.addInitScript(() => {
+      const w = window as unknown as Record<string, any>;
+      localStorage.setItem("tarobot.keyboard-shortcuts.v1", JSON.stringify({ show_app: "Mod+Shift+U" }));
+      w.__bootAckGate = new Promise<void>((resolve) => { w.__releaseBootAck = resolve; });
+      w.__tarobotGlobalShortcutUpdate = async (_action: string, accelerator: string) => {
+        if (accelerator === "CommandOrControl+Shift+U") {
+          await w.__bootAckGate;
+          return { ok: false, registered: true, accelerator: "CommandOrControl+Shift+T" };
+        }
+        return { ok: true, registered: true, accelerator };
+      };
+    });
+
+    await pairDesktop(page, hub);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settingsDialog = page.locator("dialog.preferences-dialog");
+    await settingsDialog.locator('button[data-section="shortcuts"]').click();
+    const globalRow = settingsDialog.locator('[data-shortcut-id="show_app"]');
+
+    // While boot restore ack is still pending, attempt a conflicting binding (Meta/Ctrl+Shift+K = side_chat)
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    await globalRow.getByRole("button", { name: "修改", exact: true }).click();
+    await page.keyboard.press(`${modKey}+Shift+K`);
+
+    // Now release the pending boot restore failure ack (OS keeps T active while U failed)
+    await page.evaluate(() => { (window as unknown as Record<string, any>).__releaseBootAck?.(); });
+
+    // Conflict feedback appears for K, and after cancelling capture, the boot failure state MUST be shown (active T, alert, Retry)!
+    await expect(settingsDialog.locator(".shortcuts-feedback")).toContainText("侧边对话");
+    await page.keyboard.press("Escape");
+    await expect(globalRow.locator(".shortcut-kbd")).toContainText("T");
+    await expect(globalRow.getByRole("alert")).toContainText("未能注册已保存的全局快捷键");
+    await expect(globalRow.getByRole("button", { name: "重试注册", exact: true })).toBeVisible();
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
