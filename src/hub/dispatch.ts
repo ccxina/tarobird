@@ -1600,11 +1600,12 @@ export class HubDispatch {
             derivedRequestId(`stop_req_${snap.uncertain.remoteRequestId}_`, intent),
           ));
         } catch (error) {
-          if (error instanceof HubError && error.status === 404) {
+          if (error instanceof HubError && error.status === 404 && error.code === "ticket_not_found") {
             notFound = true;
           } else {
-            // Transport/5xx or 403/410 auth/membership errors cannot confirm the remote turn
-            // stopped or never existed: keep status='working', paused=true and marker intact (#88).
+            // Transport/5xx, generic route 404 (bot_message_peer_rejected), or 403/410 auth/membership
+            // errors cannot confirm the remote turn stopped or never existed: keep status='working',
+            // paused=true and marker intact (#88).
             return;
           }
         }
@@ -1725,7 +1726,7 @@ export class HubDispatch {
           derivedRequestId(`st_req_${snap.uncertain.remoteRequestId}_`, `${Date.now()}`),
         ));
       } catch (error) {
-        if (error instanceof HubError && error.status === 404) notFound = true;
+        if (error instanceof HubError && error.status === 404 && error.code === "ticket_not_found") notFound = true;
         else return;
       }
       if (notFound) {
@@ -1829,9 +1830,10 @@ export class HubDispatch {
               stoppedRemote = reply.stopped || reply.status === "cancelled";
               remoteStatus = reply.status;
             } catch (error) {
-              // Only 404 (ticket_not_found) confirms the remote ticket does not exist on the peer;
-              // transport/5xx and 403/410 auth/membership errors cannot confirm a live task stopped (#88).
-              if (error instanceof HubError && error.status === 404) {
+              // Only an explicit 404 ticket_not_found from the peer's dispatch handler confirms the remote
+              // ticket does not exist; generic route 404 (bot_message_peer_rejected), transport/5xx, and
+              // 403/410 auth/membership errors cannot confirm a live task stopped (#88).
+              if (error instanceof HubError && error.status === 404 && error.code === "ticket_not_found") {
                 const latestStop = await this.db.serial(async () => {
                   const current = this.ticket(await this.requireTicket(ticket.id));
                   return current.attempts.at(-1)?.stopRequested;

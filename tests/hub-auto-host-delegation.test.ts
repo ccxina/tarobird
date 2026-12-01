@@ -1372,5 +1372,201 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     await hubA.dispatch.sweep();
     expect((await hubA.dispatch.show(owner, r9SigTicket.id)).status).toBe("cancelled");
+
+    // --- 13. R10a: Generic route 404 {} (bot_message_peer_rejected) on /dispatch/stop MUST NOT
+    //         falsely settle uncertain OR confirmed remote tickets to cancelled (#88). ---
+    // 13a. Uncertain-start ticket hitting route 404 (bot_message_peer_rejected) on /dispatch/stop
+    const r10UncertainTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r10_uncertain_create",
+      title: "Route 404 on uncertain stop",
+      request: "Execute on C, drop ack, then return route 404 on stop",
+      conversationId: home.id,
+    });
+    let r10DropOnce = true;
+    let r10Route404OnStop = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r10DropOnce) {
+        r10DropOnce = false;
+        const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+        await hubC.store.db.run(
+          "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+          [accepted.messageId, accepted.botId],
+        );
+        throw new HubError("bot_message_transport_timeout", 504);
+      }
+      if (routePath === "/api/bot-messages/dispatch/stop" && r10Route404OnStop) {
+        throw new HubError("bot_message_peer_rejected", 404);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r10_uncertain_go",
+      ticketId: r10UncertainTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "bot_message_transport_timeout", status: 504 });
+    const r10UncertainCancelled = await hubA.dispatch.action("owner", r10UncertainTicket.id, {
+      requestId: "req_r10_uncertain_cancel",
+      action: "cancel",
+    });
+    expect(r10UncertainCancelled.status).toBe("working");
+    expect(r10UncertainCancelled.paused).toBe(true);
+    await hubA.dispatch.sweep();
+    // MUST stay working/paused with uncertain marker intact!
+    expect((await hubA.dispatch.show(owner, r10UncertainTicket.id)).status).toBe("working");
+    const r10UncertainMarker = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r10UncertainTicket.id}`],
+    );
+    expect(r10UncertainMarker).toBeTruthy();
+    const r10UncertainRemoteBefore = await hubC.store.db.get<{ input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, drop ack, then return route 404 on stop"],
+    );
+    expect(r10UncertainRemoteBefore?.stop_requested).toBeNull();
+    // Recover route -> sweep sends /dispatch/stop(cancel) and settles after C stops
+    r10Route404OnStop = false;
+    await hubA.dispatch.sweep();
+    const r10UncertainRemoteAfter = await hubC.store.db.get<{ input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, drop ack, then return route 404 on stop"],
+    );
+    expect(r10UncertainRemoteAfter?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r10UncertainRemoteAfter!.input_message_id, r10UncertainRemoteAfter!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r10UncertainTicket.id)).status).toBe("cancelled");
+
+    // 13b. Confirmed remote attempt hitting route 404 (bot_message_peer_rejected) on /dispatch/stop
+    const r10ConfirmedTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r10_confirmed_create",
+      title: "Route 404 on confirmed stop",
+      request: "Execute on C, confirm attempt, then return route 404 on stop",
+      conversationId: home.id,
+    });
+    hubA.dispatch.remote!.callPeer = origCallPeer;
+    const r10Started = await hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r10_confirmed_go",
+      ticketId: r10ConfirmedTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    expect(r10Started.status).toBe("working");
+    const r10ConfirmedRemote = await hubC.store.db.get<{ input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, confirm attempt, then return route 404 on stop"],
+    );
+    await hubC.store.db.run(
+      "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+      [r10ConfirmedRemote!.input_message_id, r10ConfirmedRemote!.bot_id],
+    );
+    r10Route404OnStop = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/stop" && r10Route404OnStop) {
+        throw new HubError("bot_message_peer_rejected", 404);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    const r10ConfirmedCancel = await hubA.dispatch.action("owner", r10ConfirmedTicket.id, {
+      requestId: "req_r10_confirmed_cancel",
+      action: "cancel",
+    });
+    expect(r10ConfirmedCancel.status).toBe("working");
+    expect(r10ConfirmedCancel.paused).toBe(true);
+    expect(r10ConfirmedCancel.attempts.at(-1)?.stopRequested).toBe("cancel");
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r10ConfirmedTicket.id)).status).toBe("working");
+    expect((await hubC.store.db.get<{ stop_requested: string | null }>(
+      "SELECT stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, confirm attempt, then return route 404 on stop"],
+    ))?.stop_requested).toBeNull();
+    r10Route404OnStop = false;
+    await hubA.dispatch.sweep();
+    expect((await hubC.store.db.get<{ stop_requested: string | null }>(
+      "SELECT stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, confirm attempt, then return route 404 on stop"],
+    ))?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r10ConfirmedRemote!.input_message_id, r10ConfirmedRemote!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r10ConfirmedTicket.id)).status).toBe("cancelled");
+
+    // --- 14. R10b: Pre-creation /dispatch/stop commits a durable stop tombstone on Host C so a
+    //         slow remoteDispatchWorker cannot create a working ticket after source settles cancelled,
+    //         and read-only /dispatch/status while worker prep is in flight returns 409 instead of
+    //         clearing the uncertain marker (#88). ---
+    const origWorkersC = hubC.dispatch.workers!;
+    const r10PreCreateTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r10_precreate_create",
+      title: "Pre-creation cancel tombstone",
+      request: "Pause worker prep on C, timeout run, cancel, then release prep",
+      conversationId: home.id,
+    });
+    let r10PrepEntered!: () => void;
+    const r10PrepEnteredPromise = new Promise<void>(r => { r10PrepEntered = r; });
+    let r10ReleasePrep!: () => void;
+    const r10PrepGate = new Promise<void>(r => { r10ReleasePrep = r; });
+    (hubC.dispatch as { workers: unknown }).workers = {
+      ...origWorkersC,
+      remoteDispatchWorker: async () => {
+        r10PrepEntered();
+        await r10PrepGate;
+        return "w_c_codex";
+      },
+    };
+    let r10RealRunPromise: Promise<unknown> | undefined;
+    let r10TimeoutOnce = true;
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run" && r10TimeoutOnce) {
+        r10TimeoutOnce = false;
+        r10RealRunPromise = origCallPeer(host, sourceBot, routePath, data, requestId);
+        await r10PrepEnteredPromise;
+        throw new HubError("bot_message_transport_timeout", 504);
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r10_precreate_go",
+      ticketId: r10PreCreateTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toMatchObject({ code: "bot_message_transport_timeout", status: 504 });
+
+    // Read-only status sweep BEFORE cancel MUST see 409 dispatch_run_in_progress and retain uncertain marker!
+    await hubA.dispatch.sweep();
+    const r10MarkerDuringPrep = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r10PreCreateTicket.id}`],
+    );
+    expect(r10MarkerDuringPrep).toBeTruthy();
+
+    // Now owner cancels -> Host C persists durable stop tombstone and returns 404 ticket_not_found -> Source settles cancelled!
+    await hubA.dispatch.action("owner", r10PreCreateTicket.id, {
+      requestId: "req_r10_precreate_cancel",
+      action: "cancel",
+    });
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r10PreCreateTicket.id)).status).toBe("cancelled");
+
+    // Release Host C's paused remoteDispatchWorker -> MUST reject with 409 ticket_cancelled and create ZERO ticket/chat!
+    r10ReleasePrep();
+    await expect(r10RealRunPromise!).rejects.toMatchObject({ code: "ticket_cancelled", status: 409 });
+    const r10GhostTickets = await hubC.store.db.all(
+      "SELECT id FROM remote_dispatch_tickets WHERE request=?",
+      ["Pause worker prep on C, timeout run, cancel, then release prep"],
+    );
+    expect(r10GhostTickets).toHaveLength(0);
+    const r10GhostChats = await hubC.store.db.all(
+      "SELECT id FROM conversations WHERE title='Pre-creation cancel tombstone'",
+    );
+    expect(r10GhostChats).toHaveLength(0);
+
+    // Restore workers & callPeer cleanly
+    (hubC.dispatch as { workers: unknown }).workers = origWorkersC;
+    hubA.dispatch.remote!.callPeer = origCallPeer;
   }, 45_000);
 });

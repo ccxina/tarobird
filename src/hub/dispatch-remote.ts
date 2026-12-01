@@ -27,6 +27,7 @@ const SWITCH_CATEGORIES = new Set(["engine-quota", "auth", "engine-rate-limit", 
 const RESULT_CHARS = 4000;
 const REMOTE_DISPATCH_RATE_LIMIT = 20;
 const REMOTE_DISPATCH_RATE_WINDOW_MS = 60_000;
+const REMOTE_DISPATCH_STOP_FENCE_TTL_MS = 7 * 86_400_000;
 
 type DispatchGrant = { sourceKey: string; sourceBot: string; revoked: boolean };
 type RemoteTicketRow = {
@@ -41,6 +42,23 @@ const dispatchGrantKey = (sourceKey: string, sourceBot: string) =>
   `bot-messages:dispatch-grant:${createHash("sha256").update(JSON.stringify([sourceKey, sourceBot])).digest("hex")}`;
 const dispatchRateKey = (sourceKey: string, sourceBot: string) =>
   `bot-messages:dispatch-rate:${createHash("sha256").update(JSON.stringify([sourceKey, sourceBot])).digest("hex")}`;
+const dispatchStopFenceKey = (sourceKey: string, sourceBot: string, remoteRequestId: string) =>
+  `bot-messages:dispatch-stop-fence:${createHash("sha256").update(JSON.stringify([sourceKey, sourceBot, remoteRequestId])).digest("hex")}`;
+const inFlightRemoteRunsByStore = new WeakMap<HubStore, Map<string, number>>();
+function adjustInFlightRemoteRun(store: HubStore, fenceKey: string, delta: 1 | -1): void {
+  let counts = inFlightRemoteRunsByStore.get(store);
+  if (!counts) {
+    if (delta < 0) return;
+    counts = new Map();
+    inFlightRemoteRunsByStore.set(store, counts);
+  }
+  const next = (counts.get(fenceKey) ?? 0) + delta;
+  if (next <= 0) counts.delete(fenceKey);
+  else counts.set(fenceKey, next);
+}
+function hasInFlightRemoteRun(store: HubStore, fenceKey: string): boolean {
+  return (inFlightRemoteRunsByStore.get(store)?.get(fenceKey) ?? 0) > 0;
+}
 
 export interface RemoteTicketWorkspace {
   path: string;
@@ -402,11 +420,16 @@ export async function handleRemoteDispatchRequest(
     }
     const matchesExisting = (row: RemoteTicketRow) =>
       row.title === input.title && row.request === input.request && row.engine === input.engine && row.model === input.model && row.effort === input.effort;
-    const existing = await ctx.store.db.serial(() => ctx.store.db.get<RemoteTicketRow>(
-      "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
-      [sourceKey, source.botId, input.remoteRequestId],
-    ));
-    if (existing) {
+    const fenceKey = dispatchStopFenceKey(sourceKey, source.botId, input.remoteRequestId);
+    const preCheck = await ctx.store.db.serial(async () => ({
+      existing: await ctx.store.db.get<RemoteTicketRow>(
+        "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
+        [sourceKey, source.botId, input.remoteRequestId],
+      ),
+      stopped: await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [fenceKey]),
+    }));
+    if (preCheck.existing) {
+      const existing = preCheck.existing;
       if (!matchesExisting(existing)) throw new HubError("idempotency_conflict", 409);
       const bot = await ctx.store.db.serial(() => ctx.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [existing.bot_id]));
       return remoteDispatchRunResponseSchema.parse({
@@ -421,110 +444,123 @@ export async function handleRemoteDispatchRequest(
         status: existing.status === "working" ? "working" : "queued",
       });
     }
+    if (preCheck.stopped) throw new HubError("ticket_cancelled", 409);
 
     if (!ctx.workers?.remoteDispatchWorker) throw new HubError("dispatch_worker_unavailable", 409);
     const validate = async () => {
       if (!await isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot)) {
         throw new HubError("bot_message_not_authorized", 403);
       }
+      if (await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [fenceKey])) {
+        throw new HubError("ticket_cancelled", 409);
+      }
       await localAdmission?.();
     };
-    const workerId = await ctx.workers.remoteDispatchWorker(source.hostId, input.engine, validate);
+    adjustInFlightRemoteRun(ctx.store, fenceKey, 1);
     const events: HubEvent[] = [];
     let createdConversation: Conversation | undefined;
     let pendingWorkspace: { ticketId: string; removeIfEmpty: () => Promise<void> } | undefined;
-    const response = await ctx.store.db.transaction(async (): Promise<RemoteDispatchRunResponse> => {
-      if (!await isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot)) {
-        throw new HubError("bot_message_not_authorized", 403);
-      }
-      await localAdmission?.();
-      const dup = await ctx.store.db.get<RemoteTicketRow>(
-        "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
-        [sourceKey, source.botId, input.remoteRequestId],
-      );
-      if (dup) {
-        if (!matchesExisting(dup)) throw new HubError("idempotency_conflict", 409);
-        const bot = await ctx.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [dup.bot_id]);
-        return remoteDispatchRunResponseSchema.parse({
-          remoteTicketId: dup.id,
-          conversationId: dup.conversation_id,
-          messageId: dup.input_message_id,
-          botId: dup.bot_id,
-          botName: bot?.name ?? dup.bot_id,
-          engine: dup.engine,
-          model: dup.model,
-          effort: dup.effort,
-          status: dup.status === "working" ? "working" : "queued",
+    let response: RemoteDispatchRunResponse;
+    try {
+      const workerId = await ctx.workers.remoteDispatchWorker(source.hostId, input.engine, validate);
+      response = await ctx.store.db.transaction(async (): Promise<RemoteDispatchRunResponse> => {
+        if (!await isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot)) {
+          throw new HubError("bot_message_not_authorized", 403);
+        }
+        await localAdmission?.();
+        const dup = await ctx.store.db.get<RemoteTicketRow>(
+          "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
+          [sourceKey, source.botId, input.remoteRequestId],
+        );
+        if (dup) {
+          if (!matchesExisting(dup)) throw new HubError("idempotency_conflict", 409);
+          const bot = await ctx.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [dup.bot_id]);
+          return remoteDispatchRunResponseSchema.parse({
+            remoteTicketId: dup.id,
+            conversationId: dup.conversation_id,
+            messageId: dup.input_message_id,
+            botId: dup.bot_id,
+            botName: bot?.name ?? dup.bot_id,
+            engine: dup.engine,
+            model: dup.model,
+            effort: dup.effort,
+            status: dup.status === "working" ? "working" : "queued",
+          });
+        }
+        if (await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [fenceKey])) {
+          throw new HubError("ticket_cancelled", 409);
+        }
+        const bot = await ctx.store.db.get<{ id: string; name: string; role: string }>("SELECT id,name,role FROM bots WHERE id=? AND deleted_at IS NULL", [workerId]);
+        if (!bot || bot.role !== "worker") throw new HubError("dispatch_worker_unavailable", 409);
+        if (ctx.workerCapable?.(bot.id) === false) throw new HubError("bot_message_worker_update_required", 409);
+        const now = Date.now();
+        const rateKey = dispatchRateKey(sourceKey, source.botId);
+        const rateRow = await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [rateKey]);
+        const times = (rateRow ? JSON.parse(rateRow.value) as number[] : []).filter(t => t > now - REMOTE_DISPATCH_RATE_WINDOW_MS);
+        if (times.length >= REMOTE_DISPATCH_RATE_LIMIT) throw new HubError("bot_message_rate_limit", 429);
+        const remoteTicketId = newId("rtk");
+        await ctx.store.db.run(
+          "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          [rateKey, JSON.stringify([...times, now])],
+        );
+        const conv = await ctx.store.createConversationInTransaction("owner", [bot.id], input.title.slice(0, 256), `rtk_${remoteTicketId}`, { dispatchWorker: true });
+        const sent = await ctx.store.sendMessageInTransaction("owner", {
+          conversationId: conv.id,
+          clientMsgId: `rtk_${remoteTicketId}`,
+          text: input.request,
+          attachments: [],
+          mentions: [bot.id],
+          previewUrl: null,
+          botSource: {
+            hostId: source.hostId,
+            hostName: source.hostName.slice(0, 256),
+            botId: source.botId,
+            botName: source.botName.slice(0, 256),
+            requestId: remoteTicketId,
+            hops: Math.min(source.hops, 3),
+          },
         });
-      }
-      const bot = await ctx.store.db.get<{ id: string; name: string; role: string }>("SELECT id,name,role FROM bots WHERE id=? AND deleted_at IS NULL", [workerId]);
-      if (!bot || bot.role !== "worker") throw new HubError("dispatch_worker_unavailable", 409);
-      if (ctx.workerCapable?.(bot.id) === false) throw new HubError("bot_message_worker_update_required", 409);
-      const now = Date.now();
-      const rateKey = dispatchRateKey(sourceKey, source.botId);
-      const rateRow = await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [rateKey]);
-      const times = (rateRow ? JSON.parse(rateRow.value) as number[] : []).filter(t => t > now - REMOTE_DISPATCH_RATE_WINDOW_MS);
-      if (times.length >= REMOTE_DISPATCH_RATE_LIMIT) throw new HubError("bot_message_rate_limit", 429);
-      const remoteTicketId = newId("rtk");
-      await ctx.store.db.run(
-        "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [rateKey, JSON.stringify([...times, now])],
-      );
-      const conv = await ctx.store.createConversationInTransaction("owner", [bot.id], input.title.slice(0, 256), `rtk_${remoteTicketId}`, { dispatchWorker: true });
-      const sent = await ctx.store.sendMessageInTransaction("owner", {
-        conversationId: conv.id,
-        clientMsgId: `rtk_${remoteTicketId}`,
-        text: input.request,
-        attachments: [],
-        mentions: [bot.id],
-        previewUrl: null,
-        botSource: {
-          hostId: source.hostId,
-          hostName: source.hostName.slice(0, 256),
-          botId: source.botId,
-          botName: source.botName.slice(0, 256),
-          requestId: remoteTicketId,
-          hops: Math.min(source.hops, 3),
-        },
+        if (sent.event) events.push(sent.event);
+        await ctx.store.db.run(
+          `INSERT INTO remote_dispatch_tickets(id,source_key,source_host_id,source_bot_id,remote_request_id,title,request,engine,model,effort,bot_id,conversation_id,input_message_id,status,stop_requested,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [remoteTicketId, sourceKey, source.hostId, source.botId, input.remoteRequestId, input.title, input.request, input.engine, input.model, input.effort, bot.id, conv.id, sent.message.id, "working", null, now, now],
+        );
+        await ctx.store.db.run(
+          "INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)",
+          [now, source.botId, "dispatch.remote_run_started", JSON.stringify({ remoteTicketId, sourceHost: source.hostId, engine: input.engine })],
+        );
+        const workspace = await ctx.workers?.remoteTicketWorkspace?.(source.hostId, remoteTicketId);
+        if (workspace?.removeIfEmpty) pendingWorkspace = { ticketId: remoteTicketId, removeIfEmpty: workspace.removeIfEmpty };
+        const marker = { id: remoteTicketId, dispatcherBotId: source.botId, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(workspace ? { workspace: workspace.path } : {}) };
+        await ctx.store.db.run("UPDATE conversations SET hidden=1,ticket_json=? WHERE id=?", [JSON.stringify(marker), conv.id]);
+        createdConversation = await ctx.store.conversationInTransaction(conv.id);
+        return remoteDispatchRunResponseSchema.parse({
+          remoteTicketId,
+          conversationId: conv.id,
+          messageId: sent.message.id,
+          botId: bot.id,
+          botName: bot.name,
+          engine: input.engine,
+          model: input.model,
+          effort: input.effort,
+          status: "working",
+        });
+      }).catch(async error => {
+        const allocation = pendingWorkspace;
+        if (allocation) {
+          // An unconfirmed commit or a failed readback is insufficient proof
+          // that the workspace is unowned.
+          const absent = await ctx.store.db.serial(async () =>
+            !await ctx.store.db.get("SELECT 1 FROM remote_dispatch_tickets WHERE id=?", [allocation.ticketId]),
+          ).catch(() => false);
+          if (absent) await allocation.removeIfEmpty().catch(() => undefined);
+        }
+        throw error;
       });
-      if (sent.event) events.push(sent.event);
-      await ctx.store.db.run(
-        `INSERT INTO remote_dispatch_tickets(id,source_key,source_host_id,source_bot_id,remote_request_id,title,request,engine,model,effort,bot_id,conversation_id,input_message_id,status,stop_requested,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [remoteTicketId, sourceKey, source.hostId, source.botId, input.remoteRequestId, input.title, input.request, input.engine, input.model, input.effort, bot.id, conv.id, sent.message.id, "working", null, now, now],
-      );
-      await ctx.store.db.run(
-        "INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)",
-        [now, source.botId, "dispatch.remote_run_started", JSON.stringify({ remoteTicketId, sourceHost: source.hostId, engine: input.engine })],
-      );
-      const workspace = await ctx.workers?.remoteTicketWorkspace?.(source.hostId, remoteTicketId);
-      if (workspace?.removeIfEmpty) pendingWorkspace = { ticketId: remoteTicketId, removeIfEmpty: workspace.removeIfEmpty };
-      const marker = { id: remoteTicketId, dispatcherBotId: source.botId, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(workspace ? { workspace: workspace.path } : {}) };
-      await ctx.store.db.run("UPDATE conversations SET hidden=1,ticket_json=? WHERE id=?", [JSON.stringify(marker), conv.id]);
-      createdConversation = await ctx.store.conversationInTransaction(conv.id);
-      return remoteDispatchRunResponseSchema.parse({
-        remoteTicketId,
-        conversationId: conv.id,
-        messageId: sent.message.id,
-        botId: bot.id,
-        botName: bot.name,
-        engine: input.engine,
-        model: input.model,
-        effort: input.effort,
-        status: "working",
-      });
-    }).catch(async error => {
-      const allocation = pendingWorkspace;
-      if (allocation) {
-        // An unconfirmed commit or a failed readback is insufficient proof
-        // that the workspace is unowned.
-        const absent = await ctx.store.db.serial(async () =>
-          !await ctx.store.db.get("SELECT 1 FROM remote_dispatch_tickets WHERE id=?", [allocation.ticketId]),
-        ).catch(() => false);
-        if (absent) await allocation.removeIfEmpty().catch(() => undefined);
-      }
-      throw error;
-    });
+    } finally {
+      adjustInFlightRemoteRun(ctx.store, fenceKey, -1);
+    }
     if (createdConversation) ctx.conversationCreated("owner", createdConversation);
     ctx.store.emitCommitted(events);
     return response;
@@ -543,7 +579,16 @@ export async function handleRemoteDispatchRequest(
             "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
             [sourceKey, source.botId, query.remoteRequestId!],
           );
-      if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) throw new HubError("ticket_not_found", 404);
+      if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) {
+        if (query.remoteRequestId) {
+          const fenceKey = dispatchStopFenceKey(sourceKey, source.botId, query.remoteRequestId);
+          const stopped = await ctx.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [fenceKey]);
+          if (!stopped && hasInFlightRemoteRun(ctx.store, fenceKey)) {
+            throw new HubError("dispatch_run_in_progress", 409);
+          }
+        }
+        throw new HubError("ticket_not_found", 404);
+      }
       const result = await inspectRemoteTicketState(ctx, row);
       if (result.status !== row.status && ["completed", "failed", "cancelled"].includes(result.status)) {
         await ctx.store.db.run("UPDATE remote_dispatch_tickets SET status=?,updated_at=? WHERE id=?", [result.status, Date.now(), row.id]);
@@ -571,7 +616,25 @@ export async function handleRemoteDispatchRequest(
             "SELECT * FROM remote_dispatch_tickets WHERE source_key=? AND source_bot_id=? AND remote_request_id=?",
             [sourceKey, source.botId, input.remoteRequestId!],
           );
-      if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) throw new HubError("ticket_not_found", 404);
+      if (!row || row.source_key !== sourceKey || row.source_bot_id !== source.botId) {
+        if (input.remoteRequestId) {
+          // Persist a durable stop tombstone before returning 404 ticket_not_found so any
+          // pre-creation /dispatch/run still inside remoteDispatchWorker (or delayed in transit)
+          // for the same remoteRequestId cannot create a working ticket afterward (#88).
+          const now = Date.now();
+          const fenceKey = dispatchStopFenceKey(sourceKey, source.botId, input.remoteRequestId);
+          await ctx.store.db.run(
+            `INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=CASE WHEN json_extract(meta.value,'$.action')='cancel' THEN meta.value ELSE excluded.value END`,
+            [fenceKey, JSON.stringify({ action: input.action, at: now })],
+          );
+          await ctx.store.db.run(
+            "DELETE FROM meta WHERE key LIKE 'bot-messages:dispatch-stop-fence:%' AND CAST(json_extract(value,'$.at') AS INTEGER) < ?",
+            [now - REMOTE_DISPATCH_STOP_FENCE_TTL_MS],
+          );
+          return { notFound: true as const };
+        }
+        throw new HubError("ticket_not_found", 404);
+      }
       const before = await inspectRemoteTicketState(ctx, row);
       if (before.status === "completed" || before.status === "failed" || before.status === "cancelled") {
         if (before.status !== row.status) {
@@ -594,6 +657,7 @@ export async function handleRemoteDispatchRequest(
       await ctx.store.db.run("UPDATE remote_dispatch_tickets SET stop_requested=?,updated_at=? WHERE id=?", [intent, Date.now(), row.id]);
       return { row, needRpc: true };
     });
+    if ("notFound" in prep) throw new HubError("ticket_not_found", 404);
     ctx.store.emitCommitted(events);
     if (prep.needRpc) {
       await ctx.stop(prep.row.bot_id, prep.row.conversation_id, "owner", prep.row.input_message_id).catch(() => undefined);
