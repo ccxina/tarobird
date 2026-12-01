@@ -1,6 +1,12 @@
 import { z } from "zod";
 
+export const CONVERSATION_EFFORT_CAPABILITY = "conversations.effort.v1";
 export const effortValueSchema = z.enum(["", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+export type EffortValue = z.infer<typeof effortValueSchema>;
+export const conversationEffortPatchSchema = z.object({
+  botId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/).optional(),
+  effort: effortValueSchema,
+}).strict();
 export const effortSettingsSchema = z.object({
   scope: z.literal("bot"), revision: z.string().regex(/^[a-f0-9]{64}$/),
   engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"]),

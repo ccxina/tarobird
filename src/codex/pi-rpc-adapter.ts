@@ -1430,7 +1430,7 @@ export class PiRpcAdapter implements CodexAdapter {
   // ---------------------------------------------------------------- settings
 
   private async loadRuntime(override: EngineOverride | undefined): Promise<{
-    gate: boolean; botModel?: string; botEffort?: string; ticket?: { model?: string; effort?: string };
+    gate: boolean; botModel?: string; botEffort?: string; conversationEffort?: string; ticket?: { model?: string; effort?: string };
   }> {
     let botModel: string | undefined, botEffort: string | undefined, approvalMode = DEFAULT_APPROVAL_MODE;
     if (this.options.configPath) {
@@ -1439,11 +1439,21 @@ export class PiRpcAdapter implements CodexAdapter {
       botModel = typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined;
       botEffort = typeof parsed.effort === "string" && parsed.effort.trim() ? parsed.effort.trim() : undefined;
     }
-    const ticket = override?.model || override?.effort ? resolveEngineOverride("pi", { model: botModel, effort: botEffort }, override) : undefined;
+    if (override?.model) {
+      const ticket = resolveEngineOverride("pi", { model: botModel, effort: botEffort }, override);
+      return {
+        gate: approvalMode !== "bypass",
+        ...(botModel ? { botModel } : {}), ...(botEffort ? { botEffort } : {}),
+        ticket: { ...(ticket.model ? { model: ticket.model } : {}), ...(ticket.effort ? { effort: ticket.effort } : {}) },
+      };
+    }
+    const conversationEffort = override?.effort
+      ? resolveEngineOverride("pi", { model: botModel, effort: botEffort }, override).effort
+      : undefined;
     return {
       gate: approvalMode !== "bypass",
       ...(botModel ? { botModel } : {}), ...(botEffort ? { botEffort } : {}),
-      ...(ticket ? { ticket: { ...(ticket.model ? { model: ticket.model } : {}), ...(ticket.effort ? { effort: ticket.effort } : {}) } } : {}),
+      ...(conversationEffort ? { conversationEffort } : {}),
     };
   }
 
@@ -1486,7 +1496,7 @@ export class PiRpcAdapter implements CodexAdapter {
     const patch: Partial<PiSessionRecord> = {
       appliedBotDefault: fingerprint, appliedBotModelDefault: modelFingerprint, appliedBotThinkingDefault: thinkingFingerprint,
     };
-    if (!modelChanged && !thinkingChanged) {
+    if (!modelChanged && !thinkingChanged && !runtime.conversationEffort) {
       if (record.appliedBotModelDefault === undefined || record.appliedBotThinkingDefault === undefined) await scope.record(patch);
       return;
     }
@@ -1524,6 +1534,15 @@ export class PiRpcAdapter implements CodexAdapter {
       else this.publishUi(worker, { type: "notify", level: "warning", text: `The new Pi model does not support the conversation's ${levelBefore} thinking level; Pi selected ${worker.state.thinkingLevel ?? "its default"}.` }, "host");
     }
 
+    if (runtime.conversationEffort) {
+      await this.setThinkingExact(worker, runtime.conversationEffort, beforeWrite);
+      // Mark thinking as overridden so clearing the conversation override restores Bot default next turn.
+      patch.appliedBotThinkingDefault = "conversation-override";
+      patch.botDefaultThinking = runtime.conversationEffort;
+      patch.thinkingBeforeBotDefault = thinkingBefore;
+      await scope.record(patch);
+      return;
+    }
     if (thinkingChanged && runtime.botEffort) {
       await this.setThinkingExact(worker, runtime.botEffort, beforeWrite);
       patch.botDefaultThinking = runtime.botEffort; patch.thinkingBeforeBotDefault = thinkingBefore;

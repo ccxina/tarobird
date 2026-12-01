@@ -65,6 +65,7 @@ import { useHistorySearch } from "./history-search.js";
 import { useSearchMessageHighlight } from "./search-message-highlight.js";
 import { BotSettings } from "./BotSettings.js";
 import { ComposerModelControls } from "./ComposerModelControls.js";
+import { ConversationEffortDialog, effectiveConversationEffort } from "./ConversationEffortDialog.js";
 import { QuotaBattery, QuotaMark, quotaMarkLabel, UsageDetails, UsageIndicators } from "./UsageIndicators.js";
 import { clearStoredQuotaHost } from "./quota-store.js";
 import { useUsageReadings } from "./use-usage-readings.js";
@@ -134,7 +135,7 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEff
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { createReadingScroll } from "./reading-scroll.js";
 import { useConnectionSelection } from "./connection-selection.js";
-import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, MonitorPlay, PanelRight, Pencil, Pin, Plug, Plus, Puzzle, Store, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog } from "lucide-react";
+import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, MonitorPlay, PanelRight, Pencil, Pin, Plug, Plus, Puzzle, Store, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog, Zap } from "lucide-react";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import { getPluginRegistry, resolvePluginScopeId, type PluginStoreState } from "./plugin-registry.js";
 import { PluginsModal, PluginGlyph } from "./PluginsPanel.js";
@@ -325,7 +326,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const chatMoreTrigger = useRef<HTMLButtonElement>(null);
   const pluginMenuTrigger = useRef<HTMLButtonElement>(null);
   const [settingsFromMenu, setSettingsFromMenu] = useState(false);
-  const [chatActions, setChatActions] = useState(false), [archives, setArchives] = useState(false);
+  const [chatActions, setChatActions] = useState(false), [archives, setArchives] = useState(false), [conversationEffortDialog, setConversationEffortDialog] = useState(false);
   const [movingConversation, setMovingConversation] = useState<string>();
   const chatActionNote = useId();
   // Desktop popovers (create, workspace tools, chat details, group recipients).
@@ -1349,7 +1350,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   );
   useEffect(() => {
     if (visible) return;
-    setDetails(false); setChatActions(false); setRenameId(undefined); setRemoveTopicId(undefined); setSettingsBotIds(undefined); setArchives(false); setSettings(false); setManage(false); setNewBot(false); setNewChat(undefined); setDelegation(undefined); setFileCenter(false); setConversationFiles(undefined); setOperations(false); setCapabilities(false); setCapabilityHelp(undefined); setForwarding(undefined); setMessageSheet(undefined);
+    setDetails(false); setChatActions(false); setConversationEffortDialog(false); setRenameId(undefined); setRemoveTopicId(undefined); setSettingsBotIds(undefined); setArchives(false); setSettings(false); setManage(false); setNewBot(false); setNewChat(undefined); setDelegation(undefined); setFileCenter(false); setConversationFiles(undefined); setOperations(false); setCapabilities(false); setCapabilityHelp(undefined); setForwarding(undefined); setMessageSheet(undefined);
     if (voice.phase === "requesting") voice.cancel(); else if (voice.phase === "recording") voice.finish();
   }, [visible, voice.phase, voice.cancel, voice.finish]);
   // A popover never outlives the target it was opened for: another chat or host,
@@ -1930,7 +1931,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (!phone) pendingComposerFocus.current = conversation.id;
   } });
   const piSessionControls = visible && chatVisible && current?.type === "direct" && composerBot?.engine === "pi" && !composerBot.deletedAt && state.piSessionAvailable && <PiSessionControls key={`pi:${connection.identity.hubPublicKey}:${current.id}:${composerBot.id}`} connection={connection} conversationId={current.id} bot={composerBot} onCommands={receivePiCommands} active={visible && chatVisible} activity={replying} online={state.status === "online" && !!composerBot.online && !connection.isReadOnly} owner={state.user?.role === "owner" && !connection.isReadOnly}/>;
-  const composerModelControls = !phone && !pane && visible && chatVisible && composerBot && !composerBot.deletedAt && (piSessionControls || <ComposerModelControls key={`${connection.identity.hubPublicKey}:${current?.id}:${composerBot.id}`} connection={connection} bot={composerBot} online={state.status === "online" && !!composerBot.online && !connection.isReadOnly} owner={state.user?.role === "owner" && !connection.isReadOnly}/>);
+  const composerModelControls = !phone && !pane && visible && chatVisible && composerBot && !composerBot.deletedAt && (piSessionControls || <ComposerModelControls key={`${connection.identity.hubPublicKey}:${current?.id}:${composerBot.id}`} connection={connection} bot={composerBot} conversation={current} conversationEffortAvailable={!!state.conversationEffortAvailable} online={state.status === "online" && !!composerBot.online && !connection.isReadOnly} owner={state.user?.role === "owner" && !connection.isReadOnly}/>);
+  const phoneEffortBot = phone && state.user?.role === "owner" && !connection.isReadOnly && !!state.conversationEffortAvailable && current && !current.archived && composerBot && !composerBot.deletedAt ? composerBot : undefined;
+  const phoneEffortSummary = phoneEffortBot ? effectiveConversationEffort(current, phoneEffortBot) : undefined;
   // Evict device-saved quota readings if this Host confirms the user is no longer the owner.
   useEffect(() => {
     if (state.status === "online" && state.user && state.user.role !== "owner") clearStoredQuotaHost(connection);
@@ -2614,6 +2617,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       {directBotId && <button className="action-with-note" aria-label={t("查看此 Bot 的全部对话")} onClick={() => browseBotConversations(directBotId)}><MessageSquare size={20}/><span className="action-text"><span>{t("查看此 Bot 的全部对话")}</span><small>{directBotName}</small></span><ChevronRight className="action-chevron" size={18}/></button>}
       <button disabled={!canRename} onClick={() => { if (!canRename) return; setChatActions(false); setRenameId(current!.id); }}><Pencil size={20}/>{current?.parentId ? t("重命名话题") : t("重命名对话")}</button>
       {current?.parentId && !current.archived && <button className="text-danger" disabled={!canRename || group?.archived} onClick={() => { setChatActions(false); setRemoveTopicId(current.id); }}><Trash2 size={20}/>{t("删除话题")}</button>}
+      {phoneEffortBot && phoneEffortSummary && <button aria-label={t("此对话思考强度")} className="action-with-note" onClick={() => { setChatActions(false); setConversationEffortDialog(true); }}><Zap size={20}/><span className="action-text"><span className="action-label">{t("此对话思考强度")}</span><small className="action-note">{phoneEffortSummary.override ? t("{0} · 覆盖 Bot 默认", phoneEffortSummary.override) : t("使用 Bot 默认（{0}）", phoneEffortSummary.botDefault || t("跟随默认"))}</small></span><ChevronRight className="action-chevron" size={18}/></button>}
       <button disabled={!conversationBots.length} aria-label={t("Bot 设置")} className="action-with-note" onClick={() => { setChatActions(false); showBotSettings(conversationBots.map(bot => bot.id), chatMoreTrigger.current); }}><Settings size={20}/><span className="action-text"><span className="action-label">{t("Bot 设置")}</span><small className="action-note">{t("思考强度与审批权限")}</small></span></button>
       <button disabled={connection.isReadOnly || !richDraftReady || uploadProgress !== undefined || recording || !!files.length || !!reply || state.status !== "online"} onClick={() => { setChatActions(false); setDelegation("ask"); }}><BotIcon size={20}/>{t("发起 Bot 协作")}</button>
       <button onClick={() => { setChatActions(false); setConversationFiles(current); }} disabled={!current}><FolderOpen size={20}/>{t("文件")}</button>
@@ -2631,6 +2635,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     </div>
     {!canStopActive && phoneTurnActions}
   </CreationDialog>}
+  {conversationEffortDialog && current && phoneEffortBot && <ConversationEffortDialog connection={connection} conversation={current} bot={phoneEffortBot} online={state.status === "online" && !!phoneEffortBot.online && !connection.isReadOnly} returnFocus={chatMoreTrigger} close={() => setConversationEffortDialog(false)}/>}
   {deletion.dialog}
   {sheetTarget && <MessageActionSheet connection={connection} message={sheetMessage} meta={sheetMessage ? `${authorName(sheetMessage)} · ${formatMessageTime(sheetMessage.createdAt, locale)}` : ""} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} canRetry={!!sheetMessage && canRetry(sheetMessage)} retryBlocked={retryBlocked} returnFocus={sheetReturn} close={closeSheet} actions={sheetActions}/>}
   {archives && <ArchivedConversations connection={connection} conversations={listedChats} close={() => setArchives(false)} open={id => { setSelected(id); setSidebar(false); setArchives(false); }}/>}

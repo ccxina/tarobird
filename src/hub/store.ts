@@ -36,6 +36,7 @@ import { groupSettingsSchema, type GroupSettingsInput } from "../client-protocol
 import { GROUP_AVATAR_LIMIT, makeGroupMemberKey, type RemoteGroupAvatarMember } from "../client-protocol/group-members.js";
 import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGroupDiscussion, defaultGroupDiscussionPolicy, groupDiscussionPolicySchema, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../client-protocol/group-discussion.js";
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
+import { effortValueSchema } from "../client-protocol/effort.js";
 
 import { HubError } from "./errors.js";
 export { HubError } from "./errors.js";
@@ -43,7 +44,21 @@ export type User = { id: string; name: string; role: "owner" | "member" };
 export type Device = { id: string; user_id: string; name: string; platform: string; public_key: string; revoked: number; created_at: number; last_seen: number };
 export type DeviceSummary = Omit<Device, "public_key"> & { nameSource?: "host" };
 export type Bot = { id: string; name: string; engine: string; model: string; effort: string; online: number; managed?: number; deletedAt?: number; defaultAvatar?: string; role?: BotRole; workspacePath?: string };
-type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; effort_overrides_json?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+function parseConversationEffortOverrides(raw: string | null | undefined): Record<string, Exclude<z.infer<typeof effortValueSchema>, "">> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const out: Record<string, Exclude<z.infer<typeof effortValueSchema>, "">> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!idSchema.safeParse(key).success) continue;
+      const effort = effortValueSchema.safeParse(value);
+      if (effort.success && effort.data) out[key] = effort.data;
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch { return undefined; }
+}
 type MessageRow = { group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
@@ -339,8 +354,29 @@ export class HubStore {
     const bots = await this.db.all<{ member_id: string }>("SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_type='bot' ORDER BY member_id", [id]);
     const remoteAvatarMembers = row.type === "group" && !row.parent_id && bots.length < GROUP_AVATAR_LIMIT
       ? await this.remoteGroupAvatarMembers(id, GROUP_AVATAR_LIMIT - bots.length) : undefined;
-    return conversationSchema.parse({ ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), createdAt: row.created_at,
+    const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json);
+    return conversationSchema.parse({ ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), ...(effortOverrides ? { effortOverrides } : {}), createdAt: row.created_at,
       ...(row.hidden ? { hidden: true } : {}), ...(row.ticket_json ? { ticket: conversationTicketSchema.parse(JSON.parse(row.ticket_json)) } : {}) });
+  }
+  /** Persist or clear a single Bot's reasoning-effort override on one conversation (#343).
+   * Never mutates Bot defaults or any other conversation. */
+  async updateConversationEffort(userId: string, conversationId: string, botId: string, effort: string, validate?: TransactionGuard): Promise<Conversation> {
+    const parsedEffort = effortValueSchema.parse(effort);
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      await this.requireMember(userId, conversationId);
+      await this.requireBot(botId, conversationId);
+      const row = await this.db.get<{ archived: number; effort_overrides_json: string | null }>("SELECT archived,effort_overrides_json FROM conversations WHERE id=?", [conversationId]);
+      if (!row) throw new HubError("conversation_not_found", 404);
+      if (row.archived) throw new HubError("conversation_archived", 409);
+      const overrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+      if (parsedEffort) overrides[botId] = parsedEffort;
+      else delete overrides[botId];
+      const serialized = Object.keys(overrides).length ? JSON.stringify(overrides) : null;
+      await this.db.run("UPDATE conversations SET effort_overrides_json=? WHERE id=?", [serialized, conversationId]);
+      return this.conversationRow(conversationId);
+    });
   }
   conversationWorkspacePath(conversationId: string): Promise<string | undefined> {
     return this.db.serial(async () => {
@@ -378,6 +414,12 @@ export class HubStore {
       const owner = await this.isOwnerInTransaction(userId);
       const rows = await this.db.all<{ id: string }>(`SELECT c.id FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id WHERE m.member_type='user' AND m.member_id=? AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')${options.hidden === false ? " AND c.hidden=0" : ""} ORDER BY c.created_at`, [userId]);
       return Promise.all(rows.map((r) => this.conversationRow(r.id, owner)));
+    });
+  }
+  conversation(userId: string, conversationId: string): Promise<Conversation> {
+    return this.db.serial(async () => {
+      await this.requireMember(userId, conversationId);
+      return this.conversationRow(conversationId, await this.isOwnerInTransaction(userId));
     });
   }
   conversationForBot(botId: string, conversationId: string): Promise<Conversation> { return this.db.serial(async () => { await this.requireBot(botId, conversationId); return this.conversationRow(conversationId); }); }

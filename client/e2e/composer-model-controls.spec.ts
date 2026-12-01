@@ -56,7 +56,7 @@ test("desktop composer model and effort save through shared settings and retain 
     await selectConversation(page,f.direct.title);
     await page.getByLabel("消息",{exact:true}).fill("保留输入中的草稿");
     const model=controls(page).getByRole("button",{name:/^模型设置：/});
-    const effort=controls(page).getByRole("button",{name:/^思考强度：/});
+    const effort=controls(page).getByRole("button",{name:/^此对话思考强度：/});
     await expect(model).toHaveAccessibleName(/gpt-6\.1-sol/);
     await expect(effort).toHaveAccessibleName(/high/);
     await expect(model).toHaveText("gpt-6.1-sol");await expect(effort).toHaveText("high");
@@ -80,7 +80,7 @@ test("desktop composer model and effort save through shared settings and retain 
     await expect(modelMenu).toHaveCount(0);
     await expect(model).toBeFocused();await expect(model).toHaveText("gpt-6-luna");await expect(effort).toHaveText("high");
     await effort.click();
-    const effortMenu=page.getByRole("group",{name:"快捷选择思考强度",exact:true});
+    const effortMenu=page.getByRole("group",{name:"此对话思考强度",exact:true});
     await expect(effortMenu.getByRole("button",{name:"ultra",exact:true})).toHaveCount(0);
     await effortMenu.getByRole("button",{name:"max",exact:true}).click();
     await expect(effortMenu).toHaveCount(0);await expect(effort).toHaveText("max");
@@ -89,7 +89,9 @@ test("desktop composer model and effort save through shared settings and retain 
     await expect(effortMenu).toHaveCount(0);
     await expect(effort).toBeFocused();await expect(effort).toHaveText("low");
     await expect(page.getByLabel("消息",{exact:true})).toHaveValue("保留输入中的草稿");
-    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna",effort:"low"});
+    // Model change updated Bot default; per-conversation effort override kept Bot default effort intact (#343).
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna",effort:"high"});
+    expect((await f.hub.store.conversation("owner", f.direct.id)).effortOverrides).toEqual({alpha:"low"});
     expect(await f.config("beta")).toMatchObject({model:"opus",effort:"high"});
     expect(await readFile(path.join(f.root,"alpha/session.json"),"utf8")).toBe("preserved-session");
     expect(f.calls()).toBe(0);expect(await f.hub.store.db.get("SELECT COUNT(*) AS count FROM messages")).toEqual({count:0});
@@ -103,7 +105,12 @@ test("desktop composer model and effort save through shared settings and retain 
     await expect(page.locator(".host-workspace:not([hidden]) .composer-stop")).toHaveCount(0);
     await page.setViewportSize({width:390,height:844});await expect(page.locator(".composer-model-controls")).toHaveCount(0);
     await page.setViewportSize({width:1360,height:900});await selectConversation(page,f.direct.title);
-    await f.gateways[0]!.disconnect();await expect(model).toBeDisabled();await expect(effort).toBeDisabled();
+    await f.gateways[0]!.disconnect();await expect(model).toBeDisabled();
+    // Effort stays enabled while an override is active so the owner can clear back to Use Bot default.
+    await expect(effort).toBeEnabled();
+    await effort.click();
+    await page.getByRole("group",{name:"此对话思考强度",exact:true}).getByRole("button",{name:/^使用 Bot 默认/}).click();
+    await expect(effort).toBeDisabled();
     await f.hub.store.db.run("INSERT INTO bot_grants(user_id,bot_id) VALUES(?,?)",["owner","beta"]);
     await f.hub.store.db.run("UPDATE users SET role='member' WHERE id='owner'");
     await page.reload();await waitForClientOnline(page);await selectConversation(page,f.other.title);
@@ -122,10 +129,11 @@ test("group controls target the chosen Bot and ADHD omits composer model control
     await expect(controls(page).getByRole("button", { name: /^模型设置：/ })).toHaveText("gpt-6.1-sol");
     await page.getByLabel("消息", { exact: true }).fill("");
     await expect(controls(page).getByRole("button", { name: /^模型设置：/ })).toHaveText("opus");
-    await controls(page).getByRole("button",{name:/^思考强度：/}).click();
-    const menu=page.getByRole("group",{name:"快捷选择思考强度",exact:true});await expect(menu).toContainText("beta · 所有对话共用，下次任务生效");
+    await controls(page).getByRole("button",{name:/^此对话思考强度：/}).click();
+    const menu=page.getByRole("group",{name:"此对话思考强度",exact:true});await expect(menu).toContainText("仅影响当前对话");
     await menu.getByRole("button",{name:"max",exact:true}).click();await expect(menu).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({effort:"high"});expect(await f.config("beta")).toMatchObject({effort:"max"});
+    expect(await f.config("alpha")).toMatchObject({effort:"high"});expect(await f.config("beta")).toMatchObject({effort:"high"});
+    expect((await f.hub.store.conversation("owner", f.group.id)).effortOverrides).toEqual({beta:"max"});
     await recipients.click();await page.getByRole("group",{name:"回复的 Bot",exact:true}).getByRole("checkbox",{name:"alpha",exact:true}).click();await recipients.click();
     await expect(controls(page)).toHaveCount(0);
     const panes=[f.direct,f.other];
@@ -163,7 +171,7 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
     await selectConversation(page,f.direct.title);
     await page.setViewportSize({width:900,height:500});
     const model=controls(page).getByRole("button",{name:/^模型设置：/});
-    const effort=controls(page).getByRole("button",{name:/^思考强度：/});
+    const effort=controls(page).getByRole("button",{name:/^此对话思考强度：/});
     await model.click();
     const menu=page.getByRole("group",{name:"快捷选择模型",exact:true});
     await expect(menu.getByRole("button",{name:/^gpt-6-astra /})).toBeFocused();
@@ -176,8 +184,8 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
     await expect(menu).toHaveCount(0);await expect(model).toHaveText("gpt-6-luna");await expect(effort).toHaveText("跟随默认");
     expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna"});expect((await f.config("alpha")).effort).toBeUndefined();
     await effort.click();
-    const levels=page.getByRole("group",{name:"快捷选择思考强度",exact:true});
-    await expect(levels.getByRole("button")).toHaveText(["跟随默认","low","medium","high","xhigh","max"]);
+    const levels=page.getByRole("group",{name:"此对话思考强度",exact:true});
+    await expect(levels.getByRole("button")).toHaveText(["使用 Bot 默认跟随默认","low","medium","high","xhigh","max"]);
     await page.keyboard.press("End");await expect(levels.getByRole("button",{name:"max",exact:true})).toBeFocused();
     await page.keyboard.press("Enter");await expect(levels).toHaveCount(0);await expect(effort).toHaveText("max");
     await page.setViewportSize({width:1200,height:820});
@@ -191,7 +199,8 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
     await model.click();await expect(menu.getByRole("button",{name:/^gpt-6-luna /})).toBeFocused();
     await page.screenshot({path:info.outputPath("quick-model-light.png"),animations:"disabled"});
     await menu.getByRole("button",{name:/^gpt-6-luna /}).click();await expect(menu).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna",effort:"max"});
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna"});expect((await f.config("alpha")).effort).toBeUndefined();
+    expect((await f.hub.store.conversation("owner", f.direct.id)).effortOverrides).toEqual({alpha:"max"});
   } finally {await f.dispose();}
 });
 
@@ -199,7 +208,7 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
   const f=await fixture(page);
   try {
     await selectConversation(page,f.direct.title);
-    const model=controls(page).getByRole("button",{name:/^模型设置：/}), effort=controls(page).getByRole("button",{name:/^思考强度：/});
+    const model=controls(page).getByRole("button",{name:/^模型设置：/}), effort=controls(page).getByRole("button",{name:/^此对话思考强度：/});
     const menu=page.getByRole("group",{name:"快捷选择模型",exact:true});
     let writes=0, release: (()=>void)|undefined;
     const held=new Promise<void>(resolve=>{release=resolve;});
@@ -224,10 +233,10 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
 });
 
 for (const spec of [
-  {engine:"claude",model:"claude-opus-5-5[1m]",effort:"xhigh",levels:["跟随默认","low","medium","high","xhigh","max"]},
-  {engine:"kimi",model:"kimi-for-coding",effort:"high",levels:["跟随默认","low","high","max"]},
-  {engine:"deepseek",model:"fixture/deepseek-v4-pro",effort:"high",levels:["跟随默认","关闭推理（off）","low","medium","high"]},
-  {engine:"antigravity",model:"gemini-3.8-flash-high",effort:"",levels:["low","medium","high"]},
+  {engine:"claude",model:"claude-opus-5-5[1m]",effort:"xhigh",levels:["使用 Bot 默认xhigh","low","medium","high","xhigh","max"]},
+  {engine:"kimi",model:"kimi-for-coding",effort:"high",levels:["使用 Bot 默认high","low","high","max"]},
+  {engine:"deepseek",model:"fixture/deepseek-v4-pro",effort:"high",levels:["使用 Bot 默认high","关闭推理（off）","low","medium","high"]},
+  {engine:"antigravity",model:"gemini-3.8-flash-high",effort:"",levels:["使用 Bot 默认high"]},
 ] as const) test(`quick effort uses ${spec.engine} model capabilities`,async({page})=>{
   const previous=process.env.ANTIGRAVITY_EXECUTABLE;
   if(spec.engine==="antigravity")process.env.ANTIGRAVITY_EXECUTABLE=path.resolve("../tests/fixtures/agy-models.mjs");
@@ -246,20 +255,25 @@ for (const spec of [
       await writeFile(process.env.DSH_FIXTURE_CATALOG, JSON.stringify({ default: { provider: "fixture", model: "deepseek-v4-pro", reasoningEffort: "high" }, groups: [{ id: "fixture", models: [{ id: "deepseek-v4-pro", name: "DeepSeek fixture", reasoning: { efforts: ["off", "low", "medium", "high"].map(id => ({ id })) } }] }], routableProviders: ["fixture"], failures: [] }));
     }
     await selectConversation(page,f.direct.title);
-    const effort=controls(page).getByRole("button",{name:/^思考强度：/});await effort.click();
-    const menu=page.getByRole("group",{name:"快捷选择思考强度",exact:true});
+    const effort=controls(page).getByRole("button",{name:/^此对话思考强度：/});await effort.click();
+    const menu=page.getByRole("group",{name:"此对话思考强度",exact:true});
     await expect(menu.getByRole("button")).toHaveText([...spec.levels]);
     // Merely opening the preset does not turn its implicit effort into an override.
     expect((await f.config("alpha")).model).toBe(spec.model);expect((await f.config("alpha")).effort).toBe(spec.effort || undefined);
-    await menu.getByRole("button",{name:"low",exact:true}).click();await expect(menu).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:spec.engine==="antigravity"?"gemini-3.8-flash-low":spec.model,effort:"low"});
-    await effort.click();await expect(menu.getByRole("button",{name:"low",exact:true})).toHaveAttribute("aria-pressed","true");
+    if (spec.engine !== "antigravity") {
+      await menu.getByRole("button",{name:"low",exact:true}).click();await expect(menu).toHaveCount(0);
+      expect(await f.config("alpha")).toMatchObject({model:spec.model,effort:spec.effort});
+      expect((await f.hub.store.conversation("owner", f.direct.id)).effortOverrides).toEqual({alpha:"low"});
+      await effort.click();await expect(menu.getByRole("button",{name:"low",exact:true})).toHaveAttribute("aria-pressed","true");
+    } else {
+      await expect(menu).toContainText("当前模型不支持调节思考强度");
+    }
     await page.keyboard.press("Escape");
     if(spec.engine==="antigravity") {
       await controls(page).getByRole("button",{name:/^模型设置：/}).click();
       await page.getByRole("group",{name:"快捷选择模型",exact:true}).getByRole("button",{name:/^GPT-OSS 120B /}).click();
       await expect(controls(page).getByRole("button",{name:/^模型设置：/})).toHaveText("gpt-oss-120b-medium");
-      await effort.click();await expect(menu.getByRole("button")).toHaveText(["medium"]);
+      await effort.click();await expect(menu).toContainText("当前模型不支持调节思考强度");
       expect(await f.config("alpha")).toMatchObject({model:"gpt-oss-120b-medium",effort:"medium"});
     }
     expect(f.calls()).toBe(0);expect(await readFile(path.join(f.root,"alpha/session.json"),"utf8")).toBe("preserved-session");

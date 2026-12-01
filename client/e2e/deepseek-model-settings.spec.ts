@@ -184,12 +184,12 @@ test("DeepSeek quick menus block incomplete catalogs and preserve opaque IDs", a
     await menu.getByRole("button", { name: "重新读取", exact: true }).click();
     await menu.getByRole("button", { name: /provider\/team \/ Other model/ }).click();
     await expect.poll(() => f.writes.length).toBe(1); expect(f.writes[0]).toMatchObject({ model: choices[3]!.id, effort: "" });
-    await controls.getByRole("button", { name: /^思考强度：/ }).click();
-    const levels = page.getByRole("group", { name: "快捷选择思考强度", exact: true });
+    await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();
+    const levels = page.getByRole("group", { name: "此对话思考强度", exact: true });
     await expect(levels.getByRole("button", { name: "关闭推理（off）", exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath("deepseek-quick-effort.png") });
-    await levels.getByRole("button", { name: "关闭推理（off）", exact: true }).click();
-    await expect.poll(() => f.writes.length).toBe(2); expect(f.writes[1]).toMatchObject({ model: choices[3]!.id, effort: "off" });
+    await page.keyboard.press("Escape");
+    await expect(levels).toHaveCount(0);
   } finally { await f.close(); }
 });
 
@@ -226,10 +226,9 @@ test("DeepSeek without a usable default lets an existing Bot be corrected in qui
     // Quick menus offer only the concrete models while the Bot still follows the missing default.
     await page.locator(".conversation-row").filter({ has: page.getByText("DeepSeek model fixture", { exact: true }) }).click();
     const controls = page.locator(".host-workspace:not([hidden]) .composer-model-controls");
-    await controls.getByRole("button", { name: /^思考强度：/ }).click();
-    const levels = page.getByRole("group", { name: "快捷选择思考强度", exact: true });
+    await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();
+    const levels = page.getByRole("group", { name: "此对话思考强度", exact: true });
     await expect(levels.getByRole("status")).toContainText("未设置可用的默认模型");
-    await expect(levels.getByRole("button", { name: "跟随默认", exact: true })).toBeDisabled();
     await page.keyboard.press("Escape"); await levels.waitFor({ state: "hidden" });
     await controls.getByRole("button", { name: /^模型设置：/ }).click();
     const menu = page.getByRole("group", { name: "快捷选择模型", exact: true });

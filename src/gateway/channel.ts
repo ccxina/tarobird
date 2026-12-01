@@ -368,8 +368,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // Bot delegation, card label, filename or any other presentation envelope.
     const asrRoutingText = message.authorType === "user" && !message.forwardedFrom && !message.botSource
       ? message.blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("\n") : "";
-    // Hub-owned ticket marker and conversation-pinned folder: the worker Bot's config.json stays unchanged.
-    const model = conversation.ticket?.model?.trim(), effort = conversation.ticket?.effort || undefined;
+    // Hub-owned ticket marker, per-conversation effort override (#343), and conversation-pinned folder:
+    // the Bot's own config.json stays unchanged.
+    const model = conversation.ticket?.model?.trim();
+    const effort = conversation.ticket?.effort || conversation.effortOverrides?.[this.transport.options.botId] || undefined;
     const workspace = conversation.ticket?.workspace
       ?? (sessionOverride?.hasSessionOverride ? sessionOverride.workspacePath : conversation.workspacePath);
     return { ...(message.botSource ? { botSource: message.botSource } : {}), ...(model || effort ? { engineOverride: { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } } : {}), ...(workspace ? { workspaceOverride: workspace } : {}), messageId: message.id, chatId: message.conversationId, chatType: conversation.type === "direct" ? "p2p" : "group", senderId: `gwuser_${message.authorId}`, content: prefix + content, asrRoutingText, rawContentType: "text", resources, mentions: [], mentionedBot: conversation.type === "direct" || !!message.mentions?.includes(this.transport.options.botId), mentionAll: false, ...(message.replyTo ? { replyToMessageId: message.replyTo } : {}), createTime: message.createdAt };
