@@ -107,7 +107,7 @@ export function createCaptureCore(env) {
         if (!session || session.paused || !rtcEnv) { send({ type: 'rtc-failed', sessionId: message.sessionId, nonce: message.nonce }); return; }
         session.rtc?.close();
         const rtc = new ScreenRtcSender({ command: message, send, nextSequence: () => session.nextRtcSequence++,
-          encode: session.baseEncode ?? session.encode, profile: session.profile, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
+          encode: session.baseEncode ?? session.encode, profile: { ...session.profile, fps: session.baseFps ?? session.profile.fps }, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
         session.rtc = rtc;
         // Gathering must not delay pause, reset or local takeover.
         void rtc.open().catch(() => rtc.fail());
@@ -134,7 +134,7 @@ export function createCaptureCore(env) {
     const ladder = adaptiveResolution === true ? screenAdaptiveResolutionLadder(baseEncode.width, baseEncode.height) : [baseEncode];
     const session = { sessionId, codecs, encode: ladder[0], baseEncode, ladder, adaptiveResolution: adaptiveResolution === true && ladder.length > 1,
       resIndex: 0, resChangedAt: -Infinity, resCalm: 0, resizing: false, resizeToken: 0, unsupportedResolutions: new Set(),
-      profile: settings, interval: 1000 / settings.fps, sequence: 0, nextRtcSequence: SCREEN_RTC_SEQUENCE_START, outstanding: new Map(), pendingOutput: [],
+      baseFps: settings.fps, profile: settings, interval: 1000 / settings.fps, sequence: 0, nextRtcSequence: SCREEN_RTC_SEQUENCE_START, outstanding: new Map(), pendingOutput: [],
       geometryRevision, streamGeneration: 0, paused: false, needKey: true, qp: settings.qpBase, crowded: 0, encoded: 0, calm: 0, held: undefined, dueAt: -Infinity, epoch: 0,
       // The viewer's capacity, the shortest network round trip its receipts have shown and the pace they come back at
       // (session-wide: the path and the viewer do not change with a generation).
@@ -167,7 +167,7 @@ export function createCaptureCore(env) {
     // The profile's rate first; an encoder that cannot take it at this size
     // gets the next lower standard rate instead of no picture at all. Codec
     // preference stays outermost: H.264 at a lower rate before VP8 at any.
-    const rates = screenRateLadder(session.profile.fps), declared = screenH264Codec(width, height);
+    const rates = screenRateLadder(session.baseFps ?? session.profile.fps), declared = screenH264Codec(width, height);
     const candidates = [];
     for (const fps of rates) {
       // The encoder is told the level its size and rate need. The stream still
@@ -255,6 +255,9 @@ export function createCaptureCore(env) {
     session.resIndex = chosenIndex;
     session.encode = chosenEncode;
     session.chosen = chosen;
+    session.profile = { ...session.profile, fps: chosen.fps };
+    session.interval = 1000 / chosen.fps;
+    session.dueAt = -Infinity;
     session.resChangedAt = perf();
     session.qp = session.profile.qpBase;
     session.needKey = true;
@@ -285,8 +288,14 @@ export function createCaptureCore(env) {
     // A stop, pause or newer reset that ran while we awaited wins.
     if (!live(session, epoch) || session.paused) return;
     session.chosen = chosen;
-    // The rate the encoder accepted is the rate of the whole session.
-    if (chosen.fps !== session.profile.fps) { session.profile = { ...session.profile, fps: chosen.fps }; session.interval = 1000 / chosen.fps; }
+    // The rate the encoder accepted at base resolution caps future step-ups;
+    // active cadence always follows the currently configured encoder's fps.
+    if (session.resIndex === 0 && chosen.fps < session.baseFps) session.baseFps = chosen.fps;
+    if (chosen.fps !== session.profile.fps || session.interval !== 1000 / chosen.fps) {
+      session.profile = { ...session.profile, fps: chosen.fps };
+      session.interval = 1000 / chosen.fps;
+    }
+    session.dueAt = -Infinity;
     const encoder = new VideoEncoder({
       output: chunk => output(session, epoch, streamGeneration, chunk),
       error: error => { if (session.encoder === encoder) fail(session, 'screen_capture_failed', error); },
