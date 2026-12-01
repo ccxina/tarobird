@@ -82,8 +82,8 @@ import { CONTEXT_USAGE_CAPABILITY, contextUsageSchema } from "../client-protocol
 import { ENGINE_TASKS_CAPABILITY, SWARM_TASKS_CAPABILITY, stripSwarmTaskFields, engineSessionRecoverySchema, engineTaskSnapshotSchema, engineTaskStopSchema, engineTaskControlResultSchema } from "../client-protocol/engine-tasks.js";
 import { PI_SESSION_CAPABILITY, piSessionChangeSchema, piSessionSnapshotSchema, piSessionResultSchema } from "../client-protocol/pi-session.js";
 import { deviceActionProofSchema } from "../client-protocol/device-actions.js";
-import { conversationEffortPatchSchema, effortPatchSchema, effortResultSchema } from "../client-protocol/effort.js";
-import { modelPatchSchema, modelResultSchema } from "../client-protocol/model.js";
+import { conversationEffortPatchSchema, effortPatchSchema, effortResultSchema, type EffortValue } from "../client-protocol/effort.js";
+import { conversationModelPatchSchema, deepSeekDefaultUnavailable, modelPatchSchema, modelResultSchema, type ModelSettings } from "../client-protocol/model.js";
 import { HubAvatars } from "./avatars.js";
 import { avatarTargetSchema } from "../client-protocol/avatars.js";
 import { readCollaboration, saveCollaboration } from "./collaboration.js";
@@ -3311,6 +3311,126 @@ export class HubServer {
         try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
         return;
       }
+      const conversationModel = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/model$/);
+      if (conversationModel && req.method === "PUT") {
+        await requireOwner();
+        const conversationId = conversationModel[1]!;
+        const input = conversationModelPatchSchema.parse(await this.jsonBody(req));
+        const conversation = await this.store.conversation(userId, conversationId);
+        if (conversation.archived) throw new HubError("conversation_archived", 409);
+        const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
+        if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
+        const scope = input.scope ?? "conversation";
+        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+          await this.auth.validateSession(session);
+          await requireOwner();
+          const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
+          if (!bot) throw new HubError("bot_forbidden", 403);
+          const supportedEffortsFor = (settings: ModelSettings, modelId: string): EffortValue[] => {
+            const exact = settings.choices.find((choice) => choice.id === modelId);
+            return exact ? exact.efforts : settings.customEfforts;
+          };
+
+          if (scope === "global") {
+            const getRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            if (!getRes.ok) throw new HubError(getRes.error, 409);
+            const settings = getRes.settings;
+            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
+              throw new HubError("model_catalog_unavailable", 409);
+            }
+            if (!input.model && deepSeekDefaultUnavailable(settings.engine, settings.catalogStatus, settings.choices)) {
+              throw new HubError("model_unavailable", 409);
+            }
+            if (input.model && !settings.choices.some((choice) => choice.id === input.model)) {
+              throw new HubError("model_unavailable", 409);
+            }
+            const nextSupported = supportedEffortsFor(settings, input.model);
+            const nextBotEffort: EffortValue = nextSupported.includes(settings.effort) ? settings.effort : "";
+            const setRes = modelResultSchema.parse(await this.callBot(
+              botId,
+              "model.set",
+              { revision: settings.revision, model: input.model, effort: nextBotEffort },
+              BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+            ));
+            if (!setRes.ok) throw new HubError(setRes.error, 409);
+            const { engine, model: value, effort: appliedEffort } = setRes.settings;
+            await this.store.botStatus(botId, { engine, model: value, effort: appliedEffort });
+            await this.broadcastBotStatus(botId);
+            // Always clear every conversation's model override for this Bot (even if value already
+            // matched the Bot default) while preserving each conversation's supported effort override.
+            const cleared = await this.store.clearBotConversationOverrides(
+              userId,
+              botId,
+              "model",
+              { isEffortSupported: (eff) => nextSupported.includes(eff) },
+              validateInQueue,
+            );
+            for (const changed of cleared) {
+              await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
+            }
+            const currentConv = cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
+            await this.store.audit("bot.model_updated", session.deviceId, { botId, conversationId, scope: "global", model: value, effort: appliedEffort, clearedConversations: cleared.length });
+            await reply(200, { conversation: currentConv, settings: setRes.settings, scope: "global" });
+            return;
+          }
+
+          if (bot.engine === "pi") {
+            throw new HubError("model_pi_session_managed", 409);
+          }
+
+          let isEffortSupported: ((eff: Exclude<EffortValue, "">) => boolean) | undefined;
+          if (input.model) {
+            const getRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            if (!getRes.ok) throw new HubError(getRes.error, 409);
+            const settings = getRes.settings;
+            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
+              throw new HubError("model_catalog_unavailable", 409);
+            }
+            if (!settings.choices.some((choice) => choice.id === input.model)) {
+              throw new HubError("model_unavailable", 409);
+            }
+            const supported = supportedEffortsFor(settings, input.model);
+            isEffortSupported = (eff) => supported.includes(eff);
+            // Shared Codex app-server cannot clear a Bot-default `-c model_reasoning_effort`
+            // on a single thread without an explicit compatible effort override; refuse saving
+            // an unrunnable combination up front instead of failing later at turn start.
+            if (settings.engine === "codex" && settings.effort && !supported.includes(settings.effort)) {
+              const currentConv = await this.store.conversation(userId, conversationId);
+              const existingEff = currentConv.effortOverrides?.[botId];
+              if (!existingEff || !supported.includes(existingEff)) {
+                throw new HubError("model_effort_incompatible", 409);
+              }
+            }
+          } else {
+            // Resetting to Bot default: check whether existing conversation effort override is
+            // compatible with the Bot's default model when the Bot is online.
+            const currentConv = await this.store.conversation(userId, conversationId);
+            if (currentConv.effortOverrides?.[botId]) {
+              const getRes = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+                .then((raw) => modelResultSchema.parse(raw))
+                .catch(() => undefined);
+              if (getRes?.ok) {
+                const supported = supportedEffortsFor(getRes.settings, getRes.settings.model);
+                isEffortSupported = (eff) => supported.includes(eff);
+              }
+            }
+          }
+          const updated = await this.store.updateConversationModel(
+            userId,
+            conversationId,
+            botId,
+            input.model,
+            { isEffortSupported },
+            validateInQueue,
+          );
+          await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
+          await this.store.audit("conversation.model_updated", session.deviceId, { conversationId, botId, model: input.model });
+          await reply(200, { conversation: updated, scope: "conversation" });
+        });
+        this.effortOperations.set(botId, operation);
+        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        return;
+      }
       const conversationEffort = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/effort$/);
       if (conversationEffort && req.method === "PUT") {
         await requireOwner();
@@ -3320,30 +3440,80 @@ export class HubServer {
         if (conversation.archived) throw new HubError("conversation_archived", 409);
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
+        const scope = input.scope ?? "conversation";
         const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
           await this.auth.validateSession(session);
           await requireOwner();
           const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
           if (!bot) throw new HubError("bot_forbidden", 403);
+
+          if (scope === "global") {
+            const getRes = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            if (!getRes.ok) throw new HubError(getRes.error, 409);
+            if (getRes.settings.engine === "deepseek" && getRes.settings.catalogStatus === "unavailable") {
+              throw new HubError("effort_catalog_unavailable", 409);
+            }
+            if (input.effort && !getRes.settings.choices.includes(input.effort)) {
+              throw new HubError("effort_incompatible", 409);
+            }
+            const setRes = effortResultSchema.parse(await this.callBot(
+              botId,
+              "effort.set",
+              { revision: getRes.settings.revision, effort: input.effort },
+              BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
+            ));
+            if (!setRes.ok) throw new HubError(setRes.error, 409);
+            const { engine, model: botModel, effort: appliedEffort } = setRes.settings;
+            await this.store.botStatus(botId, { engine, model: botModel, effort: appliedEffort });
+            await this.broadcastBotStatus(botId);
+            // Always clear every conversation's effort override for this Bot while
+            // preserving each conversation's independent model override.
+            const cleared = await this.store.clearBotConversationOverrides(userId, botId, "effort", {}, validateInQueue);
+            for (const changed of cleared) {
+              await this.broadcastConversation(changed, client => client.conversationIds.has(changed.id));
+            }
+            const currentConv = cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
+            await this.store.audit("bot.effort_updated", session.deviceId, { botId, conversationId, scope: "global", effort: appliedEffort, clearedConversations: cleared.length });
+            await reply(200, { conversation: currentConv, settings: setRes.settings, scope: "global" });
+            return;
+          }
+
           if (bot.engine === "pi") {
             // Pi manages per-conversation thinking natively via /pi-session against each
             // conversation's active model; never store a competing Hub effort override.
             throw new HubError("effort_pi_session_managed", 409);
           }
           if (input.effort) {
-            const result = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
-            if (!result.ok) throw new HubError(result.error, 409);
-            if (result.settings.engine === "deepseek" && result.settings.catalogStatus === "unavailable") {
-              throw new HubError("effort_catalog_unavailable", 409);
-            }
-            if (!result.settings.choices.includes(input.effort)) {
-              throw new HubError("effort_incompatible", 409);
+            // Validate against this conversation's EFFECTIVE model (model override or Bot default),
+            // not only the Bot default model (#343).
+            const freshConv = await this.store.conversation(userId, conversationId);
+            const effectiveOverrideModel = freshConv.modelOverrides?.[botId];
+            if (effectiveOverrideModel) {
+              const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+              if (!modelRes.ok) throw new HubError(modelRes.error, 409);
+              if (modelRes.settings.engine === "deepseek" && modelRes.settings.catalogStatus === "unavailable") {
+                throw new HubError("effort_catalog_unavailable", 409);
+              }
+              const exact = modelRes.settings.choices.find((choice) => choice.id === effectiveOverrideModel);
+              const supported = exact ? exact.efforts : modelRes.settings.customEfforts;
+              if (!supported.includes(input.effort)) {
+                throw new HubError("effort_incompatible", 409);
+              }
+            } else {
+              const result = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+              if (!result.ok) throw new HubError(result.error, 409);
+              if (result.settings.engine === "deepseek" && result.settings.catalogStatus === "unavailable") {
+                throw new HubError("effort_catalog_unavailable", 409);
+              }
+              if (!result.settings.choices.includes(input.effort)) {
+                throw new HubError("effort_incompatible", 409);
+              }
             }
           }
           const updated = await this.store.updateConversationEffort(userId, conversationId, botId, input.effort, validateInQueue);
           await this.broadcastConversation(updated, client => client.conversationIds.has(updated.id));
           await this.store.audit("conversation.effort_updated", session.deviceId, { conversationId, botId, effort: input.effort });
-          await reply(200, { conversation: updated });
+          await reply(200, { conversation: updated, scope: "conversation" });
         });
         this.effortOperations.set(botId, operation);
         try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }

@@ -368,9 +368,11 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // Bot delegation, card label, filename or any other presentation envelope.
     const asrRoutingText = message.authorType === "user" && !message.forwardedFrom && !message.botSource
       ? message.blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("\n") : "";
-    // Hub-owned ticket marker, per-conversation effort override (#343), and conversation-pinned folder:
+    // Hub-owned ticket marker, per-conversation model/effort overrides (#343), and conversation-pinned folder:
     // the Bot's own config.json stays unchanged.
-    const model = conversation.ticket?.model?.trim();
+    const model = conversation.ticket?.model?.trim()
+      || (this.transport.options.engine === "pi" ? undefined : conversation.modelOverrides?.[this.transport.options.botId]?.trim())
+      || undefined;
     const effort = conversation.ticket?.effort
       || (this.transport.options.engine === "pi" ? undefined : conversation.effortOverrides?.[this.transport.options.botId])
       || undefined;

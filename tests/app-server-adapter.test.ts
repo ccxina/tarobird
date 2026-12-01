@@ -1,7 +1,7 @@
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard } from "../src/core/card-renderer.js";
 import { withChannelProfile } from "../src/core/channel-profile.js";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { removeTempRoot } from "./helpers/temp-files.js";
@@ -2737,6 +2737,58 @@ describe("CodexAppServerAdapter", () => {
       expect(a4.params).toMatchObject({ threadId: "thread-a", effort: "medium" });
       expect(a4.params).not.toHaveProperty("model");
       await a4.finish();
+
+      // If Bot default is reset to "" (Engine default) while B is STILL busy, A resolves Codex's
+      // true native default from config.toml (low) instead of sticking to spawn-time medium (#343).
+      const dotCodex = path.join(root, "workspace", ".codex");
+      await mkdir(dotCodex, { recursive: true });
+      await writeFile(path.join(dotCodex, "config.toml"), 'model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n', "utf8");
+      await writeFile(configPath, JSON.stringify({ approvalMode: "bypass", model: "gpt-5.4" }) + "\n", "utf8");
+      const beforeTurnsReset = sent("turn/start").length;
+      const a5Promise = adapter.sendUserMessage("thread-a", {
+        text: "After engine default reset",
+        files: [],
+        workspaceOverride: path.join(root, "workspace"),
+      });
+      await waitFor(() => sent("turn/start").length > beforeTurnsReset);
+      const a5Req = sent("turn/start").at(-1);
+      expect(a5Req.params).toMatchObject({ threadId: "thread-a", effort: "low" });
+      child.stdout.emitData(`{"id":${a5Req.id},"result":{"turn":{"id":"turn-a5"}}}\n`);
+      child.stdout.emitData(`{"method":"item/completed","params":{"threadId":"thread-a","item":{"type":"agentMessage","text":"ok"}}}\n`);
+      child.stdout.emitData(`{"method":"turn/completed","params":{"threadId":"thread-a","turn":{"id":"turn-a5","items":[],"status":"completed","error":null}}}\n`);
+      await expect(a5Promise).resolves.toMatchObject({ text: "ok" });
+
+      // Per-conversation model override & independent reset on the same loaded thread while B is busy:
+      // override model=gpt-5.4-mini + effort=high, then reset ONLY model (keeping effort=high) -> sends model=gpt-5.4, effort=high.
+      const beforeTurnsModel = sent("turn/start").length;
+      const a6Promise = adapter.sendUserMessage("thread-a", {
+        text: "Override model+effort",
+        files: [],
+        workspaceOverride: path.join(root, "workspace"),
+        engineOverride: { model: "gpt-5.4-mini", effort: "high" },
+      });
+      await waitFor(() => sent("turn/start").length > beforeTurnsModel);
+      const a6Req = sent("turn/start").at(-1);
+      expect(a6Req.params).toMatchObject({ threadId: "thread-a", model: "gpt-5.4-mini", effort: "high" });
+      child.stdout.emitData(`{"id":${a6Req.id},"result":{"turn":{"id":"turn-a6"}}}\n`);
+      child.stdout.emitData(`{"method":"item/completed","params":{"threadId":"thread-a","item":{"type":"agentMessage","text":"ok"}}}\n`);
+      child.stdout.emitData(`{"method":"turn/completed","params":{"threadId":"thread-a","turn":{"id":"turn-a6","items":[],"status":"completed","error":null}}}\n`);
+      await expect(a6Promise).resolves.toMatchObject({ text: "ok" });
+
+      const beforeTurnsModelReset = sent("turn/start").length;
+      const a7Promise = adapter.sendUserMessage("thread-a", {
+        text: "Reset model only",
+        files: [],
+        workspaceOverride: path.join(root, "workspace"),
+        engineOverride: { effort: "high" },
+      });
+      await waitFor(() => sent("turn/start").length > beforeTurnsModelReset);
+      const a7Req = sent("turn/start").at(-1);
+      expect(a7Req.params).toMatchObject({ threadId: "thread-a", model: "gpt-5.4", effort: "high" });
+      child.stdout.emitData(`{"id":${a7Req.id},"result":{"turn":{"id":"turn-a7"}}}\n`);
+      child.stdout.emitData(`{"method":"item/completed","params":{"threadId":"thread-a","item":{"type":"agentMessage","text":"ok"}}}\n`);
+      child.stdout.emitData(`{"method":"turn/completed","params":{"threadId":"thread-a","turn":{"id":"turn-a7","items":[],"status":"completed","error":null}}}\n`);
+      await expect(a7Promise).resolves.toMatchObject({ text: "ok" });
 
       // B finishes cleanly on the same child process (zero premature reload).
       await b1.finish();

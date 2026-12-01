@@ -1,5 +1,5 @@
 import { useId, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { Activity, Camera, Folder, Monitor, Users, ChevronDown, ChevronRight, FolderOpen, MessageSquare, MessageSquarePlus, Plug, Settings, Wifi, Zap } from "lucide-react";
+import { Activity, Camera, Cpu, Folder, Monitor, Users, ChevronDown, ChevronRight, FolderOpen, MessageSquare, MessageSquarePlus, Plug, Settings, Wifi, Zap } from "lucide-react";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import type { GroupRecipientOption } from "./group-recipient-options.js";
@@ -9,7 +9,7 @@ import { GroupSettings } from "./GroupSettings.js";
 import { BotSettings } from "./BotSettings.js";
 import { canEditConversationAvatar, ConversationAvatar } from "./Avatar.js";
 import { ConversationAvatarDialog } from "./ConversationAvatarDialog.js";
-import { ConversationEffortDialog, effectiveConversationEffort } from "./ConversationEffortDialog.js";
+import { ConversationEffortDialog, ConversationModelDialog, effectiveConversationEffort, effectiveConversationModel } from "./ConversationEffortDialog.js";
 import { useBotLabels } from "./BotReferences.js";
 import { ConversationDetailsFrame } from "./ConversationDetailsFrame.js";
 import { t, useLocale } from "./i18n.js";
@@ -17,10 +17,10 @@ import { ConversationHistoryOrigin } from "./ConversationHistoryDialog.js";
 
 type Destination = "manage" | "conversation-files" | "files" | "capabilities" | "operations" | "connection";
 /** Keep conversation, shared Bot settings and host tools in distinct scopes. */
-export function ConversationDetails({ connection, conversation, group, groupMembers, bots, phone, hostName, connectionSummary, close, open, newChat, browseBot, returnFocus, suspended = false, historySource, openHistorySource }: {
+export function ConversationDetails({ connection, conversation, group, groupMembers, bots, phone, hostName, connectionSummary, close, open, newChat, browseBot, returnFocus, suspended = false, globalChanges = false, historySource, openHistorySource }: {
   connection: HubConnection; conversation: Conversation; group?: Conversation; groupMembers?: GroupRecipientOption[]; bots: Bot[]; phone: boolean;
   hostName: string; connectionSummary: string; close: () => void; open: (destination: Destination, botId?: string) => void;
-  newChat: (botId: string) => void; returnFocus: RefObject<HTMLElement | null>; suspended?: boolean;
+  newChat: (botId: string) => void; returnFocus: RefObject<HTMLElement | null>; suspended?: boolean; globalChanges?: boolean;
   browseBot?: (botId: string) => void;
   historySource?: Conversation; openHistorySource?: (id: string) => void;
 }) {
@@ -33,8 +33,10 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
   const [selection, setSelection] = useState(conversation.botIds[0]);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   const avatarTrigger = useRef<HTMLButtonElement>(null);
+  const modelTrigger = useRef<HTMLButtonElement>(null);
   const effortTrigger = useRef<HTMLButtonElement>(null);
   const avatarHint = state.status !== "online" ? t("连接主机后可设置")
     : !state.conversationAvatarsAvailable ? t("升级此主机后即可设置对话头像")
@@ -42,6 +44,8 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
     : t("只改此对话，不影响 Bot 头像");
   const [resumeTarget, setResumeTarget] = useState<Destination>();
   const bot = members.find(value => value.id === selection) ?? members[0];
+  const canEditModel = state.user?.role === "owner" && !connection.isReadOnly && !!state.conversationModelAvailable && !conversation.archived && !!bot && !bot.deletedAt && bot.engine !== "pi";
+  const modelSummary = bot ? effectiveConversationModel(conversation, bot) : undefined;
   const canEditEffort = state.user?.role === "owner" && !connection.isReadOnly && !!state.conversationEffortAvailable && !conversation.archived && !!bot && !bot.deletedAt && bot.engine !== "pi";
   const effortSummary = bot ? effectiveConversationEffort(conversation, bot) : undefined;
   const navigate = (destination: Destination) => { setResumeTarget(destination); open(destination, bot?.id); };
@@ -54,6 +58,7 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
     <section className="details-section" aria-label={t("当前对话")}>
       <h4>{t("当前对话")}</h4>
       {conversation.workspacePath && <div className="details-workspace-row" title={conversation.workspacePath}><Folder size={18} aria-hidden="true"/><span><strong>{t("对话工作区")} · {workspaceDisplayName(conversation.workspacePath)}</strong><small>{conversation.workspacePath}</small></span></div>}
+      {canEditModel && bot && modelSummary && <button ref={modelTrigger} className="details-link" aria-label={t("此对话模型")} aria-describedby={`${scopeId}-model`} onClick={() => setModelOpen(true)}><Cpu size={20}/><span><strong>{t("此对话模型")}</strong><small id={`${scopeId}-model`}>{modelSummary.override ? t("{0} · 覆盖 Bot 默认", modelSummary.override) : t("使用 Bot 默认（{0}）", modelSummary.botDefault || t("跟随默认"))}</small></span><ChevronRight size={16}/></button>}
       {canEditEffort && bot && effortSummary && <button ref={effortTrigger} className="details-link" aria-label={t("此对话思考强度")} aria-describedby={`${scopeId}-effort`} onClick={() => setEffortOpen(true)}><Zap size={20}/><span><strong>{t("此对话思考强度")}</strong><small id={`${scopeId}-effort`}>{effortSummary.override ? t("{0} · 覆盖 Bot 默认", effortSummary.override) : t("使用 Bot 默认（{0}）", effortSummary.botDefault || t("跟随默认"))}</small></span><ChevronRight size={16}/></button>}
       {conversation.type === "direct" && !conversation.parentId && <button ref={avatarTrigger} className="details-link" aria-label={t("设置{0}", t("对话头像"))} aria-describedby={`${scopeId}-avatar`} disabled={!canEditConversationAvatar(state, conversation)} onClick={() => setAvatarOpen(true)}><Camera size={20}/><span><strong>{t("设置{0}", t("对话头像"))}</strong><small id={`${scopeId}-avatar`}>{avatarHint}</small></span><ChevronRight size={16}/></button>}
       <button className="details-link" data-details-destination="manage" aria-label={t("对话设置")} aria-describedby={`${scopeId}-conversation`} onClick={() => navigate("manage")}><Settings size={20}/><span><strong>{t("对话设置")}</strong><small id={`${scopeId}-conversation`}>{t("名称、通知与上下文")}</small></span><ChevronRight size={16}/></button>
@@ -85,6 +90,7 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
     {groupSettings && group && <GroupSettings connection={connection} group={group} bots={bots} returnFocus={groupTrigger} close={() => setGroupSettings(false)}/>}
     {botSettings && bot && <BotSettings connection={connection} bot={bot} name={bot.name} choices={[bot, ...members.filter(value => value.id !== bot.id)]} returnFocus={botTrigger} close={() => setBotSettings(false)}/>}
     {avatarOpen && <ConversationAvatarDialog conversation={conversation} returnFocus={avatarTrigger} close={() => setAvatarOpen(false)}/>}
-    {effortOpen && canEditEffort && bot && <ConversationEffortDialog connection={connection} conversation={conversation} bot={bot} online={state.status === "online" && !!bot.online && !connection.isReadOnly} returnFocus={effortTrigger} close={() => setEffortOpen(false)}/>}
+    {modelOpen && canEditModel && bot && <ConversationModelDialog connection={connection} conversation={conversation} bot={bot} online={state.status === "online" && !!bot.online && !connection.isReadOnly} globalChanges={globalChanges} returnFocus={modelTrigger} close={() => setModelOpen(false)}/>}
+    {effortOpen && canEditEffort && bot && <ConversationEffortDialog connection={connection} conversation={conversation} bot={bot} online={state.status === "online" && !!bot.online && !connection.isReadOnly} globalChanges={globalChanges} returnFocus={effortTrigger} close={() => setEffortOpen(false)}/>}
   </ConversationDetailsFrame>;
 }

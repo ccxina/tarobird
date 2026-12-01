@@ -11,6 +11,7 @@ import { spawnEngine } from "../runtime/engine-process.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import type {
@@ -50,7 +51,7 @@ import {
   renderThreadWriterLockDiagnosis,
   resolveCodexHome,
 } from "./thread-writer-lock.js";
-import { readValidatedConfigFile, resolveEngineOverride, unsupportedEngineEffortError, type EngineOverride } from "../state/instance-config.js";
+import { getEngineEffortValidationError, readValidatedConfigFile, resolveEngineOverride, unsupportedEngineEffortError, type EffortLevel, type EngineOverride } from "../state/instance-config.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, type ApprovalMode } from "../state/approval-mode.js";
 import { codexManagedSearchConfig, searchMcpBlocksManaged, type NativeSearchMcpPlan, type NativeSearchMcpPlanner } from "../runtime/native-search-mcp.js";
 
@@ -608,8 +609,48 @@ function resolveTurnApprovalPolicy(approvalMode: ApprovalMode): AppServerApprova
   return approvalMode === "normal" ? "on-request" : "never";
 }
 
-/** A ticket's model/effort rides turn/start (thread-scoped; verified against
- * Codex CLI 0.165.0 TurnStartParams). The shared app-server keeps the Bot's
+/** Read top-level `model` and `model_reasoning_effort` from Codex config.toml files
+ * (workspace `.codex/config.toml` taking precedence over `$CODEX_HOME/config.toml`)
+ * so a deferred reset to "engine default" while another thread keeps app-server busy
+ * resolves Codex's true native default rather than sticking to spawn-time `-c` overrides (#343). */
+function parseTopLevelTomlString(content: string, key: string): string | undefined {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("[")) break; // Stop at first TOML table header
+    const match = line.match(new RegExp(`^${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')\\s*(?:#.*)?$`));
+    if (match) {
+      const value = (match[1] ?? match[2] ?? "").trim();
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+async function readCodexConfigTomlDefaults(
+  cwd: string,
+  engineHomePath: string | undefined,
+  env: NodeJS.ProcessEnv | undefined,
+): Promise<{ model?: string; effort?: string }> {
+  const candidates: string[] = [];
+  if (cwd) candidates.push(path.join(cwd, ".codex", "config.toml"));
+  const codexHome = resolveCodexHome(engineHomePath, env ?? process.env);
+  if (codexHome) candidates.push(path.join(codexHome, "config.toml"));
+  let model: string | undefined;
+  let effort: string | undefined;
+  for (const file of candidates) {
+    try {
+      const text = await readFile(file, "utf8");
+      if (!model) model = parseTopLevelTomlString(text, "model");
+      if (!effort) effort = parseTopLevelTomlString(text, "model_reasoning_effort");
+      if (model && effort) break;
+    } catch { /* missing or unreadable config.toml */ }
+  }
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
+/** A conversation/ticket's model and effort ride turn/start (thread-scoped; verified against
+ * Codex CLI 0.165.0+ TurnStartParams). The shared app-server keeps the Bot's
  * `-c` defaults and is never restarted for an override. */
 function codexTurnSettings(configured: { model?: string; effort?: string }, override: EngineOverride | undefined): { model?: string; effort?: string } {
   if (!override?.model && !override?.effort) return {};
@@ -925,13 +966,17 @@ export class CodexAppServerAdapter implements CodexAdapter {
   // live run card. Keyed by threadId. Normal turns are unaffected (pendingTurns wins).
   private readonly goalWatchers = new Map<string, CodexGoalWatcher>();
   private readonly loadedThreads = new Set<string>();
-  // Codex `turn/start` effort overrides persist onto later turns of the same
-  // loaded thread. Record each thread's initial baseline effort (from
-  // `thread/start` or `thread/resume`) and whether an explicit override ran on
-  // it so clearing a conversation override explicitly restores the Bot/CLI
-  // default without reloading the thread or changing model (#343).
+  private readonly resumedThreads = new Set<string>();
+  // Codex `turn/start` model/effort overrides persist onto later turns of the same
+  // loaded thread. Record each thread's initial baseline (from `thread/start` or
+  // `thread/resume`) and whether an explicit override ran on it so clearing a
+  // conversation override or applying a deferred Bot default while another thread
+  // keeps app-server busy explicitly restores the exact target model & effort (#343).
+  private readonly threadBaselineModel = new Map<string, string>();
+  private readonly threadOverriddenModel = new Set<string>();
   private readonly threadBaselineEffort = new Map<string, string>();
   private readonly threadOverriddenEffort = new Set<string>();
+  private cachedModelList: Array<{ id: string; isDefault?: boolean; defaultReasoningEffort?: string }> | null = null;
   // Ephemeral side forks. Never in loadedThreads: sendUserMessage must not
   // resume, adopt or bind them, and their turns never touch the parent thread.
   private readonly sideThreads = new Map<string, SideThread>();
@@ -1134,25 +1179,61 @@ export class CodexAppServerAdapter implements CodexAdapter {
         const prompt = input.appPlatformTools
           ? this.buildPrompt({ ...input, turnInstructions: undefined }, null)
           : this.buildPrompt(input, instructions);
-        let effectiveTurnSettings = turnSettings;
+        let effectiveTurnSettings = { ...turnSettings };
+        let modelChange: "override" | "restore" | undefined = turnSettings.model ? "override" : undefined;
         let effortChange: "override" | "restore" | undefined = turnSettings.effort ? "override" : undefined;
+
+        if (!turnSettings.model) {
+          const baselineModel = this.threadBaselineModel.get(threadId);
+          if (runtimeOptions.model) {
+            if (
+              this.threadOverriddenModel.has(threadId)
+              || runtimeOptions.model !== this.currentModelSettings.model
+              || (baselineModel !== undefined && baselineModel !== runtimeOptions.model)
+            ) {
+              effectiveTurnSettings.model = runtimeOptions.model;
+              modelChange = runtimeOptions.model === this.currentModelSettings.model ? "restore" : "override";
+            }
+          } else if (this.threadOverriddenModel.has(threadId) || this.currentModelSettings.model !== undefined || this.resumedThreads.has(threadId)) {
+            const nativeDefaults = await this.resolveNativeCodexDefaults(cwd);
+            const baselineDiverges = Boolean(nativeDefaults.model && baselineModel && baselineModel !== nativeDefaults.model);
+            if (this.threadOverriddenModel.has(threadId) || this.currentModelSettings.model !== undefined || baselineDiverges) {
+              const fallbackModel = nativeDefaults.model ?? (!this.currentModelSettings.model ? baselineModel : undefined);
+              if (fallbackModel) {
+                effectiveTurnSettings.model = fallbackModel;
+                modelChange = !this.currentModelSettings.model ? "restore" : "override";
+              }
+            }
+          }
+        }
+
+        const effectiveModel = effectiveTurnSettings.model ?? runtimeOptions.model ?? this.currentModelSettings.model;
+
         if (!turnSettings.effort) {
-          // If the Bot's default effort changed while another thread kept the
-          // shared app-server busy, ensureInitialized deferred restarting the
-          // child. Apply the newly committed default on turn/start (when the
-          // model matches) so cleared overrides and idle threads do not stick
-          // to the stale spawn default.
-          const committedDefaultEffort = (turnSettings.model || runtimeOptions.model === this.currentModelSettings.model)
-            ? runtimeOptions.effort
-            : undefined;
-          if (committedDefaultEffort && (this.threadOverriddenEffort.has(threadId) || committedDefaultEffort !== this.currentModelSettings.effort)) {
-            effectiveTurnSettings = { ...turnSettings, effort: committedDefaultEffort };
-            effortChange = committedDefaultEffort === this.currentModelSettings.effort ? "restore" : "override";
-          } else if (this.threadOverriddenEffort.has(threadId)) {
-            const baselineEffort = this.currentModelSettings.effort || this.threadBaselineEffort.get(threadId);
-            if (baselineEffort) {
-              effectiveTurnSettings = { ...turnSettings, effort: baselineEffort };
-              effortChange = "restore";
+          const baselineEffort = this.threadBaselineEffort.get(threadId);
+          if (runtimeOptions.effort) {
+            if (
+              this.threadOverriddenEffort.has(threadId)
+              || runtimeOptions.effort !== this.currentModelSettings.effort
+              || (baselineEffort !== undefined && baselineEffort !== runtimeOptions.effort)
+            ) {
+              effectiveTurnSettings.effort = runtimeOptions.effort;
+              effortChange = runtimeOptions.effort === this.currentModelSettings.effort ? "restore" : "override";
+            }
+          } else if (this.threadOverriddenEffort.has(threadId) || this.currentModelSettings.effort !== undefined || this.resumedThreads.has(threadId)) {
+            // Bot effort is set to "engine default" (`""`). Resolve Codex's true native
+            // default from config.toml / model/list whenever:
+            // - this thread had an explicit override,
+            // - another thread kept the shared app-server busy with a stale spawn-time `-c model_reasoning_effort`, OR
+            // - a resumed thread carried a persisted effort that differs from the CLI's native default (#343).
+            const nativeDefaults = await this.resolveNativeCodexDefaults(cwd, effectiveModel);
+            const baselineDiverges = Boolean(nativeDefaults.effort && baselineEffort && baselineEffort !== nativeDefaults.effort);
+            if (this.threadOverriddenEffort.has(threadId) || this.currentModelSettings.effort !== undefined || baselineDiverges) {
+              const fallbackEffort = nativeDefaults.effort ?? (!this.currentModelSettings.effort ? baselineEffort : undefined);
+              if (fallbackEffort) {
+                effectiveTurnSettings.effort = fallbackEffort;
+                effortChange = !this.currentModelSettings.effort ? "restore" : "override";
+              }
             }
           }
         }
@@ -1175,6 +1256,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
           effectiveTurnSettings,
           suppliedTools?.executionInstructions,
           effortChange,
+          modelChange,
         );
 
         return {
@@ -3628,7 +3710,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         timeoutMessage: `Codex app-server thread/start timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
         destroyOnTimeout: true,
       },
-    )) as { thread?: { id?: string }; reasoningEffort?: unknown };
+    )) as { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
 
     const threadId = result.thread?.id;
     if (!threadId) {
@@ -3636,6 +3718,12 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     this.loadedThreads.add(threadId);
+    if (typeof result.model === "string" && result.model.trim()) {
+      this.threadBaselineModel.set(threadId, result.model.trim());
+    } else {
+      this.threadBaselineModel.delete(threadId);
+    }
+    this.threadOverriddenModel.delete(threadId);
     if (typeof result.reasoningEffort === "string" && result.reasoningEffort.trim()) {
       this.threadBaselineEffort.set(threadId, result.reasoningEffort.trim());
     } else {
@@ -3661,7 +3749,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
       ...await this.managedSearchConfig(cwd),
       ...(effort ? { model_reasoning_effort: effort } : {}),
     };
-    let result: { thread?: { id?: string }; reasoningEffort?: unknown };
+    let result: { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
     try {
       result = (await this.request(
         "thread/resume",
@@ -3679,7 +3767,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
           timeoutMessage: `Codex app-server thread/resume timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
           destroyOnTimeout: true,
         },
-      )) as { thread?: { id?: string }; reasoningEffort?: unknown };
+      )) as { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
     } catch (error) {
       const threadResumeError = error instanceof Error ? error : new Error(String(error));
       if (isActiveWriterConflict(threadResumeError)) {
@@ -3694,6 +3782,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     this.loadedThreads.add(resumedThreadId);
+    this.resumedThreads.add(resumedThreadId);
+    if (typeof result.model === "string" && result.model.trim()) {
+      this.threadBaselineModel.set(resumedThreadId, result.model.trim());
+    } else {
+      this.threadBaselineModel.delete(resumedThreadId);
+    }
+    this.threadOverriddenModel.delete(resumedThreadId);
     if (typeof result.reasoningEffort === "string" && result.reasoningEffort.trim()) {
       this.threadBaselineEffort.set(resumedThreadId, result.reasoningEffort.trim());
     } else {
@@ -3995,6 +4090,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     turnSettings: { model?: string; effort?: string } = {},
     executionContext?: string,
     effortChange?: "override" | "restore",
+    modelChange?: "override" | "restore",
   ): Promise<{ text: string; usage?: AdapterUsage }> {
     if (this.pendingTurns.has(threadId)) {
       throw new Error(`Codex thread ${threadId} already has an in-flight turn`);
@@ -4119,6 +4215,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (effortChange === "override") {
         this.threadOverriddenEffort.add(threadId);
       }
+      if (modelChange === "override") {
+        this.threadOverriddenModel.add(threadId);
+      }
       this.request("turn/start", {
         threadId,
         // Each side keeps its negotiated policy. Never use parent callbacks or
@@ -4150,7 +4249,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
         forgetStart();
         if (effortChange === "restore") {
           this.threadOverriddenEffort.delete(threadId);
+          if (turnSettings?.effort) this.threadBaselineEffort.set(threadId, turnSettings.effort);
         }
+        if (modelChange === "restore") {
+          this.threadOverriddenModel.delete(threadId);
+          if (turnSettings?.model) this.threadBaselineModel.set(threadId, turnSettings.model);
+        }
+        this.resumedThreads.delete(threadId);
         // The turn/start response carries the turn id immediately (the turn
         // itself runs async); capture it so abort/inactivity can interrupt and so
         // this turn's notifications can be told apart from any other turn running
@@ -4711,9 +4816,66 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
     this.threadContextUsage.clear();
     this.loadedThreads.clear();
+    this.resumedThreads.clear();
+    this.threadBaselineModel.clear();
+    this.threadOverriddenModel.clear();
     this.threadBaselineEffort.clear();
     this.threadOverriddenEffort.clear();
+    this.cachedModelList = null;
     this.notifyIdleWaitersIfIdle();
+  }
+
+  private async resolveNativeCodexDefaults(
+    cwd: string,
+    effectiveModel?: string,
+  ): Promise<{ model?: string; effort?: string }> {
+    const fromToml = await readCodexConfigTomlDefaults(cwd, this.engineHomePath, this.childEnv);
+    let model = fromToml.model;
+    let effort = fromToml.effort;
+    if (effort && effectiveModel && getEngineEffortValidationError("codex", effort as EffortLevel, effectiveModel)) {
+      effort = undefined;
+    }
+    if (!model || !effort) {
+      if (this.cachedModelList === null) {
+        try {
+          const res = (await this.request("model/list", { limit: 100 }, { timeoutMs: 5_000, idleBlocking: false })) as {
+            data?: Array<{ id?: unknown; model?: unknown; isDefault?: unknown; defaultReasoningEffort?: unknown }>;
+          };
+          const items = Array.isArray(res?.data) ? res.data : [];
+          this.cachedModelList = items
+            .map((entry) => {
+              const id = typeof entry.id === "string" && entry.id.trim()
+                ? entry.id.trim()
+                : typeof entry.model === "string" && entry.model.trim()
+                  ? entry.model.trim()
+                  : "";
+              if (!id) return null;
+              return {
+                id,
+                isDefault: entry.isDefault === true,
+                defaultReasoningEffort: typeof entry.defaultReasoningEffort === "string" && entry.defaultReasoningEffort.trim()
+                  ? entry.defaultReasoningEffort.trim()
+                  : undefined,
+              };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+        } catch {
+          this.cachedModelList = [];
+        }
+      }
+      const list = this.cachedModelList ?? [];
+      if (!model) {
+        model = list.find((item) => item.isDefault)?.id;
+      }
+      const targetModel = effectiveModel ?? model;
+      if (!effort && targetModel) {
+        effort = list.find((item) => item.id === targetModel)?.defaultReasoningEffort;
+      }
+      if (!effort) {
+        effort = list.find((item) => item.isDefault)?.defaultReasoningEffort;
+      }
+    }
+    return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
   private isIdle(): boolean {

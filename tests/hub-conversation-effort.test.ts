@@ -12,7 +12,12 @@ import { resolveEngineOverride } from "../src/state/instance-config.js";
 import { nodeFrameReader } from "../src/client-protocol/fragments-node.js";
 import { CONVERSATION_SYNC_CAPABILITY } from "../src/client-protocol/snapshot.js";
 import { CONVERSATION_EFFORT_CAPABILITY } from "../src/client-protocol/effort.js";
+import { CONVERSATION_MODEL_CAPABILITY } from "../src/client-protocol/model.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { execFileSync } from "node:child_process";
+import { CodexAppServerAdapter } from "../src/codex/app-server-adapter.js";
 
 async function pairWs(hub: HubServer, deviceId: string, role: "owner" | "member" = "owner") {
   const keys = generateKeyPairSync("ed25519");
@@ -375,5 +380,462 @@ describe("per-conversation reasoning effort override (#343)", () => {
     expect(piClear.status).toBe(409);
     expect(piClear.json.error).toBe("effort_pi_session_managed");
     expect((await hub.store.conversation("owner", piChat.id)).effortOverrides).toBeUndefined();
+    const piModelSet = await fetch(`${hub.url}/api/conversations/${piChat.id}/model`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${owner.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ botId: "pi_bot", model: "openai/gpt-5" }),
+    });
+    expect(piModelSet.status).toBe(409);
+    expect((await piModelSet.json() as { error: string }).error).toBe("model_pi_session_managed");
   });
+
+  it("supports per-conversation model & effort with independent resets and field-independent Global changes (including equal-to-default override clearing, archived chats, and cross-Bot isolation) (#343)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "conv-model-global-"));
+    const bot1Dir = path.join(root, "bot-1");
+    const bot2Dir = path.join(root, "bot-2");
+    await mkdir(bot1Dir, { recursive: true });
+    await mkdir(bot2Dir, { recursive: true });
+    const bot1Initial = { engine: "codex", model: "gpt-6.1-sol", effort: "medium", locale: "zh" };
+    const bot2Initial = { engine: "codex", model: "gpt-6.1-sol", effort: "medium", locale: "zh" };
+    await writeFile(path.join(bot1Dir, "config.json"), JSON.stringify(bot1Initial));
+    await writeFile(path.join(bot2Dir, "config.json"), JSON.stringify(bot2Initial));
+
+    const hub = await HubServer.start({ stateDir: path.join(root, "hub") });
+    const secret1 = randomBytes(32).toString("base64url");
+    const secret2 = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')", ["bot_1", "Bot One", hashSecret(secret1)]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')", ["bot_2", "Bot Two", hashSecret(secret2)]);
+
+    const observed: Array<{ botId: string; text: string; model?: string; effort?: string }> = [];
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    let markA!: () => void;
+    let markB!: () => void;
+    const startedA = new Promise<void>((r) => { markA = r; });
+    const startedB = new Promise<void>((r) => { markB = r; });
+    const waitA = new Promise<void>((r) => { releaseA = r; });
+    const waitB = new Promise<void>((r) => { releaseB = r; });
+
+    const attach = (botId: string, dir: string, secret: string) => attachGateway({
+      stateDir: dir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId,
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async (input) => {
+          const cfg = JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")) as { model?: string; effort?: string };
+          const resolved = resolveEngineOverride("codex", { model: cfg.model, effort: cfg.effort }, input.engineOverride);
+          const text = input.text.trim();
+          observed.push({ botId, text, model: resolved.model, effort: resolved.effort });
+          if (text === "concurrent-A") { markA(); await waitA; }
+          if (text === "concurrent-B") { markB(); await waitB; }
+          return { text: `ok:${resolved.model}:${resolved.effort}` };
+        },
+      },
+    });
+    const gw1 = await attach("bot_1", bot1Dir, secret1);
+    const gw2 = await attach("bot_2", bot2Dir, secret2);
+    cleanups.push(async () => {
+      releaseA(); releaseB();
+      await gw1.disconnect().catch(() => undefined);
+      await gw2.disconnect().catch(() => undefined);
+      await hub.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const owner = await pairWs(hub, "dev-owner");
+    const dev2 = await pairWs(hub, "dev-peer");
+    cleanups.push(async () => { owner.close(); dev2.close(); });
+    expect(owner.ready.serverCapabilities).toContain(CONVERSATION_MODEL_CAPABILITY);
+    expect(owner.ready.serverCapabilities).toContain(CONVERSATION_EFFORT_CAPABILITY);
+
+    const chatA = await hub.store.createConversation("owner", ["bot_1"], "Chat A", "a");
+    const chatB = await hub.store.createConversation("owner", ["bot_1"], "Chat B", "b");
+    const chatArchived = await hub.store.createConversation("owner", ["bot_1"], "Archived D", "d");
+    const groupBoth = await hub.store.createConversation("owner", ["bot_1", "bot_2"], "Shared Group", "g", { type: "group" });
+    const bot2Chat = await hub.store.createConversation("owner", ["bot_2"], "Bot Two Chat", "b2");
+
+    const api = async (route: string, body: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${owner.token}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+
+    // 1. Local changes (Global OFF): set B -> gpt-6-astra + high; A stays gpt-6.1-sol + medium.
+    expect((await api(`/api/conversations/${chatB.id}/model`, { botId: "bot_1", model: "gpt-6-astra", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${chatB.id}/effort`, { botId: "bot_1", effort: "high", scope: "conversation" })).status).toBe(200);
+    expect(JSON.parse(await readFile(path.join(bot1Dir, "config.json"), "utf8"))).toEqual(bot1Initial);
+
+    // Concurrent turns on A (gpt-6.1-sol / medium) and B (gpt-6-astra / high) on the SAME Bot!
+    const send = async (conversationId: string, botId: string, text: string) => {
+      await hub.store.sendMessage("owner", { conversationId, clientMsgId: `m_${randomBytes(6).toString("hex")}`, text, attachments: [] });
+      await (hub as any).dispatchPending(botId);
+    };
+    await send(chatA.id, "bot_1", "concurrent-A");
+    await send(chatB.id, "bot_1", "concurrent-B");
+    await Promise.all([startedA, startedB]);
+    releaseA(); releaseB();
+    await vi.waitFor(() => {
+      expect(observed.find((x) => x.text === "concurrent-A")).toMatchObject({ botId: "bot_1", model: "gpt-6.1-sol", effort: "medium" });
+      expect(observed.find((x) => x.text === "concurrent-B")).toMatchObject({ botId: "bot_1", model: "gpt-6-astra", effort: "high" });
+    });
+
+    // New conversation C inherits Bot default (gpt-6.1-sol / medium).
+    const chatC = await hub.store.createConversation("owner", ["bot_1"], "Chat C", "c");
+    expect(chatC.modelOverrides).toBeUndefined();
+    expect(chatC.effortOverrides).toBeUndefined();
+
+    // Independent reset: reset B's model to "" -> B keeps effort=high; then restore model=gpt-6-astra and reset effort="" -> keeps model=gpt-6-astra.
+    const resetModelB = await api(`/api/conversations/${chatB.id}/model`, { botId: "bot_1", model: "", scope: "conversation" });
+    expect(resetModelB.status).toBe(200);
+    expect(resetModelB.json.conversation.modelOverrides).toBeUndefined();
+    expect(resetModelB.json.conversation.effortOverrides).toEqual({ bot_1: "high" });
+
+    expect((await api(`/api/conversations/${chatB.id}/model`, { botId: "bot_1", model: "gpt-6-astra", scope: "conversation" })).status).toBe(200);
+    const resetEffortB = await api(`/api/conversations/${chatB.id}/effort`, { botId: "bot_1", effort: "", scope: "conversation" });
+    expect(resetEffortB.status).toBe(200);
+    expect(resetEffortB.json.conversation.modelOverrides).toEqual({ bot_1: "gpt-6-astra" });
+    expect(resetEffortB.json.conversation.effortOverrides).toBeUndefined();
+
+    // 2. Global changes ON:
+    // Give A, archived D, shared group (both bot_1 and bot_2), and bot_2's own chat explicit overrides.
+    expect((await api(`/api/conversations/${chatA.id}/model`, { botId: "bot_1", model: "gpt-6-astra" })).status).toBe(200);
+    expect((await api(`/api/conversations/${chatA.id}/effort`, { botId: "bot_1", effort: "high" })).status).toBe(200);
+    expect((await api(`/api/conversations/${chatArchived.id}/model`, { botId: "bot_1", model: "gpt-6-astra" })).status).toBe(200);
+    expect((await api(`/api/conversations/${chatArchived.id}/effort`, { botId: "bot_1", effort: "low" })).status).toBe(200);
+    await hub.store.updateConversation("owner", chatArchived.id, { archived: true });
+    expect((await api(`/api/conversations/${groupBoth.id}/model`, { botId: "bot_1", model: "gpt-6-astra" })).status).toBe(200);
+    expect((await api(`/api/conversations/${groupBoth.id}/model`, { botId: "bot_2", model: "gpt-6-astra" })).status).toBe(200);
+    expect((await api(`/api/conversations/${groupBoth.id}/effort`, { botId: "bot_2", effort: "xhigh" })).status).toBe(200);
+    expect((await api(`/api/conversations/${bot2Chat.id}/model`, { botId: "bot_2", model: "gpt-6-astra" })).status).toBe(200);
+    expect((await api(`/api/conversations/${bot2Chat.id}/effort`, { botId: "bot_2", effort: "xhigh" })).status).toBe(200);
+
+    // 2a. Global MODEL change on bot_1 from B picking "gpt-6.1-sol" (WHICH ALREADY EQUALS BOT DEFAULT!):
+    // MUST STILL clear model overrides on A, B, archived D, and groupBoth[bot_1],
+    // MUST PRESERVE compatible effort overrides on A (high) and archived D (low),
+    // and MUST NOT touch bot_2 anywhere (including in shared groupBoth)!
+    const globalModelEqualDefault = await api(`/api/conversations/${chatB.id}/model`, {
+      botId: "bot_1",
+      model: "gpt-6.1-sol",
+      scope: "global",
+    });
+    expect(globalModelEqualDefault.status).toBe(200);
+    expect(JSON.parse(await readFile(path.join(bot1Dir, "config.json"), "utf8"))).toMatchObject({ model: "gpt-6.1-sol", effort: "medium" });
+    expect((await hub.store.conversation("owner", chatA.id)).modelOverrides).toBeUndefined();
+    expect((await hub.store.conversation("owner", chatA.id)).effortOverrides).toEqual({ bot_1: "high" });
+    expect((await hub.store.conversation("owner", chatB.id)).modelOverrides).toBeUndefined();
+    expect((await hub.store.conversation("owner", chatArchived.id)).modelOverrides).toBeUndefined();
+    expect((await hub.store.conversation("owner", chatArchived.id)).effortOverrides).toEqual({ bot_1: "low" });
+    expect((await hub.store.conversation("owner", groupBoth.id)).modelOverrides).toEqual({ bot_2: "gpt-6-astra" });
+    expect((await hub.store.conversation("owner", groupBoth.id)).effortOverrides).toEqual({ bot_2: "xhigh" });
+    expect((await hub.store.conversation("owner", bot2Chat.id)).modelOverrides).toEqual({ bot_2: "gpt-6-astra" });
+    expect((await hub.store.conversation("owner", bot2Chat.id)).effortOverrides).toEqual({ bot_2: "xhigh" });
+
+    // 2b. Re-apply a local model override on A (gpt-6-astra), then do a GLOBAL EFFORT change to "low" from B:
+    // MUST update Bot 1 default effort to "low", clear effort overrides on A/B/archived D,
+    // MUST PRESERVE A's model override (gpt-6-astra), and MUST NOT touch bot_2!
+    expect((await api(`/api/conversations/${chatA.id}/model`, { botId: "bot_1", model: "gpt-6-astra", scope: "conversation" })).status).toBe(200);
+    const globalEffort = await api(`/api/conversations/${chatB.id}/effort`, {
+      botId: "bot_1",
+      effort: "low",
+      scope: "global",
+    });
+    expect(globalEffort.status).toBe(200);
+    expect(JSON.parse(await readFile(path.join(bot1Dir, "config.json"), "utf8"))).toMatchObject({ model: "gpt-6.1-sol", effort: "low" });
+    expect((await hub.store.conversation("owner", chatA.id)).effortOverrides).toBeUndefined();
+    expect((await hub.store.conversation("owner", chatA.id)).modelOverrides).toEqual({ bot_1: "gpt-6-astra" });
+    expect((await hub.store.conversation("owner", chatArchived.id)).effortOverrides).toBeUndefined();
+    expect((await hub.store.conversation("owner", bot2Chat.id)).effortOverrides).toEqual({ bot_2: "xhigh" });
+
+    // 2c. Turning Global changes OFF and doing a local edit on B MUST NOT resurrect A's old effort override!
+    expect((await api(`/api/conversations/${chatB.id}/effort`, { botId: "bot_1", effort: "high", scope: "conversation" })).status).toBe(200);
+    await send(chatA.id, "bot_1", "after-global-A");
+    await send(chatB.id, "bot_1", "after-global-B");
+    await vi.waitFor(() => {
+      // A kept its model override (gpt-6-astra) and inherited the global effort (low)!
+      expect(observed.find((x) => x.text === "after-global-A")).toMatchObject({ botId: "bot_1", model: "gpt-6-astra", effort: "low" });
+      // B uses global model (gpt-6.1-sol) and its new local effort (high)!
+      expect(observed.find((x) => x.text === "after-global-B")).toMatchObject({ botId: "bot_1", model: "gpt-6.1-sol", effort: "high" });
+    });
+
+    // 3. Unsupported model rejects cleanly without mutating Bot config or conversation!
+    const badModel = await api(`/api/conversations/${chatB.id}/model`, { botId: "bot_1", model: "nonexistent-model-xyz", scope: "conversation" });
+    expect(badModel.status).toBe(409);
+    expect(badModel.json.error).toBe("model_unavailable");
+    expect((await hub.store.conversation("owner", chatB.id)).modelOverrides).toBeUndefined();
+    expect(JSON.parse(await readFile(path.join(bot1Dir, "config.json"), "utf8"))).toMatchObject({ model: "gpt-6.1-sol", effort: "low" });
+  });
+
+  it("verifies real Codex CLI 0.172+ loopback Responses: deferred engine-default reset while busy AND concurrent model+effort + Global changes (#343)", async () => {
+    let codexAvailable = false;
+    try {
+      execFileSync("codex", ["--version"], { stdio: "ignore", timeout: 5_000 });
+      codexAvailable = true;
+    } catch {
+      codexAvailable = false;
+    }
+    if (!codexAvailable) return;
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "codex-live-343-"));
+    const codexHome = path.join(root, "codex-home");
+    const botDir = path.join(root, "bot-codex");
+    const workspaceDir = path.join(root, "workspace");
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(botDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    // Synthetic loopback OpenAI Responses provider recording exact model & reasoning.effort per request.
+    const recordedRequests: Array<{ model?: string; effort?: string; inputText: string }> = [];
+    let holdGate: { match: string; started: () => void; wait: Promise<void> } | null = null;
+    const provider = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        model?: string;
+        reasoning?: { effort?: string };
+        input?: unknown;
+      };
+      const inputText = JSON.stringify(body.input ?? "");
+      recordedRequests.push({
+        model: body.model,
+        effort: body.reasoning?.effort,
+        inputText,
+      });
+
+      const responseId = `resp_${recordedRequests.length}`;
+      const itemId = `msg_${recordedRequests.length}`;
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      const sse = (event: string, data: unknown) => {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      sse("response.created", { type: "response.created", response: { id: responseId, status: "in_progress" } });
+      if (holdGate && inputText.includes(holdGate.match)) {
+        const g = holdGate;
+        holdGate = null;
+        g.started();
+        await g.wait;
+      }
+      const replyText = `seen:${body.model}:${body.reasoning?.effort ?? "none"}`;
+      sse("response.output_item.added", {
+        type: "response.output_item.added",
+        output_index: 0,
+        item: { id: itemId, type: "message", role: "assistant", status: "in_progress", content: [] },
+      });
+      sse("response.output_text.delta", {
+        type: "response.output_text.delta",
+        item_id: itemId,
+        output_index: 0,
+        content_index: 0,
+        delta: replyText,
+      });
+      sse("response.output_text.done", {
+        type: "response.output_text.done",
+        item_id: itemId,
+        output_index: 0,
+        content_index: 0,
+        text: replyText,
+      });
+      sse("response.output_item.done", {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          id: itemId,
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: replyText }],
+        },
+      });
+      sse("response.completed", {
+        type: "response.completed",
+        response: {
+          id: responseId,
+          status: "completed",
+          output: [{
+            id: itemId,
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text: replyText }],
+          }],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        },
+      });
+      res.end();
+    });
+    await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+    const providerPort = (provider.address() as AddressInfo).port;
+
+    // Isolated CODEX_HOME config.toml with true native default effort = "low" and loopback provider.
+    await writeFile(
+      path.join(codexHome, "config.toml"),
+      [
+        'model = "gpt-6.1-sol"',
+        'model_reasoning_effort = "low"',
+        'model_provider = "loopback"',
+        "",
+        "[model_providers.loopback]",
+        'name = "Loopback"',
+        `base_url = "http://127.0.0.1:${providerPort}/v1"`,
+        'wire_api = "responses"',
+        'env_key = "LOOPBACK_API_KEY"',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const botConfigPath = path.join(botDir, "config.json");
+    await writeFile(botConfigPath, JSON.stringify({ engine: "codex", approvalMode: "bypass", model: "gpt-6.1-sol", effort: "medium", locale: "zh" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: path.join(root, "hub") });
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-6.1-sol','medium')",
+      ["codex_live", "Codex Live", hashSecret(secret)],
+    );
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      LOOPBACK_API_KEY: "test-loopback-key",
+    };
+    const adapter = new CodexAppServerAdapter(
+      "codex",
+      workspaceDir,
+      childEnv,
+      undefined,
+      undefined,
+      codexHome,
+      botConfigPath,
+    );
+    const threadByConv = new Map<string, string>();
+    const gw = await attachGateway({
+      stateDir: botDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "codex_live",
+      engine: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async (input) => {
+          const sid = threadByConv.get(input.conversationKey) ?? `tarobot-${input.conversationKey}`;
+          const res = await adapter.sendUserMessage(sid, {
+            text: input.text,
+            files: [],
+            engineOverride: input.engineOverride,
+            onEngineEvent: (ev) => {
+              if (ev.type === "session" && ev.sessionId) threadByConv.set(input.conversationKey, ev.sessionId);
+            },
+          });
+          if (res.sessionId) threadByConv.set(input.conversationKey, res.sessionId);
+          return { text: res.text };
+        },
+      },
+    });
+    const owner = await pairWs(hub, "live-owner");
+    cleanups.push(async () => {
+      owner.close();
+      await gw.disconnect().catch(() => undefined);
+      await adapter.destroy().catch(() => undefined);
+      await hub.close().catch(() => undefined);
+      await new Promise<void>((r) => provider.close(() => r()));
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convA = await hub.store.createConversation("owner", ["codex_live"], "Live A", "live-a");
+    const convB = await hub.store.createConversation("owner", ["codex_live"], "Live B", "live-b");
+
+    const api = async (route: string, method: string, body?: unknown) => {
+      const res = await fetch(`${hub.url}${route}`, {
+        method,
+        headers: { authorization: `Bearer ${owner.token}`, "content-type": "application/json" },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, json: await res.json().catch(() => undefined) as any };
+    };
+    const countCompletedBotMessages = async (conversationId: string): Promise<number> => {
+      const row = await hub.store.db.get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM messages WHERE conversation_id = ? AND author_type = 'bot' AND status = 'complete'",
+        [conversationId],
+      );
+      return row?.count ?? 0;
+    };
+    const sendAndWait = async (conversationId: string, text: string) => {
+      const beforeReq = recordedRequests.length;
+      const beforeMsg = await countCompletedBotMessages(conversationId);
+      await hub.store.sendMessage("owner", { conversationId, clientMsgId: `live_${randomBytes(6).toString("hex")}`, text, attachments: [] });
+      await (hub as any).dispatchPending("codex_live");
+      await vi.waitFor(async () => {
+        expect(recordedRequests.length).toBeGreaterThan(beforeReq);
+        expect(await countCompletedBotMessages(conversationId)).toBeGreaterThan(beforeMsg);
+      }, { timeout: 25_000 });
+    };
+
+    // Part 1: SolXH R3 exact sequence — medium / high / medium(B held busy) / low / medium / low(Bot reset to "") / low(after B done)
+    await sendAndWait(convA.id, "turn-1-a-default");
+    expect((await api(`/api/conversations/${convA.id}/effort`, "PUT", { botId: "codex_live", effort: "high" })).status).toBe(200);
+    await sendAndWait(convA.id, "turn-2-a-high");
+
+    // Start B and hold it streaming in-flight at provider!
+    let markBStarted!: () => void;
+    let releaseB!: () => void;
+    const bStarted = new Promise<void>((r) => { markBStarted = r; });
+    const bWait = new Promise<void>((r) => { releaseB = r; });
+    holdGate = { match: "turn-3-b-busy", started: markBStarted, wait: bWait };
+    const beforeBMsg = await countCompletedBotMessages(convB.id);
+    await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: `live_b_${randomBytes(4).toString("hex")}`, text: "turn-3-b-busy", attachments: [] });
+    await (hub as any).dispatchPending("codex_live");
+    await bStarted;
+
+    // While B is busy: Bot -> low, clear A -> A gets low!
+    let botEff = await api("/api/bots/codex_live/effort", "GET");
+    expect((await api("/api/bots/codex_live/effort", "PUT", { revision: botEff.json.revision, effort: "low" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convA.id}/effort`, "PUT", { botId: "codex_live", effort: "" })).status).toBe(200);
+    await sendAndWait(convA.id, "turn-4-a-low");
+
+    // While B is STILL busy: Bot -> medium -> A gets medium!
+    botEff = await api("/api/bots/codex_live/effort", "GET");
+    expect((await api("/api/bots/codex_live/effort", "PUT", { revision: botEff.json.revision, effort: "medium" })).status).toBe(200);
+    await sendAndWait(convA.id, "turn-5-a-medium");
+
+    // While B is STILL busy: Bot -> "" (Engine default, which is "low" in config.toml!) -> A MUST get "low" immediately!
+    botEff = await api("/api/bots/codex_live/effort", "GET");
+    expect((await api("/api/bots/codex_live/effort", "PUT", { revision: botEff.json.revision, effort: "" })).status).toBe(200);
+    await sendAndWait(convA.id, "turn-6-a-engine-default-busy");
+
+    // Release B, let it complete, then run A again -> A still gets "low"!
+    releaseB();
+    await vi.waitFor(async () => {
+      expect(await countCompletedBotMessages(convB.id)).toBeGreaterThan(beforeBMsg);
+    }, { timeout: 25_000 });
+    await sendAndWait(convA.id, "turn-7-a-engine-default-idle");
+
+    expect(recordedRequests.slice(0, 7).map((r) => r.effort)).toEqual(["medium", "high", "medium", "low", "medium", "low", "low"]);
+    expect(recordedRequests.slice(0, 7).every((r) => r.model === "gpt-6.1-sol")).toBe(true);
+
+    // Part 2: Expanded #343 — per-conversation model+effort (B = gpt-6-astra / high vs A = gpt-6.1-sol / low) + Global model=gpt-6.1-sol preserving B's effort=high!
+    expect((await api(`/api/conversations/${convB.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6-astra", scope: "conversation" })).status).toBe(200);
+    expect((await api(`/api/conversations/${convB.id}/effort`, "PUT", { botId: "codex_live", effort: "high", scope: "conversation" })).status).toBe(200);
+    await sendAndWait(convB.id, "turn-8-b-astra-high");
+    await sendAndWait(convA.id, "turn-9-a-still-default");
+    expect(recordedRequests[7]).toMatchObject({ model: "gpt-6-astra", effort: "high" });
+    expect(recordedRequests[8]).toMatchObject({ model: "gpt-6.1-sol", effort: "low" });
+
+    // Global model=gpt-6.1-sol clears B's model override while preserving B's effort=high!
+    expect((await api(`/api/conversations/${convA.id}/model`, "PUT", { botId: "codex_live", model: "gpt-6.1-sol", scope: "global" })).status).toBe(200);
+    await sendAndWait(convB.id, "turn-10-b-global-model-kept-high");
+    expect(recordedRequests[9]).toMatchObject({ model: "gpt-6.1-sol", effort: "high" });
+  }, 60_000);
 });

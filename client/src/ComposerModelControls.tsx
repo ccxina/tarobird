@@ -1,14 +1,22 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Check, ChevronDown, Cpu, LoaderCircle, Zap } from "lucide-react";
 import type { Conversation } from "../../src/client-protocol/index.js";
-import type { EffortValue } from "../../src/client-protocol/effort.js";
+import type { ConversationSettingScope, EffortValue } from "../../src/client-protocol/effort.js";
 import { deepSeekDefaultUnavailable, modelSettingsSchema, type ModelSettings } from "../../src/client-protocol/model.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { DesktopMenu, DesktopMenuPortalContext } from "./DesktopMenu.js";
 import { useBotSettingsRequest } from "./bot-settings-request.js";
 import { modelSettingsErrorText } from "./ModelControl.js";
 import { botEffortLabel, modelOptionLabel, modelOptions, selectedModelOption, selectedModelEffort, selectModel, selectModelEffort } from "./model-selection.js";
-import { activeModelConversationEffortLevels, conversationEffortErrorText, effectiveConversationEffort, formatConversationEffortOption, useConversationEffortState } from "./ConversationEffortDialog.js";
+import {
+  activeModelConversationEffortLevels,
+  conversationEffortErrorText,
+  conversationModelErrorText,
+  effectiveConversationEffort,
+  effectiveConversationModel,
+  formatConversationEffortOption,
+  useConversationEffortState,
+} from "./ConversationEffortDialog.js";
 import { t, useLocale } from "./i18n.js";
 import "./composer-model-controls.css";
 import { PiModelCatalogNotice } from "./PiModelSelect.js";
@@ -16,10 +24,28 @@ import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekMo
 
 type Picker = "model" | "effort";
 
-/** Quick choices: model stays Bot-wide while reasoning effort overrides only the
- * current conversation when supported by the Host (#343). No request is made until a picker opens. */
-export function ComposerModelControls({ connection, bot, conversation, conversationEffortAvailable = false, online, owner }: {
-  connection: HubConnection; bot: Bot; conversation?: Conversation; conversationEffortAvailable?: boolean; online: boolean; owner: boolean;
+/** Quick model & reasoning effort controls in the composer (#343).
+ * When `globalChanges` is OFF (default), edits apply strictly to the current conversation.
+ * When `globalChanges` is ON, edits update the Bot default and clear overrides across all
+ * conversations of that Bot independently per field, with no extra scope prompt. */
+export function ComposerModelControls({
+  connection,
+  bot,
+  conversation,
+  conversationModelAvailable = false,
+  conversationEffortAvailable = false,
+  globalChanges = false,
+  online,
+  owner,
+}: {
+  connection: HubConnection;
+  bot: Bot;
+  conversation?: Conversation;
+  conversationModelAvailable?: boolean;
+  conversationEffortAvailable?: boolean;
+  globalChanges?: boolean;
+  online: boolean;
+  owner: boolean;
 }) {
   useLocale();
   const [picker, setPicker] = useState<Picker>(), [notice, setNotice] = useState("");
@@ -31,35 +57,113 @@ export function ComposerModelControls({ connection, bot, conversation, conversat
   useLayoutEffect(() => {
     if (!picker && !saving && restoreFocus.current) { restoreFocus.current.focus({ preventScroll: true }); restoreFocus.current = null; }
   }, [picker, saving]);
+
+  const perConversationModel = !!conversation && !conversation.archived && conversationModelAvailable;
   const perConversationEffort = !!conversation && !conversation.archived && conversationEffortAvailable;
-  const { override: conversationOverride, effective: effortLabel } = effectiveConversationEffort(perConversationEffort ? conversation : undefined, bot);
-  const modelTitle = !owner ? t("仅拥有者可修改 Bot 设置") : !online ? t("Bot 当前离线。连接恢复后再调整模型和思考强度。") : bot.engine === "pi" ? t("修改 Bot 默认会用于后续任务；/model 只调整当前对话") : t("此 Bot 的所有对话、群聊和话题共用");
-  const effortTitle = !owner ? t("仅拥有者可修改 Bot 设置") : perConversationEffort
-    ? t("仅影响当前对话（运行中修改将在下次任务生效）；Bot 默认请在 Bot 设置中修改")
-    : modelTitle;
+  const { override: modelOverride, effective: effectiveModel } = effectiveConversationModel(perConversationModel ? conversation : undefined, bot);
+  const { override: effortOverride, effective: effortLabel } = effectiveConversationEffort(perConversationEffort ? conversation : undefined, bot);
+  const displayedModel = effectiveModel || t("引擎默认模型");
+
+  const modelTitle = !owner
+    ? t("仅拥有者可修改 Bot 设置")
+    : !online && !(perConversationModel && modelOverride && !globalChanges)
+      ? t("Bot 当前离线。连接恢复后再调整模型和思考强度。")
+      : perConversationModel
+        ? (globalChanges
+          ? t("全局修改已开启：修改将更新此 Bot 默认模型并同步到该 Bot 的所有对话")
+          : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话"))
+        : bot.engine === "pi"
+          ? t("修改 Bot 默认会用于后续任务；/model 只调整当前对话")
+          : t("此 Bot 的所有对话、群聊和话题共用");
+
+  const effortTitle = !owner
+    ? t("仅拥有者可修改 Bot 设置")
+    : perConversationEffort
+      ? (globalChanges
+        ? t("全局修改已开启：修改将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
+        : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话"))
+      : modelTitle;
+
   function open(next: Picker) { if (saving) return; setNotice(""); setPicker(previous => previous === next ? undefined : next); }
+
   return <div className="composer-model-controls" role="group" aria-label={t("Bot 设置")}>
-    <button ref={modelTrigger} type="button" className="composer-model-trigger" aria-label={t("模型设置：{0}", bot.model || t("引擎默认模型"))} aria-controls={picker === "model" ? id : undefined} aria-expanded={picker === "model"} title={modelTitle} disabled={!owner || !online || saving} onClick={() => open("model")}><Cpu size={13} aria-hidden="true"/><span>{bot.model || t("引擎默认模型")}</span><ChevronDown size={12} aria-hidden="true"/></button>
-    <button ref={effortTrigger} type="button" className="composer-effort-trigger" data-conversation-override={conversationOverride ? "true" : undefined} aria-label={perConversationEffort ? t("此对话思考强度：{0}", effortLabel) : t("思考强度：{0}", effortLabel)} aria-controls={picker === "effort" ? id : undefined} aria-expanded={picker === "effort"} title={effortTitle} disabled={!owner || (!online && !(perConversationEffort && conversationOverride)) || saving} onClick={() => open("effort")}><Zap size={13} aria-hidden="true"/><span>{effortLabel}</span><ChevronDown size={12} aria-hidden="true"/></button>
+    <button
+      ref={modelTrigger}
+      type="button"
+      className="composer-model-trigger"
+      data-conversation-override={modelOverride ? "true" : undefined}
+      aria-label={perConversationModel ? t("此对话模型：{0}", displayedModel) : t("模型设置：{0}", displayedModel)}
+      aria-controls={picker === "model" ? id : undefined}
+      aria-expanded={picker === "model"}
+      title={modelTitle}
+      disabled={!owner || (!online && !(perConversationModel && modelOverride && !globalChanges)) || saving}
+      onClick={() => open("model")}
+    >
+      <Cpu size={13} aria-hidden="true"/><span>{displayedModel}</span><ChevronDown size={12} aria-hidden="true"/>
+    </button>
+    <button
+      ref={effortTrigger}
+      type="button"
+      className="composer-effort-trigger"
+      data-conversation-override={effortOverride ? "true" : undefined}
+      aria-label={perConversationEffort ? t("此对话思考强度：{0}", effortLabel) : t("思考强度：{0}", effortLabel)}
+      aria-controls={picker === "effort" ? id : undefined}
+      aria-expanded={picker === "effort"}
+      title={effortTitle}
+      disabled={!owner || (!online && !(perConversationEffort && effortOverride && !globalChanges)) || saving}
+      onClick={() => open("effort")}
+    >
+      <Zap size={13} aria-hidden="true"/><span>{effortLabel}</span><ChevronDown size={12} aria-hidden="true"/>
+    </button>
     <span className="screen-reader-only" role="status">{notice}</span>
-    {picker === "effort" && owner && perConversationEffort && conversation && (
-      <ConversationEffortMenu
-        key={`conv-effort:${conversation.id}:${bot.id}`}
+
+    {picker === "model" && owner && perConversationModel && conversation && (
+      <ConversationModelMenu
+        key={`conv-model:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
         id={id}
         connection={connection}
         conversation={conversation}
         bot={bot}
         online={online}
+        globalChanges={globalChanges}
+        trigger={modelTrigger}
+        close={() => setPicker(undefined)}
+        onSaving={setSaving}
+        saved={(next) => {
+          restoreFocus.current = modelTrigger.current;
+          setNotice(globalChanges
+            ? t("已全局将此 Bot 及全部对话模型设为 {0}", next || t("引擎默认模型"))
+            : next
+              ? t("此对话模型已设为 {0}", next)
+              : t("此对话已恢复使用 Bot 默认模型"));
+        }}
+      />
+    )}
+
+    {picker === "effort" && owner && perConversationEffort && conversation && (
+      <ConversationEffortMenu
+        key={`conv-effort:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
+        id={id}
+        connection={connection}
+        conversation={conversation}
+        bot={bot}
+        online={online}
+        globalChanges={globalChanges}
         trigger={effortTrigger}
         close={() => setPicker(undefined)}
         onSaving={setSaving}
         saved={(next) => {
           restoreFocus.current = effortTrigger.current;
-          setNotice(next ? t("此对话思考强度已设为 {0}", next) : t("此对话已恢复使用 Bot 默认思考强度"));
+          setNotice(globalChanges
+            ? t("已全局将此 Bot 及全部对话思考强度设为 {0}", next || t("跟随引擎默认"))
+            : next
+              ? t("此对话思考强度已设为 {0}", next)
+              : t("此对话已恢复使用 Bot 默认思考强度"));
         }}
       />
     )}
-    {picker && owner && !(picker === "effort" && perConversationEffort) && (
+
+    {picker && owner && !(picker === "model" && perConversationModel) && !(picker === "effort" && perConversationEffort) && (
       <ComposerModelMenu
         key={picker}
         id={id}
@@ -79,8 +183,126 @@ export function ComposerModelControls({ connection, bot, conversation, conversat
   </div>;
 }
 
-function ConversationEffortMenu({ id, connection, conversation, bot, online, trigger, close, onSaving, saved }: {
-  id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean;
+function ConversationModelMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved }: {
+  id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean; globalChanges: boolean;
+  trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (model: string) => void;
+}) {
+  const { settings, loading, saving, error, load, saveModel } = useConversationEffortState({
+    connection,
+    conversation,
+    bot,
+    online,
+  });
+  const [search, setSearch] = useState("");
+  useEffect(() => { onSaving(saving); return () => onSaving(false); }, [saving, onSaving]);
+  useEffect(() => {
+    if (!settings || loading || error !== undefined) return;
+    const panel = document.getElementById(id);
+    (panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
+  }, [settings, loading, error, id]);
+
+  const { override, botDefault } = effectiveConversationModel(conversation, bot);
+  const engine = settings?.engine ?? bot.engine;
+  const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
+  const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
+  const options = modelOptions(engine, settings?.choices ?? []).filter((item) => item.id !== "");
+  const shownOptions = (engine === "pi" || engine === "omp") && search.trim()
+    ? options.filter((opt) => `${opt.label ?? ""} ${opt.id} ${opt.provider ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
+    : options;
+  const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const busy = loading || saving;
+  const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
+
+  async function choose(modelId: string) {
+    if (saving) return;
+    if (!globalChanges && modelId === override) {
+      trigger.current?.focus({ preventScroll: true });
+      close();
+      return;
+    }
+    const updated = await saveModel(modelId, scope);
+    if (updated) {
+      saved(modelId);
+      close();
+    }
+  }
+
+  return <DesktopMenuPortalContext.Provider value={true}>
+    <DesktopMenu id={id} label={globalChanges ? t("选择模型（全局修改）") : t("此对话模型")} open close={() => { if (!saving) close(); }} trigger={trigger} placement="up-end" className="composer-settings-menu">
+      <p className="desktop-menu-heading">
+        <span>{globalChanges ? t("选择模型（全局修改）") : t("此对话模型")}</span>
+        <span className="desktop-menu-value">{engine}</span>
+      </p>
+      {(engine === "pi" || engine === "omp") && settings && (
+        <>
+          <input
+            className="pi-model-search"
+            type="search"
+            aria-label={t("搜索提供商或模型")}
+            placeholder={t("搜索提供商或模型")}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => { if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation(); }}
+          />
+          <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>
+        </>
+      )}
+      {engine === "deepseek" && settings && <DeepSeekModelCatalogNotice status={settings.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
+      {(settings || override) && (
+        <button
+          type="button"
+          data-menu-keep=""
+          aria-pressed={globalChanges ? (settings?.model ?? botDefault) === "" && !override : !override}
+          disabled={saving || (globalChanges ? (!online || defaultUnavailable) : (!online && !override))}
+          onClick={() => void choose("")}
+        >
+          <span className="quick-setting-check">
+            {(globalChanges ? (settings?.model ?? botDefault) === "" && !override : !override) && <Check size={14}/>}
+          </span>
+          <span className="desktop-menu-label">{globalChanges ? t("引擎默认模型") : t("使用 Bot 默认")}</span>
+          <span className="desktop-menu-value">{globalChanges ? (defaultUnavailable ? t("未设置") : t("跟随默认")) : defaultDisplay}</span>
+        </button>
+      )}
+      {settings && !catalogBlocked && shownOptions.map((option) => {
+        const pressed = globalChanges ? (settings.model === option.id && !override) : override === option.id;
+        return (
+          <button
+            key={option.id}
+            type="button"
+            data-menu-keep=""
+            aria-pressed={pressed}
+            disabled={busy || !online}
+            onClick={() => void choose(option.id)}
+          >
+            <span className="quick-setting-check">{pressed && <Check size={14}/>}</span>
+            <span className="desktop-menu-label">{modelOptionLabel(option, t("引擎默认模型"))}</span>
+          </button>
+        );
+      })}
+      {settings && !shownOptions.length && !catalogBlocked && <p className="desktop-menu-note" role="status">{t("没有匹配的模型")}</p>}
+      {busy && <p className="desktop-menu-note" role="status"><LoaderCircle size={14} className="spin"/>{saving ? t("保存中…") : t("正在读取…")}</p>}
+      {error !== undefined && (
+        <>
+          <p className="quick-setting-error" role="alert">{conversationModelErrorText(error)}</p>
+          <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        </>
+      )}
+      {showRefresh && (
+        <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+      )}
+      {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
+      <p className="quick-setting-scope">
+        {globalChanges
+          ? t("全局修改已开启：将更新此 Bot 默认模型并同步到该 Bot 的所有对话")
+          : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话")}
+      </p>
+    </DesktopMenu>
+  </DesktopMenuPortalContext.Provider>;
+}
+
+function ConversationEffortMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved }: {
+  id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean; globalChanges: boolean;
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (effort: EffortValue) => void;
 }) {
   const { settings, loading, saving, error, load, save } = useConversationEffortState({
@@ -96,22 +318,25 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, tri
     (panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
   }, [settings, loading, error, id]);
   const { override, botDefault } = effectiveConversationEffort(conversation, bot);
+  const { override: modelOverride } = effectiveConversationModel(conversation, bot);
   const engine = settings?.engine ?? bot.engine;
-  const levels = activeModelConversationEffortLevels(settings);
+  const targetModelId = globalChanges ? (settings?.model ?? bot.model) : (modelOverride || settings?.model || bot.model);
+  const levels = activeModelConversationEffortLevels(settings, targetModelId);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
   const defaultDisplay = settings?.effort || botDefault || t("跟随默认");
   const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
   const busy = loading || saving;
+  const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(level: EffortValue) {
     if (saving) return;
-    if (level === override) {
+    if (!globalChanges && level === override) {
       trigger.current?.focus({ preventScroll: true });
       close();
       return;
     }
-    const updated = await save(level);
+    const updated = await save(level, scope);
     if (updated) {
       saved(level);
       close();
@@ -119,10 +344,10 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, tri
   }
 
   return <DesktopMenuPortalContext.Provider value={true}>
-    <DesktopMenu id={id} label={t("此对话思考强度")} open close={() => { if (!saving) close(); }} trigger={trigger} placement="up-end" className="composer-settings-menu">
+    <DesktopMenu id={id} label={globalChanges ? t("思考强度（全局修改）") : t("此对话思考强度")} open close={() => { if (!saving) close(); }} trigger={trigger} placement="up-end" className="composer-settings-menu">
       <p className="desktop-menu-heading">
-        <span>{t("此对话思考强度")}</span>
-        <span className="desktop-menu-value">{settings?.model || bot.model || t("引擎默认模型")}</span>
+        <span>{globalChanges ? t("思考强度（全局修改）") : t("此对话思考强度")}</span>
+        <span className="desktop-menu-value">{targetModelId || t("引擎默认模型")}</span>
       </p>
       {(engine === "pi" || engine === "omp") && settings && <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>}
       {engine === "deepseek" && settings && <DeepSeekModelCatalogNotice status={settings.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
@@ -130,29 +355,34 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, tri
         <button
           type="button"
           data-menu-keep=""
-          aria-pressed={!override}
-          disabled={saving || (!online && !override)}
+          aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
+          disabled={saving || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
-          <span className="quick-setting-check">{!override && <Check size={14}/>}</span>
-          <span className="desktop-menu-label">{t("使用 Bot 默认")}</span>
-          <span className="desktop-menu-value">{defaultDisplay}</span>
+          <span className="quick-setting-check">
+            {(globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override) && <Check size={14}/>}
+          </span>
+          <span className="desktop-menu-label">{globalChanges ? t("跟随引擎默认") : t("使用 Bot 默认")}</span>
+          <span className="desktop-menu-value">{globalChanges ? t("跟随默认") : defaultDisplay}</span>
         </button>
       )}
-      {settings && !catalogBlocked && levels.map((level) => (
-        <button
-          key={level}
-          type="button"
-          data-menu-keep=""
-          aria-pressed={override === level}
-          disabled={busy || !online || (defaultUnavailable && settings.model === "")}
-          onClick={() => void choose(level)}
-        >
-          <span className="quick-setting-check">{override === level && <Check size={14}/>}</span>
-          <span className="desktop-menu-label">{formatConversationEffortOption(engine, level)}</span>
-        </button>
-      ))}
-      {settings && !loading && !catalogBlocked && !(defaultUnavailable && settings.model === "") && levels.length === 0 && (
+      {settings && !catalogBlocked && levels.map((level) => {
+        const pressed = globalChanges ? (settings.effort === level && !override) : override === level;
+        return (
+          <button
+            key={level}
+            type="button"
+            data-menu-keep=""
+            aria-pressed={pressed}
+            disabled={busy || !online || (defaultUnavailable && targetModelId === "")}
+            onClick={() => void choose(level)}
+          >
+            <span className="quick-setting-check">{pressed && <Check size={14}/>}</span>
+            <span className="desktop-menu-label">{formatConversationEffortOption(engine, level, globalChanges)}</span>
+          </button>
+        );
+      })}
+      {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
         <p className="desktop-menu-note" role="status">{t("当前模型不支持调节思考强度")}</p>
       )}
       {busy && <p className="desktop-menu-note" role="status"><LoaderCircle size={14} className="spin"/>{saving ? t("保存中…") : t("正在读取…")}</p>}
@@ -166,7 +396,11 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, tri
         <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
       )}
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
-      <p className="quick-setting-scope">{t("仅影响当前对话（运行中修改将在下次任务生效）；Bot 默认请在 Bot 设置中修改")}</p>
+      <p className="quick-setting-scope">
+        {globalChanges
+          ? t("全局修改已开启：将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
+          : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话")}
+      </p>
     </DesktopMenu>
   </DesktopMenuPortalContext.Provider>;
 }
@@ -177,10 +411,8 @@ function ComposerModelMenu({ id, picker, connection, bot, online, trigger, close
 }) {
   const { data, busy, saving, error, saved, load, save } = useBotSettingsRequest(connection, bot.id, "model", modelSettingsSchema);
   const [search, setSearch] = useState("");
-  // The last choice submitted, so a refusal can name what was refused.
   const attempt = useRef<{ model: string; effort: ModelSettings["effort"] }>(undefined);
   useEffect(() => { onSaving(saving); return () => onSaving(false); }, [saving, onSaving]);
-  // Keep callbacks fresh without making a successful response run twice.
   const callbacks = useRef({ close, announce }); callbacks.current = { close, announce };
   useEffect(() => {
     if (!saved || !data) return;
@@ -198,9 +430,7 @@ function ComposerModelMenu({ id, picker, connection, bot, online, trigger, close
   const effort = data ? selectedModelEffort(selected, data) : "";
   const levels = selected?.efforts ?? data?.customEfforts ?? [];
   const defaultOnly = levels.length === 1 && levels[0] === "" && effort === "";
-  // An uncertain write must be read back before another choice can be submitted.
   const disabled = busy || !online || error !== undefined || deepSeekCatalogBlocked(data?.engine ?? bot.engine, data?.catalogStatus);
-  // The Host refuses "follow default" (and effort changes while following it) when DSH has no usable default.
   const defaultUnavailable = deepSeekDefaultUnavailable(data?.engine, data?.catalogStatus, data?.choices);
   function choose(next: { model: string; effort: ModelSettings["effort"] } | undefined) {
     if (!data || disabled || !next) return;
