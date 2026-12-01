@@ -107,7 +107,7 @@ import { SavedWorkspaces, resolveExistingWorkspaceDirectory } from "./saved-work
 import { botWorkspacePatchSchema, botWorkspaceResultSchema, type BotWorkspacePatch } from "../client-protocol/saved-workspaces.js";
 import { workspaceSettings } from "../runtime/workspace-settings.js";
 import { HubWorkspaceFiles } from "./workspace-files.js";
-import { workspacePreviewQuerySchema, workspaceTreeQuerySchema } from "../client-protocol/workspace-files.js";
+import { workspaceDownloadQuerySchema, workspacePreviewQuerySchema, workspaceTreeQuerySchema } from "../client-protocol/workspace-files.js";
 import { nodeFrameReader, writeFrame } from "../client-protocol/fragments-node.js";
 import { linkUrlSchema } from "../client-protocol/links.js";
 import { HubLinkPreviews } from "./link-previews.js";
@@ -2375,14 +2375,15 @@ export class HubServer {
         } finally { res.off("close", cancel); this.downloads.delete(controller); }
         return;
       }
-      const workspaceFilesRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/workspace-files\/(tree|preview)$/);
+      const workspaceFilesRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/workspace-files\/(tree|preview|download)$/);
       if (workspaceFilesRoute && req.method === "GET") {
         await requireOwner();
         if ([...url.searchParams.keys()].length !== new Set(url.searchParams.keys()).size) throw new HubError("invalid_request", 400);
         const mode = workspaceFilesRoute[2]!;
         const treeQuery = mode === "tree" ? workspaceTreeQuerySchema.parse(Object.fromEntries(url.searchParams)) : undefined;
         const previewQuery = mode === "preview" ? workspacePreviewQuerySchema.parse(Object.fromEntries(url.searchParams)) : undefined;
-        const botId = (treeQuery ?? previewQuery)!.botId;
+        const downloadQuery = mode === "download" ? workspaceDownloadQuerySchema.parse(Object.fromEntries(url.searchParams)) : undefined;
+        const botId = (treeQuery ?? previewQuery ?? downloadQuery)!.botId;
         const scope = { conversationId: workspaceFilesRoute[1]!, botId };
         const authorize = () => serial(async () => { await this.store.requireMember(userId, scope.conversationId); await this.store.requireBot(scope.botId, scope.conversationId); });
         await authorize();
@@ -2390,10 +2391,66 @@ export class HubServer {
         const cancel = () => controller.abort(new HubError("request_aborted", 499));
         res.once("close", cancel); if (res.destroyed) cancel();
         try {
-          const result = treeQuery
-            ? await this.workspaceFiles.list(scope, treeQuery.path, controller.signal, authorize, { includeChanges: treeQuery.changes !== "0", displayPath: treeQuery.display === "1" })
-            : await this.workspaceFiles.preview(scope, previewQuery!.path, previewQuery!.reveal === "1", controller.signal, authorize);
-          await authorize(); await reply(200, result);
+          if (downloadQuery) {
+            const download = await this.workspaceFiles.openDownload(scope, downloadQuery.path, downloadQuery.reveal === "1", controller.signal, authorize, this.options.maxFileBytes);
+            try {
+              await authorize();
+              controller.signal.throwIfAborted();
+              const encodedName = encodeURIComponent(download.name).replace(/['()*]/g, character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+              const writeDownloadHeaders = () => {
+                if (res.headersSent) return;
+                res.writeHead(200, {
+                  "Content-Type": download.mime,
+                  "Content-Length": String(download.size),
+                  "Content-Disposition": `attachment; filename*=UTF-8''${encodedName}`,
+                  "X-Content-Type-Options": "nosniff",
+                  "Cache-Control": "private, no-store",
+                  "Content-Security-Policy": "default-src 'none'; sandbox",
+                });
+              };
+              if (download.size === 0) {
+                await download.verifyUnchanged();
+                writeDownloadHeaders();
+                res.end();
+              } else {
+                let sent = 0;
+                while (sent < download.size) {
+                  controller.signal.throwIfAborted();
+                  const remaining = download.size - sent;
+                  const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
+                  const { bytesRead } = await download.handle.read(chunk, 0, chunk.length, sent);
+                  if (bytesRead <= 0) throw new HubError("workspace_files_changed_during_read", 409);
+                  const slice = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
+                  sent += bytesRead;
+                  // Re-verify file identity and mtime/ctime before transmitting the
+                  // final chunk so mid-read changes never deliver a full-length body.
+                  if (sent === download.size) await download.verifyUnchanged();
+                  writeDownloadHeaders();
+                  if (!res.write(slice)) {
+                    await new Promise<void>((resolve, reject) => {
+                      const onDrain = () => { cleanup(); resolve(); };
+                      const onAbort = () => { cleanup(); reject(controller.signal.reason ?? new HubError("request_aborted", 499)); };
+                      const cleanup = () => { res.off("drain", onDrain); controller.signal.removeEventListener("abort", onAbort); };
+                      res.once("drain", onDrain);
+                      controller.signal.addEventListener("abort", onAbort, { once: true });
+                      if (controller.signal.aborted) onAbort();
+                    });
+                  }
+                }
+                res.end();
+              }
+            } catch (error) {
+              if (res.headersSent) res.destroy();
+              throw controller.signal.aborted ? controller.signal.reason : error;
+            } finally {
+              await download.handle.close().catch(() => undefined);
+            }
+          } else {
+            const result = treeQuery
+              ? await this.workspaceFiles.list(scope, treeQuery.path, controller.signal, authorize, { includeChanges: treeQuery.changes !== "0", displayPath: treeQuery.display === "1" })
+              : await this.workspaceFiles.preview(scope, previewQuery!.path, previewQuery!.reveal === "1", controller.signal, authorize);
+            await authorize(); await reply(200, result);
+          }
         } finally { res.off("close", cancel); this.downloads.delete(controller); }
         return;
       }
