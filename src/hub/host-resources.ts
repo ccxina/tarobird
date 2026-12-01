@@ -139,38 +139,71 @@ export interface LinuxProcStatEntry {
 
 const DEFAULT_LINUX_CLK_TCK = 100;
 const DEFAULT_LINUX_PAGE_BYTES = 4096;
+const MAX_LINUX_BASE_PAGE_BYTES = 65536;
 
-/** Parse Linux kernel page size in bytes from `/proc/self/smaps` (`KernelPageSize: <N> kB`). */
+function isPowerOfTwo(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && (value & (value - 1)) === 0;
+}
+
+/**
+ * Parse the Linux system base page size in bytes from `/proc/self/smaps`.
+ * Because `KernelPageSize` is reported per-VMA (and hugepage/THP mappings can
+ * appear first with e.g. 2048 kB), we scan all VMAs, exclude hugepage sizes
+ * above the kernel base-page range (4 KiB–64 KiB), and take the smallest valid
+ * power-of-two base page size.
+ */
 export function parseLinuxKernelPageSize(smapsContent: string): number | undefined {
-  const match = smapsContent.match(/^\s*KernelPageSize:\s*(\d+)\s*kB\b/im);
-  if (!match) return undefined;
-  const kib = Number(match[1]);
-  if (!Number.isInteger(kib) || kib <= 0) return undefined;
-  const bytes = kib * 1024;
-  return bytes >= 512 && bytes <= 16 * 1024 * 1024 ? bytes : undefined;
+  let minBasePageBytes: number | undefined;
+  const regex = /^\s*KernelPageSize:\s*(\d+)\s*kB\b/gim;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(smapsContent)) !== null) {
+    const kib = Number(match[1]);
+    if (!Number.isInteger(kib) || kib <= 0) continue;
+    const bytes = kib * 1024;
+    if (bytes < DEFAULT_LINUX_PAGE_BYTES || bytes > MAX_LINUX_BASE_PAGE_BYTES || !isPowerOfTwo(bytes)) continue;
+    if (minBasePageBytes === undefined || bytes < minBasePageBytes) {
+      minBasePageBytes = bytes;
+    }
+  }
+  return minBasePageBytes;
+}
+
+/**
+ * Resolve the authoritative Linux base page size for `/proc/<pid>/stat` RSS
+ * scaling: prefer `getconf PAGESIZE` (`sysconf(_SC_PAGESIZE)`), fall back to
+ * base-page VMAs in `/proc/self/smaps`, and finally 4 KiB default if neither
+ * source is available.
+ */
+export async function resolveLinuxPageSizeBytes(sources?: {
+  readGetconf?: () => Promise<string>;
+  readSmaps?: () => Promise<string>;
+}): Promise<number> {
+  const readGetconf = sources?.readGetconf ?? (async () => {
+    const { stdout } = await execFileAsync("getconf", ["PAGESIZE"], { timeout: 1_500 });
+    return stdout;
+  });
+  try {
+    const parsed = Number((await readGetconf()).trim());
+    if (isPowerOfTwo(parsed) && parsed >= DEFAULT_LINUX_PAGE_BYTES && parsed <= 256 * 1024) {
+      return parsed;
+    }
+  } catch { /* fall through to smaps */ }
+
+  const readSmaps = sources?.readSmaps ?? (() => readFile("/proc/self/smaps", "utf8"));
+  try {
+    const smaps = await readSmaps();
+    const parsed = parseLinuxKernelPageSize(smaps);
+    if (parsed !== undefined) return parsed;
+  } catch { /* fall back to default */ }
+
+  return DEFAULT_LINUX_PAGE_BYTES;
 }
 
 let cachedLinuxPageSizeBytes: number | undefined;
 
 async function detectLinuxPageSizeBytes(): Promise<number> {
   if (cachedLinuxPageSizeBytes !== undefined) return cachedLinuxPageSizeBytes;
-  try {
-    const smaps = await readFile("/proc/self/smaps", "utf8");
-    const parsed = parseLinuxKernelPageSize(smaps);
-    if (parsed !== undefined) {
-      cachedLinuxPageSizeBytes = parsed;
-      return parsed;
-    }
-  } catch { /* fall through to getconf */ }
-  try {
-    const { stdout } = await execFileAsync("getconf", ["PAGESIZE"], { timeout: 1_500 });
-    const parsed = Number(stdout.trim());
-    if (Number.isInteger(parsed) && parsed >= 512 && parsed <= 16 * 1024 * 1024) {
-      cachedLinuxPageSizeBytes = parsed;
-      return parsed;
-    }
-  } catch { /* fall back to default */ }
-  cachedLinuxPageSizeBytes = DEFAULT_LINUX_PAGE_BYTES;
+  cachedLinuxPageSizeBytes = await resolveLinuxPageSizeBytes();
   return cachedLinuxPageSizeBytes;
 }
 

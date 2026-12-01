@@ -18,6 +18,7 @@ import {
   parseLinuxProcStat,
   parsePosixPsOutput,
   parseWindowsProcessJson,
+  resolveLinuxPageSizeBytes,
   sanitizeProcessName,
   type LinuxProcStatEntry,
   type OsProcessSample,
@@ -743,13 +744,45 @@ describe("HubHostResources attribution, isolation, bounds, desktop detection, an
     }
   });
 
-  it("parses Linux KernelPageSize from /proc/self/smaps and scales non-4KiB RSS accurately (#333)", () => {
+  it("prefers getconf PAGESIZE over smaps, ignores hugepage VMAs in smaps fallback, and scales non-4KiB RSS accurately (#333)", async () => {
     expect(parseLinuxKernelPageSize("KernelPageSize:        4 kB\nMMUPageSize:           4 kB\n")).toBe(4096);
     expect(parseLinuxKernelPageSize("KernelPageSize:       16 kB\n")).toBe(16384);
     expect(parseLinuxKernelPageSize("KernelPageSize:       64 kB\n")).toBe(65536);
     expect(parseLinuxKernelPageSize("no page size here")).toBeUndefined();
 
-    // 256 pages on a 64 KiB ARM64 kernel = 16 MiB (not 1 MiB)
+    // Mixed VMA smaps with a 2048 kB hugepage VMA listed BEFORE a normal 64 kB VMA must return 64 KiB, NOT 2 MiB!
+    const hugepageFirstSmaps = [
+      "7f0000000000-7f0000200000 rw-p 00000000 00:00 0",
+      "KernelPageSize:     2048 kB",
+      "MMUPageSize:        2048 kB",
+      "7f0000200000-7f0000210000 rw-p 00000000 00:00 0",
+      "KernelPageSize:       64 kB",
+      "MMUPageSize:          64 kB",
+    ].join("\n");
+    expect(parseLinuxKernelPageSize(hugepageFirstSmaps)).toBe(65536);
+
+    // Hugepage-only smaps must NOT return 2 MiB as the kernel base page size.
+    expect(parseLinuxKernelPageSize("KernelPageSize:     2048 kB\n")).toBeUndefined();
+
+    // Authoritative precedence: getconf PAGESIZE wins even when smaps has other VMA entries.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => "65536\n",
+      readSmaps: async () => "KernelPageSize:     2048 kB\nKernelPageSize:        4 kB\n",
+    })).toBe(65536);
+
+    // Fallback to smaps when getconf is unavailable still ignores hugepage-first VMAs.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => { throw new Error("ENOENT"); },
+      readSmaps: async () => hugepageFirstSmaps,
+    })).toBe(65536);
+
+    // Fallback to 4 KiB default when getconf fails and smaps only reports hugepages.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => { throw new Error("ENOENT"); },
+      readSmaps: async () => "KernelPageSize:     2048 kB\n",
+    })).toBe(4096);
+
+    // 256 pages on a 64 KiB ARM64 kernel = 16 MiB (not 1 MiB and not 512 MiB)
     const statLine = "4242 (worker) S 1 1 1 0 -1 4194304 0 0 0 0 100 50 0 0 20 0 1 0 12345 0 256";
     const entry64k = parseLinuxProcStat(statLine, 65536);
     expect(entry64k?.rssBytes).toBe(16 * 1024 * 1024);
