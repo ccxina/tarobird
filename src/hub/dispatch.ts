@@ -974,33 +974,52 @@ export class HubDispatch {
             remoteRequest.remoteRequestId,
           ));
         } catch (rpcErr) {
-          // A definite 4xx HubError means the remote Host rejected dispatch before running.
-          // Any transport/timeout/5xx error is uncertain: the remote Host may already have
-          // accepted and delivered the turn, so persist enough identity to reconcile on
-          // idempotent retry or remote stop while fencing off pre-start redirect (#88).
+          // A definite 4xx HubError on an initial attempt means the remote Host rejected dispatch
+          // before running. On a retry of an uncertain start (`retryingUncertain`), a 4xx (such as
+          // 403 after temporary grant revocation) only rejects the second call and MUST NOT clear
+          // the original uncertain identity or any persisted pause/cancel intent (#88).
           const definiteRejection = rpcErr instanceof HubError && rpcErr.status >= 400 && rpcErr.status < 500;
-          if (definiteRejection) {
-            if (prep.retryingUncertain) {
-              await this.db.serial(() => this.clearUncertainRemoteStart(input.ticketId)).catch(() => undefined);
-            }
-          } else {
+          if (!definiteRejection) {
             const effectiveReason: TicketHostSelectionReason = hostSelectionReason
               ?? (prep.current.hostId === remoteHostId ? prep.current.hostSelectionReason : undefined)
               ?? "manual";
-            await this.db.serial(() => this.writeUncertainRemoteStart(input.ticketId, {
-              hostId: remoteHostId,
-              hostName: peer.name,
-              remoteRequestId: remoteRequest.remoteRequestId,
-              requestId: input.requestId,
-              engine: input.engine,
-              model: input.model ?? "",
-              effort: input.effort ?? "",
-              title: prep.current.title,
-              request: input.text ?? prep.current.request,
-              hostSelectionReason: effectiveReason,
-              ...(selectionNote ? { selectionNote } : {}),
-              at: Date.now(),
-            })).catch(() => undefined);
+            await this.db.transaction(async () => {
+              const existing = await this.readUncertainRemoteStart(input.ticketId);
+              const latestRow = await this.db.get<TicketRow>("SELECT * FROM dispatch_tickets WHERE id=?", [input.ticketId]);
+              const latest = latestRow ? this.ticket(latestRow) : undefined;
+              const inFlightStop: "pause" | "cancel" | undefined =
+                existing?.stopRequested === "cancel" || latest?.status === "cancelled"
+                  ? "cancel"
+                  : existing?.stopRequested === "pause" || latest?.paused
+                    ? "pause"
+                    : undefined;
+              await this.writeUncertainRemoteStart(input.ticketId, {
+                hostId: existing?.hostId ?? remoteHostId,
+                hostName: existing?.hostName ?? peer.name,
+                remoteRequestId: existing?.remoteRequestId ?? remoteRequest.remoteRequestId,
+                requestId: existing?.requestId ?? input.requestId,
+                engine: existing?.engine ?? input.engine,
+                model: existing?.model ?? (input.model ?? ""),
+                effort: existing?.effort ?? (input.effort ?? ""),
+                title: existing?.title ?? prep.current.title,
+                request: existing?.request ?? (input.text ?? prep.current.request),
+                hostSelectionReason: existing?.hostSelectionReason ?? effectiveReason,
+                ...(existing?.selectionNote ?? selectionNote ? { selectionNote: existing?.selectionNote ?? selectionNote } : {}),
+                ...(inFlightStop ? { stopRequested: inFlightStop } : {}),
+                at: existing?.at ?? Date.now(),
+              });
+              if (inFlightStop && latest && (latest.status === "cancelled" || latest.status === "queued")) {
+                await this.save({
+                  ...latest,
+                  status: "working",
+                  paused: true,
+                  hostId: existing?.hostId ?? remoteHostId,
+                  hostName: existing?.hostName ?? peer.name,
+                  hostSelectionReason: existing?.hostSelectionReason ?? effectiveReason,
+                  updatedAt: Date.now(),
+                });
+              }
+            }).catch(() => undefined);
           }
           throw rpcErr;
         }

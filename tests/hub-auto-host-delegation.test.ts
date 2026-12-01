@@ -1055,5 +1055,168 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
     );
     await hubA.dispatch.sweep();
     expect((await hubA.dispatch.show(owner, pauseThenCancelTicket.id)).status).toBe("cancelled");
-  }, 30_000);
+
+    // --- 10. R7: Persisted cancel during a same-requestId retry MUST survive BOTH a second lost ack
+    //         AND a 403 rejection on the retry, so subsequent sweep delivers cancel to Host C! ---
+    const r7LostRetryTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r7_lost_retry_create",
+      title: "Cancel during retry with 2nd lost ack",
+      request: "Execute on C, lose 1st ack, cancel during retry, lose 2nd ack",
+      conversationId: home.id,
+    });
+    let r7RunCount = 0;
+    let r7RetryEntered!: () => void;
+    const r7RetryEnteredPromise = new Promise<void>(r => { r7RetryEntered = r; });
+    let r7ReleaseRetry!: () => void;
+    const r7RetryGate = new Promise<void>(r => { r7ReleaseRetry = r; });
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run") {
+        r7RunCount += 1;
+        if (r7RunCount === 1) {
+          const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+          await hubC.store.db.run(
+            "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+            [accepted.messageId, accepted.botId],
+          );
+          throw new Error("simulated_r7_first_lost_ack");
+        }
+        if (r7RunCount === 2) {
+          await origCallPeer(host, sourceBot, routePath, data, requestId);
+          r7RetryEntered();
+          await r7RetryGate;
+          throw new Error("simulated_r7_second_lost_ack");
+        }
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r7_lost_retry_go",
+      ticketId: r7LostRetryTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_r7_first_lost_ack");
+
+    const retry2Promise = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r7_lost_retry_go",
+      ticketId: r7LostRetryTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await r7RetryEnteredPromise;
+    await hubA.dispatch.action("owner", r7LostRetryTicket.id, {
+      requestId: "req_r7_cancel_during_retry2",
+      action: "cancel",
+    });
+    r7ReleaseRetry();
+    await expect(retry2Promise).rejects.toThrow("simulated_r7_second_lost_ack");
+
+    // Durable cancel intent MUST still be present in uncertain marker (NOT overwritten)!
+    const r7Marker1 = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r7LostRetryTicket.id}`],
+    );
+    expect(JSON.parse(r7Marker1!.value).stopRequested).toBe("cancel");
+
+    await hubA.dispatch.sweep();
+    const r7Remote1 = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, lose 1st ack, cancel during retry, lose 2nd ack"],
+    );
+    expect(r7Remote1?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r7Remote1!.input_message_id, r7Remote1!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r7LostRetryTicket.id)).status).toBe("cancelled");
+
+    // Case B: Cancel during retry that receives real 403 (temporary grant revoke on Host C)
+    // MUST NOT delete the uncertain marker; once grant is restored, sweep cancels Host C!
+    const r7DeniedRetryTicket = await hubA.dispatch.create(owner, "disp", {
+      requestId: "req_r7_denied_retry_create",
+      title: "Cancel during retry with 403",
+      request: "Execute on C, lose 1st ack, cancel during retry, retry hits 403",
+      conversationId: home.id,
+    });
+    let r7bRunCount = 0;
+    let r7bRetryEntered!: () => void;
+    const r7bRetryEnteredPromise = new Promise<void>(r => { r7bRetryEntered = r; });
+    let r7bReleaseRetry!: () => void;
+    const r7bRetryGate = new Promise<void>(r => { r7bReleaseRetry = r; });
+    hubA.dispatch.remote!.callPeer = async (host, sourceBot, routePath, data, requestId) => {
+      if (routePath === "/api/bot-messages/dispatch/run") {
+        r7bRunCount += 1;
+        if (r7bRunCount === 1) {
+          const accepted = await origCallPeer(host, sourceBot, routePath, data, requestId) as { messageId: string; botId: string };
+          await hubC.store.db.run(
+            "UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=?",
+            [accepted.messageId, accepted.botId],
+          );
+          throw new Error("simulated_r7b_first_lost_ack");
+        }
+        if (r7bRunCount === 2) {
+          r7bRetryEntered();
+          await r7bRetryGate;
+          return origCallPeer(host, sourceBot, routePath, data, requestId);
+        }
+      }
+      return origCallPeer(host, sourceBot, routePath, data, requestId);
+    };
+
+    await expect(hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r7_denied_retry_go",
+      ticketId: r7DeniedRetryTicket.id,
+      hostId: idC,
+      engine: "codex",
+    })).rejects.toThrow("simulated_r7b_first_lost_ack");
+
+    const retry2DeniedPromise = hubA.dispatch.dispatch(owner, "disp", {
+      requestId: "req_r7_denied_retry_go",
+      ticketId: r7DeniedRetryTicket.id,
+      hostId: idC,
+      engine: "codex",
+    });
+    await r7bRetryEnteredPromise;
+    await hubA.dispatch.action("owner", r7DeniedRetryTicket.id, {
+      requestId: "req_r7b_cancel_during_retry2",
+      action: "cancel",
+    });
+    // Temporarily revoke remote dispatch grant on Host C so retry #2 gets a real 403!
+    await updateCrossHostDispatchGrants(
+      { store: hubC.store, auth: hubC.auth, network: hubC.network, attachments: hubC.attachments, conversationCreated: () => {}, stop: async () => undefined },
+      "owner", "dev_c",
+      { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: false },
+      async () => undefined, async () => undefined,
+    );
+    r7bReleaseRetry();
+    await expect(retry2DeniedPromise).rejects.toMatchObject({ status: 403 });
+
+    // Uncertain marker with stopRequested='cancel' MUST STILL exist!
+    const r7Marker2 = await hubA.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key=?",
+      [`dispatch:uncertain-start:${r7DeniedRetryTicket.id}`],
+    );
+    expect(JSON.parse(r7Marker2!.value).stopRequested).toBe("cancel");
+
+    // Restore grant on Host C -> sweep delivers cancel and settles after worker stops!
+    await updateCrossHostDispatchGrants(
+      { store: hubC.store, auth: hubC.auth, network: hubC.network, attachments: hubC.attachments, conversationCreated: () => {}, stop: async () => undefined },
+      "owner", "dev_c",
+      { operation: "cross-host-dispatch-grant", sourceHost: idA, sourceBot: "disp", allowed: true },
+      async () => undefined, async () => undefined,
+    );
+    await hubA.dispatch.sweep();
+    const r7Remote2 = await hubC.store.db.get<{ id: string; input_message_id: string; bot_id: string; stop_requested: string | null }>(
+      "SELECT id,input_message_id,bot_id,stop_requested FROM remote_dispatch_tickets WHERE request=?",
+      ["Execute on C, lose 1st ack, cancel during retry, retry hits 403"],
+    );
+    expect(r7Remote2?.stop_requested).toBe("cancel");
+    await hubC.store.db.run(
+      "UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?",
+      [r7Remote2!.input_message_id, r7Remote2!.bot_id],
+    );
+    await hubA.dispatch.sweep();
+    expect((await hubA.dispatch.show(owner, r7DeniedRetryTicket.id)).status).toBe("cancelled");
+  }, 35_000);
 });
