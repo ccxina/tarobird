@@ -36,7 +36,9 @@ export class PushWorker {
         // The wire preview has two lines. Previously queued generic notices
         // stay generic even if previews have since been enabled.
         const showPreview = notificationShowsPreview(prefs) && parsed.data.body.includes("\n");
-        return showPreview ? pushPreviewForMessage(this.store.db, message, current) : genericNotificationBody(current.generic);
+        if (showPreview) return pushPreviewForMessage(this.store.db, message, current);
+        // Older outbox rows without a stored class used a neutral fallback.
+        return genericNotificationBody(notice.generic === "message" ? "message" : current.generic);
       });
       if (body === undefined) {
         await update("cancelled");
