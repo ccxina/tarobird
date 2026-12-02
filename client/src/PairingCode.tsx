@@ -155,6 +155,7 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
   useLocale();
   const video = useRef<HTMLVideoElement>(null), imageInput = useRef<HTMLInputElement>(null);
   const controls = useRef<{ stop: () => void } | undefined>(undefined), stream = useRef<MediaStream | undefined>(undefined);
+  const cameraAbort = useRef<AbortController | undefined>(undefined);
   const operation = useRef(0), done = useRef(false), cameraBusy = useRef(false);
   const [error, setError] = useState(""), [phase, setPhase] = useState<"idle" | "starting" | "live" | "image">("idle");
   const [slowScan, setSlowScan] = useState(false);
@@ -162,6 +163,7 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
   const [mode, setMode] = useState<PairingInputMode>(initialMode), [text, setText] = useState("");
   const textMode = mode === "text";
   const stopCamera = () => {
+    cameraAbort.current?.abort(); cameraAbort.current = undefined;
     controls.current?.stop(); controls.current = undefined;
     stream.current?.getTracks().forEach(track => track.stop()); stream.current = undefined;
     if (video.current) video.current.srcObject = null;
@@ -181,19 +183,27 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
   const scan = async () => {
     if (cameraBusy.current || done.current) return;
     cameraBusy.current = true; const current = ++operation.current;
-    const active = () => !done.current && current === operation.current;
+    const abort = new AbortController();
+    cameraAbort.current = abort;
+    const active = () => !done.current && current === operation.current && !abort.signal.aborted;
     setError(""); setSlowScan(false); setPhase("starting");
+    let ownedCamera: MediaStream | undefined;
+    const releaseOwned = () => {
+      ownedCamera?.getTracks().forEach(track => track.stop());
+      if (ownedCamera && video.current && video.current.srcObject === ownedCamera) video.current.srcObject = null;
+    };
     try {
       // Own the stream before giving it to the decoder, so closing during a
       // permission prompt or lazy import cannot leave a late camera running.
       // Keep getUserMedia before the dynamic import to preserve mobile user activation.
       const camera = await requestCameraStream(active);
-      if (!active()) { camera.getTracks().forEach(track => track.stop()); return; }
+      ownedCamera = camera;
+      if (!active()) { releaseOwned(); return; }
       stream.current = camera;
       const { preferContinuousFocus, startPairingCameraScan } = await import("./qr-camera.js");
       if (!active()) {
         // Only stop this stale operation's own tracks; never tear down a newer operation's stream.
-        camera.getTracks().forEach(track => track.stop());
+        releaseOwned();
         return;
       }
       if (!video.current) { stopCamera(); setPhase("idle"); return; }
@@ -205,6 +215,7 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
       for (const track of camera.getVideoTracks()) track.addEventListener("ended", () => failed(new Error("camera_ended")), { once: true });
       const scanner = await startPairingCameraScan(camera, video.current, {
         active,
+        signal: abort.signal,
         onText: (value) => {
           found(value);
           return true;
@@ -216,12 +227,13 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
       });
       if (!active()) {
         scanner.stop();
-        camera.getTracks().forEach(track => track.stop());
+        releaseOwned();
       } else {
         controls.current = scanner;
       }
     } catch (e) {
       if (active()) { stopCamera(); setPhase("idle"); setError(cameraError(e)); }
+      else releaseOwned();
     }
   };
   const fromImage = async (file: File) => {
@@ -248,7 +260,7 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
   return <CreationDialog title={textMode ? t("粘贴配对信息") : mode === "image" ? t("导入二维码图片") : t("扫描配对二维码")} className="pairing-scanner" close={close} closeLabel={t("关闭")} onPaste={event => { const file = [...event.clipboardData?.files ?? []].find(item => item.type.startsWith("image/")); if (file) { event.preventDefault(); setMode("image"); void fromImage(file); } }} onDragOver={event => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }} onDrop={event => { event.preventDefault(); const file = [...event.dataTransfer.files].find(item => item.type.startsWith("image/")); if (file) { setMode("image"); void fromImage(file); } }}>
     <p className="scanner-description">{textMode ? purpose === "approve" ? t("在新设备的 8 位配对码页面展开「其他确认方式」，复制配对信息并粘贴到这里。") : t("复制已连接设备「添加设备」页面中的连接信息，并粘贴到这里。") : mode === "image" ? t("选择、拖入或粘贴包含二维码的图片。整张截图也可以，无需先裁剪。") : purpose === "approve" ? t("在新设备的 8 位配对码页面展开「其他确认方式」，扫描其中的确认二维码。") : t("扫描已连接手机或电脑「设备与网络 → 添加设备」页面上的二维码。")}</p>
     {textMode ? <div className="scanner-text-label"><label htmlFor={textId}>{t("配对信息")}</label><textarea id={textId} className="scanner-text-input" value={text} maxLength={MAX_PAIRING_LINK_LENGTH} spellCheck={false} autoCapitalize="off" autoCorrect="off" placeholder={t("在此粘贴完整的配对信息")} onChange={event => setText(event.target.value)}/></div> : <div className={`scanner-viewfinder${phase === "live" ? " is-live" : ""}`}>
-      <video ref={video} className="scanner-video" aria-hidden="true" autoPlay muted playsInline disablePictureInPicture onPlaying={() => { if (!done.current && cameraBusy.current) setPhase("live"); }}/>
+      <video ref={video} className="scanner-video" aria-hidden="true" autoPlay muted playsInline disablePictureInPicture onPlaying={() => { if (!done.current && cameraBusy.current && stream.current && video.current?.srcObject === stream.current) setPhase("live"); }}/>
       {phase !== "live" && <div className="scanner-placeholder" role="status">
         {phase === "starting" || phase === "image" ? <LoaderCircle size={32} strokeWidth={1.5} className="spin"/> : <ScanLine size={40} strokeWidth={1.25}/>}
         <strong>{phase === "starting" ? t("正在打开摄像头…") : phase === "image" ? t("正在识别图片…") : mode === "image" ? t("导入二维码图片") : t("准备扫描")}</strong>

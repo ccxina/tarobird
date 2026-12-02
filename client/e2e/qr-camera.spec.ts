@@ -359,3 +359,44 @@ test("unrelated QR codes in the same frame do not block a valid pairing QR from 
     expect(JSON.parse(await page.locator("output").innerText())).toEqual(payload);
   } finally { await server.close(); }
 });
+
+test("live camera track producing no frames times out from playback start, releases tracks, and stays isolated across reopen (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  try {
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    await page.evaluate(() => {
+      // Frame-rate 0 canvas track is live but never emits a frame, so browser-native
+      // video.play() stays pending waiting for first frame data.
+      const silentCanvas = document.createElement("canvas"); silentCanvas.width = 640; silentCanvas.height = 480;
+      const silentStream = silentCanvas.captureStream(0);
+      const liveCanvas = document.createElement("canvas"); liveCanvas.width = 640; liveCanvas.height = 480;
+      const liveCtx = liveCanvas.getContext("2d")!;
+      liveCtx.fillStyle = "#222"; liveCtx.fillRect(0, 0, 640, 480);
+      const liveStream = liveCanvas.captureStream(10);
+      let calls = 0;
+      Object.assign(window, { noFrameStreams: [silentStream, liveStream] });
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => {
+        calls++;
+        return calls === 1 ? silentStream : liveStream;
+      };
+    });
+
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("alert")).toBeVisible({ timeout: 6500 });
+    await expect(page.getByRole("button", { name: "打开摄像头", exact: true })).toBeEnabled();
+    const afterTimeout = await page.evaluate(() => (window as unknown as { noFrameStreams: MediaStream[] }).noFrameStreams[0]!.getTracks().map(t => t.readyState));
+    expect(afterTimeout).toEqual(["ended"]);
+
+    // Retry immediately with a healthy stream: camera goes live and stays healthy.
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("button", { name: "正在扫描…", exact: true })).toBeVisible({ timeout: 5000 });
+    const afterRetry = await page.evaluate(() => (window as unknown as { noFrameStreams: MediaStream[] }).noFrameStreams.map(s => s.getVideoTracks()[0]!.readyState));
+    expect(afterRetry).toEqual(["ended", "live"]);
+
+    await page.getByRole("button", { name: "关闭", exact: true }).click();
+    const afterClose = await page.evaluate(() => (window as unknown as { noFrameStreams: MediaStream[] }).noFrameStreams.map(s => s.getVideoTracks()[0]!.readyState));
+    expect(afterClose).toEqual(["ended", "ended"]);
+  } finally { await server.close(); }
+});

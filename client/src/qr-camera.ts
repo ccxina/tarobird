@@ -246,6 +246,7 @@ export async function startPairingCameraScan(
   video: HTMLVideoElement,
   callbacks: {
     active: () => boolean;
+    signal?: AbortSignal;
     /** Return `true` when the decoded text is accepted for this pairing flow, or
      * throw an error if it is an invalid/mismatched QR code. */
     onText: (text: string) => boolean;
@@ -257,39 +258,83 @@ export async function startPairingCameraScan(
   const capture = document.createElement("canvas");
   let stopped = false;
   let sawReadyFrame = false;
+  let startupSettled = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let startTimer: ReturnType<typeof setTimeout> | undefined;
+  let settleStartup: ((outcome: { kind: "timeout" } | { kind: "aborted" }) => void) | undefined;
   const clearStartTimer = () => {
     if (startTimer !== undefined) { clearTimeout(startTimer); startTimer = undefined; }
+  };
+  const onAbort = () => {
+    settleStartup?.({ kind: "aborted" });
+    stop();
   };
   const stop = () => {
     if (stopped) return;
     stopped = true;
     clearStartTimer();
     if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    callbacks.signal?.removeEventListener("abort", onAbort);
+    if (video.srcObject === camera) video.srcObject = null;
     reader.dispose();
     capture.width = capture.height = 1;
   };
   try {
+    if (callbacks.signal?.aborted || !callbacks.active()) { stop(); return { stop }; }
+    callbacks.signal?.addEventListener("abort", onAbort, { once: true });
+
     video.srcObject = camera;
     const playOutcome = Promise.resolve(video.play()).then(
-      () => ({ ok: true as const }),
-      (error: unknown) => ({ ok: false as const, error }),
+      () => ({ kind: "played" as const }),
+      (error: unknown) => ({ kind: "error" as const, error }),
     );
-    const nativeDetector = await createNativeQrDetector();
-    const played = await playOutcome;
-    if (stopped || !callbacks.active()) { stop(); return { stop }; }
-    if (!played.ok) {
+    const startupInterrupt = new Promise<{ kind: "timeout" } | { kind: "aborted" }>((resolve) => {
+      settleStartup = resolve;
+    });
+    // Start the single first-frame deadline as soon as playback is requested so a
+    // live camera track that never produces frames (leaving video.play() pending)
+    // still times out cleanly instead of hanging indefinitely on starting.
+    startTimer = setTimeout(() => {
+      startTimer = undefined;
+      if (stopped || sawReadyFrame || !callbacks.active()) return;
+      if (!startupSettled) {
+        settleStartup?.({ kind: "timeout" });
+        return;
+      }
+      stop();
+      callbacks.onError(new Error("camera_start_timeout"));
+    }, CAMERA_START_TIMEOUT_MS);
+
+    const nativeDetectorPromise = createNativeQrDetector();
+    const played = await Promise.race([playOutcome, startupInterrupt]);
+    if (played.kind === "aborted" || stopped || !callbacks.active()) {
+      stop();
+      return { stop };
+    }
+    if (played.kind === "timeout") {
+      stop();
+      throw new Error("camera_start_timeout");
+    }
+    if (played.kind === "error") {
       stop();
       throw played.error;
     }
 
-    startTimer = setTimeout(() => {
-      startTimer = undefined;
-      if (stopped || sawReadyFrame || !callbacks.active()) return;
+    const detectorOutcome = await Promise.race([
+      nativeDetectorPromise.then((detector) => ({ kind: "detector" as const, detector })),
+      startupInterrupt,
+    ]);
+    startupSettled = true;
+    settleStartup = undefined;
+    if (detectorOutcome.kind === "aborted" || stopped || !callbacks.active()) {
       stop();
-      callbacks.onError(new Error("camera_start_timeout"));
-    }, CAMERA_START_TIMEOUT_MS);
+      return { stop };
+    }
+    if (detectorOutcome.kind === "timeout") {
+      stop();
+      throw new Error("camera_start_timeout");
+    }
+    const nativeDetector = detectorOutcome.detector;
 
     const attempt = async () => {
       timer = undefined;

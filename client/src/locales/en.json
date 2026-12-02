@@ -1879,7 +1879,7 @@
   "已放大的确认新设备二维码": "Enlarged new-device approval QR code",
   "请将手机对准放大后的二维码；也可适当调高屏幕亮度后重试。": "Point your phone at the enlarged QR code. Turning up screen brightness can also help.",
   "仍未识别？请移近屏幕、在电脑上点「放大二维码」，或改用下方图片导入 / 粘贴配对信息。": "Still not scanning? Move closer, click \"Enlarge QR code\" on the computer, or use Import QR image / Paste pairing details below.",
-  "主机信息已读取，当前是连接或校验失败；请按下方提示处理，无需重新扫码或粘贴。": "Host details have been read, but connecting or verifying the host failed. Follow the message below without scanning or pasting again.",
+  "主机信息已读取，连接或校验失败；请按下方具体提示处理。": "Host details have been read, but connecting or verifying the host failed. Follow the message below.",
   "正在扫描…": "Scanning…",
   "在这里运行 Bot，再连接你的手机和其他电脑。": "Run your bots here, then connect your phone and other computers.",
   "首次启动可能需要一点时间": "First startup may take a moment",
