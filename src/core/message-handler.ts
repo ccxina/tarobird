@@ -2218,6 +2218,7 @@ async function runNormalizedCoreMessage(
         locale,
         elementStream: cfg.elementStream !== false,
         abortSignal: runController.signal,
+        settledByDeliveryAck: Boolean(input.channel.recordTurnOutcome && normalized.messageId),
         ...(queuedRef ? { existingCard: queuedRef } : {}),
         ...(cfg.engine !== "claude" && normalized.goalObjective ? { goalObjective: normalized.goalObjective } : {}),
       });
@@ -3264,6 +3265,10 @@ export interface CoreRunFinishResult {
   noticeShown?: boolean;
   /** Whether any displayed partial progress text is still preserved on the landed card. */
   progressShown?: boolean;
+  /** Only the portion of partial progress not yet confirmed published on the preserved card. */
+  unpublishedProgress?: string;
+  /** True when finalize already attempted durable backup delivery (avoid duplicate retry on 503). */
+  backupAttempted?: boolean;
   reason: CoreRunFinishReason;
 }
 
@@ -3309,6 +3314,9 @@ export async function createCoreRunCardController(input: {
    * the instance config has elementStream === false (/stream off). */
   elementStream?: boolean;
   abortSignal?: AbortSignal;
+  /** True for Gateway user/delegated deliveries where Hub `acknowledgeDelivery` atomically
+   * settles any stale foreground card in-place while keeping its published progress intact. */
+  settledByDeliveryAck?: boolean;
 }): Promise<CoreRunCardController | undefined> {
   if (!input.channel.updateCard) {
     return undefined;
@@ -3453,14 +3461,26 @@ export async function createCoreRunCardController(input: {
     .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, input.locale).trim()] : []))
     .filter((chunk) => chunk.length > 0)
     .join("\n\n");
-  const sendPreservedProgressNotice = async (partialProgress: string, notice?: string): Promise<void> => {
+  const unpublishedProgressDelta = (full: string, published: string): string => {
+    if (!full) return "";
+    if (!published) return full;
+    if (full === published) return "";
+    if (full.startsWith(published)) return full.slice(published.length).trim();
+    return full;
+  };
+  const sendPreservedProgressNotice = async (partialProgress: string, notice?: string): Promise<boolean> => {
     const banner = hostT(input.locale, "停止前的最后进展（非最终结果）");
     const body = notice
       ? `**${banner}**\n\n${partialProgress}\n\n${notice}`
       : `**${banner}**\n\n${partialProgress}`;
-    await sendCoreMarkdown(input.channel, input.chatId, body, {
-      ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-    }).catch(() => undefined);
+    try {
+      await sendCoreMarkdown(input.channel, input.chatId, body, {
+        ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   };
   const update = async (): Promise<boolean> => {
     const progressAtRender = visiblePartialProgress();
@@ -3697,7 +3717,10 @@ export async function createCoreRunCardController(input: {
   // Returns whether the full answer is visible in the rendered card. When it is
   // not (the card was truncated or fell back to the tiny terminal card), the
   // caller delivers the answer as a separate text message so nothing is lost.
-  const finalize = async (text?: string): Promise<CoreRunFinishResult> => {
+  const finalize = async (
+    text?: string,
+    options?: { fallbackNotice?: string; preserveProgress?: boolean },
+  ): Promise<CoreRunFinishResult> => {
     // Byte-aware, not just char-count: Feishu's element limit is in BYTES (CJK is
     // ~3 bytes/char), so a long Chinese answer can be byte-truncated in the card
     // while its char length is well under the cap. Checking chars alone reported
@@ -3760,22 +3783,58 @@ export async function createCoreRunCardController(input: {
         return { shown: true, noticeShown: true, progressShown: true, reason: "fresh-card" };
       }
     }
+    const preserveProgress = options?.preserveProgress !== false;
+    const unpublishedProgress = unpublishedProgressDelta(partialProgress, lastPublishedProgress);
+    if (isTerminalStopOrError && preserveProgress && lastPublishedProgress.length > 0) {
+      // Never destructively overwrite already-displayed progress on the existing card with a
+      // body-stripping minimal card before a durable copy exists.
+      if (input.settledByDeliveryAck) {
+        // Hub `acknowledgeDelivery` atomically settles this card in-place (preserving its
+        // published progress and nativeRunPlan while setting terminal phase + runOutcome), so
+        // keep the card body intact and only emit any unpublished delta + stop notice.
+        return {
+          shown: false,
+          noticeShown: false,
+          progressShown: unpublishedProgress.length === 0,
+          unpublishedProgress,
+          reason: answerFitsCard ? "update-failed" : "too-big",
+        };
+      }
+      // Without Hub delivery-ACK settlement (e.g. Feishu/cron/card-action), persist a durable
+      // backup copy BEFORE allowing the minimal card to overwrite the existing card body.
+      const backupPersisted = await sendPreservedProgressNotice(partialProgress, options?.fallbackNotice);
+      if (!backupPersisted) {
+        return {
+          shown: false,
+          noticeShown: false,
+          progressShown: unpublishedProgress.length === 0,
+          unpublishedProgress,
+          backupAttempted: true,
+          reason: answerFitsCard ? "update-failed" : "too-big",
+        };
+      }
+      const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
+      return {
+        shown: true,
+        noticeShown: true,
+        progressShown: true,
+        backupAttempted: true,
+        reason: minimalLanded ? "fit" : "update-failed",
+      };
+    }
     // Both the full and compact cards can be rejected when a single element
-    // (e.g. a long CJK answer) exceeds Feishu's limit. Fall back to a guaranteed-
-    // tiny terminal card so the card never freezes in "running"; track separately
-    // whether the terminal notice landed and whether previously visible partial
-    // progress is still preserved (minimal cards strip the body prose, so callers
-    // must preserve partial progress as an explicitly non-final follow-up).
+    // (e.g. a long CJK answer) exceeds Feishu's limit. Here either no progress
+    // was yet published on the card (safe to overwrite with minimal) or this is
+    // a normal `done` delivery whose caller sends the full answer as text.
     const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
     const noticeShown = isTerminalStopOrError && minimalLanded;
-    const progressShown = minimalLanded
-      ? partialProgress.length === 0
-      : (partialProgress.length === 0 || partialProgress === lastPublishedProgress);
+    const progressShown = !preserveProgress || partialProgress.length === 0;
     const shown = !text && noticeShown && progressShown;
     return {
       shown,
       noticeShown,
       progressShown,
+      unpublishedProgress: minimalLanded ? partialProgress : unpublishedProgress,
       reason: answerFitsCard ? (shown ? "fit" : "update-failed") : "too-big",
     };
   };
@@ -3913,17 +3972,19 @@ export async function createCoreRunCardController(input: {
         footer: null,
       };
       cancelScheduledUpdate();
-      const result = await enqueuePatch(() => finalize());
-      const partialProgress = visiblePartialProgress();
-      if (!result.progressShown && partialProgress) {
-        await sendPreservedProgressNotice(
-          partialProgress,
-          !result.noticeShown || (text && text.trim().length > 400) ? text : undefined,
-        );
-      } else if (!result.noticeShown && text) {
-        await sendCoreMarkdown(input.channel, input.chatId, text, {
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-        }).catch(() => undefined);
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: text || undefined }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(
+            delta,
+            !result.noticeShown || (text && text.trim().length > 400) ? text : undefined,
+          );
+        } else if (!result.noticeShown && text) {
+          await sendCoreMarkdown(input.channel, input.chatId, text, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
       }
       return failureStatus;
     },
@@ -3933,21 +3994,24 @@ export async function createCoreRunCardController(input: {
     interrupt: async (text) => {
       state = { ...state, status: "interrupted", footer: null, ...(text ? { resultText: text } : {}) };
       cancelScheduledUpdate();
-      const result = await enqueuePatch(() => finalize(text));
-      const partialProgress = visiblePartialProgress();
-      if (!result.progressShown && partialProgress) {
-        await sendPreservedProgressNotice(
-          partialProgress,
-          text || (!result.noticeShown ? hostT(input.locale, "已停止。") : undefined),
-        );
-      } else if (!result.noticeShown) {
-        await sendCoreMarkdown(input.channel, input.chatId, text || hostT(input.locale, "已停止。"), {
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-        }).catch(() => undefined);
-      } else if (text && !result.shown) {
-        await sendCoreMarkdown(input.channel, input.chatId, text, {
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-        }).catch(() => undefined);
+      const stopNotice = text || hostT(input.locale, "已停止。");
+      const result = await enqueuePatch(() => finalize(text, { fallbackNotice: stopNotice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(
+            delta,
+            text || (!result.noticeShown ? hostT(input.locale, "已停止。") : undefined),
+          );
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, stopNotice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        } else if (text && !result.shown) {
+          await sendCoreMarkdown(input.channel, input.chatId, text, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
       }
     },
     discard: async (reason) => {
@@ -3959,34 +4023,34 @@ export async function createCoreRunCardController(input: {
       };
       cancelScheduledUpdate();
       await enqueuePatch(async () => {
-        await finalize();
+        await finalize(undefined, { preserveProgress: false });
         if (sent.messageId && input.channel.recallMessage) await input.channel.recallMessage(sent.messageId);
       });
     },
     idleTimeout: async (minutes) => {
       state = { ...state, status: "idle_timeout", idleTimeoutMinutes: minutes, footer: null };
       cancelScheduledUpdate();
-      const result = await enqueuePatch(() => finalize());
-      const partialProgress = visiblePartialProgress();
       const notice = hostT(
         input.locale,
         "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。",
         minutes,
       );
-      if (!result.progressShown && partialProgress) {
-        await sendPreservedProgressNotice(partialProgress, notice);
-      } else if (!result.noticeShown) {
-        await sendCoreMarkdown(input.channel, input.chatId, notice, {
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-        }).catch(() => undefined);
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: notice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(delta, notice);
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, notice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
       }
     },
     runtimeLimit: async (minutes) => {
       state = { ...state, status: "runtime_limit", runtimeLimitMinutes: minutes, footer: null };
       cancelScheduledUpdate();
-      const result = await enqueuePatch(() => finalize());
-      const partialProgress = visiblePartialProgress();
-      const hasPartial = partialProgress.length > 0;
+      const hasPartial = visiblePartialProgress().length > 0;
       const notice = hasPartial
         ? hostT(
             input.locale,
@@ -3998,12 +4062,16 @@ export async function createCoreRunCardController(input: {
             "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。",
             minutes,
           );
-      if (!result.progressShown && hasPartial) {
-        await sendPreservedProgressNotice(partialProgress, notice);
-      } else if (!result.noticeShown) {
-        await sendCoreMarkdown(input.channel, input.chatId, notice, {
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-        }).catch(() => undefined);
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: notice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(delta, notice);
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, notice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
       }
     },
   };

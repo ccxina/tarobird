@@ -16,6 +16,7 @@ import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
 import { nativeRun, runOutcomeHint } from "../src/client-protocol/run.js";
 import { runPlanPreview } from "../src/client-protocol/run-plan.js";
 import { stopCoreConversation } from "../src/core/card-actions.js";
+import { createCoreRunCardController } from "../src/core/message-handler.js";
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
@@ -1068,16 +1069,21 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
     expect(zipWaits[3].text).toContain("Too many active file tasks");
   }, 30_000);
 
-  it("preserves partial progress on minimal terminal card fallback, honors ACK incomplete over settled stale card, and keeps nativeRunPlan coherent without stale current (#371 R3 P2-1, P2-2 & P3)", async () => {
+  it("preserves published progress under Hub 503, emits only unpublished delta without duplicating prefix, guards non-delivery minimal overwrite, honors ACK incomplete, and keeps nativeRunPlan coherent (#371 R3 & R4)", async () => {
     await setupBot("sender", "codex");
     const { secret: minSecret, stateDir: minDir, configPath: minConfig } = await setupBot("minbot", "antigravity");
+    const { secret: deltaSecret, stateDir: deltaDir, configPath: deltaConfig } = await setupBot("deltabot", "antigravity");
     await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "minbot" });
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "deltabot" });
 
-    // R3 P2-1: Allow live answering progress to land on the card, then reject full, compact, and
-    // both fresh-card re-sends on terminal stop — allowing ONLY the minimal terminal card update!
+    // R4 P2 (and R3 P2-1): Live answering progress lands on the card; reject full/compact/fresh
+    // terminal cards (minimal WOULD be accepted), AND inject Hub 503 on follow-up plain markdown!
+    // The card body MUST NOT be destructively wiped by minimal; ACK settles it in-place with
+    // runtime_limit while keeping the original progress intact in both history and wait --json.
     const PROGRESS_MARKER = "已核对第 1–4 项资产，准备核对第 5 项。";
     let rejectedLargerTerminalCards = 0;
     let minimalTerminalCardsAccepted = 0;
+    let rejectedFollowupMarkdown = 0;
     const origPublish = hub!.store.publishBotMessage.bind(hub!.store);
     const publishSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
       if (botId === "minbot") {
@@ -1088,13 +1094,15 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
         });
         if (terminalCard && terminalCard.type === "card") {
           const serialized = JSON.stringify(terminalCard.elements);
-          // Full, compact, and fresh re-send cards contain the partial progress prose;
-          // renderCoreRunCardMinimal omits the partial prose and keeps only the status + stop note.
           if (serialized.includes(PROGRESS_MARKER)) {
             rejectedLargerTerminalCards += 1;
             throw new Error("simulated_full_compact_fresh_terminal_card_rejected");
           }
           minimalTerminalCardsAccepted += 1;
+        }
+        if (input.blocks.every((b) => b.type === "text")) {
+          rejectedFollowupMarkdown += 1;
+          throw new Error("simulated_hub_503_followup_rejected");
         }
       }
       return origPublish(botId, input, validate);
@@ -1134,13 +1142,12 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
       to: "Local/minbot",
       "source-bot": "sender",
       "text-file": minTaskFile,
-      "request-id": "req_min_card_rl",
+      "request-id": "req_min_card_rl_503",
     });
     const minTo = `${sentMin.hostId}/${sentMin.botId}/${sentMin.conversationId}`;
     await waitFor(() => minChildren[0]?.server.prompts.length === 1);
     const minServer = minChildren[0]!.server;
     minServer.text(PROGRESS_MARKER);
-    // Confirm the partial progress actually landed on the live card before the runtime limit fires.
     await waitFor(async () => {
       const list = await hub!.store.listMessages("owner", sentMin.conversationId);
       return list.messages.some((m) =>
@@ -1160,19 +1167,18 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
         timeout: "6",
       });
       expect(rejectedLargerTerminalCards).toBeGreaterThanOrEqual(3);
-      expect(minimalTerminalCardsAccepted).toBe(1);
+      // Must NOT destructively overwrite published card progress with minimal card!
+      expect(minimalTerminalCardsAccepted).toBe(0);
+      expect(rejectedFollowupMarkdown).toBeGreaterThanOrEqual(1);
       expect(minWait).toMatchObject({
         status: "completed",
         replyReceived: true,
         turnOutcome: "runtime_limit",
         limitMinutes: 1,
       });
-      // Original partial progress MUST survive in CLI wait text AND be explicitly labeled non-final!
+      // Original published progress MUST survive in wait text & history even under Hub 503!
       expect(minWait.text).toContain(PROGRESS_MARKER);
-      expect(minWait.text).toContain("停止前的最后进展（非最终结果）");
-      expect(minWait.text).toContain("运行上限");
 
-      // Re-read conversation history: minimal settled card carries runtime_limit AND follow-up preserves partial progress.
       const history = await hub!.store.listMessages("owner", sentMin.conversationId);
       const replies = history.messages.filter((m) => m.authorType === "bot" && m.replyTo === sentMin.messageId);
       const settledCard = replies
@@ -1182,12 +1188,146 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
       const settledRun = nativeRun(settledCard!)!;
       expect(settledRun.phase).toBe("interrupted");
       expect(runOutcomeHint(settledCard!, settledRun)).toMatchObject({ reason: "runtime_limit", limitMinutes: 1 });
-      const combinedHistoryText = JSON.stringify(replies.map((m) => m.blocks));
-      expect(combinedHistoryText).toContain(PROGRESS_MARKER);
-      expect(combinedHistoryText).toContain("停止前的最后进展（非最终结果）");
+      expect(JSON.stringify(settledCard!.elements)).toContain(PROGRESS_MARKER);
     } finally {
       clearInterval(pulse);
       publishSpy.mockRestore();
+    }
+
+    // R4 P3: Part 1 lands on the live card; Part 2 arrives locally while live card updates for Part 2
+    // AND all terminal card updates are rejected, allowing plain Markdown. ACK settles the old card
+    // keeping Part 1 intact, and follow-up emits ONLY unpublished Part 2 (zero Part 1 duplication!).
+    const PART_1 = "第一段已确认上卡进展。";
+    const PART_2 = "第二段仅在本地的晚到进展。";
+    let blockDeltaCards = false;
+    const deltaSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
+      if (botId === "deltabot" && blockDeltaCards && input.blocks.some((b) => b.type === "card")) {
+        throw new Error("simulated_card_updates_frozen_after_part1");
+      }
+      return origPublish(botId, input, validate);
+    });
+    const deltaChildren: FakeAcpChild[] = [];
+    const deltaAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: deltaDir,
+      configPath: deltaConfig,
+      brainDir: path.join(deltaDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9420 + deltaChildren.length, SESSION_A);
+        deltaChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 550,
+      inactivityTimeoutMs: 2_000,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(deltaAdapter);
+    const deltaGw = await attachGateway({
+      stateDir: deltaDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: deltaSecret,
+      botId: "deltabot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(deltaAdapter),
+    });
+    gateways.push(deltaGw);
+
+    const deltaTaskFile = path.join(root, "task-delta-progress.txt");
+    await writeFile(deltaTaskFile, "Stream two segments then hit runtime limit.");
+    const sentDelta: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/deltabot",
+      "source-bot": "sender",
+      "text-file": deltaTaskFile,
+      "request-id": "req_delta_no_dup",
+    });
+    const deltaTo = `${sentDelta.hostId}/${sentDelta.botId}/${sentDelta.conversationId}`;
+    await waitFor(() => deltaChildren[0]?.server.prompts.length === 1);
+    const deltaServer = deltaChildren[0]!.server;
+    deltaServer.text(PART_1);
+    await waitFor(async () => {
+      const list = await hub!.store.listMessages("owner", sentDelta.conversationId);
+      return list.messages.some((m) =>
+        m.authorType === "bot" && m.replyTo === sentDelta.messageId && JSON.stringify(m.blocks).includes(PART_1),
+      );
+    });
+    // Freeze ALL card updates (live Part 2 + all terminal cards), allowing plain Markdown follow-up.
+    blockDeltaCards = true;
+    deltaServer.text(`\n\n${PART_2}`);
+    try {
+      const deltaWait: any = await runBotMessagesCommand(root, "wait", {
+        to: deltaTo,
+        message: sentDelta.messageId,
+        "source-bot": "sender",
+        timeout: "6",
+      });
+      expect(deltaWait).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      const countOccurrences = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+      expect(countOccurrences(deltaWait.text, PART_1)).toBe(1);
+      expect(countOccurrences(deltaWait.text, PART_2)).toBe(1);
+      expect(deltaWait.text).toContain("停止前的最后进展（非最终结果）");
+      expect(deltaWait.text).toContain("运行上限");
+    } finally {
+      deltaSpy.mockRestore();
+    }
+
+    // Non-delivery surface (`settledByDeliveryAck = false`, e.g. Feishu / cron):
+    // commit-before-overwrite MUST skip minimal overwrite when backup markdown fails (503),
+    // and perform minimal overwrite ONLY AFTER backup markdown succeeds.
+    for (const backupSucceeds of [false, true]) {
+      const markdownSent: string[] = [];
+      let minimalCalls = 0;
+      let lastCardBody = "";
+      const fakeChannel: any = {
+        profile: "feishu",
+        send: async (_to: string, payload: any) => {
+          if (payload.card) {
+            const serialized = JSON.stringify(payload.card);
+            if (serialized.includes("运行上限")) throw new Error("reject_fresh_terminal_card");
+            lastCardBody = serialized;
+            return { messageId: "card_1" };
+          }
+          if (!backupSucceeds) throw new Error("simulated_backup_503");
+          markdownSent.push(String(payload.markdown ?? payload.text ?? ""));
+          return { messageId: `md_${markdownSent.length}` };
+        },
+        updateCard: async (_id: string, card: any) => {
+          const serialized = JSON.stringify(card);
+          if (serialized.includes("已核对非投递进展") && serialized.includes("运行上限")) {
+            throw new Error("reject_large_terminal_card");
+          }
+          if (!serialized.includes("已核对非投递进展") && serialized.includes("运行上限")) {
+            minimalCalls += 1;
+          }
+          lastCardBody = serialized;
+        },
+      };
+      const ctrl = (await createCoreRunCardController({
+        channel: fakeChannel,
+        chatId: "chat_non_delivery",
+        conversationKey: "feishu:chat_non_delivery",
+        bridgeChatType: "private",
+        locale: "zh",
+        elementStream: false,
+      }))!;
+      await ctrl.apply({ type: "assistant_text", text: "已核对非投递进展", delta: true });
+      await waitFor(() => lastCardBody.includes("已核对非投递进展"));
+      await ctrl.runtimeLimit(1);
+      if (!backupSucceeds) {
+        expect(minimalCalls).toBe(0);
+        expect(lastCardBody).toContain("已核对非投递进展");
+      } else {
+        expect(markdownSent).toHaveLength(1);
+        expect(markdownSent[0]).toContain("停止前的最后进展（非最终结果）");
+        expect(markdownSent[0]).toContain("已核对非投递进展");
+        expect(minimalCalls).toBe(1);
+      }
     }
 
     // R3 P2-2: Stale active foreground card + ACK `incomplete` MUST report `turnOutcome: "incomplete"`, NOT `"failed"`.
