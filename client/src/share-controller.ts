@@ -8,7 +8,7 @@ import type { UploadSource } from "./files.js";
 export const shareDeliverySchema = z.object({ hubKey: z.string().min(1).max(512), deviceId: idSchema, conversationId: idSchema, text: textSchema, mentions: z.array(idSchema).min(1).max(64).optional() });
 export const sharedItemSchema = z.object({
   id: z.string().uuid(), createdAt: z.number().finite(), text: textSchema,
-  files: z.array(z.object({ name: z.string().min(1).max(255), type: z.string().max(200), size: fileSizeSchema })).max(64),
+  files: z.array(z.object({ name: z.string().min(1).max(255), type: z.string().max(200), size: fileSizeSchema, stagedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional().catch(undefined) })).max(64),
   error: z.string().max(500).optional(), delivery: shareDeliverySchema.optional(),
 });
 export type SharedItem = z.infer<typeof sharedItemSchema>;

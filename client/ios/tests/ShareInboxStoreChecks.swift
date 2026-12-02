@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main struct ShareInboxStoreChecks {
@@ -10,6 +11,8 @@ import Foundation
         let bytes = Data(repeating: 65, count: 2 * 1024 * 1024 + 13); try bytes.write(to: source)
         let file = try store.copyFile(source, id: id, index: 0, name: "../a.txt", mime: "text/plain", remaining: store.maxBytes)
         precondition(file["name"] as? String == ".._a.txt")
+        let expectedHash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        precondition(file["stagedSha256"] as? String == expectedHash)
         try store.write(id, ["id": id, "createdAt": Date().timeIntervalSince1970 * 1000, "text": "hello", "files": [file]])
         let delivery: [String: Any] = ["hubKey": "hub", "deviceId": "device_one", "conversationId": "conv_one", "text": "hello"]
         _ = try store.prepare(id, delivery: delivery)
@@ -20,6 +23,13 @@ import Foundation
         let savedItems = try restored.list(); precondition(savedItems.count == 1)
         let chunk = try restored.chunk(id, index: 0, offset: 1048576, length: 1048576)
         precondition(Data(base64Encoded: chunk) == bytes.subdata(in: 1048576..<2097152))
+        let afterRestart = try restored.prepare(id, delivery: delivery)["files"] as? [[String: Any]]
+        precondition(afterRestart?[0]["stagedSha256"] as? String == expectedHash)
+        let target = try store.directory(id).appendingPathComponent("0")
+        try Data(repeating: 66, count: bytes.count).write(to: target)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_800_000_000)], ofItemAtPath: target.path)
+        let replaced = try restored.prepare(id, delivery: delivery)["files"] as? [[String: Any]]
+        precondition(replaced?.first?["stagedSha256"] == nil)
         func reject(_ block: () throws -> Void) { do { try block(); fatalError("Expected rejection") } catch {} }
         reject { _ = try store.directory("../../secrets") }
         reject { _ = try store.chunk(id, index: 1, offset: 0, length: 1) }
