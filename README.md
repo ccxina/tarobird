@@ -362,10 +362,16 @@ flowchart TB
 | **VPS relay** | Away from home, with no VPN on the phone | A cloud server (several computers can share one); we recommend letting an AI deploy it |
 | **Your own Cloudflare Tunnel** | You already use Cloudflare and want no server of your own | `cloudflared` on the computer and a Cloudflare account; TLS ends at Cloudflare's edge. [Setup and trust model](docs/client/cloudflare-tunnel-diy.md) |
 
+When you save multiple relays for a host, TaroBird can probe two of them in its first batch alongside local routes. If the current route fails, the app reconnects through an available route and verifies the same host. It waits for sustained improvement and idle activity before switching a healthy connection. [Route selection and recovery](docs/client/multipath-selection-2026-10-21.md)
+
+**TaroBird Cloud preview** adds a shared membership for phones and computers. Sign in with Apple or Google. Desktop builds show membership status. Subscription and restoration are available through the App Store on iOS and Google Play on supported Android builds. Use the same TaroBird account on iPhone and Android to share one subscription. Manage renewal in the original store. Cloud protects a purchase before the mobile payment sheet opens and blocks new checkout while an earlier payment awaits review. The preview requires a configured Cloud service and store sandbox verification. [Account and store architecture](docs/client/cloud-membership.md)
+
 > [!TIP]
 > **Let your own agent set up the VPS relay.** Give Codex, Claude Code or another agent the [ready-to-use setup instructions](docs/client/remote-access.en.md#ask-an-agent-to-configure-it), and ask it to follow the project documentation to deploy and verify the relay. The agent needs terminal access on your host computer and authorized SSH access to your VPS.
 
 With every option above, Bots run on your computer, and chats, files and sign-ins stay there, so keep the computer on and online. **The VPS relay only forwards connections; it does not run your Bots.** To keep Bots working while the computer is off, see [running a full host on a VPS](docs/client/host-deployment.md).
+
+On Linux, the [self-hosted relay installer](docs/client/relay-deployment.md) and the [managed relay systemd unit](docs/client/managed-relay.md#linux-vps-installation) use separate service accounts and keep node credentials out of program releases.
 
 **Option 1 · Tailscale**
 

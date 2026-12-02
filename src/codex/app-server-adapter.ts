@@ -940,6 +940,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private currentApprovalMode: ApprovalMode = DEFAULT_APPROVAL_MODE;
   private currentModelSettings: { model?: string; effort?: string } = {};
   private child: AppServerChildProcess | null = null;
+  private childTermination: Promise<void> | null = null;
   private initializePromise: Promise<void> | null = null;
   private initializeKey: string | null = null;
   private lineBuffer = "";
@@ -1993,6 +1994,14 @@ export class CodexAppServerAdapter implements CodexAdapter {
     // one-shot warning latch so a future deferral logs again.
     if (!deferredConfigChange) {
       this.deferredConfigWarningKey = null;
+    }
+
+    // A retired app-server can still hold native thread writer locks until
+    // termination. Recheck initialization after the wait because other callers
+    // may also be waiting to start a replacement.
+    if (this.childTermination) {
+      await this.childTermination;
+      return this.ensureInitialized(runtimeOptions);
     }
 
     if (!this.initializePromise) {
@@ -4798,7 +4807,11 @@ export class CodexAppServerAdapter implements CodexAdapter {
       return;
     }
     if (child.pid) {
-      killProcessTree(child.pid);
+      const termination = killProcessTree(child.pid);
+      this.childTermination = termination;
+      void termination.then(() => {
+        if (this.childTermination === termination) this.childTermination = null;
+      });
     } else {
       child.kill?.();
     }

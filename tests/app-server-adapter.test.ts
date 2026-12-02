@@ -11,6 +11,7 @@ import type { AppPlatformTools, EngineApprovalDecision, EngineApprovalRequest, E
 import { EngineContextCompactionPendingError } from "../src/codex/adapter.js";
 import { createRunRecord, recordRunEvent } from "../src/core/run-record.js";
 import { classifyFailure } from "../src/runtime/error-classification.js";
+import * as processTree from "../src/codex/process-tree.js";
 
 import {
   CODEX_APP_SERVER_AUTO_COMPACT_RATIO,
@@ -2377,7 +2378,7 @@ describe("CodexAppServerAdapter", () => {
   });
 
   it("defers ordinary settings while busy but rejects tasks under stale permissions", async () => {
-    const childA = new FakeChildProcess();
+    const childA = Object.assign(new FakeChildProcess(), { pid: 12345 });
     const childB = new FakeChildProcess();
     const children = [childA, childB];
     const calls: Array<{ command: string; args: string[] }> = [];
@@ -2391,6 +2392,14 @@ describe("CodexAppServerAdapter", () => {
     };
     const root = await mkdtemp(path.join(os.tmpdir(), "cc-telegram-bridge-"));
     const configPath = path.join(root, "config.json");
+    let markShutdownStarted!: () => void;
+    let finishShutdown!: () => void;
+    const shutdownStarted = new Promise<void>((resolve) => { markShutdownStarted = resolve; });
+    const shutdown = new Promise<void>((resolve) => { finishShutdown = resolve; });
+    const terminate = vi.spyOn(processTree, "killProcessTree").mockImplementation(() => {
+      markShutdownStarted();
+      return shutdown;
+    });
 
     try {
       await writeFile(configPath, JSON.stringify({ approvalMode: "normal" }) + "\n", "utf8");
@@ -2428,7 +2437,7 @@ describe("CodexAppServerAdapter", () => {
 
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(calls).toHaveLength(1);
-      expect(childA.killCalls).toBe(0);
+      expect(terminate).not.toHaveBeenCalled();
 
       // Busy config changes are deferred immediately. The second chat keeps
       // running on the old child/config instead of waiting up to 30 seconds.
@@ -2455,8 +2464,13 @@ describe("CodexAppServerAdapter", () => {
         files: [],
       });
 
+      void thirdPromise.catch(() => undefined);
+      await shutdownStarted;
+      expect(terminate).toHaveBeenCalledExactlyOnceWith(childA.pid);
+      expect(calls).toHaveLength(1);
+      finishShutdown();
+
       await waitFor(() => childB.stdin.lines.length >= 1);
-      expect(childA.killCalls).toBe(1);
       expect(calls[1]?.args).toEqual(["app-server", "-c", 'sandbox_mode="workspace-write"', "-c", 'model_reasoning_effort="low"', "-c", 'model="gpt-6-astra"']);
 
       const initB = JSON.parse(childB.stdin.lines[0] ?? "{}");
@@ -2473,6 +2487,8 @@ describe("CodexAppServerAdapter", () => {
         sessionId: "thread-c",
       });
     } finally {
+      finishShutdown();
+      terminate.mockRestore();
       await removeTempRoot(root);
     }
   });
