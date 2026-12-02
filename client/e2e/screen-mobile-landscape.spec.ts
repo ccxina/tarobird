@@ -343,3 +343,89 @@ test("landscape performance overlay clears the status pill, stays above the keyb
     expect(errors).toEqual([]);
   } finally { await close(); }
 });
+
+for (const scenario of [
+  { name: "ios landscape", platform: "ios" as const, width: 852, height: 393, landscape: true },
+  { name: "android landscape", platform: "android" as const, width: 905, height: 382, landscape: true },
+  { name: "ios portrait", platform: "ios" as const, width: 390, height: 844, landscape: false },
+  { name: "android portrait", platform: "android" as const, width: 390, height: 844, landscape: false },
+]) {
+  test(`touch press on Stop control does not trigger Start control after lease withdrawal (${scenario.name})`, async ({ browser }) => {
+    const text = say(false);
+    const context = await browser.newContext({
+      viewport: { width: scenario.width, height: scenario.height },
+      locale: "zh-CN",
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      const cdp = await context.newCDPSession(page);
+      await page.goto(server.resolvedUrls!.local[0] + `e2e/fixtures/screen-mobile.html?platform=${scenario.platform}&theme=app&host=macmini`);
+      await expect(page.locator(scenario.landscape ? ".remote-screen-panel.screen-landscape" : ".screen-heading")).toBeVisible();
+      await connect(page, text);
+
+      // Acquire control initially.
+      const startBtn = page.getByRole("button", { name: text("开始控制"), exact: true });
+      const stopBtn = page.getByRole("button", { name: text("停止控制"), exact: true });
+      await startBtn.tap();
+      await expect(stopBtn).toBeVisible();
+
+      const controlCount = async () => (await log(page)).commands.filter((c: any) => c.type === "control").length;
+      expect(await controlCount()).toBe(1);
+
+      // Touch down on Stop control and keep the finger held while the Hub revokes the lease with fresh frames.
+      const stopBox = await stopBtn.boundingBox();
+      expect(stopBox).not.toBeNull();
+      const x = Math.round(stopBox!.x + stopBox!.width / 2);
+      const y = Math.round(stopBox!.y + stopBox!.height / 2);
+      await page.evaluate(() => {
+        (window as any).__stopNodeRef = document.querySelector('button[aria-label="停止控制"]') ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "停止控制");
+      });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await expect(startBtn).toBeEnabled();
+      expect(await page.evaluate(() => !(window as any).__stopNodeRef?.isConnected)).toBe(true);
+      expect(await controlCount()).toBe(1);
+
+      // Lifting the finger over the newly mounted Start button must NOT request control.
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await page.waitForTimeout(300);
+      await expect(stopBtn).toHaveCount(0);
+      await expect(startBtn).toBeEnabled();
+      expect(await controlCount()).toBe(1);
+
+      // A brand-new touch tap on Start control acquires control cleanly.
+      const startBox = await startBtn.boundingBox();
+      expect(startBox).not.toBeNull();
+      const sx = Math.round(startBox!.x + startBox!.width / 2);
+      const sy = Math.round(startBox!.y + startBox!.height / 2);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: sx, y: sy, id: 2 }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await expect(stopBtn).toBeVisible();
+      expect(await controlCount()).toBe(2);
+
+      // Withdraw again and verify keyboard Enter and Space activation still work cleanly.
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await expect(startBtn).toBeEnabled();
+      await startBtn.focus();
+      await page.keyboard.press("Enter");
+      await expect(stopBtn).toBeVisible();
+      expect(await controlCount()).toBe(3);
+
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await expect(startBtn).toBeEnabled();
+      await startBtn.focus();
+      await page.keyboard.press("Space");
+      await expect(stopBtn).toBeVisible();
+      expect(await controlCount()).toBe(4);
+
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+}
