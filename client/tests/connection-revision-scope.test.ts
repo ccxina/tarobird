@@ -25,7 +25,7 @@ afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals()
 
 const ids = ["live", "history", "c3", "c4", "c5"];
 
-async function connected({ independent = true, complete = true } = {}) {
+async function connected({ independent = true, complete = true, conversations = ids } = {}) {
   const ws = { readyState: 1, onopen: undefined as undefined | (() => void), onmessage: undefined as undefined | ((event: { data: string }) => void), send: vi.fn(), close: vi.fn() };
   io.socket.mockReturnValue(ws);
   const hubPublicKey = Buffer.from("302a300506032b6570032100" + "01".repeat(32), "hex").toString("base64");
@@ -36,6 +36,7 @@ async function connected({ independent = true, complete = true } = {}) {
     operationRecord: async () => "", discardSnapshot: async () => {}, syncResume: async () => ({ cursors: {}, syncLineages: {} }), selectedConversation: async () => "live",
     saveConversations: vi.fn(async () => {}), saveProfiles: async () => {},
     outbox: vi.fn(async () => outbox.map(entry => ({ ...entry }))),
+    outboxCount: vi.fn(async () => outbox.length),
     enqueue: vi.fn(async (frame: ClientFrame) => { outbox.push({ id: frameId(frame), order: ++order, frame } as OutboxEntry); }),
     acknowledge: vi.fn(async (id: string) => { const index = outbox.findIndex(entry => entry.id === id); return index < 0 ? undefined : outbox.splice(index, 1)[0]; }),
     acknowledgeReceipt: vi.fn(async (id: string) => { const index = outbox.findIndex(entry => entry.id === id); return { entry: index < 0 ? undefined : outbox.splice(index, 1)[0], alreadyDeleted: false }; }),
@@ -52,10 +53,10 @@ async function connected({ independent = true, complete = true } = {}) {
   await Reflect.get(connection, "connect").call(connection); ws.onopen!(); await vi.advanceTimersByTimeAsync(0);
   await receive({ type: "challenge", nonce: "server-nonce", signature: "server-signature", publicKey: hubPublicKey });
   await receive({ type: "ready", serverCapabilities: independent ? [CONVERSATION_SYNC_CAPABILITY] : [], sessionToken: "token", expiresAt: Date.now() + 900_000,
-    user: { id: "owner", name: "Owner", role: "owner" }, bots: [], conversations: ids.map(id => ({ id, type: "direct", title: id, ownerId: "owner", botIds: [], archived: false, createdAt: 1 })) });
+    user: { id: "owner", name: "Owner", role: "owner" }, bots: [], conversations: conversations.map(id => ({ id, type: "direct", title: id, ownerId: "owner", botIds: [], archived: false, createdAt: 1 })) });
   expect(connection.state.status).toBe("online"); expect(ws.close).not.toHaveBeenCalled();
   if (complete) {
-    if (independent) for (const id of ids) await receive({ type: "sync.conversation", conversationId: id });
+    if (independent) for (const id of conversations) await receive({ type: "sync.conversation", conversationId: id });
     await receive({ type: "sync.complete" });
   }
   const reply = (conversationId: string, id: string, seq: number) => receive({ type: "event", conversationId, seq, kind: "message.created", at: Date.now(),
@@ -274,4 +275,41 @@ it("retires an already-deleted message ACK without bridging a phantom sent recei
     entry: expect.objectContaining({ id: "client_deleted_2" }),
     messageAccepted: false,
   }));
+});
+
+it("avoids whole outbox reads during 202 empty conversation completions", async () => {
+  const conversations = Array.from({ length: 202 }, (_, index) => `chat-${index}`);
+  const { cache, receive } = await connected({ complete: false, conversations });
+  cache.outbox.mockClear();
+  for (const conversationId of conversations) await receive({ type: "sync.conversation", conversationId });
+  await receive({ type: "sync.complete" });
+  expect(cache.outbox.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+it("still discovers a different window's queued work before final sync completion", async () => {
+  const { cache, connection, receive, ws } = await connected({ complete: false });
+  await receive({ type: "sync.conversation", conversationId: "live" });
+  expect(connection.state.outbox).toBe(0);
+  // Simulate another cache writer. This connection received no local enqueue.
+  await cache.enqueue(send("history", "other-window"));
+  await receive({ type: "sync.conversation", conversationId: "history" });
+  expect(ws.send).toHaveBeenCalledWith(expect.stringContaining("other-window"));
+  await receive({ type: "message.ack", clientMsgId: "other-window", messageId: "accepted" });
+  expect(connection.state.outbox).toBe(0);
+});
+
+it("keeps the visible queue count current without decoding while a send is in flight", async () => {
+  const { cache, receive, connection, ws } = await connected({ complete: false });
+  await cache.enqueue(send("live", "sending"));
+  await receive({ type: "sync.conversation", conversationId: "live" });
+  expect(ws.send).toHaveBeenCalledWith(expect.stringContaining("sending"));
+  cache.outbox.mockClear();
+  await cache.enqueue(send("history", "second-window"));
+  await receive({ type: "sync.conversation", conversationId: "history" });
+  expect(connection.state.outbox).toBe(2);
+  expect(cache.outbox).not.toHaveBeenCalled();
+  expect(ws.send).not.toHaveBeenCalledWith(expect.stringContaining("second-window"));
+  await receive({ type: "message.ack", clientMsgId: "sending", messageId: "accepted" });
+  expect(ws.send).toHaveBeenCalledWith(expect.stringContaining("second-window"));
+  expect(connection.state.outbox).toBe(1);
 });

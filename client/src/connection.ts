@@ -856,7 +856,8 @@ export class HubConnection {
             this.syncProgressPublishedAt = now;
             this.update({ syncProgress: { completed, total } }, false, true);
           } else if (this.replayEvents) this.update({}, false, true);
-          await this.flush(); return;
+          await this.flushSyncedConversation();
+          return;
         }
         if (frame.type === "sync.complete") { if (receiveFailed) return; this.syncing = false; this.pendingSync.clear(); this.update({ syncProgress: undefined }, false, true); await this.flush(); return; }
         if (frame.type === "conversation-folders.updated") { await this.acceptConversationFolders(conversationFoldersSchema.parse(frame.folders), generation); return; }
@@ -1511,15 +1512,31 @@ export class HubConnection {
     if (this.inflight === id) this.inflight = undefined;
     await this.flush();
   }
-  private async flush(): Promise<void> {
-    const entries = await this.cache.outbox();
+  private async flushSyncedConversation(): Promise<void> {
+    const inflight = this.inflight;
+    const revision = this.outboxRevision;
+    // Read the durable count so another window's enqueue is visible. With no
+    // send slot, or nothing queued, there is no reason to decode bodies.
+    if (this.cache.outboxCount && (inflight || this.state.outbox === 0)) {
+      const count = await this.cache.outboxCount();
+      if (revision === this.outboxRevision && (!count || inflight && inflight === this.inflight)) {
+        this.publishOutboxSummary(count);
+        return;
+      }
+    }
+    await this.flush();
+  }
+  private publishOutboxSummary(count: number): void {
     // Older clients left this request error in the host banner even after
     // discard/ACK. Clearing exactly this legacy code preserves all other errors.
-    // Reading/sending the queue changes no cached history; mutations already
-    // refreshed their owning conversation. Publish only the queue count.
-    if (this.state.outbox !== entries.length || this.state.error === UNAVAILABLE_CARD_ACTION)
-      this.update({ outbox: entries.length, ...(this.state.error === UNAVAILABLE_CARD_ACTION ? { error: undefined } : {}) });
+    // Reading the queue changes no cached history.
+    if (this.state.outbox !== count || this.state.error === UNAVAILABLE_CARD_ACTION)
+      this.update({ outbox: count, ...(this.state.error === UNAVAILABLE_CARD_ACTION ? { error: undefined } : {}) });
     if (this.outboxRetry) clearTimeout(this.outboxRetry);
+  }
+  private async flush(): Promise<void> {
+    const entries = await this.cache.outbox();
+    this.publishOutboxSummary(entries.length);
     if (this.syncing && !this.independentSync || this.inflight || this.state.status !== "online" || this.ws?.readyState !== WebSocket.OPEN) return;
     const blocked = new Set<string>(); let wakeAt = Infinity;
     for (const entry of entries) {

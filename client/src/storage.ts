@@ -2075,6 +2075,7 @@ export class ClientCache {
       throw error;
     }
   }
+  async outboxCount(): Promise<number> { return (await this.db).count("outbox"); }
   async outbox(): Promise<Cache["outbox"]["value"][]> { return (await (await this.db).getAll("outbox")).sort((a, b) => a.order - b.order); }
   async fail(id: string, error: string): Promise<void> {
     const tx = await this.write(["outbox"]), entry = await tx.objectStore("outbox").get(id);
