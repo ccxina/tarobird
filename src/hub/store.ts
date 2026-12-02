@@ -1402,7 +1402,13 @@ export class HubStore {
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
   pendingForBot(botId: string): Promise<Message[]> { return this.db.serial(async () => (await this.db.all<MessageRow>("SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' ORDER BY m.created_at,m.rowid", [botId])).map((r) => this.decodeMessage(r))); }
-  async acknowledgeDelivery(botId: string, id: string): Promise<void> { await this.db.serial(() => this.db.run("UPDATE deliveries SET status='accepted' WHERE message_id=? AND bot_id=? AND status='pending'", [id, botId])); }
+  async acknowledgeDelivery(botId: string, id: string, outcome?: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Promise<void> {
+    const encoded = outcome ? JSON.stringify(outcome) : null;
+    await this.db.serial(() => this.db.run(
+      "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
+      [encoded, id, botId],
+    ));
+  }
   /** Close one failed input atomically. A disconnected socket alone is not a
    * failed turn: only its owning instance's durable receipt takes this path. */
   async failDelivery(botId: string, messageId: string, reason: "interrupted" | "failed"): Promise<void> {

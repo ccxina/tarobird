@@ -960,6 +960,7 @@ async function enqueueCoreTurn(
       // skip doesn't post a duplicate notice.
       if (input.runtime.cancelledQueueTaskIds.delete(normalized.messageId)) {
         input.runtime.queueCards.delete(normalized.messageId);
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "skipped",
@@ -968,6 +969,7 @@ async function enqueueCoreTurn(
         });
         return true;
       }
+      input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
       await appendCoreTimelineEvent(input.stateDir, normalized, {
         type: "turn.completed",
         outcome: "skipped",
@@ -1692,6 +1694,7 @@ async function runNormalizedCoreMessage(
     })
     : { kind: "allow" as const };
   if (accessDecision.kind !== "allow") {
+    input.channel.recordTurnOutcome?.({ outcome: "failed" });
     await input.channel.send(normalized.chatId, { text: formatCoreDeniedAccessReply(accessDecision.text ?? renderCoreChatAccessDenied(locale), normalized, locale) }, {
       replyTo: normalized.messageId,
       replyInThread: Boolean(normalized.threadId),
@@ -1717,6 +1720,7 @@ async function runNormalizedCoreMessage(
   let preparedConversation: Awaited<ReturnType<NonNullable<CoreChannelLike["prepareConversation"]>>>;
   try { preparedConversation = await input.channel.prepareConversation?.(normalized.chatId); }
   catch (error) {
+    input.channel.recordTurnOutcome?.({ outcome: "failed" });
     await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "error", detail: redactCoreErrorDetail(error), metadata: { phase: "conversation-prepare" } });
     const queued = input.runtime.queueCards.get(normalized.messageId);
     input.runtime.queueCards.delete(normalized.messageId);
@@ -1781,7 +1785,11 @@ async function runNormalizedCoreMessage(
 
   try {
     // Never falls through to slash commands or an ordinary chat turn.
-    if (normalized.agentBus) return await handleCoreAgentBusRun({ ...input, requestApproval: requestCoreApproval }, normalized, activateRun);
+    if (normalized.agentBus) {
+      const handled = await handleCoreAgentBusRun({ ...input, requestApproval: requestCoreApproval }, normalized, activateRun);
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
+      return handled;
+    }
     const simpleCommandController = isCoreLocalEngineCommand(commandText) ? activateRun() : undefined;
     if (!normalized.botSource && !normalized.groupDiscussion && await handleCoreSimpleCommand({
       ...input,
@@ -1792,6 +1800,7 @@ async function runNormalizedCoreMessage(
       abortSignal: simpleCommandController?.signal,
       createRunCard: createCoreRunCardController,
     }, normalized, commandText)) {
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
       return true;
     }
 
@@ -1803,6 +1812,7 @@ async function runNormalizedCoreMessage(
       requestApproval: requestCoreApproval,
       abortSignal: runController.signal,
     }, normalized, commandText)) {
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
       return true;
     }
 
@@ -2069,6 +2079,7 @@ async function runNormalizedCoreMessage(
               archiveCard: true,
             },
           });
+          input.channel.recordTurnOutcome?.({ outcome: "completed" });
           return true;
         }
         // Non-archive reply (e.g. "too many active file tasks"): plain markdown.
@@ -2088,6 +2099,7 @@ async function runNormalizedCoreMessage(
             workflowRecordId: workflowResult.workflowRecordId,
           },
         });
+        input.channel.recordTurnOutcome?.({ outcome: "completed" });
         return true;
       }
       if (workflowResult?.kind === "direct") {
@@ -2100,6 +2112,7 @@ async function runNormalizedCoreMessage(
       runController.signal.throwIfAborted();
     } catch (error) {
       if (isCloudAsrCancelledError(error) || runController.signal.aborted) {
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "interrupted",
@@ -2118,6 +2131,7 @@ async function runNormalizedCoreMessage(
         }
         return true;
       }
+      input.channel.recordTurnOutcome?.({ outcome: "failed" });
       await appendCoreTimelineEvent(input.stateDir, normalized, {
         type: "turn.completed",
         outcome: "error",
@@ -2141,6 +2155,7 @@ async function runNormalizedCoreMessage(
     // configured budgetUsd. Slash commands (handled above) are not gated.
     const budgetExhausted = await checkBudgetAvailability(input.stateDir, cfg.budgetUsd, locale);
     if (budgetExhausted) {
+      input.channel.recordTurnOutcome?.({ outcome: "failed" });
       await input.channel.send(normalized.chatId, { text: budgetExhausted.message }, {
         replyTo: normalized.messageId,
         replyInThread: Boolean(normalized.threadId),
@@ -3048,6 +3063,7 @@ async function runNormalizedCoreMessage(
           });
         }
         const recoveredPartial = recoveredEngineError !== undefined;
+        input.channel.recordTurnOutcome?.({ outcome: deliveryFailed || recoveredPartial ? "failed" : "completed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: deliveryFailed || recoveredPartial ? "partial" : "success",
@@ -3091,6 +3107,7 @@ async function runNormalizedCoreMessage(
           detail: redactCoreErrorDetail(error),
           metadata: { phase: "post-engine" },
         });
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "partial",
@@ -3102,6 +3119,7 @@ async function runNormalizedCoreMessage(
     } catch (error) {
       if (error instanceof EngineNativeInputUnsentError) {
         if (runCard?.discard) await runCard.discard(error.reason);
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "interrupted", detail: `native_input_${error.reason}` });
         return true;
       }
@@ -3129,6 +3147,7 @@ async function runNormalizedCoreMessage(
           detail: redactCoreErrorDetail(error),
           metadata: { phase: "post-engine" },
         });
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "partial",
@@ -3151,13 +3170,17 @@ async function runNormalizedCoreMessage(
       const stopNote = [goalStopNote, swarmStopNote].filter(Boolean).join("\n\n");
       let engineFailureOutcome: "error" | "partial" = "error";
       if (terminal.kind === "interrupted") {
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         const text = stopNote ? [runCard?.resolveFinalText("") ?? "", stopNote].filter((part) => part.trim()).join("\n\n") : undefined;
         await runCard?.interrupt(text);
       } else if (terminal.kind === "runtime_limit") {
+        input.channel.recordTurnOutcome?.({ outcome: "runtime_limit", limitMinutes: terminal.minutes });
         await runCard?.runtimeLimit(terminal.minutes);
       } else if (terminal.kind === "idle_timeout") {
+        input.channel.recordTurnOutcome?.({ outcome: "inactivity_timeout", limitMinutes: terminal.minutes });
         await runCard?.idleTimeout(terminal.minutes);
       } else {
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         engineFailureOutcome = await runCard?.fail(renderCoreUserFacingError(error, "engine", locale)) ?? "error";
       }
       // The run card (or active transcription card) already surfaces the terminal state;

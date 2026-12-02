@@ -50,7 +50,7 @@ import { CROSS_HOST_GROUPS_CAPABILITY } from "../client-protocol/group-members.j
 import { GROUP_DISCUSSION_WORKER_CAPABILITY, GROUP_PARALLEL_CAPABILITY } from "../client-protocol/group-discussion.js";
 import { AGENT_BUS_WORKER_CAPABILITY } from "../client-protocol/agent-bus.js";
 import { BOT_TRANSFER_BYTES } from "./bot-message-transport.js";
-import { botLocalRequestSchema, TargetResolutionError } from "../client-protocol/bot-messages.js";
+import { botLocalRequestSchema, deliveryTurnOutcomeSchema, TargetResolutionError } from "../client-protocol/bot-messages.js";
 import { HubPromptQueue, supportsPromptQueueEngine } from "./prompt-queue.js";
 import { ATTACHMENT_ADMIN_DELETE_PATH, ATTACHMENT_ADMIN_LIST_PATH, ATTACHMENT_ADMIN_SUMMARY_PATH, attachmentAdminDeleteSchema, attachmentAdminListQuerySchema } from "../client-protocol/attachment-admin.js";
 import { attachmentAdminList, attachmentAdminSummary, retireAttachments } from "./attachment-admin.js";
@@ -1935,8 +1935,11 @@ export class HubServer {
     if (method === "fetch") return this.store.messageForBot(botId, z.object({ messageId: idSchema }).parse(params).messageId);
     if (method === "conversation") return this.store.conversationForBot(botId, z.object({ conversationId: idSchema }).parse(params).conversationId);
     if (method === "ack") {
-      const { messageId } = z.object({ messageId: idSchema }).parse(params);
-      await this.store.acknowledgeDelivery(botId, messageId); await new HubPromptQueue(this.store).settled(botId, messageId);
+      const { messageId, turnOutcome } = z.object({
+        messageId: idSchema,
+        turnOutcome: deliveryTurnOutcomeSchema.optional(),
+      }).parse(params);
+      await this.store.acknowledgeDelivery(botId, messageId, turnOutcome); await new HubPromptQueue(this.store).settled(botId, messageId);
       await this.agentBuses.settleDelivery(botId, messageId);
       await this.settleDiscussion(() => this.groupDiscussions.settleInput(botId, messageId));
       this.trackTask(this.crossHostGroups.onBotTurnSettled(botId, messageId).catch(() => this.options.onWarning?.("cross_host_reply_forward_failed")));

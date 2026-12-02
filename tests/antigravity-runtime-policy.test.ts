@@ -323,6 +323,121 @@ describe("Antigravity ACP default runtime policy (#371)", () => {
     expect(kills).toContain(910);
   });
 
+  it("does not pause inactivity on first usage_update after a plain foreground tool and deduplicates repeated/late tool completions", async () => {
+    vi.useFakeTimers(FAKE_TIMERS);
+    const { dir, configPath } = await makeTempConfig();
+    const children: FakeAcpChild[] = [];
+    const kills: number[] = [];
+    const spawnFn: SpawnAgyAcp = () => {
+      const child = new FakeAcpChild(912 + children.length, SESSION_1);
+      children.push(child);
+      return child;
+    };
+    const adapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: dir,
+      configPath,
+      brainDir: path.join(dir, "brain"),
+      spawnFn,
+      killProcessTreeFn: (pid) => { if (pid !== undefined) kills.push(pid); },
+      inactivityTimeoutMs: 60_000,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(adapter);
+
+    // Case 1 (P2-1): Plain foreground run_command followed by the turn's FIRST usage_update MUST NOT pause inactivity.
+    const fgTurn = adapter.sendUserMessage("tarobot-fg-first-usage", { text: "foreground then usage", files: [] });
+    const fgSettled = fgTurn.then(() => undefined, (err) => err as Error);
+    await waitUntil(() => children[0]?.server.prompts.length === 1);
+    const fgServer = children[0]!.server;
+    fgServer.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_plain_fg",
+      name: "run_command",
+      kind: "execute",
+      title: "sleep 9999",
+      status: "in_progress",
+      rawInput: { CommandLine: "sleep 9999" },
+    });
+    // First usage_update of the turn arrives right after the foreground tool starts.
+    fgServer.sendUpdate({ sessionUpdate: "usage_update", used: 1000, size: 200_000 });
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      if (kills.length) break;
+      fgServer.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_plain_fg", status: "in_progress" });
+      fgServer.sendUpdate({ sessionUpdate: "usage_update", used: 1000, size: 200_000 });
+    }
+    const fgErr = await fgSettled;
+    expect(fgErr?.message).toMatch(/Antigravity ACP turn became inactive after 1 minutes/);
+    await waitUntil(() => kills.includes(912));
+
+    // Case 2 (P2-2): Repeated identical (or late stale) completion updates for the SAME toolCallId MUST NOT re-emit tool_result or extend inactivity,
+    // while a genuinely new toolCallId DOES count as real progress.
+    const toolResults: string[] = [];
+    const dupTurn = adapter.sendUserMessage("tarobot-dup-complete", {
+      text: "duplicate completion test",
+      files: [],
+      onEngineEvent: (ev) => {
+        if (ev.type === "tool_result" && ev.toolUseId) toolResults.push(ev.toolUseId);
+      },
+    });
+    const dupSettled = dupTurn.then(() => undefined, (err) => err as Error);
+    await waitUntil(() => children.length === 2 && children[1]!.server.prompts.length === 1);
+    const dupServer = children[1]!.server;
+    dupServer.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_done_1",
+      name: "run_command",
+      kind: "execute",
+      title: "echo once",
+      status: "in_progress",
+      rawInput: { CommandLine: "echo once" },
+    });
+    dupServer.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_done_1",
+      status: "completed",
+      rawOutput: { output: "once-ok", exit_code: 0 },
+    });
+    // Genuine new tool at 30s extends inactivity normally.
+    await vi.advanceTimersByTimeAsync(30_000);
+    dupServer.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_done_2",
+      name: "run_command",
+      kind: "execute",
+      title: "echo twice",
+      status: "in_progress",
+      rawInput: { CommandLine: "echo twice" },
+    });
+    dupServer.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_done_2",
+      status: "completed",
+      rawOutput: { output: "twice-ok", exit_code: 0 },
+    });
+    // Now repeat completion + late stale in_progress for the ALREADY finished call_done_2 every 15s for 90s.
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      if (kills.includes(913)) break;
+      dupServer.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_done_2",
+        status: "completed",
+        rawOutput: { output: "twice-ok", exit_code: 0 },
+      });
+      dupServer.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_done_2",
+        status: "in_progress",
+      });
+    }
+    const dupErr = await dupSettled;
+    expect(dupErr?.message).toMatch(/Antigravity ACP turn became inactive after 1 minutes/);
+    await waitUntil(() => kills.includes(913));
+    expect(toolResults).toEqual(["call_done_1", "call_done_2"]);
+  });
+
   it("separates current-turn delegated/background work and approval waits from prior-turn leftover background tasks, and re-arms inactivity when waits end", async () => {
     vi.useFakeTimers(FAKE_TIMERS);
     const { dir, configPath } = await makeTempConfig("normal");

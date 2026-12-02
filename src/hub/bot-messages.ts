@@ -2,7 +2,7 @@ import { createHash, randomUUID, verify } from "node:crypto";
 import { open } from "node:fs/promises";
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, textSchema, uploadSchema, blocksText, type Block, type Conversation } from "../client-protocol/index.js";
-import { BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, deliveryTurnOutcomeSchema, isBotControl, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type DeliveryTurnOutcome, type SignedBotPassport } from "../client-protocol/bot-messages.js";
 import { networkCanonical, type NetworkHost } from "../client-protocol/private-network.js";
 import { anyRun, isRunActive, nativeRun, runOutcomeHint, runSummarySchema } from "../client-protocol/run.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
@@ -629,22 +629,47 @@ export class BotMessages {
       AND (m.status IN ('pending','streaming') OR EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card'
         AND (json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams}) OR json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))))`,
     [inputId, botId, conversationId, ...activeRunPhases, ...activeRunPhases]))!;
+    // Read authoritative terminal evidence independently of the 200-message preview cap:
+    // 1) delivery-bound structured outcome persisted on ack (survives card publish fallback & truncation),
+    // 2) unbounded error-status count and run-card blocks across all replies to this input.
+    const deliveryMeta = await this.store.db.get<{ outcome_json: string | null }>(
+      "SELECT outcome_json FROM deliveries WHERE message_id=? AND bot_id=?",
+      [inputId, botId],
+    );
+    let deliveryOutcome: DeliveryTurnOutcome | undefined;
+    if (deliveryMeta?.outcome_json) {
+      try {
+        const parsedOutcome = deliveryTurnOutcomeSchema.safeParse(JSON.parse(deliveryMeta.outcome_json));
+        if (parsedOutcome.success) deliveryOutcome = parsedOutcome.data;
+      } catch { /* ignore malformed historical metadata */ }
+    }
+    const { errorCount } = (await this.store.db.get<{ errorCount: number }>(
+      "SELECT COUNT(*) AS errorCount FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status='error'",
+      [conversationId, botId, inputId],
+    ))!;
+    const runCardRows = await this.store.db.all<{ blocks_json: string }>(
+      `SELECT blocks_json FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted'
+        AND EXISTS (SELECT 1 FROM json_each(blocks_json) b WHERE json_extract(b.value,'$.type')='card'
+          AND (json_extract(b.value,'$.extra.nativeRun') IS NOT NULL OR json_extract(b.value,'$.extra.scopedRun') IS NOT NULL))
+        ORDER BY created_at,id`,
+      [conversationId, botId, inputId],
+    );
     const replying = deliveryStatus === "accepted" && active > 0;
-    const status = replying ? "pending" : deliveryStatus === "accepted" ? messages.some(m => m.status === "error") ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending";
+    const status = replying ? "pending" : deliveryStatus === "accepted" ? errorCount > 0 ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending";
     const parsed = messages.slice(0, 200).map(m => ({ status: m.status, blocks: JSON.parse(m.blocks_json) as Block[] }));
     let runtimeLimit: { limitMinutes?: number } | undefined;
     let inactivityTimeout: { limitMinutes?: number } | undefined;
     let foregroundCancelled = false;
-    let foregroundFailed = false;
+    let foregroundFailed = errorCount > 0;
     let foregroundCount = 0;
     let foregroundAllDone = true;
     let scopedCount = 0;
     let scopedAllDone = true;
     let scopedFailed = false;
     let scopedCancelled = false;
-    for (const message of parsed) {
-      if (message.status === "error") foregroundFailed = true;
-      for (const block of message.blocks) {
+    for (const row of runCardRows) {
+      const blocks = JSON.parse(row.blocks_json) as Block[];
+      for (const block of blocks) {
         if (block.type !== "card") continue;
         const foreground = nativeRun(block);
         if (foreground) {
@@ -671,6 +696,7 @@ export class BotMessages {
         }
       }
     }
+    const hasReplies = messages.length > 0;
     let replyReceived = false;
     let turnOutcome: BotMessageTurnOutcome = "pending";
     let limitMinutes: number | undefined;
@@ -678,29 +704,36 @@ export class BotMessages {
       replyReceived = false;
       turnOutcome = "pending";
     } else if (deliveryStatus === "cancelled") {
-      replyReceived = messages.length > 0;
+      replyReceived = hasReplies;
       turnOutcome = "cancelled";
-    } else if (runtimeLimit) {
-      replyReceived = messages.length > 0;
+    } else if (deliveryOutcome?.outcome === "runtime_limit" || runtimeLimit) {
+      replyReceived = hasReplies;
       turnOutcome = "runtime_limit";
-      limitMinutes = runtimeLimit.limitMinutes;
-    } else if (inactivityTimeout) {
-      replyReceived = messages.length > 0;
+      limitMinutes = deliveryOutcome?.outcome === "runtime_limit"
+        ? (deliveryOutcome.limitMinutes ?? runtimeLimit?.limitMinutes)
+        : runtimeLimit?.limitMinutes;
+    } else if (deliveryOutcome?.outcome === "inactivity_timeout" || inactivityTimeout) {
+      replyReceived = hasReplies;
       turnOutcome = "inactivity_timeout";
-      limitMinutes = inactivityTimeout.limitMinutes;
-    } else if (foregroundCancelled) {
-      replyReceived = messages.length > 0;
+      limitMinutes = deliveryOutcome?.outcome === "inactivity_timeout"
+        ? (deliveryOutcome.limitMinutes ?? inactivityTimeout?.limitMinutes)
+        : inactivityTimeout?.limitMinutes;
+    } else if (deliveryOutcome?.outcome === "cancelled" || foregroundCancelled) {
+      replyReceived = hasReplies;
       turnOutcome = "cancelled";
-    } else if (deliveryStatus === "failed" || foregroundFailed) {
-      replyReceived = messages.length > 0;
+    } else if (deliveryStatus === "failed" || deliveryOutcome?.outcome === "failed" || foregroundFailed) {
+      replyReceived = hasReplies;
       turnOutcome = "failed";
+    } else if (deliveryOutcome?.outcome === "incomplete") {
+      replyReceived = hasReplies;
+      turnOutcome = "incomplete";
     } else if (foregroundCount > 0) {
       replyReceived = true;
       turnOutcome = foregroundAllDone ? "completed" : "incomplete";
     } else if (scopedCount > 0) {
       replyReceived = true;
       turnOutcome = scopedFailed ? "failed" : scopedCancelled ? "cancelled" : scopedAllDone ? "completed" : "incomplete";
-    } else if (messages.length > 0) {
+    } else if (hasReplies) {
       replyReceived = true;
       turnOutcome = "completed";
     } else {

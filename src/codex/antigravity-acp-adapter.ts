@@ -274,6 +274,8 @@ type Worker = {
   wake: Wake | null;
   promptSeq: number;
   tools: Map<string, ToolState>;
+  /** Bounded terminal tool records (id -> final state) so duplicate/late notifications cannot re-emit results or extend inactivity. */
+  finishedTools: Map<string, { status: string; output?: string; diff?: string }>;
   lastTaskMarkdown?: string;
   pendingPermissions: number;
   contextUsage?: { used: number; size: number };
@@ -306,8 +308,20 @@ const STOPPED_BY_USER = "Task was stopped by user";
 const DEFAULT_STEER_ADMISSION_TIMEOUT_MS = 10_000;
 const DEFAULT_COMMANDS_ADVERTISE_TIMEOUT_MS = 750;
 const MAX_NATIVE_COMMANDS = 500;
+const MAX_FINISHED_TOOLS_PER_WORKER = 512;
 /** Orchestration tools whose child agents/workflows/timers run inside `agy` without emitting parent ACP updates. */
 const SILENT_LONG_RUNNING_TOOLS = new Set(["run_workflow", "invoke_subagent", "schedule"]);
+
+/** True only when a tool carries explicit async/background/delegation evidence so an ordinary
+ * foreground tool followed by the turn's first `usage_update` never pauses inactivity monitoring. */
+function isExplicitBackgroundTool(tool: ToolState): boolean {
+  const name = tool.name || tool.title || "";
+  if (SILENT_LONG_RUNNING_TOOLS.has(name)) return true;
+  const input = asRecord(tool.rawInput);
+  if (!input) return false;
+  if (input.IsDaemon === true || input.isDaemon === true || input.run_in_background === true || input.background === true) return true;
+  return typeof input.WaitMsBeforeAsync === "number" && Number.isFinite(input.WaitMsBeforeAsync) && input.WaitMsBeforeAsync > 0;
+}
 
 function spawnsReactiveSubagent(tool: ToolState): boolean {
   const name = tool.name || tool.title || "";
@@ -1199,7 +1213,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     worker = {
       child, connection, sessionId: null, workspacePath: workspace, launchKey, configOptions: [], planModeRequested: false, announceSession: false, turn: null, reserved: false,
       commandCloseWaiters: new Set(), wake: null, promptSeq: 0,
-      tools: new Map(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
+      tools: new Map(), finishedTools: new Map(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
     };
     this.workers.set(requestedId, worker);
     const decoder = new TextDecoder();
@@ -1901,16 +1915,36 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     if (kind === "usage_update" && (!turn || (turn.sawStepSinceUsage && usageChanged))) {
       if (turn) turn.sawStepSinceUsage = false;
-      // A model call after a still-running tool means the model left it running in the background.
-      for (const tool of worker.tools.values()) if (tool.status === "pending" || tool.status === "in_progress") tool.background = true;
+      // During an active turn, only promote tools carrying explicit async/background/delegation evidence
+      // so a plain foreground tool followed by the turn's first usage_update never pauses inactivity.
+      for (const tool of worker.tools.values()) {
+        if ((tool.status === "pending" || tool.status === "in_progress") && (!turn || isExplicitBackgroundTool(tool))) {
+          tool.background = true;
+        }
+      }
       if (turn && turn.hasAsyncSubagent) turn.awaitingReactiveWake = true;
     }
     if (!turn) {
       worker.lastActivityAt = Date.now();
       this.trackWake(worker, kind, update);
     }
-    // A finished call is no longer needed: its result and any wake-up owner were taken above.
+    // A finished call is no longer active: retain a bounded terminal record so duplicate/late
+    // updates for the same toolCallId cannot recreate it, re-emit tool_result, or extend inactivity.
     if ((kind === "tool_call" || kind === "tool_call_update") && (update.status === "completed" || update.status === "failed") && typeof update.toolCallId === "string") {
+      const doneTool = worker.tools.get(update.toolCallId);
+      if (doneTool) {
+        worker.finishedTools.delete(update.toolCallId);
+        worker.finishedTools.set(update.toolCallId, {
+          status: doneTool.status,
+          ...(doneTool.lastOutput !== undefined ? { output: doneTool.lastOutput } : {}),
+          ...(doneTool.lastDiffNewText !== undefined ? { diff: doneTool.lastDiffNewText } : {}),
+        });
+        while (worker.finishedTools.size > MAX_FINISHED_TOOLS_PER_WORKER) {
+          const oldest = worker.finishedTools.keys().next().value;
+          if (oldest === undefined) break;
+          worker.finishedTools.delete(oldest);
+        }
+      }
       worker.tools.delete(update.toolCallId);
     }
     if (turn) {
@@ -2026,6 +2060,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (!id) return false;
     const now = Date.now();
     let tool = worker.tools.get(id);
+    if (!tool && worker.finishedTools.has(id)) {
+      // Duplicate or late update for an already-finished tool call: ignore without re-emitting or extending inactivity.
+      return false;
+    }
     const isNew = !tool;
     if (!tool) {
       tool = { id, token: randomUUID(), name: "", status: "pending", startedAt: now, updatedAt: now, ...(turn ? { turn } : {}), background: !turn, emittedUse: false, emittedResult: false, emittedPermission: false };

@@ -56,6 +56,14 @@ export const botMessageTurnOutcomeSchema = z.enum([
   "uncertain",
 ]);
 export type BotMessageTurnOutcome = z.infer<typeof botMessageTurnOutcomeSchema>;
+/** Authoritative delivery-bound terminal outcome persisted on the input delivery
+ * record so `messages wait` remains accurate even across 200+ reply truncation or
+ * when a run card fails to publish and falls back to plain text. */
+export const deliveryTurnOutcomeSchema = z.object({
+  outcome: z.enum(["completed", "runtime_limit", "inactivity_timeout", "cancelled", "failed", "incomplete"]),
+  limitMinutes: z.number().int().positive().max(10080).optional(),
+}).strict();
+export type DeliveryTurnOutcome = z.infer<typeof deliveryTurnOutcomeSchema>;
 export function isBotControl(text: string): boolean { return /^\s*\/[a-z][\w.-]*(?:@[\w-]+)?(?=\s|$)/iu.test(text); }
 /** IDs take precedence; a name never picks the first result. */
 export class TargetResolutionError extends Error {}

@@ -689,4 +689,178 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
       turnOutcome: "pending",
     });
   }, 30_000);
+
+  it("preserves authoritative runtime_limit beyond 200-reply truncation and when run-card publishing falls back to plain text (#371 R1 P2-3 & P2-4)", async () => {
+    await setupBot("sender", "codex");
+    await setupBot("truncbot", "antigravity");
+    const { secret: fbSecret, stateDir: fbDir, configPath: fbConfig } = await setupBot("fallbackbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "truncbot" });
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "fallbackbot" });
+
+    const taskFile = path.join(root, "task-edge.txt");
+    await writeFile(taskFile, "Verify truncation and card fallback outcomes.");
+
+    // P2-3: 200 text replies + 201st authoritative runtime_limit card (with NULL delivery outcome_json).
+    const sentTrunc: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/truncbot",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_trunc_201",
+    });
+    const truncTo = `${sentTrunc.hostId}/${sentTrunc.botId}/${sentTrunc.conversationId}`;
+    for (let i = 1; i <= 200; i++) {
+      await hub!.store.publishBotMessage("truncbot", {
+        conversationId: sentTrunc.conversationId,
+        replyTo: sentTrunc.messageId,
+        blocks: [{ type: "text", text: `Progress line ${i}` }],
+      });
+    }
+    const now = Date.now();
+    await hub!.store.publishBotMessage("truncbot", {
+      conversationId: sentTrunc.conversationId,
+      replyTo: sentTrunc.messageId,
+      blocks: [{
+        type: "card",
+        summary: "已达运行时限",
+        elements: [{ type: "markdown", text: "Stopped at runtime limit on step 201." }],
+        extra: {
+          nativeRun: {
+            version: 1,
+            id: "run_trunc_201",
+            revision: 5,
+            phase: "interrupted",
+            startedAt: now - 60_000,
+            updatedAt: now,
+            endedAt: now,
+            count: 200,
+            completed: 200,
+            failed: 0,
+            truncated: false,
+          },
+          runOutcome: {
+            runId: "run_trunc_201",
+            revision: 5,
+            reason: "runtime_limit",
+            limitMinutes: 1,
+          },
+        },
+      }],
+    });
+    await hub!.store.acknowledgeDelivery("truncbot", sentTrunc.messageId);
+
+    const truncWait: any = await runBotMessagesCommand(root, "wait", {
+      to: truncTo,
+      message: sentTrunc.messageId,
+      "source-bot": "sender",
+      timeout: "0",
+    });
+    expect(truncWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "runtime_limit",
+      limitMinutes: 1,
+      truncated: true,
+    });
+    expect(truncWait.text).toContain("Progress line 1");
+
+    // P2-4a: Run card publication fails -> falls back to plain text replies -> 500ms runtime limit still reports runtime_limit + limitMinutes: 1!
+    const origPublish = hub!.store.publishBotMessage.bind(hub!.store);
+    const publishSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
+      if (botId === "fallbackbot" && input.blocks.some((b) => b.type === "card")) {
+        throw new Error("simulated_card_publish_failure");
+      }
+      return origPublish(botId, input, validate);
+    });
+
+    const fbChildren: FakeAcpChild[] = [];
+    const fbAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: fbDir,
+      configPath: fbConfig,
+      brainDir: path.join(fbDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9200 + fbChildren.length, SESSION_A);
+        fbChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 500,
+      inactivityTimeoutMs: 300,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(fbAdapter);
+
+    const fbGw = await attachGateway({
+      stateDir: fbDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: fbSecret,
+      botId: "fallbackbot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(fbAdapter),
+    });
+    gateways.push(fbGw);
+
+    const sentFb: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/fallbackbot",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_card_fallback_rl",
+    });
+    const fbTo = `${sentFb.hostId}/${sentFb.botId}/${sentFb.conversationId}`;
+    await waitFor(() => fbChildren[0]?.server.prompts.length === 1);
+    const fbServer = fbChildren[0]!.server;
+    let tick = 0;
+    const progressPulse = setInterval(() => {
+      tick += 1;
+      fbServer.text(`Fallback progress ${tick}. `);
+    }, 120);
+    try {
+      const fbWait: any = await runBotMessagesCommand(root, "wait", {
+        to: fbTo,
+        message: sentFb.messageId,
+        "source-bot": "sender",
+        timeout: "5",
+      });
+      expect(fbWait).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      // Confirm history indeed only contains fallback text messages (no run card).
+      const fbMsgs = await hub!.store.listMessages("owner", sentFb.conversationId);
+      const botReplies = fbMsgs.messages.filter((m) => m.authorType === "bot" && m.replyTo === sentFb.messageId);
+      expect(botReplies.length).toBeGreaterThanOrEqual(2);
+      expect(botReplies.every((m) => m.blocks.every((b) => b.type !== "card"))).toBe(true);
+    } finally {
+      clearInterval(progressPulse);
+      publishSpy.mockRestore();
+    }
+
+    // P2-4b: Missing terminal evidence (explicit incomplete delivery outcome) with a fallback placeholder reply MUST NOT infer completed.
+    const sentIncomplete: any = await runBotMessagesCommand(root, "send", {
+      to: truncTo,
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_missing_evidence",
+    });
+    await hub!.store.publishBotMessage("truncbot", {
+      conversationId: sentIncomplete.conversationId,
+      replyTo: sentIncomplete.messageId,
+      blocks: [{ type: "text", text: "任务处理中，可发送 /stop 停止。" }],
+    });
+    await hub!.store.acknowledgeDelivery("truncbot", sentIncomplete.messageId, { outcome: "incomplete" });
+    const incompleteWait: any = await runBotMessagesCommand(root, "wait", {
+      to: truncTo,
+      message: sentIncomplete.messageId,
+      "source-bot": "sender",
+      timeout: "0",
+    });
+    expect(incompleteWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "incomplete",
+    });
+  }, 30_000);
 });

@@ -13,6 +13,7 @@ import { publicThinkingPreview } from "../client-protocol/run-thinking.js";
 import { publicPlanPreview, runPlanActivity } from "../client-protocol/run-plan.js";
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
 import { RUN_CAPABILITY, RUN_SCOPES_CAPABILITY, isRunActive, anyRun, nativeRun, runOutcomeHintSchema, runSummarySchema, scopedJournal, type RunEntry, type ScopedJournal } from "../client-protocol/run.js";
+import { deliveryTurnOutcomeSchema, type DeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 import { routeAlertSchema } from "../hub/route-monitor.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { widgetBlock, type WidgetInput } from "../client-protocol/widget.js";
@@ -37,7 +38,7 @@ import type { AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { groupDiscussionPrompt } from "./group-discussion.js";
 import type { CronExecutor } from "../runtime/cron-scheduler.js";
 
-const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void }>();
+const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void; turnOutcome?: DeliveryTurnOutcome }>();
 const inputSchema = z.object({ widget: z.unknown().optional(), text: z.string().optional(), markdown: z.string().optional(), card: z.unknown().optional(), post: z.unknown().optional(), image: z.unknown().optional(), file: z.unknown().optional(), audio: z.unknown().optional(), video: z.unknown().optional() });
 /** Upload failed before any publish request. Safe to repair with a new call ID. */
 export class GatewayArtifactUploadError extends Error {
@@ -71,6 +72,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     } catch { return undefined; }
   }
   isConversationProcessing(conversationId: string): boolean { return [...this.processingConversations.values()].includes(conversationId); }
+  recordTurnOutcome(outcome: DeliveryTurnOutcome): void {
+    const activeTurn = context.getStore();
+    if (!activeTurn) return;
+    const parsed = deliveryTurnOutcomeSchema.safeParse(outcome);
+    if (parsed.success) activeTurn.turnOutcome = parsed.data;
+  }
+  hasRecordedTurnOutcome(): boolean { return context.getStore()?.turnOutcome !== undefined; }
   private readonly processingAgentBus = new Map<string, string>();
   private readonly admissions = new Map<string, Promise<void>>();
   private readonly receipts: GatewayReceipts;
@@ -112,7 +120,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       const resolvedTicketNotice = typeof ticketNotice === "boolean"
         ? ticketNotice
         : message.authorType === "user" && !!message.botSource && /^tn_/.test(message.clientMsgId ?? "") && /^tk_/.test(message.botSource.requestId);
-      const task = withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit }, async () => {
+      const turnContext = { conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit, turnOutcome: undefined as DeliveryTurnOutcome | undefined };
+      const task = withChannelProfile("gateway", () => context.run(turnContext, async () => {
         try {
           await previous;
           let executed = false;
@@ -142,12 +151,15 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
             }
           }
           for (const listener of this.events.listeners("message")) await (listener as (value: NormalizedMessage) => Promise<void>)(normalized);
-          return null;
+          return turnContext.turnOutcome ? { turnOutcome: turnContext.turnOutcome } : null;
           });
           if (!receipt.ok) {
             await transport.request("delivery.fail", { messageId: message.id, reason: receipt.error === "operation_interrupted" ? "interrupted" : "failed" });
           }
-          await transport.request("ack", { messageId: message.id });
+          const receiptOutcome = receipt.ok && receipt.result && typeof receipt.result === "object" && !Array.isArray(receipt.result)
+            ? deliveryTurnOutcomeSchema.safeParse((receipt.result as { turnOutcome?: unknown }).turnOutcome).data
+            : undefined;
+          await transport.request("ack", { messageId: message.id, ...(receiptOutcome ? { turnOutcome: receiptOutcome } : {}) });
           transport.deliverySettled();
           // The boot sweep deliberately skips pending inputs. A cached success
           // retires that fence without executing the turn, so sweep once more
