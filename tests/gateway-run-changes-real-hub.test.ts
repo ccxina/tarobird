@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { isRunActive, nativeRun } from "../src/client-protocol/run.js";
-import { runChangesSchema, runChangesSummarySchema } from "../src/client-protocol/run-changes.js";
+import { runChangeDetailSchema, runChangesSchema, runChangesSummarySchema } from "../src/client-protocol/run-changes.js";
 import { unifiedPatchFromTexts } from "../src/core/recorded-diff.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
@@ -193,4 +193,65 @@ it("records a dense 90,000-line rewrite as a bounded partial change through a re
   expect(list.partial).toBe(true);
   expect(list.items).toHaveLength(1);
   expect(list.items[0]).toMatchObject({ path: tablePath, partial: true });
+});
+
+it("records a single-line edit at the end of a >4 MiB file accurately and marks >4 MiB full rewrites unavailable", async () => {
+  const worktreeDir = path.join(root, "git-worktree-large");
+  await mkdir(worktreeDir, { recursive: true });
+  const tailPath = path.join(worktreeDir, "large-tail.txt");
+  const fullPath = path.join(worktreeDir, "large-full.txt");
+  const baseLine = "unchanged_row_0123456789_abcdef_01234567\n";
+  const prefix = baseLine.repeat(54_999);
+  const tailOld = prefix + "old_tail_line\n";
+  const tailNew = prefix + "new_tail_line\n";
+  const fullOld = ("0123456789abcdef\n").repeat(140_000);
+  const fullNew = ("fedcba9876543210\n").repeat(140_000);
+
+  gateway = await attachGateway({ stateDir, botId: "alpha", secret, engine: "antigravity", url: hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: {
+    handleAuthorizedMessage: async input => {
+      if (input.text === "tail-edit") {
+        await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_tail", toolInput: { Path: tailPath } });
+        await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_tail", changes: [{ path: tailPath, diff: unifiedPatchFromTexts(tailOld, tailNew)! }] });
+        return { text: "Edited tail." };
+      }
+      await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_full", toolInput: { Path: fullPath } });
+      await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_full", changes: [{ path: fullPath, diff: unifiedPatchFromTexts(fullOld, fullNew)! }] });
+      return { text: "Rewrote large file." };
+    },
+  } });
+
+  const waitDone = async (conversationId: string) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const snap = await hub.store.snapshot("owner", conversationId);
+      for (const message of snap.messages) {
+        if (message.authorType !== "bot") continue;
+        const card = message.blocks.find(b => b.type === "card" && !!nativeRun(b) && !isRunActive(nativeRun(b)!.phase));
+        if (card?.type === "card") return { messageId: message.id, card, run: nativeRun(card)! };
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error("timed_out");
+  };
+
+  // Single-line tail edit in >4 MiB file reports exact +1 -1 at line 55,000, not hundreds of prefix deletions.
+  const chatTail = await hub.store.createConversation("owner", ["alpha"], "Large Tail", "large_tail_conv");
+  await hub.store.sendMessage("owner", { conversationId: chatTail.id, clientMsgId: "m_tail", text: "tail-edit", attachments: [] });
+  const doneTail = await waitDone(chatTail.id);
+  expect(runChangesSummarySchema.parse(doneTail.card.extra?.runChanges)).toMatchObject({ files: 1, edits: 1, additions: 1, deletions: 1, unavailable: 0, partial: false });
+  const listTail = runChangesSchema.parse(await hub.runChanges.read("owner", doneTail.messageId, { conversationId: chatTail.id, botId: "alpha", runId: doneTail.run.id }, new AbortController().signal, async () => {}));
+  expect(listTail.items[0]).toMatchObject({ path: tailPath, additions: 1, deletions: 1, partial: false });
+  const detailTail = runChangeDetailSchema.parse(await hub.runChanges.read("owner", doneTail.messageId, { conversationId: chatTail.id, botId: "alpha", runId: doneTail.run.id, key: listTail.items[0]!.key, revision: listTail.revision }, new AbortController().signal, async () => {}));
+  expect(detailTail.hunks[0]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 55_000, text: "new_tail_line" });
+
+  // Full >4 MiB body rewrite keeps the path and marks counts/content unavailable instead of fabricating deletions.
+  const chatFull = await hub.store.createConversation("owner", ["alpha"], "Large Full", "large_full_conv");
+  await hub.store.sendMessage("owner", { conversationId: chatFull.id, clientMsgId: "m_full", text: "full-rewrite", attachments: [] });
+  const doneFull = await waitDone(chatFull.id);
+  expect(runChangesSummarySchema.parse(doneFull.card.extra?.runChanges)).toMatchObject({ files: 1, edits: 1, additions: null, deletions: null, unavailable: 1, partial: true });
+  const listFull = runChangesSchema.parse(await hub.runChanges.read("owner", doneFull.messageId, { conversationId: chatFull.id, botId: "alpha", runId: doneFull.run.id }, new AbortController().signal, async () => {}));
+  expect(listFull).toMatchObject({ state: "recorded", partial: true, unavailable: 1 });
+  expect(listFull.items[0]).toMatchObject({ path: fullPath, additions: null, deletions: null, partial: true });
+  const detailFull = runChangeDetailSchema.parse(await hub.runChanges.read("owner", doneFull.messageId, { conversationId: chatFull.id, botId: "alpha", runId: doneFull.run.id, key: listFull.items[0]!.key, revision: listFull.revision }, new AbortController().signal, async () => {}));
+  expect(detailFull.reason).toBe("unavailable");
 });

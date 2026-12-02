@@ -18,6 +18,8 @@ function countPatchLines(text: string): { count: number; trailingNewline: boolea
   return { count, trailingNewline: endsNl };
 }
 
+const NO_NEWLINE_MARKER = "\\ No newline at end of file";
+
 type BoundedPatchBuffer = { parts: string[]; chars: number; maxChars: number; truncated: boolean };
 function appendBoundedLine(buf: BoundedPatchBuffer, line: string): boolean {
   const add = (buf.parts.length ? 1 : 0) + line.length;
@@ -30,6 +32,28 @@ function appendBoundedLine(buf: BoundedPatchBuffer, line: string): boolean {
   return true;
 }
 
+/** Emit a diff line atomically with its trailing no-newline marker when required so
+ *  truncation can never drop only the marker while leaving hunk counts fulfilled. */
+function appendBoundedLineWithNoNl(buf: BoundedPatchBuffer, line: string, noNewline: boolean): boolean {
+  const sep1 = buf.parts.length ? 1 : 0;
+  const total = sep1 + line.length + (noNewline ? 1 + NO_NEWLINE_MARKER.length : 0);
+  if (buf.chars + total > buf.maxChars) {
+    buf.truncated = true;
+    return false;
+  }
+  buf.parts.push(line);
+  if (noNewline) buf.parts.push(NO_NEWLINE_MARKER);
+  buf.chars += total;
+  return true;
+}
+
+function finalizeBoundedPatch(buf: BoundedPatchBuffer): string {
+  // If truncation prevented even a single diff line from fitting after the hunk header,
+  // return "" so recordedEdits reports unavailable/partial instead of a content-less header.
+  if (buf.truncated && buf.parts.length <= 1) return "";
+  return buf.parts.join("\n");
+}
+
 function streamRawTextLines(text: string, prefixChar: "+" | "-", buf: BoundedPatchBuffer): boolean {
   if (!text) return true;
   const endsNl = text.charCodeAt(text.length - 1) === 10;
@@ -37,13 +61,13 @@ function streamRawTextLines(text: string, prefixChar: "+" | "-", buf: BoundedPat
   let pos = 0;
   while (pos <= limit) {
     const nl = text.indexOf("\n", pos);
+    const isLast = nl === -1 || nl >= limit;
     const end = nl === -1 || nl > limit ? limit : nl;
     const cr = end > pos && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
-    if (!appendBoundedLine(buf, prefixChar + text.slice(pos, cr))) return false;
-    if (nl === -1 || nl >= limit) break;
+    if (!appendBoundedLineWithNoNl(buf, prefixChar + text.slice(pos, cr), isLast && !endsNl)) return false;
+    if (isLast) break;
     pos = nl + 1;
   }
-  if (!endsNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return false;
   return true;
 }
 
@@ -57,13 +81,13 @@ export function wholeFilePatch(text: string, side: "add" | "delete", maxChars?: 
     const out: string[] = [header];
     const sign = side === "add" ? "+" : "-";
     for (let i = 0; i < lines.length; i++) out.push(sign + lines[i]!);
-    if (text && !trailingNewline) out.push("\\ No newline at end of file");
+    if (text && !trailingNewline) out.push(NO_NEWLINE_MARKER);
     return out.join("\n");
   }
   const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
   if (!appendBoundedLine(buf, header)) return "";
   streamRawTextLines(text, side === "add" ? "+" : "-", buf);
-  return buf.parts.join("\n");
+  return finalizeBoundedPatch(buf);
 }
 
 type DiffEdit = { kind: "delete" | "add"; oldIdx: number; newIdx: number };
@@ -86,6 +110,7 @@ function emitFallbackSingleHunk(
   prefix: number,
   suffix: number,
   maxChars: number,
+  lineOffset: number,
 ): string {
   const oldLen = oldLines.length, newLen = newLines.length;
   const midOldLen = oldLen - prefix - suffix;
@@ -95,57 +120,87 @@ function emitFallbackSingleHunk(
   const trailCount = Math.min(suffix, UNIFIED_CONTEXT);
   const oldCount = leadCount + midOldLen + trailCount;
   const newCount = leadCount + midNewLen + trailCount;
-  const oldStart = oldCount > 0 ? leadStart + 1 : leadStart;
-  const newStart = newCount > 0 ? leadStart + 1 : leadStart;
+  const oldStart = oldCount > 0 ? lineOffset + leadStart + 1 : lineOffset + leadStart;
+  const newStart = newCount > 0 ? lineOffset + leadStart + 1 : lineOffset + leadStart;
   const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
   const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
   if (!appendBoundedLine(buf, header)) return "";
 
   for (let i = leadStart; i < prefix; i++) {
-    if (!appendBoundedLine(buf, " " + oldLines[i]!)) return buf.parts.join("\n");
+    if (!appendBoundedLine(buf, " " + oldLines[i]!)) return finalizeBoundedPatch(buf);
   }
   for (let i = prefix; i < prefix + midOldLen; i++) {
-    if (!appendBoundedLine(buf, "-" + oldLines[i]!)) return buf.parts.join("\n");
-    if (i === oldLen - 1 && !oldTrailingNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return buf.parts.join("\n");
+    if (!appendBoundedLineWithNoNl(buf, "-" + oldLines[i]!, i === oldLen - 1 && !oldTrailingNl)) return finalizeBoundedPatch(buf);
   }
   for (let j = prefix; j < prefix + midNewLen; j++) {
-    if (!appendBoundedLine(buf, "+" + newLines[j]!)) return buf.parts.join("\n");
-    if (j === newLen - 1 && !newTrailingNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return buf.parts.join("\n");
+    if (!appendBoundedLineWithNoNl(buf, "+" + newLines[j]!, j === newLen - 1 && !newTrailingNl)) return finalizeBoundedPatch(buf);
   }
   const oldTrailStart = oldLen - suffix;
   const newTrailStart = newLen - suffix;
   for (let k = 0; k < trailCount; k++) {
     const oi = oldTrailStart + k, ni = newTrailStart + k;
-    if (!appendBoundedLine(buf, " " + oldLines[oi]!)) return buf.parts.join("\n");
-    if (((oi === oldLen - 1 && !oldTrailingNl) || (ni === newLen - 1 && !newTrailingNl)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
-      return buf.parts.join("\n");
-    }
+    const noNl = (oi === oldLen - 1 && !oldTrailingNl) || (ni === newLen - 1 && !newTrailingNl);
+    if (!appendBoundedLineWithNoNl(buf, " " + oldLines[oi]!, noNl)) return finalizeBoundedPatch(buf);
   }
-  return buf.parts.join("\n");
+  return finalizeBoundedPatch(buf);
 }
 
-/** Build a compact, bounded unified patch from complete before/after file texts (e.g. ACP diff receipts). */
-export function unifiedPatchFromTexts(oldText: string | null | undefined, newText: string, maxChars = RECORDED_DIFF_MAX_CHARS): string | undefined {
-  if (oldText == null) {
-    if (newText.includes("\0")) return "Binary files differ";
-    return wholeFilePatch(newText, "add", maxChars);
-  }
-  if (oldText === newText) return undefined;
-  if (oldText.includes("\0") || newText.includes("\0")) return "Binary files differ";
-  if (newText === "") return wholeFilePatch(oldText, "delete", maxChars);
-  if (oldText === "") return wholeFilePatch(newText, "add", maxChars);
+/** Trim unchanged whole-line prefix/suffix on multi-megabyte texts without allocating full line arrays. */
+function narrowLargeDiffWindow(oldText: string, newText: string): { oldWin: string; newWin: string; lineOffset: number } | undefined {
+  const oldCharLen = oldText.length, newCharLen = newText.length;
+  const minCharLen = Math.min(oldCharLen, newCharLen);
+  let p = 0;
+  while (p < minCharLen && oldText.charCodeAt(p) === newText.charCodeAt(p)) p++;
+  const prefixCharEnd = p === 0 ? 0 : oldText.lastIndexOf("\n", p - 1) + 1;
 
-  // Guard multi-megabyte inputs without splitting the entire file into line arrays.
-  if (oldText.length + newText.length > MAX_DIFF_INPUT_CHARS) {
-    const oldMeta = countPatchLines(oldText);
-    const newMeta = countPatchLines(newText);
-    const header = `@@ -${oldMeta.count ? 1 : 0},${oldMeta.count} +${newMeta.count ? 1 : 0},${newMeta.count} @@`;
-    const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
-    if (!appendBoundedLine(buf, header)) return "";
-    if (streamRawTextLines(oldText, "-", buf)) streamRawTextLines(newText, "+", buf);
-    return buf.parts.join("\n");
+  const maxSuffix = Math.min(oldCharLen - prefixCharEnd, newCharLen - prefixCharEnd);
+  let s = 0;
+  while (s < maxSuffix && oldText.charCodeAt(oldCharLen - 1 - s) === newText.charCodeAt(newCharLen - 1 - s)) s++;
+  const rawOldSuffixStart = oldCharLen - s;
+  const rawNewSuffixStart = newCharLen - s;
+  let suffixCharLen = 0;
+  if (s > 0) {
+    const oldAtLineStart = rawOldSuffixStart === prefixCharEnd || oldText.charCodeAt(rawOldSuffixStart - 1) === 10;
+    const newAtLineStart = rawNewSuffixStart === prefixCharEnd || newText.charCodeAt(rawNewSuffixStart - 1) === 10;
+    if (oldAtLineStart && newAtLineStart) {
+      suffixCharLen = s;
+    } else {
+      const nl = oldText.indexOf("\n", rawOldSuffixStart);
+      suffixCharLen = nl === -1 ? 0 : oldCharLen - (nl + 1);
+    }
   }
 
+  const oldMidEnd = oldCharLen - suffixCharLen;
+  const newMidEnd = newCharLen - suffixCharLen;
+  if ((oldMidEnd - prefixCharEnd) + (newMidEnd - prefixCharEnd) > MAX_DIFF_INPUT_CHARS) return undefined;
+
+  let prefixLines = 0;
+  for (let i = 0; i < prefixCharEnd; i++) {
+    if (oldText.charCodeAt(i) === 10) prefixLines++;
+  }
+  let winStart = prefixCharEnd;
+  let leadLines = 0;
+  while (winStart > 0 && leadLines < UNIFIED_CONTEXT) {
+    const prevNl = winStart >= 2 ? oldText.lastIndexOf("\n", winStart - 2) : -1;
+    winStart = prevNl === -1 ? 0 : prevNl + 1;
+    leadLines++;
+  }
+  let pos = oldMidEnd;
+  let trailLines = 0;
+  while (pos < oldCharLen && trailLines < UNIFIED_CONTEXT) {
+    const nl = oldText.indexOf("\n", pos);
+    if (nl === -1) { pos = oldCharLen; trailLines++; break; }
+    pos = nl + 1;
+    trailLines++;
+  }
+  const trailChars = pos - oldMidEnd;
+  const oldWin = oldText.slice(winStart, oldMidEnd + trailChars);
+  const newWin = newText.slice(winStart, newMidEnd + trailChars);
+  if (oldWin.length + newWin.length > MAX_DIFF_INPUT_CHARS) return undefined;
+  return { oldWin, newWin, lineOffset: prefixLines - leadLines };
+}
+
+function unifiedPatchForWindow(oldText: string, newText: string, maxChars: number, lineOffset: number): string | undefined {
   const oldSplit = splitPatchLines(oldText), newSplit = splitPatchLines(newText);
   const oldLines = oldSplit.lines, newLines = newSplit.lines;
   const oldLen = oldLines.length, newLen = newLines.length;
@@ -162,7 +217,7 @@ export function unifiedPatchFromTexts(oldText: string | null | undefined, newTex
   if (midOldLen === 0 && midNewLen === 0) return undefined;
 
   if (midOldLen === 0 || midNewLen === 0) {
-    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars);
+    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars, lineOffset);
   }
 
   const eqMid = (i: number, j: number) => lineEq(prefix + i, prefix + j);
@@ -190,7 +245,7 @@ export function unifiedPatchFromTexts(oldText: string | null | undefined, newTex
   }
 
   if (!solved) {
-    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars);
+    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars, lineOffset);
   }
 
   // O(d) backtracking: skip diagonal snakes in O(1) and record only the <= MYERS_MAX_D edit steps.
@@ -229,15 +284,16 @@ export function unifiedPatchFromTexts(oldText: string | null | undefined, newTex
     const hunkNewEndIdx = editNewEnd(last) + ctxAfter;
     const oldCount = hunkOldEndIdx - hunkOldStartIdx;
     const newCount = hunkNewEndIdx - hunkNewStartIdx;
-    const oldStart = oldCount > 0 ? hunkOldStartIdx + 1 : hunkOldStartIdx;
-    const newStart = newCount > 0 ? hunkNewStartIdx + 1 : hunkNewStartIdx;
+    const oldStart = oldCount > 0 ? lineOffset + hunkOldStartIdx + 1 : lineOffset + hunkOldStartIdx;
+    const newStart = newCount > 0 ? lineOffset + hunkNewStartIdx + 1 : lineOffset + hunkNewStartIdx;
     const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
 
     if (!appendBoundedLine(buf, header)) {
-      // Truncated at a hunk boundary: drop the final line of the previous complete hunk so
-      // parseRecordedPatch still sees an incomplete hunk and marks the patch partial.
+      // Truncated at a hunk boundary: drop any trailing marker and one content line from the
+      // previous complete hunk so parseRecordedPatch reliably marks the patch partial.
+      while (buf.parts.length > 1 && buf.parts[buf.parts.length - 1] === NO_NEWLINE_MARKER) buf.parts.pop();
       if (buf.parts.length > 1) buf.parts.pop();
-      else if (buf.parts.length === 0) return "";
+      else return "";
       break;
     }
 
@@ -246,35 +302,52 @@ export function unifiedPatchFromTexts(oldText: string | null | undefined, newTex
     for (let i = eIdx; i <= eEnd; i++) {
       const e = edits[i]!;
       while (o < e.oldIdx) {
-        if (!appendBoundedLine(buf, " " + oldLines[o]!)) { stopped = true; break; }
-        if (((o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
-          stopped = true; break;
-        }
+        const noNl = (o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline);
+        if (!appendBoundedLineWithNoNl(buf, " " + oldLines[o]!, noNl)) { stopped = true; break; }
         o++; n++;
       }
       if (stopped) break;
       if (e.kind === "delete") {
-        if (!appendBoundedLine(buf, "-" + oldLines[o]!)) { stopped = true; break; }
-        if (o === oldLen - 1 && !oldSplit.trailingNewline && !appendBoundedLine(buf, "\\ No newline at end of file")) { stopped = true; break; }
+        if (!appendBoundedLineWithNoNl(buf, "-" + oldLines[o]!, o === oldLen - 1 && !oldSplit.trailingNewline)) { stopped = true; break; }
         o++;
       } else {
-        if (!appendBoundedLine(buf, "+" + newLines[n]!)) { stopped = true; break; }
-        if (n === newLen - 1 && !newSplit.trailingNewline && !appendBoundedLine(buf, "\\ No newline at end of file")) { stopped = true; break; }
+        if (!appendBoundedLineWithNoNl(buf, "+" + newLines[n]!, n === newLen - 1 && !newSplit.trailingNewline)) { stopped = true; break; }
         n++;
       }
     }
     if (stopped) break;
     while (o < hunkOldEndIdx) {
-      if (!appendBoundedLine(buf, " " + oldLines[o]!)) { stopped = true; break; }
-      if (((o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
-        stopped = true; break;
-      }
+      const noNl = (o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline);
+      if (!appendBoundedLineWithNoNl(buf, " " + oldLines[o]!, noNl)) { stopped = true; break; }
       o++; n++;
     }
     if (stopped) break;
     eIdx = eEnd + 1;
   }
-  return buf.parts.length ? buf.parts.join("\n") : undefined;
+  return buf.parts.length ? finalizeBoundedPatch(buf) : undefined;
+}
+
+/** Build a compact, bounded unified patch from complete before/after file texts (e.g. ACP diff receipts). */
+export function unifiedPatchFromTexts(oldText: string | null | undefined, newText: string, maxChars = RECORDED_DIFF_MAX_CHARS): string | undefined {
+  if (oldText == null) {
+    if (newText.includes("\0")) return "Binary files differ";
+    return wholeFilePatch(newText, "add", maxChars);
+  }
+  if (oldText === newText) return undefined;
+  if (oldText.includes("\0") || newText.includes("\0")) return "Binary files differ";
+  if (newText === "") return wholeFilePatch(oldText, "delete", maxChars);
+  if (oldText === "") return wholeFilePatch(newText, "add", maxChars);
+
+  // Guard multi-megabyte inputs: narrow unchanged prefix/suffix in O(N) without splitting the whole file.
+  // Localized edits inside a large file produce exact unified hunks; true multi-megabyte body rewrites
+  // return "" so recordedEdits preserves the file path and marks content/counts unavailable rather than
+  // mislabeling unchanged prefix lines as deletions.
+  if (oldText.length + newText.length > MAX_DIFF_INPUT_CHARS) {
+    const narrowed = narrowLargeDiffWindow(oldText, newText);
+    if (!narrowed) return "";
+    return unifiedPatchForWindow(narrowed.oldWin, narrowed.newWin, maxChars, narrowed.lineOffset);
+  }
+  return unifiedPatchForWindow(oldText, newText, maxChars, 0);
 }
 export type RecordedPatch = { format: "unified" | "signed" | "raw" | "empty" | "binary"; hunks: WorkspaceDiffHunk[]; additions: number | null; deletions: number | null; partial: boolean; rows: number; bytes: number };
 /** Engine evidence only. Never opens a path, executes Git, or invents coordinates. */

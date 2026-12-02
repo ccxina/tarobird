@@ -134,12 +134,56 @@ describe("recorded patch evidence", () => {
       files: 1, edits: 1, additions: null, deletions: null, unavailable: 1, partial: true,
     });
 
-    // Multi-megabyte (>4 MiB) rewrite bypasses full line splitting and still yields a bounded partial patch.
+    // Multi-megabyte (>4 MiB) localized single-line edits trim unchanged prefix/suffix in O(N)
+    // and report the exact changed hunk without mislabeling unchanged lines as deletions.
+    const largeLine = "unchanged_payload_0123456789_abcdef_0123\n"; // 41 chars -> 55k lines ~= 2.25 MiB each (>4.5 MiB combined)
+    const largePrefix = largeLine.repeat(54_999);
+    const largeLastOld = largePrefix + "tail_before_value\n";
+    const largeLastNew = largePrefix + "tail_after_value\n";
+    expect(largeLastOld.length + largeLastNew.length).toBeGreaterThan(4 * 1024 * 1024);
+    const largeLastPatch = unifiedPatchFromTexts(largeLastOld, largeLastNew)!;
+    const largeLastParsed = parseRecordedPatch(largeLastPatch);
+    expect(largeLastParsed).toMatchObject({ format: "unified", additions: 1, deletions: 1, partial: false });
+    expect(largeLastParsed.hunks).toHaveLength(1);
+    expect(largeLastParsed.hunks[0]!.header).toBe("@@ -54997,4 +54997,4 @@");
+    expect(largeLastParsed.hunks[0]!.lines.find(l => l.kind === "delete")).toMatchObject({ oldLine: 55_000, text: "tail_before_value" });
+    expect(largeLastParsed.hunks[0]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 55_000, text: "tail_after_value" });
+
+    const largeMidBefore = largeLine.repeat(24_999) + "mid_before\n" + largeLine.repeat(30_000);
+    const largeMidAfter = largeLine.repeat(24_999) + "mid_after\n" + largeLine.repeat(30_000);
+    const largeMidParsed = parseRecordedPatch(unifiedPatchFromTexts(largeMidBefore, largeMidAfter)!);
+    expect(largeMidParsed).toMatchObject({ format: "unified", additions: 1, deletions: 1, partial: false });
+    expect(largeMidParsed.hunks[0]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 25_000, text: "mid_after" });
+
+    // Multi-megabyte (>4 MiB) full-body rewrite returns "" so recordedEdits keeps the path
+    // and marks content/counts unavailable instead of fabricating prefix deletions.
     const hugeOld = ("0123456789abcdef\n").repeat(140_000);
     const hugeNew = ("fedcba9876543210\n").repeat(140_000);
-    const hugePatch = unifiedPatchFromTexts(hugeOld, hugeNew)!;
-    expect(hugePatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
-    expect(parseRecordedPatch(hugePatch, 200)).toMatchObject({ format: "unified", partial: true });
+    expect(unifiedPatchFromTexts(hugeOld, hugeNew)).toBe("");
+    expect(summarizeRecordedChanges([edit(1, { changes: [{ path: "/wt/huge-rewrite.txt", diff: "" }] })])).toMatchObject({
+      files: 1, edits: 1, additions: null, deletions: null, unavailable: 1, partial: true,
+    });
+
+    // Exact 32,768-char boundary where ONLY "\ No newline at end of file" would overflow:
+    // never report partial=false with an invented line number; treat line+marker atomically.
+    const singleHeader = "@@ -0,0 +1,1 @@";
+    const exactOverflowLine = "x".repeat(RECORDED_DIFF_MAX_CHARS - singleHeader.length - 2); // header + "\n+" + line === 32,768
+    expect(singleHeader.length + 2 + exactOverflowLine.length).toBe(RECORDED_DIFF_MAX_CHARS);
+    expect(unifiedPatchFromTexts(undefined, exactOverflowLine)).toBe("");
+
+    // When the line plus "\ No newline at end of file" fits at exactly 32,768 chars, it remains complete.
+    const exactFitLine = "x".repeat(RECORDED_DIFF_MAX_CHARS - singleHeader.length - 2 - 1 - "\\ No newline at end of file".length);
+    const exactFitPatch = unifiedPatchFromTexts(undefined, exactFitLine)!;
+    expect(exactFitPatch.length).toBe(RECORDED_DIFF_MAX_CHARS);
+    expect(parseRecordedPatch(exactFitPatch)).toMatchObject({ format: "unified", additions: 1, deletions: 0, partial: false });
+
+    // Two-line file without trailing newline where line 1 fits and line 2 + marker overflows yields partial=true.
+    const twoLineNoNl = "first_line\n" + "y".repeat(RECORDED_DIFF_MAX_CHARS - 30);
+    const twoLinePatch = unifiedPatchFromTexts(undefined, twoLineNoNl)!;
+    expect(twoLinePatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
+    const twoLineParsed = parseRecordedPatch(twoLinePatch);
+    expect(twoLineParsed).toMatchObject({ format: "unified", partial: true });
+    expect(twoLineParsed.hunks.flatMap(h => h.lines).every(l => l.oldLine === null && l.newLine === null)).toBe(true);
   });
   it("flags Antigravity edit tools lacking recorded changes as unavailable", () => {
     const missing = summarizeRecordedChanges([
