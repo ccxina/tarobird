@@ -124,7 +124,7 @@ export class DesktopMigration {
         return { state: 'profile', ...marker, ...(sourceChanged ? { sourceChanged: true } : {}) };
       }
       if (args.committedExportId) return this.#committedImport(args.committedExportId, active);
-      const status = await this.store.inspect();
+      const status = await this.store.inspect({ newestOnly: true });
       if (status.manifest) {
         if (this.fingerprint && this.reader) {
           let binding;

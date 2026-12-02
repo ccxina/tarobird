@@ -130,3 +130,31 @@ test('the newest valid export wins; a missing installation marker fails closed',
   assert.throws(() => new MigrationStore('relative'), /invalid_migration_state_dir/);
   assert.deepEqual(await new MigrationStore(path.join(state, 'empty')).inspect(), { state: 'none', invalid: [] });
 });
+
+test('startup authenticates ranks and fully verifies candidates until the newest intact export', async t => {
+  const state = await lab(t), blob = Buffer.from('unchanged content');
+  const create = createdAt => writeExport(state, { lines: sample(blob), blobs: [blob], createdAt });
+  const older = await create(1);
+  const expected = await create(2);
+  const corruptPayload = await create(3);
+  const corruptManifest = await create(4);
+  await appendFile(path.join(corruptPayload.dir, 'blobs', sha(blob)), 'wrong');
+  await appendFile(path.join(corruptManifest.dir, 'manifest.json'), ' ');
+  await appendFile(path.join(older.dir, 'blobs', sha(blob)), 'wrong');
+
+  const store = new MigrationStore(state), checked = [];
+  const verify = store.verify.bind(store);
+  store.verify = async exportId => { checked.push(exportId); return verify(exportId); };
+  const startup = await store.inspect({ newestOnly: true });
+  assert.equal(startup.state, 'ready');
+  assert.equal(startup.manifest.exportId, expected.exportId);
+  assert.deepEqual(checked, [corruptPayload.exportId, expected.exportId]);
+  assert.deepEqual(new Set(startup.invalid.map(entry => entry.exportId)), new Set([corruptPayload.exportId, corruptManifest.exportId]));
+
+  // Full diagnostic verification still discovers damage in older payloads.
+  const diagnostic = await store.inspect();
+  assert.equal(diagnostic.manifest.exportId, startup.manifest.exportId);
+  assert.ok(diagnostic.invalid.some(entry => entry.exportId === older.exportId));
+  await appendFile(path.join(expected.dir, 'blobs', sha(blob)), 'wrong');
+  assert.equal((await store.inspect({ newestOnly: true })).state, 'invalid');
+});

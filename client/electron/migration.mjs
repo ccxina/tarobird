@@ -125,6 +125,12 @@ export class MigrationStore {
     const directory = await this.#exportDirectory(exportId);
     await realDirectory(path.join(directory, 'parts'), 'migration_export_invalid');
     await realDirectory(path.join(directory, 'blobs'), 'migration_export_invalid');
+    const body = await this.#readSignedManifest(directory, exportId);
+    await this.#verifyPayload(directory, body);
+    return body;
+  }
+
+  async #readSignedManifest(directory, exportId) {
     const marker = await this.#marker();
     const manifest = await readBounded(path.join(directory, 'manifest.json'), LIMITS.manifest);
     const mac = Buffer.from((await readBounded(path.join(directory, 'manifest.mac'), 64)).toString('ascii'), 'hex');
@@ -135,6 +141,10 @@ export class MigrationStore {
     validateManifest(body);
     if (body.exportId !== exportId) fail('migration_manifest_mismatch');
     if (body.installation !== installationBinding(marker)) fail('migration_installation_mismatch');
+    return body;
+  }
+
+  async #verifyPayload(directory, body) {
     const entries = (await readdir(directory)).sort();
     if (entries.join() !== ['blobs', 'manifest.json', 'manifest.mac', 'parts'].join()) fail('migration_export_invalid');
     const parts = (await readdir(path.join(directory, 'parts'))).sort();
@@ -143,7 +153,6 @@ export class MigrationStore {
     if (blobs.join() !== body.blobs.map(blob => blob.sha256).sort().join()) fail('migration_export_invalid');
     for (const part of body.parts) await this.#checked(path.join(directory, 'parts', part.file), part.bytes, part.sha256);
     for (const blob of body.blobs) await this.#checked(path.join(directory, 'blobs', blob.sha256), blob.bytes, blob.sha256);
-    return body;
   }
   async #checked(file, size, sha) {
     const bytes = await readBounded(file, size);
@@ -151,20 +160,42 @@ export class MigrationStore {
     return bytes;
   }
 
-  /** Newest committed export without a receipt, after full verification.
-   * Invalid exports are reported by ID and code, never repaired or deleted. */
-  async inspect() {
+  /** Choose the newest fully verified export. Recovery diagnostics also verify
+   * older payloads. Startup can stop after finding the newest valid one. */
+  async inspect({ newestOnly = false } = {}) {
     let ids = [];
     try {
       await realDirectory(this.#root); await realDirectory(path.join(this.#root, 'exports'));
       ids = (await readdir(path.join(this.#root, 'exports'), { withFileTypes: true })).filter(entry => entry.isDirectory() && EXPORT_ID.test(entry.name)).map(entry => entry.name);
     } catch (error) { if (error.message !== 'migration_export_missing') throw error.message === 'migration_storage_invalid' ? error : new Error('migration_storage_failed'); }
-    const valid = [], invalid = [];
-    for (const id of ids) {
-      try { valid.push(await this.verify(id)); } catch (error) { invalid.push({ exportId: id, error: error.message }); }
+    const invalid = [];
+    const byNewest = (a, b) => b.createdAt - a.createdAt || b.exportId.localeCompare(a.exportId);
+    let latest;
+    if (newestOnly) {
+      const ranked = [];
+      for (const id of ids) {
+        try {
+          const directory = await this.#exportDirectory(id);
+          const { exportId, createdAt } = await this.#readSignedManifest(directory, id);
+          ranked.push({ exportId, createdAt });
+        } catch (error) { invalid.push({ exportId: id, error: error.message }); }
+      }
+      for (const candidate of ranked.sort(byNewest)) {
+        try {
+          const verified = await this.verify(candidate.exportId);
+          if (verified.createdAt !== candidate.createdAt) fail('migration_manifest_mismatch');
+          latest = verified;
+          break;
+        } catch (error) { invalid.push({ exportId: candidate.exportId, error: error.message }); }
+      }
+    } else {
+      for (const id of ids) {
+        try {
+          const verified = await this.verify(id);
+          if (!latest || byNewest(verified, latest) < 0) latest = verified;
+        } catch (error) { invalid.push({ exportId: id, error: error.message }); }
+      }
     }
-    valid.sort((a, b) => b.createdAt - a.createdAt || b.exportId.localeCompare(a.exportId));
-    const latest = valid[0];
     if (!latest) return { state: invalid.length ? 'invalid' : 'none', invalid };
     const receipt = await this.receipt(latest.exportId);
     return { state: receipt ? 'imported' : 'ready', manifest: latest, receipt, invalid };
