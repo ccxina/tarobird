@@ -46,6 +46,46 @@ test.each([false, true])("Core queue bookkeeping never sends action/answer alert
   expect(rows).toHaveLength(1); expect(JSON.parse(rows[0]!.payload_json).kind).toBe("answer");
 });
 
+test.each([1, 32])("fills free slots while a push is still pending (initially holding %d)", async held => {
+  const queued = [];
+  for (let index = 0; index < 34; index++) queued.push(await message(`queued delivery ${index}`));
+  const ids = queued.map(item => item.id);
+  const started: string[] = [];
+  let active = 0, peak = 0;
+  let releaseFirst!: () => void, releaseOthers!: () => void;
+  const slow = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const others = new Promise<void>(resolve => { releaseOthers = resolve; });
+  const worker = new PushWorker(store, async (_sub, payload) => {
+    started.push(payload.messageId);
+    peak = Math.max(peak, ++active);
+    try {
+      if (payload.messageId === ids[0]) await slow;
+      else if (ids.indexOf(payload.messageId) < held) await others;
+      return "sent";
+    } finally { active--; }
+  }, () => false, () => now);
+  const firstTick = worker.tick();
+  let nextTick: Promise<void> | undefined;
+  try {
+    await vi.waitFor(() => expect(started).toHaveLength(32));
+    expect(active).toBe(held);
+    if (held === 32) expect(peak).toBe(32);
+    releaseOthers();
+    await vi.waitFor(async () => expect((await store.db.all("SELECT id FROM push_outbox WHERE status='sent'")).length).toBe(31));
+    nextTick = worker.tick();
+    await vi.waitFor(() => expect(started).toHaveLength(34), { timeout: 500 });
+    expect(started).toEqual(ids);
+    expect(active).toBe(1);
+    expect(peak).toBeLessThanOrEqual(32);
+  } finally {
+    releaseOthers();
+    releaseFirst();
+    await Promise.allSettled([firstTick, nextTick]);
+    await worker.stop();
+  }
+  expect(await store.db.all("SELECT id FROM push_outbox WHERE status='sent'")).toHaveLength(34);
+});
+
 test("streaming waits for completion and names the conversation, reply and files without duplicate alerts", async () => {
   const draft = await store.publishBotMessage("alpha", { conversationId: conversation, status: "streaming", blocks: [{ type: "text", text: "private draft" }] });
   expect(await store.db.all("SELECT id FROM push_outbox")).toHaveLength(0);
