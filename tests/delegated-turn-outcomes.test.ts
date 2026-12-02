@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import AdmZip from "adm-zip";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -862,5 +863,207 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
       replyReceived: true,
       turnOutcome: "incomplete",
     });
+  }, 30_000);
+
+  it("handles terminal card-update failures without hanging wait, preserves scoped background waits, and classifies file-workflow capacity rejection accurately (#371 R2 P2-1 & P2-2)", async () => {
+    await setupBot("sender", "codex");
+    const { secret: staleSecret, stateDir: staleDir, configPath: staleConfig } = await setupBot("stalebot", "antigravity");
+    const { secret: zipSecret, stateDir: zipDir } = await setupBot("zipbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "stalebot" });
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "zipbot" });
+
+    // R2 P2-1: Initial run card succeeds & streams partial progress ("answering"), then ONLY terminal card updates fail.
+    // 500ms runtime limit MUST settle the stale foreground card, emit a readable stop notice, and immediately return runtime_limit in wait --json!
+    const origPublish = hub!.store.publishBotMessage.bind(hub!.store);
+    const publishSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
+      if (botId === "stalebot" && input.blocks.some((b) => {
+        if (b.type !== "card") return false;
+        const run = nativeRun(b);
+        return Boolean(run && !["thinking", "working", "answering"].includes(run.phase));
+      })) {
+        throw new Error("simulated_terminal_card_update_failure");
+      }
+      return origPublish(botId, input, validate);
+    });
+
+    const staleChildren: FakeAcpChild[] = [];
+    const staleAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: staleDir,
+      configPath: staleConfig,
+      brainDir: path.join(staleDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9300 + staleChildren.length, SESSION_A);
+        staleChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 500,
+      inactivityTimeoutMs: 300,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(staleAdapter);
+    const staleGw = await attachGateway({
+      stateDir: staleDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: staleSecret,
+      botId: "stalebot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(staleAdapter),
+    });
+    gateways.push(staleGw);
+
+    const taskFile = path.join(root, "task-stale.txt");
+    await writeFile(taskFile, "Run task whose terminal card patch fails.");
+    const sentStale: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/stalebot",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_stale_card_rl",
+    });
+    const staleTo = `${sentStale.hostId}/${sentStale.botId}/${sentStale.conversationId}`;
+    await waitFor(() => staleChildren[0]?.server.prompts.length === 1);
+    const staleServer = staleChildren[0]!.server;
+    let tick = 0;
+    const pulse = setInterval(() => {
+      tick += 1;
+      staleServer.text(`Live answering progress ${tick}. `);
+    }, 120);
+    try {
+      const staleWait: any = await runBotMessagesCommand(root, "wait", {
+        to: staleTo,
+        message: sentStale.messageId,
+        "source-bot": "sender",
+        timeout: "5",
+      });
+      // Must NOT hang in timeout/pending; must report runtime_limit + limitMinutes: 1.
+      expect(staleWait).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      expect(staleWait.text).toContain("运行上限");
+
+      // Persisted history card is settled out of `answering` into `interrupted` + `runtime_limit`!
+      const staleMsgs = await hub!.store.listMessages("owner", sentStale.conversationId);
+      const staleCards = staleMsgs.messages
+        .filter((m) => m.authorType === "bot" && m.replyTo === sentStale.messageId)
+        .flatMap((m) => m.blocks)
+        .filter((b): b is Extract<typeof b, { type: "card" }> => b.type === "card" && Boolean(nativeRun(b)));
+      expect(staleCards.length).toBeGreaterThanOrEqual(1);
+      for (const card of staleCards) {
+        const run = nativeRun(card)!;
+        expect(run.phase).toBe("interrupted");
+        expect(runOutcomeHint(card, run)).toMatchObject({ reason: "runtime_limit", limitMinutes: 1 });
+      }
+    } finally {
+      clearInterval(pulse);
+      publishSpy.mockRestore();
+    }
+
+    // Positive contrast: even when a foreground turn has a persisted `deliveryOutcome`, a genuinely active
+    // bound background `scopedRun` card STILL keeps `messages wait` pending until it finishes.
+    await setupBot("bgbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "bgbot" });
+    const sentBg: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/bgbot",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_scoped_still_active",
+    });
+    const bgTo = `${sentBg.hostId}/${sentBg.botId}/${sentBg.conversationId}`;
+    const bgNow = Date.now();
+    await hub!.store.publishBotMessage("bgbot", {
+      conversationId: sentBg.conversationId,
+      replyTo: sentBg.messageId,
+      blocks: [{
+        type: "card",
+        summary: "Subagent working",
+        elements: [{ type: "markdown", text: "Background worker running..." }],
+        extra: {
+          scopedRun: {
+            version: 1,
+            id: "run_scoped_1",
+            revision: 1,
+            phase: "working",
+            startedAt: bgNow,
+            updatedAt: bgNow,
+            count: 1,
+            completed: 0,
+            failed: 0,
+            truncated: false,
+          },
+        },
+      }],
+    });
+    await hub!.store.acknowledgeDelivery("bgbot", sentBg.messageId, { outcome: "completed" });
+    const bgWait: any = await runBotMessagesCommand(root, "wait", {
+      to: bgTo,
+      message: sentBg.messageId,
+      "source-bot": "sender",
+      timeout: "0",
+    });
+    expect(bgWait).toMatchObject({
+      status: "timeout",
+      deliveryStatus: "pending",
+      replyReceived: false,
+      turnOutcome: "pending",
+    });
+
+    // R2 P2-2: 4 synthetic ZIPs in the same conversation -> first 3 await /continue (`incomplete`),
+    // 4th rejected at file-task capacity (`failed`) with 0 engine calls, keeping legacy status="completed" and reply text.
+    let zipBridgeCalls = 0;
+    const zipGw = await attachGateway({
+      stateDir: zipDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: zipSecret,
+      botId: "zipbot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        handleAuthorizedMessage: async () => {
+          zipBridgeCalls += 1;
+          return { text: "unexpected engine call" };
+        },
+      },
+    });
+    gateways.push(zipGw);
+
+    const zip = new AdmZip();
+    zip.addFile("notes.txt", Buffer.from("synthetic zip entry"));
+    const zipPath = path.join(root, "batch.zip");
+    await writeFile(zipPath, zip.toBuffer());
+    const zipPrompt = path.join(root, "zip-prompt.txt");
+    await writeFile(zipPrompt, "Inspect archive");
+
+    let zipTo = "Local/zipbot";
+    const zipWaits: any[] = [];
+    for (let i = 1; i <= 4; i++) {
+      const sentZip: any = await runBotMessagesCommand(root, "send", {
+        to: zipTo,
+        "source-bot": "sender",
+        "text-file": zipPrompt,
+        file: [zipPath],
+        "request-id": `req_zip_${i}`,
+      });
+      zipTo = `${sentZip.hostId}/${sentZip.botId}/${sentZip.conversationId}`;
+      const waited: any = await runBotMessagesCommand(root, "wait", {
+        to: zipTo,
+        message: sentZip.messageId,
+        "source-bot": "sender",
+        timeout: "10",
+      });
+      zipWaits.push(waited);
+    }
+    expect(zipBridgeCalls).toBe(0);
+    // First 3 unpacked & awaiting /continue -> incomplete (not completed engine task).
+    for (let i = 0; i < 3; i++) {
+      expect(zipWaits[i]).toMatchObject({ status: "completed", replyReceived: true, turnOutcome: "incomplete" });
+    }
+    // 4th rejected at capacity -> failed (NEVER completed), preserving legacy status="completed" and reply text.
+    expect(zipWaits[3]).toMatchObject({ status: "completed", replyReceived: true, turnOutcome: "failed" });
+    expect(zipWaits[3].text).toContain("Too many active file tasks");
   }, 30_000);
 });

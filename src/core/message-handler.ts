@@ -2071,18 +2071,25 @@ async function runNormalizedCoreMessage(
           }
           await appendCoreTimelineEvent(input.stateDir, normalized, {
             type: "turn.completed",
-            outcome: "success",
+            outcome: workflowResult.status === "rejected" ? "denied" : "success",
             metadata: {
               responseChars: workflowResult.text.length,
               attachments: normalized.attachments.length,
               workflowRecordId: workflowResult.workflowRecordId,
               archiveCard: true,
+              ...(workflowResult.status ? { workflowStatus: workflowResult.status } : {}),
             },
           });
-          input.channel.recordTurnOutcome?.({ outcome: "completed" });
+          input.channel.recordTurnOutcome?.({
+            outcome: workflowResult.status === "rejected"
+              ? "failed"
+              : workflowResult.status === "completed"
+                ? "completed"
+                : "incomplete",
+          });
           return true;
         }
-        // Non-archive reply (e.g. "too many active file tasks"): plain markdown.
+        // Non-archive reply (e.g. capacity rejection or /continue validation): plain markdown.
         const deliveryText = workflowResult.workflowRecordId
           ? boundCoreArchiveSummary(workflowResult.text)
           : workflowResult.text;
@@ -2092,14 +2099,21 @@ async function runNormalizedCoreMessage(
         });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
-          outcome: "success",
+          outcome: workflowResult.status === "rejected" ? "denied" : "success",
           metadata: {
             responseChars: deliveryText.length,
             attachments: normalized.attachments.length,
             workflowRecordId: workflowResult.workflowRecordId,
+            ...(workflowResult.status ? { workflowStatus: workflowResult.status } : {}),
           },
         });
-        input.channel.recordTurnOutcome?.({ outcome: "completed" });
+        input.channel.recordTurnOutcome?.({
+          outcome: workflowResult.status === "rejected"
+            ? "failed"
+            : workflowResult.status === "completed"
+              ? "completed"
+              : "incomplete",
+        });
         return true;
       }
       if (workflowResult?.kind === "direct") {
@@ -3682,7 +3696,8 @@ export async function createCoreRunCardController(input: {
     // Re-send the finished card (managed first, plain inline as a backstop) so the
     // answer stays a card instead of spilling to plain text. (Skip when the answer is
     // too big for a card — that genuinely needs the out-of-band text/doc path.)
-    if (answerFitsCard && text) {
+    const isTerminalStopOrError = ["runtime_limit", "idle_timeout", "interrupted", "error", "partial"].includes(state.status);
+    if (answerFitsCard && (text || isTerminalStopOrError)) {
       // The stale in-place card (sent.messageId) can't be updated — that's exactly why
       // we're re-sending — so best-effort RECALL it once the fresh card lands, otherwise it
       // stays frozen in "running" next to the answer card. Recall is a different API from
@@ -3718,9 +3733,12 @@ export async function createCoreRunCardController(input: {
     // Both the full and compact cards can be rejected when a single element
     // (e.g. a long CJK answer) exceeds Feishu's limit. Fall back to a guaranteed-
     // tiny terminal card so the card never freezes in "running"; the caller then
-    // delivers the answer as text.
-    await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
-    return { shown: false, reason: answerFitsCard ? "update-failed" : "too-big" };
+    // delivers the answer or stop explanation as text.
+    const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
+    return {
+      shown: !text && isTerminalStopOrError && minimalLanded,
+      reason: answerFitsCard ? (minimalLanded && !text && isTerminalStopOrError ? "fit" : "update-failed") : "too-big",
+    };
   };
   const stopping = () => {
     if (state.nativeRun && !state.nativeRun.endedAt && ["running", "delivering"].includes(state.status)) {
@@ -3856,7 +3874,12 @@ export async function createCoreRunCardController(input: {
         footer: null,
       };
       cancelScheduledUpdate();
-      await enqueuePatch(() => finalize());
+      const result = await enqueuePatch(() => finalize());
+      if (!result.shown && text) {
+        await sendCoreMarkdown(input.channel, input.chatId, text, {
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+        }).catch(() => undefined);
+      }
       return failureStatus;
     },
     setGoalObjective: (objective) => {
@@ -3866,9 +3889,9 @@ export async function createCoreRunCardController(input: {
       state = { ...state, status: "interrupted", footer: null, ...(text ? { resultText: text } : {}) };
       cancelScheduledUpdate();
       const result = await enqueuePatch(() => finalize(text));
-      if (text && !result.shown) await sendCoreMarkdown(input.channel, input.chatId, text, {
+      if (!result.shown) await sendCoreMarkdown(input.channel, input.chatId, text || hostT(input.locale, "已停止。"), {
         ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-      });
+      }).catch(() => undefined);
     },
     discard: async (reason) => {
       state = {
@@ -3886,12 +3909,39 @@ export async function createCoreRunCardController(input: {
     idleTimeout: async (minutes) => {
       state = { ...state, status: "idle_timeout", idleTimeoutMinutes: minutes, footer: null };
       cancelScheduledUpdate();
-      await enqueuePatch(() => finalize());
+      const result = await enqueuePatch(() => finalize());
+      if (!result.shown) {
+        const notice = hostT(
+          input.locale,
+          "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。",
+          minutes,
+        );
+        await sendCoreMarkdown(input.channel, input.chatId, notice, {
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+        }).catch(() => undefined);
+      }
     },
     runtimeLimit: async (minutes) => {
       state = { ...state, status: "runtime_limit", runtimeLimitMinutes: minutes, footer: null };
       cancelScheduledUpdate();
-      await enqueuePatch(() => finalize());
+      const result = await enqueuePatch(() => finalize());
+      if (!result.shown) {
+        const hasPartial = state.blocks.some((block) => block.kind === "text" && block.content.trim().length > 0);
+        const notice = hasPartial
+          ? hostT(
+              input.locale,
+              "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。",
+              minutes,
+            )
+          : hostT(
+              input.locale,
+              "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。",
+              minutes,
+            );
+        await sendCoreMarkdown(input.channel, input.chatId, notice, {
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+        }).catch(() => undefined);
+      }
     },
   };
 }

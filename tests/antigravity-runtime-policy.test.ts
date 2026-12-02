@@ -436,6 +436,23 @@ describe("Antigravity ACP default runtime policy (#371)", () => {
     expect(dupErr?.message).toMatch(/Antigravity ACP turn became inactive after 1 minutes/);
     await waitUntil(() => kills.includes(913));
     expect(toolResults).toEqual(["call_done_1", "call_done_2"]);
+
+    // Case 3 (P3): Deduplication retains only bounded toolCallIds (Set<string>), never multi-KiB tool output bodies.
+    const memTurn = adapter.sendUserMessage("tarobot-dedup-id-only", { text: "large outputs", files: [] });
+    await waitUntil(() => children.length === 3 && children[2]!.server.prompts.length === 1);
+    const memServer = children[2]!.server;
+    const bigPayload = "X".repeat(256 * 1024);
+    for (let i = 1; i <= 8; i++) {
+      memServer.sendUpdate({ sessionUpdate: "tool_call", toolCallId: `call_big_${i}`, name: "run_command", kind: "execute", title: `big ${i}`, status: "in_progress" });
+      memServer.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: `call_big_${i}`, status: "completed", rawOutput: { output: bigPayload } });
+    }
+    memServer.text("Large outputs done.");
+    memServer.respondPrompt("end_turn");
+    await expect(memTurn).resolves.toMatchObject({ sessionId: SESSION_1, text: "Large outputs done." });
+    const internalWorkers = (adapter as unknown as { workers: Map<string, { finishedTools: Set<string> }> }).workers;
+    const activeWorker = [...internalWorkers.values()].find((w) => w.finishedTools.size === 8);
+    expect(activeWorker?.finishedTools).toBeInstanceOf(Set);
+    expect([...(activeWorker?.finishedTools ?? [])].reduce((sum, id) => sum + id.length, 0)).toBeLessThan(256);
   });
 
   it("separates current-turn delegated/background work and approval waits from prior-turn leftover background tasks, and re-arms inactivity when waits end", async () => {

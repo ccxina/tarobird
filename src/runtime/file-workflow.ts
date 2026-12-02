@@ -43,6 +43,9 @@ export interface ArchiveSummaryData {
 export interface FileWorkflowReplyResult {
   kind: "reply";
   text: string;
+  /** Structured outcome of preprocessing so callers never conflate capacity/validation
+   * rejections or awaiting-continue archive summaries with a completed engine task. */
+  status?: "awaiting_continue" | "rejected" | "completed";
   workflowRecordId?: string;
   failureHint?: string;
   /** Present only for an archive-summary reply (the .zip upload path). */
@@ -367,6 +370,7 @@ export async function prepareAttachmentWorkflow(input: {
       await rm(path.join(uploadsDir, uploadId), { recursive: true, force: true });
       return {
         kind: "reply",
+        status: "rejected",
         text: "Too many active file tasks for this chat. Wait for current tasks to finish or use /reset.",
       };
     }
@@ -379,6 +383,7 @@ export async function prepareAttachmentWorkflow(input: {
       });
       return {
         kind: "reply",
+        status: "awaiting_continue",
         text: summary,
         workflowRecordId: uploadId,
         archive: data,
@@ -445,6 +450,7 @@ export async function prepareAttachmentWorkflow(input: {
     await rm(path.join(uploadsDir, uploadId), { recursive: true, force: true });
     return {
       kind: "reply",
+      status: "rejected",
       text: "Too many active file tasks for this chat. Wait for current tasks to finish or use /reset.",
     };
   }
@@ -476,6 +482,7 @@ export async function prepareArchiveContinueWorkflow(input: {
   if (malformedTarget) {
     return {
       kind: "reply",
+      status: "rejected",
       text: hostT(locale, "继续分析命令格式不正确。请使用 /continue、点击“继续分析”，或回复压缩包摘要并输入“继续分析”。"),
     };
   }
@@ -499,6 +506,7 @@ export async function prepareArchiveContinueWorkflow(input: {
       if (targetedRecord?.status === "processing") {
         return {
           kind: "reply",
+          status: "rejected",
           text: hostT(locale, "这个压缩包正在当前聊天中继续分析。"),
         };
       }
@@ -506,6 +514,7 @@ export async function prepareArchiveContinueWorkflow(input: {
       if (targetedRecord?.status === "completed") {
         return {
           kind: "reply",
+          status: "completed",
           text: hostT(locale, "这个压缩包已经在当前聊天中完成继续分析。"),
         };
       }
@@ -523,6 +532,7 @@ export async function prepareArchiveContinueWorkflow(input: {
 
     return {
       kind: "reply",
+      status: "rejected",
       text: explicitTarget
         ? hostT(locale, "这个压缩包已不在当前聊天中等待继续分析。")
         : hostT(locale, "当前聊天中没有等待继续分析的压缩包。"),

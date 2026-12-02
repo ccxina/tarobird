@@ -221,11 +221,11 @@ describe("Host message catalogs and core Japanese support", () => {
     const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tarobird-i18n-archive-"));
     try {
       const enDefault = await prepareArchiveContinueWorkflow({ stateDir, chatId: 1, text: "/continue" });
-      expect(enDefault).toEqual({ kind: "reply", text: "There is no archive waiting for continued analysis in this chat." });
+      expect(enDefault).toEqual({ kind: "reply", status: "rejected", text: "There is no archive waiting for continued analysis in this chat." });
       const zhReply = await prepareArchiveContinueWorkflow({ stateDir, chatId: 1, text: "/continue", locale: "zh" });
-      expect(zhReply).toEqual({ kind: "reply", text: "当前聊天中没有等待继续分析的压缩包。" });
+      expect(zhReply).toEqual({ kind: "reply", status: "rejected", text: "当前聊天中没有等待继续分析的压缩包。" });
       const jaReply = await prepareArchiveContinueWorkflow({ stateDir, chatId: 1, text: "/continue", locale: "ja-JP" });
-      expect(jaReply).toEqual({ kind: "reply", text: "現在のチャットに解析再開待ちのアーカイブはありません。" });
+      expect(jaReply).toEqual({ kind: "reply", status: "rejected", text: "現在のチャットに解析再開待ちのアーカイブはありません。" });
     } finally {
       await fs.promises.rm(stateDir, { recursive: true, force: true });
     }

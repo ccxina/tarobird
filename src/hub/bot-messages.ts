@@ -625,12 +625,16 @@ export class BotMessages {
     // An accepted delivery only ends the foreground turn. Bound background
     // work keeps replying to the same input; its process cards always carry
     // a complete envelope, so their run phase decides whether more may come.
-    const { active } = (await this.store.db.get<{ active: number }>(`SELECT COUNT(*) AS active FROM messages m WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted'
-      AND (m.status IN ('pending','streaming') OR EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card'
-        AND (json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams}) OR json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))))`,
-    [inputId, botId, conversationId, ...activeRunPhases, ...activeRunPhases]))!;
+    const { activeForeground, activeScoped } = (await this.store.db.get<{ activeForeground: number | null; activeScoped: number | null }>(`SELECT
+      SUM(CASE WHEN (m.status IN ('pending','streaming') OR EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams})))
+        AND NOT EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.scopedRun') IS NOT NULL)
+        THEN 1 ELSE 0 END) AS activeForeground,
+      SUM(CASE WHEN EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))
+        THEN 1 ELSE 0 END) AS activeScoped
+      FROM messages m WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted'`,
+    [...activeRunPhases, ...activeRunPhases, inputId, botId, conversationId]))!;
     // Read authoritative terminal evidence independently of the 200-message preview cap:
-    // 1) delivery-bound structured outcome persisted on ack (survives card publish fallback & truncation),
+    // 1) delivery-bound structured outcome persisted on ack (survives card publish/update failure & truncation),
     // 2) unbounded error-status count and run-card blocks across all replies to this input.
     const deliveryMeta = await this.store.db.get<{ outcome_json: string | null }>(
       "SELECT outcome_json FROM deliveries WHERE message_id=? AND bot_id=?",
@@ -654,6 +658,12 @@ export class BotMessages {
         ORDER BY created_at,id`,
       [conversationId, botId, inputId],
     );
+    // Once the foreground turn persisted an authoritative deliveryOutcome, stale foreground cards
+    // whose terminal update failed must never trap `messages wait` in pending; keep waiting only
+    // for genuinely active bound background (`scopedRun`) tasks.
+    const foregroundActive = activeForeground ?? 0;
+    const scopedActive = activeScoped ?? 0;
+    const active = deliveryOutcome ? scopedActive : (foregroundActive + scopedActive);
     const replying = deliveryStatus === "accepted" && active > 0;
     const status = replying ? "pending" : deliveryStatus === "accepted" ? errorCount > 0 ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending";
     const parsed = messages.slice(0, 200).map(m => ({ status: m.status, blocks: JSON.parse(m.blocks_json) as Block[] }));

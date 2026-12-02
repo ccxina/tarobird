@@ -274,8 +274,8 @@ type Worker = {
   wake: Wake | null;
   promptSeq: number;
   tools: Map<string, ToolState>;
-  /** Bounded terminal tool records (id -> final state) so duplicate/late notifications cannot re-emit results or extend inactivity. */
-  finishedTools: Map<string, { status: string; output?: string; diff?: string }>;
+  /** Bounded set of finished toolCallIds so duplicate/late notifications cannot re-emit results or extend inactivity without retaining tool output bodies. */
+  finishedTools: Set<string>;
   lastTaskMarkdown?: string;
   pendingPermissions: number;
   contextUsage?: { used: number; size: number };
@@ -1213,7 +1213,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     worker = {
       child, connection, sessionId: null, workspacePath: workspace, launchKey, configOptions: [], planModeRequested: false, announceSession: false, turn: null, reserved: false,
       commandCloseWaiters: new Set(), wake: null, promptSeq: 0,
-      tools: new Map(), finishedTools: new Map(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
+      tools: new Map(), finishedTools: new Set(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
     };
     this.workers.set(requestedId, worker);
     const decoder = new TextDecoder();
@@ -1928,19 +1928,14 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       worker.lastActivityAt = Date.now();
       this.trackWake(worker, kind, update);
     }
-    // A finished call is no longer active: retain a bounded terminal record so duplicate/late
-    // updates for the same toolCallId cannot recreate it, re-emit tool_result, or extend inactivity.
+    // A finished call is no longer active: retain only its bounded toolCallId so duplicate/late
+    // updates cannot recreate it, re-emit tool_result, or extend inactivity without retaining output payloads.
     if ((kind === "tool_call" || kind === "tool_call_update") && (update.status === "completed" || update.status === "failed") && typeof update.toolCallId === "string") {
-      const doneTool = worker.tools.get(update.toolCallId);
-      if (doneTool) {
+      if (worker.tools.has(update.toolCallId)) {
         worker.finishedTools.delete(update.toolCallId);
-        worker.finishedTools.set(update.toolCallId, {
-          status: doneTool.status,
-          ...(doneTool.lastOutput !== undefined ? { output: doneTool.lastOutput } : {}),
-          ...(doneTool.lastDiffNewText !== undefined ? { diff: doneTool.lastDiffNewText } : {}),
-        });
+        worker.finishedTools.add(update.toolCallId);
         while (worker.finishedTools.size > MAX_FINISHED_TOOLS_PER_WORKER) {
-          const oldest = worker.finishedTools.keys().next().value;
+          const oldest = worker.finishedTools.values().next().value;
           if (oldest === undefined) break;
           worker.finishedTools.delete(oldest);
         }

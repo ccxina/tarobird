@@ -1404,10 +1404,81 @@ export class HubStore {
   pendingForBot(botId: string): Promise<Message[]> { return this.db.serial(async () => (await this.db.all<MessageRow>("SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' ORDER BY m.created_at,m.rowid", [botId])).map((r) => this.decodeMessage(r))); }
   async acknowledgeDelivery(botId: string, id: string, outcome?: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Promise<void> {
     const encoded = outcome ? JSON.stringify(outcome) : null;
-    await this.db.serial(() => this.db.run(
-      "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
-      [encoded, id, botId],
-    ));
+    const events = await this.db.transaction(async () => {
+      const delivery = await this.db.get<{ status: string; conversation_id: string }>(
+        "SELECT d.status, m.conversation_id FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.message_id=? AND d.bot_id=?",
+        [id, botId],
+      );
+      if (!delivery || delivery.status !== "pending") return [] as HubEvent[];
+      await this.db.run(
+        "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
+        [encoded, id, botId],
+      );
+      if (!outcome) return [] as HubEvent[];
+      // Settle any stale foreground run card whose terminal patch failed so conversation
+      // history does not stay frozen in an active phase (`answering`/`working`). Bound
+      // background (`scopedRun`) cards remain untouched while live subagents still run.
+      const rows = await this.db.all<MessageRow>(
+        "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted'",
+        [delivery.conversation_id, id, botId],
+      );
+      const settled: HubEvent[] = [];
+      for (const row of rows) {
+        const old = this.decodeMessage(row);
+        const hasStaleForeground = old.blocks.some((b) => {
+          if (b.type !== "card" || b.extra?.scopedRun !== undefined) return false;
+          const run = nativeRun(b);
+          return Boolean(run && isRunActive(run.phase));
+        });
+        if (!hasStaleForeground) continue;
+        const updated = this.settledForegroundRunMessage(old, outcome);
+        await this.saveMessage(updated);
+        settled.push(await this.append(updated.conversationId, "message.updated", updated));
+      }
+      return settled;
+    });
+    for (const event of events) this.emit(event);
+  }
+  private settledForegroundRunMessage(old: Message, outcome: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Message {
+    const now = Date.now();
+    const phase = outcome.outcome === "completed"
+      ? "done"
+      : outcome.outcome === "cancelled"
+        ? "stopped"
+        : outcome.outcome === "failed"
+          ? "error"
+          : "interrupted";
+    const summary = outcome.outcome === "runtime_limit"
+      ? "已达运行时限"
+      : outcome.outcome === "inactivity_timeout"
+        ? "无响应已自动停止"
+        : outcome.outcome === "cancelled"
+          ? "已停止"
+          : outcome.outcome === "failed"
+            ? "执行失败"
+            : outcome.outcome === "completed"
+              ? "已完成"
+              : "处理已中断";
+    const blocks = old.blocks.map((block): Block => {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) return block;
+      const run = nativeRun(block);
+      if (!run || !isRunActive(run.phase)) return block;
+      const nextRevision = run.revision + 1;
+      const nextRun = { ...JSON.parse(JSON.stringify(run)), phase, revision: nextRevision, updatedAt: now, endedAt: now };
+      const runOutcome = outcome.outcome === "runtime_limit" || outcome.outcome === "inactivity_timeout" || outcome.outcome === "cancelled"
+        ? {
+            runId: run.id,
+            revision: nextRevision,
+            reason: outcome.outcome,
+            ...(outcome.limitMinutes !== undefined ? { limitMinutes: outcome.limitMinutes } : {}),
+          }
+        : undefined;
+      const extra: Record<string, Json> = { ...(block.extra ?? {}), nativeRun: nextRun };
+      if (runOutcome) extra.runOutcome = runOutcome;
+      else delete extra.runOutcome;
+      return { ...block, summary, extra };
+    });
+    return { ...old, version: old.version + 1, status: "complete", blocks };
   }
   /** Close one failed input atomically. A disconnected socket alone is not a
    * failed turn: only its owning instance's durable receipt takes this path. */

@@ -293,6 +293,7 @@ describe("shared archive workflow rules", () => {
 
       expect(result).toEqual({
         kind: "reply",
+        status: "rejected",
         text: "Too many active file tasks for this chat. Wait for current tasks to finish or use /reset.",
       });
       const records = await readWorkflowRecords(root);
@@ -378,6 +379,7 @@ describe("shared archive workflow rules", () => {
         replyContext: { messageId: 41, text: "archive summary one" },
       })).resolves.toEqual({
         kind: "reply",
+        status: "completed",
         text: "That archive has already completed continued analysis in this chat.",
       });
       // Core's Continue Analysis card action targets by upload id instead.
@@ -387,6 +389,7 @@ describe("shared archive workflow rules", () => {
         text: "/continue --upload a0000000-0000-0000-0000-000000000001",
       })).resolves.toEqual({
         kind: "reply",
+        status: "completed",
         text: "That archive has already completed continued analysis in this chat.",
       });
       // The other waiting archive was not claimed by the targeted requests.
@@ -420,6 +423,7 @@ describe("shared archive workflow rules", () => {
         text: "/continue --upload a0000000-0000-0000-0000-000000000001",
       })).resolves.toEqual({
         kind: "reply",
+        status: "rejected",
         text: "That archive is already being processed in this chat.",
       });
     } finally {
@@ -457,6 +461,7 @@ describe("shared archive workflow rules", () => {
       // a bare continue does not broaden to the failed archive.
       await expect(prepareArchiveContinueWorkflow({ stateDir: root, chatId: 123, text: "/continue" })).resolves.toEqual({
         kind: "reply",
+        status: "rejected",
         text: "There is no archive waiting for continued analysis in this chat.",
       });
       const retry = await prepareArchiveContinueWorkflow({
@@ -490,6 +495,7 @@ describe("shared archive workflow rules", () => {
     try {
       await expect(prepareArchiveContinueWorkflow({ stateDir: root, chatId: 123, text: "/continue --upload" })).resolves.toEqual({
         kind: "reply",
+        status: "rejected",
         text: 'Malformed continue command. Use /continue, the Continue Analysis button, or reply "继续分析" to the archive summary.',
       });
       expect(await readWorkflowRecords(root)).toEqual([
