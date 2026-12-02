@@ -2539,7 +2539,8 @@ export class HubServer {
       if (route === "/api/network" && req.method === "GET") {
         await requireOwner();
         const includeCapabilities = url.searchParams.get("capabilities") === "1";
-        await reply(200, await this.network.view(validateInQueue, { includeCapabilities })); return;
+        const includeHostProfile = url.searchParams.get("profile") === "1";
+        await reply(200, await this.network.view(validateInQueue, { includeCapabilities, includeHostProfile })); return;
       }
       if (route === HOST_LAN_SELECTION_PATH && req.method === "POST") {
         await requireOwner();

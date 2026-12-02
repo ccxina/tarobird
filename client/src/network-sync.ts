@@ -88,7 +88,7 @@ export class NetworkSync {
       const connection = entry.connection;
       if (!connection || !this.current(connection) || connection.state.status !== "online" || !connection.state.networkAvailable || connection.state.user?.role !== "owner") return;
       let view = connection.state.network;
-      try { view = await connection.refreshNetwork(); } catch { /* Retain the last verified directory to repair a restored peer. */ }
+      try { view = await connection.refreshNetwork({ combineHostProfile: true }); } catch { /* Retain the last verified directory to repair a restored peer. */ }
       if (!this.current(connection)) return;
       if (!view && connection.networkKnown) view = {host:connection.networkKnown.manifest.hosts.find(h => h.publicKey === entry.host.publicKey)!,membership:connection.networkKnown,sync:"waiting",lastSyncedAt:0};
       if (!view || connection.state.networkChange) return;

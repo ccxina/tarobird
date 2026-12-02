@@ -84,7 +84,7 @@ import { RUN_SCOPES_CAPABILITY, RUN_TAIL_CAPABILITY } from "../../src/client-pro
 import { desktopNotice, desktopNotificationLocale } from "./message-notification.js";
 import { desktopNotification, type NotificationState } from "./notifications.js";
 import { isNativeAppActive, NATIVE_ACTIVE_EVENT, nativePlatform, verifyEd25519 } from "./native.js";
-import { PRIVATE_NETWORK_CAPABILITY, PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, networkCommandSchema, networkCommandResultSchema, networkViewSchema, type NetworkCommandInput, type NetworkView, type SignedNetworkManifest, type SignedNetworkProposal } from "../../src/client-protocol/private-network.js";
+import { PRIVATE_NETWORK_CAPABILITY, PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, networkCommandSchema, networkCommandResultSchema, networkViewSchema, networkViewWithHostProfileSchema, type NetworkCommandInput, type NetworkView, type SignedNetworkManifest, type SignedNetworkProposal } from "../../src/client-protocol/private-network.js";
 import { hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
 import { verifyNetworkMembership } from "./network-identity.js";
 import { z } from "zod";
@@ -1614,26 +1614,47 @@ export class HubConnection {
     const wireRoute = dispatchWireRoute(route, this.state.crossHostDispatchAvailable);
     const value = await this.httpRequest<T>(wireRoute, init);
     if (route === "/api/host-profile" && ["GET", "PATCH"].includes(init.method?.toUpperCase() ?? "GET")) {
-      const profile = hostProfileSchema.parse(value);
-      // An older in-flight refresh must not undo a confirmed rename. Publish
-      // the receipt even when the independent network-directory read fails.
-      if (!this.closed && epoch === this.httpEpoch && generation === this.generation
-        && (!this.state.hostProfile || profile.revision > this.state.hostProfile.revision)) this.update({ hostProfile: profile });
+      this.acceptHostProfile(hostProfileSchema.parse(value), epoch, generation);
     }
     return value;
   }
-  /** Network metadata is optional: an old Hub or a failed directory must not
-   * block chat. Every completion stays bound to the original authenticated epoch. */
-  async refreshNetwork(): Promise<NetworkView | undefined> {
+  private acceptHostProfile(profile: HostProfileState, epoch: AbortController, generation: number): void {
+    // An older in-flight refresh cannot undo a confirmed rename.
+    if (!this.closed && this.httpEpoch === epoch && this.generation === generation
+      && (!this.state.hostProfile || profile.revision > this.state.hostProfile.revision)) this.update({ hostProfile: profile });
+  }
+  /** Network metadata is optional; bind each completion to the original authenticated epoch. */
+  async refreshNetwork(options: { combineHostProfile?: boolean } = {}): Promise<NetworkView | undefined> {
     if (!this.state.networkAvailable || this.state.status !== "online" || this.state.user?.role !== "owner") return;
     const epoch = this.httpEpoch, generation = this.generation, networkRevision = this.networkRevision;
     const networkRoute = this.state.networkRecoveryAvailable ? "/api/network?capabilities=1" : "/api/network";
-    const [view] = await Promise.all([
-      this.httpRequest<NetworkView>(networkRoute).then(value => { if (value.membership) verifyNetworkMembership(value.membership, this.identity.hubPublicKey); return networkViewSchema.parse(value); }),
-      this.http("/api/host-profile"),
-    ]);
+    const readProfile = () => this.http("/api/host-profile");
+    const validateDirectory = <T extends NetworkView>(view: T): T => {
+      if (view.host.publicKey !== this.identity.hubPublicKey) throw new Error("network_host_mismatch");
+      if (view.membership) verifyNetworkMembership(view.membership, this.identity.hubPublicKey);
+      return view;
+    };
+    let view: NetworkView;
+    if (options.combineHostProfile) {
+      const route = networkRoute + (networkRoute.includes("?") ? "&profile=1" : "?profile=1");
+      const combined = await this.httpRequest<unknown>(route)
+        .then(value => networkViewWithHostProfileSchema.parse(value))
+        .then(validateDirectory).catch(error => {
+          if (!this.closed && this.httpEpoch === epoch && this.generation === generation) void readProfile().catch(() => undefined);
+          throw error;
+        });
+      // Older Hubs safely ignore the opt-in query and still need a separate read.
+      const { hostProfile, ...directory } = combined;
+      if (hostProfile) this.acceptHostProfile(hostProfile, epoch, generation);
+      else if (!this.closed && this.httpEpoch === epoch && this.generation === generation) await readProfile();
+      view = directory;
+    } else {
+      [view] = await Promise.all([
+        this.httpRequest<unknown>(networkRoute).then(value => validateDirectory(networkViewSchema.parse(value))),
+        readProfile(),
+      ]);
+    }
     if (this.closed || epoch !== this.httpEpoch || generation !== this.generation || networkRevision !== this.networkRevision) return;
-    if (view.host.publicKey !== this.identity.hubPublicKey) throw new Error("network_host_mismatch");
     this.networkRemote = view.membership;
     if (this.networkPin && (!view.membership || view.membership.manifest.id !== this.networkPin.id || view.membership.manifest.authorityKey !== this.networkPin.authorityKey)) {
       this.update({networkChange:view}); throw new Error("network_membership_changed");

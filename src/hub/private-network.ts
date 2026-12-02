@@ -5,7 +5,7 @@ import {
   networkCanonical, networkCommandSchema, networkPublishedEnrollmentSchema, networkManifestProof, networkManifestSchema, networkGenesisText, networkMemberText, networkBindingKey, networkDeviceRetiredByHosts,
   networkPeerProof, networkProposalProof, sharedRoutesSchema, signedNetworkManifestSchema, signedNetworkPeerRequestSchema,
   signedNetworkProposalSchema, type NetworkCommandResult, type NetworkDevice, type NetworkEnrollment, type NetworkPublishedEnrollment, type NetworkHost, type NetworkHostCapabilities, type NetworkPeerCapability,
-  type NetworkManifest, type NetworkPeerRequest, type NetworkView, type NetworkHostDescriptor, type SignedNetworkManifest, type SignedNetworkPeerRequest,
+  type NetworkManifest, type NetworkPeerRequest, type NetworkView, type NetworkViewWithHostProfile, type NetworkHostDescriptor, type SignedNetworkManifest, type SignedNetworkPeerRequest,
   type SignedNetworkProposal,
 } from "../client-protocol/private-network.js";
 import { deviceActionProofText, type DeviceActionProof } from "../client-protocol/device-actions.js";
@@ -224,10 +224,15 @@ export class PrivateNetwork {
       sync: !state.membership ? "standalone" : own?.revoked ? "removed" : state.waiting || own?.state === "pending" ? "waiting" : "current", lastSyncedAt: state.lastSyncedAt,
       ...(includeCapabilities ? { hostCapabilities: this.hostCapabilities(state) } : {}) };
   }
-  async view(validate?: () => Promise<unknown>, options: { includeCapabilities?: boolean } = {}): Promise<NetworkView> {
+  async view(validate?: () => Promise<unknown>, options: { includeCapabilities?: boolean; includeHostProfile?: boolean } = {}): Promise<NetworkViewWithHostProfile> {
     this.checkOpen();
-    const { name } = await this.profile.read();
-    return this.store.db.serial(async () => { this.checkOpen(); await validate?.(); return this.asView(await this.load(), name, options.includeCapabilities); });
+    const profile = await this.profile.read();
+    return this.store.db.serial(async () => {
+      this.checkOpen();
+      await validate?.();
+      const view = this.asView(await this.load(), profile.name, options.includeCapabilities);
+      return options.includeHostProfile ? { ...view, hostProfile: profile } : view;
+    });
   }
   /** This host's signed single-direct descriptor routes, for its own views. */
   async sharedRoutes(validate?: () => Promise<unknown>): Promise<Route[]> {
