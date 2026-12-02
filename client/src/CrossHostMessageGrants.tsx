@@ -5,6 +5,7 @@ import { crossHostMessageGrantsSnapshotSchema, type CrossHostMessageGrantsSnapsh
 import type { HubConnection } from "./connection.js";
 import { Avatar } from "./Avatar.js";
 import { BotMessageHostsContext, isInternalMessageSource, messageSourceBots } from "./bot-message-hosts.js";
+import { applyCrossHostGrantPageSelection, CROSS_HOST_GRANT_PAGE_LIMIT, summarizeCrossHostGrantPage } from "./cross-host-grant-selection.js";
 import { HubHttpError } from "./http-error.js";
 import { t } from "./i18n.js";
 
@@ -45,6 +46,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const failedWrite = useRef(false), unknownWrite = useRef(false), feedback = useRef<HTMLDivElement>(null);
   const focusAfter = useRef(false), focusBefore = useRef<Element | null>(null);
   const idField = useRef<HTMLInputElement>(null), focusIdField = useRef(false), titleId = useId();
+  const selectPageRef = useRef<HTMLInputElement>(null);
   const selection = useRef(sourceHost);
   const dirty = Object.keys(edits).length > 0;
   selection.current = sourceHost; current.current = view; draft.current = edits;
@@ -139,16 +141,38 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const existing = (targetBot: string) => !!view && validSource && allowed(view, { sourceHost, sourceBot: source, targetBot });
   const checked = (targetBot: string) => edits[targetBot] ?? existing(targetBot);
   const visible = ordered.filter(bot => targetName(bot.id).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const pageRows = visible.slice(0, CROSS_HOST_GRANT_PAGE_LIMIT);
+  const rowSelectable = (targetBot: string) => existing(targetBot) || targetBot in edits || canGrant;
+  const pageCandidates = pageRows.map(bot => ({
+    id: bot.id,
+    selectable: rowSelectable(bot.id),
+    existing: existing(bot.id),
+    checked: checked(bot.id),
+  }));
+  const pageSelection = summarizeCrossHostGrantPage(pageCandidates);
   const selectedCount = targets.filter(bot => checked(bot.id)).length;
   const changes = Object.entries(edits).map(([targetBot, allow]) => ({ targetBot, allowed: allow }));
   const locked = busy || checking || !online || stale || uncertain;
   const blocked = locked || !!error;
+  const selectPageDisabled = locked || pageSelection.eligibleIds.length === 0;
+  const formShown = !!view && view.hosts.some(host => host.available);
+  useLayoutEffect(() => {
+    if (selectPageRef.current) selectPageRef.current.indeterminate = pageSelection.partial;
+  }, [formShown, pageSelection.partial, pageSelection.allSelected, selectPageDisabled]);
   const canSave = !!view && dirty && !blocked && changes.length <= 256 && validSource && view.hosts.some(host => host.id === sourceHost)
     && changes.every(change => !change.allowed || canGrant && live(change.targetBot));
   const toggle = (targetBot: string, value: boolean) => {
     if (!current.current || writing.current) return;
     const next = { ...draft.current };
     if (value === existing(targetBot)) delete next[targetBot]; else next[targetBot] = value;
+    draft.current = next; setEdits(next); setNotice("");
+  };
+  const togglePage = (select: boolean) => {
+    if (!current.current || writing.current || selectPageDisabled) {
+      if (selectPageRef.current) selectPageRef.current.indeterminate = pageSelection.partial;
+      return;
+    }
+    const next = applyCrossHostGrantPageSelection(draft.current, pageCandidates, select);
     draft.current = next; setEdits(next); setNotice("");
   };
   const chooseHost = (id: string) => {
@@ -195,7 +219,6 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   };
 
   const hosts = view?.hosts.filter(host => host.available || host.id === sourceHost) ?? [];
-  const formShown = !!view && view.hosts.some(host => host.available);
   const records = view?.grants.filter(revokeOnly) ?? [];
   const shownRecords = records.filter(edge => edgeText(edge).toLocaleLowerCase().includes(recordQuery.trim().toLocaleLowerCase()));
   const direction = (edge: Edge) => { const [from, to] = edgeParts(edge); return <><span>{from}</span>{" "}<span>→ {to}</span></>; };
@@ -233,19 +256,28 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
         <p className="message-grants-hint">{t("授权允许列出接收 Bot 的对话名称、发送消息与文件；只可取回自身任务的回复。")}</p>
         {listed.length > 0 && <button type="button" className="text-button" title={sourceLock} disabled={busy || checking || dirty} onClick={toggleManual}>{manual ? t("从列表选择 Bot") : t("使用 Bot ID")}</button>}
       </details>
-      <div className="message-grants-heading"><h4 id={titleId}><ArrowUpRight size={17}/>{t("允许联系的本机 Bot")}</h4><span>{t("已选择 {0} 个", selectedCount)}</span></div>
+      <div className="message-grants-heading">
+        <h4 id={titleId}><ArrowUpRight size={17}/>{t("允许联系的本机 Bot")}</h4>
+        <div className="message-grants-heading-controls">
+          <label className="cross-grants-select-page">
+            <input ref={selectPageRef} type="checkbox" checked={pageSelection.allSelected} disabled={selectPageDisabled} onChange={() => togglePage(!pageSelection.allSelected)}/>
+            <span>{t("全选本页")}</span>
+          </label>
+          <span className="message-grants-count">{t("已选择 {0} 个", selectedCount)}</span>
+        </div>
+      </div>
       <p className="message-grants-hint">{t("只设置这个方向；接收方可以返回原任务结果，无需反向授权。")}</p>
       {targets.length > 6 && <label className="message-grants-search"><Search size={16}/><input aria-label={t("查找接收方 Bot")} placeholder={t("查找接收方 Bot")} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); setQuery(""); } }}/></label>}
       <div className="message-grants-targets" role="group" aria-labelledby={titleId}>
-        {visible.slice(0, 100).map(bot => <label className="message-grants-target" key={bot.id} data-bot-id={bot.id}>
+        {pageRows.map(bot => <label className="message-grants-target" key={bot.id} data-bot-id={bot.id}>
           <Avatar kind="bot" id={bot.id} name={bot.name} size={30}/>
           <span className="message-grants-target-name"><strong>{targetName(bot.id)}</strong><small id={`${titleId}-${bot.id}`}><i data-online={bot.online}/>{bot.online ? t("当前在线") : t("当前离线")}</small></span>
           <input type="checkbox" aria-describedby={`${titleId}-${bot.id}`} aria-label={t("允许 {0} → {1}", `${hostName(sourceHost)} · ${sourceName(sourceHost, source)}`, targetName(bot.id))}
-            checked={checked(bot.id)} disabled={locked || !(existing(bot.id) || bot.id in edits || canGrant)} onChange={event => toggle(bot.id, event.target.checked)}/>
+            checked={checked(bot.id)} disabled={locked || !rowSelectable(bot.id)} onChange={event => toggle(bot.id, event.target.checked)}/>
         </label>)}
         {!targets.length && <p>{t("主机还没有 Bot。创建 Bot 后即可在这里授权。")}</p>}
         {!!targets.length && !visible.length && <p className="message-grants-hint">{t("没有找到匹配的 Bot。")}</p>}
-        {visible.length > 100 && <p>{t("仅显示前 100 个，请搜索缩小范围。")}</p>}
+        {visible.length > CROSS_HOST_GRANT_PAGE_LIMIT && <p>{t("仅显示前 100 个，请搜索缩小范围。")}</p>}
       </div>
       {changes.some(change => !change.allowed) && <p className="message-grants-caution">{t("取消授权将阻止后续发送和结果查询，但不会停止或取消已提交的任务。建议取回结果后再取消授权。")}</p>}
       {changes.length > 256 && <p role="alert">{t("一次最多修改 256 个接收方，请减少本次修改后保存。")}</p>}

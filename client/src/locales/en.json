@@ -5496,6 +5496,7 @@
   "发送方 Bot": "Sending Bot",
   "发送方 Bot ID": "Sending Bot ID",
   "允许联系的本机 Bot": "Allowed local Bots",
+  "全选本页": "Select all on this page",
   "此设备尚未连接发送方电脑，或发送方电脑暂时离线。连接后可按名称选择；也可填写准确的 Bot ID。": "This device is not connected to the sending computer, or it is offline. Connect to choose by name, or enter the exact Bot ID.",
   "请核对发送方 Bot ID；这里不会自动验证它的名称或创建新 Bot。": "Check the sending Bot ID carefully. Its name is not verified here, and no new Bot will be created.",
   "这个 Bot 不在发送方电脑当前列表中，只能撤销已有授权。": "This Bot isn't in the sending computer's current list; you can only revoke its existing permissions.",
