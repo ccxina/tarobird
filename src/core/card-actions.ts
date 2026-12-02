@@ -134,6 +134,7 @@ export async function requestCoreApproval(input: {
   request: EngineApprovalRequest;
   asyncQuestion?: PendingCoreApproval["asyncQuestion"];
   onPresented?: (messageId?: string) => void;
+  onSubmitted?: (receiptId?: string) => void;
   abortSignal?: AbortSignal;
 }): Promise<EngineApprovalDecision> {
   if (input.abortSignal?.aborted) {
@@ -173,6 +174,7 @@ export async function requestCoreApproval(input: {
     const pending: PendingCoreApproval = {
       requestId,
       asyncQuestion: input.asyncQuestion,
+      ...(input.onSubmitted ? { onSubmitted: input.onSubmitted } : {}),
       chatId: input.chatId,
       ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}),
       ...(input.bridgeChatType ? { bridgeChatType: input.bridgeChatType } : {}),
@@ -1024,6 +1026,7 @@ export async function handleCoreCardAction(input: {
   event: {
     messageId: string;
     chatId: string;
+    receiptId?: string;
     operator?: {
       openId?: string;
       userId?: string;
@@ -1742,6 +1745,7 @@ export async function handleCoreCardAction(input: {
 
     const root = objectValue(pending.askUserQuestionInput) ?? {};
     cleanupPendingApproval(input.runtime, value.requestId);
+    pending.onSubmitted?.(input.event.receiptId);
     let feedbackClosed = false;
     let previousFeedback = asyncPhase ? asyncAnswerFeedback(asyncPhase, locale) : questionFeedback(undefined, locale);
     const onAnswerProgress = pending.supportsAnswerProgress && input.channel.profile === "gateway"
@@ -2017,9 +2021,11 @@ export async function handleCoreCardAction(input: {
 
     // Native asynchronous questions can leave the originating turn waiting.
     // Deliver its answer into that same turn instead of deadlocking behind it.
-    // Answer adoption occurs at submit time (not when the question card was
-    // originally presented), so never anchor backward to the question card.
-    if (await choiceCard.answerActiveTurn?.(text)) return true;
+    // Anchor to the Hub-recorded submission action receipt (not the question
+    // card's initial presentation time) so continuations stay ordered at answer
+    // time even across intervening steers or delayed card publishes.
+    const answerAnchor = input.event.receiptId ? { afterActionId: input.event.receiptId } : undefined;
+    if (await choiceCard.answerActiveTurn?.(text, answerAnchor)) return true;
 
     // Do not await the queued engine turn here. Lark keeps the tapped card
     // interaction-locked until this callback returns; waiting for a busy queue
@@ -2509,10 +2515,11 @@ async function submitAsyncQuestion(
   if (context.isCurrentTurn?.()) {
     if (!context.answerActiveTurn) return "retry";
     try {
-      // Answer adoption happens when submitted (potentially after intervening
-      // steers and middle segments), so never drag the continuation backward
-      // to the question card's initial presentation timestamp.
-      if (await context.answerActiveTurn(text)) { onProgress?.("sent"); return "accepted"; }
+      // Anchor to the Hub-recorded submission action receipt (created when the
+      // user tapped submit) so continuations stay ordered strictly after prior
+      // steers and strictly before later steers even if card creation is delayed.
+      const answerAnchor = input.event.receiptId ? { afterActionId: input.event.receiptId } : undefined;
+      if (await context.answerActiveTurn(text, answerAnchor)) { onProgress?.("sent"); return "accepted"; }
       // A false return is a definite rejection. Retry only if the origin is
       // still running; if it just finished, normal queue admission is safe.
       if (context.isCurrentTurn()) return "retry";
@@ -2652,14 +2659,14 @@ async function runCoreCardChoice(input: {
         await deliverCoreUserInputRequest({ channel: input.channel, runtime: input.runtime,
           chatId: input.chatId, toolInput: event.toolInput, requestId: event.requestId, sessionId: event.sessionId,
           abortSignal: abortController.signal, isCurrentTurn,
-          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string, anchorMessageId?: string) => {
+          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string, anchor?: import("./runtime.js").CoreContinuationAnchor) => {
             if (!isCurrentTurn()) return false;
             const split = createSteerSplitCoordinator({
               bridge: input.bridge,
               engine: cfg.engine,
               isCurrentTurn,
               splitRunCard: runCard?.splitContinuation,
-              ...(anchorMessageId ? { splitAnchor: { afterMessageId: anchorMessageId } } : {}),
+              ...(anchor ? { splitAnchor: anchor } : {}),
             });
             const accepted = await input.bridge.steerActiveTurn!({
               chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true, onOutcome: split.onOutcome,
@@ -2729,6 +2736,7 @@ async function runCoreCardChoice(input: {
       abortSignal: abortController.signal,
       onApprovalRequest: async (request) => {
         runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
+        let answerReceiptId: string | undefined;
         try {
           const decision = await requestCoreApproval({
             channel: input.channel,
@@ -2741,10 +2749,11 @@ async function runCoreCardChoice(input: {
             replyInThread: input.replyInThread,
             locale,
             request,
+            onSubmitted: (receiptId) => { if (receiptId) answerReceiptId = receiptId; },
             abortSignal: AbortSignal.any([abortController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
           });
           if (request.toolName === "AskUserQuestion" && !abortController.signal.aborted && !request.abortSignal?.aborted) {
-            await runCard?.splitContinuation?.();
+            await runCard?.splitContinuation?.(answerReceiptId ? { afterActionId: answerReceiptId } : undefined);
           }
           return decision;
         } finally { runCard?.setPhase?.("working"); }

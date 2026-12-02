@@ -2228,14 +2228,14 @@ async function runNormalizedCoreMessage(
               abortSignal: runController.signal,
               isCurrentTurn,
               ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? {
-                answerActiveTurn: async (text: string, anchorMessageId?: string) => {
+                answerActiveTurn: async (text: string, anchor?: CoreContinuationAnchor) => {
                   if (!isCurrentTurn()) return false;
                   const split = createSteerSplitCoordinator({
                     bridge: input.bridge,
                     engine: cfg.engine,
                     isCurrentTurn,
                     splitRunCard: runCard?.splitContinuation,
-                    ...(anchorMessageId ? { splitAnchor: { afterMessageId: anchorMessageId } } : {}),
+                    ...(anchor ? { splitAnchor: anchor } : {}),
                   });
                   const accepted = await input.bridge.steerActiveTurn!({
                     chatId: stableCoreNumericId(normalized.conversationKey), conversationKey: normalized.conversationKey, text, isCurrentTurn, throwOnError: true, onOutcome: split.onOutcome,
@@ -2593,6 +2593,7 @@ async function runNormalizedCoreMessage(
           disableRuntimeTimeout: cfg.disableRuntimeTimeout === true,
           onApprovalRequest: async (request) => {
             runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
+            let answerReceiptId: string | undefined;
             try {
               const decision = await requestCoreApproval({
                 channel: input.channel,
@@ -2605,10 +2606,11 @@ async function runNormalizedCoreMessage(
                 replyInThread: Boolean(normalized.threadId),
                 locale,
                 request,
+                onSubmitted: (receiptId) => { if (receiptId) answerReceiptId = receiptId; },
                 abortSignal: AbortSignal.any([runController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
               });
               if (request.toolName === "AskUserQuestion" && !runController.signal.aborted && !request.abortSignal?.aborted) {
-                await runCard?.splitContinuation?.();
+                await runCard?.splitContinuation?.(answerReceiptId ? { afterActionId: answerReceiptId } : undefined);
               }
               return decision;
             } finally { runCard?.setPhase?.("working"); }
@@ -3311,6 +3313,7 @@ export async function createCoreRunCardController(input: {
           appRunSegment: {
             index: segment.id,
             ...(segment.anchor?.afterMessageId ? { afterMessageId: segment.anchor.afterMessageId } : {}),
+            ...(segment.anchor?.afterActionId ? { afterActionId: segment.anchor.afterActionId } : {}),
             ...(segment.anchor?.afterClientMsg ? { afterClientMsg: segment.anchor.afterClientMsg } : {}),
           },
         }

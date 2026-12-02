@@ -174,7 +174,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         return this.receipts.run(`interaction:${data.receiptId}`, async () => {
         const selected = data.values[data.name ?? data.actionId];
         const action = { tag: data.tag, name: data.name, value: data.value, ...(typeof selected === "string" ? { option: selected } : {}), ...(Array.isArray(selected) ? { options: selected } : {}), form_value: data.values };
-        const event: CardActionEvent = { chatId: data.conversationId, messageId: data.messageId, operator: { openId: `gwuser_${data.userId}` }, action, raw: { event: { action }, action } };
+        const event: CardActionEvent = { receiptId: data.receiptId, chatId: data.conversationId, messageId: data.messageId, operator: { openId: `gwuser_${data.userId}` }, action, raw: { event: { action }, action } };
         await context.run({ conversationId: data.conversationId, messageId: data.messageId }, async () => { for (const listener of this.events.listeners("cardAction")) await (listener as (event: CardActionEvent) => Promise<void>)(event); });
         return null;
         });
@@ -426,6 +426,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const runSegment = z.object({
       index: z.number().int().nonnegative(),
       afterMessageId: idSchema.optional(),
+      afterActionId: idSchema.optional(),
       afterClientMsg: z.object({ userId: idSchema, requestId: idSchema }).strict().optional(),
     }).strict().safeParse(appRunSegment);
     let translated = translateCard(fallback, () => this.transport.options.onWarning?.("card_property_preserved"));

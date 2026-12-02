@@ -49,7 +49,7 @@ import { maybeSendLarkScopeAuthCard } from "./scope-auth.js";
 import { resolveLarkMentionsInText, shouldResolveLarkMentions } from "./mention-resolver.js";
 import { stableCoreNumericId } from "./message-normalizer.js";
 import { redactCoreErrorDetail } from "./redaction.js";
-import type { CoreServiceRuntime } from "./runtime.js";
+import type { CoreContinuationAnchor, CoreServiceRuntime } from "./runtime.js";
 import type { CoreChannelLike, CoreSendOptions } from "./types.js";
 import { sendCoreVideoWithCover } from "./video-delivery.js";
 
@@ -79,7 +79,7 @@ export async function deliverCoreUserInputRequest(input: {
   runtime: CoreServiceRuntime;
   chatId: string;
   toolInput: unknown;
-  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
   conversationKey?: string;
   bridgeChatType?: "private" | "group";
   replyTo?: string;
@@ -122,7 +122,7 @@ export async function sendTrackedCoreChoiceCard(input: {
   options?: CoreSendOptions;
   locale: Locale;
   preserveBody?: boolean;
-  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
 }): Promise<void> {
   const managed = await sendManagedCard(input.channel, input.chatId, input.card, {
     ...(input.options?.replyTo ? { replyTo: input.options.replyTo } : {}),

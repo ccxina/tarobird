@@ -114,6 +114,31 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     });
   }
 
+  async function submitViaHub(message: Message, button: CardElement, clientActionId: string, values: Record<string, string> = {}) {
+    const ws = sockets[sockets.length - 1];
+    if (!ws) throw new Error("owner_ws_not_connected");
+    let acked = false;
+    const onMessage = (raw: Buffer) => {
+      const f = JSON.parse(raw.toString()) as Record<string, unknown>;
+      if (f.type === "interaction.ack" && f.clientActionId === clientActionId) acked = true;
+    };
+    ws.on("message", onMessage);
+    try {
+      ws.send(JSON.stringify({
+        v: 1,
+        type: "interaction.submit",
+        clientActionId,
+        conversationId: message.conversationId,
+        messageId: message.id,
+        actionId: button.actionId!,
+        values,
+      }));
+      await until(() => acked);
+    } finally {
+      ws.off("message", onMessage);
+    }
+  }
+
   async function steerStatus(headers: Record<string, string>, conversationId: string): Promise<{ supported: boolean; targetId?: string }> {
     const res = await fetch(`${hub.url}/api/conversations/${conversationId}/steer?botId=alpha`, { headers });
     expect(res.status).toBe(200);
@@ -1508,9 +1533,9 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     await emitEvent?.({ type: "assistant_text", text: "引导后中段", delta: true });
     await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("引导后中段")));
 
-    // 2. Now submit the async question card AFTER the steer and middle segment are visible.
+    // 2. Now submit the async question card via Hub AFTER the steer and middle segment are visible.
     const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
-    await tap(askCard, submitBtn, "late_async_ans_1", { q0: "0" });
+    await submitViaHub(askCard, submitBtn, "late_async_ans_1", { q0: "0" });
     await until(() => steerReceived === 2);
     await emitEvent?.({ type: "assistant_text", text: "答后续答", delta: true });
     await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("答后续答")));
@@ -1629,5 +1654,329 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(queuedMsg.createdAt).toBeGreaterThan(contMsg.createdAt);
     expect(appSorted.indexOf(steerMsg)).toBeLessThan(appSorted.indexOf(contMsg));
     expect(appSorted.indexOf(contMsg)).toBeLessThan(appSorted.indexOf(queuedMsg));
+  });
+
+  it("keeps a delayed async question continuation before a subsequent adopted steer via action_deliveries anchor (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Delayed answer before later steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    const outcomes: Array<(o: { status: "applied"; via: "fold" }) => void> = [];
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          outcomes.push(steerInput.onOutcome as (o: { status: "applied"; via: "fold" }) => void);
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前段输出", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "async_before_steer_1",
+            toolInput: { questions: [{ title: "继续方式？", options: ["详细展开", "简要总结"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "引导后输出", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_ans_first", text: "原始提问", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    // Pause ONLY segment 1 (the post-answer continuation card) until AFTER a subsequent steer and its segment 2 publish.
+    const originalSend = gateway.send.bind(gateway);
+    let releaseAnswerCont!: () => void;
+    let answerContPaused = false;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (seg === 1 && !answerContPaused) {
+        answerContPaused = true;
+        await new Promise<void>((resolve) => { releaseAnswerCont = resolve; });
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    // 1. Submit the async question card via Hub and adopt the answer first.
+    const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await submitViaHub(askCard, submitBtn, "ans_before_steer_action_1", { q0: "0" });
+    await until(() => outcomes.length === 1);
+    outcomes[0]!({ status: "applied", via: "fold" });
+    await until(() => answerContPaused);
+    await emitEvent?.({ type: "assistant_text", text: "答后但引导前输出", delta: true });
+
+    // 2. Send and adopt a subsequent steer while segment 1's card publish is still paused.
+    // Steer 2 is already committed on Hub before segment 1 publishes.
+    const status = await steerStatus(headers, chat.id);
+    const steerRes = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "later_steer_1", targetId: status.targetId, text: "后来的引导" }),
+    });
+    expect(steerRes.status).toBe(200);
+    await until(() => outcomes.length === 2);
+    outcomes[1]!({ status: "applied", via: "fold" });
+    await emitEvent?.({ type: "assistant_text", text: "引导后输出", delta: true });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => blocksText(m.blocks).includes("后来的引导")));
+
+    // 3. Release the paused post-answer continuation card and finish the turn.
+    releaseAnswerCont();
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(6);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+    }
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("原始提问");
+    expect(texts[1]).toContain("前段输出");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("答后但引导前输出");
+    expect(texts[4]).toContain("后来的引导");
+    expect(texts[5]).toContain("引导后输出");
+    expect(snap[3]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
+  });
+
+  it("orders interleaved steer, delayed async question answer, and subsequent steer strictly under a fixed clock (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Interleaved steer answer steer fixed clock", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    const outcomes: Array<(o: { status: "applied"; via: "fold" }) => void> = [];
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          outcomes.push(steerInput.onOutcome as (o: { status: "applied"; via: "fold" }) => void);
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "阶段零", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "async_combo_1",
+            toolInput: { questions: [{ title: "选择方向？", options: ["方案甲", "方案乙"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "阶段三再引导后", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_combo_0", text: "总任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    // Fail segment 2 (the post-answer continuation) with 503 so segment 3 (after Steer 2)
+    // ACTUALLY publishes to Hub FIRST, then lift 503 so segment 2 retries out of order.
+    const originalSend = gateway.send.bind(gateway);
+    let failSeg2 = true;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (failSeg2 && seg === 2) {
+        throw new Error("fixture_seg2_503");
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    const fixedNow = Date.now() + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      // 1. Steer 1 arrives and adopts before the async question is answered.
+      const status = await steerStatus(headers, chat.id);
+      const s1 = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+        method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "combo_s1", targetId: status.targetId, text: "先导引导一" }),
+      });
+      expect(s1.status).toBe(200);
+      await until(() => outcomes.length === 1);
+      outcomes[0]!({ status: "applied", via: "fold" });
+      await emitEvent?.({ type: "assistant_text", text: "阶段一引导后", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("阶段一引导后")));
+
+      // 2. Answer the async question via Hub; its continuation card publish transiently fails with 503.
+      const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+      await submitViaHub(askCard, submitBtn, "combo_ans_1", { q0: "0" });
+      await until(() => outcomes.length === 2);
+      outcomes[1]!({ status: "applied", via: "fold" });
+      await emitEvent?.({ type: "assistant_text", text: "阶段二答后", delta: true });
+
+      // 3. Steer 2 arrives under the SAME frozen millisecond, adopts, and publishes segment 3 to Hub first.
+      const s2 = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+        method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "combo_s2", targetId: status.targetId, text: "后续引导二" }),
+      });
+      expect(s2.status).toBe(200);
+      await until(() => outcomes.length === 3);
+      outcomes[2]!({ status: "applied", via: "fold" });
+      await emitEvent?.({ type: "assistant_text", text: "阶段三再引导后", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("阶段三再引导后")));
+
+      // 4. Lift 503 while still under the frozen clock so segment 2 retries and slots cleanly before Steer 2.
+      failSeg2 = false;
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("阶段二答后")));
+      finishTurn();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(8);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+    }
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("总任务");
+    expect(texts[1]).toContain("阶段零");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("先导引导一");
+    expect(texts[4]).toContain("阶段一引导后");
+    expect(texts[5]).toContain("阶段二答后");
+    expect(texts[6]).toContain("后续引导二");
+    expect(texts[7]).toContain("阶段三再引导后");
+    expect(snap[4]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[7]!.replyTo).toBe(snap[0]!.id);
+  });
+
+  it("keeps a delayed Codex async-question continuation before a subsequent steer without duplicating cumulative text (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Codex delayed answer before steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+    const steeredTexts: string[] = [];
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async (steerInput) => {
+          steeredTexts.push(steerInput.text);
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前段输出", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "codex_async_before_steer_1",
+            toolInput: { questions: [{ title: "输出形式？", options: ["表格", "清单"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "前段输出\n\n答后但引导前输出\n\n引导后输出", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_codex_ans_first", text: "原始任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    const originalSend = gateway.send.bind(gateway);
+    let releaseSeg1!: () => void;
+    let seg1Paused = false;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (seg === 1 && !seg1Paused) {
+        seg1Paused = true;
+        await new Promise<void>((resolve) => { releaseSeg1 = resolve; });
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    // 1. Submit async question card via Hub; Codex accepts immediately and pauses segment 1 card creation.
+    const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await submitViaHub(askCard, submitBtn, "codex_ans_action_1", { q0: "0" });
+    await until(() => steeredTexts.length === 1 && seg1Paused);
+    await emitEvent?.({ type: "assistant_text", text: "答后但引导前输出", delta: true });
+
+    // 2. Send a subsequent steer while segment 1's publish is still paused; Codex adopts it and emits final text.
+    const status = await steerStatus(headers, chat.id);
+    const steerPromise = fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "codex_later_steer_1", targetId: status.targetId, text: "后来的引导" }),
+    });
+    await until(() => steeredTexts.length === 2);
+    await emitEvent?.({ type: "assistant_text", text: "引导后输出", delta: true });
+
+    // 3. Release segment 1 publish and complete the turn.
+    releaseSeg1();
+    const steerRes = await steerPromise;
+    expect(steerRes.status).toBe(200);
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(6);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+    }
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("原始任务");
+    expect(texts[1]).toContain("前段输出");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("答后但引导前输出");
+    expect(texts[3]).not.toContain("引导后输出");
+    expect(texts[4]).toContain("后来的引导");
+    expect(texts[5]).toContain("引导后输出");
+    expect(texts[5]).not.toContain("前段输出");
+    expect(texts[5]).not.toContain("答后但引导前输出");
+    expect(snap[3]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
   });
 });

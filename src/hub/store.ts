@@ -581,18 +581,28 @@ export class HubStore {
     options?: { isAnchoredContinuation?: boolean },
   ): Promise<number> {
     const now = Date.now();
-    const latest = await this.db.get<{ created_at: number; blocks_json: string }>(
+    const latestMsg = await this.db.get<{ created_at: number; blocks_json: string }>(
       "SELECT created_at, blocks_json FROM messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
       [conversationId],
     );
-    if (!latest) return now;
+    const latestAction = await this.db.get<{ created_at: number }>(
+      "SELECT created_at FROM action_deliveries WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      [conversationId],
+    );
+    if (!latestMsg && !latestAction) return now;
+    const latestMsgAt = latestMsg?.created_at ?? 0;
+    const latestActionAt = latestAction?.created_at ?? 0;
+    const latestAt = Math.max(latestMsgAt, latestActionAt);
     // Reserve a small integer timestamp window immediately after a steering
-    // message so any non-continuation message (such as an ordinary queued input
-    // or a second steer) inserted in the same millisecond leaves strictly
-    // intermediate timestamps for the steer's delayed continuation card,
-    // keeping Hub snapshot/listMessages and Client compareMessages identical.
-    const minStep = !options?.isAnchoredContinuation && latest.blocks_json.includes('"type":"steering"') ? 16 : 1;
-    return now < latest.created_at + minStep ? latest.created_at + minStep : now;
+    // message or submitted card action so any subsequent non-continuation
+    // message (such as an ordinary queued input or a later steer) inserted in
+    // the same millisecond leaves strictly intermediate timestamps for the
+    // steer/answer's delayed continuation card, keeping Hub snapshot/listMessages
+    // and Client compareMessages identical.
+    const latestIsTrigger = latestActionAt >= latestMsgAt && latestAction !== undefined
+      || Boolean(latestMsg && latestMsgAt >= latestActionAt && latestMsg.blocks_json.includes('"type":"steering"'));
+    const minStep = !options?.isAnchoredContinuation && latestIsTrigger ? 16 : 1;
+    return now < latestAt + minStep ? latestAt + minStep : now;
   }
   async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
@@ -1340,6 +1350,7 @@ export class HubStore {
   private extractNativeRunSegment(blocks: Block[]): {
     index: number;
     afterMessageId?: string;
+    afterActionId?: string;
     afterClientMsg?: { userId: string; requestId: string };
   } | undefined {
     for (const block of blocks) {
@@ -1349,13 +1360,19 @@ export class HubStore {
       const rec = raw as Record<string, unknown>;
       if (typeof rec.index !== "number" || !Number.isInteger(rec.index) || rec.index < 0) continue;
       const afterMessageId = typeof rec.afterMessageId === "string" && rec.afterMessageId ? rec.afterMessageId : undefined;
+      const afterActionId = typeof rec.afterActionId === "string" && rec.afterActionId ? rec.afterActionId : undefined;
       const acm = rec.afterClientMsg && typeof rec.afterClientMsg === "object" && !Array.isArray(rec.afterClientMsg)
         ? rec.afterClientMsg as Record<string, unknown>
         : undefined;
       const afterClientMsg = acm && typeof acm.userId === "string" && acm.userId && typeof acm.requestId === "string" && acm.requestId
         ? { userId: acm.userId, requestId: acm.requestId }
         : undefined;
-      return { index: rec.index, ...(afterMessageId ? { afterMessageId } : {}), ...(afterClientMsg ? { afterClientMsg } : {}) };
+      return {
+        index: rec.index,
+        ...(afterMessageId ? { afterMessageId } : {}),
+        ...(afterActionId ? { afterActionId } : {}),
+        ...(afterClientMsg ? { afterClientMsg } : {}),
+      };
     }
     return undefined;
   }
@@ -1372,7 +1389,7 @@ export class HubStore {
     replyTo: string | undefined,
     segment: ReturnType<HubStore["extractNativeRunSegment"]>,
   ): Promise<number> {
-    if (!segment || (!segment.afterMessageId && !segment.afterClientMsg)) {
+    if (!segment || (!segment.afterMessageId && !segment.afterActionId && !segment.afterClientMsg)) {
       return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: Boolean(segment && segment.index > 0) });
     }
     let anchorRow: { id: string; created_at: number } | undefined;
@@ -1380,6 +1397,12 @@ export class HubStore {
       anchorRow = await this.db.get<{ id: string; created_at: number }>(
         "SELECT id,created_at FROM messages WHERE id=? AND conversation_id=?",
         [segment.afterMessageId, conversationId],
+      );
+    }
+    if (!anchorRow && segment.afterActionId) {
+      anchorRow = await this.db.get<{ id: string; created_at: number }>(
+        "SELECT id,created_at FROM action_deliveries WHERE id=? AND conversation_id=?",
+        [segment.afterActionId, conversationId],
       );
     }
     if (!anchorRow && segment.afterClientMsg) {
@@ -1431,6 +1454,13 @@ export class HubStore {
       }
       nextBoundaryAt = row.created_at;
       break;
+    }
+    const nextAction = await this.db.get<{ created_at: number }>(
+      "SELECT created_at FROM action_deliveries WHERE conversation_id=? AND created_at>? ORDER BY created_at, rowid LIMIT 1",
+      [conversationId, floorAt],
+    );
+    if (nextAction && (nextBoundaryAt === undefined || nextAction.created_at < nextBoundaryAt)) {
+      nextBoundaryAt = nextAction.created_at;
     }
     if (nextBoundaryAt === undefined) {
       return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
@@ -1535,7 +1565,7 @@ export class HubStore {
       if (block.type !== "card") return block;
       const hasPlanActivity = block.extra?.[RUN_PLAN_ACTIVITY] !== undefined;
       const seg = block.extra?.nativeRunSegment;
-      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterClientMsg" in seg));
+      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg));
       if (!hasPlanActivity && !hasSegAnchor) return block;
       const extra = { ...block.extra };
       if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];
@@ -2147,8 +2177,9 @@ export class HubStore {
       await this.requireHistoryUnfencedInTransaction(conversationId);
       const target = z.object({ messageId: idSchema }).passthrough().safeParse(params);
       if (target.success && await this.db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND history_json IS NOT NULL", [target.data.messageId, conversationId])) throw new HubError("history_message_excluded", 409);
+      const actionAt = await this.nextMessageCreatedAtInTransaction(conversationId);
       await this.db.run("INSERT INTO actions VALUES(?,?,?)", [userId, clientActionId, value]);
-      await this.db.run("INSERT INTO action_deliveries(id,user_id,client_action_id,bot_id,conversation_id,params_json,created_at) VALUES(?,?,?,?,?,?,?)", [newId("action"), userId, clientActionId, botId, conversationId, JSON.stringify(z.json().parse(params)), Date.now()]);
+      await this.db.run("INSERT INTO action_deliveries(id,user_id,client_action_id,bot_id,conversation_id,params_json,created_at) VALUES(?,?,?,?,?,?,?)", [newId("action"), userId, clientActionId, botId, conversationId, JSON.stringify(z.json().parse(params)), actionAt]);
     });
   }
   pendingActions(botId: string): Promise<{ id: string; conversation_id: string; params_json: string }[]> {

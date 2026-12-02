@@ -17,6 +17,7 @@ const unavailable = async (): Promise<never> => { throw new Error("platform_inte
 
 export interface CoreContinuationAnchor {
   afterMessageId?: string;
+  afterActionId?: string;
   afterClientMsg?: { userId: string; requestId: string };
 }
 
@@ -99,11 +100,12 @@ export interface AsyncQuestionDelivery {
   nativeRequestId?: string;
   nativeSessionId?: string;
   isCurrentTurn?: () => boolean;
-  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
 }
 
 export interface PendingCoreApproval {
   asyncQuestion?: AsyncQuestionDelivery;
+  onSubmitted?: (receiptId?: string) => void;
   /** Stable identity for the separately cancellable queued answer follow-up. */
   asyncTaskId?: string;
   submitting?: boolean;
@@ -164,7 +166,7 @@ export interface CoreQueueCardRef {
  */
 export interface CoreChoiceCardRef {
   /** Answer a native asynchronous question in the originating live turn. */
-  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
   messageId: string;
   handle?: ManagedCardHandle;
   originalCard?: Record<string, unknown>;
