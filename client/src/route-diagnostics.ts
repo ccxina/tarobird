@@ -228,16 +228,27 @@ function tlsUntrustedMessage(
   untrusted: ReadonlyArray<{ kind: RouteKind; missingPrivateCa?: boolean }>,
   context: "pairing" | "paired",
 ): string {
-  const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
-  if (allTailscaleUntrusted) {
-    const missingCa = untrusted.some((entry) => entry.missingPrivateCa);
-    return context === "pairing"
+  const tailscaleUntrusted = untrusted.filter((entry) => entry.kind === "tailscale");
+  if (tailscaleUntrusted.length > 0) {
+    const missingCa = tailscaleUntrusted.some((entry) => entry.missingPrivateCa);
+    const tailscaleGuidance = context === "pairing"
       ? (missingCa
         ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
         : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
       : (missingCa
         ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；仅当主机支持自动线路同步且此设备具有所有者权限时，才可通过局域网重连自动同步（普通成员设备请直接扫码更新）。")
         : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。"));
+    const otherUntrusted = untrusted.filter((entry) => entry.kind !== "tailscale");
+    if (!otherUntrusted.length) return tailscaleGuidance;
+    const hasOtherLan = otherUntrusted.some((entry) => entry.kind === "lan" || entry.kind === "loopback");
+    const hasOtherRemote = otherUntrusted.some((entry) => entry.kind === "vps" || entry.kind === "public");
+    if (hasOtherLan && hasOtherRemote) {
+      return t("{0} 其他已尝试的局域网与中转或公网线路也因证书不受信任被拒绝，请同时核对对应地址与证书设置。", tailscaleGuidance);
+    }
+    if (hasOtherLan) {
+      return t("{0} 已尝试的局域网线路也因证书不受信任被拒绝，请同时重新扫描局域网二维码或核对证书设置。", tailscaleGuidance);
+    }
+    return t("{0} 其他已尝试的中转或公网线路也因证书不受信任被拒绝，请同时核对对应地址与证书设置。", tailscaleGuidance);
   }
   return t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。");
 }

@@ -175,3 +175,62 @@ test("Flow A dual-probe v2 QR: LAN local_network_permission_denied preserves LAN
   expect(probed).toContain(lanUrl);
   expect(probed).toContain(tsUrl);
 });
+
+test("Flow A three-route v2 QR: LAN permission denied + Tailscale & VPS both tls-untrusted retains Tailscale QR recovery and notes relay/public cert rejection (#370)", async ({ page }) => {
+  const key = "MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+  const ca = "A".repeat(120);
+  const lanUrl = "https://192.168.1.50:8788";
+  const tsUrl = "https://100.64.0.1:8788";
+  const vpsUrl = "https://relay.example.test";
+  const v2Link = `tarocub://pair?data=${encodeURIComponent(JSON.stringify({
+    v: 2,
+    kind: "connect",
+    hubPublicKey: key,
+    certificateAuthority: ca,
+    routes: [
+      { name: "Direct", url: lanUrl },
+      { name: "Tailscale", url: tsUrl },
+      { name: "VPS", url: vpsUrl },
+    ],
+    deployment: "computer",
+  }))}&invite=${"i".repeat(43)}`;
+
+  await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/native-transport.html");
+  await page.waitForFunction(() => !!(window as unknown as { nativeTransportFixture?: unknown }).nativeTransportFixture);
+
+  await page.evaluate(({ lanUrl, tsUrl, vpsUrl }) => {
+    const fixture = (window as unknown as {
+      nativeTransportFixture: {
+        mockIPC(fn: (cmd: string, args?: Record<string, unknown>) => unknown): void;
+        renderPairing(props?: Record<string, unknown>): void;
+      };
+    }).nativeTransportFixture;
+    let id = 0;
+    const probed: string[] = [];
+    (window as unknown as { __probed3?: string[] }).__probed3 = probed;
+    fixture.mockIPC((cmd, args) => {
+      if (cmd === "desktop_host") return { available: true, running: true, hostName: "Fixture host" };
+      if (cmd === "net_allocate") return `tri-${++id}`;
+      if (cmd === "net_http_open") {
+        const input = args!.input as { origin: string };
+        probed.push(input.origin);
+        if (input.origin === lanUrl) throw new Error("local_network_permission_denied");
+        if (input.origin === tsUrl || input.origin === vpsUrl) throw new Error("native_tls_untrusted");
+      }
+    });
+    fixture.renderPairing({ localHostReady: true });
+  }, { lanUrl, tsUrl, vpsUrl });
+
+  await page.getByRole("button", { name: "连接已有主机", exact: true }).click();
+  await page.getByRole("button", { name: "粘贴连接信息", exact: true }).click();
+  await page.getByLabel("配对信息", { exact: true }).fill(v2Link);
+  await page.getByRole("button", { name: "使用配对信息", exact: true }).click();
+  await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("本地网络");
+  await expect(alert).toContainText("重新生成新的 Tailscale 二维码");
+  await expect(alert).toContainText("中转或公网线路也因证书不受信任被拒绝");
+  const probed = await page.evaluate(() => (window as unknown as { __probed3: string[] }).__probed3);
+  expect(probed).toEqual(expect.arrayContaining([lanUrl, tsUrl, vpsUrl]));
+});
