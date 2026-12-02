@@ -19,7 +19,7 @@ import type { Locale } from "../runtime/locale.js";
 import { decodePiModel } from "./pi-models.js";
 import { piLabelAnswer, piQuestionSelection, piQuestionText } from "./pi-question-identity.js";
 import { parsePiSlashCommand } from "./pi-rpc-protocol.js";
-import { samePiWorkspace } from "./pi-session-store.js";
+import { canonicalPiWorkspacePath } from "./pi-session-store.js";
 import { piQuestionWithDetail, piSkippedImagesNotice, type PiSkippedImageReason } from "./pi-turn-mapper.js";
 import { prependPrivateTurnInstructions } from "./turn-instructions.js";
 import { DEFAULT_APPROVAL_MODE, resolveApprovalModeForEngine } from "../state/approval-mode.js";
@@ -127,6 +127,7 @@ interface OmpWorker {
   readonly sessionKey: string;
   readonly sessionDir: string;
   readonly cwd: string;
+  readonly workspaceIdentity: string;
   readonly client: OmpRpcClient;
   readonly endpoint?: OmpBridgeEndpoint;
   bridgePromise?: Promise<OmpBridgeConnection>;
@@ -188,6 +189,11 @@ function interruptedTurnError(turn: ActiveOmpTurn): Error {
 
 function destroyedError(): Error {
   return new Error("omp adapter is destroyed");
+}
+
+function ompWorkspaceIdentity(cwd: string): string {
+  const physical = canonicalPiWorkspacePath(cwd);
+  return process.platform === "win32" ? physical.toLowerCase() : physical;
 }
 
 function throwIfAborted(signal: AbortSignal | undefined, message?: string): void {
@@ -635,8 +641,9 @@ export class OmpRpcAdapter implements CodexAdapter {
     }
   }
 
-  private workerInWorkspace(worker: OmpWorker, cwd: string): OmpWorker {
-    if (worker.cwd !== cwd && !samePiWorkspace(worker.cwd, cwd)) {
+  private workerInWorkspace(worker: OmpWorker, workspaceIdentity: string): OmpWorker {
+    if (worker.workspaceIdentity !== workspaceIdentity ||
+      (process.platform === "win32" && ompWorkspaceIdentity(worker.cwd) !== worker.workspaceIdentity)) {
       throw new Error("OMP session is open in another workspace");
     }
     return worker;
@@ -650,7 +657,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (this.destroyed) return undefined;
     const existing = this.workers.get(sessionId);
     if (existing && !existing.closed && existing.client.alive) {
-      return this.workerInWorkspace(existing, workspaceOverride || this.options.workspacePath);
+      return this.workerInWorkspace(existing, ompWorkspaceIdentity(workspaceOverride || this.options.workspacePath));
     }
     const persisted = await this.store.resolvePersistedSessionFile(sessionId);
     if (this.destroyed || !persisted) return undefined;
@@ -660,9 +667,13 @@ export class OmpRpcAdapter implements CodexAdapter {
   private async getOrStartWorker(sessionKey: string, workspaceOverride?: string, signal?: AbortSignal): Promise<OmpWorker> {
     if (this.destroyed) throw destroyedError();
     throwIfAborted(signal);
-    const cwd = workspaceOverride || this.options.workspacePath;
+    const requestedCwd = workspaceOverride || this.options.workspacePath;
+    const workspaceIdentity = ompWorkspaceIdentity(requestedCwd);
+    // Pin the POSIX launch path itself. Keep the logical path on Windows for
+    // native session handling, while fencing it against an altered junction.
+    const cwd = process.platform === "win32" ? path.resolve(requestedCwd) : workspaceIdentity;
     const existing = this.workers.get(sessionKey);
-    if (existing && !existing.closed && existing.client.alive) return this.workerInWorkspace(existing, cwd);
+    if (existing && !existing.closed && existing.client.alive) return this.workerInWorkspace(existing, workspaceIdentity);
     const waitSignal = signal ? AbortSignal.any([signal, this.retiring.signal]) : this.retiring.signal;
     const inflight = this.starting.get(sessionKey);
     if (inflight) {
@@ -676,7 +687,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       }
       if (this.destroyed || worker.closed) throw destroyedError();
       throwIfAborted(signal);
-      return this.workerInWorkspace(worker, cwd);
+      return this.workerInWorkspace(worker, workspaceIdentity);
     }
 
     const work = (async (): Promise<OmpWorker> => {
@@ -740,6 +751,9 @@ export class OmpRpcAdapter implements CodexAdapter {
           }
         }
         assertRunning();
+        if (process.platform === "win32" && ompWorkspaceIdentity(cwd) !== workspaceIdentity) {
+          throw new Error("OMP session is open in another workspace");
+        }
 
         client = await OmpRpcClient.start({
           launch: this.options.launch,
@@ -761,6 +775,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionKey,
           sessionDir,
           cwd,
+          workspaceIdentity,
           client,
           ...(endpoint ? { endpoint } : {}),
           state: initialState,
@@ -871,6 +886,7 @@ export class OmpRpcAdapter implements CodexAdapter {
 
         // Final synchronous check right before registering so destroy() can never race past registration.
         assertRunning();
+        this.workerInWorkspace(worker, workspaceIdentity);
         this.workers.set(sessionKey, worker);
         registered = true;
         void client.getAvailableCommands().then(res => {

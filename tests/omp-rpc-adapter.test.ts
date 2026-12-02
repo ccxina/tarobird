@@ -2,7 +2,7 @@ import { publicPlanPreview } from "../src/client-protocol/run-plan.js";
 import { recordRunEvent, createRunRecord, summarizeRun } from "../src/core/run-record.js";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -183,10 +183,11 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     while (dirs.length) await rm(dirs.pop()!, { recursive: true, force: true });
   });
 
-  function launchScriptedOmp(dir: string, handler: (cmd: Record<string, unknown>, p: FakeOmpProcess) => boolean) {
+  function launchScriptedOmp(dir: string, handler: (cmd: Record<string, unknown>, p: FakeOmpProcess) => boolean, onSpawn?: (cwd: string) => void) {
     return new OmpRpcAdapter({
       launch: { command: "omp", args: [] }, workspacePath: dir, stateDir: dir, childEnv: {},
-      spawnFn: () => {
+      spawnFn: (_command, _args, options) => {
+        onSpawn?.(String(options.cwd));
         const p = new FakeOmpProcess((cmd, proc) => {
           if (handler(cmd, proc)) return;
           const data = cmd.type === "get_state" ? defaultState()
@@ -226,11 +227,45 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     } finally { await adapter.destroy(); }
   });
 
-  it("rejects a different OMP workspace while the session worker is starting", async () => {
+  it("keeps a running OMP worker bound to the workspace resolved at launch", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-worker-link-"));
+    dirs.push(dir);
+    const original = path.join(dir, "original"), other = path.join(dir, "other"), alias = path.join(dir, "alias");
+    await Promise.all([mkdir(original), mkdir(other)]);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(original, alias, linkType);
+    const prompts: unknown[] = [];
+    const spawned: string[] = [];
+    const adapter = launchScriptedOmp(dir, (cmd, p) => {
+      if (cmd.type !== "prompt") return false;
+      prompts.push(cmd.message);
+      p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
+      p.send({ type: "prompt_result", id: cmd.id, agentInvoked: false, status: "completed", sessionSettled: true });
+      return true;
+    }, cwd => spawned.push(cwd));
+    const send = (text: string, workspaceOverride: string) =>
+      adapter.sendUserMessage("linked-session", { text, files: [], workspaceOverride });
+    try {
+      await send("first", alias);
+      await send("equivalent physical path", original);
+      await send("stable alias", alias);
+      expect.soft(spawned).toEqual([process.platform === "win32" ? alias : await realpath(original)]);
+
+      await rm(alias);
+      await symlink(other, alias, linkType);
+      await expect.soft(send("retargeted alias", alias)).rejects.toThrow("OMP session is open in another workspace");
+      await expect.soft(send("new physical path", other)).rejects.toThrow("OMP session is open in another workspace");
+      expect(prompts).toEqual(["first", "equivalent physical path", "stable alias"]);
+    } finally { await adapter.destroy(); }
+  });
+
+  it("rejects a different OMP workspace while a linked session worker is starting", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-start-workspace-"));
     dirs.push(dir);
-    const other = path.join(dir, "other");
-    await mkdir(other);
+    const original = path.join(dir, "original"), other = path.join(dir, "other"), alias = path.join(dir, "alias");
+    await Promise.all([mkdir(original), mkdir(other)]);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(original, alias, linkType);
     let releaseStartup: (() => void) | undefined;
     let goalsCreated = 0;
     const adapter = launchScriptedOmp(dir, (cmd, p) => {
@@ -244,13 +279,22 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       return true;
     });
     try {
-      const first = adapter.setThreadGoal("starting-session", { objective: "same workspace" });
+      const first = adapter.setThreadGoal("starting-session", { objective: "same workspace", workspaceOverride: alias });
+      const firstOutcome = Promise.allSettled([first]);
       await vi.waitFor(() => expect(releaseStartup).toBeTypeOf("function"));
+      await rm(alias);
+      await symlink(other, alias, linkType);
       const second = adapter.setThreadGoal("starting-session", { objective: "different workspace", workspaceOverride: other });
       releaseStartup!();
       await expect.soft(second).rejects.toThrow("OMP session is open in another workspace");
-      await expect(first).resolves.toMatchObject({ sessionId: "starting-session" });
-      expect(goalsCreated).toBe(1);
+      const [outcome] = await firstOutcome;
+      if (process.platform === "win32") {
+        expect(outcome).toMatchObject({ status: "rejected", reason: new Error("OMP session is open in another workspace") });
+        expect(goalsCreated).toBe(0);
+      } else {
+        expect(outcome).toMatchObject({ status: "fulfilled", value: { sessionId: "starting-session" } });
+        expect(goalsCreated).toBe(1);
+      }
     } finally { await adapter.destroy(); }
   });
 
