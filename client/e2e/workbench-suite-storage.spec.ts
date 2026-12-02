@@ -155,3 +155,51 @@ test('backup snapshots stay internally consistent while another cache commits a 
  },text);
  expect(result.revisions).toHaveLength(4);expect(result.final).toBe(4);expect(result.latest).toBe(4);
 });
+
+test('backs up and atomically restores a real stored legacy history with 640 changed paths', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const f = (window as any).fixture, scope = 'large-history';
+    const source = f.emptyDesignDocument('large-deck', 'Legacy deck');
+    const batch = (prefix: string) => Object.fromEntries(Array.from({ length: 320 }, (_, n) => {
+      const path = `project/${prefix}-${n}.txt`, file = f.designTextFile(path);
+      return [path, { base64: file.base64, contentType: file.contentType, ifMatch: null }];
+    }));
+    const before = { ...f.applyDesignFiles(source, batch('old')), revision: 0 };
+    const removals = Object.fromEntries(Object.entries(before.files).filter(([path]) => path.startsWith('project/old-')).map(([path, file]) =>
+      [path, { delete: true, ifMatch: (file as { sha256: string }).sha256 }]));
+    const cleared = f.applyDesignFiles(before, removals);
+    const edited = f.applyDesignFiles(cleared, batch('new'));
+    const author = { by: 'human', user: { id: 'user', name: 'Fixture' } };
+    const first = f.planDesignHistory({ before, after: cleared, author });
+    const second = f.planDesignHistory({ index: first.next, before: cleared, after: edited, author });
+    const [initial, ...edits] = second.next.versions;
+    // Simulate what an older writer kept in IndexedDB before export.
+    const legacy = { ...second.next, versions: [initial, { ...edits.at(-1), n: 2, changes: Object.assign({}, ...edits.map((version: any) => version.changes)) }] };
+    await f.cache.saveWorkbenchDesign(scope, -1, before);
+    await f.cache.saveWorkbenchDesign(scope, 0, cleared, { history: first });
+    await f.cache.saveWorkbenchDesign(scope, 1, edited, { history: { ...second, next: legacy } });
+    f.cache.close();
+    const reopened = new f.ClientCache('suite-storage');
+    try {
+      const load = () => reopened.readWorkbenchDesign(scope, before.id);
+      const loadHistory = () => reopened.readWorkbenchDesignMeta(scope, before.id, 'history');
+      const readObject = (sha: string) => reopened.readWorkbenchDesignObject(scope, before.id, sha);
+      const index = await loadHistory(), document = await load();
+      const objects = Object.fromEntries(await Promise.all(Object.keys(index.objects).map(async sha => [sha, await readObject(sha)])));
+      const serialized = f.serializeDesignBackup({ title: 'Legacy deck', document, history: index, objects });
+      const imported = f.parseDesignBackup(serialized, 'imported');
+      const session = new f.DesignSession(document, load, (expected: number, next: unknown, sidecar: unknown) =>
+        reopened.saveWorkbenchDesign(scope, expected, next, sidecar), () => {}, { history: { load: loadHistory, object: readObject } });
+      const restored = await session.restore('restore-once', 2, { version: 1 }, { kind: 'bot', id: 'assistant', name: 'Helper' }, () => {});
+      const saved = await load();
+      return {
+        versionChanges: Object.keys(imported.history.versions[1].changes).length,
+        revision: saved.revision, changed: restored.changed.length,
+        matches: Object.keys(before.files).every(path => before.files[path].sha256 === saved.files[path]?.sha256)
+          && Object.keys(saved.files).length === Object.keys(before.files).length,
+        receipts: saved.receipts.map((receipt: any) => receipt.id),
+      };
+    } finally { reopened.close(); }
+  });
+  expect(result).toEqual({ versionChanges: 640, revision: 3, changed: 640, matches: true, receipts: ['restore-once'] });
+});

@@ -224,3 +224,45 @@ describe("Baoyu history panel helpers and preview", () => {
     await expect(preview.request("upload", { base64: "", contentType: "text/plain" })).rejects.toThrow("design_read_only");
   });
 });
+
+describe("large legal history transitions", () => {
+  function fixture() {
+    const from = Array.from({ length: 320 }, (_, i) => `project/old-${i}.txt`);
+    const to = Array.from({ length: 320 }, (_, i) => `project/new-${i}.txt`);
+    const source = emptyDesign("large");
+    const initial = applyDesignFiles(source, Object.assign({}, ...from.map(path => wire(source, path, path))));
+    const cleared = applyDesignFiles(initial, Object.fromEntries(from.map(path => [path, { delete: true, ifMatch: initial.files[path].sha256 }])));
+    const edited = applyDesignFiles(cleared, Object.assign({}, ...to.map(path => wire(cleared, path, path))));
+    const now = new Date("2026-12-01T00:00:00Z");
+    const first = planDesignHistory({ before: initial, after: cleared, author: human, now })!;
+    const second = planDesignHistory({ index: first.next, before: cleared, after: edited, author: human, now: new Date(now.getTime() + 1000) })!;
+    return { initial, edited, first, second, from, to };
+  }
+
+  it("splits two adjacent edits when their net changes exceed the edit budget", () => {
+    const { second } = fixture();
+    expect(second.next.versions.map(version => Object.keys(version.changes).length)).toEqual([322, 320, 320]);
+  });
+
+  it("validates old large merged histories and restores one document revision atomically", async () => {
+    const { createDesignBackup, parseDesignBackup, serializeDesignBackup } = await import("../src/workbench-design-backup.js");
+    const { initial, edited, first, second, from, to } = fixture();
+    const old = structuredClone(second.next);
+    const [original, ...edits] = old.versions;
+    old.versions = [original, { ...edits.at(-1)!, n: 2, changes: Object.assign({}, ...edits.map(version => version.changes)) }];
+    const objects = { ...first.put, ...second.put };
+    const backup = { title: "Large", document: edited, history: old, objects };
+    expect(createDesignBackup(backup).history!.versions[1]!.changes).toEqual(old.versions[1]!.changes);
+    const restoredBackup = parseDesignBackup(serializeDesignBackup(backup), "recovered");
+    const { session, store } = memoryDesign(restoredBackup.document);
+    store.history = restoredBackup.history;
+    for (const [hash, file] of Object.entries(restoredBackup.objects!)) store.objects.set(hash, file);
+    const restored = await session.restore("restore-large", 0, { version: 1 }, bot, () => {});
+    expect(restored).toMatchObject({ revision: 1, restoredFrom: 1 });
+    expect(restored.changed).toHaveLength(640);
+    expect(store.design.files).toEqual(initial.files);
+    expect(from.every(path => !!store.design.files[path]) && to.every(path => !store.design.files[path])).toBe(true);
+    expect(store.persisted).toHaveLength(1);
+    expect(await session.restore("restore-large", 0, { version: 1 }, bot, () => {})).toMatchObject({ revision: 1, changed: [] });
+  });
+});

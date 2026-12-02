@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { designPath } from "../../src/client-protocol/workbench-design.js";
+import { DESIGN_FILE_COUNT, designPath } from "../../src/client-protocol/workbench-design.js";
 import { decodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
 
 // Bounded version history for one Baoyu document. Semantics follow the
@@ -41,11 +41,14 @@ export const designHistoryDiffSchema = z.object({ version: z.number().int().posi
 
 const manifest = (document: DesignDocument) => new Map(Object.entries(document.files).filter(([path]) => tracked(path)).map(([path, file]) => [path, file.sha256]));
 const liveShas = (document: DesignDocument) => new Set(Object.values(document.files).map(file => file.sha256));
+function applyChanges(state: Map<string, string>, changes: Record<string, string | null>) {
+  for (const [path, hash] of Object.entries(changes)) hash === null ? state.delete(path) : state.set(path, hash);
+}
 function fold(index: DesignHistoryIndex, upto: number) {
   const state = new Map(Object.entries(index.base));
   for (const version of index.versions) {
     if (version.n > upto) break;
-    for (const [path, value] of Object.entries(version.changes)) value === null ? state.delete(path) : state.set(path, value);
+    applyChanges(state, version.changes);
   }
   return state;
 }
@@ -67,7 +70,11 @@ export function planDesignHistory(input: { index?: DesignHistoryIndex; before: D
   const put: Record<string, DesignFile> = {}, dropped = new Set<string>();
   // A save made without history (another window, quota fallback) leaves a gap.
   // Record it honestly; content lost in the gap cannot be restored.
-  const head = fold(index, Infinity), gap = changesBetween(head, before);
+  const previousVersion = index.versions.at(-1);
+  const beforePrevious = fold(index, previousVersion ? previousVersion.n - 1 : Infinity);
+  const head = new Map(beforePrevious);
+  if (previousVersion) applyChanges(head, previousVersion.changes);
+  const gap = changesBetween(head, before);
   let changed = false;
   if (input.index && Object.keys(gap).length) {
     index.versions.push({ n: index.next++, first: at, at, by: "system", user: { id: "system", name: "" }, revision: input.before.revision, changes: gap, gap: true }); changed = true;
@@ -82,7 +89,13 @@ export function planDesignHistory(input: { index?: DesignHistoryIndex; before: D
     const last = index.versions.at(-1), stamp = now.getTime();
     const joins = !!last && input.author.by === "human" && last.by === "human" && !input.author.requestId && !last.requestId && last.user.id === input.author.user.id
       && last.restoredFrom === undefined && input.restoredFrom === undefined && !last.gap && stamp - Date.parse(last.at) < budget.idleMs && stamp - Date.parse(last.first) < budget.spanMs;
-    if (joins) { Object.assign(last.changes, changes); last.at = at; last.revision = input.after.revision; if (input.author.user.name) last.user = { ...input.author.user }; }
+    const merged = joins ? changesBetween(beforePrevious, after) : undefined;
+    if (last && merged && Object.keys(merged).length <= DESIGN_FILE_COUNT) {
+      last.changes = merged;
+      last.at = at;
+      last.revision = input.after.revision;
+      if (input.author.user.name) last.user = { ...input.author.user };
+    }
     else index.versions.push({ n: index.next++, first: at, at, by: input.author.by, user: { id: input.author.user.id.slice(0, 200) || "unknown", name: input.author.user.name.slice(0, 100) }, revision: input.after.revision, changes,
       ...(input.author.requestId ? { requestId: input.author.requestId } : {}), ...(input.restoredFrom !== undefined ? { restoredFrom: input.restoredFrom } : {}), ...(input.restoredFrom !== undefined && input.restoredPart ? { restoredPart: true as const } : {}) });
   }
