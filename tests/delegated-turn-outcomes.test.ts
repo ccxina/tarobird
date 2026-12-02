@@ -1661,16 +1661,61 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
       }
     }
 
-    // R6 P2: >5,000-char progress rendered via Feishu rolling-tail preview (both whole-card update
-    // and CardKit element streaming) MUST be tracked by its actual rendered tail slice so a
-    // truncated prefix compact terminal card cannot overwrite the visible tail if backup returns 503.
+    // R7 P2: Short Feishu progress card with `正在输出` footer (rendered as notation markdown without
+    // `run_legacy_footer` ID) MUST settle directly in-place on `runtimeLimit` with 0 backup calls
+    // even when Markdown fallback returns 503.
+    {
+      const SHORT_PROGRESS = "已完成前 2 步短文本核对，正在准备第 3 步。";
+      let shortTerminalUpdates = 0;
+      let shortBackupAttempts = 0;
+      let shortCardBody = "";
+      const shortChannel: any = {
+        profile: "feishu",
+        send: async (_to: string, payload: any) => {
+          if (payload.card) {
+            shortCardBody = JSON.stringify(payload.card);
+            return { messageId: "card_short_feishu" };
+          }
+          shortBackupAttempts += 1;
+          throw new Error("simulated_unnecessary_backup_503");
+        },
+        updateCard: async (_id: string, card: any) => {
+          const serialized = JSON.stringify(card);
+          if (serialized.includes("运行上限")) shortTerminalUpdates += 1;
+          shortCardBody = serialized;
+        },
+      };
+      const shortCtrl = (await createCoreRunCardController({
+        channel: shortChannel,
+        chatId: "chat_short_feishu",
+        conversationKey: "feishu:chat_short_feishu",
+        bridgeChatType: "private",
+        locale: "zh",
+        elementStream: false,
+      }))!;
+      await shortCtrl.apply({ type: "assistant_text", text: SHORT_PROGRESS, delta: true });
+      await waitFor(() => shortCardBody.includes(SHORT_PROGRESS) && shortCardBody.includes("正在输出"));
+      await shortCtrl.runtimeLimit(1);
+      expect(shortTerminalUpdates).toBe(1);
+      expect(shortBackupAttempts).toBe(0);
+      expect(shortCardBody).toContain(SHORT_PROGRESS);
+      expect(shortCardBody).toContain("运行上限");
+      expect(shortCardBody).not.toContain("正在输出");
+    }
+
+    // R6 P2 & R7 P3: >5,000-char progress rendered via Feishu rolling-tail preview (both whole-card
+    // update and real `managedCards.updateElement` CardKit streaming) MUST track actual rendered
+    // tail slices so a prefix-truncated compact terminal card cannot overwrite the visible tail on
+    // backup 503, and only overwrites AFTER all backup chunks succeed.
     const LONG_PREFIX = `LONG_PREFIX_START\n${"早期日志步骤核对记录。".repeat(650)}\n`;
     const VISIBLE_TAIL = "SUBSTANTIVE_ROLLING_TAIL_RESULT_20261202";
     const LONG_PROGRESS = `${LONG_PREFIX}${VISIBLE_TAIL}`;
     for (const mode of ["whole-card", "element-stream"] as const) {
       for (const backupSucceeds of [false, true]) {
         const markdownSent: string[] = [];
+        const events: string[] = [];
         let terminalCompactOverwrites = 0;
+        let elementUpdateCalls = 0;
         let lastCardBody = "";
         let lastElementContent = "";
         const fakeChannel: any = {
@@ -1684,6 +1729,7 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
             }
             if (!backupSucceeds) throw new Error("simulated_rolling_backup_503");
             markdownSent.push(String(payload.markdown ?? payload.text ?? ""));
+            events.push("backup_markdown");
             return { messageId: `md_rolling_${markdownSent.length}` };
           },
           updateCard: async (_id: string, card: any) => {
@@ -1691,27 +1737,36 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
             if (serialized.includes("运行上限")) {
               if (serialized.includes("collapsible_panel")) throw new Error("reject_full_terminal_card");
               terminalCompactOverwrites += 1;
+              events.push("compact_overwrite");
             }
             lastCardBody = serialized;
           },
           ...(mode === "element-stream"
             ? {
-                createCardEntity: async (card: any) => {
-                  lastCardBody = JSON.stringify(card);
-                  return { cardId: "card_entity_rolling_1" };
-                },
-                sendCardEntity: async () => ({ messageId: "msg_entity_rolling_1" }),
-                updateCardEntity: async (_cardId: string, card: any) => {
-                  const serialized = JSON.stringify(card);
-                  if (serialized.includes("运行上限")) {
-                    if (serialized.includes("collapsible_panel")) throw new Error("reject_full_terminal_card");
-                    terminalCompactOverwrites += 1;
-                  }
-                  lastCardBody = serialized;
-                },
-                updateCardElement: async (_cardId: string, _elementId: string, content: string) => {
-                  lastElementContent = content;
-                  lastCardBody = content;
+                managedCards: {
+                  send: async (_chatId: string, card: object) => {
+                    const serialized = JSON.stringify(card);
+                    if (serialized.includes("运行上限")) return undefined;
+                    lastCardBody = serialized;
+                    return { messageId: "msg_entity_rolling_1", cardId: "card_entity_rolling_1", sequence: 1 };
+                  },
+                  update: async (_handle: any, card: object) => {
+                    const serialized = JSON.stringify(card);
+                    if (serialized.includes("运行上限")) {
+                      if (serialized.includes("collapsible_panel")) return false;
+                      terminalCompactOverwrites += 1;
+                      events.push("compact_overwrite");
+                    }
+                    lastCardBody = serialized;
+                    return true;
+                  },
+                  updateElement: async (_handle: any, _elementId: string, content: string) => {
+                    elementUpdateCalls += 1;
+                    lastElementContent = content;
+                    lastCardBody = content;
+                    if (content.includes(VISIBLE_TAIL)) events.push("element_tail");
+                    return true;
+                  },
                 },
               }
             : {}),
@@ -1727,8 +1782,12 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
         if (mode === "element-stream") {
           await ctrl.apply({ type: "assistant_text", text: "初始段。", delta: true });
           await waitFor(() => lastCardBody.includes("初始段。"));
+          // Let the leading-edge full patch finish recording `remoteStructureSig` / `remoteLiveElementId`.
+          await new Promise((resolve) => setTimeout(resolve, 30));
           await ctrl.apply({ type: "assistant_text", text: `\n${LONG_PROGRESS}`, delta: true });
-          await waitFor(() => lastElementContent.includes(VISIBLE_TAIL) || lastCardBody.includes(VISIBLE_TAIL));
+          // Strictly assert the rolling tail was delivered through `managedCards.updateElement`!
+          await waitFor(() => elementUpdateCalls > 0 && lastElementContent.includes(VISIBLE_TAIL));
+          expect(events).toContain("element_tail");
         } else {
           await ctrl.apply({ type: "assistant_text", text: LONG_PROGRESS, delta: true });
           await waitFor(() => lastCardBody.includes(VISIBLE_TAIL));
@@ -1744,6 +1803,8 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
           expect(combinedBackup).toContain(VISIBLE_TAIL);
           expect(combinedBackup).toContain("LONG_PREFIX_START");
           expect(terminalCompactOverwrites).toBe(1);
+          // Every backup chunk must land BEFORE the compact terminal overwrite!
+          expect(events.indexOf("compact_overwrite")).toBeGreaterThan(events.lastIndexOf("backup_markdown"));
         }
       }
     }

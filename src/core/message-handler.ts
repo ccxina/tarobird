@@ -3495,6 +3495,9 @@ export async function createCoreRunCardController(input: {
     for (let index = 1; index < elements.length; index++) {
       const el = elements[index];
       if (!el || el.tag !== "markdown" || typeof el.content !== "string") continue;
+      // Footers (`正在输出`), stop notices, and delivery notes all render via `noteElement`
+      // (`text_size: "notation"`), never actual assistant progress prose.
+      if (el.text_size === "notation") continue;
       if (typeof el.element_id === "string" && skippedIds.has(el.element_id)) continue;
       const content = el.content.trim();
       if (!content) continue;
