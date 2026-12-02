@@ -83,9 +83,11 @@ interface GoalWatcher {
 
 interface PendingSteer {
   text: string;
-  onOutcome?: (outcome: SteeringApplication) => void;
+  onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void;
   confirmed: boolean;
   settled: boolean;
+  adoptedViaLive?: boolean;
+  liveMessage?: NonNullable<OmpSessionEntry["message"]>;
 }
 
 interface OmpHistoryInput {
@@ -99,8 +101,13 @@ interface ActiveOmpTurn {
   promptId?: string;
   manualCompaction?: true;
   input: CodexUserMessageInput;
+  originalPromptText: string;
+  sawOriginalUserMessage: boolean;
+  hadLiveSplit: boolean;
   textChunks: string[];
+  segmentTextChunks: string[];
   finalText?: string;
+  segmentFinalText?: string;
   thinkingChunks: string[];
   commandOutputs: string[];
   usage: { inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; hasData: boolean };
@@ -1288,7 +1295,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     // Take the history boundary before sending the prompt. OMP can append
     // assistant entries before a read issued from message_start is answered.
     let historyInput: OmpHistoryInput | undefined;
-    if (input.onEngineEvent && !isAuthorizedOmpSlash) {
+    if (!isAuthorizedOmpSlash) {
       const before = await worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>({ type: "get_entries" }, 1500)
         .then(r => r.data).catch(() => undefined);
       if (Array.isArray(before?.entries) && (before.leafId === null || activeEntryBranch(before.entries, before.leafId).length > 0)) {
@@ -1307,8 +1314,12 @@ export class OmpRpcAdapter implements CodexAdapter {
       const turn: ActiveOmpTurn = {
         promptId,
         input,
+        originalPromptText: promptText,
+        sawOriginalUserMessage: false,
+        hadLiveSplit: false,
         historyInput,
         textChunks: [],
+        segmentTextChunks: [],
         thinkingChunks: [],
         commandOutputs: [],
         usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0, hasData: false },
@@ -1384,7 +1395,11 @@ export class OmpRpcAdapter implements CodexAdapter {
     const turn: ActiveOmpTurn = {
       manualCompaction: true,
       input,
+      originalPromptText: "",
+      sawOriginalUserMessage: true,
+      hadLiveSplit: false,
       textChunks: [],
+      segmentTextChunks: [],
       thinkingChunks: [],
       commandOutputs: [],
       usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0, hasData: false },
@@ -1456,7 +1471,7 @@ export class OmpRpcAdapter implements CodexAdapter {
   /** Native CodexAdapter mid-turn steering (aligned with Codex, Claude, and Pi). */
   async steerActiveTurn(
     sessionId: string,
-    input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication) => void },
+    input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void },
   ): Promise<boolean> {
     const reject = (reason: EngineSteeringRejectedError["reason"]): boolean => {
       if (input.throwOnError) throw new EngineSteeringRejectedError(reason);
@@ -2154,11 +2169,23 @@ export class OmpRpcAdapter implements CodexAdapter {
         }
       }
       // Detect real adoption of queued steers when omp delivers them into the turn.
+      // Never match the turn's own original prompt message against a pending steer.
+      const isOriginalPromptMessage = !turn.sawOriginalUserMessage
+        && (delivered === turn.originalPromptText || delivered.trim() === turn.originalPromptText.trim());
+      if (isOriginalPromptMessage) {
+        turn.sawOriginalUserMessage = true;
+        return;
+      }
       if (delivered.trim()) {
         const match = turn.pendingSteers.find(s => !s.settled && s.text.trim() === delivered.trim());
         if (match) {
           match.settled = true;
-          match.onOutcome?.({ status: "applied", via: "fold" });
+          match.adoptedViaLive = true;
+          match.liveMessage = event.message as NonNullable<OmpSessionEntry["message"]>;
+          turn.hadLiveSplit = true;
+          turn.segmentFinalText = undefined;
+          turn.segmentTextChunks = [];
+          match.onOutcome?.({ status: "applied", via: "fold" }, { live: true });
         }
       }
       return;
@@ -2170,6 +2197,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       const sub = event.assistantMessageEvent as { type?: unknown; delta?: unknown };
       if (sub.type === "text_delta" && typeof sub.delta === "string") {
         turn?.textChunks.push(sub.delta);
+        if (turn?.hadLiveSplit) turn.segmentTextChunks.push(sub.delta);
         void emit?.({ type: "assistant_text", text: sub.delta, delta: true });
       } else if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
         turn?.thinkingChunks.push(sub.delta);
@@ -2179,7 +2207,10 @@ export class OmpRpcAdapter implements CodexAdapter {
     }
     if (event.type === "message_end" && event.message && (event.message as { role?: unknown }).role === "assistant") {
       const text = extractMessageText(event.message);
-      if (turn && text) turn.finalText = text;
+      if (turn && text) {
+        turn.finalText = text;
+        if (turn.hadLiveSplit) turn.segmentFinalText = text;
+      }
       const usage = extractMessageUsage(event.message);
       if (turn && usage) {
         turn.usage.hasData = true;
@@ -2331,7 +2362,9 @@ export class OmpRpcAdapter implements CodexAdapter {
       return;
     }
 
-    const text = (turn.finalText || turn.textChunks.join("") || turn.commandOutputs.join("\n")).trim();
+    const text = turn.hadLiveSplit
+      ? (turn.segmentFinalText || turn.segmentTextChunks.join("") || "").trim()
+      : (turn.finalText || turn.textChunks.join("") || turn.commandOutputs.join("\n")).trim();
 
     // Keep worker.activeTurn occupied until metadata refresh and resolution finish so no concurrent turn interleaves!
     const finalizeAsync = async () => {
@@ -2348,16 +2381,49 @@ export class OmpRpcAdapter implements CodexAdapter {
           }
           if (entriesRes?.leafId) {
             const branch = activeEntryBranch(entriesRes.entries, entriesRes.leafId);
-            // Reconcile any steers whose adoption wasn't seen via message_start against the real transcript.
+            const inputId = matchHistoryInput(turn.historyInput, branch);
+            const inputIndex = inputId ? branch.findIndex(entry => entry.id === inputId && isUserMessageEntry(entry)) : -1;
+            // Reconcile unsettled steers strictly against NEW user entries added after
+            // this turn's own original input (never matching historical turns, the turn's
+            // original prompt, or entries already claimed by another steer).
+            let currentTurnSteerEntries: OmpSessionEntry[] = [];
+            if (inputIndex >= 0) {
+              currentTurnSteerEntries = branch.slice(inputIndex + 1).filter(isUserMessageEntry);
+            } else if (turn.historyInput) {
+              const prevStart = turn.historyInput.previousLeaf !== null
+                ? branch.findIndex(entry => entry.id === turn.historyInput!.previousLeaf)
+                : -1;
+              if (turn.historyInput.previousLeaf === null || prevStart >= 0) {
+                const appendedUsers = branch
+                  .slice(prevStart + 1)
+                  .filter(entry => !turn.historyInput!.previousIds.has(entry.id) && isUserMessageEntry(entry));
+                currentTurnSteerEntries = appendedUsers.length > 0
+                  && extractMessageText(appendedUsers[0]!.message).trim() === turn.originalPromptText.trim()
+                  ? appendedUsers.slice(1)
+                  : appendedUsers;
+              }
+            }
+            const remainingCandidates = [...currentTurnSteerEntries];
+            for (const steer of turn.pendingSteers) {
+              if (!steer.adoptedViaLive) continue;
+              const liveIdx = remainingCandidates.findIndex(entry =>
+                (steer.liveMessage && isDeepStrictEqual(entry.message, steer.liveMessage))
+                || extractMessageText(entry.message).trim() === steer.text.trim(),
+              );
+              if (liveIdx >= 0) remainingCandidates.splice(liveIdx, 1);
+            }
             for (const steer of turn.pendingSteers) {
               if (steer.settled) continue;
-              const adopted = branch.some(entry => isUserMessageEntry(entry) && extractMessageText(entry.message).trim() === steer.text.trim());
+              const matchIdx = remainingCandidates.findIndex(entry => extractMessageText(entry.message).trim() === steer.text.trim());
+              const adopted = matchIdx >= 0;
+              if (adopted) remainingCandidates.splice(matchIdx, 1);
               if (!adopted && !steer.confirmed) continue;
               steer.settled = true;
-              steer.onOutcome?.(adopted ? { status: "applied", via: "fold" } : { status: "dropped", reason: "not_started" });
+              steer.onOutcome?.(
+                adopted ? { status: "applied", via: "fold" } : { status: "dropped", reason: "not_started" },
+                { live: false },
+              );
             }
-            const inputId = matchHistoryInput(turn.historyInput, branch);
-            const inputIndex = branch.findIndex(entry => entry.id === inputId && isUserMessageEntry(entry));
             if (inputId && inputIndex >= 0) {
               const fork = inputIndex < branch.length - 1;
               await turn.input.onEngineEvent?.({
@@ -2384,7 +2450,12 @@ export class OmpRpcAdapter implements CodexAdapter {
         if (worker.activeTurn === turn) worker.activeTurn = undefined;
         worker.lastUsedAt = Date.now();
       }
-      turn.resolve({ sessionId: worker.sessionKey, text, ...(usage ? { usage } : {}) });
+      turn.resolve({
+        sessionId: worker.sessionKey,
+        text,
+        ...(turn.hadLiveSplit ? { finalTextScope: "segment" as const } : {}),
+        ...(usage ? { usage } : {}),
+      });
     };
     void finalizeAsync();
   }

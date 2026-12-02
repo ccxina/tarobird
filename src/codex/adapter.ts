@@ -129,6 +129,8 @@ export interface EngineContextUsage {
 
 export interface CodexAdapterResponse {
   text: string;
+  /** Whether `text` is scoped strictly to the final post-split segment (`"segment"`) or accumulates the whole turn (`"turn"`). */
+  finalTextScope?: "turn" | "segment";
   sessionId?: string;
   usage?: AdapterUsage;
   /** Claude's native command/stream evidence; an ended turn is not goal success. */
@@ -595,7 +597,7 @@ export interface CodexAdapter {
   // when the engine accepted the steer; false means no active/addressable turn.
   // Explicit App steering must report failure without silently queueing it.
   // throwOnError preserves uncertain RPC outcomes instead of claiming rejection.
-  steerActiveTurn?(sessionId: string, input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication) => void }): Promise<boolean>;
+  steerActiveTurn?(sessionId: string, input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void }): Promise<boolean>;
   nativeInputCapability?(sessionId: string): NativeInputCapability | undefined;
   backgroundInputTarget?(sessionId: string, ownerKey: string): string | undefined;
   controlNativeInput?(sessionId: string, input: { inputId: string; action: NativeInputAction }): Promise<NativeInputControlResult>;

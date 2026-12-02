@@ -38,9 +38,13 @@ export function createSteerSplitCoordinator(input: {
     return splitPromise;
   };
   return {
-    onOutcome: (application: SteeringApplication): void => {
+    onOutcome: (application: SteeringApplication, meta?: { live?: boolean }): void => {
       sawOutcome = true;
       input.reportOutcome?.(application);
+      // Late post-stream reconciliation (e.g. transcript lookup during finalize)
+      // updates the steer receipt truthfully without fabricating a post-hoc split
+      // after deltas have already streamed into the earlier card.
+      if (meta?.live === false) return;
       if (application.status === "applied" || application.status === "absorbed") {
         void splitOnce();
       }

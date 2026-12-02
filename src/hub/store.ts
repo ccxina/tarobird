@@ -1269,18 +1269,102 @@ export class HubStore {
     });
     if (event) this.emit(event);
   }
+  private isForegroundNativeRunBlocks(blocks: Block[]): boolean {
+    return blocks.some((block) => block.type === "card"
+      && Boolean(nativeRun(block))
+      && block.extra?.scopedRun === undefined
+      && !answerFollowup(block));
+  }
+  private stripInteractiveCardButtons(elements: CardElement[]): CardElement[] {
+    const out: CardElement[] = [];
+    for (const el of elements) {
+      if (el.type === "button" || el.actionId) continue;
+      if (el.children) {
+        const children = this.stripInteractiveCardButtons(el.children);
+        if (el.type === "buttonGroup" && children.length === 0) continue;
+        out.push({ ...el, children });
+      } else {
+        out.push(el);
+      }
+    }
+    return out;
+  }
+  private sealedForegroundRunMessage(old: Message, now: number): Message | undefined {
+    if (old.authorType !== "bot" || old.status === "deleted") return undefined;
+    if (!this.isForegroundNativeRunBlocks(old.blocks)) return undefined;
+    const needsSeal = ["pending", "streaming"].includes(old.status)
+      || old.blocks.some((block) => block.type === "card" && block.extra?.scopedRun === undefined && Boolean(nativeRun(block)) && isRunActive(nativeRun(block)!.phase));
+    if (!needsSeal) return undefined;
+    const blocks = old.blocks.map((block): Block => {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) return block;
+      const run = nativeRun(block);
+      if (!run) return block;
+      const nextRev = run.revision + 1;
+      const plan = runPlanPreview(block, run);
+      return {
+        ...block,
+        elements: this.stripInteractiveCardButtons(block.elements),
+        extra: {
+          ...block.extra,
+          ...(plan ? { nativeRunPlan: { ...plan, items: plan.items.map((item) => ({ ...item })), revision: nextRev } } : {}),
+          nativeRun: {
+            ...JSON.parse(JSON.stringify(run)),
+            phase: "done",
+            revision: nextRev,
+            updatedAt: now,
+            endedAt: run.endedAt ?? now,
+          },
+        },
+      };
+    });
+    return {
+      ...old,
+      status: "complete",
+      version: old.version + 1,
+      blocks,
+    };
+  }
+  /** Atomically settle earlier foreground streaming run cards for the same turn
+   * inside the caller's SQLite write transaction so a transient seal patch
+   * failure can never leave a superseded segment stuck in streaming/running. */
+  private readonly autoSealedRunMessageIds = new Set<string>();
+  private async settleSupersededForegroundRunsInTransaction(
+    botId: string,
+    conversationId: string,
+    replyTo: string,
+    excludeMessageId?: string,
+  ): Promise<HubEvent[]> {
+    const rows = await this.db.all<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,rowid",
+      [conversationId, replyTo, botId],
+    );
+    const now = Date.now();
+    const settledEvents: HubEvent[] = [];
+    for (const row of rows) {
+      if (excludeMessageId && row.id === excludeMessageId) continue;
+      const prior = this.decodeMessage(row);
+      const sealed = this.sealedForegroundRunMessage(prior, now);
+      if (!sealed) continue;
+      await this.saveMessage(sealed);
+      this.autoSealedRunMessageIds.add(sealed.id);
+      settledEvents.push(await this.append(conversationId, "message.updated", sealed));
+    }
+    return settledEvents;
+  }
   async publishBotMessage(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<Message> {
     const result = await this.db.transaction(() => this.publishBotMessageInTransaction(botId, input, validatePublication));
+    for (const event of result.settledEvents ?? []) this.emit(event);
     if (result.event) this.emit(result.event);
     return result.message;
   }
   /** Caller holds db.transaction and passes the returned event to emitCommitted after commit. */
-  async publishBotMessageInTransaction(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<{ message: Message; event?: HubEvent }> {
+  async publishBotMessageInTransaction(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<{ message: Message; event?: HubEvent; settledEvents?: HubEvent[] }> {
     await this.requireBot(botId, input.conversationId);
     const row = input.id ? await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [input.id]) : undefined;
     if (row && (row.author_id !== botId || row.author_type !== "bot" || row.conversation_id !== input.conversationId)) throw new HubError("message_forbidden", 403);
     const old = row ? this.decodeMessage(row) : undefined;
-    if (old && input.version !== undefined && input.version <= old.version) return { message: old };
+    const supersedeAutoSeal = Boolean(old && input.status === "complete" && this.autoSealedRunMessageIds.has(old.id));
+    if (old && !supersedeAutoSeal && input.version !== undefined && input.version <= old.version) return { message: old };
     if (input.runPlanRefresh) {
       const before = old?.blocks.length === 1 ? old.blocks[0] : undefined;
       const after = input.blocks.length === 1 ? input.blocks[0] : undefined;
@@ -1321,10 +1405,18 @@ export class HubStore {
       const extra = { ...block.extra };
       delete extra[RUN_PLAN_ACTIVITY];
       return { ...block, extra };
-    })), status: input.status ?? "complete", version: input.version ?? ((old?.version ?? 0) + 1), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? await this.nextMessageCreatedAtInTransaction(input.conversationId) });
+    })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? await this.nextMessageCreatedAtInTransaction(input.conversationId) });
     validatePublication?.(message.blocks, old?.blocks ?? []);
+    const settledEvents = !old && replyTo && this.isForegroundNativeRunBlocks(message.blocks)
+      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id)
+      : undefined;
     await this.saveMessage(message);
-    return { message, event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message) };
+    if (supersedeAutoSeal && old) this.autoSealedRunMessageIds.delete(old.id);
+    return {
+      message,
+      event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message),
+      ...(settledEvents?.length ? { settledEvents } : {}),
+    };
   }
   private async previousPlanCardActivity(message: Message): Promise<{ contentSeq: number; contentAt: number }> {
     const { seq } = (await this.db.get<{ seq: number }>(replayHeadSql, [message.conversationId]))!;
@@ -1410,7 +1502,33 @@ export class HubStore {
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
   pendingForBot(botId: string): Promise<Message[]> { return this.db.serial(async () => (await this.db.all<MessageRow>("SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' ORDER BY m.created_at,m.rowid", [botId])).map((r) => this.decodeMessage(r))); }
-  async acknowledgeDelivery(botId: string, id: string): Promise<void> { await this.db.serial(() => this.db.run("UPDATE deliveries SET status='accepted' WHERE message_id=? AND bot_id=? AND status='pending'", [id, botId])); }
+  async acknowledgeDelivery(botId: string, id: string): Promise<void> {
+    const settledEvents = await this.db.transaction(async () => {
+      await this.db.run("UPDATE deliveries SET status='accepted' WHERE message_id=? AND bot_id=? AND status='pending'", [id, botId]);
+      const input = await this.db.get<{ conversation_id: string }>("SELECT conversation_id FROM messages WHERE id=?", [id]);
+      if (!input) return [];
+      // Only atomically seal earlier foreground segments when this turn actually
+      // split into multiple foreground run cards (never touching single-card
+      // autonomous goals or scoped background tasks).
+      const rows = await this.db.all<MessageRow>(
+        "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,rowid",
+        [input.conversation_id, id, botId],
+      );
+      const foregroundCards = rows.map((row) => this.decodeMessage(row)).filter((m) => this.isForegroundNativeRunBlocks(m.blocks));
+      if (foregroundCards.length < 2) return [];
+      const now = Date.now();
+      const events: HubEvent[] = [];
+      for (const prior of foregroundCards.slice(0, -1)) {
+        const sealed = this.sealedForegroundRunMessage(prior, now);
+        if (!sealed) continue;
+        await this.saveMessage(sealed);
+        this.autoSealedRunMessageIds.add(sealed.id);
+        events.push(await this.append(input.conversation_id, "message.updated", sealed));
+      }
+      return events;
+    });
+    for (const event of settledEvents) this.emit(event);
+  }
   /** Close one failed input atomically. A disconnected socket alone is not a
    * failed turn: only its owning instance's durable receipt takes this path. */
   async failDelivery(botId: string, messageId: string, reason: "interrupted" | "failed"): Promise<void> {

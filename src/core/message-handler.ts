@@ -2557,7 +2557,7 @@ async function runNormalizedCoreMessage(
       }
 
       return await runAuthorizedCoreTurnWithReactions(input, normalized, async () => {
-        const resolveRunCardFinalText = (text: string): string => runCard?.resolveFinalText(text) ?? text;
+        const resolveRunCardFinalText = (text: string, scope?: "turn" | "segment"): string => runCard?.resolveFinalText(text, scope) ?? text;
         // Keep confirmed side effects outside an engine result: an engine can
         // fail after publishing, and repair attempts share the same user turn.
         const appDeliveries = new Map<string, AppDeliveryReceipt>();
@@ -2566,7 +2566,7 @@ async function runNormalizedCoreMessage(
           const cleaned = await stripAlreadyDeliveredAppArtifacts(text, [...appDeliveries.values()]);
           return cleaned || (appDeliveries.size ? hostT(locale, "附件已发送。") : cleaned);
         };
-        const resolveFinalText = async (text: string): Promise<string> => cleanAppDeliveryText(resolveRunCardFinalText(text));
+        const resolveFinalText = async (text: string, scope?: "turn" | "segment"): Promise<string> => cleanAppDeliveryText(resolveRunCardFinalText(text, scope));
         const deliveryPreflight = { stateDir: input.stateDir, requestOutputDir, workspaceOverride };
         const bridgeTurnInput: Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0] = {
           chatId: normalized.bridgeAccessChatId,
@@ -2713,7 +2713,7 @@ async function runNormalizedCoreMessage(
             },
           });
         }
-        result = { ...result, text: await resolveFinalText(result.text) };
+        result = { ...result, text: await resolveFinalText(result.text, result.finalTextScope) };
         if (!appDeliveries.size && await isSuspectedStaleCoreResponse({
           stateDir: input.stateDir,
           conversationKey: normalized.conversationKey,
@@ -2748,7 +2748,7 @@ async function runNormalizedCoreMessage(
             replyContext: undefined,
             onEngineEvent: handleEngineEvent,
           });
-          const repairedText = await resolveFinalText(repaired.text);
+          const repairedText = await resolveFinalText(repaired.text, repaired.finalTextScope);
           result = {
             ...repaired,
             text: !appDeliveries.size && await shouldRepairCoreDeliveryFollowup(commandText, repairedText, deliveryPreflight)
@@ -2809,7 +2809,7 @@ async function runNormalizedCoreMessage(
             replyContext: undefined,
             onEngineEvent: handleEngineEvent,
           });
-          const repairedText = await resolveFinalText(repaired.text);
+          const repairedText = await resolveFinalText(repaired.text, repaired.finalTextScope);
           const repairedDeliveryDirectivePreflight = await preflightCoreResponseDeliveryDirectives(
             repairedText,
             deliveryPreflight,
@@ -3244,7 +3244,7 @@ export interface CoreRunCardController {
   /** Start a new engine attempt so repair-turn text cannot reuse an earlier attempt's narration. */
   beginAnswerAttempt(): void;
   /** Resolve a terminal result against user-visible assistant text from this attempt. */
-  resolveFinalText(text: string): string;
+  resolveFinalText(text: string, scope?: "turn" | "segment"): string;
   /** Show the final answer while its files/cards are still being delivered. */
   beginDelivery(text: string): Promise<CoreRunFinishResult>;
   /** Finalize with the answer; resolves to whether/how the answer was shown in a card. */
@@ -3355,17 +3355,49 @@ export async function createCoreRunCardController(input: {
   const FULL_UPDATE_DEGRADE_THRESHOLD = 2;
   let segmentId = 0;
   let splitPending = false;
+  let resolvedFinalTextSegment: number | undefined;
   const publishedRawTexts: string[] = [];
+  type FrozenSegment = {
+    keep: boolean;
+    rawTexts: string[];
+    card: Record<string, unknown>;
+    compactCard: Record<string, unknown>;
+  };
+  type SegmentRecord = {
+    id: number;
+    messageId: string;
+    handle: ManagedCardHandle | undefined;
+    frozen?: FrozenSegment;
+    publishedTextsRecorded: boolean;
+    settled: boolean;
+  };
+  let activeSegment: SegmentRecord = {
+    id: 0,
+    messageId: sent.messageId,
+    handle,
+    publishedTextsRecorded: false,
+    settled: false,
+  };
   type UnsealedSegment = {
+    record: SegmentRecord;
     messageId: string;
     handle: ManagedCardHandle | undefined;
     card: Record<string, unknown>;
     compactCard: Record<string, unknown>;
     recall: boolean;
+    create?: boolean;
   };
   const unsealedSegments: UnsealedSegment[] = [];
   let unsealedTimer: ReturnType<typeof setTimeout> | undefined;
   let unsealedFailures = 0;
+  const MAX_UNSEALED_RETRIES = 24;
+  const recordSegmentPublishedTexts = (record: SegmentRecord): void => {
+    if (record.publishedTextsRecorded || !record.frozen?.keep || !record.messageId) return;
+    record.publishedTextsRecorded = true;
+    for (const raw of record.frozen.rawTexts) {
+      publishedRawTexts.push(raw);
+    }
+  };
   const isAskToolName = (name: string): boolean => /^AskUserQuestion$|^request_user_input/i.test(name);
   const hasVisibleSegmentContent = (runState: CoreRunState): boolean => (
     runState.blocks.some((block) =>
@@ -3384,7 +3416,15 @@ export async function createCoreRunCardController(input: {
       return true;
     }) ?? false)
   );
-  const stripPublishedTextPrefix = (text: string, preserveDirectives = false): string => {
+  const stripPublishedTextPrefix = (
+    text: string,
+    scope: "turn" | "segment" | undefined = undefined,
+    preserveDirectives = false,
+  ): string => {
+    // When an adapter explicitly scopes its final text to the post-split
+    // segment (e.g. OMP message_end after live steer adoption), never strip
+    // anything even if the new reply legitimately repeats an earlier heading.
+    if (scope === "segment") return text;
     if (!publishedRawTexts.length || !text) return text;
     const currentTextBlocks = state.blocks.filter(
       (block): block is Extract<CoreRunState["blocks"][number], { kind: "text" }> => block.kind === "text",
@@ -3413,9 +3453,13 @@ export async function createCoreRunCardController(input: {
       const isLineOrEnd = after.length === 0 || /^\r?\n/.test(after);
       const afterTrimmed = after.trimStart();
       const matchesStreamedRemainder = currentTrimmed.length > 0
-        && (afterTrimmed === currentTrimmed || (lastCurrentTrimmed.length > 0 && afterTrimmed === lastCurrentTrimmed));
-      // Never cut inside a word or mid-sentence unless the remainder exactly equals
-      // what this continuation segment actually streamed (e.g. concatenated token deltas).
+        && (
+          afterTrimmed === currentTrimmed
+          || afterTrimmed.startsWith(currentTrimmed)
+          || (lastCurrentTrimmed.length > 0 && (afterTrimmed === lastCurrentTrimmed || afterTrimmed.startsWith(lastCurrentTrimmed)))
+        );
+      // Never cut inside a word or mid-sentence unless the remainder aligns
+      // with what this continuation segment actually streamed.
       if (!isLineOrEnd && !matchesStreamedRemainder) {
         return text;
       }
@@ -3424,6 +3468,7 @@ export async function createCoreRunCardController(input: {
     }
     const strippedPrefix = text.slice(0, text.length - remaining.length);
     if (preserveDirectives && (/\[send-(?:file|image):|```file:|<tool\b/u.test(strippedPrefix))) {
+      resolvedFinalTextSegment = undefined;
       return text;
     }
     const candidate = remaining.replace(/^\s+/, "");
@@ -3432,13 +3477,15 @@ export async function createCoreRunCardController(input: {
       return "";
     }
     if (currentTrimmed) {
-      const matchesCurrent = candidate.trim() === currentTrimmed
-        || (lastCurrentTrimmed.length > 0 && candidate.trim() === lastCurrentTrimmed);
+      const trimmedCandidate = candidate.trim();
+      const matchesCurrent = trimmedCandidate === currentTrimmed
+        || trimmedCandidate.startsWith(currentTrimmed)
+        || (lastCurrentTrimmed.length > 0 && (trimmedCandidate === lastCurrentTrimmed || trimmedCandidate.startsWith(lastCurrentTrimmed)));
       return matchesCurrent ? candidate : text;
     }
-    // No continuation deltas were streamed: only strip when every prior segment
-    // ended on a line break (unambiguous multi-segment accumulated result).
-    return allNewlineOrEndBoundaries ? candidate : text;
+    // No continuation deltas were streamed: strip only when every prior
+    // segment ended on a line break (or explicit full-turn scope).
+    return (scope === "turn" || allNewlineOrEndBoundaries) ? candidate : text;
   };
   const tryUpdateTarget = async (
     targetMessageId: string,
@@ -3463,17 +3510,50 @@ export async function createCoreRunCardController(input: {
   const tryUpdate = async (card: Record<string, unknown>, options?: CardUpdateOptions): Promise<boolean> =>
     await tryUpdateTarget(sent.messageId, handle, card, options);
   const sealSegmentOnce = async (segment: UnsealedSegment): Promise<boolean> => {
+    if (segment.create) {
+      const managed = await sendManagedCard(input.channel, input.chatId, segment.card, {
+        replyTo: input.replyTo,
+        ...(input.replyInThread ? { replyInThread: true } : {}),
+      });
+      if (managed) {
+        segment.record.messageId = managed.messageId;
+        segment.record.handle = managed;
+        segment.record.settled = true;
+        recordSegmentPublishedTexts(segment.record);
+        return true;
+      }
+      const inline = await trySendFreshInlineCard(segment.card);
+      if (inline) {
+        segment.record.messageId = inline.messageId;
+        segment.record.handle = undefined;
+        segment.record.settled = true;
+        recordSegmentPublishedTexts(segment.record);
+        return true;
+      }
+      return false;
+    }
     if (segment.recall) {
-      if (!input.channel.recallMessage) return true;
+      if (!input.channel.recallMessage) {
+        segment.record.settled = true;
+        return true;
+      }
       try {
         await input.channel.recallMessage(segment.messageId);
+        segment.record.settled = true;
         return true;
       } catch {
         return false;
       }
     }
-    if (await tryUpdateTarget(segment.messageId, segment.handle, segment.card)) return true;
-    return await tryUpdateTarget(segment.messageId, segment.handle, segment.compactCard);
+    if (await tryUpdateTarget(segment.messageId, segment.handle, segment.card)) {
+      segment.record.settled = true;
+      return true;
+    }
+    if (await tryUpdateTarget(segment.messageId, segment.handle, segment.compactCard)) {
+      segment.record.settled = true;
+      return true;
+    }
+    return false;
   };
   const flushUnsealedSegments = async (maxAttempts = 1): Promise<void> => {
     for (let attempt = 0; attempt < maxAttempts && unsealedSegments.length > 0; attempt++) {
@@ -3491,17 +3571,69 @@ export async function createCoreRunCardController(input: {
     }
   };
   const scheduleUnsealedRetry = (): void => {
-    if (terminal || !unsealedSegments.length || unsealedTimer) return;
+    if (!unsealedSegments.length || unsealedTimer || unsealedFailures >= MAX_UNSEALED_RETRIES) return;
     unsealedFailures++;
-    const delay = Math.min(2000, 250 * 2 ** Math.min(unsealedFailures - 1, 3));
+    const delay = Math.min(2000, 150 * 2 ** Math.min(unsealedFailures - 1, 4));
     unsealedTimer = setTimeout(() => {
       unsealedTimer = undefined;
       void enqueuePatch(async () => {
         await flushUnsealedSegments(1);
-        if (!terminal && unsealedSegments.length > 0) scheduleUnsealedRetry();
+        if (unsealedSegments.length > 0) scheduleUnsealedRetry();
       });
     }, delay);
     unsealedTimer.unref?.();
+  };
+  const settleFrozenSegment = async (record: SegmentRecord): Promise<void> => {
+    if (record.settled || !record.frozen) return;
+    const frozen = record.frozen;
+    if (frozen.keep) {
+      if (record.messageId) {
+        recordSegmentPublishedTexts(record);
+        const segment: UnsealedSegment = {
+          record,
+          messageId: record.messageId,
+          handle: record.handle,
+          card: frozen.card,
+          compactCard: frozen.compactCard,
+          recall: false,
+        };
+        if (!await sealSegmentOnce(segment)) {
+          unsealedSegments.push(segment);
+          scheduleUnsealedRetry();
+        }
+      } else {
+        const segment: UnsealedSegment = {
+          record,
+          messageId: "",
+          handle: undefined,
+          card: frozen.card,
+          compactCard: frozen.compactCard,
+          recall: false,
+          create: true,
+        };
+        if (!await sealSegmentOnce(segment)) {
+          unsealedSegments.push(segment);
+          scheduleUnsealedRetry();
+        }
+      }
+      return;
+    }
+    if (record.messageId && input.channel.recallMessage) {
+      const segment: UnsealedSegment = {
+        record,
+        messageId: record.messageId,
+        handle: record.handle,
+        card: {},
+        compactCard: {},
+        recall: true,
+      };
+      if (!await sealSegmentOnce(segment)) {
+        unsealedSegments.push(segment);
+        scheduleUnsealedRetry();
+      }
+    } else {
+      record.settled = true;
+    }
   };
   // Re-send a card as a NEW message (not an in-place patch). Used as the terminal
   // fallback when every in-place update is rejected — a fresh send dodges the
@@ -3773,10 +3905,6 @@ export async function createCoreRunCardController(input: {
       clearTimeout(elementTimer);
       elementTimer = undefined;
     }
-    if (unsealedTimer) {
-      clearTimeout(unsealedTimer);
-      unsealedTimer = undefined;
-    }
   };
   // Terminal update: guarantee the card leaves the "running" state and the
   // answer is not lost. Try the full card, then the compact card, and as a
@@ -3787,6 +3915,9 @@ export async function createCoreRunCardController(input: {
   const finalize = async (text?: string): Promise<CoreRunFinishResult> => {
     if (unsealedSegments.length > 0) {
       await flushUnsealedSegments(3);
+      if (unsealedSegments.length > 0) {
+        scheduleUnsealedRetry();
+      }
     }
     if (
       nativeApp
@@ -3906,31 +4037,47 @@ export async function createCoreRunCardController(input: {
       updateTimer = undefined;
       updateDueAt = 0;
     }
-    const mySegment = ++segmentId;
+    const prevSegment = activeSegment;
     const oldState = state;
-    const oldSent = sent;
-    const oldHandle = handle;
     const keepOld = hasVisibleSegmentContent(oldState);
-    let frozenState: CoreRunState | undefined;
+    const rawTexts: string[] = [];
+    let frozenCard: Record<string, unknown> = {};
+    let frozenCompact: Record<string, unknown> = {};
     if (keepOld) {
       for (const block of oldState.blocks) {
         if (block.kind === "text" && block.content.trim()) {
-          publishedRawTexts.push(block.content);
+          rawTexts.push(block.content);
         }
       }
-      frozenState = {
+      const frozenState: CoreRunState = {
         ...oldState,
         blocks: oldState.blocks.map((block) => block.kind === "text" ? { ...block, streaming: false } : block),
         reasoning: { ...oldState.reasoning, active: false },
         status: "done",
         footer: null,
       };
+      frozenCard = renderCoreRunCard(frozenState, input.locale);
+      frozenCompact = renderCoreRunCardCompact(frozenState, input.locale);
     }
+    prevSegment.frozen = {
+      keep: keepOld,
+      rawTexts,
+      card: frozenCard,
+      compactCard: frozenCompact,
+    };
+    const nextSegment: SegmentRecord = {
+      id: ++segmentId,
+      messageId: "",
+      handle: undefined,
+      publishedTextsRecorded: false,
+      settled: false,
+    };
     const nextState = initialCoreRunState(input.conversationKey, input.bridgeChatType);
     if (oldState.goalObjective) nextState.goalObjective = oldState.goalObjective;
     if (oldState.webSources) nextState.webSources = { ...oldState.webSources };
     nextState.nativeRun = createRunRecord(oldState.nativeRun?.model, oldState.nativeRun?.effort);
     nextState.nativeRun.phase = input.abortSignal?.aborted ? "stopping" : "working";
+    activeSegment = nextSegment;
     state = nextState;
     answerAttemptStartBlock = 0;
     sent = { messageId: "", fallback: false };
@@ -3944,36 +4091,11 @@ export async function createCoreRunCardController(input: {
     lastNativeUpdateAt = -Infinity;
 
     await enqueuePatch(async () => {
-      if (oldSent.messageId) {
-        if (keepOld && frozenState) {
-          const frozenCard = renderCoreRunCard(frozenState, input.locale);
-          const frozenCompact = renderCoreRunCardCompact(frozenState, input.locale);
-          const segment: UnsealedSegment = {
-            messageId: oldSent.messageId,
-            handle: oldHandle,
-            card: frozenCard,
-            compactCard: frozenCompact,
-            recall: false,
-          };
-          if (!await sealSegmentOnce(segment)) {
-            unsealedSegments.push(segment);
-            scheduleUnsealedRetry();
-          }
-        } else if (input.channel.recallMessage) {
-          const segment: UnsealedSegment = {
-            messageId: oldSent.messageId,
-            handle: oldHandle,
-            card: {},
-            compactCard: {},
-            recall: true,
-          };
-          if (!await sealSegmentOnce(segment)) {
-            unsealedSegments.push(segment);
-            scheduleUnsealedRetry();
-          }
-        }
-      }
-      if (segmentId !== mySegment) {
+      await settleFrozenSegment(prevSegment);
+      if (nextSegment.frozen) {
+        // Another split superseded this segment before its live card was sent;
+        // publish/settle its frozen snapshot directly so intermediate content is never lost.
+        await settleFrozenSegment(nextSegment);
         return;
       }
       if (terminal) {
@@ -4001,10 +4123,15 @@ export async function createCoreRunCardController(input: {
           locale: input.locale,
         });
       }
-      if (segmentId !== mySegment) {
-        if (nextSent.messageId && input.channel.recallMessage) {
-          await input.channel.recallMessage(nextSent.messageId).catch(() => undefined);
-        }
+      if (!nextSent.fallback && nextSent.messageId) {
+        nextSegment.messageId = nextSent.messageId;
+        nextSegment.handle = nextHandle;
+      }
+      if (nextSegment.frozen) {
+        // A later split froze this segment while its card creation was in flight:
+        // seal it in-place with its frozen text (or recall if truly empty) instead
+        // of discarding intermediate output.
+        await settleFrozenSegment(nextSegment);
         return;
       }
       if (!nextSent.fallback && nextSent.messageId) {
@@ -4071,12 +4198,16 @@ export async function createCoreRunCardController(input: {
     },
     // Recovery creates a new adapter turn; the card retains sources from all
     // attempts in this run. Resolve before callers clean or split the answer.
-    resolveFinalText: (text) => renderCodexWebCitations(
-      resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text, true), answerAttemptStartBlock), input.locale,
-      { sources: state.webSources, preserveUnresolved: true },
-    ),
+    resolveFinalText: (text, scope) => {
+      resolvedFinalTextSegment = segmentId;
+      return renderCodexWebCitations(
+        resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text, scope, true), answerAttemptStartBlock), input.locale,
+        { sources: state.webSources, preserveUnresolved: true },
+      );
+    },
     beginDelivery: async (text): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
+      const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
+      const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = { ...state, status: "delivering" };
@@ -4084,7 +4215,8 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     finish: async (text, options): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
+      const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
+      const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       // Reuse the reducer so non-streaming engines (which emit no incremental
       // assistant_text) still get the final answer seeded into the block stream.
@@ -4095,7 +4227,8 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     failDelivery: async (text, errorText): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
+      const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
+      const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = {
@@ -4108,7 +4241,8 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     finishPartial: async (text, errorText): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
+      const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
+      const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = {

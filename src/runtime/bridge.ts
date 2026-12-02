@@ -1183,7 +1183,7 @@ export class Bridge {
     text: string;
     isCurrentTurn?: () => boolean;
     throwOnError?: boolean;
-    onOutcome?: (outcome: SteeringApplication) => void; nativeInput?: NativeInputObserver;
+    onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void; nativeInput?: NativeInputObserver;
   }): Promise<boolean> {
     if (!this.adapter.steerActiveTurn || !this.sessionManager.getExistingSession) {
       if (input.throwOnError) throw new EngineSteeringRejectedError("unsupported");

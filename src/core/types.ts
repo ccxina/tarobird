@@ -180,7 +180,7 @@ export interface CoreBridgeLike {
     onTurnLockAcquired?: (event: { waitedMs: number }) => void | Promise<void>;
     turnPoolWaitNotifyAfterMs?: number;
     onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
-  }): Promise<{ text: string; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
+  }): Promise<{ text: string; finalTextScope?: "turn" | "segment"; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
   validateCodexThread?(
     threadId: string,
     input?: { workspaceOverride?: string },
@@ -231,7 +231,7 @@ export interface CoreBridgeLike {
     text: string;
     isCurrentTurn?: () => boolean;
     throwOnError?: boolean;
-    onOutcome?: (outcome: SteeringApplication) => void; nativeInput?: NativeInputObserver;
+    onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void; nativeInput?: NativeInputObserver;
   }): Promise<boolean>;
   getThreadGoal?(input: {
     chatId: number;
