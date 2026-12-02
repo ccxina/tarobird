@@ -1,3 +1,4 @@
+import { raceAbort } from "../runtime/abort-race.js";
 import { EngineCancellationUnconfirmedError } from "./adapter.js";
 
 export const CODEX_RETRY_TOOL_WAIT_MS = 30 * 60_000;
@@ -36,12 +37,19 @@ export async function reconcileCodexRetryCommands(input: {
   // Unknown/anonymous/oversized work stays fenced in the bridge. Do not poll a
   // subset while another, unsupported operation may need active intervention.
   if (!remaining.size || remaining.size !== new Set(input.requestedIds).size || remaining.size > 100) return;
+  const notify = async (observer: () => Promise<void>) => {
+    if (!input.signal) return await observer();
+    await raceAbort(observer, input.signal, () => undefined);
+    // A terminal native item is still unconfirmed to this caller until its
+    // receipt is delivered. A cancelled observer must not mark it consumed.
+    input.signal.throwIfAborted();
+  };
   const consume = async (values: unknown[]) => {
     for (const value of values) {
       input.signal?.throwIfAborted();
       const item = command(value);
       if (!item || !remaining.has(item.id) || !["completed", "failed", "declined"].includes(String(item.status))) continue;
-      await input.settled(item);
+      await notify(() => input.settled(item));
       remaining.delete(item.id);
     }
   };
@@ -51,7 +59,7 @@ export async function reconcileCodexRetryCommands(input: {
     if (!remaining.size) return;
     input.signal?.throwIfAborted();
     if (input.isAvailable?.() === false) return;
-    await input.waiting([...remaining]);
+    await notify(() => input.waiting([...remaining]));
     const deadline = performance.now() + CODEX_RETRY_TOOL_WAIT_MS;
     let failures = 0, polls = 0;
     while (remaining.size && performance.now() < deadline) {
