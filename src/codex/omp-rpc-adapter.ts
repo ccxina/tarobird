@@ -501,6 +501,7 @@ function confirmedOmpTodo(result: unknown): RunPlanItem[] | undefined {
  */
 export class OmpRpcAdapter implements CodexAdapter {
   readonly inFlightSendBehavior = "steer" as const;
+  readonly reportsSteerOutcome = true as const;
   readonly acceptsHostSessionKeyForSide = true;
   readonly turnRuntimeLimitMs: number | null = null;
   private readonly store: OmpSessionStore;

@@ -579,6 +579,8 @@ export interface CodexAdapter {
   supportsTurnScopedEnv?: boolean;
   /** Opt-in only when native input can be adopted by the running turn. */
   readonly inFlightSendBehavior?: "steer";
+  /** True when steerActiveTurn reports asynchronous adoption outcomes via onOutcome (applied/absorbed/dropped). */
+  readonly reportsSteerOutcome?: boolean;
   /** Required for inFlightSendBehavior opt-in: native capability of the already-live worker. */
   supportsSessionSteering?(sessionId: string): boolean;
   /** A native stop fence must settle before claiming another durable queued input. */

@@ -975,6 +975,7 @@ export class Bridge {
    * exactly the session a queued message would have used.
    */
   supportsSteering(): boolean { return typeof this.adapter.steerActiveTurn === "function"; }
+  supportsSteerOutcome(): boolean { return this.adapter.reportsSteerOutcome === true; }
   async canStartQueuedTurn(input: { chatId: number; conversationKey: string }): Promise<boolean> {
     const scope = this.conversationScope(input), session = await this.sessionManager.getExistingSession?.(scope);
     if (!await this.historyAvailable(scope)) return false;

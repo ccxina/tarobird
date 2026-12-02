@@ -3,6 +3,7 @@ import { isBotControl } from "../client-protocol/bot-messages.js";
 import { isGeneratedVoiceFilename } from "../client-protocol/voice-presentation.js";
 import { backgroundTaskBody, backgroundTaskContext, backgroundTaskReplyTo } from "./background-task-notice.js";
 import { createRunRecord, recordRunEvent } from "./run-record.js";
+import { createSteerSplitCoordinator } from "./steer-split.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
 import { channelProfile } from "./channel-profile.js";
 import { hostT } from "../locales/index.js";
@@ -2229,10 +2230,16 @@ async function runNormalizedCoreMessage(
               ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? {
                 answerActiveTurn: async (text: string) => {
                   if (!isCurrentTurn()) return false;
-                  const accepted = await input.bridge.steerActiveTurn!({
-                    chatId: stableCoreNumericId(normalized.conversationKey), conversationKey: normalized.conversationKey, text, isCurrentTurn, throwOnError: true,
+                  const split = createSteerSplitCoordinator({
+                    bridge: input.bridge,
+                    engine: cfg.engine,
+                    isCurrentTurn,
+                    splitRunCard: runCard?.splitContinuation,
                   });
-                  if (accepted && isCurrentTurn()) await runCard?.splitContinuation?.();
+                  const accepted = await input.bridge.steerActiveTurn!({
+                    chatId: stableCoreNumericId(normalized.conversationKey), conversationKey: normalized.conversationKey, text, isCurrentTurn, throwOnError: true, onOutcome: split.onOutcome,
+                  });
+                  if (accepted) await split.onAccepted();
                   return accepted;
                 },
               } : {}),
@@ -3349,6 +3356,16 @@ export async function createCoreRunCardController(input: {
   let segmentId = 0;
   let splitPending = false;
   const publishedRawTexts: string[] = [];
+  type UnsealedSegment = {
+    messageId: string;
+    handle: ManagedCardHandle | undefined;
+    card: Record<string, unknown>;
+    compactCard: Record<string, unknown>;
+    recall: boolean;
+  };
+  const unsealedSegments: UnsealedSegment[] = [];
+  let unsealedTimer: ReturnType<typeof setTimeout> | undefined;
+  let unsealedFailures = 0;
   const isAskToolName = (name: string): boolean => /^AskUserQuestion$|^request_user_input/i.test(name);
   const hasVisibleSegmentContent = (runState: CoreRunState): boolean => (
     runState.blocks.some((block) =>
@@ -3374,50 +3391,54 @@ export async function createCoreRunCardController(input: {
     );
     const currentTrimmed = currentTextBlocks.map((block) => block.content).join("").trim();
     const lastCurrentTrimmed = currentTextBlocks.at(-1)?.content.trim() ?? "";
+    // If final text matches what this continuation segment already streamed,
+    // never strip anything even if this segment legitimately repeats an earlier phrase.
     if (currentTrimmed && text.trim() === currentTrimmed) return text;
+    const nonEmptyPublished = publishedRawTexts.filter((seg) => seg.trim().length > 0);
+    if (!nonEmptyPublished.length) return text;
     let remaining = text;
-    let matched = false;
-    let newlineOrEndBoundary = false;
-    for (const seg of publishedRawTexts) {
+    let allNewlineOrEndBoundaries = true;
+    for (const seg of nonEmptyPublished) {
       const trimmedSeg = seg.trim();
-      if (!trimmedSeg) continue;
+      let after: string | undefined;
       if (remaining.startsWith(seg)) {
-        const after = remaining.slice(seg.length);
-        newlineOrEndBoundary = after.length === 0 || /^\n/.test(after);
-        remaining = after;
-        matched = true;
-        continue;
-      }
-      const trimmedRem = remaining.trimStart();
-      if (trimmedRem.startsWith(trimmedSeg)) {
-        const after = trimmedRem.slice(trimmedSeg.length);
-        const afterTrimmed = after.trimStart();
-        const safeBoundary = after.length === 0
-          || /^\s/.test(after)
-          || (currentTrimmed.length > 0 && afterTrimmed === currentTrimmed)
-          || (lastCurrentTrimmed.length > 0 && afterTrimmed === lastCurrentTrimmed);
-        if (safeBoundary) {
-          newlineOrEndBoundary = after.length === 0 || /^\n/.test(after);
-          remaining = after;
-          matched = true;
-          continue;
+        after = remaining.slice(seg.length);
+      } else {
+        const trimmedRem = remaining.trimStart();
+        if (trimmedRem.startsWith(trimmedSeg)) {
+          after = trimmedRem.slice(trimmedSeg.length);
         }
       }
-      if (!matched) return text;
-      break;
+      if (after === undefined) return text;
+      const isLineOrEnd = after.length === 0 || /^\r?\n/.test(after);
+      const afterTrimmed = after.trimStart();
+      const matchesStreamedRemainder = currentTrimmed.length > 0
+        && (afterTrimmed === currentTrimmed || (lastCurrentTrimmed.length > 0 && afterTrimmed === lastCurrentTrimmed));
+      // Never cut inside a word or mid-sentence unless the remainder exactly equals
+      // what this continuation segment actually streamed (e.g. concatenated token deltas).
+      if (!isLineOrEnd && !matchesStreamedRemainder) {
+        return text;
+      }
+      if (!isLineOrEnd) allNewlineOrEndBoundaries = false;
+      remaining = after;
     }
-    if (!matched) return text;
     const strippedPrefix = text.slice(0, text.length - remaining.length);
     if (preserveDirectives && (/\[send-(?:file|image):|```file:|<tool\b/u.test(strippedPrefix))) {
       return text;
     }
     const candidate = remaining.replace(/^\s+/, "");
-    const matchesCurrent = !currentTrimmed
-      || candidate.trim() === currentTrimmed
-      || candidate.trim().startsWith(currentTrimmed)
-      || (lastCurrentTrimmed.length > 0 && candidate.trim() === lastCurrentTrimmed)
-      || newlineOrEndBoundary;
-    return matchesCurrent ? candidate : text;
+    if (candidate.length === 0) {
+      // Exact replay of already-published pre-split text with no new continuation content.
+      return "";
+    }
+    if (currentTrimmed) {
+      const matchesCurrent = candidate.trim() === currentTrimmed
+        || (lastCurrentTrimmed.length > 0 && candidate.trim() === lastCurrentTrimmed);
+      return matchesCurrent ? candidate : text;
+    }
+    // No continuation deltas were streamed: only strip when every prior segment
+    // ended on a line break (unambiguous multi-segment accumulated result).
+    return allNewlineOrEndBoundaries ? candidate : text;
   };
   const tryUpdateTarget = async (
     targetMessageId: string,
@@ -3441,6 +3462,47 @@ export async function createCoreRunCardController(input: {
   };
   const tryUpdate = async (card: Record<string, unknown>, options?: CardUpdateOptions): Promise<boolean> =>
     await tryUpdateTarget(sent.messageId, handle, card, options);
+  const sealSegmentOnce = async (segment: UnsealedSegment): Promise<boolean> => {
+    if (segment.recall) {
+      if (!input.channel.recallMessage) return true;
+      try {
+        await input.channel.recallMessage(segment.messageId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (await tryUpdateTarget(segment.messageId, segment.handle, segment.card)) return true;
+    return await tryUpdateTarget(segment.messageId, segment.handle, segment.compactCard);
+  };
+  const flushUnsealedSegments = async (maxAttempts = 1): Promise<void> => {
+    for (let attempt = 0; attempt < maxAttempts && unsealedSegments.length > 0; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 100 : 250));
+      }
+      for (let i = 0; i < unsealedSegments.length;) {
+        if (await sealSegmentOnce(unsealedSegments[i]!)) {
+          unsealedSegments.splice(i, 1);
+          unsealedFailures = 0;
+        } else {
+          i++;
+        }
+      }
+    }
+  };
+  const scheduleUnsealedRetry = (): void => {
+    if (terminal || !unsealedSegments.length || unsealedTimer) return;
+    unsealedFailures++;
+    const delay = Math.min(2000, 250 * 2 ** Math.min(unsealedFailures - 1, 3));
+    unsealedTimer = setTimeout(() => {
+      unsealedTimer = undefined;
+      void enqueuePatch(async () => {
+        await flushUnsealedSegments(1);
+        if (!terminal && unsealedSegments.length > 0) scheduleUnsealedRetry();
+      });
+    }, delay);
+    unsealedTimer.unref?.();
+  };
   // Re-send a card as a NEW message (not an in-place patch). Used as the terminal
   // fallback when every in-place update is rejected — a fresh send dodges the
   // post-interaction patch-revert an inline run card can hit, keeping the finished
@@ -3563,6 +3625,7 @@ export async function createCoreRunCardController(input: {
     void enqueuePatch(async () => {
       fullUpdateQueued = false;
       if (terminal || splitPending || !sent.messageId || (nativeApp && publishedRevision === liveRevision)) return;
+      if (unsealedSegments.length > 0) await flushUnsealedSegments(1);
       // A waiting patch may have been queued before the in-flight write failed.
       // It must obey the same backoff as new events and automatic retries.
       if (nativeApp && performance.now() < nativeRetryAt) { scheduleNativeRetry(); return; }
@@ -3710,6 +3773,10 @@ export async function createCoreRunCardController(input: {
       clearTimeout(elementTimer);
       elementTimer = undefined;
     }
+    if (unsealedTimer) {
+      clearTimeout(unsealedTimer);
+      unsealedTimer = undefined;
+    }
   };
   // Terminal update: guarantee the card leaves the "running" state and the
   // answer is not lost. Try the full card, then the compact card, and as a
@@ -3718,6 +3785,9 @@ export async function createCoreRunCardController(input: {
   // not (the card was truncated or fell back to the tiny terminal card), the
   // caller delivers the answer as a separate text message so nothing is lost.
   const finalize = async (text?: string): Promise<CoreRunFinishResult> => {
+    if (unsealedSegments.length > 0) {
+      await flushUnsealedSegments(3);
+    }
     if (
       nativeApp
       && publishedRawTexts.length > 0
@@ -3876,12 +3946,31 @@ export async function createCoreRunCardController(input: {
     await enqueuePatch(async () => {
       if (oldSent.messageId) {
         if (keepOld && frozenState) {
-          const updated = await tryUpdateTarget(oldSent.messageId, oldHandle, renderCoreRunCard(frozenState, input.locale));
-          if (!updated) {
-            await tryUpdateTarget(oldSent.messageId, oldHandle, renderCoreRunCardCompact(frozenState, input.locale));
+          const frozenCard = renderCoreRunCard(frozenState, input.locale);
+          const frozenCompact = renderCoreRunCardCompact(frozenState, input.locale);
+          const segment: UnsealedSegment = {
+            messageId: oldSent.messageId,
+            handle: oldHandle,
+            card: frozenCard,
+            compactCard: frozenCompact,
+            recall: false,
+          };
+          if (!await sealSegmentOnce(segment)) {
+            unsealedSegments.push(segment);
+            scheduleUnsealedRetry();
           }
         } else if (input.channel.recallMessage) {
-          await input.channel.recallMessage(oldSent.messageId).catch(() => undefined);
+          const segment: UnsealedSegment = {
+            messageId: oldSent.messageId,
+            handle: oldHandle,
+            card: {},
+            compactCard: {},
+            recall: true,
+          };
+          if (!await sealSegmentOnce(segment)) {
+            unsealedSegments.push(segment);
+            scheduleUnsealedRetry();
+          }
         }
       }
       if (segmentId !== mySegment) {

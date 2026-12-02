@@ -1,4 +1,5 @@
 import { deliverEngineQuestion } from "./engine-question.js";
+import { createSteerSplitCoordinator } from "./steer-split.js";
 import { deliverBackgroundTaskResponse } from "./background-task-delivery.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
 import { asyncAnswerFeedback, questionFeedback, type AsyncAnswerPhase } from "./question-feedback.js";
@@ -2647,10 +2648,16 @@ async function runCoreCardChoice(input: {
           abortSignal: abortController.signal, isCurrentTurn,
           ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string) => {
             if (!isCurrentTurn()) return false;
-            const accepted = await input.bridge.steerActiveTurn!({
-              chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true,
+            const split = createSteerSplitCoordinator({
+              bridge: input.bridge,
+              engine: cfg.engine,
+              isCurrentTurn,
+              splitRunCard: runCard?.splitContinuation,
             });
-            if (accepted && isCurrentTurn()) await runCard?.splitContinuation?.();
+            const accepted = await input.bridge.steerActiveTurn!({
+              chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true, onOutcome: split.onOutcome,
+            });
+            if (accepted) await split.onAccepted();
             return accepted;
           } } : {}),
           conversationKey: input.conversationKey, bridgeChatType: input.bridgeChatType,

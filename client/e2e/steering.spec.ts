@@ -243,6 +243,7 @@ test("steered follow-up streams below the steer message live, after reload, and 
   const desktop = await desktopContext.newPage(), phone = await phoneContext.newPage();
   let finishTurn = () => {};
   let emitPostSteer: (() => Promise<void>) | undefined;
+  let confirmSteerApplied: (() => void) | undefined;
   let gateway: GatewayChannel | undefined;
   try {
     gateway = await attachGateway({
@@ -254,7 +255,11 @@ test("steered follow-up streams below the steer message live, after reload, and 
       runtime: createCoreServiceRuntime(),
       bridge: {
         supportsSteering: () => true,
-        steerActiveTurn: async () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          confirmSteerApplied = () => steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          return true;
+        },
         handleAuthorizedMessage: async (input) => {
           await input.onEngineEvent?.({ type: "assistant_text", text: "前期分析进行中", delta: true });
           emitPostSteer = async () => {
@@ -300,6 +305,12 @@ test("steered follow-up streams below the steer message live, after reload, and 
     await steerBtn.click();
     for (const page of [desktop, phone]) {
       await expect(page.getByText("CLI 已接收引导", { exact: true })).toBeVisible();
+    }
+    // Before OMP confirms adoption, no premature continuation card is created.
+    await expect(desktop.locator("[data-message-id]")).toHaveCount(3);
+    confirmSteerApplied?.();
+    for (const page of [desktop, phone]) {
+      await expect(page.getByText("补充已进入模型上下文", { exact: true })).toBeVisible();
     }
 
     // Stream follow-up while the turn is STILL LIVE and verify live DOM order on desktop + mobile.

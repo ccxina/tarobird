@@ -136,7 +136,11 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       runtime,
       bridge: {
         supportsSteering: () => true,
-        steerActiveTurn: async () => { steered = true; return true; },
+        steerActiveTurn: async (steerInput) => {
+          steered = true;
+          if (engine === "omp") steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          return true;
+        },
         handleAuthorizedMessage: async (input) => {
           emitEvent = input.onEngineEvent;
           await input.onEngineEvent?.({ type: "assistant_text", text: "第一阶段：正在分析现有结构。", delta: true });
@@ -349,7 +353,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       runtime,
       bridge: {
         supportsSteering: () => true,
-        steerActiveTurn: async () => true,
+        steerActiveTurn: async (steerInput) => {
+          steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          return true;
+        },
         handleAuthorizedMessage: async (input) => {
           emitEvent = input.onEngineEvent;
           await input.onEngineEvent?.({ type: "assistant_text", text: "段落一", delta: true });
@@ -554,7 +561,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       runtime,
       bridge: {
         supportsSteering: () => true,
-        steerActiveTurn: async () => true,
+        steerActiveTurn: async (steerInput) => {
+          steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          return true;
+        },
         handleAuthorizedMessage: async (input) => {
           await input.onEngineEvent?.({ type: "assistant_text", text: "主体工作已完成。", delta: true });
           await new Promise<void>((resolve) => { finishTurn = resolve; });
@@ -602,7 +612,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       runtime,
       bridge: {
         supportsSteering: () => true,
-        steerActiveTurn: async () => true,
+        steerActiveTurn: async (steerInput) => {
+          steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          return true;
+        },
         handleAuthorizedMessage: async (input) => {
           await input.onEngineEvent?.({ type: "assistant_text", text: "阶段一完成", delta: true });
           await new Promise<void>((resolve) => {
@@ -667,5 +680,242 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(waited.text).toContain("阶段一完成");
     expect(waited.text).toContain("阶段二日志已核对");
     expect(waited.text.match(/阶段一完成/g)).toHaveLength(1);
+  });
+
+  it("does not split when OMP accepts a steer RPC but later reports dropped", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "OMP dropped steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let reportOutcome: ((o: { status: "applied" | "dropped"; via?: "fold"; reason?: string }) => void) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          reportOutcome = steerInput.onOutcome as typeof reportOutcome;
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "原任务前半段", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "原任务前半段\n\n原任务收尾完成。" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_drop", text: "运行主任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("原任务前半段")));
+
+    const status = await steerStatus(headers, chat.id);
+    const res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "drop_1", targetId: status.targetId, text: "来不及采纳的引导" }),
+    });
+    expect(res.status).toBe(200);
+
+    // Engine keeps streaming original-task text and then drops the steer.
+    await emitEvent?.({ type: "assistant_text", text: "\n\n原任务收尾完成。", delta: true });
+    reportOutcome?.({ status: "dropped", reason: "not_started" });
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const botMsgs = msgs.filter((m) => m.authorType === "bot");
+    expect(botMsgs).toHaveLength(1);
+    expect(blocksText(botMsgs[0]!.blocks)).toContain("原任务收尾完成。");
+  });
+
+  it("splits synchronously when adoption and post-steer deltas arrive before the steer RPC returns", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Early adoption", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          // Adoption fires BEFORE the RPC returns, immediately followed by post-steer deltas.
+          steerInput.onOutcome?.({ status: "applied", via: "fold" });
+          await emitEvent?.({ type: "assistant_text", text: "采纳后的第一段输出", delta: true });
+          await new Promise((r) => setTimeout(r, 150));
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "采纳前的旧输出", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "采纳后的第一段输出" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_early", text: "开始", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("采纳前的旧输出")));
+
+    const status = await steerStatus(headers, chat.id);
+    const res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "early_1", targetId: status.targetId, text: "马上切段" }),
+    });
+    expect(res.status).toBe(200);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(blocksText(msgs[1]!.blocks)).toContain("采纳前的旧输出");
+    expect(blocksText(msgs[1]!.blocks)).not.toContain("采纳后的第一段输出");
+    expect(blocksText(msgs[2]!.blocks)).toContain("马上切段");
+    expect(blocksText(msgs[3]!.blocks)).toContain("采纳后的第一段输出");
+    expect(blocksText(msgs[3]!.blocks)).not.toContain("采纳前的旧输出");
+  });
+
+  it("never truncates continuation text sharing a word or same-line prefix with the sealed segment", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Prefix safety", "direct");
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "Checkpoint", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          // Continuation-only final text (no post-steer deltas) whose first word starts with "Checkpoint".
+          return { text: "Checkpointing stays enabled." };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_pfx", text: "检查", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("Checkpoint")));
+
+    const status = await steerStatus(headers, chat.id);
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "pfx_1", targetId: status.targetId, text: "说明状态" }),
+    });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).length === 4);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(blocksText(msgs[1]!.blocks)).toContain("Checkpoint");
+    expect(blocksText(msgs[3]!.blocks)).toContain("Checkpointing stays enabled.");
+    expect(blocksText(msgs[3]!.blocks)).not.toMatch(/^\s*ing stays enabled/);
+  });
+
+  it("retries failed pre-split card seals so the old card never stays streaming after the turn ends", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Seal retry", "direct");
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "旧卡已发布内容", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          await input.onEngineEvent?.({ type: "assistant_text", text: "新卡续答完成", delta: true });
+          return { text: "新卡续答完成" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_seal", text: "开始", attachments: [], mentions: ["alpha"] });
+    let oldBotId = "";
+    await until(async () => {
+      const found = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => m.authorType === "bot" && blocksText(m.blocks).includes("旧卡已发布内容"));
+      if (found) { oldBotId = found.id; return true; }
+      return false;
+    });
+
+    // Inject two consecutive 503 seal failures (full + compact) for oldBotId during split, then recover.
+    const originalUpdateCard = gateway.updateCard.bind(gateway);
+    let injectedFailures = 0;
+    gateway.updateCard = async (messageId, card, options) => {
+      if (messageId === oldBotId && injectedFailures < 2) {
+        injectedFailures++;
+        throw new Error("fixture_503_seal_failure");
+      }
+      return await originalUpdateCard(messageId, card, options);
+    };
+
+    const status = await steerStatus(headers, chat.id);
+    const res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "seal_1", targetId: status.targetId, text: "触发封存重试" }),
+    });
+    expect(res.status).toBe(200);
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).length === 4);
+    expect(injectedFailures).toBe(2);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(msgs[1]!.id).toBe(oldBotId);
+    expect(msgs[1]!.status).toBe("complete");
+    expect(runPhaseOf(msgs[1]!)).toBe("done");
+    expect(blocksText(msgs[1]!.blocks)).toContain("旧卡已发布内容");
+    expect(buttons(msgs[1]!).some((b) => b.name === "stop_run")).toBe(false);
+    expect(msgs[3]!.status).toBe("complete");
+    expect(runPhaseOf(msgs[3]!)).toBe("done");
+    expect(blocksText(msgs[3]!.blocks)).toContain("新卡续答完成");
   });
 });
