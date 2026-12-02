@@ -43,7 +43,7 @@ export async function runGroupsCommand(client: Client, command: string | undefin
   const allowed: Record<string, string[]> = {
     show: [], update: ["from"], status: [], start: ["text-file", "file", "revision", "request-id", "reply-to", "participants", "supersedes"], note: ["run", "text-file", "file", "request-id", "reply-to", "then", "revision", "if-running"],
     pause: ["run", "revision", "request-id"], resume: ["run", "revision", "request-id"], end: ["run", "revision", "request-id"], retry: ["run", "revision", "request-id"],
-    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title"], stop: [],
+    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title", "request-id"], stop: [],
   };
   if (!command || !Object.hasOwn(allowed, command)) throw new Error("用法：tarobot groups show|update|members|add-member|remove-member|switch-session|room|stop|status|start|note|pause|resume|end|retry；请执行 tarobot --help。");
   for (const [key, value] of Object.entries(options)) if (value !== undefined && !allowed[command]!.includes(key)) throw new Error(`groups ${command} 不支持 --${key}。`);
@@ -78,7 +78,9 @@ export async function runGroupsCommand(client: Client, command: string | undefin
     });
   }
   if (command === "room") {
-    return client.request(`/api/groups/${target}/rooms`, "POST", { ...(options.title ? { title: options.title } : {}) });
+    const requestId = options["request-id"] === undefined ? undefined : idSchema.parse(options["request-id"]);
+    const query = requestId ? `?requestId=${encodeURIComponent(requestId)}` : "";
+    return client.request(`/api/groups/${target}/rooms${query}`, "POST", { ...(options.title ? { title: options.title } : {}) });
   }
   if (command === "stop") {
     return client.request(`/api/groups/${target}/stop`, "POST", {});

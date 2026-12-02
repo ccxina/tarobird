@@ -269,6 +269,8 @@ describe("tarobot groups entry point", () => {
     // 5. room with --title & stop
     await runHostCli(["groups", "room", "g1", "--title", "Sprint Room", "--state-dir", root]);
     expect(request).toHaveBeenLastCalledWith("/api/groups/g1/rooms", "POST", { title: "Sprint Room" });
+    await runHostCli(["groups", "room", "g1", "--title", "Sprint Room", "--request-id", "room_retry", "--state-dir", root]);
+    expect(request).toHaveBeenLastCalledWith("/api/groups/g1/rooms?requestId=room_retry", "POST", { title: "Sprint Room" });
     await runHostCli(["groups", "stop", "g1", "--state-dir", root]);
     expect(request).toHaveBeenLastCalledWith("/api/groups/g1/stop", "POST", {});
 

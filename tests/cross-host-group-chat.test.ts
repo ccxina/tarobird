@@ -148,6 +148,95 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     }
   });
 
+  it.each([false, true])("reuses partial remote room allocations after restarting the source Hub (lost reply: %s)", async lostReply => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    await addRemote();
+    await b.hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash,online) VALUES('bot_second','Second','codex','h',1)");
+    await b.hub.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "bot_second");
+    await a.hub.crossHostGroups.addMember("owner", group.id, {
+      hostId: "peer_b", botId: "bot_second", historyVisibility: { kind: "none" },
+    });
+    const roomTitle = lostReply ? {} : { title: "Retried topic" };
+    const titlePrefix = lostReply ? `${group.title} · Room ` : "Retried topic";
+    const roomSessions = () => b.hub.store.db.all<{ id: string }>(
+      "SELECT id FROM conversations WHERE type='direct' AND title LIKE ? ORDER BY id", [`${titlePrefix}%`]);
+    const transport = a.hub.crossHostGroups["transport"];
+    const requestId = "room_partial_fixture";
+    let attempts = 0;
+    try {
+      a.hub.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+        if (route === "/api/group-mail/sessions" && ++attempts === 2) {
+          if (lostReply) expect((await transport(peer, method, route, headers, body)).status).toBe(200);
+          throw new Error("ECONNREFUSED");
+        }
+        return transport(peer, method, route, headers, body);
+      });
+      await expect(a.hub.crossHostGroups.createRoom("owner", group.id, roomTitle, undefined, requestId)).rejects.toThrow("peer_host_offline");
+      expect(await a.hub.store.db.all("SELECT id FROM conversations WHERE parent_id=?", [group.id])).toEqual([]);
+      expect(await roomSessions()).toHaveLength(lostReply ? 2 : 1);
+    } finally {
+      a.hub.crossHostGroups.setTransport(transport);
+    }
+    if (lostReply) await a.hub.store.updateGroup("owner", group.id, {
+      title: "Renamed group", expectedTitle: group.title, botIds: group.botIds, expectedBotIds: group.botIds,
+    });
+    await a.hub.close();
+    const restarted = await startHub("mail-sender", a.stateDir);
+    restarted.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "Receiver", publicKey: b.hub.auth.publicKey, url: b.hub.url });
+    b.hub.crossHostGroups.registerPeer({ hostId: "peer_a", hostName: "Sender", publicKey: restarted.hub.auth.publicKey, url: restarted.hub.url });
+    const { memberSessions, room } = await restarted.hub.crossHostGroups.createRoom("owner", group.id, roomTitle, undefined, requestId);
+    expect(room.title.startsWith(titlePrefix)).toBe(true);
+    const actual = (await roomSessions()).map(row => row.id);
+    const linked = memberSessions.map(member => member.sessionId).filter(id => actual.includes(id)).sort();
+    expect(linked).toHaveLength(2);
+    expect(actual).toEqual(linked);
+  });
+
+  it("replays one HTTP room receipt and permits a separate same-title creation", async () => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    await addRemote();
+    const { token, ws } = await openOwnerSession(a.hub, "room-retry-owner");
+    sockets.push(ws);
+    const create = (requestId: string, title = "Same room title") => fetch(`${a.hub.url}/api/groups/${group.id}/rooms?requestId=${requestId}`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    const replies = await Promise.all([create("first_request"), create("first_request")]);
+    expect(replies.map(reply => reply.status)).toEqual([201, 201]);
+    const [first, duplicate] = await Promise.all(replies.map(reply => reply.json()));
+    expect(duplicate).toEqual(first);
+    const changed = await create("first_request", "Changed title");
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ error: "idempotency_conflict" });
+    const other = await create("second_request");
+    expect(other.status).toBe(201);
+    expect((await other.json()).room.id).not.toBe(first.room.id);
+    expect(await b.hub.store.db.all("SELECT id FROM conversations WHERE type='direct' AND title LIKE 'Same room title%'")).toHaveLength(2);
+  });
+
+  it("does not change the admitted room roster on a retry", async () => {
+    const { a, group, addRemote } = await deliveryFixture();
+    const member = await addRemote();
+    const original = a.hub.crossHostGroups["transport"];
+    const requestId = "room_roster_fixture";
+    const room = () => a.hub.crossHostGroups.createRoom("owner", group.id, {}, undefined, requestId);
+    const attempts: string[] = [];
+    a.hub.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+      const response = await original(peer, method, route, headers, body);
+      if (route === "/api/group-mail/sessions") {
+        attempts.push(route);
+        await a.hub.crossHostGroups.removeMember("owner", group.id, member.memberKey);
+      }
+      return response;
+    });
+    try {
+      await expect(room()).rejects.toThrow("group_member_changed");
+      await expect(room()).rejects.toThrow("group_member_changed");
+      expect(attempts).toHaveLength(1);
+      expect(await a.hub.store.db.all("SELECT id FROM conversations WHERE parent_id=?", [group.id])).toEqual([]);
+    } finally { a.hub.crossHostGroups.setTransport(original); }
+  });
+
   it("projects only distinct active remote portraits into visible group conversations", async () => {
     const { hub } = await startHub("portrait-fixture");
     await hub.store.db.run("INSERT INTO users(id,name,role) VALUES('member','Member','member'),('outsider','Outsider','member')");

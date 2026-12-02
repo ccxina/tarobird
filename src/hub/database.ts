@@ -421,6 +421,16 @@ CREATE INDEX IF NOT EXISTS history_operations_destination ON history_operations(
 CREATE TABLE IF NOT EXISTS history_anchors (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, generation TEXT NOT NULL, revision TEXT NOT NULL, session_id TEXT NOT NULL, evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(bot_id,message_id,generation));
 CREATE INDEX IF NOT EXISTS history_anchors_page ON history_anchors(bot_id,conversation_id,id);
 CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, type TEXT NOT NULL CHECK(type IN ('direct','group')), title TEXT NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), session_id TEXT, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, client_action_id TEXT, UNIQUE(owner_id,client_action_id));
+CREATE TABLE IF NOT EXISTS group_room_requests (
+  owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  roster_hash TEXT NOT NULL,
+  title TEXT NOT NULL,
+  receipt_json TEXT,
+  PRIMARY KEY(owner_id,group_id,request_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS conversation_members (conversation_id TEXT NOT NULL REFERENCES conversations(id), member_type TEXT NOT NULL CHECK(member_type IN ('user','bot')), member_id TEXT NOT NULL, muted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(conversation_id,member_type,member_id));
 CREATE TABLE IF NOT EXISTS events (conversation_id TEXT NOT NULL REFERENCES conversations(id), seq INTEGER NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(conversation_id,seq));
 CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id), author_id TEXT NOT NULL, author_type TEXT NOT NULL, blocks_json TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, client_msg_id TEXT, reply_to TEXT, created_at INTEGER NOT NULL, UNIQUE(author_id,client_msg_id));
