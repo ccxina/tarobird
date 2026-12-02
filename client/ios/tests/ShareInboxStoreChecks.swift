@@ -2,6 +2,11 @@ import Foundation
 
 @main struct ShareInboxStoreChecks {
     static func main() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--admit-root" {
+            let store = try ShareInboxStore(root: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
+            do { _ = try store.create(); return }
+            catch where error.localizedDescription == "share_inbox_full" { exit(17) }
+        }
         let fm = FileManager.default
         let temporary = fm.temporaryDirectory.appendingPathComponent("tarocub-share-test-\(UUID())")
         try fm.createDirectory(at: temporary, withIntermediateDirectories: true); defer { try? fm.removeItem(at: temporary) }
@@ -60,6 +65,40 @@ import Foundation
         let next = try restored.create()
         _ = try restored.copyFile(source, id: next, index: 0, name: "x", mime: "text/plain", remaining: restored.maxBytes)
         try restored.clear(); precondition(store.maxBytes == ShareInboxStore.defaultMaxBytes)
+        // Pending folders reserve slots without appearing in the public list.
+        let staged = try (0..<16).map { _ in try store.create() }
+        let pending = try store.list()
+        precondition(pending.isEmpty)
+        do {
+            _ = try store.create()
+            throw store.failure("admitted a seventeenth staged item")
+        } catch where error.localizedDescription == "share_inbox_full" {}
+        // Expired staging reservations free capacity; committed records still
+        // require successful writes before they become visible.
+        let expired = try store.directory(staged[0])
+        try fm.setAttributes([.creationDate: Date().addingTimeInterval(-86_500)], ofItemAtPath: expired.path)
+        let seat = try store.create()
+        precondition(!fm.fileExists(atPath: expired.path))
+        try store.write(seat, ["id": seat, "createdAt": 1, "text": "ready", "files": [[String: Any]]()])
+        let visible = try store.list()
+        precondition(visible.map { $0["id"] as? String } == [seat])
+        try store.clear()
+
+        // Two or more extension processes can reserve from the same app-group root.
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        let checkProgram = URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: cwd).standardizedFileURL
+        let workers = try (0..<24).map { _ -> Process in
+            let process = Process()
+            process.executableURL = checkProgram
+            process.arguments = ["--admit-root", temporary.appendingPathComponent("inbox").path]
+            try process.run()
+            return process
+        }
+        for worker in workers { worker.waitUntilExit() }
+        precondition(workers.filter { $0.terminationStatus == 0 }.count == 16)
+        precondition(workers.filter { $0.terminationStatus == 17 }.count == 8)
+        let afterConcurrentReservations = try store.list(); precondition(afterConcurrentReservations.isEmpty)
+        print("Share admission checks passed (16 of 24 parallel processes admitted, staged directories hidden, expired slot reclaimed)")
         print("Share inbox native storage checks passed (copy, persistence, pinned destination and mentions, chunk bounds, limits, deletion)")
     }
 }
