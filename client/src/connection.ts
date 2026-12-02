@@ -1659,7 +1659,9 @@ export class HubConnection {
     if (this.networkPin && (!view.membership || view.membership.manifest.id !== this.networkPin.id || view.membership.manifest.authorityKey !== this.networkPin.authorityKey)) {
       this.update({networkChange:view}); throw new Error("network_membership_changed");
     }
-    await this.acceptNetworkView(view, false, () => !this.closed && epoch === this.httpEpoch && generation === this.generation && networkRevision === this.networkRevision);
+    // validateDirectory verified this exact membership and the pin was just
+    // checked above. The cache still checks the current identity and lineage.
+    await this.persistNetworkView(view, false, () => !this.closed && epoch === this.httpEpoch && generation === this.generation && networkRevision === this.networkRevision);
     if (this.closed || epoch !== this.httpEpoch || generation !== this.generation || networkRevision !== this.networkRevision) return;
     // Periodic discovery usually returns the same verified view. Publishing an
     // identical copy re-rendered every subscriber every few seconds.
@@ -1681,6 +1683,9 @@ export class HubConnection {
   }
   private async acceptNetworkView(view: NetworkView, explicit = false, current = () => true): Promise<void> {
     if (view.membership) verifyNetworkMembership(view.membership, this.identity.hubPublicKey, explicit ? undefined : this.networkPin);
+    await this.persistNetworkView(view, explicit, current);
+  }
+  private async persistNetworkView(view: NetworkView, explicit: boolean, current: () => boolean): Promise<void> {
     await this.cache.saveNetworkMembership(this.identity, view.membership, explicit);
     if (current()) {
       const previous = this.networkPin, next = view.membership?.manifest;

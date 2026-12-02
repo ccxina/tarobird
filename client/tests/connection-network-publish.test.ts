@@ -1,13 +1,16 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { beforeEach, expect, it, vi } from "vitest";
-import { PRIVATE_NETWORK_RECOVERY_CAPABILITY } from "../../src/client-protocol/private-network.js";
+import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkGenesisText, networkManifestProof, type NetworkManifest } from "../../src/client-protocol/private-network.js";
 
 const io = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock("../src/storage.js", () => ({ cache: {}, ClientCache: class {}, defaultPreferences: {} }));
 vi.mock("../src/transport.js", () => ({ hubFetch: io.fetch }));
 import { HubConnection } from "../src/connection.js";
+import * as networkIdentity from "../src/network-identity.js";
 
-const hubPublicKey = Buffer.from("302a300506032b6570032100" + "01".repeat(32), "hex").toString("base64");
-const view = (lastSyncedAt: number) => ({ host: { publicKey: hubPublicKey, name: "example-host", routes: [], state: "active", revoked: false }, sync: "standalone", lastSyncedAt });
+const authority = generateKeyPairSync("ed25519");
+const hubPublicKey = authority.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+const view = (lastSyncedAt: number) => ({ host: { publicKey: hubPublicKey, name: "example-host", routes: [], state: "active" as const, revoked: false }, sync: "standalone", lastSyncedAt });
 let connection: HubConnection, served = view(0);
 
 beforeEach(() => {
@@ -99,4 +102,28 @@ it("still reads an independent profile when combined directory data is unavailab
     : Response.json({ name: "Available profile", revision: 4 }));
   await expect(connection.refreshNetwork({ combineHostProfile: true })).rejects.toThrow();
   await vi.waitFor(() => expect(connection.state.hostProfile).toEqual({ name: "Available profile", revision: 4 }));
+});
+
+it("verifies each signed background directory once before guarded persistence", async () => {
+  const genesisNonce = Buffer.alloc(32, 1).toString("base64url");
+  const id = "net_" + createHash("sha256").update(networkGenesisText(hubPublicKey, genesisNonce)).digest("hex");
+  const manifest: NetworkManifest = { v: 1, id, name: "Example network", authorityKey: hubPublicKey, genesisNonce, revision: 1,
+    hosts: [view(0).host], devices: [], revokedMembers: [], blockedBindings: [] };
+  const signature = sign(null, Buffer.from(networkManifestProof(manifest)), authority.privateKey).toString("base64");
+  const current = { ...view(1), sync: "current", membership: { manifest, signature }, hostProfile: { name: "Example host", revision: 2 } };
+  const persist = vi.mocked(connection.cache.saveNetworkMembership);
+  const verify = vi.spyOn(networkIdentity, "verifyNetworkMembership");
+  try {
+    io.fetch.mockResolvedValueOnce(Response.json(current));
+    await connection.refreshNetwork({ combineHostProfile: true });
+    const published = connection.state.network;
+    expect(published?.membership).toEqual(current.membership);
+    verify.mockClear();
+    persist.mockClear();
+    io.fetch.mockImplementation(async () => Response.json(current));
+    for (let tick = 0; tick < 15; tick++) await connection.refreshNetwork({ combineHostProfile: true });
+    expect(verify).toHaveBeenCalledTimes(15);
+    expect(persist).toHaveBeenCalledTimes(15);
+    expect(connection.state.network).toBe(published);
+  } finally { verify.mockRestore(); }
 });
