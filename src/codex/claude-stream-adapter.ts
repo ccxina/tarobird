@@ -48,7 +48,7 @@ import {
   type ClaudeNativeTask,
 } from "./claude-native-control.js";
 
-import { EngineCancellationUnconfirmedError, EngineIncompleteResponseError, EngineStopTooLateError, EngineSteeringRejectedError, EngineNativeInputUnsentError } from "./adapter.js";
+import { EngineCancellationUnconfirmedError, EngineIncompleteResponseError, EngineStopTooLateError, EngineSteeringRejectedError, EngineNativeInputUnsentError, withFailedTurnUsage } from "./adapter.js";
 import type {
   AdapterUsage,
   CodexAdapter,
@@ -3151,25 +3151,26 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       || worker.taskNotificationWaiters.size > 0
       ? undefined
       : claudeTransientRetryReason(frame);
-    if (!sessionId || !reason) {
-      pending.reject(failure);
-      return;
-    }
-    const usage = frame.usage;
-    const receipt = (costUsd?: number) => new EngineRetryableError(failure.message, {
-      sessionId,
-      mode: "continue",
-      reason,
-      ...(usage ? { usage: {
-        inputTokens: usage.input_tokens ?? 0,
-        outputTokens: usage.output_tokens ?? 0,
-        cachedTokens: usage.cache_read_input_tokens,
+    const nativeUsage = frame.usage;
+    const reject = (costUsd?: number) => {
+      const usage = nativeUsage ? {
+        inputTokens: nativeUsage.input_tokens ?? 0,
+        outputTokens: nativeUsage.output_tokens ?? 0,
+        cachedTokens: nativeUsage.cache_read_input_tokens,
         costUsd,
-      } } : {}),
-    }, { cause: failure });
-    // Like success, the failed attempt's cost is released only with a durable baseline.
-    if (usage) void this.turnCostUsd(worker, frame).then((costUsd) => pending.reject(receipt(costUsd)), () => pending.reject(receipt()));
-    else pending.reject(receipt());
+      } : undefined;
+      // The recovery path owns accounting for retry receipts. A terminal
+      // failure without that receipt is recorded by the ordinary Host ledger.
+      if (sessionId && reason) {
+        pending.reject(new EngineRetryableError(failure.message, {
+          sessionId, mode: "continue", reason, ...(usage ? { usage } : {}),
+        }, { cause: failure }));
+      } else {
+        pending.reject(withFailedTurnUsage(failure, usage));
+      }
+    };
+    if (nativeUsage) void this.turnCostUsd(worker, frame).then(reject, () => reject());
+    else reject();
   }
 
   /**
