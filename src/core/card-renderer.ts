@@ -488,7 +488,7 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     // Once engine output is final, condense: show the answer prominently and fold the
     // whole process (thinking + every tool call) into one collapsed panel, so
     // the card doesn't become a giant scroll of intermediate steps.
-    const answer = cleanCardText(finalAnswerText(state), locale, { sources: state.webSources });
+    const answer = terminalCardAnswerText(state, locale);
     if (answer) {
       const gateway = channelProfile() === "gateway";
       elements.push(markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
@@ -504,7 +504,7 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     }
   }
 
-  const hasPreservedProgress = state.status !== "running" && cleanCardText(finalAnswerText(state), locale, { sources: state.webSources }).trim().length > 0;
+  const hasPreservedProgress = state.status !== "running" && terminalCardAnswerText(state, locale).trim().length > 0;
   if (state.status === "interrupted") {
     elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "runtime_limit") {
@@ -1093,19 +1093,39 @@ export function renderCoreNotificationCard(
  * above the panel, so the matching text block is skipped here (no duplication);
  * any earlier narration is preserved (foldable) rather than dropped.
  */
+/** True when a non-final stop (`runtime_limit` / `idle_timeout` / `interrupted`) has no
+ * dedicated `resultText`, so all non-empty progress text blocks belong in the visible body. */
+function preservesAllProgressBlocks(state: CoreRunState): boolean {
+  return !state.resultText.trim()
+    && (state.status === "runtime_limit" || state.status === "idle_timeout" || state.status === "interrupted");
+}
+
+function terminalCardAnswerText(state: CoreRunState, locale: Locale): string {
+  if (preservesAllProgressBlocks(state)) {
+    const progressBlocks = state.blocks
+      .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, locale, { sources: state.webSources }).trim()] : []))
+      .filter((chunk) => chunk.length > 0);
+    if (progressBlocks.length > 0) {
+      return progressBlocks.join("\n\n");
+    }
+  }
+  return cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
+}
+
 function condensedProcessPanel(
   state: CoreRunState,
   labels: ReturnType<typeof runCardLabels>,
   locale: Locale,
 ): Record<string, unknown> | undefined {
-  const answer = cleanCardText(finalAnswerText(state), locale, { sources: state.webSources }).trim();
+  const allProgressInBody = preservesAllProgressBlocks(state);
+  const answer = terminalCardAnswerText(state, locale).trim();
   const parts: string[] = [];
   if (state.reasoning.content.trim()) {
     parts.push(`🧠 ${truncate(state.reasoning.content.trim(), 600)}`);
   }
   let toolCount = 0;
-  const answerBlocks = answerClosingBlocks(state, answer, locale);
-  const finalTextBlockIndex = answerBlocks.size ? -1 : findFinalAnswerBlockIndex(state, answer, locale);
+  const answerBlocks = allProgressInBody ? new Set<number>() : answerClosingBlocks(state, answer, locale);
+  const finalTextBlockIndex = allProgressInBody || answerBlocks.size ? -1 : findFinalAnswerBlockIndex(state, answer, locale);
   for (const [blockIndex, block] of state.blocks.entries()) {
     if (block.kind === "tool") {
       // TodoWrite shows as the dedicated plan panel, not in the process list.
@@ -1116,7 +1136,7 @@ function condensedProcessPanel(
       parts.push(`- ${toolHeaderText(block.tool)}`);
       continue;
     }
-    if (answerBlocks.has(blockIndex)) {
+    if (allProgressInBody || answerBlocks.has(blockIndex)) {
       continue;
     }
     const text = cleanCardText(block.content, locale, { sources: state.webSources }).trim();
@@ -1259,7 +1279,7 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
       "run_goal_banner",
     ));
   }
-  const answer = cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
+  const answer = terminalCardAnswerText(state, locale);
   if (answer) {
     // Degrade commonly hits MID-RUN on exactly the long, tool-heavy turns the
     // rolling tail shipped for (their full card breaches Feishu's 30KB

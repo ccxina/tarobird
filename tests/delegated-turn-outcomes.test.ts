@@ -83,6 +83,20 @@ class FakeAcpServer {
     this.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   }
 
+  tool(toolCallId: string, status: "in_progress" | "completed" | "failed", title = "run_command", output?: string): void {
+    if (status === "in_progress") {
+      this.sendUpdate({ sessionUpdate: "tool_call", toolCallId, title, status, rawInput: { command: "echo ok" } });
+      return;
+    }
+    this.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      title,
+      status,
+      ...(output !== undefined ? { rawOutput: { stdout: output } } : {}),
+    });
+  }
+
   respondPrompt(stopReason = "end_turn"): void {
     const entry = [...this.pendingPrompts.entries()].at(-1);
     if (!entry) throw new Error("no pending prompt");
@@ -1465,5 +1479,186 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
     expect(parsedPlan!.items).toHaveLength(2);
     expect(parsedPlan!.items.map((item) => item.content)).toEqual(["核对配置", "校验发布结果"]);
     expect(settledPlanBlock.extra?.nativeRunThinking).toBeUndefined();
+  }, 30_000);
+
+  it("preserves all published progress segments across full-to-compact fallback and blocks lossy compact overwrites without durable backup (#371 R5 P2)", async () => {
+    await setupBot("sender", "codex");
+    const { secret: compactSecret, stateDir: compactDir, configPath: compactConfig } = await setupBot("compactbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "compactbot" });
+
+    // R5 P2: Two progress segments separated by a tool event both land on the live card;
+    // reject ONLY the full terminal card (which carries the collapsed process panel) and allow
+    // the compact terminal card -> BOTH segments MUST survive in card history and wait --json!
+    const SEG_1 = "第一段工具前已发布进展。";
+    const SEG_2 = "第二段工具后已发布进展。";
+    let rejectedFullTerminal = 0;
+    let acceptedCompactTerminal = 0;
+    const origPublish = hub!.store.publishBotMessage.bind(hub!.store);
+    const publishSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
+      if (botId === "compactbot") {
+        const terminalCard = input.blocks.find((b) => {
+          if (b.type !== "card") return false;
+          const run = nativeRun(b);
+          return Boolean(run && !["thinking", "working", "answering"].includes(run.phase));
+        });
+        if (terminalCard && terminalCard.type === "card") {
+          const hasProcessPanel = terminalCard.elements.some((el) => el.type === "collapsible");
+          if (hasProcessPanel) {
+            rejectedFullTerminal += 1;
+            throw new Error("simulated_full_terminal_card_rejected");
+          }
+          acceptedCompactTerminal += 1;
+        }
+      }
+      return origPublish(botId, input, validate);
+    });
+
+    const compactChildren: FakeAcpChild[] = [];
+    const compactAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: compactDir,
+      configPath: compactConfig,
+      brainDir: path.join(compactDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9450 + compactChildren.length, SESSION_A);
+        compactChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 700,
+      inactivityTimeoutMs: 2_000,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(compactAdapter);
+    const compactGw = await attachGateway({
+      stateDir: compactDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: compactSecret,
+      botId: "compactbot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(compactAdapter),
+    });
+    gateways.push(compactGw);
+
+    const taskFile = path.join(root, "task-compact-two-segments.txt");
+    await writeFile(taskFile, "Stream two progress segments separated by a tool call.");
+    const sentCompact: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/compactbot",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_compact_two_segments",
+    });
+    const compactTo = `${sentCompact.hostId}/${sentCompact.botId}/${sentCompact.conversationId}`;
+    await waitFor(() => compactChildren[0]?.server.prompts.length === 1);
+    const compactServer = compactChildren[0]!.server;
+    compactServer.text(SEG_1);
+    compactServer.tool("tool_seg_mid", "in_progress", "run_command");
+    compactServer.tool("tool_seg_mid", "completed", "run_command", "ok");
+    compactServer.text(SEG_2);
+    // Confirm BOTH segments landed on the live card before runtime limit fires.
+    await waitFor(async () => {
+      const list = await hub!.store.listMessages("owner", sentCompact.conversationId);
+      return list.messages.some((m) => {
+        if (m.authorType !== "bot" || m.replyTo !== sentCompact.messageId) return false;
+        const json = JSON.stringify(m.blocks);
+        return json.includes(SEG_1) && json.includes(SEG_2);
+      });
+    });
+
+    try {
+      const waited: any = await runBotMessagesCommand(root, "wait", {
+        to: compactTo,
+        message: sentCompact.messageId,
+        "source-bot": "sender",
+        timeout: "6",
+      });
+      expect(rejectedFullTerminal).toBe(1);
+      expect(acceptedCompactTerminal).toBe(1);
+      expect(waited).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+      expect(count(waited.text, SEG_1)).toBe(1);
+      expect(count(waited.text, SEG_2)).toBe(1);
+      expect(waited.text).toContain("运行上限");
+
+      const history = await hub!.store.listMessages("owner", sentCompact.conversationId);
+      const settledCard = history.messages
+        .filter((m) => m.authorType === "bot" && m.replyTo === sentCompact.messageId)
+        .flatMap((m) => m.blocks)
+        .find((b): b is Extract<typeof b, { type: "card" }> => b.type === "card" && Boolean(nativeRun(b)));
+      expect(settledCard).toBeDefined();
+      const settledRun = nativeRun(settledCard!)!;
+      expect(settledRun.phase).toBe("interrupted");
+      expect(runOutcomeHint(settledCard!, settledRun)).toMatchObject({ reason: "runtime_limit", limitMinutes: 1 });
+      const cardJson = JSON.stringify(settledCard!.elements);
+      expect(cardJson).toContain(SEG_1);
+      expect(cardJson).toContain(SEG_2);
+    } finally {
+      publishSpy.mockRestore();
+    }
+
+    // Content-verified overwrite guard: when a compact terminal card WOULD drop an earlier
+    // published segment (e.g. `partial` failure after [SEG_A, tool, SEG_B] where compact keeps
+    // only SEG_B), commit-before-overwrite blocks the lossy compact overwrite if backup fails (503)
+    // and allows it ONLY after durable backup succeeds.
+    for (const backupSucceeds of [false, true]) {
+      const SEG_A = "第一段崩溃前已上卡进展。";
+      const SEG_B = "第二段崩溃前已上卡进展。";
+      const markdownSent: string[] = [];
+      let lossyCompactUpdates = 0;
+      let lastCardBody = "";
+      const fakeChannel: any = {
+        profile: "feishu",
+        send: async (_to: string, payload: any) => {
+          if (payload.card) {
+            const serialized = JSON.stringify(payload.card);
+            if (serialized.includes("engine_crashed_after_partial")) throw new Error("reject_fresh_terminal_card");
+            lastCardBody = serialized;
+            return { messageId: "card_partial_1" };
+          }
+          if (!backupSucceeds) throw new Error("simulated_backup_503");
+          markdownSent.push(String(payload.markdown ?? payload.text ?? ""));
+          return { messageId: `md_partial_${markdownSent.length}` };
+        },
+        updateCard: async (_id: string, card: any) => {
+          const serialized = JSON.stringify(card);
+          if (serialized.includes("engine_crashed_after_partial")) {
+            const hasProcessPanel = serialized.includes("collapsible_panel");
+            if (hasProcessPanel) throw new Error("reject_full_partial_card");
+            if (!serialized.includes(SEG_A)) lossyCompactUpdates += 1;
+          }
+          lastCardBody = serialized;
+        },
+      };
+      const ctrl = (await createCoreRunCardController({
+        channel: fakeChannel,
+        chatId: "chat_lossy_compact",
+        conversationKey: "feishu:chat_lossy_compact",
+        bridgeChatType: "private",
+        locale: "zh",
+        elementStream: false,
+      }))!;
+      await ctrl.apply({ type: "assistant_text", text: SEG_A, delta: true });
+      await ctrl.apply({ type: "tool_use", toolUseId: "t1", toolName: "run_command" });
+      await ctrl.apply({ type: "tool_result", toolUseId: "t1", toolName: "run_command", output: "ok" });
+      await ctrl.apply({ type: "assistant_text", text: SEG_B, delta: true });
+      await waitFor(() => lastCardBody.includes(SEG_A) && lastCardBody.includes(SEG_B));
+      await ctrl.fail("engine_crashed_after_partial");
+      if (!backupSucceeds) {
+        expect(lossyCompactUpdates).toBe(0);
+        expect(lastCardBody).toContain(SEG_A);
+        expect(lastCardBody).toContain(SEG_B);
+      } else {
+        expect(markdownSent).toHaveLength(1);
+        expect(markdownSent[0]).toContain(SEG_A);
+        expect(markdownSent[0]).toContain(SEG_B);
+        expect(lossyCompactUpdates).toBe(1);
+      }
+    }
   }, 30_000);
 });

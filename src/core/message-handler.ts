@@ -3457,10 +3457,33 @@ export async function createCoreRunCardController(input: {
     return JSON.stringify({ ...card, body: { ...body, elements } });
   };
   let lastPublishedProgress = "";
-  const visiblePartialProgress = (): string => state.blocks
+  let lastPublishedSegments: string[] = [];
+  const visibleProgressSegments = (): string[] => state.blocks
     .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, input.locale).trim()] : []))
-    .filter((chunk) => chunk.length > 0)
-    .join("\n\n");
+    .filter((chunk) => chunk.length > 0);
+  const visiblePartialProgress = (): string => visibleProgressSegments().join("\n\n");
+  const collectCardText = (node: unknown): string => {
+    if (!node || typeof node !== "object") return "";
+    if (Array.isArray(node)) return node.map(collectCardText).filter(Boolean).join("\n");
+    const rec = node as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof rec.content === "string") parts.push(rec.content);
+    if (typeof rec.text === "string") parts.push(rec.text);
+    if (Array.isArray(rec.elements)) parts.push(collectCardText(rec.elements));
+    if (Array.isArray(rec.columns)) parts.push(collectCardText(rec.columns));
+    return parts.filter(Boolean).join("\n");
+  };
+  const cardPreservesSegments = (card: Record<string, unknown>, segments: readonly string[]): boolean => {
+    if (segments.length === 0) return true;
+    const text = collectCardText(card.body);
+    return segments.every((segment) => text.includes(segment));
+  };
+  const recordPublishedFromCard = (card: Record<string, unknown>, segmentsAtRender: readonly string[]): void => {
+    const text = collectCardText(card.body);
+    const confirmed = segmentsAtRender.filter((segment) => text.includes(segment));
+    lastPublishedSegments = confirmed;
+    lastPublishedProgress = confirmed.join("\n\n");
+  };
   const unpublishedProgressDelta = (full: string, published: string): string => {
     if (!full) return "";
     if (!published) return full;
@@ -3483,7 +3506,7 @@ export async function createCoreRunCardController(input: {
     }
   };
   const update = async (): Promise<boolean> => {
-    const progressAtRender = visiblePartialProgress();
+    const segmentsAtRender = visibleProgressSegments();
     if (!degraded) {
       // Snapshot the live element from the SAME synchronous state the card was
       // rendered from, BEFORE the network await — deltas keep arriving during
@@ -3494,7 +3517,7 @@ export async function createCoreRunCardController(input: {
       const liveAtRender = elementStreamEnabled ? liveRunCardStreamElement(state, input.locale) : null;
       if (await tryUpdate(card)) {
         consecutiveFullUpdateFailures = 0;
-        lastPublishedProgress = progressAtRender;
+        recordPublishedFromCard(card, segmentsAtRender);
         // Native App patches do not use CardKit element addresses. Avoid
         // serializing the complete process journal just to compare that path.
         if (elementStreamEnabled) {
@@ -3516,8 +3539,9 @@ export async function createCoreRunCardController(input: {
       }
       degraded = true;
     }
-    if (await tryUpdate(renderCoreRunCardCompact(state, input.locale))) {
-      lastPublishedProgress = progressAtRender;
+    const compactCard = renderCoreRunCardCompact(state, input.locale);
+    if (await tryUpdate(compactCard)) {
+      recordPublishedFromCard(compactCard, segmentsAtRender);
       return true;
     }
     return false;
@@ -3621,7 +3645,9 @@ export async function createCoreRunCardController(input: {
       if (await updateManagedCardElement(input.channel, handle, live.elementId, trimmed)) {
         elementStreamRetryAt = 0;
         lastElementContentSent = trimmed;
-        lastPublishedProgress = visiblePartialProgress();
+        const segments = visibleProgressSegments();
+        lastPublishedSegments = segments;
+        lastPublishedProgress = segments.join("\n\n");
       } else {
         // Retry element streaming after a short cooldown. A single transient
         // failure must not disable native streaming for the rest of a long turn.
@@ -3730,36 +3756,52 @@ export async function createCoreRunCardController(input: {
     const answerFitsCard = nativeApp || !text
       || (text.length <= CORE_CARD_ANSWER_MAX && Buffer.byteLength(text, "utf8") <= ELEMENT_CONTENT_MAX_BYTES);
     const fitReason: CoreRunFinishReason = answerFitsCard ? "fit" : "too-big";
-    const partialProgress = visiblePartialProgress();
-    if ((nativeApp || !degraded) && await tryUpdate(renderCoreRunCard(state, input.locale))) {
+    const partialSegments = visibleProgressSegments();
+    const partialProgress = partialSegments.join("\n\n");
+    const isTerminalStopOrError = ["runtime_limit", "idle_timeout", "interrupted", "error", "partial"].includes(state.status);
+    const preserveProgress = options?.preserveProgress !== false;
+    const mustGuardPublished = isTerminalStopOrError && preserveProgress && lastPublishedSegments.length > 0;
+    const evaluateLandedCard = (card: Record<string, unknown>, reason: CoreRunFinishReason): CoreRunFinishResult => {
+      recordPublishedFromCard(card, partialSegments);
+      if (!isTerminalStopOrError || !preserveProgress) {
+        return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
+      }
+      const renderedText = collectCardText(card.body);
+      const missingSegments = partialSegments.filter((seg) => !renderedText.includes(seg));
+      if (missingSegments.length > 0) {
+        return {
+          shown: false,
+          noticeShown: true,
+          progressShown: false,
+          unpublishedProgress: missingSegments.join("\n\n"),
+          reason,
+        };
+      }
+      return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
+    };
+    const fullCard = renderCoreRunCard(state, input.locale);
+    const fullPreservesPublished = !mustGuardPublished || cardPreservesSegments(fullCard, lastPublishedSegments);
+    if ((nativeApp || !degraded) && fullPreservesPublished && await tryUpdate(fullCard)) {
       consecutiveFullUpdateFailures = 0;
-      lastPublishedProgress = partialProgress;
-      return { shown: answerFitsCard, noticeShown: true, progressShown: true, reason: fitReason };
+      return evaluateLandedCard(fullCard, fitReason);
     }
     degraded = true;
-    if (await tryUpdate(renderCoreRunCardCompact(state, input.locale))) {
-      lastPublishedProgress = partialProgress;
-      return { shown: answerFitsCard, noticeShown: true, progressShown: true, reason: fitReason };
+    const compactCard = renderCoreRunCardCompact(state, input.locale);
+    const compactPreservesPublished = !mustGuardPublished || cardPreservesSegments(compactCard, lastPublishedSegments);
+    if (compactPreservesPublished && await tryUpdate(compactCard)) {
+      return evaluateLandedCard(compactCard, fitReason);
     }
-    // Every in-place update was rejected. When the card is a fits-in-a-card answer,
-    // the usual cause is a post-interaction inline patch that Feishu reverts — but a
-    // fresh SEND is a new message, not a patch, so it lands where the update can't.
-    // Re-send the finished card (managed first, plain inline as a backstop) so the
-    // answer stays a card instead of spilling to plain text. (Skip when the answer is
-    // too big for a card — that genuinely needs the out-of-band text/doc path.)
-    const isTerminalStopOrError = ["runtime_limit", "idle_timeout", "interrupted", "error", "partial"].includes(state.status);
-    if (answerFitsCard && (text || isTerminalStopOrError)) {
-      // The stale in-place card (sent.messageId) can't be updated — that's exactly why
-      // we're re-sending — so best-effort RECALL it once the fresh card lands, otherwise it
-      // stays frozen in "running" next to the answer card. Recall is a different API from
-      // update, so it can succeed where the patch failed; if it can't, no worse than before.
+    // Every in-place update was rejected (or skipped because compact would drop already-published
+    // progress). When the card fits and preserves all published progress, a fresh SEND can land
+    // where an in-place patch couldn't.
+    if (answerFitsCard && (text || isTerminalStopOrError) && fullPreservesPublished) {
       const staleMessageId = sent.messageId;
       const recallStale = async (): Promise<void> => {
         if (input.channel.recallMessage && staleMessageId) {
           await input.channel.recallMessage(staleMessageId).catch(() => undefined);
         }
       };
-      const freshManaged = await sendManagedCard(input.channel, input.chatId, renderCoreRunCard(state, input.locale), {
+      const freshManaged = await sendManagedCard(input.channel, input.chatId, fullCard, {
         ...(input.replyTo ? { replyTo: input.replyTo } : {}),
         ...(input.replyInThread ? { replyInThread: true } : {}),
       });
@@ -3769,25 +3811,22 @@ export async function createCoreRunCardController(input: {
         sent = { messageId: freshManaged.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        lastPublishedProgress = partialProgress;
-        return { shown: true, noticeShown: true, progressShown: true, reason: "fresh-card" };
+        return evaluateLandedCard(fullCard, "fresh-card");
       }
-      const freshInline = await trySendFreshInlineCard(renderCoreRunCard(state, input.locale));
+      const freshInline = await trySendFreshInlineCard(fullCard);
       if (freshInline) {
         await recallStale();
         handle = undefined;
         sent = { messageId: freshInline.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        lastPublishedProgress = partialProgress;
-        return { shown: true, noticeShown: true, progressShown: true, reason: "fresh-card" };
+        return evaluateLandedCard(fullCard, "fresh-card");
       }
     }
-    const preserveProgress = options?.preserveProgress !== false;
     const unpublishedProgress = unpublishedProgressDelta(partialProgress, lastPublishedProgress);
-    if (isTerminalStopOrError && preserveProgress && lastPublishedProgress.length > 0) {
+    if (mustGuardPublished) {
       // Never destructively overwrite already-displayed progress on the existing card with a
-      // body-stripping minimal card before a durable copy exists.
+      // lossy compact or body-stripping minimal card before a durable copy exists.
       if (input.settledByDeliveryAck) {
         // Hub `acknowledgeDelivery` atomically settles this card in-place (preserving its
         // published progress and nativeRunPlan while setting terminal phase + runOutcome), so
@@ -3801,7 +3840,7 @@ export async function createCoreRunCardController(input: {
         };
       }
       // Without Hub delivery-ACK settlement (e.g. Feishu/cron/card-action), persist a durable
-      // backup copy BEFORE allowing the minimal card to overwrite the existing card body.
+      // backup copy BEFORE allowing a lossy compact or minimal card to overwrite the card body.
       const backupPersisted = await sendPreservedProgressNotice(partialProgress, options?.fallbackNotice);
       if (!backupPersisted) {
         return {
@@ -3813,13 +3852,13 @@ export async function createCoreRunCardController(input: {
           reason: answerFitsCard ? "update-failed" : "too-big",
         };
       }
-      const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
+      const settledCard = (await tryUpdate(compactCard)) || (await tryUpdate(renderCoreRunCardMinimal(state, input.locale)));
       return {
         shown: true,
         noticeShown: true,
         progressShown: true,
         backupAttempted: true,
-        reason: minimalLanded ? "fit" : "update-failed",
+        reason: settledCard ? "fit" : "update-failed",
       };
     }
     // Both the full and compact cards can be rejected when a single element
