@@ -28,6 +28,7 @@ import { HubServer } from "../src/hub/server.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import { attachGateway } from "../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { applyCoreConfigCardAction } from "../src/core/config-card.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
 
 const tempDirs: string[] = [];
@@ -236,6 +237,10 @@ describe("Codex adapters native speed mode delivery", () => {
                 result: { thread: { id: threadId }, model: simulateUnsupportedModelFallback ? "gpt-6.2-astra" : "gpt-6.2-sol", serviceTier: effective },
               }) + "\n");
             } else if (msg.method === "turn/start") {
+              if ("serviceTier" in (msg.params ?? {})) {
+                proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Invalid params: unknown field `serviceTier`" } }) + "\n");
+                continue;
+              }
               const turnId = `turn_${record.requests.length}`;
               const threadId = String(msg.params?.threadId ?? "thr_speed_1");
               proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } }) + "\n");
@@ -267,7 +272,7 @@ describe("Codex adapters native speed mode delivery", () => {
       expect(spawns).toHaveLength(2);
       expect(spawns[1]!.args).toEqual(expect.arrayContaining(["--enable", "fast_mode", "--enable", "ultrafast_mode", "-c", 'service_tier="ultrafast"']));
       expect(spawns[1]!.requests.find(r => r.method === "thread/resume")?.params.serviceTier).toBe("ultrafast");
-      expect(spawns[1]!.requests.find(r => r.method === "turn/start")?.params.serviceTier).toBe("ultrafast");
+      expect(spawns[1]!.requests.find(r => r.method === "turn/start")?.params.serviceTier).toBeUndefined();
       expect(await adapter.getSpeedState("thr_speed_1")).toMatchObject({
         live: true,
         model: "gpt-6.2-sol",
@@ -832,6 +837,37 @@ rl.on("line", (line) => {
     expect(legacyRead.ok).toBe(true);
     if (!legacyRead.ok) throw new Error("unexpected");
     expect(legacyRead.settings.tiers.map(t => t.id)).toEqual(["default", "priority"]);
+
+    // Inherited CODEX_HOME/config.toml service_tier="fast" can be explicitly turned off to "default" without editing config.toml!
+    resetModelDiscoveryCacheForTest();
+    const codexHome = path.join(dir, "codex-home");
+    await mkdir(codexHome, { recursive: true });
+    const tomlPath = path.join(codexHome, "config.toml");
+    const originalToml = 'model = "gpt-6.2-sol"\nservice_tier = "fast"\n';
+    await writeFile(tomlPath, originalToml, "utf8");
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "codex", model: "gpt-6.2-sol", effort: "high" }), "utf8");
+    const inheritedEnv = { ...env, CODEX_HOME: codexHome };
+    const inheritedRead = await speedSettings(dir, "codex", 0, { env: inheritedEnv });
+    expect(inheritedRead.ok).toBe(true);
+    if (!inheritedRead.ok) throw new Error("unexpected");
+    expect(inheritedRead.settings).toMatchObject({
+      configured: "",
+      effective: "priority",
+      effectiveStatus: "active",
+    });
+    const turnOffInherited = await speedSettings(dir, "codex", 0, {
+      env: inheritedEnv,
+      patch: { revision: inheritedRead.settings.revision, tier: "default" },
+    });
+    expect(turnOffInherited.ok).toBe(true);
+    if (!turnOffInherited.ok) throw new Error("unexpected");
+    expect(turnOffInherited.settings).toMatchObject({
+      configured: "default",
+      effective: "default",
+      effectiveStatus: "off",
+    });
+    expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")).codexServiceTier).toBe("default");
+    expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
   });
 
   it("handles Claude 2.1.334 [1m] eligibility, sonnet ineligibility, org_disabled, model-switch fallback, and older Claude CLI", async () => {
@@ -1077,6 +1113,16 @@ describe("speedSettings runtime, Hub routes, and older worker degradation", () =
     });
     expect(claudeOff.ok).toBe(true);
     expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")).claudeFastMode).toBe(false);
+
+    // Legacy /config card action "fast: on" for Claude MUST NOT write claudeFastMode without cost confirmation!
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "claude", model: "opus", effort: "xhigh" }), "utf8");
+    const cardNotice = await applyCoreConfigCardAction(
+      dir,
+      { cctb_lark: "config", action: "fast", value: "on", conversationKey: "lark:gw_cfg_1" },
+      "en",
+    );
+    expect(cardNotice).toContain("No setting was changed yet");
+    expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")).claudeFastMode).toBeUndefined();
   });
 
   it("exposes GET/PUT /api/bots/:id/speed on Hub, advertises capability, and degrades cleanly on older Bot workers", async () => {

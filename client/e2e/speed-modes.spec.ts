@@ -457,3 +457,66 @@ test("mobile chat provides 1-tap header speed control and Chat Actions entry wit
     await f.dispose();
   }
 });
+
+test("inherited Codex Fast can be turned off via chat speed menu and /fast off, and Claude /config card blocks unconfirmed Fast writes", async ({ page }) => {
+  const prevCodexHome = process.env.CODEX_HOME;
+  const f = await setupSpeedFixture(page);
+  const codexHome = path.join(f.root, "isolated-codex-home");
+  await mkdir(codexHome, { recursive: true });
+  const tomlPath = path.join(codexHome, "config.toml");
+  const originalToml = 'model = "gpt-6.2-sol"\nservice_tier = "fast"\n';
+  await writeFile(tomlPath, originalToml, "utf8");
+  process.env.CODEX_HOME = codexHome;
+
+  try {
+    // 1. Inherited Codex Fast from CODEX_HOME/config.toml -> trigger shows Fast, clicking Standard persists "default"!
+    await selectConversation(page, f.codexChat.title);
+    const speedBtn = desktopControls(page).getByRole("button", { name: /^速度模式：/ });
+    await expect(speedBtn).toHaveAccessibleName("速度模式：Fast");
+    await speedBtn.click();
+    const speedMenu = page.getByRole("group", { name: "快捷选择速度模式", exact: true });
+    await expect(speedMenu).toContainText("当前生效：Fast");
+    await expect(speedMenu.locator('[data-tier="priority"]')).toHaveAttribute("aria-pressed", "true");
+    await expect(speedMenu.locator('[data-tier="default"]')).toHaveAttribute("aria-pressed", "false");
+
+    await speedMenu.locator('[data-tier="default"]').click();
+    await expect(speedMenu).toContainText("当前生效：标准（默认）");
+    await expect(speedBtn).toHaveAccessibleName("速度模式：标准");
+    expect((await f.config("codexbot")).codexServiceTier).toBe("default");
+    expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
+    await page.keyboard.press("Escape");
+
+    // 2. Remove Bot override so inherited Fast returns, then verify /fast off in chat writes "default" and keeps config.toml intact!
+    const rawCodexCfg = await f.config("codexbot");
+    delete rawCodexCfg.codexServiceTier;
+    await writeFile(path.join(f.root, "codexbot", "config.json"), JSON.stringify(rawCodexCfg));
+    await selectConversation(page, f.claudeChat.title);
+    await selectConversation(page, f.codexChat.title);
+    await expect(speedBtn).toHaveAccessibleName("速度模式：Fast");
+
+    await page.getByLabel("消息", { exact: true }).fill("/fast off");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect(page.locator(".message-blocks").filter({ hasText: "Codex Fast Mode 已关闭" })).toHaveCount(1);
+    expect((await f.config("codexbot")).codexServiceTier).toBe("default");
+    expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
+
+    // Re-read via UI after /fast off -> MUST show Standard!
+    await speedBtn.click();
+    await expect(speedMenu).toContainText("当前生效：标准（默认）");
+    await page.keyboard.press("Escape");
+
+    // 3. Claude /config card: clicking "Fast 开" MUST NOT write claudeFastMode=true without confirmation!
+    await selectConversation(page, f.claudeChat.title);
+    await page.getByLabel("消息", { exact: true }).fill("/config");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    const fastOnBtn = page.getByRole("button", { name: "Fast 开", exact: true }).first();
+    await expect(fastOnBtn).toBeVisible();
+    await fastOnBtn.click();
+    await expect(page.locator(".message-blocks").filter({ hasText: "本次尚未修改设置" })).toHaveCount(1);
+    expect((await f.config("claudebot")).claudeFastMode).toBeUndefined();
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    await f.dispose();
+  }
+});

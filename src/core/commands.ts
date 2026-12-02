@@ -3,7 +3,9 @@ import { getEngineEffortValidationError } from "../state/instance-config.js";
 import { decodePiModel, PI_THINKING_LEVELS } from "../codex/pi-models.js";
 import { modelSettings } from "../runtime/model-settings.js";
 import { effortValueSchema } from "../client-protocol/effort.js";
+import { normalizeCodexServiceTier } from "../client-protocol/speed.js";
 import { effortSettings } from "../runtime/effort-settings.js";
+import { speedSettings } from "../runtime/speed-settings.js";
 import { modelCatalog, modelEffortChoices } from "../runtime/model-catalog.js";
 import { antigravityPresetEffort } from "../codex/antigravity-models.js";
 import path from "node:path";
@@ -1491,15 +1493,20 @@ async function renderCoreStatusMessage(
     hostT(locale, "推理强度：{0}", renderEngineEffortSetting(cfg.engine, cfg.effort, codexDefaults, locale)),
     cfg.engine === "claude"
       ? hostT(locale, "Claude Fast Mode：{0}", hostT(locale, cfg.claudeFastMode === true ? "开启" : "关闭"))
-      : hostT(
-          locale,
-          "Codex Fast Mode：{0}",
-          cfg.codexServiceTier === "ultrafast"
-            ? "Ultrafast"
-            : cfg.codexServiceTier === "flex"
-              ? "Flex"
-              : hostT(locale, cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" ? "开启" : "关闭"),
-        ),
+      : (() => {
+          const effectiveTier = cfg.codexServiceTier
+            ? (normalizeCodexServiceTier(cfg.codexServiceTier) ?? "default")
+            : (normalizeCodexServiceTier(codexDefaults?.serviceTier) ?? "default");
+          return hostT(
+            locale,
+            "Codex Fast Mode：{0}",
+            effectiveTier === "ultrafast"
+              ? "Ultrafast"
+              : effectiveTier === "flex"
+                ? "Flex"
+                : hostT(locale, effectiveTier === "priority" ? "开启" : "关闭"),
+          );
+        })(),
     hostT(locale, "审批模式：{0}", renderApprovalModeStatus(
       cfg.engine,
       rawConfig.approvalMode,
@@ -1850,23 +1857,55 @@ async function handleCoreEffortCommand(
 }
 
 async function handleCoreFastCommand(stateDir: string, cfg: InstanceConfig, action: string, locale: Locale): Promise<string> {
+  const tokens = action.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const primary = tokens[0] ?? "status";
+  const confirmed = tokens.length === 2 && (tokens[1] === "confirm" || tokens[1] === "--confirm");
+  if (tokens.length > 2 || (tokens.length === 2 && !confirmed)) {
+    return hostT(locale, "用法: /fast [on|off|status]");
+  }
+
   if (cfg.engine === "claude") {
-    if (action === "on" || action === "enable" || action === "fast") {
-      await updateInstanceConfig(stateDir, (config) => {
-        config.claudeFastMode = true;
+    if (primary === "on" || primary === "enable" || primary === "fast") {
+      const snap = await speedSettings(stateDir, "claude", 0);
+      if (!snap.ok) {
+        return hostT(locale, "当前引擎或 CLI 版本暂不支持开启 Claude Fast Mode。");
+      }
+      const fastTier = snap.settings.tiers.find(tier => tier.id === "fast");
+      if (!snap.settings.supported || !fastTier || !fastTier.eligible) {
+        return hostT(
+          locale,
+          "当前模型或账号暂不支持开启 Claude Fast Mode：{0}",
+          fastTier?.reason ?? snap.settings.reason ?? hostT(locale, "未通过原生能力检查"),
+        );
+      }
+      if (!confirmed) {
+        return hostT(
+          locale,
+          "启用 Claude Fast Mode 会按更高单价消耗额度并使用独立 prompt cache（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast on confirm` 确认启用。",
+        );
+      }
+      const written = await speedSettings(stateDir, "claude", 0, {
+        patch: { revision: snap.settings.revision, tier: "fast" },
       });
+      if (!written.ok) {
+        return hostT(
+          locale,
+          "当前模型或账号暂不支持开启 Claude Fast Mode：{0}",
+          written.detail ?? written.error,
+        );
+      }
       return hostT(locale, "Claude Fast Mode 已开启（通过 --settings fastMode=true 应用；支持的模型输出更快，会消耗更多额度并使用独立 prompt cache）。");
     }
-    if (action === "off" || action === "disable" || action === "standard" || action === "default") {
+    if (tokens.length === 1 && (primary === "off" || primary === "disable" || primary === "standard" || primary === "default")) {
       await updateInstanceConfig(stateDir, (config) => {
         config.claudeFastMode = false;
       });
       return hostT(locale, "Claude Fast Mode 已关闭。");
     }
-    if (action === "ultrafast") {
+    if (primary === "ultrafast") {
       return hostT(locale, "Claude Code 不提供 Ultrafast 档位，仅支持 Fast 模式（/fast on|off|status）。");
     }
-    if (action === "status") {
+    if (tokens.length === 1 && primary === "status") {
       return hostT(locale, "Claude Fast Mode：{0}", hostT(locale, cfg.claudeFastMode === true ? "开启" : "关闭"));
     }
     return hostT(locale, "用法: /fast [on|off|status]");
@@ -1874,36 +1913,78 @@ async function handleCoreFastCommand(stateDir: string, cfg: InstanceConfig, acti
   if (cfg.engine !== "codex") {
     return hostT(locale, "当前引擎（{0}）不支持原生 Fast Mode。", cfg.engine);
   }
-  if (action === "on" || action === "enable" || action === "fast" || action === "priority") {
+  if (tokens.length === 1 && (primary === "on" || primary === "enable" || primary === "fast")) {
     await updateInstanceConfig(stateDir, (config) => {
       config.codexServiceTier = "fast";
     });
     return hostT(locale, "Codex Fast Mode 已开启。支持的模型会更快，但会消耗更多 credits。");
   }
-  if (action === "ultrafast") {
-    await updateInstanceConfig(stateDir, (config) => {
-      config.codexServiceTier = "ultrafast";
+  if (primary === "priority" || primary === "ultrafast") {
+    const snap = await speedSettings(stateDir, "codex", 0);
+    if (!snap.ok) {
+      return hostT(locale, "当前模型或 CLI 暂不支持设置该 Codex 速度档位。");
+    }
+    const option = snap.settings.tiers.find(tier => tier.id === primary);
+    if (!option || !option.eligible) {
+      return hostT(
+        locale,
+        "当前模型或 CLI 暂不支持启用 {0}：{1}",
+        option?.label ?? (primary === "ultrafast" ? "Ultrafast" : "Fast"),
+        option?.reason ?? snap.settings.reason ?? hostT(locale, "未通过原生能力检查"),
+      );
+    }
+    if (!confirmed) {
+      return hostT(
+        locale,
+        "启用 Codex {0} 会消耗更多额度或 credits（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast {1} confirm` 确认启用。",
+        option.label,
+        primary,
+      );
+    }
+    const written = await speedSettings(stateDir, "codex", 0, {
+      patch: { revision: snap.settings.revision, tier: primary },
     });
-    return hostT(locale, "Codex 速度模式已设为 Ultrafast（仅支持该档位的模型生效，不支持的模型会回退到标准速度；会消耗更多 credits）。");
+    if (!written.ok) {
+      return hostT(
+        locale,
+        "当前模型或 CLI 暂不支持启用 {0}：{1}",
+        option.label,
+        written.detail ?? written.error,
+      );
+    }
+    return primary === "ultrafast"
+      ? hostT(locale, "Codex 速度模式已设为 Ultrafast（仅支持该档位的模型生效，不支持的模型会回退到标准速度；会消耗更多 credits）。")
+      : hostT(locale, "Codex Fast Mode 已开启。支持的模型会更快，但会消耗更多 credits。");
   }
-  if (action === "flex") {
+  if (tokens.length === 1 && primary === "flex") {
     await updateInstanceConfig(stateDir, (config) => {
       config.codexServiceTier = "flex";
     });
     return hostT(locale, "Codex 速度模式已设为 Flex（低成本、较高延迟）。");
   }
-  if (action === "off" || action === "disable" || action === "standard" || action === "default") {
+  if (tokens.length === 1 && (primary === "off" || primary === "disable" || primary === "standard" || primary === "default")) {
+    const codexDefaults = await loadCodexUserDefaults();
+    const inherited = normalizeCodexServiceTier(codexDefaults.serviceTier);
     await updateInstanceConfig(stateDir, (config) => {
-      delete config.codexServiceTier;
+      if (inherited && inherited !== "default") {
+        // Override inherited CODEX_HOME/config.toml service_tier without modifying global CLI config.
+        config.codexServiceTier = "default";
+      } else {
+        delete config.codexServiceTier;
+      }
     });
     return hostT(locale, "Codex Fast Mode 已关闭。");
   }
-  if (action === "status") {
-    const label = cfg.codexServiceTier === "ultrafast"
+  if (tokens.length === 1 && primary === "status") {
+    const codexDefaults = cfg.codexServiceTier ? undefined : await loadCodexUserDefaults();
+    const effectiveTier = cfg.codexServiceTier
+      ? (normalizeCodexServiceTier(cfg.codexServiceTier) ?? "default")
+      : (normalizeCodexServiceTier(codexDefaults?.serviceTier) ?? "default");
+    const label = effectiveTier === "ultrafast"
       ? "Ultrafast"
-      : cfg.codexServiceTier === "flex"
+      : effectiveTier === "flex"
         ? "Flex"
-        : hostT(locale, cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" ? "开启" : "关闭");
+        : hostT(locale, effectiveTier === "priority" ? "开启" : "关闭");
     return hostT(locale, "Codex Fast Mode：{0}", label);
   }
   return hostT(locale, "用法: /fast [on|off|status]");

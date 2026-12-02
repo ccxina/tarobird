@@ -4158,7 +4158,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
           ...(appContext ? { "tarocub.app": { kind: "application", value: appContext } } : {}),
           ...(executionContext ? { "tarobot.execution": { kind: "application", value: executionContext } } : {}),
         } } : {}),
-        ...(!side && this.currentModelSettings.serviceTier && this.codexSupportsRpcServiceTier ? { serviceTier: this.currentModelSettings.serviceTier } : {}),
+        // Thread serviceTier is already applied via app-server startup flags plus thread/start
+        // and thread/resume (which safely retry without serviceTier on older CLIs before any
+        // turn is submitted). Omitting serviceTier on turn/start inherits the thread tier and
+        // avoids -32602 rejections on older turn/start schemas without ever replaying input.
         ...turnSettings,
         input: [
           {

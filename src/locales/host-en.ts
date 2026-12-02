@@ -1264,4 +1264,11 @@ export const HOST_EN = {
   "当前引擎（{0}）不支持原生 Fast Mode。": "This engine ({0}) does not offer a native Fast Mode.",
   "Codex 速度模式已设为 Ultrafast（仅支持该档位的模型生效，不支持的模型会回退到标准速度；会消耗更多 credits）。": "Codex speed mode set to Ultrafast (active on models that offer it; unsupported models fall back to Standard; consumes extra credits).",
   "Codex 速度模式已设为 Flex（低成本、较高延迟）。": "Codex speed mode set to Flex (lower cost, higher latency).",
+  "当前引擎或 CLI 版本暂不支持开启 Claude Fast Mode。": "The current engine or CLI version does not support enabling Claude Fast Mode.",
+  "当前模型或账号暂不支持开启 Claude Fast Mode：{0}": "Cannot enable Claude Fast Mode for the current model or account: {0}",
+  "未通过原生能力检查": "native capability check failed",
+  "启用 Claude Fast Mode 会按更高单价消耗额度并使用独立 prompt cache（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast on confirm` 确认启用。": "Enabling Claude Fast Mode uses higher per-token billing and a separate prompt cache on supported models. No setting was changed yet. Open Speed mode in chat to confirm, or run `/fast on confirm`.",
+  "当前模型或 CLI 暂不支持设置该 Codex 速度档位。": "The current model or CLI does not support configuring this Codex speed tier.",
+  "当前模型或 CLI 暂不支持启用 {0}：{1}": "Cannot enable {0} for the current model or CLI: {1}",
+  "启用 Codex {0} 会消耗更多额度或 credits（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast {1} confirm` 确认启用。": "Enabling Codex {0} consumes extra usage or credits on supported models. No setting was changed yet. Open Speed mode in chat to confirm, or run `/fast {1} confirm`.",
 } as const satisfies Record<string, string>;

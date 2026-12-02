@@ -5,7 +5,9 @@ import { applyGatewayGroupMode } from "./platform-policy.js";
 import { gatewayRequiresMention } from "./platform-policy.js";
 
 import { loadCodexUserDefaults } from "../codex/user-defaults.js";
+import { normalizeCodexServiceTier } from "../client-protocol/speed.js";
 import { renderEngineEffortSetting, renderEngineModelSetting } from "../runtime/engine-settings-display.js";
+import { speedSettings } from "../runtime/speed-settings.js";
 import { renderApprovalModeStatus, resolveApprovalModeForEngine } from "../state/approval-mode.js";
 import { AccessStore } from "../state/access-store.js";
 import { SessionStore } from "../state/session-store.js";
@@ -91,9 +93,14 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
       : resolvedApprovalMode === "full-auto"
         ? "full-auto"
         : hostT(input.locale, "普通审批");
+  const effectiveCodexTier = cfg.engine === "codex"
+    ? (cfg.codexServiceTier
+        ? (normalizeCodexServiceTier(cfg.codexServiceTier) ?? "default")
+        : (normalizeCodexServiceTier(codexDefaults?.serviceTier) ?? "default"))
+    : "default";
   const fastOn = cfg.engine === "claude"
     ? cfg.claudeFastMode === true
-    : cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" || cfg.codexServiceTier === "ultrafast";
+    : effectiveCodexTier === "priority" || effectiveCodexTier === "ultrafast";
   const modelLabel = renderEngineModelSetting(cfg.engine, cfg.model, codexDefaults, input.locale);
   const effortLabel = renderEngineEffortSetting(cfg.engine, cfg.effort, codexDefaults, input.locale);
   const requiresMention = input.bridgeChatType === "group"
@@ -120,7 +127,7 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
   const normalizedLocale = normalizeLocale(input.locale, "en");
   const elements: unknown[] = [
     markdownElement(summaryLines.join("\n")),
-    configFormSection(input, cfg, resolvedApprovalMode),
+    configFormSection(input, cfg, resolvedApprovalMode, fastOn),
     section(labels.engineSection, [
       button(optionLabel(labels.codex, cfg.engine === "codex", labels), "engine", "codex", input, cfg.engine === "codex" ? "primary" : "default"),
       button(optionLabel(labels.claude, cfg.engine === "claude", labels), "engine", "claude", input, cfg.engine === "claude" ? "primary" : "default"),
@@ -318,10 +325,24 @@ async function applyFastAction(stateDir: string, value: string | undefined, loca
   const cfg = await loadInstanceConfig(stateDir);
   if (cfg.engine === "claude") {
     if (value === "on") {
-      await updateInstanceConfig(stateDir, (config) => {
-        config.claudeFastMode = true;
-      });
-      return hostT(locale, "Claude Fast Mode 已开启（通过 --settings fastMode=true 应用；支持的模型输出更快，会消耗更多额度并使用独立 prompt cache）。");
+      // Never enable Claude's paid Fast mode from the unconfirmed /config card.
+      // Check native eligibility and direct the user to the confirmed Speed mode flow.
+      const snap = await speedSettings(stateDir, "claude", 0);
+      if (!snap.ok) {
+        return hostT(locale, "当前引擎或 CLI 版本暂不支持开启 Claude Fast Mode。");
+      }
+      const fastTier = snap.settings.tiers.find(tier => tier.id === "fast");
+      if (!snap.settings.supported || !fastTier || !fastTier.eligible) {
+        return hostT(
+          locale,
+          "当前模型或账号暂不支持开启 Claude Fast Mode：{0}",
+          fastTier?.reason ?? snap.settings.reason ?? hostT(locale, "未通过原生能力检查"),
+        );
+      }
+      return hostT(
+        locale,
+        "启用 Claude Fast Mode 会按更高单价消耗额度并使用独立 prompt cache（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast on confirm` 确认启用。",
+      );
     }
     if (value === "off") {
       await updateInstanceConfig(stateDir, (config) => {
@@ -341,8 +362,14 @@ async function applyFastAction(stateDir: string, value: string | undefined, loca
     return hostT(locale, "Codex Fast Mode 已开启。");
   }
   if (value === "off") {
+    const codexDefaults = await loadCodexUserDefaults();
+    const inherited = normalizeCodexServiceTier(codexDefaults.serviceTier);
     await updateInstanceConfig(stateDir, (config) => {
-      delete config.codexServiceTier;
+      if (inherited && inherited !== "default") {
+        config.codexServiceTier = "default";
+      } else {
+        delete config.codexServiceTier;
+      }
     });
     return hostT(locale, "Codex Fast Mode 已关闭。");
   }
@@ -503,6 +530,7 @@ function configFormSection(
   context: CoreConfigCardContext,
   cfg: InstanceConfig,
   approvalMode: unknown,
+  fastOn: boolean,
 ): Record<string, unknown> {
   const { locale } = context;
   const labels = coreConfigLabels(locale);
@@ -517,14 +545,7 @@ function configFormSection(
       ["antigravity", "Antigravity"],
       ...(cfg.role === "dispatcher" ? [] : [["pi", "Pi"] as [string, string], ["omp", "omp"] as [string, string]]),
     ]),
-    selectStatic(
-      "fast",
-      (cfg.engine === "claude"
-        ? cfg.claudeFastMode === true
-        : cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" || cfg.codexServiceTier === "ultrafast")
-        ? "on"
-        : "off",
-      [
+    selectStatic("fast", fastOn ? "on" : "off", [
       ["on", hostT(locale, "Fast 开")],
       ["off", hostT(locale, "Fast 关")],
     ]),

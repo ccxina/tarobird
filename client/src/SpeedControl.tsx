@@ -220,6 +220,20 @@ function costDisclosureCopy(engine: SpeedSettings["engine"], option: SpeedTierOp
   return t("启用 {0} 会消耗更多额度或 credits，仅对支持的模型生效；可随时切换回标准速度。", option.label);
 }
 
+function isTierOptionSelected(data: SpeedSettings, option: SpeedTierOption): boolean {
+  if (data.configured !== "") {
+    return data.configured === option.id;
+  }
+  // When following the CLI or Bot default (configured === ""), Standard is selected
+  // only if the effective speed is actually off. When an inherited non-default tier
+  // (e.g. CODEX_HOME/config.toml service_tier = "fast") is active or falling back,
+  // Standard must stay selectable so clicking it explicitly writes tier: "default".
+  if (option.id === "default") {
+    return data.effectiveStatus === "off";
+  }
+  return data.effective === option.id && data.effectiveStatus !== "off";
+}
+
 function SpeedPanelContent({
   bot,
   data,
@@ -263,10 +277,7 @@ function SpeedPanelContent({
 
   function selectTier(option: SpeedTierOption) {
     if (!data || disabled || !option.eligible) return;
-    const isAlreadySelected = option.id === "default"
-      ? (data.configured === "" || data.configured === "default")
-      : data.configured === option.id;
-    if (isAlreadySelected) {
+    if (isTierOptionSelected(data, option)) {
       setPendingCostTier(undefined);
       return;
     }
@@ -331,9 +342,7 @@ function SpeedPanelContent({
 
     {data && data.tiers.length > 0 && <div className="speed-tier-list" role="group" aria-label={t("可选速度档位")}>
       {data.tiers.map(option => {
-        const selected = option.id === "default"
-          ? (data.configured === "" || data.configured === "default")
-          : data.configured === option.id;
+        const selected = isTierOptionSelected(data, option);
         const displayLabel = option.id === "default" ? t("标准（默认）") : option.label;
         const billingTag = option.costMultiplier !== undefined
           ? `${option.costMultiplier}x`

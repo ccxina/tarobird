@@ -627,7 +627,7 @@ export async function speedSettings(
       engine === "codex" || engine === "claude"
         ? discoverCliModels(engine, env, isWrite)
         : Promise.resolve(undefined),
-      engine === "codex" ? loadCodexUserDefaults() : Promise.resolve(undefined),
+      engine === "codex" ? loadCodexUserDefaults(env) : Promise.resolve(undefined),
       engine === "omp" ? discoverOmpModels(env, workspace, isWrite) : Promise.resolve(undefined),
     ]);
 
@@ -737,13 +737,9 @@ export async function speedSettings(
         if (target === "") {
           delete config.codexServiceTier;
         } else if (target === "default") {
-          // Persist explicit "default" when modern Codex supports it or when overriding a prior/CLI tier,
-          // so resumed threads and ~/.codex/config.toml overrides cleanly reset to Standard.
-          if (cliDiscovered?.hasSpeedMetadata || codexDefaults?.serviceTier || config.codexServiceTier) {
-            config.codexServiceTier = "default";
-          } else {
-            delete config.codexServiceTier;
-          }
+          // Persist explicit "default" so resumed threads and inherited CODEX_HOME/config.toml
+          // service_tier settings cleanly override back to Standard without editing global CLI files.
+          config.codexServiceTier = "default";
         } else {
           config.codexServiceTier = target;
         }

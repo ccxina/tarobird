@@ -166,9 +166,14 @@ describe("shared engine command rules", () => {
     });
   });
 
-  it("supports /fast on/off/status for Claude and rejects unsupported Ultrafast and non-speed engines", async () => {
+  it("discloses extra cost before enabling Claude /fast and rejects unsupported Ultrafast and non-speed engines", async () => {
     await withCommandInstance({ engine: "claude" }, async (send, stateDir) => {
-      expect((await send("/fast on")).join("\n")).toContain("Claude Fast Mode enabled");
+      const prompt = (await send("/fast on")).join("\n");
+      expect(prompt).toContain("No setting was changed yet");
+      expect(prompt).toContain("/fast on confirm");
+      expect((await readConfig(stateDir)).claudeFastMode).toBeUndefined();
+
+      expect((await send("/fast on confirm")).join("\n")).toContain("Claude Fast Mode enabled");
       expect((await readConfig(stateDir)).claudeFastMode).toBe(true);
       expect((await send("/fast status")).join("\n")).toContain("Claude Fast Mode: on");
       expect((await send("/fast ultrafast")).join("\n")).toContain("does not offer an Ultrafast tier");
@@ -182,11 +187,42 @@ describe("shared engine command rules", () => {
     });
   });
 
+  it("overrides inherited CODEX_HOME/config.toml Fast mode via /fast off without editing the global CLI file", async () => {
+    const prevCodexHome = process.env.CODEX_HOME;
+    const codexHome = await mkdtemp(path.join(os.tmpdir(), "codex-home-inherited-fast-"));
+    const tomlPath = path.join(codexHome, "config.toml");
+    const originalToml = 'model = "gpt-6.2-sol"\nservice_tier = "fast"\n';
+    await writeFile(tomlPath, originalToml, "utf8");
+    process.env.CODEX_HOME = codexHome;
+    try {
+      await withCommandInstance({ engine: "codex" }, async (send, stateDir) => {
+        expect((await send("/fast status")).join("\n")).toContain("Codex Fast Mode: on");
+        expect((await send("/fast off")).join("\n")).toContain("Codex Fast Mode disabled.");
+        expect((await readConfig(stateDir)).codexServiceTier).toBe("default");
+        expect((await send("/fast status")).join("\n")).toContain("Codex Fast Mode: off");
+        expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
+      });
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      await rm(codexHome, { recursive: true, force: true });
+    }
+  });
+
   it("disables Codex fast mode through /fast off", async () => {
-    await withCommandInstance({ engine: "codex", codexServiceTier: "fast" }, async (send, stateDir) => {
-      expect(await send("/fast off")).toContain("Codex Fast Mode disabled.");
-      expect((await readConfig(stateDir)).codexServiceTier).toBeUndefined();
-    });
+    const prevCodexHome = process.env.CODEX_HOME;
+    const codexHome = await mkdtemp(path.join(os.tmpdir(), "codex-home-empty-"));
+    process.env.CODEX_HOME = codexHome;
+    try {
+      await withCommandInstance({ engine: "codex", codexServiceTier: "fast" }, async (send, stateDir) => {
+        expect(await send("/fast off")).toContain("Codex Fast Mode disabled.");
+        expect((await readConfig(stateDir)).codexServiceTier).toBeUndefined();
+      });
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      await rm(codexHome, { recursive: true, force: true });
+    }
   });
 
   it("keeps malformed /fast commands local instead of forwarding them to the engine", async () => {

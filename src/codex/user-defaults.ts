@@ -12,8 +12,8 @@ export interface CodexUserDefaults {
   warning?: string;
 }
 
-function resolveCodexHome(): string {
-  const configured = process.env.CODEX_HOME?.trim();
+function resolveCodexHome(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.CODEX_HOME?.trim();
   return configured ? configured : path.join(os.homedir(), ".codex");
 }
 
@@ -66,8 +66,8 @@ function readTopLevelTomlString(raw: string, key: string): string | undefined {
   return undefined;
 }
 
-export async function loadCodexUserDefaults(): Promise<CodexUserDefaults> {
-  const configPath = path.join(resolveCodexHome(), "config.toml");
+export async function loadCodexUserDefaults(env: NodeJS.ProcessEnv = process.env): Promise<CodexUserDefaults> {
+  const configPath = path.join(resolveCodexHome(env), "config.toml");
   try {
     const raw = await readFile(configPath, "utf8");
     return {
