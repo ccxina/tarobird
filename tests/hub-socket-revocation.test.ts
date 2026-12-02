@@ -197,15 +197,17 @@ it.each(["events", "snapshot"])("rechecks trust before releasing a delayed %s hi
 
 it("does not dispatch a stop after the request loses device trust while reading its target", async () => {
   const conversation = await hub.store.createConversation("owner", ["fixture"], "Fixture", "fixture");
-  const bot = await connectBot(), peer = await connect(), conversations = hub.store.conversations.bind(hub.store);
-  vi.spyOn(hub.store, "conversations").mockImplementationOnce(async (...args) => {
-    const values = await conversations(...args);
+  const bot = await connectBot(), peer = await connect(), lookup = hub.store.conversationForUser.bind(hub.store);
+  const directory = vi.spyOn(hub.store, "conversations");
+  vi.spyOn(hub.store, "conversationForUser").mockImplementationOnce(async (...args) => {
+    const target = await lookup(...args);
     await hub.auth.revoke("source", "local-owner");
-    return values;
+    return target;
   });
   peer.send({ type: "turn.stop", conversationId: conversation.id });
   expect(await peer.next("notice")).toMatchObject({ code: "device_revoked" });
   await vi.waitFor(async () => expect(await hub.store.db.get("SELECT 1 FROM audit_log WHERE kind='request.rejected' AND actor='source'")).toBeDefined());
+  expect(directory).not.toHaveBeenCalled();
   expect(bot.frames.some((frame) => frame.type === "instance.call" && frame.method === "stop")).toBe(false);
 });
 

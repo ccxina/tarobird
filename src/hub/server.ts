@@ -1165,7 +1165,7 @@ export class HubServer {
         if (!(error instanceof HubError) || error.code !== "history_metadata_unavailable") throw error;
         client.syncFailures.add(conversationId); client.pendingSync.delete(conversationId);
         await this.store.audit("sync.history_metadata_unavailable", client.session!.deviceId, { conversationId }).catch(() => undefined);
-        const conversation = (await this.store.conversations(client.session!.userId)).find(item => item.id === conversationId);
+        const conversation = await this.store.conversationForUser(client.session!.userId, conversationId);
         await this.errorFrame(client.ws, error, undefined, conversationId, conversation?.title);
         return false;
       }
@@ -1530,9 +1530,10 @@ export class HubServer {
       case "conversation.rename": case "conversation.archive": case "conversation.bind": {
         if (frame.type === "conversation.bind") {
           await this.store.db.serial(() => this.store.requireOwner(userId));
-          const current = (await this.store.conversations(userId)).find((c) => c.id === frame.conversationId)!;
-          if (frame.sessionId !== null && current.botIds.length !== 1) throw new HubError("bind_requires_direct_conversation");
           if (frame.sessionId !== null) {
+            const current = await this.store.conversationForUser(userId, frame.conversationId);
+            if (!current) throw new HubError("conversation_not_found", 404);
+            if (current.botIds.length !== 1) throw new HubError("bind_requires_direct_conversation");
             const sessions = z.array(z.object({ id: z.string() })).parse(await this.callBot(current.botIds[0]!, "sessions", {}));
             if (!sessions.some((s) => s.id === frame.sessionId)) throw new HubError("session_not_found_on_instance", 404);
           }
@@ -1544,7 +1545,8 @@ export class HubServer {
         break;
       }
       case "turn.stop": {
-        const conversation = (await this.store.conversations(userId)).find((c) => c.id === frame.conversationId)!;
+        const conversation = await this.store.conversationForUser(userId, frame.conversationId);
+        if (!conversation) throw new HubError("conversation_not_found", 404);
         const ids = frame.botId ? [frame.botId] : conversation.botIds;
         if (ids.some((botId) => !conversation.botIds.includes(botId))) throw new HubError("bot_forbidden", 403);
         await this.store.db.serial(async () => { await validate(); await this.store.requireMember(userId, frame.conversationId); });
