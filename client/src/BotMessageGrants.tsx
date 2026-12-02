@@ -6,7 +6,7 @@ import { Avatar } from "./Avatar.js";
 import { HubHttpError } from "./http-error.js";
 import { t } from "./i18n.js";
 import "./bot-message-grants.css";
-import { LocalBotMeshRow } from "./AllLocalBotsMessaging.js";
+import { LocalBotMeshRow, localMeshCompleteNotice } from "./AllLocalBotsMessaging.js";
 import { applyLocalMesh, missingLocalGrants } from "./local-bot-mesh.js";
 import { queueRequest } from "./prompt-queue-request.js";
 import { CrossHostMessageGrants } from "./CrossHostMessageGrants.js";
@@ -303,7 +303,7 @@ function LocalBotMessageGrants({ connection, initialBotId, active, online, onDir
     {online && <LocalBotMeshRow snapshot={snapshot} busy={operation === "mesh"} disabled={dirty || busy || checking || meshFeedback?.kind === "unconfirmed"}
       disabledHint={dirty ? t("保存或放弃下方的修改后，可以一键开通。") : undefined}
       error={meshError}
-      notice={meshFeedback?.kind === "complete" && snapshot ? t("已开通：本机 {0} 个 Bot 可以相互发消息。", snapshot.bots.length) : undefined}
+      notice={meshFeedback?.kind === "complete" && snapshot ? localMeshCompleteNotice(snapshot) : undefined}
       onRun={openMesh}/>}
     {list}
   </>;

@@ -365,12 +365,12 @@ test("mobile refreshes command edits, shows offline separately and refuses stale
     const gamma=p.getByRole("checkbox",{name:"允许 研究助手 → 离线资料助手",exact:true});
     await expect(gamma).not.toBeChecked(); await f.grant("alpha","gamma");
     await expect(gamma).toBeChecked({timeout:10000});
-    await expect(settingsMesh(page)).toContainText("已开通 2/6 条授权");
+    await expect(settingsMesh(page)).toContainText("已开通 2/9 条授权");
     await expect(p.locator('[data-bot-id="gamma"]')).toContainText("当前离线");
     await gamma.uncheck(); await f.grant("beta","alpha");
     await expect(p.getByText("其他位置已修改授权或 Bot 列表。重新载入会放弃本页未保存的修改，并显示主机当前权限。",{exact:true})).toBeVisible({timeout:10000});
     await expect(p.getByRole("button",{name:"保存授权",exact:true})).toBeDisabled(); await expect(gamma).not.toBeChecked();
-    await expect(settingsMesh(page)).toContainText("已开通 3/6 条授权");
+    await expect(settingsMesh(page)).toContainText("已开通 3/9 条授权");
     await expect(settingsMesh(page).getByRole("button", { name: "一键开通", exact: true })).toBeDisabled();
     await p.getByRole("button",{name:"重新载入并核对",exact:true}).click(); await expect(gamma).toBeChecked();
     await expect(p.locator('.message-grants-incoming')).toContainText("复核助手");
@@ -679,9 +679,9 @@ test("Bot 通信 tab: one click lets every local Bot message every other local B
     const rail = page.locator("aside.conversation-workspace-rail");
     await rail.getByRole("tab", { name: /^Bot 通信/ }).click();
     const mesh = rail.locator(".workspace-mesh");
-    // alpha → beta already exists: 1 of 3×2 directed grants.
+    // alpha → beta already exists: 1 of 3×3 directed grants (including own other conversations).
     await expect(mesh).toContainText("本机所有 Bot 相互通信");
-    await expect(mesh).toContainText("已开通 1/6 条授权");
+    await expect(mesh).toContainText("已开通 1/9 条授权");
     await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
     await expect(mesh).toContainText("本机所有 Bot 已相互通信");
     await expect(mesh.getByRole("status")).toContainText("本机 3 个 Bot 可以相互发消息");
@@ -689,8 +689,7 @@ test("Bot 通信 tab: one click lets every local Bot message every other local B
     const view = await f.hub.botMessages.readGrants("owner", guard);
     const pairs = new Set(view.grants.map(grant => `${grant.sourceBot}>${grant.targetBot}`));
     for (const source of ["alpha", "beta", "gamma"]) for (const target of ["alpha", "beta", "gamma"]) {
-      if (source !== target) expect(pairs.has(`${source}>${target}`)).toBe(true);
-      else expect(pairs.has(`${source}>${target}`)).toBe(false);
+      expect(pairs.has(`${source}>${target}`)).toBe(true);
     }
   } finally { await f.close(); }
 });
@@ -701,7 +700,7 @@ test("Settings keeps layout B and locks navigation and editing while bulk approv
   let posts = 0;
   try {
     await expect(mesh).toContainText("本机所有 Bot 相互通信");
-    await expect(mesh).toContainText("已开通 1/6 条授权");
+    await expect(mesh).toContainText("已开通 1/9 条授权");
     // Owner-picked mockup 28 B: no reserved line between scope tabs and the row.
     const gap = await page.evaluate(() => document.querySelector(".message-grants-settings > .workspace-mesh")!.getBoundingClientRect().top - document.querySelector(".message-grants-scopes")!.getBoundingClientRect().bottom);
     expect(gap).toBeLessThanOrEqual(13);
@@ -731,10 +730,11 @@ test("Settings keeps layout B and locks navigation and editing while bulk approv
       await expect(gamma).toBeDisabled();
       await page.keyboard.press("Escape");
       await expect(p).toBeVisible();
-      expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toHaveLength(2);
+      expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toHaveLength(3);
     } finally { release.resolve(); }
-    await expect(mesh).toContainText("已开通 6/6 条授权");
+    await expect(mesh).toContainText("已开通 9/9 条授权");
     await expect(mesh.getByRole("status")).toContainText("本机 3 个 Bot 可以相互发消息");
+    await expect(p.locator('.message-grants-target[data-bot-id="alpha"] input')).toBeChecked();
     await expect(p.locator('.message-grants-target[data-bot-id="beta"] input')).toBeChecked();
     await expect(gamma).toBeChecked();
     await expect(page.getByRole("button", { name: "跨主机", exact: true })).toBeEnabled();
@@ -767,15 +767,16 @@ for (const lostPost of [1, 2]) test(`Settings reconciles bulk approval after POS
     }
     await expect(mesh.getByRole("alert")).toHaveText("批量开通已中断，已重新核对主机授权。");
     await expect(mesh.getByRole("status")).toHaveCount(0);
-    const expected = lostPost === 1 ? 2 : 4;
-    await expect(mesh).toContainText(`已开通 ${expected}/6 条授权`);
+    const expected = lostPost === 1 ? 3 : 6;
+    await expect(mesh).toContainText(`已开通 ${expected}/9 条授权`);
+    await expect(p.locator('.message-grants-target[data-bot-id="alpha"] input')).toBeChecked();
     await expect(p.locator('.message-grants-target[data-bot-id="gamma"] input')).toBeChecked();
     await expect(page.getByRole("button", { name: "关闭设置", exact: true })).toBeEnabled();
     await expect(allowAll).toBeEnabled();
     expect(sources).toHaveLength(lostPost);
     expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toHaveLength(expected);
     await allowAll.click();
-    await expect(mesh).toContainText("已开通 6/6 条授权");
+    await expect(mesh).toContainText("已开通 9/9 条授权");
     expect(sources).toEqual(["alpha", "beta", "gamma"]);
   } finally { await f.close(); }
 });
@@ -810,7 +811,7 @@ test("Settings unlocks bulk approval on disconnect and reconciles after reconnec
     offline = false;
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await waitForClientOnline(page);
-    await expect(mesh).toContainText("已开通 2/6 条授权");
+    await expect(mesh).toContainText("已开通 3/9 条授权");
     await expect(mesh.getByRole("alert")).toHaveText("批量开通已中断，已重新核对主机授权。");
     await expect(p.locator('.message-grants-target[data-bot-id="gamma"] input')).toBeChecked();
     expect(posts).toBe(1);
@@ -823,7 +824,7 @@ test("Settings refresh shows an external revocation in both views, ahead of an o
   let gets = 0;
   try {
     await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
-    await expect(mesh).toContainText("已开通 6/6 条授权");
+    await expect(mesh).toContainText("已开通 9/9 条授权");
     await page.route(grantsRoute, async route => {
       if (route.request().method() !== "GET" || ++gets !== 1) return route.continue();
       const response = await route.fetch();
@@ -840,7 +841,7 @@ test("Settings refresh shows an external revocation in both views, ahead of an o
     const gamma = p.locator('.message-grants-target[data-bot-id="gamma"] input');
     await gamma.uncheck();
     await p.getByRole("button", { name: "刷新消息授权", exact: true }).click();
-    await expect(mesh).toContainText("已开通 5/6 条授权");
+    await expect(mesh).toContainText("已开通 8/9 条授权");
     await expect(beta).not.toBeChecked();
     await expect(gamma).not.toBeChecked();
     await expect(p.getByRole("alert")).toContainText("其他位置已修改授权或 Bot 列表");
@@ -848,7 +849,7 @@ test("Settings refresh shows an external revocation in both views, ahead of an o
     await expect(allowAll).toBeDisabled();
     release.resolve();
     await oldReturned.promise;
-    await expect(mesh).toContainText("已开通 5/6 条授权");
+    await expect(mesh).toContainText("已开通 8/9 条授权");
     await expect(mesh.getByRole("status")).toHaveCount(0);
     await expect(p.getByRole("button", { name: "保存授权", exact: true })).toBeDisabled();
     await p.getByRole("button", { name: "重新载入并核对", exact: true }).click();
@@ -876,13 +877,13 @@ test("Settings publishes manual save readback and clears superseded bulk approva
     await p.getByRole("button", { name: "保存授权", exact: true }).click();
     await submitted.promise;
     try {
-      await expect(mesh).toContainText("已开通 6/6 条授权");
+      await expect(mesh).toContainText("已开通 9/9 条授权");
       await expect(p.getByRole("button", { name: "正在保存并核对…", exact: true })).toBeDisabled();
       await expect(page.getByRole("button", { name: "关闭设置", exact: true })).toBeDisabled();
       await expect(page.getByRole("button", { name: "跨主机", exact: true })).toBeDisabled();
     } finally { release.resolve(); }
     await expect(p.getByRole("status")).toHaveText("已保存，并从主机核对生效。");
-    await expect(mesh).toContainText("已开通 5/6 条授权");
+    await expect(mesh).toContainText("已开通 8/9 条授权");
     await expect(mesh.getByRole("status")).toHaveCount(0);
     await expect(beta).not.toBeChecked();
     await expect(mesh.getByRole("button", { name: "一键开通", exact: true })).toBeEnabled();
@@ -901,9 +902,9 @@ test("Workspace refresh reads current grants after an independent revocation", a
     const rail = page.locator("aside.conversation-workspace-rail");
     await rail.getByRole("tab", { name: /^Bot 通信/ }).click();
     const mesh = rail.locator(".workspace-mesh");
-    // alpha → beta already exists: 1 of 3×2 directed grants.
+    // alpha → beta already exists: 1 of 3×3 directed grants (including own other conversations).
     await expect(mesh).toContainText("本机所有 Bot 相互通信");
-    await expect(mesh).toContainText("已开通 1/6 条授权");
+    await expect(mesh).toContainText("已开通 1/9 条授权");
     await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
     await expect(mesh).toContainText("本机所有 Bot 已相互通信");
     await expect(mesh.getByRole("status")).toContainText("本机 3 个 Bot 可以相互发消息");
@@ -912,8 +913,124 @@ test("Workspace refresh reads current grants after an independent revocation", a
     const after=await f.hub.botMessages.readGrants("owner",guard);
     expect(after.grants.some(pair=>pair.sourceBot==="alpha" && pair.targetBot==="beta")).toBe(false);
     await rail.getByRole("button", { name: "刷新工作区", exact: true }).click();
-    await expect(mesh).toContainText("已开通 5/6 条授权");
+    await expect(mesh).toContainText("已开通 8/9 条授权");
     await expect(mesh.getByRole("button", { name: "一键开通", exact: true })).toBeEnabled();
     await expect(mesh).not.toContainText("本机所有 Bot 已相互通信");
   } finally {await f.close();}
+});
+
+test("Local mesh adds missing self-grants on a 2-Bot host (2/4 → 4/4) without auto-granting on open", async ({ page }) => {
+  const f = await fixture(page, false, false, false);
+  try {
+    // Keep exactly 2 Bots (alpha, beta) already mutually granted without self-grants.
+    await f.hub.store.db.run("UPDATE bots SET deleted_at = ? WHERE id = 'gamma'", [Date.now()]);
+    await f.grant("beta", "alpha");
+    const posts: { sourceBot: string; changes: { targetBot: string; allowed: boolean }[] }[] = [];
+    await page.route(grantsRoute, async route => {
+      if (route.request().method() === "POST") posts.push(route.request().postDataJSON().command);
+      return route.continue();
+    });
+
+    await openGrants(page);
+    const p = panel(page), mesh = settingsMesh(page);
+    await expect(mesh).toContainText("已开通 2/4 条授权");
+    await expect(p.locator('.message-grants-target[data-bot-id="alpha"] input')).not.toBeChecked();
+    await expect(p.locator('.message-grants-target[data-bot-id="beta"] input')).toBeChecked();
+    // Opening the page must never silently write grants.
+    expect(posts).toHaveLength(0);
+    expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toHaveLength(2);
+
+    await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
+    await expect(mesh).toContainText("已开通 4/4 条授权");
+    await expect(mesh).toContainText("本机所有 Bot 已相互通信");
+    await expect(mesh.getByRole("button", { name: "一键开通", exact: true })).toHaveCount(0);
+    expect(posts).toEqual([
+      { operation: "local-message-grants", sourceBot: "alpha", revision: expect.any(String), changes: [{ targetBot: "alpha", allowed: true }] },
+      { operation: "local-message-grants", sourceBot: "beta", revision: expect.any(String), changes: [{ targetBot: "beta", allowed: true }] },
+    ]);
+
+    // Confirm 4/4 from the Host and both self checkboxes in Settings.
+    const view = await f.hub.botMessages.readGrants("owner", guard);
+    const pairs = new Set(view.grants.map(grant => `${grant.sourceBot}>${grant.targetBot}`));
+    expect(pairs).toEqual(new Set(["alpha>beta", "beta>alpha", "alpha>alpha", "beta>beta"]));
+    await expect(p.locator('.message-grants-target[data-bot-id="alpha"] input')).toBeChecked();
+    await p.getByLabel("发起方 Bot", { exact: true }).selectOption("beta");
+    await expect(p.locator('.message-grants-target[data-bot-id="beta"] input')).toBeChecked();
+
+    // Refreshing produces zero extra writes.
+    await p.getByRole("button", { name: "刷新消息授权", exact: true }).click();
+    await expect(mesh).toContainText("已开通 4/4 条授权");
+    expect(posts).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+test("Single-Bot supporting host shows consistent 0/1 → 1/1 mesh in workspace and Settings", async ({ page }) => {
+  const f = await fixture(page, false, false, false);
+  try {
+    await f.hub.store.db.run("UPDATE bots SET deleted_at = ? WHERE id IN ('beta','gamma')", [Date.now()]);
+    await f.hub.store.createConversation("owner", ["alpha"], "单Bot验收", "conv_single_mesh", { type: "direct" });
+    await page.reload(); await waitForClientOnline(page);
+    await showDisconnectedBots(page);
+    await page.locator(".host-workspace:not([hidden]) .conversation-row").filter({ hasText: "单Bot验收" }).first().click();
+    await page.getByRole("button", { name: "会话工作区", exact: true }).click();
+    const rail = page.locator("aside.conversation-workspace-rail");
+    await rail.getByRole("tab", { name: /^Bot 通信/ }).click();
+    const mesh = rail.locator(".workspace-mesh");
+    await expect(mesh).toContainText("本机所有 Bot 相互通信");
+    await expect(mesh).toContainText("已开通 0/1 条授权");
+    // No auto-grant on open.
+    expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toHaveLength(0);
+
+    await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
+    await expect(mesh).toContainText("已开通 1/1 条授权");
+    await expect(mesh).toContainText("本机所有 Bot 已相互通信");
+    await expect(mesh.getByRole("status")).toContainText("本机 1 个 Bot 可以向自身其他对话发消息");
+    await expect(mesh.getByRole("button", { name: "一键开通", exact: true })).toHaveCount(0);
+    expect((await f.hub.botMessages.readGrants("owner", guard)).grants).toEqual([{ sourceBot: "alpha", targetBot: "alpha" }]);
+
+    // Settings agrees with 1/1 and shows the Bot's own checkbox checked.
+    await openGrants(page);
+    await expect(settingsMesh(page)).toContainText("已开通 1/1 条授权");
+    await expect(settingsMesh(page)).toContainText("本机所有 Bot 已相互通信");
+    await expect(panel(page).locator('.message-grants-target[data-bot-id="alpha"] input')).toBeChecked();
+  } finally { await f.close(); }
+});
+
+test("Older host without selfTargetSupported retains N×(N−1) cross-Bot mesh, sends no self-grant writes, and hides 1-Bot mesh", async ({ page }) => {
+  const f = await fixture(page, false, false, false);
+  const posts: { sourceBot: string; changes: { targetBot: string; allowed: boolean }[] }[] = [];
+  try {
+    await page.route(grantsRoute, async route => {
+      if (route.request().method() === "POST") {
+        posts.push(route.request().postDataJSON().command);
+        const response = await route.fetch();
+        const body = await response.json();
+        delete body.selfTargetSupported;
+        return route.fulfill({ response, json: body });
+      }
+      const response = await route.fetch();
+      const body = await response.json();
+      delete body.selfTargetSupported;
+      return route.fulfill({ response, json: body });
+    });
+
+    await openGrants(page);
+    const mesh = settingsMesh(page);
+    await expect(mesh).toContainText("已开通 1/6 条授权");
+    await mesh.getByRole("button", { name: "一键开通", exact: true }).click();
+    await expect(mesh).toContainText("已开通 6/6 条授权");
+    await expect(mesh).toContainText("本机所有 Bot 已相互通信");
+    expect(posts).toHaveLength(3);
+    for (const command of posts) {
+      expect(command.changes.some(change => change.targetBot === command.sourceBot)).toBe(false);
+    }
+    const view = await f.hub.botMessages.readGrants("owner", guard);
+    expect(view.grants.some(grant => grant.sourceBot === grant.targetBot)).toBe(false);
+
+    // With only 1 Bot on an older Host, the mesh row stays hidden.
+    await f.hub.store.db.run("UPDATE bots SET deleted_at = ? WHERE id IN ('beta','gamma')", [Date.now()]);
+    await panel(page).getByRole("button", { name: "刷新消息授权", exact: true }).click();
+    await expect(panel(page).getByLabel("发起方 Bot", { exact: true }).locator("option")).toHaveCount(1);
+    await expect(settingsMesh(page)).toHaveCount(0);
+  } finally { await f.close(); }
 });
