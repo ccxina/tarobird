@@ -5,6 +5,7 @@ import path from "node:path";
 import { removeTempRoot } from "./helpers/temp-files.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { failedTurnUsage } from "../src/codex/adapter.js";
 
 import {
   CODEX_PROCESS_INACTIVITY_TIMEOUT_MS,
@@ -664,6 +665,23 @@ describe("ProcessCodexAdapter", () => {
       text: "Hello back",
       sessionId: "thread-123",
     });
+  });
+
+  it.each(["exit", "abort", "unmetered"] as const)("retains only already reported process usage on %s", async mode => {
+    const { spawnCodex, child, calls } = createSpawnHarness();
+    const controller = new AbortController();
+    const adapter = new ProcessCodexAdapter("codex", spawnCodex);
+    const result = adapter.sendUserMessage("thread-usage", { text: "sample", files: [], abortSignal: controller.signal });
+    const failure = result.catch(error => error);
+    await waitForSpawn(calls);
+    if (mode !== "unmetered") {
+      child.stdout.emitData(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 80, output_tokens: 6, cached_input_tokens: 20 } }) + "\n");
+    }
+    if (mode === "abort") controller.abort();
+    else { child.stderr.emitData("synthetic failure\n"); child.close(1); }
+    const error = await failure;
+    expect(error).toBeInstanceOf(Error);
+    expect(failedTurnUsage(error)).toEqual(mode === "unmetered" ? undefined : { inputTokens: 80, outputTokens: 6, cachedTokens: 20 });
   });
 
   it("rejects with stderr text on nonzero exit", async () => {

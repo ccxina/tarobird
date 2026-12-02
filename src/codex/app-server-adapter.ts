@@ -33,7 +33,7 @@ import type {
   NativeHistoryState,
   SideCapability,
 } from "./adapter.js";
-import { CodexModelUnavailableError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineSteeringRejectedError } from "./adapter.js";
+import { CodexModelUnavailableError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineSteeringRejectedError, withFailedTurnUsage } from "./adapter.js";
 import { appendUniqueSendImageTag, extractGeneratedImagePath, sendImageTag } from "./generated-files.js";
 import { killProcessTree } from "./process-tree.js";
 import { normalizeCodexUserInput } from "./codex-user-input.js";
@@ -3972,7 +3972,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         pendingTurn.abortCleanup?.();
         pendingTurn.abortCleanup = undefined;
         this.forgetTurnId(pendingTurn);
-        reject(error);
+        reject(withFailedTurnUsage(error, pendingTurn.usage));
       };
       const resolveAndCleanup = (result: { text: string; usage?: AdapterUsage }) => {
         pendingTurn.interactionAbortController.abort();
@@ -4532,13 +4532,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
     if (!text) {
       const turnResult = await this.readTurnResult(threadId, turnId, pending);
+      pending.usage = turnResult.usage ?? pending.usage;
       if (turnResult.errorMessage) {
         pending.reject(new Error(turnResult.errorMessage));
         return;
       }
 
       text = turnResult.text;
-      pending.usage = turnResult.usage ?? pending.usage;
     }
 
     if (!text.trim() && pending.errorMessage) {
@@ -4587,6 +4587,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     if (targetTurn?.status === "failed" && turnErrorMessage) {
       return {
         text: "",
+        usage: readTurnUsage(targetTurn),
         errorMessage: turnErrorMessage,
       };
     }
