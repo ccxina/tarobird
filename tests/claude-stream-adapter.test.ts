@@ -1222,6 +1222,83 @@ describe("ClaudeStreamAdapter", () => {
     }
   });
 
+  it.each(["first", "second"] as const)("withdraws only the %s overlapping permission request", async cancelledId => {
+    const { children, spawnFn } = createSpawnHarness();
+    const requests: Array<{ signal?: AbortSignal; resolve: (decision: EngineApprovalDecision) => void }> = [];
+    const approval = vi.fn(({ abortSignal }: { abortSignal?: AbortSignal }) => new Promise<EngineApprovalDecision>(resolve => {
+      requests.push({ signal: abortSignal, resolve });
+    }));
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+    const turn = adapter.sendUserMessage("cancel-permission", { text: "Read two files", files: [], onApprovalRequest: approval });
+    void turn.catch(() => {});
+    try {
+      await waitFor(() => children.length === 1 && children[0].stdin.lines.length === 1);
+      const child = children[0];
+      const send = (value: object) => child.stdout.emitData(JSON.stringify({ session_id: "cancel-permission", ...value }) + "\n");
+      const ask = (requestId: string) => send({ type: "control_request", request_id: requestId,
+        request: { subtype: "can_use_tool", tool_name: "Read", input: { file_path: "notes.txt" } } });
+      const cancel = (requestId: string) => send({ type: "control_cancel_request", request_id: requestId });
+      const replies = () => child.stdin.lines.slice(1).map(line => JSON.parse(line).response.request_id);
+      send({ type: "system", subtype: "init" });
+      ask("first");
+      ask("second");
+      await waitFor(() => requests.length === 1);
+      cancel("unknown");
+      expect(requests[0].signal?.aborted).toBe(false);
+      cancel(cancelledId);
+      cancel(cancelledId);
+      if (cancelledId === "first") {
+        expect(requests[0].signal?.aborted).toBe(true);
+        // The first review ignores the signal, so the surviving request must get
+        // its own review without waiting for that callback to settle.
+        await waitFor(() => requests.length === 2);
+        requests[0].resolve({ behavior: "allow", scope: "session" });
+      }
+      const survivor = requests.at(-1)!;
+      expect(survivor.signal?.aborted).toBe(false);
+      survivor.resolve({ behavior: "allow", scope: "once" });
+      await waitFor(() => replies().length >= 1);
+      expect(replies()).toEqual([cancelledId === "first" ? "second" : "first"]);
+      ask("later");
+      await waitFor(() => requests.length === (cancelledId === "first" ? 3 : 2));
+      requests.at(-1)!.resolve({ behavior: "deny" });
+      await waitFor(() => replies().length === 2);
+      expect(replies().at(-1)).toBe("later");
+      expect(child.killCalls).toBe(0);
+      send({ type: "result", result: "Still completed" });
+      await expect(turn).resolves.toMatchObject({ text: "Still completed" });
+    } finally { await adapter.destroy(); }
+  });
+
+  it("withdraws the exact native question without writing a late answer", async () => {
+    const { children, spawnFn } = createSpawnHarness();
+    let signal: AbortSignal | undefined;
+    let answer!: (decision: EngineApprovalDecision) => void;
+    const approval = vi.fn(({ abortSignal }: { abortSignal?: AbortSignal }) => new Promise<EngineApprovalDecision>(resolve => {
+      signal = abortSignal;
+      answer = resolve;
+    }));
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+    const turn = adapter.sendUserMessage("cancel-question", { text: "Ask a question", files: [], onApprovalRequest: approval });
+    void turn.catch(() => {});
+    try {
+      await waitFor(() => children.length === 1 && children[0].stdin.lines.length === 1);
+      const child = children[0];
+      const send = (value: object) => child.stdout.emitData(JSON.stringify({ session_id: "cancel-question", ...value }) + "\n");
+      send({ type: "system", subtype: "init" });
+      send({ type: "control_request", request_id: "ask", request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: {} } });
+      await waitFor(() => !!answer);
+      send({ type: "control_cancel_request", request_id: "ask" });
+      expect(signal?.aborted).toBe(true);
+      answer({ behavior: "allow", updatedInput: { answers: { question: "Late" } } });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(child.stdin.lines).toHaveLength(1);
+      send({ type: "result", result: "Still completed" });
+      await expect(turn).resolves.toMatchObject({ text: "Still completed" });
+      expect(child.killCalls).toBe(0);
+    } finally { await adapter.destroy(); }
+  });
+
   it("routes AskUserQuestion through the callback even in full-auto mode", async () => {
     const { children, spawnFn } = createSpawnHarness();
     const root = await mkdtemp(path.join(os.tmpdir(), "cc-telegram-bridge-"));

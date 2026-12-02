@@ -1,4 +1,5 @@
 import { isLogicalSessionId } from "../runtime/logical-session.js";
+import { raceAbort } from "../runtime/abort-race.js";
 import { AdapterQuotaCache, type AdapterQuotaScope, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { applyClaudeQuotaEvent, claudeQuotaForModel, parseClaudeUsage, QuotaReadError, QUOTA_TTL_MS, unavailableQuota } from "./account-quota.js";
 import type { QuotaSnapshot } from "../client-protocol/engine-quota.js";
@@ -484,7 +485,8 @@ type ClaudeWorker = {
   /** Native side questions asked on this parent worker. */
   side?: ClaudeSideQuestionChannel;
   sessionApprovedKeys: Set<string>;
-  pendingApprovalByKey: Map<string, { requestId: string; decision: Promise<EngineApprovalDecision> }>;
+  pendingApprovalByKey: Map<string, { requestId: string; decision: Promise<EngineApprovalDecision | undefined> }>;
+  pendingPermissionRequests: Map<string, AbortController>;
   control: ClaudeNativeControl;
   stopFence?: ClaudeStopFence;
   /** A turn held open while its not-yet-folded steer becomes the next native turn. */
@@ -2081,6 +2083,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       permissionMode,
       sessionApprovedKeys: new Set(),
       pendingApprovalByKey: new Map(),
+      pendingPermissionRequests: new Map(),
       control: new ClaudeNativeControl((payload) => this.writeJson(worker, payload), (uuid, state) => this.handleCommandLifecycle(worker, uuid, state)),
       steerObservers: new Map(),
       nativeInputs: new Map(),
@@ -2191,6 +2194,13 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     // Host-originated control responses and lifecycle frames; task frames are
     // only observed here and keep their existing routing below.
     if (worker.control.handle(parsed as Record<string, unknown>)) return;
+    if (parsed.type === "control_cancel_request" && typeof parsed.request_id === "string") {
+      const permission = worker.pendingPermissionRequests.get(parsed.request_id);
+      if (permission) {
+        permission.abort();
+        return;
+      }
+    }
 
     // A launch acknowledgement may precede task_started, or arrive after the
     // foreground result. Refresh only this known call, once; replayed results
@@ -3572,26 +3582,30 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
   private async handleControlRequest(worker: ClaudeWorker, parsed: ClaudeStreamEvent): Promise<void> {
     const requestId = parsed.request_id;
-    const pending = this.activePendingTurn(worker);
-    const taskNotificationOwner = worker.taskNotificationTurnActive
-      ? worker.pendingTaskNotification
-      : null;
-    const approvalHandler = taskNotificationOwner ? taskNotificationOwner.onApprovalRequest : pending?.onApprovalRequest;
-    if (!requestId) {
-      return;
-    }
+    if (typeof requestId !== "string" || !requestId || worker.pendingPermissionRequests.has(requestId)) return;
     if (parsed.request?.subtype !== "can_use_tool") {
       this.writeJson(worker, { type: "control_response", response: { subtype: "error", request_id: requestId, error: "Unsupported control request" } });
       return;
     }
+    const permission = new AbortController();
+    worker.pendingPermissionRequests.set(requestId, permission);
+    try {
+      await this.resolvePermissionRequest(worker, parsed, requestId, permission.signal);
+    } finally {
+      worker.pendingPermissionRequests.delete(requestId);
+    }
+  }
 
+  private async resolvePermissionRequest(worker: ClaudeWorker, parsed: ClaudeStreamEvent, requestId: string, cancellation: AbortSignal): Promise<void> {
+    const pending = this.activePendingTurn(worker);
+    const taskNotificationOwner = worker.taskNotificationTurnActive ? worker.pendingTaskNotification : null;
+    const approvalHandler = taskNotificationOwner ? taskNotificationOwner.onApprovalRequest : pending?.onApprovalRequest;
     const request = toApprovalInput(parsed, worker.currentSessionId);
     if (taskNotificationOwner) {
       if (isAskUserQuestionRequest(request)) request.supportsAnswerProgress = true;
     }
-    if (request.abortSignal === undefined && !taskNotificationOwner && pending?.approvalAbortController) {
-      request.abortSignal = pending.approvalAbortController.signal;
-    }
+    const ownerSignal = request.abortSignal ?? (taskNotificationOwner ? undefined : pending?.approvalAbortController.signal);
+    request.abortSignal = ownerSignal ? AbortSignal.any([cancellation, ownerSignal]) : cancellation;
 
     const toolInput = parsed.request?.input ?? parsed.request?.tool_input ?? parsed.request?.toolInput ?? {};
     const childTools = typeof parsed.request?.tool_use_id === "string" ? worker.scoped.toolScopes(parsed.request.tool_use_id) : [];
@@ -3632,14 +3646,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (taskNotificationOwner) {
       if (taskNotificationOwner.reviewScope) worker.scoped.emit(taskNotificationOwner.reviewScope, permissionEvent);
     } else if (!childRequest) void this.emitEngineEvent(worker, permissionEvent);
-    let decision: EngineApprovalDecision;
+    let decision: EngineApprovalDecision | undefined;
     if (isAskUserQuestionRequest(request)) {
       if (!approvalHandler) {
         decision = { behavior: "deny" };
       } else {
         try {
           reportAnswerProgress(taskNotificationOwner, { phase: "waiting_input" });
-          decision = await approvalHandler(request);
+          decision = await raceAbort(() => approvalHandler(request), cancellation, () => undefined);
         } catch {
           decision = { behavior: "deny" };
         }
@@ -3661,14 +3675,17 @@ export class ClaudeStreamAdapter implements CodexAdapter {
             }
             const inFlight = worker.pendingApprovalByKey.get(key);
             if (inFlight) {
-              decision = await inFlight.decision;
+              decision = await raceAbort(() => inFlight.decision, cancellation, () => undefined);
+              if (cancellation.aborted) return;
+              // A withdrawn owner's response is not a decision for its followers.
+              if (!decision) continue;
               if (inFlight.requestId === requestId || decision.behavior === "deny"
                 || decision.scope === "session" && worker.sessionApprovedKeys.has(key)) break;
               // An overlapping request must obtain its own approval after
               // a one-time grant. Only an explicit session grant is shared.
             } else {
               reportAnswerProgress(taskNotificationOwner, { phase: "waiting_input" });
-              const entry = { requestId, decision: approvalHandler(request) };
+              const entry = { requestId, decision: raceAbort(() => approvalHandler(request), cancellation, () => undefined) };
               worker.pendingApprovalByKey.set(key, entry);
               try {
                 decision = await entry.decision;
@@ -3680,7 +3697,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
               break;
             }
           }
-          if (decision.behavior === "allow" && decision.scope === "session" && (!childRequest || ownsChildApproval())) {
+          if (!cancellation.aborted && decision?.behavior === "allow" && decision.scope === "session" && (!childRequest || ownsChildApproval())) {
             worker.sessionApprovedKeys.add(key);
           }
         } catch {
@@ -3689,6 +3706,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       }
     }
 
+    if (cancellation.aborted || !decision) return;
     if (childRequest && !ownsChildApproval()) decision = { behavior: "deny" };
 
     if (taskNotificationOwner && decision.behavior === "allow" && decision.onAnswerProgress) {
@@ -5174,6 +5192,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     reportAnswerProgress(worker.pendingTaskNotification, { phase: "interrupted" });
     if (!worker.retired) {
       worker.retired = true;
+      for (const permission of worker.pendingPermissionRequests.values()) permission.abort();
+      worker.pendingPermissionRequests.clear();
       // Scope observers bypass emitEngineEvent. Retain their existing aggregate
       // delivery after deleting the worker, including already-closed final cards.
       // Do not use the bounded shutdown wait: natural CLI close must not let a
