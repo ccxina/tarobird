@@ -43,7 +43,9 @@ type PagerViewState =
   };
 
 function hasOpenOverlay(): boolean {
-  return [...document.querySelectorAll('dialog:modal, dialog[open], [role="menu"]')]
+  // Avoid `:modal` (WebKit >= iOS 15.6; deployment target is iOS 15.0):
+  // HTML `<dialog>` opened via `showModal()` or `show()` always sets `[open]`.
+  return [...document.querySelectorAll('dialog[open]:not([role="group"]), [role="menu"], [aria-modal="true"]')]
     .some(node => node.getClientRects().length > 0 && !node.closest('[hidden],[inert]'));
 }
 
@@ -60,6 +62,21 @@ function hasHorizontalScrollAncestor(target: EventTarget | null, boundary: HTMLE
   }
   return false;
 }
+
+type ActiveGesture = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastDx: number;
+  lastOffsetPx: number;
+  axis: SwipeAxis;
+  width: number;
+  scrollTop: number;
+  viewportHeight: number;
+  adjacentFilter: MobileInboxFilter | null;
+  adjacentSide: AdjacentSide | null;
+  samples: SwipeSample[];
+};
 
 export function MobileFilterSwipeViewport({
   filter,
@@ -89,6 +106,10 @@ export function MobileFilterSwipeViewport({
   const animSeqRef = useRef(0);
   const settleTimerRef = useRef<number | undefined>(undefined);
   const swipeCommittedFilterRef = useRef<MobileInboxFilter | null>(null);
+  const gestureRef = useRef<ActiveGesture | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const activeTouchIdsRef = useRef(new Set<number>());
+  const multiTouchBlockedRef = useRef(false);
   const onSelectFilterRef = useRef(onSelectFilter);
   onSelectFilterRef.current = onSelectFilter;
 
@@ -110,13 +131,28 @@ export function MobileFilterSwipeViewport({
     setView(current => (current.phase === 'idle' ? current : { phase: 'idle' }));
   };
 
+  const abandonActiveGesture = (clearPointers = false) => {
+    const active = gestureRef.current;
+    gestureRef.current = null;
+    if (active?.axis === 'horizontal') {
+      suppressClickUntilRef.current = Date.now() + 500;
+    }
+    if (clearPointers) {
+      activeTouchIdsRef.current.clear();
+      multiTouchBlockedRef.current = false;
+    }
+  };
+
   const prevResetKeyRef = useRef(resetKey);
 
-  // Reset any in-flight drag/transition when the surface hides, disables, or list scope changes.
-  useEffect(() => {
+  // Synchronously abandon any active touch gesture and reset visuals when the
+  // surface hides, disables, or list scope/search changes so an old drag can
+  // never continue moving or commit on the new list.
+  useLayoutEffect(() => {
     const scopeChanged = prevResetKeyRef.current !== resetKey;
     prevResetKeyRef.current = resetKey;
     if (!visible || disabled || scopeChanged) {
+      abandonActiveGesture(!visible || disabled);
       resetVisualsImmediately();
     }
   }, [visible, disabled, resetKey]);
@@ -135,6 +171,7 @@ export function MobileFilterSwipeViewport({
       return;
     }
     swipeCommittedFilterRef.current = null;
+    abandonActiveGesture(false);
     if (!visible || disabled || prefersReducedMotion()) {
       resetVisualsImmediately();
       return;
@@ -212,27 +249,9 @@ export function MobileFilterSwipeViewport({
     const pager = pagerRef.current;
     if (!pager) return;
 
-    type Gesture = {
-      pointerId: number;
-      startX: number;
-      startY: number;
-      lastDx: number;
-      lastOffsetPx: number;
-      axis: SwipeAxis;
-      width: number;
-      scrollTop: number;
-      viewportHeight: number;
-      adjacentFilter: MobileInboxFilter | null;
-      adjacentSide: AdjacentSide | null;
-      samples: SwipeSample[];
-    };
-
-    let gesture: Gesture | null = null;
-    let suppressClickUntil = 0;
-
     const nowOf = (event: { timeStamp?: number }) => (typeof event.timeStamp === 'number' && event.timeStamp > 0 ? event.timeStamp : performance.now());
 
-    const pushSample = (g: Gesture, x: number, t: number) => {
+    const pushSample = (g: ActiveGesture, x: number, t: number) => {
       g.samples.push({ x, t });
       while (g.samples.length > 2 && t - g.samples[0]!.t > VELOCITY_WINDOW_MS) {
         g.samples.shift();
@@ -240,12 +259,12 @@ export function MobileFilterSwipeViewport({
     };
 
     const finishGesture = (cancelled: boolean, releaseX?: number, releaseT?: number) => {
-      const active = gesture;
-      gesture = null;
+      const active = gestureRef.current;
+      gestureRef.current = null;
       if (!active) return;
 
       if (active.axis !== 'horizontal') return;
-      suppressClickUntil = Date.now() + 500;
+      suppressClickUntilRef.current = Date.now() + 500;
 
       if (releaseX !== undefined && releaseT !== undefined) {
         pushSample(active, releaseX, releaseT);
@@ -330,14 +349,22 @@ export function MobileFilterSwipeViewport({
       // in-flight settle transition so tapping/clicking a row or starting a
       // rapid follow-up swipe lands cleanly on stationary rows.
       if (event.isPrimary) {
-        suppressClickUntil = 0;
+        suppressClickUntilRef.current = 0;
         if (viewRef.current.phase === 'settling' && pager.contains(event.target as Node | null)) {
           resetVisualsImmediately();
         }
       }
       if (event.pointerType !== 'touch') return;
-      // Second touch cancels any active swipe cleanly instead of jumping.
-      if (gesture || !event.isPrimary) {
+      if (event.isPrimary) {
+        // A primary touch starts a fresh contact sequence; clear any stale pointer IDs.
+        activeTouchIdsRef.current.clear();
+        multiTouchBlockedRef.current = false;
+      }
+      activeTouchIdsRef.current.add(event.pointerId);
+      // Multi-touch (including pinch-zoom) cancels any active swipe cleanly and stays
+      // blocked until all fingers lift.
+      if (!event.isPrimary || activeTouchIdsRef.current.size > 1 || multiTouchBlockedRef.current || gestureRef.current) {
+        multiTouchBlockedRef.current = true;
         finishGesture(true);
         return;
       }
@@ -353,7 +380,7 @@ export function MobileFilterSwipeViewport({
       const scrollTop = bodyRef.current?.scrollTop ?? 0;
       const viewportHeight = bodyRef.current?.clientHeight || pager.clientHeight || 0;
       const t = nowOf(event);
-      gesture = {
+      gestureRef.current = {
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
@@ -370,9 +397,9 @@ export function MobileFilterSwipeViewport({
     };
 
     const onPointerMove = (event: PointerEvent) => {
-      const active = gesture;
+      const active = gestureRef.current;
       if (!active || event.pointerId !== active.pointerId) return;
-      if (hasOpenOverlay()) {
+      if (multiTouchBlockedRef.current || activeTouchIdsRef.current.size > 1 || hasOpenOverlay()) {
         finishGesture(true);
         return;
       }
@@ -392,7 +419,7 @@ export function MobileFilterSwipeViewport({
         if (nextAxis === 'vertical') {
           return;
         }
-        suppressClickUntil = Infinity;
+        suppressClickUntilRef.current = Infinity;
       }
       if (active.axis !== 'horizontal') return;
 
@@ -433,35 +460,50 @@ export function MobileFilterSwipeViewport({
     };
 
     const onPointerUp = (event: PointerEvent) => {
-      if (!gesture || event.pointerId !== gesture.pointerId) return;
+      if (event.pointerType === 'touch') {
+        activeTouchIdsRef.current.delete(event.pointerId);
+        if (activeTouchIdsRef.current.size === 0) multiTouchBlockedRef.current = false;
+      }
+      if (!gestureRef.current || event.pointerId !== gestureRef.current.pointerId) return;
       finishGesture(false, event.clientX, nowOf(event));
     };
 
     const onPointerCancel = (event: PointerEvent) => {
-      if (!gesture || event.pointerId !== gesture.pointerId) return;
+      if (event.pointerType === 'touch') {
+        activeTouchIdsRef.current.delete(event.pointerId);
+        if (activeTouchIdsRef.current.size === 0) multiTouchBlockedRef.current = false;
+      }
+      if (!gestureRef.current || event.pointerId !== gestureRef.current.pointerId) return;
       finishGesture(true);
     };
 
     const onTouchMove = (event: TouchEvent) => {
-      if (gesture?.axis === 'horizontal' && event.cancelable) {
+      if (event.touches.length > 1) {
+        multiTouchBlockedRef.current = true;
+        if (gestureRef.current) finishGesture(true);
+        return;
+      }
+      if (gestureRef.current?.axis === 'horizontal' && event.cancelable) {
         event.preventDefault();
       }
     };
 
     const onClickCapture = (event: MouseEvent) => {
-      if (Date.now() < suppressClickUntil && pager.contains(event.target as Node | null)) {
+      if (Date.now() < suppressClickUntilRef.current && pager.contains(event.target as Node | null)) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        suppressClickUntil = 0;
+        suppressClickUntilRef.current = 0;
       }
     };
 
     const onInterrupt = () => {
-      if (gesture) finishGesture(true);
+      activeTouchIdsRef.current.clear();
+      multiTouchBlockedRef.current = false;
+      if (gestureRef.current) finishGesture(true);
     };
 
     const onNativeBack = () => {
-      if (gesture) finishGesture(true);
+      if (gestureRef.current) finishGesture(true);
     };
 
     pager.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -478,9 +520,12 @@ export function MobileFilterSwipeViewport({
 
     return () => {
       pager.removeEventListener('touchmove', onTouchMove);
-      if (gesture) {
-        gesture = null;
+      if (gestureRef.current) {
+        abandonActiveGesture(true);
         resetVisualsImmediately();
+      } else {
+        activeTouchIdsRef.current.clear();
+        multiTouchBlockedRef.current = false;
       }
       for (const cleanup of cleanups) cleanup();
     };

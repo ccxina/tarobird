@@ -506,3 +506,115 @@ test('handles scrolled-down commits, rapid consecutive/reverse swipes, multi-tou
     await h.close();
   }
 });
+
+test('remains compatible when :modal is unsupported, blocks swipes under open overlays, abandons stale drags on search close, and preserves empty-list pinch-zoom', async ({ page }) => {
+  const h = await setupPhoneInbox(page, { seedAttention: false });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // 1. Simulate iOS 15.0–15.5 WebKit where `:modal` throws SyntaxError in querySelectorAll.
+    await page.evaluate(() => {
+      const origQsa = Document.prototype.querySelectorAll;
+      (window as unknown as { __origQsa?: typeof origQsa }).__origQsa = origQsa;
+      Document.prototype.querySelectorAll = function patchedQsa(selector: string) {
+        if (selector.includes(':modal')) {
+          throw new DOMException(`'${selector}' is not a valid selector.`, 'SyntaxError');
+        }
+        return origQsa.call(this, selector);
+      };
+    });
+    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 100, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    // Open CreateMenu ([role="menu"]) -> swipe MUST be blocked while overlay is open.
+    await mobileHome(page).getByRole('button', { name: '新建', exact: true }).click();
+    await expect(page.getByRole('menu')).toBeVisible();
+    await cdpSwipe(cdp, page, { x: 290, y: 420 }, { x: 100, y: 420 });
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu')).toBeHidden();
+
+    // Open List Options (<dialog open>) -> swipe MUST be blocked while dialog is open.
+    await mobileHome(page).getByRole('button', { name: '列表选项', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: '列表选项', exact: true })).toBeVisible();
+    await cdpSwipe(cdp, page, { x: 290, y: 420 }, { x: 100, y: 420 });
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: '列表选项', exact: true })).toBeHidden();
+
+    // Restore original querySelectorAll.
+    await page.evaluate(() => {
+      const origQsa = (window as unknown as { __origQsa?: typeof Document.prototype.querySelectorAll }).__origQsa;
+      if (origQsa) Document.prototype.querySelectorAll = origQsa;
+    });
+
+    // Return to All for the stale-drag-on-search-close check.
+    await mobileHome(page).getByRole('button', { name: '全部', exact: true }).click();
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+
+    // 2. Search close mid-drag (Esc): stale touch pointer MUST NOT resume dragging or commit filter switch.
+    await openMobileSearch(page);
+    const searchInput = mobileHome(page).getByLabel('查找会话或 Bot', { exact: true });
+    await searchInput.fill('普通');
+    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(1);
+
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 420, id: 1 }] });
+    for (const x of [280, 250, 210]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: 420, id: 1 }] });
+      await page.waitForTimeout(16);
+    }
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'dragging');
+
+    // Close search via Escape while touch pointer 1 is still held down.
+    await page.keyboard.press('Escape');
+    await expect(searchInput).toBeHidden();
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+
+    // Continue dragging and release the stale touch pointer -> MUST remain idle on All!
+    for (const x of [170, 120, 80]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: 420, id: 1 }] });
+      await page.waitForTimeout(16);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+    expect(await readTrackTranslateX(page)).toBeCloseTo(0, 1);
+
+    // Next fresh swipe works immediately after abandoning the stale touch.
+    await cdpSwipe(cdp, page, { x: 290, y: 420 }, { x: 100, y: 420 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    // 3. Two-finger pinch-zoom on the empty Pending filter preserves native zoom without switching filters.
+    await cdpSwipe(cdp, page, { x: 290, y: 420 }, { x: 100, y: 420 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).getByText('暂无待处理请求', { exact: true })).toBeVisible();
+
+    const scaleBefore = await page.evaluate(() => window.visualViewport?.scale ?? 1);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: 170, y: 460, id: 1 }, { x: 220, y: 460, id: 2 }],
+    });
+    for (let step = 1; step <= 10; step++) {
+      const spread = step * 10;
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [
+          { x: 170 - spread, y: 460 - Math.round(spread * 0.4), id: 1 },
+          { x: 220 + spread, y: 460 + Math.round(spread * 0.4), id: 2 },
+        ],
+      });
+      await page.waitForTimeout(16);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    const scaleAfter = await page.evaluate(() => window.visualViewport?.scale ?? 1);
+    expect(scaleAfter).toBeGreaterThan(scaleBefore + 0.3);
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+  } finally {
+    await cdp.detach();
+    await h.close();
+  }
+});

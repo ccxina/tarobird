@@ -311,7 +311,7 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
             filter={filter}
             visible={visible}
             disabled={!!actionTarget}
-            resetKey={`${query}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`}
+            resetKey={`${searching}\0${query}\0${!!bulk?.active}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`}
             bodyRef={body}
             onSelectFilter={setFilter}
             renderPane={(paneFilter, active) => (

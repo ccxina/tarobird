@@ -454,7 +454,7 @@
     flex-direction: column;
     width: 100%;
     overflow-x: clip;
-    touch-action: pan-y;
+    touch-action: pan-y pinch-zoom;
     scroll-margin-left: var(--app-safe-left, 0px);
     scroll-margin-right: var(--app-safe-right, 0px);
   }
