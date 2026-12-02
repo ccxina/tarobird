@@ -127,6 +127,7 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
     setPrepared({ key, route, allRoutes: allRoutes?.length ? allRoutes : [route], candidates: candidates ?? [], windowsFirewall, unavailableRouteCount });
     setSelected(route.url);
     setConfigure(false);
+    setRetry(value => value + 1);
   };
   if (configure) return <div className="device-invite"><button type="button" disabled={preparing} onClick={() => { setConfigure(false); setRetry(value => value + 1); }}>{t("返回连接二维码")}</button><DesktopHostInvite compact connection={connection} hubKey={key} busyChange={setPreparing} onReady={handleReady}/></div>;
   // The host's own report stays visible, next to the network choice it concerns.

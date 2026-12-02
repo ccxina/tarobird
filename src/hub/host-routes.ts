@@ -223,14 +223,15 @@ export class HostRoutes {
   }
   /** Owner-scoped disclosure of this host's own routes; not an authorization. */
   async view(validate?: () => Promise<unknown>): Promise<HostRoutesView> {
+    await this.running?.catch(() => undefined);
     const shared = await this.options.network.sharedRoutes(validate);
     const record = await this.options.store.db.serial(() => this.read());
     const listeners = this.options.listeners(), enabled = await this.enabled(listeners);
-    const { notices } = observeHostRoutes(record, listeners, enabled, this.now(), shared);
+    const { record: observed, notices } = observeHostRoutes(record, listeners, enabled, this.now(), shared);
     if (MODES.some(mode => enabled[mode] && record.modes[mode]?.candidate) && !notices.includes("replacement_pending")) notices.push("replacement_pending");
     const routes: HostRoutesView["routes"] = shared.map(route => ({ source: "shared", route }));
     for (const mode of MODES) {
-      const entry = record.modes[mode];
+      const entry = record.modes[mode] ?? observed.modes[mode];
       if (enabled[mode] && entry && !routes.some(item => item.route.url === entry.route.url)) routes.push({ source: "managed", route: entry.route });
     }
     const listening = (mode: HostRouteMode) => listeners.some(listener => listener.listening && managedRouteMode(listener.host) === mode);

@@ -177,6 +177,34 @@ describe("explicit managed LAN selection", () => {
     expect(view.routes).toContainEqual({ source: "managed", route: direct("https://192.168.10.10:8443") });
     expect(await target.network.sharedRoutes()).toEqual(shared);
   });
+  it("immediately surfaces a live managed Tailscale listener alongside shared LAN + VPS without changing shared routes", async () => {
+    const target = await start();
+    const shared = [direct("https://192.168.10.10:8443"), vps];
+    await target.network.replaceManagedRoutes([], shared);
+    await writeFile(path.join(directory!, "desktop-network-enabled.json"), "true\n");
+    await writeFile(path.join(directory!, "desktop-tailscale-enabled.json"), "true\n");
+    const routes = new HostRoutes({ store: target.store, network: target.network, publicKey: target.auth.publicKey, stateDir: directory!, listeners: () => [listener("192.168.10.10"), listener("100.64.0.7")] });
+    // Even before an explicit refresh tick finishes, view() exposes the live managed Tailscale route while keeping shared LAN + VPS untouched.
+    const immediate = await routes.view();
+    expect(immediate.routes).toEqual([
+      { source: "shared", route: direct("https://192.168.10.10:8443") },
+      { source: "shared", route: vps },
+      { source: "managed", route: tailscale("https://100.64.0.7:8443") },
+    ]);
+    expect(await target.network.sharedRoutes()).toEqual(shared);
+    expect(sharedRoutesSchema.safeParse(await target.network.sharedRoutes()).success).toBe(true);
+    await routes.refresh();
+    const afterRefresh = await routes.view();
+    expect(afterRefresh.routes).toEqual(immediate.routes);
+    // Deliberate owner replacement to [Tailscale, VPS] keeps LAN available as managed.
+    expect(await target.network.replaceManagedRoutes(shared, [tailscale("https://100.64.0.7:8443"), vps])).toBe(true);
+    const afterSwitch = await routes.view();
+    expect(afterSwitch.routes).toEqual([
+      { source: "shared", route: tailscale("https://100.64.0.7:8443") },
+      { source: "shared", route: vps },
+      { source: "managed", route: direct("https://192.168.10.10:8443") },
+    ]);
+  });
   it("rejects unknown, unbound, wrong-CA and non-LAN routes without changing the record", async () => {
     const target = await start();
     const routes = new HostRoutes({ store: target.store, network: target.network, publicKey: target.auth.publicKey, stateDir: directory!, listeners: () => [listener("192.168.10.10"), listener("192.168.10.11", false), listener("100.64.0.7")] });

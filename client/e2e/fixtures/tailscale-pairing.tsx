@@ -6,6 +6,7 @@ import type { HubConnection } from "../../src/connection.js";
 import type { Route } from "../../src/storage.js";
 import { LocalConnectionSettings } from "../../src/LocalConnectionSettings.js";
 import { DesktopHostInvite } from "../../src/DesktopHostInvite.js";
+import { DeviceInviteCode } from "../../src/DeviceInviteCode.js";
 import { CreationDialog as FlowDialog } from "../../src/CreationDialog.js";
 import { setLocale } from "../../src/i18n.js";
 import { HOST_ROUTES_PATH, HOST_LAN_SELECTION_PATH } from "../../../src/client-protocol/host-routes.js";
@@ -51,16 +52,75 @@ mockIPC(async (command, args) => {
 const render = () => root.render(<FlowDialog title="添加设备" close={() => root.render(null)} className="pairing-wizard"><div className="settings-invite"><DesktopHostInvite hubKey={key} connection={inviteConnection}/></div></FlowDialog>);
 const shared: Route[] = [{ name: "Tailscale", url: "https://100.101.102.103:8788" }];
 const networkCalls: unknown[] = [];
+const selectLanCalls: unknown[] = [];
 let routeRelease: (() => void) | undefined;
 let holdRoutes = false;
 let networkConnection: HubConnection | undefined;
 const networkListeners = new Set<() => void>();
+const buildHostRoutesView = (includeManaged = true) => {
+  const routes: Array<{ source: "shared" | "managed"; route: Route }> = shared.map(route => ({ source: "shared", route }));
+  if (includeManaged && !state.unpublished) {
+    if (state.local.lan.listening && !state.lanSelectionRequired && !shared.some(route => route.url === state.selectedLanUrl)) {
+      routes.push({ source: "managed", route: { name: "Direct", url: state.selectedLanUrl, certificateAuthority: state.certificateAuthority } });
+    }
+    const tailscaleUrl = "https://100.101.102.103:8788";
+    if (state.local.tailscale.listening && !shared.some(route => route.url === tailscaleUrl)) {
+      routes.push({ source: "managed", route: { name: "Tailscale", url: tailscaleUrl, certificateAuthority: state.certificateAuthority } });
+    }
+  }
+  return {
+    v: 1,
+    hostPublicKey: state.statusWrongHost ? "other-host" : key,
+    routes,
+    local: state.local,
+    notices: state.local.lan.enabled && state.lanSelectionRequired ? ["lan_selection_required"] : [],
+    observedAt: Date.now(),
+  };
+};
 const renderNetwork = (purpose: "pairing" | "network" = "network") => {
-  const connection = { identity: { deviceId: "tailscale-network-fixture", hubPublicKey: key }, state: { status: state.networkStatus, user: { role: "owner" }, pairingInvitesAvailable: true, hostRoutesAvailable: true, networkAvailable: true, network: { host: { routes: shared } } }, subscribe: (listener: () => void) => { networkListeners.add(listener); return () => { networkListeners.delete(listener); }; }, http: async (path: string, init?: RequestInit) => path !== HOST_ROUTES_PATH ? invites.http(path, init) : ({ v: 1, hostPublicKey: key,
-    routes: state.unpublished ? [] : [{ source: "managed", route: { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: state.certificateAuthority } }],
-    local: { lan: { enabled: true, listening: true }, tailscale: { enabled: true, listening: true } }, notices: [], observedAt: Date.now() }), refreshNetwork: async () => ({ host: { routes: shared } }), networkCommand: async (command: { routes: Route[] }) => { networkCalls.push(command); if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; }); shared.splice(0, shared.length, ...command.routes); } } as unknown as HubConnection;
+  const connection = { identity: { deviceId: "tailscale-network-fixture", hubPublicKey: key, routes: [...shared] }, state: { status: state.networkStatus, user: { role: "owner" }, pairingInvitesAvailable: true, hostRoutesAvailable: !state.legacy, hostLanSelectionAvailable: state.selectionAvailable, networkAvailable: true, network: { host: { publicKey: key, routes: shared } } }, subscribe: (listener: () => void) => { networkListeners.add(listener); return () => { networkListeners.delete(listener); }; }, http: async (path: string, init?: RequestInit) => {
+    if (path === HOST_LAN_SELECTION_PATH) {
+      if (init?.method !== "POST") throw Error("unexpected_method");
+      const { route } = JSON.parse(String(init.body));
+      selectLanCalls.push(route);
+      if (state.unpublished) return { v: 1, hostPublicKey: key, routes: [], local: state.local, notices: [], observedAt: Date.now() };
+      if (!state.lanAddresses.some(address => route.url === `https://${address}:8788`) || route.certificateAuthority !== state.certificateAuthority) throw Error("managed_lan_route_unavailable");
+      state.selectedLanUrl = route.url;
+      state.lanSelectionRequired = false;
+      ++state.reads;
+      return buildHostRoutesView(true);
+    }
+    if (path !== HOST_ROUTES_PATH) return invites.http(path, init);
+    ++state.reads;
+    return state.unpublished ? { v: 1, hostPublicKey: key, routes: [], local: state.local, notices: [], observedAt: Date.now() } : buildHostRoutesView(true);
+  }, refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, membership: { manifest: { id: "network-fixture" } } }), networkCommand: async (command: { routes: Route[] }) => { networkCalls.push(command); if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; }); shared.splice(0, shared.length, ...command.routes); } } as unknown as HubConnection;
   networkConnection = connection;
   root.render(<FlowDialog title="本机连接" close={() => root.render(null)}><DesktopHostInvite key="network" hubKey={key} connection={connection} purpose={purpose}/></FlowDialog>);
+};
+const renderDeviceInvite = () => {
+  const connection = {
+    identity: { deviceId: "tailscale-device-invite-fixture", hubPublicKey: key, deployment: "computer" as const, routes: [...shared] },
+    state: { status: state.networkStatus, user: { role: "owner" }, pairingInvitesAvailable: true, hostRoutesAvailable: !state.legacy, hostLanSelectionAvailable: state.selectionAvailable, networkAvailable: true, network: { host: { publicKey: key, routes: shared } } },
+    subscribe: (listener: () => void) => { networkListeners.add(listener); return () => { networkListeners.delete(listener); }; },
+    http: async (path: string, init?: RequestInit) => {
+      if (path === HOST_LAN_SELECTION_PATH) {
+        if (init?.method !== "POST") throw Error("unexpected_method");
+        const { route } = JSON.parse(String(init.body));
+        selectLanCalls.push(route);
+        state.selectedLanUrl = route.url;
+        state.lanSelectionRequired = false;
+        ++state.reads;
+        return buildHostRoutesView(true);
+      }
+      if (path !== HOST_ROUTES_PATH) return invites.http(path, init);
+      ++state.reads;
+      return buildHostRoutesView(true);
+    },
+    refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, membership: { manifest: { id: "network-fixture" } } }),
+    networkCommand: async (command: { routes: Route[] }) => { networkCalls.push(command); if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; }); shared.splice(0, shared.length, ...command.routes); },
+  } as unknown as HubConnection;
+  networkConnection = connection;
+  root.render(<FlowDialog title="添加设备" close={() => root.render(null)} className="pairing-wizard"><DeviceInviteCode connection={connection} localHost={true}/></FlowDialog>);
 };
 const settingsConnection = {
   identity: { hubPublicKey: key }, state: { status: "online", user: { role: "owner" }, hostRoutesAvailable: true, hostLanSelectionAvailable: true, networkAvailable: true },
@@ -69,13 +129,13 @@ const settingsConnection = {
     if (path === HOST_LAN_SELECTION_PATH) {
       if (init?.method !== "POST") throw Error("unexpected_method");
       const { route } = JSON.parse(String(init.body));
+      selectLanCalls.push(route);
       if (!state.lanAddresses.some(address => route.url === `https://${address}:8788`) || route.certificateAuthority !== state.certificateAuthority) throw Error("managed_lan_route_unavailable");
       state.selectedLanUrl = route.url;
       state.lanSelectionRequired = false;
     }
-    ++state.reads; if (state.statusFail) throw Error("read_failed"); return { v: 1, hostPublicKey: state.statusWrongHost ? "other-host" : key,
-    routes: [...(shared[0] ? [{ source: "shared", route: shared[0] }] : []), ...(state.lanSelectionRequired || shared.some(route => route.url === state.selectedLanUrl) ? [] : [{ source: "managed", route: { name: "Direct", url: state.selectedLanUrl, certificateAuthority: state.certificateAuthority } }])], local: state.local, notices: state.local.lan.enabled && state.lanSelectionRequired ? ["lan_selection_required"] : [], observedAt: Date.now() }; },
-  refreshNetwork: async () => ({ host: { routes: shared } }),
+    ++state.reads; if (state.statusFail) throw Error("read_failed"); return buildHostRoutesView(true); },
+  refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, membership: { manifest: { id: "network-fixture" } } }),
   networkCommand: async (command: { routes: Route[] }) => { networkCalls.push(command); if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; }); shared.splice(0, shared.length, ...command.routes); if (command.routes.some(route => route.name === "Direct")) state.lanSelectionRequired = false; }
 } as unknown as HubConnection;
 function SettingsDialog() {
@@ -88,4 +148,4 @@ const decode = async () => {
   const image = document.querySelector(".pair-qr") as HTMLImageElement;
   return await decodeQrImage(image.src, () => true);
 };
-Object.assign(window, { tailscaleFixture: { state, shared, invites, render, renderNetwork, renderSettings, networkCalls, decode, setLocale, setNetworkStatus(status: "online" | "connecting") { networkConnection!.state = { ...networkConnection!.state, status }; networkListeners.forEach(listener => listener()); }, holdRoutes() { holdRoutes = true; }, releaseRoutes() { holdRoutes = false; routeRelease?.(); } } });
+Object.assign(window, { tailscaleFixture: { state, shared, invites, render, renderNetwork, renderDeviceInvite, renderSettings, networkCalls, selectLanCalls, decode, setLocale, setNetworkStatus(status: "online" | "connecting") { networkConnection!.state = { ...networkConnection!.state, status }; networkListeners.forEach(listener => listener()); }, holdRoutes() { holdRoutes = true; }, releaseRoutes() { holdRoutes = false; routeRelease?.(); } } });

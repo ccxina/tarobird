@@ -103,7 +103,7 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
-      "sha256": "343f0a46089e4e179efa0fccdd146d27c21b82cdf1917284c68408b275e14f99",
+      "sha256": "5cf1ca59ca561d7ba1578b46186f455e2e6fc318394c022628bf59935a2dd1fa",
       "reviewer": "codex",
       "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
       "findings": [
@@ -179,7 +179,7 @@
     },
     {
       "path": "client/e2e/network-address-sync-entry.spec.ts",
-      "sha256": "f11c6a4c7835afcaac7c951cbbe3b6d383998dd579f9118812385318eda9e6b1",
+      "sha256": "3d51f92013ef0a8d9d0f3228b648fa9a643075a1854dc73ac1dd345a506ebbed",
       "reviewer": "codex",
       "note": "Reviewed synthetic test identities, addresses and negative-case data; no owner deployment or contact information.",
       "findings": [
@@ -239,7 +239,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "100c1ba49796b9d154a7ddc0018e712afb413d8ff7cfdf79b42c6e1caf6dd68d",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "codex",
       "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
       "findings": [
@@ -867,7 +867,7 @@
     },
     {
       "path": "tests/client-network-routes.test.ts",
-      "sha256": "b334c2deb95912fdcae0055abfbaab773e293bd8363a40a5c7ce3f36f4fe6aba",
+      "sha256": "ce4761046465a5432474726b9dbfc3b9676e53107c6adf48f46dc49c3f76467f",
       "reviewer": "codex",
       "note": "Reviewed synthetic test identities, addresses and negative-case data; no owner deployment or contact information.",
       "findings": [
@@ -1083,7 +1083,7 @@
     },
     {
       "path": "tests/hub-host-routes.test.ts",
-      "sha256": "cb157750a1483b0320c667a5b4f9af0ec7315ad61b8ccbc07dbfe2da49c6fe76",
+      "sha256": "ee91718e9e17ffb65c8375a71e3d567114c8a94662f710b9cfe41b8acb81bf8e",
       "reviewer": "codex",
       "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
       "findings": [
@@ -1279,7 +1279,7 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
-      "sha256": "0a36551ead552a51e284a85d32b1224a61e869c785358342a77cb21931198595",
+      "sha256": "5cf1ca59ca561d7ba1578b46186f455e2e6fc318394c022628bf59935a2dd1fa",
       "reviewer": "codex",
       "note": "Reviewed synthetic Tailscale test address in isolated pairing fixtures; no deployed address or owner identity.",
       "findings": [
@@ -1291,7 +1291,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "7a3db2a1c8f378321978ab63405a61a96b9d27b89176f94ec5c33e2fd9ee769b",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "codex",
       "note": "Reviewed synthetic Tailscale test address in isolated pairing fixtures; no deployed address or owner identity.",
       "findings": [
@@ -1331,7 +1331,7 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
-      "sha256": "4b378a6b6f9e3e9e2e1b1663295d4dfb75469aed9ba555dc098585395983ece1",
+      "sha256": "5cf1ca59ca561d7ba1578b46186f455e2e6fc318394c022628bf59935a2dd1fa",
       "reviewer": "codex",
       "note": "Reviewed unchanged synthetic Tailscale address and isolated pairing fixtures; no owner deployment, account or device data.",
       "findings": [
@@ -1343,7 +1343,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "9faf252041da8bac240e1660bdd51f357980d592d654179cc6121b323f18ddaf",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "codex",
       "note": "Reviewed unchanged synthetic Tailscale address and isolated pairing fixtures; no owner deployment, account or device data.",
       "findings": [
@@ -1527,7 +1527,7 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
-      "sha256": "121cef84f971e30c67ff209cc75f55af11a92b1834c4cc7a35a6a01c8595b5a9",
+      "sha256": "5cf1ca59ca561d7ba1578b46186f455e2e6fc318394c022628bf59935a2dd1fa",
       "reviewer": "codex",
       "note": "Re-reviewed unchanged synthetic Tailscale test addresses after issue #156 multi-candidate pairing updates; no real deployment or owner identity.",
       "findings": [
@@ -1539,7 +1539,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "48e268f6a6fc628505bce771b58478027b918f4ece98bbc2dc48abcb41c0c276",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "codex",
       "note": "Re-reviewed unchanged synthetic Tailscale test addresses after issue #156 multi-candidate pairing updates; no real deployment or owner identity.",
       "findings": [
@@ -1595,7 +1595,7 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
-      "sha256": "4b112f81ff74da328171edf5ff9ca59922506830af320859707a93d95d812034",
+      "sha256": "5cf1ca59ca561d7ba1578b46186f455e2e6fc318394c022628bf59935a2dd1fa",
       "reviewer": "antigravity",
       "note": "Re-reviewed unchanged synthetic CGNAT Tailscale test address after PR #166 desktop_network_settings fixture update; no real deployment or owner identity.",
       "findings": [
@@ -1619,7 +1619,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "4e91d44c20529333b916fb22e7bdfb66b664e20eb33334841b4e0bcd7240ca50",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "antigravity",
       "note": "Re-reviewed unchanged synthetic CGNAT Tailscale test address after PR #166 WindowsFirewallNotice layout and IPC test updates; no real deployment or owner identity.",
       "findings": [
@@ -1683,7 +1683,7 @@
     },
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
-      "sha256": "5b961993f294aa55deea3d999916da60d6abd149b68d94ebb2e44969709a125c",
+      "sha256": "c5249f9a628d7f0d8b79270834c2bb6e8d71b2778cc43f1626ff5da886bcf003",
       "reviewer": "claude",
       "note": "Re-reviewed the unchanged synthetic CGNAT Tailscale test address after the test was adjusted to the v1 default pairing code (review of PR #166); no real deployment or owner identity.",
       "findings": [

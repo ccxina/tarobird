@@ -4,6 +4,7 @@ import { mergeNetworkInviteRoute } from "./network-routes.js";
 import type { HubConnection } from "./connection.js";
 import type { Route } from "./storage.js";
 import { HOST_ROUTES_PATH, HOST_LAN_SELECTION_PATH, hostRoutesViewSchema } from "../../src/client-protocol/host-routes.js";
+import { networkCanonical } from "../../src/client-protocol/private-network.js";
 import {
   networkCandidateMetaSchema,
   selectPrimaryPairingRoute,
@@ -71,22 +72,30 @@ export function useDesktopHostAccess({
         const view = await connection.refreshNetwork();
         if (disposed) return false;
         if (!view) throw new Error("network_view_unavailable");
-        const merged = mergeNetworkInviteRoute(view.host.routes, routes[selected]!);
-        if (!merged.some(route => route.url === routes[selected]!.url) && !connection.state.hostRoutesAvailable) throw new Error("network_route_preserved");
-        await connection.networkCommand({ operation: "routes", routes: merged });
-        if (disposed) return false;
-        if (!merged.some(route => route.url === routes[selected]!.url)) {
-          // Keep the signed Tailscale route while recording an explicit choice
-          // among this host's live managed LAN listeners. Older hosts retain
-          // the readback/manual-QR fallback without pretending to save a choice.
-          const own = hostRoutesViewSchema.parse(await (connection.state.hostLanSelectionAvailable
-            ? connection.http(HOST_LAN_SELECTION_PATH, { method: "POST", body: JSON.stringify({ route: routes[selected]! }) })
+        const selectedRoute = routes[selected]!;
+        const merged = mergeNetworkInviteRoute(view.host.routes, selectedRoute);
+        const selectedInShared = merged.some(route => route.url === selectedRoute.url && route.certificateAuthority === selectedRoute.certificateAuthority);
+        if (!selectedInShared && !connection.state.hostRoutesAvailable) throw new Error("network_route_preserved");
+        const sharedChanged = networkCanonical(merged) !== networkCanonical(view.host.routes);
+        if (sharedChanged) {
+          await connection.networkCommand({ operation: "routes", routes: merged });
+          if (disposed) return false;
+        }
+        if (!selectedInShared) {
+          // Keep the existing signed direct route (LAN when preparing Tailscale,
+          // or Tailscale when preparing LAN) without rewriting the signed
+          // directory. Record a managed LAN choice via select-lan when supported;
+          // for Tailscale or older hosts, read `/api/network/host-routes` to
+          // verify the prepared endpoint is published for owner devices.
+          const selectManagedLan = selectedRoute.name === "Direct" && !!connection.state.hostLanSelectionAvailable;
+          const own = hostRoutesViewSchema.parse(await (selectManagedLan
+            ? connection.http(HOST_LAN_SELECTION_PATH, { method: "POST", body: JSON.stringify({ route: selectedRoute }) })
             : connection.http(HOST_ROUTES_PATH)));
-          if (own.hostPublicKey !== hubKey || !own.routes.some(entry => entry.route.url === routes[selected]!.url
-            && entry.route.certificateAuthority === routes[selected]!.certificateAuthority)) throw new Error("host_route_not_published");
+          if (own.hostPublicKey !== hubKey || !own.routes.some(entry => entry.route.url === selectedRoute.url
+            && entry.route.certificateAuthority === selectedRoute.certificateAuthority)) throw new Error("host_route_not_published");
         }
         return !disposed;
-      })().then(ok => { if (ok) { clearTimeout(timeout); published = true; if (!disposed) { setPublishedRoute(routes[selected]!.url); setError(""); } } }).catch(cause => { clearTimeout(timeout); failed = true; if (!disposed) setPublicationFailed(true); if (!disposed) setError(cause instanceof Error && cause.message.includes("managed_lan_route_unavailable") ? t("所选地址已变化或尚未就绪，请重新准备线路并选择地址。") : purpose === "connection" ? t("本机入口已准备，但地址尚未同步。请重试；已配对设备的授权不会改变。") : cause instanceof Error && cause.message === "network_route_preserved" ? t("连接码已生成。自动同步局域网与 Tailscale 多条线路需要先更新本机主机。") : cause instanceof Error && cause.message === "host_route_not_published" ? t("连接码已生成，但此地址尚未自动共享。请在其他设备扫码添加这条线路。") : t("连接码已生成，但网络线路尚未同步。请刷新连接码重试。")); }).finally(() => { publishing = false; if (!disposed) setPublishingRoute(false); });
+      })().then(ok => { if (ok) { clearTimeout(timeout); published = true; if (!disposed) { setPublishedRoute(routes[selected]!.url); setError(""); } } }).catch(cause => { clearTimeout(timeout); failed = true; if (!disposed) setPublicationFailed(true); if (!disposed) setError(cause instanceof Error && cause.message.includes("managed_lan_route_unavailable") ? t("所选地址已变化或尚未就绪，请重新准备线路并选择地址。") : cause instanceof Error && cause.message === "network_route_preserved" ? purpose === "connection" ? t("本机入口已准备，原有的全网共享线路已保留。自动同步局域网与 Tailscale 多条线路需要先更新本机主机。") : t("连接码已生成。自动同步局域网与 Tailscale 多条线路需要先更新本机主机。") : purpose === "connection" ? t("本机入口已准备，但地址尚未同步。请重试；已配对设备的授权不会改变。") : cause instanceof Error && cause.message === "host_route_not_published" ? t("连接码已生成，但此地址尚未自动共享。请在其他设备扫码添加这条线路。") : t("连接码已生成，但网络线路尚未同步。请刷新连接码重试。")); }).finally(() => { publishing = false; if (!disposed) setPublishingRoute(false); });
     };
     const stop = connection.subscribe(publish); publish();
     return () => { disposed = true; clearTimeout(timeout); stop(); };

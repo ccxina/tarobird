@@ -7360,5 +7360,15 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "本机入口已准备，原有的全网共享线路已保留。自动同步局域网与 Tailscale 多条线路需要先更新本机主机。": "The host endpoint is ready and the existing shared network route was kept. Update this host before syncing both LAN and Tailscale routes automatically.",
+  "已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。": "Switched the shared direct network route to Tailscale; relay fallbacks were kept.",
+  "已将向网络共享的直连线路切换为局域网，备用中转保持不变。": "Switched the shared direct network route to LAN; relay fallbacks were kept.",
+  "未能切换向网络共享的直连线路，请重试；原线路保持不变。": "Could not switch the shared direct network route. Try again; the existing route was kept.",
+  "其他网络主机当前通过局域网访问本机；Tailscale 线路已就绪，可供本机配对码和已配对设备使用。": "Other hosts in this network currently reach this computer over LAN; Tailscale is ready for pairing codes and paired devices.",
+  "其他网络主机当前通过 Tailscale 访问本机；局域网线路已就绪，可供本机配对码和已配对设备使用。": "Other hosts in this network currently reach this computer over Tailscale; LAN is ready for pairing codes and paired devices.",
+  "改为向网络共享 Tailscale 线路": "Share Tailscale route with network",
+  "改为向网络共享局域网线路": "Share LAN route with network",
+  "选择向网络共享的直连线路": "Choose the direct route shared with the network",
+  "向网络共享的直连线路": "Direct route shared with the network"
 }

@@ -226,3 +226,36 @@ test("narrow English dark view wraps the shortcut and address review without ove
     expect(await calls(page)).toEqual([]);
   } finally { await page.close(); await vite.close(); }
 });
+
+test("Issue #369: owner can explicitly choose LAN or Tailscale in sync review while preserving VPS", async ({ page }) => {
+  const vite = await fixture(page);
+  try {
+    await page.evaluate(() => { const f = (window as any).networkFixture; f.overview(["Mac mini", "工作站"]); f.deviceApproval(true); f.multipleRoutes(1); });
+    await shortcut(page).click();
+    await review(page).getByRole("combobox", { name: "要同步的主机" }).selectOption({ index: 2 });
+    const chooser = review(page).getByRole("radiogroup", { name: "选择向网络共享的直连线路" });
+    await expect(chooser).toBeVisible();
+    await expect(chooser.getByRole("radio", { name: /Tailscale/ })).toBeChecked();
+    await expect(review(page).locator(".network-sync-replacement")).toContainText("https://host-b.test");
+
+    // Pick LAN explicitly: replacement warning clears and sync publishes [Direct, VPS].
+    await chooser.getByRole("radio", { name: /局域网/ }).click();
+    await expect(chooser.getByRole("radio", { name: /局域网/ })).toBeChecked();
+    await expect(review(page).locator(".network-sync-replacement")).toHaveCount(0);
+    await expect(review(page).locator(".network-route-list").last()).toContainText("https://host-b.test");
+    await expect(review(page).locator(".network-route-list").last()).toContainText("https://relay.example");
+    await review(page).getByRole("button", { name: "确认同步", exact: true }).click();
+    await expect(review(page)).toHaveCount(0);
+    expect(await calls(page)).toEqual([{
+      host: 1,
+      command: {
+        operation: "routes",
+        networkId: "network-fixture",
+        routes: [
+          { name: "Direct", url: "https://host-b.test" },
+          { name: "VPS", url: "https://relay.example" },
+        ],
+      },
+    }]);
+  } finally { await page.close(); await vite.close(); }
+});

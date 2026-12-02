@@ -38,6 +38,9 @@
 .local-access-address { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-width: 0; }
 .local-access-address code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; font-size: 13px; }
 .local-access-address button { display: flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 5px; min-height: 36px; font-size: 12px; }
+.local-access-shared { margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); display: grid; gap: 8px; }
+.local-access-shared > p { margin: 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.local-access-shared > button { justify-self: start; display: inline-flex; align-items: center; gap: 6px; min-height: 38px; font-size: 13px; white-space: normal; text-align: left; }
 .local-access-body .local-access-refreshed { display: block; margin-top: 10px; color: var(--muted); font-size: 12px; }
 .local-access-refreshed small { display: block; font-size: inherit; }
 .local-access-help { border-top: 1px solid var(--border); padding-top: 14px; font-size: 12px; color: var(--muted); }
