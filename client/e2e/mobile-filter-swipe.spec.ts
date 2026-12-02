@@ -548,10 +548,52 @@ test('remains compatible when :modal is unsupported, blocks swipes under open ov
       if (origQsa) Document.prototype.querySelectorAll = origQsa;
     });
 
-    // Return to All for the stale-drag-on-search-close check.
+    // Return to All for mid-drag overlay and stale-drag-on-search-close checks.
     await mobileHome(page).getByRole('button', { name: '全部', exact: true }).click();
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('全部');
+
+    // 1b. Opening an overlay (CreateMenu via Enter) while a horizontal drag is held past commit
+    // threshold cancels the drag so releasing the touch NEVER switches filters behind the menu.
+    await mobileHome(page).getByRole('button', { name: '新建', exact: true }).focus();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 420, id: 1 }] });
+    for (const x of [270, 220, 160, 110]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: 420, id: 1 }] });
+      await page.waitForTimeout(16);
+    }
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'dragging');
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('menu')).toBeVisible();
+    await expect(activeFilterChip(page)).toContainText('全部');
+    // Lift touch without any further movement -> MUST stay on All with menu still open.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(page.getByRole('menu')).toBeVisible();
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+    expect(await readTrackTranslateX(page)).toBeCloseTo(0, 1);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu')).toBeHidden();
+
+    // 1c. Even if an overlay opens without moving focus (e.g. non-focused open dialog inserted mid-drag),
+    // releasing the touch still cancels at pointerup and keeps the current filter.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 420, id: 1 }] });
+    for (const x of [270, 220, 160, 110]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: 420, id: 1 }] });
+      await page.waitForTimeout(16);
+    }
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'dragging');
+    await page.evaluate(() => {
+      const el = document.createElement('dialog');
+      el.id = 'e2e-mid-drag-overlay';
+      el.setAttribute('open', '');
+      el.textContent = 'overlay';
+      document.body.appendChild(el);
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+    expect(await readTrackTranslateX(page)).toBeCloseTo(0, 1);
+    await page.evaluate(() => { document.getElementById('e2e-mid-drag-overlay')?.remove(); });
 
     // 2. Search close mid-drag (Esc): stale touch pointer MUST NOT resume dragging or commit filter switch.
     await openMobileSearch(page);

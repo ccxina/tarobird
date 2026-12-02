@@ -271,6 +271,8 @@ export function MobileFilterSwipeViewport({
         active.lastDx = releaseX - active.startX;
       }
 
+      const overlayOpen = hasOpenOverlay();
+      const effectiveCancelled = cancelled || overlayOpen;
       const reduced = prefersReducedMotion();
       const currentFilter = filterRef.current;
       const width = active.width || pager.clientWidth || bodyRef.current?.clientWidth || 0;
@@ -278,7 +280,7 @@ export function MobileFilterSwipeViewport({
       const targetFilter = direction !== 0 ? adjacentMobileFilter(currentFilter, direction) : null;
       const velocityX = computeRecentVelocityX(active.samples);
 
-      const commit = !cancelled
+      const commit = !effectiveCancelled
         && targetFilter !== null
         && shouldCommitFilterSwipe({
           dx: active.lastDx,
@@ -320,9 +322,9 @@ export function MobileFilterSwipeViewport({
         return;
       }
 
-      // Cancelled, short, or outward boundary drag -> snap back cleanly to the original view.
+      // Cancelled, short, overlay-interrupted, or outward boundary drag -> restore the original view cleanly.
       const offsetPx = active.lastOffsetPx;
-      if (reduced || Math.abs(offsetPx) < 1) {
+      if (reduced || overlayOpen || Math.abs(offsetPx) < 1) {
         resetVisualsImmediately();
         return;
       }
@@ -465,7 +467,7 @@ export function MobileFilterSwipeViewport({
         if (activeTouchIdsRef.current.size === 0) multiTouchBlockedRef.current = false;
       }
       if (!gestureRef.current || event.pointerId !== gestureRef.current.pointerId) return;
-      finishGesture(false, event.clientX, nowOf(event));
+      finishGesture(hasOpenOverlay(), event.clientX, nowOf(event));
     };
 
     const onPointerCancel = (event: PointerEvent) => {
@@ -506,6 +508,10 @@ export function MobileFilterSwipeViewport({
       if (gestureRef.current) finishGesture(true);
     };
 
+    const onFocusIn = () => {
+      if (gestureRef.current && hasOpenOverlay()) finishGesture(true);
+    };
+
     pager.addEventListener('touchmove', onTouchMove, { passive: false });
     const cleanups = [
       addGlobalListener(document, 'pointerdown', onPointerDown, { capture: true }),
@@ -513,6 +519,7 @@ export function MobileFilterSwipeViewport({
       addGlobalListener(document, 'pointerup', onPointerUp, { capture: true }),
       addGlobalListener(document, 'pointercancel', onPointerCancel, { capture: true }),
       addGlobalListener(document, 'click', onClickCapture, { capture: true }),
+      addGlobalListener(document, 'focusin', onFocusIn, { capture: true }),
       addGlobalListener(window, 'blur', onInterrupt),
       addGlobalListener(document, 'visibilitychange', onInterrupt),
       addGlobalListener(window, 'tarocub-native-back', onNativeBack, { capture: true }),
