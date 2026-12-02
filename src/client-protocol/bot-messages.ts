@@ -43,6 +43,19 @@ export const botMessageTargetSchema = z.object({
   conversationId: id, conversationName: z.string().max(512),
 }).strict();
 export type BotMessageTarget = z.infer<typeof botMessageTargetSchema>;
+/** Structured terminal/live outcome of the underlying delegated turn, separate from
+ * whether `messages wait` received a reply or hit its caller-side polling deadline. */
+export const botMessageTurnOutcomeSchema = z.enum([
+  "completed",
+  "runtime_limit",
+  "inactivity_timeout",
+  "cancelled",
+  "failed",
+  "incomplete",
+  "pending",
+  "uncertain",
+]);
+export type BotMessageTurnOutcome = z.infer<typeof botMessageTurnOutcomeSchema>;
 export function isBotControl(text: string): boolean { return /^\s*\/[a-z][\w.-]*(?:@[\w-]+)?(?=\s|$)/iu.test(text); }
 /** IDs take precedence; a name never picks the first result. */
 export class TargetResolutionError extends Error {}

@@ -12,7 +12,7 @@ import { transcriptionStateSchema } from "../client-protocol/voice-presentation.
 import { publicThinkingPreview } from "../client-protocol/run-thinking.js";
 import { publicPlanPreview, runPlanActivity } from "../client-protocol/run-plan.js";
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
-import { RUN_CAPABILITY, RUN_SCOPES_CAPABILITY, isRunActive, anyRun, nativeRun, runSummarySchema, scopedJournal, type RunEntry, type ScopedJournal } from "../client-protocol/run.js";
+import { RUN_CAPABILITY, RUN_SCOPES_CAPABILITY, isRunActive, anyRun, nativeRun, runOutcomeHintSchema, runSummarySchema, scopedJournal, type RunEntry, type ScopedJournal } from "../client-protocol/run.js";
 import { routeAlertSchema } from "../hub/route-monitor.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { widgetBlock, type WidgetInput } from "../client-protocol/widget.js";
@@ -435,7 +435,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const taskLabel = scopedTaskLabelSchema.safeParse(appScopedTask);
     if (taskLabel.success) translated = { ...translated, extra: { ...translated.extra, scopedTask: taskLabel.data } };
     if (!this.transport.capabilities?.includes(RUN_CAPABILITY) || !appRun) return { block: translated };
-    const bundle = appRun as { summary: unknown; entries: RunEntry[]; background?: boolean; goalTurnEnded?: boolean };
+    const bundle = appRun as {
+      summary: unknown;
+      entries: RunEntry[];
+      background?: boolean;
+      goalTurnEnded?: boolean;
+      runOutcome?: { reason?: unknown; limitMinutes?: unknown };
+    };
     const scopesSupported = this.transport.capabilities.includes(RUN_SCOPES_CAPABILITY);
     // Old clients must keep the static background report: nativeRun exposes
     // conversation-level stop controls that could cancel a newer foreground turn.
@@ -486,11 +492,23 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const plan = !bundle.background ? publicPlanPreview(bundle.entries, summary) : undefined;
     const goalTurnEnded = !bundle.background && bundle.goalTurnEnded === true && summary.phase === "done"
       ? { runId: summary.id, revision: summary.revision } : undefined;
+    const parsedOutcome = !bundle.background && bundle.runOutcome
+      ? runOutcomeHintSchema.safeParse({
+          runId: summary.id,
+          revision: summary.revision,
+          reason: bundle.runOutcome.reason,
+          ...(bundle.runOutcome.limitMinutes !== undefined ? { limitMinutes: bundle.runOutcome.limitMinutes } : {}),
+        })
+      : undefined;
+    const runOutcome = parsedOutcome?.success
+      && (parsedOutcome.data.reason === "cancelled" ? summary.phase === "stopped" : summary.phase === "interrupted")
+      ? parsedOutcome.data
+      : undefined;
     // A presentation hint for bound background reports only, bound to this
     // scoped summary. Each member keeps its own message, journal and status.
     const group = scopesSupported && bundle.background && background.success && background.data.origin === "bound" && this.transport.capabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY)
       ? backgroundTaskGroupSourceSchema.safeParse(appScopedGroup) : undefined;
-    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
+    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {

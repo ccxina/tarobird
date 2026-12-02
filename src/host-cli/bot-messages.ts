@@ -245,7 +245,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     for (;;) {
       result = await call("wait", { messageId });
       if (result.status !== "pending") break;
-      if (Date.now() >= deadline) return { ...result, status: "timeout", deliveryStatus: "pending" };
+      if (Date.now() >= deadline) return { ...result, status: "timeout", deliveryStatus: "pending", replyReceived: false, turnOutcome: "pending" };
       // Keep short tasks responsive without signing/auditing a request every
       // 1.5 seconds throughout a long task. Completion adds at most 6s of
       // polling delay; the deadline, abort and no-retransmission rules remain.

@@ -88,7 +88,7 @@ describe("legacy and explicit queue delivery", () => {
     expect(JSON.stringify(receipt)).toBe(JSON.stringify({ ...target, requestId: "legacy_request", messageId: receipt.messageId, duplicate: false, status: "queued" }));
     await b.store.publishBotMessage("target", { conversationId: chat.conversationId, replyTo: receipt.messageId, blocks: [{ type: "text", text: "Answer" }] });
     await b.store.acknowledgeDelivery("target", receipt.messageId);
-    expect(JSON.stringify(await wait(chat.conversationId, receipt.messageId))).toBe(JSON.stringify({ ...target, messageId: receipt.messageId, status: "completed", text: "Answer", files: [], truncated: false }));
+    expect(JSON.stringify(await wait(chat.conversationId, receipt.messageId))).toBe(JSON.stringify({ ...target, messageId: receipt.messageId, status: "completed", replyReceived: true, turnOutcome: "completed", text: "Answer", files: [], truncated: false }));
     expect(fake.status).not.toHaveBeenCalled(); expect(fake.reconcile).not.toHaveBeenCalled();
   });
 

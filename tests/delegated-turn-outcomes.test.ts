@@ -1,0 +1,692 @@
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  AntigravityAcpAdapter,
+  type AgyAcpChildProcess,
+  type SpawnAgyAcp,
+} from "../src/codex/antigravity-acp-adapter.js";
+import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
+import { nativeRun, runOutcomeHint } from "../src/client-protocol/run.js";
+import { stopCoreConversation } from "../src/core/card-actions.js";
+import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import type { CoreBridgeLike } from "../src/core/types.js";
+import type { GatewayChannel } from "../src/gateway/channel.js";
+import { attachGateway } from "../src/gateway/service.js";
+import { runBotMessagesCommand } from "../src/host-cli/bot-messages.js";
+import { LocalHostClient } from "../src/host-cli/client.js";
+import { initializeHost } from "../src/host-cli/setup.js";
+import { hashSecret } from "../src/hub/auth.js";
+import { HubServer } from "../src/hub/server.js";
+import { startHubControl } from "../src/hub/service.js";
+import { HubStore } from "../src/hub/store.js";
+
+type JsonRpcMessage = {
+  jsonrpc: "2.0";
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+  error?: unknown;
+};
+
+class FakeReadable extends EventEmitter {
+  emitData(chunk: string): void { this.emit("data", chunk); }
+  end(): void { this.emit("end"); }
+}
+
+class FakeWritable extends EventEmitter {
+  constructor(private readonly onWrite?: (chunk: string) => void) { super(); }
+  write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean {
+    const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    this.onWrite?.(text);
+    callback?.(null);
+    return true;
+  }
+  end(chunkOrCb?: string | Uint8Array | (() => void), cb?: () => void): void {
+    if (typeof chunkOrCb === "string" || chunkOrCb instanceof Uint8Array) this.write(chunkOrCb);
+    (typeof chunkOrCb === "function" ? chunkOrCb : cb)?.();
+  }
+  destroy(): void {}
+}
+
+class FakeAcpServer {
+  readonly prompts: JsonRpcMessage[] = [];
+  readonly pendingPrompts = new Map<number | string, JsonRpcMessage>();
+  private buffer = "";
+
+  constructor(private readonly stdout: FakeReadable, public readonly sessionId: string) {}
+
+  receive(chunk: string): void {
+    this.buffer += chunk;
+    const lines = this.buffer.split("\n");
+    this.buffer = lines.pop() ?? "";
+    for (const line of lines) if (line.trim()) this.handle(JSON.parse(line) as JsonRpcMessage);
+  }
+
+  send(msg: JsonRpcMessage): void { this.stdout.emitData(`${JSON.stringify(msg)}\n`); }
+
+  sendUpdate(update: Record<string, unknown>): void {
+    this.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: this.sessionId, update } });
+  }
+
+  text(text: string): void {
+    this.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  }
+
+  respondPrompt(stopReason = "end_turn"): void {
+    const entry = [...this.pendingPrompts.entries()].at(-1);
+    if (!entry) throw new Error("no pending prompt");
+    this.pendingPrompts.delete(entry[0]);
+    this.send({ jsonrpc: "2.0", id: entry[0], result: { stopReason } });
+  }
+
+  private handle(msg: JsonRpcMessage): void {
+    if (msg.id === undefined) {
+      if (msg.method === "session/cancel") {
+        for (const [id] of [...this.pendingPrompts]) {
+          this.pendingPrompts.delete(id);
+          this.send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+        }
+      }
+      return;
+    }
+    if (msg.method === "initialize") {
+      this.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } } });
+      return;
+    }
+    if (msg.method === "session/new") {
+      this.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: this.sessionId, configOptions: [], modes: { currentModeId: "default" } } });
+      return;
+    }
+    if (msg.method === "session/resume" || msg.method === "session/close") {
+      this.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "session/prompt") {
+      this.prompts.push(msg);
+      this.pendingPrompts.set(msg.id, msg);
+    }
+  }
+}
+
+class FakeAcpChild extends EventEmitter implements AgyAcpChildProcess {
+  readonly stdout = new FakeReadable();
+  readonly stderr = new FakeReadable();
+  readonly stdin: FakeWritable;
+  readonly server: FakeAcpServer;
+  constructor(public readonly pid: number, sessionId: string) {
+    super();
+    this.server = new FakeAcpServer(this.stdout, sessionId);
+    this.stdin = new FakeWritable((chunk) => this.server.receive(chunk));
+  }
+}
+
+const SESSION_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await sleep(20);
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+let root: string;
+let hub: HubServer | undefined;
+let control: (() => Promise<void>) | undefined;
+const gateways: GatewayChannel[] = [];
+const adapters: AntigravityAcpAdapter[] = [];
+
+beforeEach(async () => {
+  for (const key of ["TAROBOT_ACTIVE_INSTANCE", "TAROBOT_INSTANCE", "TAROBOT_ACTIVE_STATE_DIR", "TAROBOT_STATE_DIR", "TAROBOT_MESSAGE_ID"]) {
+    vi.stubEnv(key, undefined);
+  }
+  root = await mkdtemp(path.join(os.tmpdir(), "delegated-outcomes-"));
+  await initializeHost(root, "Local");
+  hub = await HubServer.start({ stateDir: root });
+  control = await startHubControl(
+    root,
+    { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey },
+    () => {},
+    { enrollController: (value) => hub!.enrollLocalController(value) },
+  );
+  const client = await LocalHostClient.connect(root, { enroll: true });
+  client.close();
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  for (const gw of gateways.splice(0)) await gw.disconnect();
+  for (const adapter of adapters.splice(0)) await adapter.destroy();
+  await control?.();
+  control = undefined;
+  await hub?.close();
+  hub = undefined;
+  await rm(root, { recursive: true, force: true });
+});
+
+async function setupBot(botId: string, engine = "antigravity"): Promise<{ secret: string; stateDir: string; configPath: string }> {
+  const secret = randomBytes(32).toString("base64url");
+  const stateDir = path.join(root, "bots", botId);
+  await mkdir(stateDir, { recursive: true });
+  const configPath = path.join(stateDir, "config.json");
+  await writeFile(configPath, JSON.stringify({ engine, approvalMode: "bypass", locale: "zh" }));
+  await hub!.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES(?,?,?,?)", [botId, botId, hashSecret(secret), engine]);
+  return { secret, stateDir, configPath };
+}
+
+function makeAdapterBridge(adapter: AntigravityAcpAdapter): CoreBridgeLike {
+  const sessions = new Map<string, string>();
+  return {
+    handleAuthorizedMessage: async (input) => {
+      const key = String(input.conversationKey ?? input.chatId);
+      const sessionId = sessions.get(key) ?? `tarobot-${key}`;
+      const result = await adapter.sendUserMessage(sessionId, {
+        text: input.text ?? "",
+        files: [],
+        abortSignal: input.abortSignal,
+        locale: input.locale,
+        onProgress: input.onProgress,
+        onEngineEvent: input.onEngineEvent,
+      });
+      if (result.sessionId) sessions.set(key, result.sessionId);
+      return { text: result.text };
+    },
+  };
+}
+
+describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)", () => {
+  it("reports polling timeout vs runtime_limit on the same delegated message, preserves progress in card & reopened history, and stays backward compatible", async () => {
+    await setupBot("sender", "codex");
+    const { secret, stateDir, configPath } = await setupBot("receiver", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "receiver" });
+
+    const children: FakeAcpChild[] = [];
+    const spawnFn: SpawnAgyAcp = () => {
+      const child = new FakeAcpChild(9000 + children.length, SESSION_A);
+      children.push(child);
+      return child;
+    };
+    // Shortened turnTimeoutMs (650ms) with periodic progress every 120ms (< 400ms inactivity) triggers runtime_limit cleanly.
+    const adapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: stateDir,
+      configPath,
+      brainDir: path.join(stateDir, "brain"),
+      spawnFn,
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 650,
+      inactivityTimeoutMs: 400,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(adapter);
+
+    const gateway = await attachGateway({
+      stateDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "receiver",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(adapter),
+    });
+    gateways.push(gateway);
+
+    const taskFile = path.join(root, "task-limit.txt");
+    await writeFile(taskFile, "Review PR #1 through PR #5.");
+    const sent: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/receiver",
+      "source-bot": "sender",
+      "text-file": taskFile,
+      "request-id": "req_runtime_limit_1",
+    });
+    const to = `${sent.hostId}/${sent.botId}/${sent.conversationId}`;
+    await waitFor(() => children[0]?.server.prompts.length === 1);
+    const server = children[0]!.server;
+
+    // Emit verifiable periodic progress so inactivity does NOT trip before the shortened runtime limit.
+    let progressTick = 0;
+    const progressTimer = setInterval(() => {
+      progressTick += 1;
+      server.sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: `call_${progressTick}`,
+        name: "run_command",
+        kind: "execute",
+        title: `check PR #${progressTick}`,
+        status: "in_progress",
+        rawInput: { CommandLine: `echo pr-${progressTick}` },
+      });
+      server.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: `call_${progressTick}`,
+        status: "completed",
+        rawOutput: { output: `pr-${progressTick}-ok`, exit_code: 0 },
+      });
+      if (progressTick === 1) {
+        server.text("Completed PR #1 and #2. Next I will inspect PR #3.");
+      }
+    }, 120);
+
+    try {
+      await waitFor(() => progressTick >= 1);
+      // 1. Caller polling timeout while the delegated turn is still actively progressing.
+      const pollingTimeout: any = await runBotMessagesCommand(root, "wait", {
+        to,
+        message: sent.messageId,
+        "source-bot": "sender",
+        timeout: "0",
+      });
+      expect(pollingTimeout).toMatchObject({
+        status: "timeout",
+        deliveryStatus: "pending",
+        replyReceived: false,
+        turnOutcome: "pending",
+      });
+      // Still only 1 submission on the worker (never resubmitted).
+      expect(server.prompts).toHaveLength(1);
+
+      // 2. Re-wait on the EXACT SAME delegated messageId after the engine stops at its runtime limit.
+      const settled: any = await runBotMessagesCommand(root, "wait", {
+        to,
+        message: sent.messageId,
+        "source-bot": "sender",
+        timeout: "5",
+      });
+      // Legacy callers keep status="completed" + text + files; structured callers read replyReceived + turnOutcome + limitMinutes.
+      expect(settled).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      expect(settled.text).toContain("Completed PR #1 and #2. Next I will inspect PR #3.");
+      expect(server.prompts).toHaveLength(1);
+    } finally {
+      clearInterval(progressTimer);
+    }
+
+    // 3. Verify the persisted conversation card for the EXACT SAME message live AND after reopening HubStore (revisited history).
+    const readPersistedCard = async (store: HubStore) => {
+      const list = await store.listMessages("owner", sent.conversationId);
+      const replyMsg = list.messages.find((m) => m.authorType === "bot" && m.replyTo === sent.messageId);
+      expect(replyMsg).toBeDefined();
+      const card = replyMsg!.blocks.find((b) => b.type === "card");
+      expect(card && card.type === "card").toBe(true);
+      if (!card || card.type !== "card") throw new Error("missing card");
+      return { replyMsg: replyMsg!, card };
+    };
+
+    const live = await readPersistedCard(hub!.store);
+    const liveRun = nativeRun(live.card);
+    expect(liveRun?.phase).toBe("interrupted");
+    expect(runOutcomeHint(live.card, liveRun)).toEqual({
+      runId: liveRun!.id,
+      revision: liveRun!.revision,
+      reason: "runtime_limit",
+      limitMinutes: 1,
+    });
+    expect(JSON.stringify(live.card)).toContain("Completed PR #1 and #2. Next I will inspect PR #3.");
+    expect(JSON.stringify(live.card)).toContain("run_stop_notice");
+    expect(JSON.stringify(live.card)).toContain("已达运行时限");
+    // Forwarding strips internal runOutcome hint cleanly.
+    const forwarded = forwardedBlocks([live.card]);
+    expect(forwarded[0]?.type === "card" ? forwarded[0].extra?.runOutcome : undefined).toBeUndefined();
+
+    // Outgoing trace marks the delegation as non-success (not falsely "replied").
+    const comms = await hub!.botMessages.listConversationComms("owner", sent.conversationId);
+    expect(comms.items.every((item) => item.status !== "replied")).toBe(true);
+
+    // Close Hub and reopen SQLite directly to verify revisited history reads the exact same runtime_limit outcome.
+    await gateway.disconnect();
+    gateways.length = 0;
+    await control?.();
+    control = undefined;
+    await hub!.close();
+    hub = undefined;
+
+    const reopened = await HubStore.open(root);
+    try {
+      const revisited = await readPersistedCard(reopened);
+      const revisitedRun = nativeRun(revisited.card);
+      expect(revisitedRun?.phase).toBe("interrupted");
+      expect(runOutcomeHint(revisited.card, revisitedRun)).toEqual({
+        runId: revisitedRun!.id,
+        revision: revisitedRun!.revision,
+        reason: "runtime_limit",
+        limitMinutes: 1,
+      });
+    } finally {
+      await reopened.db.close();
+    }
+  }, 20_000);
+
+  it("distinguishes inactivity_timeout, cancelled, genuine failed (before/after output), incomplete (no reply / non-done), and active-work completed with attachments & archive re-read", async () => {
+    await setupBot("sender", "codex");
+    const { secret: agySecret, stateDir: agyDir, configPath: agyConfig } = await setupBot("agybot", "antigravity");
+    const { secret: ctlSecret, stateDir: ctlDir } = await setupBot("ctlbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "agybot" });
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "ctlbot" });
+
+    // A. Real AntigravityAcpAdapter with default policy (turnTimeoutMs omitted = null) and 220ms inactivity watchdog.
+    const agyChildren: FakeAcpChild[] = [];
+    const agyAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: agyDir,
+      configPath: agyConfig,
+      brainDir: path.join(agyDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9100 + agyChildren.length, SESSION_A);
+        agyChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      inactivityTimeoutMs: 220,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(agyAdapter);
+    const agyGw = await attachGateway({
+      stateDir: agyDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: agySecret,
+      botId: "agybot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(agyAdapter),
+    });
+    gateways.push(agyGw);
+
+    // 1. Active work under default Antigravity policy continues with verifiable tool results past 600ms (> 2.5x inactivity) and finishes cleanly with an attachment.
+    const task1 = path.join(root, "t1.txt");
+    await writeFile(task1, "Active work finishing cleanly");
+    const sentOk: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/agybot",
+      "source-bot": "sender",
+      "text-file": task1,
+      "request-id": "req_active_ok",
+    });
+    const agyTo = `${sentOk.hostId}/${sentOk.botId}/${sentOk.conversationId}`;
+    await waitFor(() => agyChildren[0]?.server.prompts.length === 1);
+    for (let step = 1; step <= 6; step++) {
+      await sleep(100);
+      agyChildren[0]!.server.sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: `ok_call_${step}`,
+        name: "run_command",
+        kind: "execute",
+        title: `step ${step}`,
+        status: "in_progress",
+      });
+      agyChildren[0]!.server.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: `ok_call_${step}`,
+        status: "completed",
+        rawOutput: { output: `ok-${step}`, exit_code: 0 },
+      });
+    }
+    expect(agyChildren[0]!.server.prompts).toHaveLength(1);
+    const artifactBytes = Buffer.from("verified-report-payload");
+    const artifactId = await hub!.attachments.importForBot("agybot", {
+      conversationId: sentOk.conversationId,
+      name: "summary.txt",
+      mime: "text/plain",
+      size: artifactBytes.length,
+      sha256: createHash("sha256").update(artifactBytes).digest("hex"),
+    }, artifactBytes);
+    await hub!.store.publishBotMessage("agybot", {
+      conversationId: sentOk.conversationId,
+      replyTo: sentOk.messageId,
+      blocks: [{ type: "file", attachmentId: artifactId, name: "summary.txt", mime: "text/plain", size: artifactBytes.length }],
+    });
+    agyChildren[0]!.server.text("Final verified report complete.");
+    agyChildren[0]!.server.respondPrompt("end_turn");
+
+    const okWait: any = await runBotMessagesCommand(root, "wait", {
+      to: agyTo,
+      message: sentOk.messageId,
+      "source-bot": "sender",
+      out: path.join(root, "downloads"),
+      timeout: "5",
+    });
+    expect(okWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "completed",
+    });
+    expect(okWait.files).toHaveLength(1);
+    expect((await readFile(okWait.files[0].path)).equals(artifactBytes)).toBe(true);
+    expect(okWait.files[0].sha256).toBe(createHash("sha256").update(artifactBytes).digest("hex"));
+
+    // 2. Genuinely idle turn after partial progress stops as inactivity_timeout (NOT failed, NOT completed).
+    const task2 = path.join(root, "t2.txt");
+    await writeFile(task2, "Turn that goes silent");
+    const sentIdle: any = await runBotMessagesCommand(root, "send", {
+      to: agyTo,
+      "source-bot": "sender",
+      "text-file": task2,
+      "request-id": "req_inactivity",
+    });
+    await waitFor(() => agyChildren[0]?.server.prompts.length === 2);
+    agyChildren[0]!.server.text("Started step 1, waiting for upstream tool.");
+    const idleWait: any = await runBotMessagesCommand(root, "wait", {
+      to: agyTo,
+      message: sentIdle.messageId,
+      "source-bot": "sender",
+      timeout: "5",
+    });
+    expect(idleWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "inactivity_timeout",
+      limitMinutes: 1,
+    });
+    const idleMsgs = await hub!.store.listMessages("owner", sentIdle.conversationId);
+    const idleCard = idleMsgs.messages.find((m) => m.replyTo === sentIdle.messageId)?.blocks.find((b) => b.type === "card");
+    expect(idleCard && idleCard.type === "card" ? runOutcomeHint(idleCard, nativeRun(idleCard)) : undefined).toMatchObject({
+      reason: "inactivity_timeout",
+      limitMinutes: 1,
+    });
+
+    // Archiving preserves exact-ID re-read semantics for the completed message and reuses downloaded attachment.
+    await hub!.store.updateConversation("owner", sentOk.conversationId, { archived: true });
+    const archivedReRead: any = await runBotMessagesCommand(root, "wait", {
+      to: agyTo,
+      message: sentOk.messageId,
+      "source-bot": "sender",
+      out: path.join(root, "downloads"),
+      timeout: "0",
+    });
+    expect(archivedReRead).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "completed",
+    });
+    expect(archivedReRead.files[0].path).toBe(okWait.files[0].path);
+
+    // B. Controllable Gateway + Core runtime for manual cancel, genuine failure (before/after output), and incomplete cases.
+    let mode: "cancel" | "fail_empty" | "fail_partial" = "cancel";
+    let cancelReady!: () => void;
+    let cancelConversationKey = "";
+    const cancelReadyPromise = new Promise<void>((resolve) => { cancelReady = resolve; });
+    const ctlRuntime = createCoreServiceRuntime();
+    const ctlGw = await attachGateway({
+      stateDir: ctlDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: ctlSecret,
+      botId: "ctlbot",
+      engine: "antigravity",
+      runtime: ctlRuntime,
+      bridge: {
+        handleAuthorizedMessage: async (input) => {
+          if (mode === "cancel") {
+            cancelConversationKey = input.conversationKey ?? buildCoreConversationKey(String(input.chatId));
+            await input.onEngineEvent?.({ type: "assistant_text", text: "Halfway through manual-stop task.", delta: false });
+            await input.onProgress?.("Halfway through manual-stop task.");
+            cancelReady();
+            await new Promise<void>((resolve) => {
+              if (input.abortSignal?.aborted) { resolve(); return; }
+              input.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            throw new Error("Task was stopped by user");
+          }
+          if (mode === "fail_empty") {
+            throw new Error("Upstream API 500 Internal Server Error");
+          }
+          await input.onEngineEvent?.({ type: "assistant_text", text: "Partial work before engine crash.", delta: false });
+          await input.onProgress?.("Partial work before engine crash.");
+          throw new Error("Upstream connection reset by peer");
+        },
+      },
+    });
+    gateways.push(ctlGw);
+
+    // 3. Manual stop -> cancelled (distinct from runtime_limit, inactivity_timeout, failed, completed).
+    const task3 = path.join(root, "t3.txt");
+    await writeFile(task3, "Run cancelable task");
+    const sentCancel: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/ctlbot",
+      "source-bot": "sender",
+      "text-file": task3,
+      "request-id": "req_cancel",
+    });
+    const ctlTo = `${sentCancel.hostId}/${sentCancel.botId}/${sentCancel.conversationId}`;
+    await cancelReadyPromise;
+    await stopCoreConversation(ctlRuntime, cancelConversationKey);
+    const cancelWait: any = await runBotMessagesCommand(root, "wait", {
+      to: ctlTo,
+      message: sentCancel.messageId,
+      "source-bot": "sender",
+      timeout: "5",
+    });
+    expect(cancelWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "cancelled",
+    });
+    expect(cancelWait.text).toContain("Halfway through manual-stop task.");
+
+    // 4. Genuine engine failure before any text -> failed (card phase === "error").
+    mode = "fail_empty";
+    const sentFailEmpty: any = await runBotMessagesCommand(root, "send", {
+      to: ctlTo,
+      "source-bot": "sender",
+      "text-file": task3,
+      "request-id": "req_fail_empty",
+    });
+    const failEmptyWait: any = await runBotMessagesCommand(root, "wait", {
+      to: ctlTo,
+      message: sentFailEmpty.messageId,
+      "source-bot": "sender",
+      timeout: "5",
+    });
+    expect(failEmptyWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "failed",
+    });
+    const ctlMsgs1 = await hub!.store.listMessages("owner", sentFailEmpty.conversationId);
+    const failEmptyCard = ctlMsgs1.messages.find((m) => m.replyTo === sentFailEmpty.messageId)?.blocks.find((b) => b.type === "card");
+    expect(failEmptyCard && failEmptyCard.type === "card" ? nativeRun(failEmptyCard)?.phase : undefined).toBe("error");
+    expect(failEmptyCard && failEmptyCard.type === "card" ? runOutcomeHint(failEmptyCard, nativeRun(failEmptyCard)) : undefined).toBeUndefined();
+
+    // 5. Genuine engine failure after partial output -> failed (card phase === "partial").
+    mode = "fail_partial";
+    const sentFailPartial: any = await runBotMessagesCommand(root, "send", {
+      to: ctlTo,
+      "source-bot": "sender",
+      "text-file": task3,
+      "request-id": "req_fail_partial",
+    });
+    const failPartialWait: any = await runBotMessagesCommand(root, "wait", {
+      to: ctlTo,
+      message: sentFailPartial.messageId,
+      "source-bot": "sender",
+      timeout: "5",
+    });
+    expect(failPartialWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "failed",
+    });
+    expect(failPartialWait.text).toContain("Partial work before engine crash.");
+    const ctlMsgs2 = await hub!.store.listMessages("owner", sentFailPartial.conversationId);
+    const failPartialCard = ctlMsgs2.messages.find((m) => m.replyTo === sentFailPartial.messageId)?.blocks.find((b) => b.type === "card");
+    expect(failPartialCard && failPartialCard.type === "card" ? nativeRun(failPartialCard)?.phase : undefined).toBe("partial");
+
+    // 6. Accepted delivery with NO reply OR non-done disconnected card -> incomplete (NEVER completed).
+    await setupBot("orphanbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "orphanbot" });
+    const sentNoReply: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/orphanbot",
+      "source-bot": "sender",
+      "text-file": task3,
+      "request-id": "req_no_reply",
+    });
+    const orphanTo = `${sentNoReply.hostId}/${sentNoReply.botId}/${sentNoReply.conversationId}`;
+    await hub!.store.acknowledgeDelivery("orphanbot", sentNoReply.messageId);
+    const noReplyWait: any = await runBotMessagesCommand(root, "wait", {
+      to: orphanTo,
+      message: sentNoReply.messageId,
+      "source-bot": "sender",
+      timeout: "0",
+    });
+    expect(noReplyWait).toMatchObject({
+      status: "completed",
+      replyReceived: false,
+      turnOutcome: "incomplete",
+    });
+
+    const sentProgressOnly: any = await runBotMessagesCommand(root, "send", {
+      to: orphanTo,
+      "source-bot": "sender",
+      "text-file": task3,
+      "request-id": "req_progress_only_working",
+    });
+    await hub!.store.publishBotMessage("orphanbot", {
+      conversationId: sentProgressOnly.conversationId,
+      replyTo: sentProgressOnly.messageId,
+      blocks: [{
+        type: "card",
+        summary: "Progress only",
+        elements: [{ type: "markdown", text: "Still checking..." }],
+        extra: {
+          nativeRun: {
+            version: 1,
+            id: "run_progress_1",
+            revision: 2,
+            phase: "working",
+            startedAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            count: 1,
+            completed: 0,
+            failed: 0,
+            truncated: false,
+          },
+        },
+      }],
+    });
+    await hub!.store.acknowledgeDelivery("orphanbot", sentProgressOnly.messageId);
+    const progressOnlyWait: any = await runBotMessagesCommand(root, "wait", {
+      to: orphanTo,
+      message: sentProgressOnly.messageId,
+      "source-bot": "sender",
+      timeout: "0",
+    });
+    expect(progressOnlyWait).toMatchObject({
+      status: "timeout",
+      deliveryStatus: "pending",
+      replyReceived: false,
+      turnOutcome: "pending",
+    });
+  }, 30_000);
+});

@@ -207,7 +207,7 @@ export function recordRunEvent(record: RunRecord, event: EngineStreamEvent, now 
   } else if (event.type === "result") record.phase = "delivering";
 }
 export function summarizeRun(record: RunRecord, status: string): RunSummary {
-  const phase: RunSummary["phase"] = status === "running" ? record.phase : status === "done" ? "done" : status === "interrupted" ? "stopped" : status === "delivering" ? record.phase === "stopping" ? "stopping" : "delivering" : status === "partial" ? "partial" : "error";
+  const phase: RunSummary["phase"] = status === "running" ? record.phase : status === "done" ? "done" : status === "interrupted" ? "stopped" : status === "runtime_limit" || status === "idle_timeout" ? "interrupted" : status === "delivering" ? record.phase === "stopping" ? "stopping" : "delivering" : status === "partial" ? "partial" : "error";
   if (!["running", "delivering"].includes(status) && !record.endedAt) {
     record.endedAt = Date.now(); record.updatedAt = record.endedAt; record.revision++;
     for (const entry of [...record.entries]) if (["running", "waiting"].includes(entry.status)) update(record, { ...entry, revision: record.revision, status: status === "interrupted" ? "stopped" : "unknown", endedAt: record.endedAt }, entry);

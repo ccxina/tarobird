@@ -240,24 +240,31 @@ function isWholeResponseFileBlockText(text: string): boolean {
 type CoreTurnTermination =
   | { kind: "interrupted" }
   | { kind: "idle_timeout"; minutes: number }
+  | { kind: "runtime_limit"; minutes: number }
   | { kind: "error" };
 
 /**
  * Classify why an engine turn ended in error so the run card can show the
  * right terminal marker: user/stop interruption, an idle-timeout auto-stop
- * (the adapter kills a turn that goes silent for N minutes), or a real error.
+ * (the adapter kills a turn that goes silent for N minutes), a configured
+ * elapsed runtime-limit stop, or a real error.
  */
 // Exported for focused testing: this predicate is what feeds the reaction layer's
-// `isFailure` gate. A turn ended by the user (/stop, abort) or by the idle watchdog
-// must classify as interrupted/idle_timeout — NOT "error" — so it is not stamped with
-// the failure reaction.
+// `isFailure` gate. A turn ended by the user (/stop, abort), the idle watchdog,
+// or an elapsed runtime limit must not classify as a crash ("error").
 export function classifyCoreTurnTermination(error: unknown, signal: AbortSignal | undefined): CoreTurnTermination {
   if (error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError) return { kind: "error" };
   if (error instanceof EngineTurnCancelledError) return { kind: "interrupted" };
   const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
-  const idleMatch = text.match(/inactive after (\d+)\s*minute/);
+  const idleMatch = text.match(/inactive after (\d+(?:\.\d+)?)\s*minute/);
   if (idleMatch) {
-    return { kind: "idle_timeout", minutes: Number.parseInt(idleMatch[1] ?? "0", 10) || 0 };
+    return { kind: "idle_timeout", minutes: Math.max(0, Math.round(Number.parseFloat(idleMatch[1] ?? "0")) || 0) };
+  }
+  const runtimeLimitMatch = !/waiting for office_(?:render|convert|recalculate);/i.test(text)
+    ? text.match(/\b(?:turn|swarm) timed out after\s+(\d+(?:\.\d+)?)\s*minute/)
+    : null;
+  if (runtimeLimitMatch) {
+    return { kind: "runtime_limit", minutes: Math.max(0, Math.round(Number.parseFloat(runtimeLimitMatch[1] ?? "0")) || 0) };
   }
   // "stopped by user" / "task was stopped" are our adapters' explicit user-stop
   // messages. A bare "aborted" also appears in engine-INTERNAL AbortErrors (e.g.
@@ -3146,6 +3153,8 @@ async function runNormalizedCoreMessage(
       if (terminal.kind === "interrupted") {
         const text = stopNote ? [runCard?.resolveFinalText("") ?? "", stopNote].filter((part) => part.trim()).join("\n\n") : undefined;
         await runCard?.interrupt(text);
+      } else if (terminal.kind === "runtime_limit") {
+        await runCard?.runtimeLimit(terminal.minutes);
       } else if (terminal.kind === "idle_timeout") {
         await runCard?.idleTimeout(terminal.minutes);
       } else {
@@ -3158,7 +3167,7 @@ async function runNormalizedCoreMessage(
           text: terminal.kind === "interrupted"
             ? (stopNote || hostT(locale, "已停止。"))
             : terminal.kind === "idle_timeout"
-              ? hostT(locale, "{0} 分钟无响应，任务已自动终止。若反复出现，请重启实例。", terminal.minutes)
+              ? hostT(locale, "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。", terminal.minutes)
               : renderCoreUserFacingError(error, "engine", locale),
         }, {
           replyTo: normalized.messageId,
@@ -3169,9 +3178,11 @@ async function runNormalizedCoreMessage(
         type: "turn.completed",
         outcome: terminal.kind === "interrupted"
           ? "interrupted"
-          : terminal.kind === "idle_timeout"
-            ? "idle_timeout"
-            : engineFailureOutcome,
+          : terminal.kind === "runtime_limit"
+            ? "runtime_limit"
+            : terminal.kind === "idle_timeout"
+              ? "idle_timeout"
+              : engineFailureOutcome,
         detail: redactCoreErrorDetail(error),
       });
       return true;
@@ -3237,6 +3248,7 @@ export interface CoreRunCardController {
   setGoalObjective?(objective: string): void;
   discard?(reason: "not_admitted" | "withdrawn"): Promise<void>;
   idleTimeout(minutes: number): Promise<void>;
+  runtimeLimit(minutes: number): Promise<void>;
 }
 
 export async function createCoreRunCardController(input: {
@@ -3850,6 +3862,11 @@ export async function createCoreRunCardController(input: {
     },
     idleTimeout: async (minutes) => {
       state = { ...state, status: "idle_timeout", idleTimeoutMinutes: minutes, footer: null };
+      cancelScheduledUpdate();
+      await enqueuePatch(() => finalize());
+    },
+    runtimeLimit: async (minutes) => {
+      state = { ...state, status: "runtime_limit", runtimeLimitMinutes: minutes, footer: null };
       cancelScheduledUpdate();
       await enqueuePatch(() => finalize());
     },

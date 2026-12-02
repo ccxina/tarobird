@@ -431,7 +431,10 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     private readonly instructionsPath?: string,
     private readonly configPath?: string,
     private readonly workspacePath?: string,
-    private readonly turnTimeoutMs: number = ANTIGRAVITY_PROCESS_TURN_TIMEOUT_MS,
+    // Ordinary Antigravity turns have no default elapsed wall-time cap;
+    // verifiable progress keeps active turns running while the inactivity watchdog
+    // catches stalled work. An explicit positive turnTimeoutMs is still enforced.
+    private readonly turnTimeoutMs: number | null = null,
     private readonly inactivityTimeoutMs: number | null = ANTIGRAVITY_PROCESS_INACTIVITY_TIMEOUT_MS,
     private readonly idleWorkerTtlMs: number = DEFAULT_IDLE_WORKER_TTL_MS,
     idleSweepIntervalMs: number = DEFAULT_IDLE_SWEEP_INTERVAL_MS,
@@ -502,6 +505,16 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
     };
+  }
+
+  private resolveNativePrintTimeout(disableRuntimeTimeout: boolean): string {
+    if (disableRuntimeTimeout || this.turnTimeoutMs === null || this.turnTimeoutMs <= 0) {
+      return ANTIGRAVITY_NATIVE_UNBOUNDED_CEILING;
+    }
+    if (this.turnTimeoutMs === ANTIGRAVITY_PROCESS_TURN_TIMEOUT_MS) {
+      return ANTIGRAVITY_NATIVE_TURN_TIMEOUT;
+    }
+    return `${Math.max(1, Math.ceil(this.turnTimeoutMs / 1000))}s`;
   }
 
   private async loadInstructions(): Promise<string | null> {
@@ -588,9 +601,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       permissionFlags,
       model: runtimeConfig.model ?? null,
       effort: runtimeConfig.effort ?? null,
-      nativeTimeout: input.disableRuntimeTimeout
-        ? ANTIGRAVITY_NATIVE_UNBOUNDED_CEILING
-        : ANTIGRAVITY_NATIVE_TURN_TIMEOUT,
+      nativeTimeout: this.resolveNativePrintTimeout(Boolean(input.disableRuntimeTimeout)),
     });
     const response = await this.runPersistentMessage(
       sessionId,
@@ -625,9 +636,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       // without exposing its prompt, private context or attachments in argv.
       "--input-format", "text",
       "--output-format", "stream-json",
-      "--print-timeout", input.disableRuntimeTimeout
-        ? ANTIGRAVITY_NATIVE_UNBOUNDED_CEILING
-        : ANTIGRAVITY_NATIVE_TURN_TIMEOUT,
+      "--print-timeout", this.resolveNativePrintTimeout(Boolean(input.disableRuntimeTimeout)),
       "--log-file", turnLogFile,
       ...permissionFlags,
       ...(runtimeConfig.model ? ["--model", runtimeConfig.model] : []),
@@ -766,9 +775,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     const args = [
       "--input-format", "stream-json",
       "--output-format", "stream-json",
-      "--print-timeout", timeoutDisabled
-        ? ANTIGRAVITY_NATIVE_UNBOUNDED_CEILING
-        : ANTIGRAVITY_NATIVE_TURN_TIMEOUT,
+      "--print-timeout", this.resolveNativePrintTimeout(timeoutDisabled),
       ...(logDir ? ["--log-file", path.join(logDir, "worker.log")] : []),
       ...permissionFlags,
       ...(runtimeConfig.model ? ["--model", runtimeConfig.model] : []),
@@ -818,7 +825,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
 
     child.stdout.on("data", (chunk) => {
       if (worker.removed) return;
-      this.markWorkerActivity(worker);
+      if (!worker.pendingTurn) worker.lastActivityAt = Date.now();
       try {
         this.processWorkerChunk(worker, decodeStreamChunk(worker.stdoutDecoder, chunk));
       } catch (error) {
@@ -827,7 +834,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     });
     child.stderr.on("data", (chunk) => {
       if (worker.removed) return;
-      this.markWorkerActivity(worker);
+      if (!worker.pendingTurn) worker.lastActivityAt = Date.now();
       const text = decodeStreamChunk(worker.stderrDecoder, chunk);
       if (text) worker.stderrTail = appendHeadTailDiagnostic(worker.stderrTail, text, MAX_STDERR_DIAGNOSTIC_BYTES);
     });
@@ -982,8 +989,9 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       if (step.conversation_id !== undefined) {
         this.setWorkerSessionId(worker, step.conversation_id, "step_update");
       }
+      let madeProgress = false;
       const checkpoint = checkpointEvent(step, worker.currentSessionId, pending.contextCheckpoints ??= new Map());
-      if (checkpoint) { this.emitPersistentEngineEvent(pending, checkpoint); this.armInactivityTimeout(worker, pending); }
+      if (checkpoint) { this.emitPersistentEngineEvent(pending, checkpoint); madeProgress = true; }
       const index = typeof step.step_index === "number" && Number.isInteger(step.step_index)
         ? step.step_index
         : undefined;
@@ -993,8 +1001,10 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       }
       if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
         this.emitPersistentTextDelta(worker, pending, step.text_delta);
+        if (step.text_delta.trim().length > 0) madeProgress = true;
       }
       if (step.step_type === "agent_response" && step.state === "DONE") {
+        if (!pending.finalAgentResponseSeen) madeProgress = true;
         pending.finalAgentResponseSeen = true;
         pending.toolSeenAfterFinalAgentResponse = false;
       }
@@ -1009,11 +1019,15 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         } else if (!pending.completedTools.has(index) && (step.tool_name ?? info.name) === "run_command") {
           pending.activeCommands.add(index);
         }
-        this.emitPersistentToolUse(worker, pending, step, index, info);
+        if (this.emitPersistentToolUse(worker, pending, step, index, info)) madeProgress = true;
         const progress = publicToolProgress(pending.toolProgress, index, info.output);
-        if (progress && step.state !== "DONE" && step.state !== "ERROR" && !pending.completedTools.has(index)) this.emitPersistentEngineEvent(pending, { type: "tool_progress", toolUseId: `${worker.currentSessionId ?? "antigravity"}:${index}`, text: progress, sessionId: worker.currentSessionId });
+        if (progress && step.state !== "DONE" && step.state !== "ERROR" && !pending.completedTools.has(index)) {
+          this.emitPersistentEngineEvent(pending, { type: "tool_progress", toolUseId: `${worker.currentSessionId ?? "antigravity"}:${index}`, text: progress, sessionId: worker.currentSessionId });
+          madeProgress = true;
+        }
         if ((step.state === "DONE" || step.state === "ERROR") && !pending.completedTools.has(index)) {
           pending.completedTools.add(index);
+          madeProgress = true;
           const toolName = typeof step.tool_name === "string"
             ? step.tool_name
             : typeof info.name === "string" ? info.name : "Antigravity tool";
@@ -1028,8 +1042,8 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
             ...(worker.currentSessionId ? { sessionId: worker.currentSessionId } : {}),
           });
         }
-        this.armInactivityTimeout(worker, pending);
       }
+      if (madeProgress) this.markWorkerActivity(worker);
       return;
     }
 
@@ -1125,10 +1139,10 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     step: AntigravityStepUpdate,
     index: number,
     info: AntigravityToolInfo,
-  ): void {
-    if (pending.completedTools.has(index)) return;
+  ): boolean {
+    if (pending.completedTools.has(index)) return false;
     const signature = JSON.stringify([step.tool_name, info.name, info.parameters]);
-    if (pending.emittedTools.get(index) === signature || pending.emittedTools.has(index) && info.parameters === undefined) return;
+    if (pending.emittedTools.get(index) === signature || pending.emittedTools.has(index) && info.parameters === undefined) return false;
     pending.emittedTools.set(index, signature);
     const toolName = typeof step.tool_name === "string"
       ? step.tool_name
@@ -1140,6 +1154,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       toolUseId: `${worker.currentSessionId ?? "antigravity"}:${index}`,
       ...(worker.currentSessionId ? { sessionId: worker.currentSessionId } : {}),
     });
+    return true;
   }
 
   private emitPersistentEngineEvent(pending: AntigravityPendingTurn, event: EngineStreamEvent): void {
@@ -1172,6 +1187,8 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     worker: AntigravityWorker,
     pending: AntigravityPendingTurn,
   ): void {
+    if (pending.totalTimeout) { clearTimeout(pending.totalTimeout); pending.totalTimeout = undefined; }
+    if (pending.inactivityTimeout) { clearTimeout(pending.inactivityTimeout); pending.inactivityTimeout = undefined; }
     if (pending.resultGraceTimeout) clearTimeout(pending.resultGraceTimeout);
     pending.resultGraceTimeout = setTimeout(() => {
       this.resolvePersistentTurn(worker, pending);
@@ -1201,11 +1218,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
 
   private armTurnTimeouts(worker: AntigravityWorker, pending: AntigravityPendingTurn): void {
     if (pending.timeoutDisabled) return;
-    if (this.turnTimeoutMs > 0) {
+    if (this.turnTimeoutMs !== null && this.turnTimeoutMs > 0) {
       pending.totalTimeout = setTimeout(() => {
         if (worker.pendingTurn !== pending) return;
         this.failAndStopWorker(worker, new Error(
-          `Antigravity process turn timed out after ${Math.max(1, Math.round(this.turnTimeoutMs / 60_000))} minutes`,
+          `Antigravity process turn timed out after ${Math.max(1, Math.round(this.turnTimeoutMs! / 60_000))} minutes`,
         ));
       }, this.turnTimeoutMs);
       pending.totalTimeout.unref?.();
@@ -1270,8 +1287,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
 
   private failAndStopWorker(worker: AntigravityWorker, error: Error, killOptions?: { graceMs: number }): void {
     const pending = worker.pendingTurn;
+    const isTimeoutError = /\b(?:turn|swarm) (?:timed out|became inactive) after\s+\d+/i.test(error.message);
     if (pending && (pending.toolStepSeen || pending.streamedText.trim()) && !(error instanceof EngineIncompleteResponseError)
-      && error.message !== "Task was stopped by user") error = new EngineIncompleteResponseError(error.message, "interrupted");
+      && error.message !== "Task was stopped by user" && !isTimeoutError) {
+      error = new EngineIncompleteResponseError(error.message, "interrupted");
+    }
     if (worker.removed) return;
     const stderr = worker.stderrTail.trim();
     const diagnosed = stderr && !error.message.includes(stderr) && !(error instanceof AntigravityCommandStreamInterruptedError)
@@ -1425,8 +1445,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       };
       const rejectAndKill = (error: Error, killOptions?: { graceMs: number }) => {
         if (settled) return;
+        const isTimeoutError = /\b(?:turn|swarm) (?:timed out|became inactive) after\s+\d+/i.test(error.message);
         if ((toolStepSeen || streamedText.trim()) && !(error instanceof EngineIncompleteResponseError)
-          && error.message !== "Task was stopped by user") error = new EngineIncompleteResponseError(error.message, "interrupted");
+          && error.message !== "Task was stopped by user" && !isTimeoutError) {
+          error = new EngineIncompleteResponseError(error.message, "interrupted");
+        }
         settled = true;
         clearTimers();
         clearAbortListener();
@@ -1461,6 +1484,8 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         });
       };
       const scheduleResultCloseGrace = () => {
+        if (totalTimeout) { clearTimeout(totalTimeout); totalTimeout = undefined; }
+        if (inactivityTimeout) { clearTimeout(inactivityTimeout); inactivityTimeout = undefined; }
         if (resultCloseGraceTimeout) clearTimeout(resultCloseGraceTimeout);
         resultCloseGraceTimeout = setTimeout(() => {
           if (settled || !resultSeen || !sessionId) return;
@@ -1505,10 +1530,10 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         }
         emitEngineEvent({ type: "assistant_text", text, delta: true, ...(sessionId ? { sessionId } : {}) });
       };
-      const emitToolUse = (step: AntigravityStepUpdate, index: number, info: AntigravityToolInfo) => {
-        if (completedTools.has(index)) return;
+      const emitToolUse = (step: AntigravityStepUpdate, index: number, info: AntigravityToolInfo): boolean => {
+        if (completedTools.has(index)) return false;
         const signature = JSON.stringify([step.tool_name, info.name, info.parameters]);
-        if (emittedTools.get(index) === signature || emittedTools.has(index) && info.parameters === undefined) return;
+        if (emittedTools.get(index) === signature || emittedTools.has(index) && info.parameters === undefined) return false;
         emittedTools.set(index, signature);
         const toolName = typeof step.tool_name === "string"
           ? step.tool_name
@@ -1520,6 +1545,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           toolUseId: `${sessionId ?? "antigravity"}:${index}`,
           ...(sessionId ? { sessionId } : {}),
         });
+        return true;
       };
       const contextCheckpoints = new Map<number, string>();
       const processEvent = (parsed: AntigravityStreamEvent) => {
@@ -1537,8 +1563,9 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           if (step.conversation_id !== undefined) {
             setSessionId(step.conversation_id, "step_update");
           }
+          let madeProgress = false;
           const checkpoint = checkpointEvent(step, sessionId ?? undefined, contextCheckpoints);
-          if (checkpoint) { emitEngineEvent(checkpoint); resetInactivityTimeout(); }
+          if (checkpoint) { emitEngineEvent(checkpoint); madeProgress = true; }
           const index = typeof step.step_index === "number" && Number.isInteger(step.step_index)
             ? step.step_index
             : undefined;
@@ -1548,8 +1575,10 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           }
           if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
             emitTextDelta(step.text_delta);
+            if (step.text_delta.trim().length > 0) madeProgress = true;
           }
           if (step.step_type === "agent_response" && step.state === "DONE") {
+            if (!finalAgentResponseSeen) madeProgress = true;
             finalAgentResponseSeen = true;
             toolSeenAfterFinalAgentResponse = false;
           }
@@ -1559,11 +1588,15 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           }
           if (step.step_type === "tool" && index !== undefined) {
             const info = (asRecord(step.tool_info) ?? {}) as AntigravityToolInfo;
-            emitToolUse(step, index, info);
+            if (emitToolUse(step, index, info)) madeProgress = true;
             const progress = publicToolProgress(toolProgress, index, info.output);
-            if (progress && step.state !== "DONE" && step.state !== "ERROR" && !completedTools.has(index)) emitEngineEvent({ type: "tool_progress", toolUseId: `${sessionId ?? "antigravity"}:${index}`, text: progress, sessionId });
+            if (progress && step.state !== "DONE" && step.state !== "ERROR" && !completedTools.has(index)) {
+              emitEngineEvent({ type: "tool_progress", toolUseId: `${sessionId ?? "antigravity"}:${index}`, text: progress, sessionId });
+              madeProgress = true;
+            }
             if ((step.state === "DONE" || step.state === "ERROR") && !completedTools.has(index)) {
               completedTools.add(index);
+              madeProgress = true;
               const toolName = typeof step.tool_name === "string"
                 ? step.tool_name
                 : typeof info.name === "string" ? info.name : "Antigravity tool";
@@ -1578,8 +1611,8 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
                 ...(sessionId ? { sessionId } : {}),
               });
             }
-            resetInactivityTimeout();
           }
+          if (madeProgress) resetInactivityTimeout();
           return;
         }
         if (parsed.event === "result") {
@@ -1644,7 +1677,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         }
       };
 
-      if (timeoutMs !== null) {
+      if (timeoutMs !== null && timeoutMs > 0) {
         totalTimeout = setTimeout(() => {
           rejectAndKill(new Error(
             `Antigravity process turn timed out after ${Math.max(1, Math.round(timeoutMs / 60_000))} minutes`,
@@ -1703,7 +1736,6 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
 
       child.stdout?.on("data", (chunk) => {
         if (settled) return;
-        resetInactivityTimeout();
         try {
           processDecodedChunk(decodeStreamChunk(stdoutDecoder, chunk));
         } catch (error) {
@@ -1712,7 +1744,6 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       });
       child.stderr?.on("data", (chunk) => {
         if (settled) return;
-        resetInactivityTimeout();
         const text = decodeStreamChunk(stderrDecoder, chunk);
         if (text) stderrTail = appendHeadTailDiagnostic(stderrTail, text, MAX_STDERR_DIAGNOSTIC_BYTES);
       });

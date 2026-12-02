@@ -212,12 +212,12 @@ export function renderCoreUserFacingError(
   if (category === "engine-timeout") {
     if (timeoutMinutes) {
       return isInactivityTimeout
-        ? hostT(locale, "⏱️ 本轮连续 {0} 分钟没有引擎输出，已被空闲看门狗停止；这不是崩溃。请拆分任务，或在确实需要长时间静默运行前发送 `/timeout off`。", timeoutMinutes)
-        : hostT(locale, "⏱️ 本轮达到 {0} 分钟运行上限，已自动停止；这不是崩溃。请拆分任务，或在重跑真正的长任务前发送 `/timeout off`。", timeoutMinutes);
+        ? hostT(locale, "⏱️ 本轮连续 {0} 分钟没有可验证的引擎进展，已被空闲看门狗停止（非崩溃）。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。", timeoutMinutes)
+        : hostT(locale, "⏱️ 本轮达到 {0} 分钟运行上限，已自动停止（非崩溃）。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作（如当前引擎设置了硬上限且确需放开，可了解 `/timeout off`）。", timeoutMinutes);
     }
     return isInactivityTimeout
-      ? hostT(locale, "⏱️ 本轮连续配置的时限没有引擎输出，已被空闲看门狗停止；这不是崩溃。请拆分任务，或在确实需要长时间静默运行前发送 `/timeout off`。")
-      : hostT(locale, "⏱️ 本轮达到配置的时限运行上限，已自动停止；这不是崩溃。请拆分任务，或在重跑真正的长任务前发送 `/timeout off`。");
+      ? hostT(locale, "⏱️ 本轮连续配置的时限没有可验证的引擎进展，已被空闲看门狗停止（非崩溃）。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。")
+      : hostT(locale, "⏱️ 本轮达到配置的时限运行上限，已自动停止（非崩溃）。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作（如当前引擎设置了硬上限且确需放开，可了解 `/timeout off`）。");
   }
 
   switch (phase) {

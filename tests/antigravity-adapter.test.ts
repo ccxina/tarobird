@@ -241,7 +241,7 @@ describe("ProcessAntigravityAdapter", () => {
     expect(calls[0]?.args).toEqual(expect.arrayContaining([
       "--input-format", "stream-json",
       "--output-format", "stream-json",
-      "--print-timeout", "6h",
+      "--print-timeout", "168h",
       "--add-dir", "/tmp/workspace",
     ]));
 

@@ -7360,5 +7360,18 @@
   "保存或放弃下方的修改后，可以一键开通。": "Save or discard the changes below to turn this on.",
   "显示现在是谁在陪你聊天、它连在哪台电脑上，以及网络顺不顺畅、上下文还剩多少。": "Shows which Bot is helping you, which computer it runs on, how fast the connection is, and how much of the context window is left.",
   "上下文已用 {0}%，还剩 {1}%": "Context {0}% used, {1}% left",
-  "上下文窗口": "Context window"
+  "上下文窗口": "Context window",
+  "已达运行时限": "Stopped at runtime limit",
+  "无响应已自动停止": "Stopped due to inactivity",
+  "停止前的最后进展（非最终结果）": "Last progress update before stopping (not a final result)",
+  "本轮达到 {0} 分钟运行时限已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Stopped at the {0}-minute runtime limit (not a crash). The update above is only the last progress before stopping, not a final result, and any next step mentioned is not still running. The conversation and completed work are preserved; review completed steps and send a follow-up in this conversation to continue remaining work without blindly rerunning completed actions.",
+  "本轮达到 {0} 分钟运行时限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。": "Stopped at the {0}-minute runtime limit (not a crash). The conversation is preserved; send a follow-up in this conversation to continue remaining work.",
+  "本轮达到配置的运行时限已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Stopped at the configured runtime limit (not a crash). The update above is only the last progress before stopping, not a final result, and any next step mentioned is not still running. The conversation and completed work are preserved; review completed steps and send a follow-up in this conversation to continue remaining work without blindly rerunning completed actions.",
+  "本轮达到配置的运行时限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。": "Stopped at the configured runtime limit (not a crash). The conversation is preserved; send a follow-up in this conversation to continue remaining work.",
+  "本轮连续 {0} 分钟没有可验证的引擎进展，已由空闲看门狗自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Auto-stopped by the inactivity watchdog after {0} minutes with no verifiable engine progress (not a crash). The update above is only the last progress before stopping, not a final result. The conversation and completed work are preserved; review completed steps and send a follow-up in this conversation to continue remaining work without blindly rerunning completed actions.",
+  "本轮连续 {0} 分钟没有可验证的引擎进展，已由空闲看门狗自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。": "Auto-stopped by the inactivity watchdog after {0} minutes with no verifiable engine progress (not a crash). The conversation is preserved; send a follow-up in this conversation to continue remaining work.",
+  "本轮连续超过空闲时限没有可验证的引擎进展，已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Auto-stopped after exceeding the inactivity interval with no verifiable engine progress (not a crash). The update above is only the last progress before stopping, not a final result. The conversation and completed work are preserved; review completed steps and send a follow-up in this conversation to continue remaining work without blindly rerunning completed actions.",
+  "本轮连续超过空闲时限没有可验证的引擎进展，已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。": "Auto-stopped after exceeding the inactivity interval with no verifiable engine progress (not a crash). The conversation is preserved; send a follow-up in this conversation to continue remaining work.",
+  "本轮已由你手动停止。上方仅是停止前的最后进展，并非最终结果；原会话和已完成工作已保留，可在本对话继续发送消息处理剩余工作。": "Stopped at your request. The update above is only the last progress before stopping, not a final result; the conversation and completed work are preserved, and you can send a follow-up here to continue remaining work.",
+  "本轮已由你手动停止。原会话已保留。": "Stopped at your request. The conversation is preserved."
 }
