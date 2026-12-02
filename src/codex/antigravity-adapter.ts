@@ -17,7 +17,7 @@ import type {
   EngineQuotaReadResult,
   EngineStreamEvent,
 } from "./adapter.js";
-import { AntigravityCommandStreamInterruptedError, EngineIncompleteResponseError } from "./adapter.js";
+import { AntigravityCommandStreamInterruptedError, EngineIncompleteResponseError, withFailedTurnUsage } from "./adapter.js";
 import { AdapterQuotaCache } from "./adapter-account-quota.js";
 import { cancelOwnedAntigravityQuotaReads, readOwnedAntigravityQuota } from "./antigravity-account-quota.js";
 import type { AntigravityLocalProbeDeps } from "./antigravity-local-server.js";
@@ -1154,12 +1154,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
   private resolvePersistentTurn(worker: AntigravityWorker, pending: AntigravityPendingTurn): void {
     if (worker.pendingTurn !== pending) return;
     this.clearPendingTurn(worker, pending);
-    const text = pending.resultText.trim();
+    const text = pending.resultText.trim(), usage = sumStepUsage(pending.stepUsage.values());
     if (!text) {
-      pending.reject(new Error("Antigravity completed without returning a response"));
+      pending.reject(withFailedTurnUsage(new Error("Antigravity completed without returning a response"), usage));
       return;
     }
-    const usage = sumStepUsage(pending.stepUsage.values());
     pending.resolve({
       text,
       sessionId: worker.currentSessionId,
@@ -1183,7 +1182,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     const pending = worker.pendingTurn;
     if (!pending) return;
     this.clearPendingTurn(worker, pending);
-    pending.reject(error);
+    pending.reject(withFailedTurnUsage(error, sumStepUsage(pending.stepUsage.values())));
   }
 
   private clearPendingTurn(worker: AntigravityWorker, pending: AntigravityPendingTurn): void {
@@ -1392,6 +1391,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       const stdoutDecoder = new StringDecoder("utf8");
       const stderrDecoder = new StringDecoder("utf8");
       const stepUsage = new Map<number, AdapterUsage>();
+      const rejectWithUsage = (error: Error) => reject(withFailedTurnUsage(error, sumStepUsage(stepUsage.values())));
       const emittedTools = new Map<number, string>();
       const toolProgress = new Map<number, string>();
       const completedTools = new Set<number>();
@@ -1431,7 +1431,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         clearTimers();
         clearAbortListener();
         killProcessTree(child.pid, killOptions);
-        reject(error);
+        rejectWithUsage(error);
       };
       oneShotStop = (error) => {
         try {
@@ -1449,7 +1449,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         clearAbortListener();
         const text = resultText.trim();
         if (!text) {
-          reject(new Error("Antigravity completed without returning a response"));
+          rejectWithUsage(new Error("Antigravity completed without returning a response"));
           return;
         }
         const usage = sumStepUsage(stepUsage.values());
@@ -1658,7 +1658,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
         settled = true;
         clearTimers();
         clearAbortListener();
-        reject(error);
+        rejectWithUsage(error);
       });
       child.once("close", (code, signal) => {
         if (settled) return;
@@ -1678,7 +1678,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           clearTimers();
           clearAbortListener();
           const message = formatAntigravityExit(stderrTail, code, signal);
-          reject(!resultSeen && (toolStepSeen || streamedText.trim())
+          rejectWithUsage(!resultSeen && (toolStepSeen || streamedText.trim())
             ? new EngineIncompleteResponseError(message, "interrupted") : new Error(message));
           return;
         }
@@ -1687,7 +1687,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           clearTimers();
           clearAbortListener();
           const message = "Antigravity exited successfully without a result event";
-          reject(toolStepSeen || streamedText.trim()
+          rejectWithUsage(toolStepSeen || streamedText.trim()
             ? new EngineIncompleteResponseError(message, "interrupted") : new Error(message));
           return;
         }
@@ -1695,7 +1695,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
           settled = true;
           clearTimers();
           clearAbortListener();
-          reject(new Error("Antigravity exited successfully without a conversation_id"));
+          rejectWithUsage(new Error("Antigravity exited successfully without a conversation_id"));
           return;
         }
         resolveSuccessfulResult();
