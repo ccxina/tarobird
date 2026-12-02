@@ -1,3 +1,4 @@
+import { failedTurnUsage } from "../src/codex/adapter.js";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -499,6 +500,19 @@ describe("AntigravityAcpAdapter core", () => {
     expect(harness.spawnCalls).toHaveLength(0);
     expect(onApprovalRequest).not.toHaveBeenCalled();
     expect(await readFile(configPath, "utf8")).toBe(before);
+  });
+
+  it.each([true, false])("keeps confirmed ACP usage on an unsuccessful prompt (metered=%s)", async metered => {
+    const expected = metered ? { inputTokens: 50, outputTokens: 9, cachedTokens: 12 } : undefined;
+    const result = { stopReason: "max_turn_requests", ...(metered ? { usage: {
+      inputTokens: 50, outputTokens: 9, cachedReadTokens: 12, totalTokens: 59,
+    } } : {}) };
+    const harness = createHarness(), adapter = track(await adapterFor(harness));
+    const turn = adapter.sendUserMessage("tarobot-1", { text: "Sample", files: [] });
+    const error = turn.catch(cause => cause);
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    harness.children[0]!.server.respondPrompt(result);
+    expect(failedTurnUsage(await error)).toEqual(expected);
   });
 
   it("bridges session/request_permission to the turn's approval handler with allow_once and reject_once only", async () => {

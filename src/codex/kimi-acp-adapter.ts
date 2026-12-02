@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { EngineTurnCancelledError } from "./adapter.js";
+import { EngineTurnCancelledError, withFailedTurnUsage } from "./adapter.js";
 import { KimiContinuationPlanReader, parseKimiWireRecord } from "./kimi-plan-wire.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
 import { KimiHistoryError, KimiHistoryReplay, kimiHistoryRejection } from "./kimi-history.js";
@@ -3632,6 +3632,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       input.abortSignal.addEventListener("abort", onAbort, { once: true });
     }
 
+    let usage: AdapterUsage | undefined;
     try {
       // Register the pending turn before delivering the session event. Lark may
       // perform network I/O in this callback; racing both failure channels
@@ -3648,6 +3649,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         }),
         pending.failurePromise,
       ]);
+      usage = usageFromPromptResult(result);
       pending.promptReturned = true;
       // ACP can deliver a confirmed plan immediately before any terminal
       // response. Drain accepted updates before retiring this turn.
@@ -3687,10 +3689,10 @@ export class KimiAcpAdapter implements CodexAdapter {
         pending.failurePromise,
         pending.interruptionPromise,
       ]);
-      return { text, usage: usageFromPromptResult(result) };
+      return { text, usage };
     } catch (error) {
       const effectiveError = pending.stopError ?? (error instanceof Error ? error : new Error(String(error)));
-      throw this.withDiagnostics(worker, effectiveError);
+      throw withFailedTurnUsage(this.withDiagnostics(worker, effectiveError), usage);
     } finally {
       this.finishPendingTurn(worker, pending);
     }

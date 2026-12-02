@@ -1,3 +1,4 @@
+import { failedTurnUsage } from "../src/codex/adapter.js";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { nativeRunProbe } from "./helpers/native-run.js";
 import { runEntryTitle, runDiff, runPlan } from "../client/src/run-presentation.js";
@@ -1077,6 +1078,21 @@ describe("KimiAcpAdapter", () => {
       server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } });
       server.respondPrompt(); await turn;
       expect(summarizeRun(probe.record, "done")).toMatchObject({ count: 4, completed: 3, failed: 1 });
+    } finally { await adapter.destroy(); }
+  });
+
+  it.each([true, false])("keeps confirmed ACP usage on an unsuccessful prompt (metered=%s)", async metered => {
+    const expected = metered ? { inputTokens: 50, outputTokens: 9, cachedTokens: 12 } : undefined;
+    const result = { stopReason: "max_turn_requests", ...(metered ? { usage: {
+      inputTokens: 50, outputTokens: 9, cachedReadTokens: 12, totalTokens: 59,
+    } } : {}) };
+    const harness = createHarness(), adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      const turn = adapter.sendUserMessage("telegram-54", { text: "Sample", files: [] });
+      const error = turn.catch(cause => cause);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      harness.children[0]!.server.respondPrompt(result);
+      expect(failedTurnUsage(await error)).toEqual(expected);
     } finally { await adapter.destroy(); }
   });
 
