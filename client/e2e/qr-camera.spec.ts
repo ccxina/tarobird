@@ -239,3 +239,123 @@ test("live camera surfaces slow-scan recovery guidance without blocking image im
     await expect(page.locator("output")).toHaveText(JSON.stringify(payload));
   } finally { await server.close(); }
 });
+
+test("stale camera start resolving after mode switch never kills the newer camera stream (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  try {
+    let releaseFirstImport!: () => void;
+    let importRequests = 0;
+    await page.route("**/src/qr-camera*", async route => {
+      importRequests++;
+      if (importRequests === 1) {
+        await new Promise<void>(resolve => { releaseFirstImport = resolve; });
+      }
+      await route.continue();
+    });
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    await page.evaluate(() => {
+      const streams: MediaStream[] = [];
+      Object.assign(window, { cameraRaceStreams: streams });
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => {
+        const canvas = document.createElement("canvas"); canvas.width = 640; canvas.height = 480;
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = "#333"; ctx.fillRect(0, 0, 640, 480);
+        const stream = canvas.captureStream(10);
+        streams.push(stream);
+        return stream;
+      };
+    });
+
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect.poll(() => importRequests).toBe(1);
+    // Switch to paste while qr-camera.js import is still pending, then switch back and start a fresh camera.
+    await page.getByRole("button", { name: "粘贴配对信息", exact: true }).click();
+    await page.getByRole("button", { name: "返回扫码", exact: true }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { cameraRaceStreams: MediaStream[] }).cameraRaceStreams.length)).toBe(2);
+
+    // Release the delayed first module request: the stale operation must NOT stop stream #2.
+    releaseFirstImport();
+    await expect(page.getByRole("button", { name: "正在扫描…", exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(page.locator("video")).toBeVisible();
+    const states = await page.evaluate(() => (window as unknown as { cameraRaceStreams: MediaStream[] }).cameraRaceStreams.map(s => s.getVideoTracks()[0]!.readyState));
+    expect(states).toEqual(["ended", "live"]);
+
+    await page.getByRole("button", { name: "关闭", exact: true }).click();
+    const afterClose = await page.evaluate(() => (window as unknown as { cameraRaceStreams: MediaStream[] }).cameraRaceStreams.map(s => s.getVideoTracks()[0]!.readyState));
+    expect(afterClose).toEqual(["ended", "ended"]);
+  } finally { await server.close(); }
+});
+
+test("rejected video.play() stops the stream and restores retry instead of hanging on starting (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  try {
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    await page.evaluate(() => {
+      const canvas = document.createElement("canvas"); canvas.width = 640; canvas.height = 480;
+      canvas.getContext("2d")!.fillRect(0, 0, 640, 480);
+      const stream = canvas.captureStream(10);
+      Object.assign(window, { playRejectStream: stream });
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => stream;
+      HTMLMediaElement.prototype.play = async () => { throw new DOMException("playback failed", "NotAllowedError"); };
+    });
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("alert")).toBeVisible({ timeout: 4000 });
+    await expect(page.getByRole("button", { name: "打开摄像头", exact: true })).toBeEnabled();
+    expect(await page.evaluate(() => (window as unknown as { playRejectStream: MediaStream }).playRejectStream.getTracks().every(t => t.readyState === "ended"))).toBe(true);
+  } finally { await server.close(); }
+});
+
+test("unrelated QR codes in the same frame do not block a valid pairing QR from native or software decoding (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  const payload: PairingPayload = { v: 1, kind: "approve", hubPublicKey: "A".repeat(48), code: "24681357" };
+  const validLink = pairingLink(payload);
+  try {
+    // Case A: native BarcodeDetector returns [unrelated URL, valid pairing link] in the same frame.
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    const qrUrl = await QRCode.toDataURL(validLink, { scale: 6, margin: 4 });
+    await page.evaluate(async ({ qrUrl, validLink }) => {
+      const canvas = document.createElement("canvas"); canvas.width = 1280; canvas.height = 720;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 1280, 720);
+      const img = new Image(); img.src = qrUrl; await img.decode();
+      ctx.drawImage(img, 420, 140, 440, 440);
+      const stream = canvas.captureStream(12);
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => stream;
+      class MultiBarcodeDetector {
+        static async getSupportedFormats() { return ["qr_code"]; }
+        async detect() { return [{ rawValue: "https://unrelated.example.test/" }, { rawValue: validLink }]; }
+      }
+      Object.defineProperty(window, "BarcodeDetector", { configurable: true, value: MultiBarcodeDetector });
+    }, { qrUrl, validLink });
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 5000 });
+    expect(JSON.parse(await page.locator("output").innerText())).toEqual(payload);
+
+    // Case B: native BarcodeDetector only sees the unrelated corner URL -> software center-ROI fallback still reads the valid pairing QR!
+    await page.evaluate(async ({ qrUrl }) => {
+      const canvas = document.createElement("canvas"); canvas.width = 1280; canvas.height = 720;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 1280, 720);
+      const img = new Image(); img.src = qrUrl; await img.decode();
+      ctx.drawImage(img, 420, 140, 440, 440);
+      const stream = canvas.captureStream(12);
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => stream;
+      class UnrelatedOnlyBarcodeDetector {
+        static async getSupportedFormats() { return ["qr_code"]; }
+        async detect() { return [{ rawValue: "https://unrelated.example.test/" }]; }
+      }
+      Object.defineProperty(window, "BarcodeDetector", { configurable: true, value: UnrelatedOnlyBarcodeDetector });
+    }, { qrUrl });
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 5000 });
+    expect(JSON.parse(await page.locator("output").innerText())).toEqual(payload);
+  } finally { await server.close(); }
+});

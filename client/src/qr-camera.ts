@@ -16,7 +16,7 @@ export async function preferContinuousFocus(stream: MediaStream): Promise<void> 
   } catch { /* Unsupported focus controls are common on mobile WebViews. */ }
 }
 
-export type NativeQrDetector = { detect: (source: CanvasImageSource) => Promise<string | undefined> };
+export type NativeQrDetector = { detect: (source: CanvasImageSource) => Promise<string[]> };
 
 type BarcodeDetectorLike = {
   detect(source: CanvasImageSource): Promise<Array<{ rawValue?: string }>>;
@@ -52,7 +52,7 @@ export async function createNativeQrDetector(): Promise<NativeQrDetector | undef
     let disabled = false;
     return {
       detect: async (source) => {
-        if (disabled) return undefined;
+        if (disabled) return [];
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const outcome = await Promise.race([
@@ -61,13 +61,21 @@ export async function createNativeQrDetector(): Promise<NativeQrDetector | undef
           ]);
           if (outcome.timedOut) {
             disabled = true;
-            return undefined;
+            return [];
           }
-          const match = outcome.barcodes.find(item => typeof item?.rawValue === "string" && item.rawValue.length > 0);
-          return match?.rawValue;
+          const values: string[] = [];
+          const seen = new Set<string>();
+          for (const item of outcome.barcodes) {
+            const raw = item?.rawValue;
+            if (typeof raw === "string" && raw.length > 0 && !seen.has(raw)) {
+              seen.add(raw);
+              values.push(raw);
+            }
+          }
+          return values;
         } catch {
           disabled = true;
-          return undefined;
+          return [];
         } finally {
           if (timer !== undefined) clearTimeout(timer);
         }
@@ -228,35 +236,60 @@ export class QrCameraReader extends BrowserQRCodeReader {
   }
 }
 
+const CAMERA_START_TIMEOUT_MS = 4000;
+
 /** Single serial camera scan loop: captures one frame at a time into a reused
- * canvas, tries native BarcodeDetector when available, and falls back to
- * QrCameraReader without overlapping timers or leaking canvases. */
+ * canvas, validates every native BarcodeDetector candidate before falling back
+ * to QrCameraReader, and fails cleanly if playback rejects or stalls. */
 export async function startPairingCameraScan(
   camera: MediaStream,
   video: HTMLVideoElement,
   callbacks: {
     active: () => boolean;
-    onText: (text: string) => void;
+    /** Return `true` when the decoded text is accepted for this pairing flow, or
+     * throw an error if it is an invalid/mismatched QR code. */
+    onText: (text: string) => boolean;
+    onRejected?: (error: unknown) => void;
     onError: (error: unknown) => void;
   },
 ): Promise<{ stop: () => void }> {
   const reader = new QrCameraReader();
   const capture = document.createElement("canvas");
   let stopped = false;
+  let sawReadyFrame = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let startTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearStartTimer = () => {
+    if (startTimer !== undefined) { clearTimeout(startTimer); startTimer = undefined; }
+  };
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    clearStartTimer();
     if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
     reader.dispose();
     capture.width = capture.height = 1;
   };
   try {
     video.srcObject = camera;
-    const playPromise = video.play().catch(() => undefined);
+    const playOutcome = Promise.resolve(video.play()).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
     const nativeDetector = await createNativeQrDetector();
-    await playPromise;
+    const played = await playOutcome;
     if (stopped || !callbacks.active()) { stop(); return { stop }; }
+    if (!played.ok) {
+      stop();
+      throw played.error;
+    }
+
+    startTimer = setTimeout(() => {
+      startTimer = undefined;
+      if (stopped || sawReadyFrame || !callbacks.active()) return;
+      stop();
+      callbacks.onError(new Error("camera_start_timeout"));
+    }, CAMERA_START_TIMEOUT_MS);
 
     const attempt = async () => {
       timer = undefined;
@@ -265,6 +298,10 @@ export async function startPairingCameraScan(
         const videoWidth = video.videoWidth;
         const videoHeight = video.videoHeight;
         if (video.readyState >= 2 && videoWidth > 0 && videoHeight > 0) {
+          if (!sawReadyFrame) {
+            sawReadyFrame = true;
+            clearStartTimer();
+          }
           const captureScale = Math.min(1, 1920 / Math.max(videoWidth, videoHeight), Math.sqrt(2_100_000 / (videoWidth * videoHeight)));
           const width = Math.max(1, Math.round(videoWidth * captureScale));
           const height = Math.max(1, Math.round(videoHeight * captureScale));
@@ -275,19 +312,48 @@ export async function startPairingCameraScan(
           const context = capture.getContext("2d", { willReadFrequently: true });
           if (!context) throw new Error("camera_canvas_unavailable");
           context.drawImage(video, 0, 0, width, height);
-          let decodedText: string | undefined;
+
+          let firstRejection: unknown;
+          const tried = new Set<string>();
+          const tryAccept = (candidate: string): boolean => {
+            if (tried.has(candidate)) return false;
+            tried.add(candidate);
+            try {
+              return callbacks.onText(candidate);
+            } catch (error) {
+              if (firstRejection === undefined) firstRejection = error;
+              return false;
+            }
+          };
+
+          let accepted = false;
           if (nativeDetector) {
-            try { decodedText = await nativeDetector.detect(capture); }
-            catch { decodedText = undefined; }
+            let nativeTexts: string[] = [];
+            try { nativeTexts = await nativeDetector.detect(capture); }
+            catch { nativeTexts = []; }
             if (stopped || !callbacks.active()) { stop(); return; }
+            for (const candidate of nativeTexts) {
+              if (tryAccept(candidate)) {
+                accepted = true;
+                break;
+              }
+              if (stopped || !callbacks.active()) { stop(); return; }
+            }
           }
-          if (!decodedText) {
-            try { decodedText = reader.decodeFromCanvas(capture).getText(); }
+          if (!accepted) {
+            let softwareText: string | undefined;
+            try { softwareText = reader.decodeFromCanvas(capture).getText(); }
             catch (error) { if (!qrFrameMiss(error)) throw error; }
+            if (softwareText && !stopped && callbacks.active()) {
+              accepted = tryAccept(softwareText);
+            }
           }
-          if (decodedText && !stopped && callbacks.active()) {
-            callbacks.onText(decodedText);
-            if (stopped || !callbacks.active()) { stop(); return; }
+          if (accepted || stopped || !callbacks.active()) {
+            if (stopped || !callbacks.active()) stop();
+            return;
+          }
+          if (firstRejection !== undefined) {
+            callbacks.onRejected?.(firstRejection);
           }
         }
       } catch (error) {

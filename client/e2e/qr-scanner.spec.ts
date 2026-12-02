@@ -397,6 +397,6 @@ test("failed host connection after QR recognition clarifies that QR scanning suc
 
     await page.getByRole("button", { name: "下一步：配对此设备", exact: true }).click();
     await expect(page.locator(".pairing-card").getByRole("alert")).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator(".pairing-import")).toContainText("二维码已识别，当前是连接主机失败；可检查网络后重试，无需重新扫码。");
+    await expect(page.locator(".pairing-import")).toContainText("主机信息已读取，当前是连接或校验失败；请按下方提示处理，无需重新扫码或粘贴。");
   } finally { await server.close(); }
 });

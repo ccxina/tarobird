@@ -191,7 +191,12 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
       if (!active()) { camera.getTracks().forEach(track => track.stop()); return; }
       stream.current = camera;
       const { preferContinuousFocus, startPairingCameraScan } = await import("./qr-camera.js");
-      if (!active() || !video.current) { stopCamera(); return; }
+      if (!active()) {
+        // Only stop this stale operation's own tracks; never tear down a newer operation's stream.
+        camera.getTracks().forEach(track => track.stop());
+        return;
+      }
+      if (!video.current) { stopCamera(); setPhase("idle"); return; }
       void preferContinuousFocus(camera);
       const failed = (cause: unknown) => {
         if (!active()) return;
@@ -201,13 +206,23 @@ export function PairingScanner({ receive, close, initialMode = "scan", purpose =
       const scanner = await startPairingCameraScan(camera, video.current, {
         active,
         onText: (value) => {
-          try { found(value); }
-          catch (e) { setError(e instanceof Error ? e.message : t("二维码无效")); }
+          found(value);
+          return true;
+        },
+        onRejected: (e) => {
+          if (active()) setError(e instanceof Error ? e.message : t("二维码无效"));
         },
         onError: failed,
       });
-      if (!active()) scanner.stop(); else controls.current = scanner;
-    } catch (e) { if (active()) { stopCamera(); setPhase("idle"); setError(cameraError(e)); } }
+      if (!active()) {
+        scanner.stop();
+        camera.getTracks().forEach(track => track.stop());
+      } else {
+        controls.current = scanner;
+      }
+    } catch (e) {
+      if (active()) { stopCamera(); setPhase("idle"); setError(cameraError(e)); }
+    }
   };
   const fromImage = async (file: File) => {
     const current = ++operation.current; stopCamera(); setError(""); setPhase("image");
