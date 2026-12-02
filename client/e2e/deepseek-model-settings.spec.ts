@@ -1,13 +1,13 @@
 import { test, expect, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
-import type { ModelSettings } from "../../src/client-protocol/model.js";
+import { modelPatchSchema, type ModelPatch, type ModelSettings } from "../../src/client-protocol/model.js";
 import { fixtureInvitation } from "./fixtures/pairing-invite.js";
 import { pairingLink } from "../src/pairing-link.js";
 import en from "../src/locales/en.json" with { type: "json" };
@@ -27,24 +27,55 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
   const root = await mkdtemp(path.join(os.tmpdir(), "tarobird-deepseek-model-ui-")), stateDir = path.join(root, "bot");
   await mkdir(stateDir);
   const config = { engine: "deepseek", model: initialModel, effort: "high", locale: "zh" };
-  await writeFile(path.join(stateDir, "config.json"), JSON.stringify(config)); await writeFile(path.join(stateDir, "session.json"), "preserved-session");
+  const configPath = path.join(stateDir, "config.json");
+  await writeFile(configPath, JSON.stringify(config)); await writeFile(path.join(stateDir, "session.json"), "preserved-session");
   const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: process.env.TAROBIRD_MODEL_TEST_CLIENT_DIR || path.resolve("dist") });
   await hub.profile.update({ name: "Model fixture Host", revision: (await hub.profile.read()).revision });
   const secret = randomBytes(32).toString("base64url");
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", ["deepseek_fixture", "DeepSeek fixture", hashSecret(secret)]);
   let engineCalls = 0;
   const gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "deepseek_fixture", engine: "deepseek", model: config.model, effort: config.effort, runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async () => { engineCalls++; throw new Error("fixture_model_call_forbidden"); } } });
+  const conversation = await hub.store.createConversation("owner", ["deepseek_fixture"], "DeepSeek model fixture", "fixture");
   const f = {
+    hub, conversation, gatewayWrites: [] as ModelPatch[],
     settings: { scope: "bot", revision: "a".repeat(64), engine: "deepseek", model: config.model, effort: "high", choices, customEfforts: [""], activeTurns: 0, catalogStatus: "ready" } as ModelSettings,
     reads: 0, catalogRequests: [] as string[], writes: [] as Record<string, unknown>[], creates: [] as Record<string, unknown>[], failure: false, writeFailure: "",
     hold: undefined as Promise<void> | undefined,
     text: (key: string) => english ? (en as Record<string, string>)[key] || key : key,
+    async readConfig() { return JSON.parse(await readFile(configPath, "utf8")); },
     async close() {
-      expect(engineCalls).toBe(0); expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toEqual(config);
+      expect(engineCalls).toBe(0);
+      if (!f.gatewayWrites.length) expect(await f.readConfig()).toEqual(config);
       expect(await readFile(path.join(stateDir, "session.json"), "utf8")).toBe("preserved-session");
       expect(await hub.store.db.get("SELECT COUNT(*) AS count FROM messages")).toEqual({ count: 0 });
       await page.close(); await gateway.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true });
     },
+  };
+  // Keep the real Hub and Gateway transport. The synthetic settings handler
+  // commits the same config file the Gateway reads for status broadcasts.
+  const gatewayCall = gateway.onCall;
+  gateway.onCall = async (method, params, meta) => {
+    if (method === "model.get") return { ok: true, settings: f.settings };
+    if (method === "model.set") {
+      const input = modelPatchSchema.parse(params);
+      const effort = input.effort ?? f.settings.effort;
+      const nextConfig = {
+        engine: config.engine, locale: config.locale,
+        ...(input.model ? { model: input.model } : {}),
+        ...(effort ? { effort } : {}),
+      };
+      await writeFile(configPath + ".tmp", JSON.stringify(nextConfig));
+      const endCommit = meta?.onCommitStart?.();
+      try {
+        await rename(configPath + ".tmp", configPath);
+      } finally {
+        endCommit?.();
+      }
+      f.gatewayWrites.push(input);
+      f.settings = { ...f.settings, model: input.model, effort, revision: "b".repeat(64) };
+      return { ok: true, settings: f.settings };
+    }
+    return gatewayCall?.(method, params, meta) ?? null;
   };
   await page.route("**/api/bots/deepseek_fixture/model", async route => {
     if (route.request().method() === "PUT") {
@@ -61,7 +92,6 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
     // Definite refusal permits checking the exact request without any worker.
     await route.fulfill({ status: 422, json: { error: "model_unavailable" } });
   });
-  await hub.store.createConversation("owner", ["deepseek_fixture"], "DeepSeek model fixture", "fixture");
   await page.goto(hub.url);
   const invitation = await fixtureInvitation(hub);
   await page.getByRole("button", { name: f.text("粘贴连接信息"), exact: true }).click();
@@ -176,20 +206,29 @@ test("DeepSeek quick menus block incomplete catalogs and preserve opaque IDs", a
     await page.locator(".conversation-row").filter({ has: page.getByText("DeepSeek model fixture", { exact: true }) }).click();
     f.settings = { ...f.settings, catalogStatus: "unavailable" };
     const controls = page.locator(".host-workspace:not([hidden]) .composer-model-controls");
-    await controls.getByRole("button", { name: /^模型设置：/ }).click();
-    const menu = page.getByRole("group", { name: "快捷选择模型", exact: true });
+    await controls.getByRole("button", { name: /^此对话模型：/ }).click();
+    const menu = page.getByRole("group", { name: "此对话模型", exact: true });
     await expect(menu.getByRole("status")).toContainText("暂未完整读取 DeepSeek 模型目录");
-    await expect(menu.getByRole("button", { name: /beta \/ Shared model/ })).toBeDisabled();
+    await expect(menu.getByRole("button", { name: /beta \/ Shared model/ })).toHaveCount(0);
+    await expect(menu.getByRole("button", { name: /provider\/team \/ Other model/ })).toHaveCount(0);
     f.settings = { ...f.settings, catalogStatus: "ready" };
     await menu.getByRole("button", { name: "重新读取", exact: true }).click();
     await menu.getByRole("button", { name: /provider\/team \/ Other model/ }).click();
-    await expect.poll(() => f.writes.length).toBe(1); expect(f.writes[0]).toMatchObject({ model: choices[3]!.id, effort: "" });
+    await expect(menu).toHaveCount(0);
     await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();
     const levels = page.getByRole("group", { name: "此对话思考强度", exact: true });
-    await expect(levels.getByRole("button", { name: "关闭推理（off）", exact: true })).toBeVisible();
+    const off = levels.getByRole("button", { name: "关闭推理（off）", exact: true });
+    await expect(off).toBeEnabled();
     await page.screenshot({ path: info.outputPath("deepseek-quick-effort.png") });
-    await page.keyboard.press("Escape");
+    await off.click();
     await expect(levels).toHaveCount(0);
+    expect(await f.hub.store.conversation("owner", f.conversation.id)).toMatchObject({
+      modelOverrides: { deepseek_fixture: choices[3]!.id },
+      effortOverrides: { deepseek_fixture: "off" },
+    });
+    expect(f.settings).toMatchObject({ model: choices[1]!.id, effort: "high" });
+    expect(f.gatewayWrites).toEqual([]);
+    expect(f.writes).toEqual([]);
   } finally { await f.close(); }
 });
 
@@ -220,7 +259,7 @@ for (const english of [false, true]) test(`DeepSeek without a usable default ask
 });
 
 test("DeepSeek without a usable default lets an existing Bot be corrected in quick menus and settings", async ({ page }) => {
-  const f = await fixture(page, false);
+  const f = await fixture(page, false, "");
   try {
     f.settings = { ...f.settings, model: "", effort: "high", choices: withoutDefault };
     // Quick menus offer only the concrete models while the Bot still follows the missing default.
@@ -229,13 +268,30 @@ test("DeepSeek without a usable default lets an existing Bot be corrected in qui
     await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();
     const levels = page.getByRole("group", { name: "此对话思考强度", exact: true });
     await expect(levels.getByRole("status")).toContainText("未设置可用的默认模型");
+    await expect(levels.getByRole("button", { name: "关闭推理（off）", exact: true })).toHaveCount(0);
     await page.keyboard.press("Escape"); await levels.waitFor({ state: "hidden" });
-    await controls.getByRole("button", { name: /^模型设置：/ }).click();
-    const menu = page.getByRole("group", { name: "快捷选择模型", exact: true });
+
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.locator("dialog.preferences-dialog");
+    const globalChanges = settings.getByRole("switch", { name: "全局修改", exact: true });
+    await expect(globalChanges).toHaveAttribute("aria-checked", "false");
+    await globalChanges.click();
+    await expect(globalChanges).toHaveAttribute("aria-checked", "true");
+    await settings.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await expect(settings).toBeHidden();
+
+    await controls.getByRole("button", { name: /^此对话模型：/ }).click();
+    const menu = page.getByRole("group", { name: "选择模型（全局修改）", exact: true });
     await expect(menu.getByRole("status")).toContainText("未设置可用的默认模型");
-    await expect(menu.getByRole("button", { name: /^引擎默认模型（未设置）/ })).toBeDisabled();
+    await expect(menu.getByRole("button", { name: /^引擎默认模型\s+未设置$/ })).toBeDisabled();
     await menu.getByRole("button", { name: /beta \/ Shared model/ }).click();
-    await expect.poll(() => f.writes.length).toBe(1); expect(f.writes[0]).toMatchObject({ model: choices[2]!.id, effort: "" });
+    await expect(menu).toHaveCount(0);
+    expect(f.gatewayWrites).toEqual([{ revision: "a".repeat(64), model: choices[2]!.id, effort: "" }]);
+    expect(await f.readConfig()).toEqual({ engine: "deepseek", locale: "zh", model: choices[2]!.id });
+    expect((await f.hub.store.bots("owner")).find(bot => bot.id === "deepseek_fixture")).toMatchObject({ model: choices[2]!.id, effort: "" });
+    expect((await f.hub.store.conversation("owner", f.conversation.id)).modelOverrides).toBeUndefined();
+    expect(f.writes).toEqual([]);
+
     // Settings: the follow-default draft is shown but cannot be saved; a concrete model corrects it.
     f.settings = { ...f.settings, model: "", effort: "high", revision: "c".repeat(64) };
     await openModel(page, f);
@@ -243,7 +299,7 @@ test("DeepSeek without a usable default lets an existing Bot be corrected in qui
     await expect(page.getByRole("status").filter({ hasText: "未设置可用的默认模型" })).toBeVisible();
     await expect(existing).toHaveValue(""); await expect(existing.locator('option[value=""]')).toBeDisabled(); await expect(save).toBeDisabled();
     await existing.selectOption(choices[3]!.id); await expect(save).toBeEnabled(); await save.click();
-    await expect.poll(() => f.writes.length).toBe(2); expect(f.writes[1]).toEqual({ revision: "c".repeat(64), model: choices[3]!.id, effort: "" });
+    await expect.poll(() => f.writes.length).toBe(1); expect(f.writes[0]).toEqual({ revision: "c".repeat(64), model: choices[3]!.id, effort: "" });
   } finally { await f.close(); }
 });
 
