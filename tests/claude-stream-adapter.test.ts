@@ -381,6 +381,20 @@ describe("ClaudeStreamAdapter", () => {
     await expect(turn).resolves.toEqual({ text: "你好🙂", sessionId: "session-utf8" });
   });
 
+  it("receives a fragmented structured result above the diagnostic limit", async () => {
+    const { children, spawnFn } = createSpawnHarness();
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+    const turn = adapter.sendUserMessage("telegram-12345", { text: "Run", files: [] });
+    await waitFor(() => children.length === 1 && children[0].stdin.lines.length === 1);
+    const result = "🙂".repeat(620_000);
+    const frame = Buffer.from(JSON.stringify({ type: "result", result, session_id: "long-frame" }) + "\r\n");
+    for (let offset = 0; offset < frame.length - 1; offset += 4093) {
+      children[0].stdout.emitData(frame.subarray(offset, Math.min(offset + 4093, frame.length - 1)));
+    }
+    children[0].stdout.emitData(frame.subarray(frame.length - 1));
+    await expect(turn).resolves.toMatchObject({ text: result, sessionId: "long-frame" });
+  });
+
   it("processes the final JSON event when the CLI exits without a newline", async () => {
     const { children, spawnFn } = createSpawnHarness();
     const adapter = new ClaudeStreamAdapter("claude", { spawnFn });

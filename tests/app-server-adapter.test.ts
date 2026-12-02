@@ -3688,18 +3688,19 @@ describe("CodexAppServerAdapter", () => {
 
   it("clears transport buffers and diagnostic tails on destroy", () => {
     const adapter = new CodexAppServerAdapter("codex", process.cwd()) as unknown as {
-      lineBuffer: string;
+      handleStdout(chunk: string): void;
+      stdoutLines: { pendingLength: number };
       stderrTail: string;
       stdoutDiagnosticTail: string;
       destroy(): void;
     };
-    adapter.lineBuffer = '{"partial":true';
+    adapter.handleStdout('{"partial":true');
     adapter.stderrTail = "trustd noise";
     adapter.stdoutDiagnosticTail = "non-json";
 
     adapter.destroy();
 
-    expect(adapter.lineBuffer).toBe("");
+    expect(adapter.stdoutLines.pendingLength).toBe(0);
     expect(adapter.stderrTail).toBe("");
     expect(adapter.stdoutDiagnosticTail).toBe("");
   });
@@ -3828,7 +3829,7 @@ describe("CodexAppServerAdapter", () => {
     expect(child.killCalls).toBe(0);
   });
 
-  it("accepts oversized top-level json-rpc responses from large resumed threads", async () => {
+  it("accepts fragmented oversized JSON-RPC responses from large resumed threads", async () => {
     const { child, spawnFn } = createSpawnHarness();
     const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
 
@@ -3842,26 +3843,14 @@ describe("CodexAppServerAdapter", () => {
     await waitFor(() => child.stdin.lines.length >= 2);
     expect(JSON.parse(child.stdin.lines[1] ?? "{}").method).toBe("thread/resume");
 
-    child.stdout.emitData(
-      JSON.stringify({
-        id: 2,
-        result: {
-          thread: {
-            id: "thread-large",
-            turns: [
-              {
-                items: [
-                  {
-                    type: "agentMessage",
-                    text: "x".repeat(1024 * 1024 + 1),
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      }) + "\n",
-    );
+    const response = Buffer.from(JSON.stringify({
+      id: 2,
+      result: { thread: { id: "thread-large", turns: [{ items: [{ type: "agentMessage", text: "🙂".repeat(620_000) }] }] } },
+    }) + "\r\n");
+    for (let offset = 0; offset < response.length - 1; offset += 4093) {
+      child.stdout.emitData(response.subarray(offset, Math.min(offset + 4093, response.length - 1)));
+    }
+    child.stdout.emitData(response.subarray(response.length - 1));
     await waitFor(() => child.stdin.lines.length >= 3);
     expect(JSON.parse(child.stdin.lines[2] ?? "{}").method).toBe("turn/start");
 
