@@ -727,6 +727,7 @@ export class Bridge {
             disableRuntimeTimeout: disableRuntimeTimeout || undefined,
             ...(continuation ? { engineRecoveryContinuation: true } : {}),
             ...(input.engineOverride ? { engineOverride: input.engineOverride } : {}),
+            ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}),
           }).finally(async () => {
             if (anchorAttempt === historyAttempt) historyObserverOpen = false;
             await Promise.all(historyPublications.values());
@@ -1016,6 +1017,24 @@ export class Bridge {
     if (current?.sessionId !== session.sessionId) return { outcome: "rejected", reason: "binding_changed" };
     if (!mayUse(session.sessionId) || this.historyMutations.has(session.sessionId)) return { outcome: "rejected", reason: "stale" };
     return this.adapter.controlNativeInput(session.sessionId, { inputId: input.inputId, action: input.action });
+  }
+
+  async getSpeedState(input: { chatId: number; conversationKey: string }): Promise<import("../codex/adapter.js").EngineObservedSpeedState | null> {
+    if (!this.adapter.getSpeedState) return null;
+    const scope = this.conversationScope(input);
+    const session = this.sessionManager.getExistingSession
+      ? await this.sessionManager.getExistingSession(scope).catch(() => null)
+      : null;
+    return await this.adapter.getSpeedState(session?.sessionId, { conversationKey: input.conversationKey });
+  }
+
+  async setSpeedState(input: { chatId: number; conversationKey: string; tier: import("../client-protocol/speed.js").SpeedTierId }): Promise<{ ok: true; state: import("../codex/adapter.js").EngineObservedSpeedState } | { ok: false; error: import("../client-protocol/speed.js").SpeedError; detail?: string }> {
+    if (!this.adapter.setSpeedState) return { ok: false, error: "speed_unsupported" };
+    const scope = this.conversationScope(input);
+    const session = this.sessionManager.getExistingSession
+      ? await this.sessionManager.getExistingSession(scope).catch(() => null)
+      : null;
+    return await this.adapter.setSpeedState(session?.sessionId, { conversationKey: input.conversationKey, tier: input.tier });
   }
 
   async getPiSession(input: PiSessionScope): Promise<PiSessionSnapshot> {

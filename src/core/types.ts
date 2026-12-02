@@ -111,6 +111,8 @@ export interface CoreRuntimeChannelLike extends CoreChannelLike {
 
 export interface CoreBridgeLike {
   getConversationHistory?(input: import("../runtime/conversation-history.js").ConversationHistoryScope, options?: { turnPending?: boolean }): Promise<import("../runtime/conversation-history.js").ConversationHistoryRead>;
+  getSpeedState?(input: { chatId: number; conversationKey: string }): Promise<import("../codex/adapter.js").EngineObservedSpeedState | null>;
+  setSpeedState?(input: { chatId: number; conversationKey: string; tier: import("../client-protocol/speed.js").SpeedTierId }): Promise<{ ok: true; state: import("../codex/adapter.js").EngineObservedSpeedState } | { ok: false; error: import("../client-protocol/speed.js").SpeedError; detail?: string }>;
   applyConversationHistory?(input: import("../runtime/conversation-history.js").ConversationHistoryApply): Promise<import("../client-protocol/conversation-history.js").HistoryNativeResult>;
   finalizeConversationHistory?(input: import("../runtime/conversation-history.js").ConversationHistoryFinalize): Promise<{ revision: string }>;
   readAccountQuota?(options: import("../codex/adapter.js").EngineQuotaReadOptions): Promise<import("../codex/adapter.js").EngineQuotaReadResult | undefined>;

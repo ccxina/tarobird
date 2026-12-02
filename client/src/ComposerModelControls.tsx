@@ -10,13 +10,14 @@ import { t, useLocale } from "./i18n.js";
 import "./composer-model-controls.css";
 import { PiModelCatalogNotice } from "./PiModelSelect.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekModelCatalog.js";
+import { ComposerSpeedButton } from "./SpeedControl.js";
 
 type Picker = "model" | "effort";
 
 /** Quick choices share the model API so the model and compatible effort are
  * always committed together. No request is made until a picker opens. */
-export function ComposerModelControls({ connection, bot, online, owner }: {
-  connection: HubConnection; bot: Bot; online: boolean; owner: boolean;
+export function ComposerModelControls({ connection, bot, conversationId, online, owner, speedAvailable = false, speedRefreshKey }: {
+  connection: HubConnection; bot: Bot; conversationId?: string; online: boolean; owner: boolean; speedAvailable?: boolean; speedRefreshKey?: string | number;
 }) {
   useLocale();
   const [picker, setPicker] = useState<Picker>(), [notice, setNotice] = useState("");
@@ -34,6 +35,7 @@ export function ComposerModelControls({ connection, bot, online, owner }: {
   return <div className="composer-model-controls" role="group" aria-label={t("Bot 设置")}>
     <button ref={modelTrigger} type="button" className="composer-model-trigger" aria-label={t("模型设置：{0}", bot.model || t("引擎默认模型"))} aria-controls={picker === "model" ? id : undefined} aria-expanded={picker === "model"} title={title} disabled={!owner || !online || saving} onClick={() => open("model")}><Cpu size={13} aria-hidden="true"/><span>{bot.model || t("引擎默认模型")}</span><ChevronDown size={12} aria-hidden="true"/></button>
     <button ref={effortTrigger} type="button" className="composer-effort-trigger" aria-label={t("思考强度：{0}", effortLabel)} aria-controls={picker === "effort" ? id : undefined} aria-expanded={picker === "effort"} title={title} disabled={!owner || !online || saving} onClick={() => open("effort")}><Zap size={13} aria-hidden="true"/><span>{effortLabel}</span><ChevronDown size={12} aria-hidden="true"/></button>
+    <ComposerSpeedButton connection={connection} bot={bot} conversationId={conversationId} online={online} owner={owner} available={speedAvailable} refreshKey={speedRefreshKey}/>
     <span className="screen-reader-only" role="status">{notice}</span>
     {picker && owner && <ComposerModelMenu key={picker} id={id} picker={picker} connection={connection} bot={bot} online={online} trigger={picker === "model" ? modelTrigger : effortTrigger} close={() => setPicker(undefined)} onSaving={setSaving} saved={data => { restoreFocus.current = (picker === "model" ? modelTrigger : effortTrigger).current; setNotice(t("已切换为 {0} · {1}", data.model || t("引擎默认模型"), botEffortLabel(data) || t("跟随默认"))); }}/>}
   </div>;

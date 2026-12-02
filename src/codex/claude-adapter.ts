@@ -304,13 +304,14 @@ export class ProcessClaudeAdapter implements CodexAdapter {
     }
   }
 
-  private async loadEngineOptions(): Promise<{ approvalMode: ApprovalMode; permissionMode?: string; effort?: string; model?: string; chrome: boolean }> {
+  private async loadEngineOptions(): Promise<{ approvalMode: ApprovalMode; permissionMode?: string; effort?: string; model?: string; chrome: boolean; fastMode?: boolean }> {
     if (!this.configPath) return { approvalMode: "normal", chrome: this.enableChromeIntegration };
     const parsed = await readValidatedConfigFile(this.configPath, { forExecution: true });
     return {
       approvalMode: normalizeApprovalMode(parsed.approvalMode) ?? DEFAULT_APPROVAL_MODE,
       permissionMode: parsed.claudePermissionMode ?? "manual",
       chrome: parsed.claudeChrome ?? this.enableChromeIntegration,
+      fastMode: typeof parsed.claudeFastMode === "boolean" ? parsed.claudeFastMode : undefined,
       effort: parsed.effort,
       model: parsed.model,
     };
@@ -359,6 +360,11 @@ export class ProcessClaudeAdapter implements CodexAdapter {
     // Model override
     if (engineOptions.model) {
       args.push("--model", engineOptions.model);
+    }
+
+    // Launch-time fastMode setting (omit when unset to preserve default & older CLI compat)
+    if (typeof engineOptions.fastMode === "boolean") {
+      args.push("--settings", JSON.stringify({ fastMode: engineOptions.fastMode }));
     }
 
     const combinedInstructions = combineInstructions(agentInstructions, bridgeInstructions);

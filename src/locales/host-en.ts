@@ -1257,4 +1257,11 @@ export const HOST_EN = {
   "已取消重启。": "Restart cancelled.",
   "暂时无法核对会话或后台任务，本次未开始关闭引擎。可重试 /restart。": "Could not check the session or its background tasks. No shutdown was started. You can retry /restart.",
   "未能确认旧引擎进程已退出。会话已保留，可重试 /restart。": "Could not confirm that the old engine process exited. The session is kept. You can retry /restart.",
+  "Claude Fast Mode：{0}": "Claude Fast Mode: {0}",
+  "Claude Fast Mode 已开启（通过 --settings fastMode=true 应用；支持的模型输出更快，会消耗更多额度并使用独立 prompt cache）。": "Claude Fast Mode enabled (passed via --settings fastMode=true; supported models respond faster with higher usage and a separate prompt cache).",
+  "Claude Fast Mode 已关闭。": "Claude Fast Mode disabled.",
+  "Claude Code 不提供 Ultrafast 档位，仅支持 Fast 模式（/fast on|off|status）。": "Claude Code does not offer an Ultrafast tier; only Fast mode is supported (/fast on|off|status).",
+  "当前引擎（{0}）不支持原生 Fast Mode。": "This engine ({0}) does not offer a native Fast Mode.",
+  "Codex 速度模式已设为 Ultrafast（仅支持该档位的模型生效，不支持的模型会回退到标准速度；会消耗更多 credits）。": "Codex speed mode set to Ultrafast (active on models that offer it; unsupported models fall back to Standard; consumes extra credits).",
+  "Codex 速度模式已设为 Flex（低成本、较高延迟）。": "Codex speed mode set to Flex (lower cost, higher latency).",
 } as const satisfies Record<string, string>;

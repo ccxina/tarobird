@@ -1,0 +1,53 @@
+.composer-model-controls>.composer-speed-trigger{flex:0 1 auto;max-width:96px}
+.composer-model-controls>.composer-speed-trigger.is-active{background:var(--accent-soft);color:var(--accent);font-weight:500}
+.composer-model-controls>.composer-speed-trigger.is-lower{background:var(--surface-alt);color:var(--text)}
+.composer-model-controls>.composer-speed-trigger.is-fallback{background:color-mix(in srgb,var(--amber,#d97706) 15%,transparent);color:var(--amber,#b45309)}
+@media(max-width:860px){
+  .composer-model-controls>.composer-speed-trigger.is-off>span{display:none}
+  .composer-model-controls>.composer-speed-trigger{padding:4px 5px}
+}
+
+.composer-speed-menu{width:336px;max-width:calc(100vw - 24px)}
+
+.phone-speed-trigger{gap:4px;padding:0 6px;border-radius:999px !important;font-size:11.5px;font-weight:600;color:var(--muted)}
+.phone-speed-trigger.has-label{width:auto;padding:0 9px;min-height:36px}
+.phone-speed-trigger.is-active{background:var(--accent-soft);color:var(--accent)}
+.phone-speed-trigger.is-lower{background:var(--surface-alt);color:var(--text)}
+.phone-speed-trigger.is-fallback{background:color-mix(in srgb,var(--amber,#d97706) 16%,transparent);color:var(--amber,#b45309)}
+
+.speed-panel{display:flex;flex-direction:column;gap:10px}
+.speed-panel.is-menu{padding:4px}
+.speed-panel-header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 6px 2px}
+.speed-panel-header>strong{font-size:13px;font-weight:600;color:var(--text)}
+.speed-panel-model{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
+
+.speed-status-box{padding:8px 10px;border-radius:10px;background:var(--surface-alt);font-size:12px;line-height:1.45;color:var(--text)}
+.speed-status-box.is-active{background:color-mix(in srgb,var(--accent) 10%,var(--surface-alt))}
+.speed-status-box.is-fallback{background:color-mix(in srgb,var(--amber,#d97706) 12%,var(--surface-alt))}
+.speed-status-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+.speed-status-label{font-weight:600}
+.speed-provenance{font-size:11px;color:var(--muted)}
+.speed-reason{margin:4px 0 0;font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+
+.speed-cost-confirm{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid color-mix(in srgb,var(--amber,#d97706) 40%,var(--border));background:color-mix(in srgb,var(--amber,#d97706) 10%,var(--surface))}
+.speed-cost-confirm-title{display:flex;align-items:flex-start;gap:6px;font-size:12.5px;line-height:1.4;color:var(--text)}
+.speed-cost-confirm-title>svg{flex:none;margin-top:2px;color:var(--amber,#d97706)}
+.speed-cost-confirm>p{margin:0;font-size:12px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}
+.speed-cost-confirm-actions{display:flex;justify-content:flex-end;gap:8px}
+.speed-cost-confirm-actions>button{min-height:32px;padding:4px 12px;border-radius:8px;font-size:12px}
+
+.speed-tier-list{display:flex;flex-direction:column;gap:4px}
+.speed-tier-option{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text);text-align:left;font-size:13px;line-height:1.4}
+.speed-tier-option:hover:not(:disabled){background:var(--hover)}
+.speed-tier-option.is-selected{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 30%,transparent);color:var(--accent)}
+.speed-tier-option.is-ineligible{opacity:.65;cursor:not-allowed}
+.speed-tier-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.speed-tier-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.speed-tier-name{font-weight:500}
+.speed-tier-badge{font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap}
+.speed-tier-badge.is-higher{background:color-mix(in srgb,var(--amber,#d97706) 16%,transparent);color:var(--amber,#b45309)}
+.speed-tier-badge.is-lower{background:var(--surface-alt);color:var(--muted)}
+.speed-tier-desc,.speed-tier-ineligible{font-size:11.5px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
+.speed-tier-ineligible{color:var(--red)}
+.speed-empty-note{margin:4px 6px;font-size:12px;color:var(--muted);line-height:1.45}
+.speed-error-box{display:flex;flex-direction:column;gap:6px;align-items:flex-start}

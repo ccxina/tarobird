@@ -1489,7 +1489,17 @@ async function renderCoreStatusMessage(
     hostT(locale, "引擎：{0}", cfg.engine),
     hostT(locale, "模型：{0}", renderEngineModelSetting(cfg.engine, cfg.model, codexDefaults, locale)),
     hostT(locale, "推理强度：{0}", renderEngineEffortSetting(cfg.engine, cfg.effort, codexDefaults, locale)),
-    hostT(locale, "Codex Fast Mode：{0}", hostT(locale, cfg.codexServiceTier === "fast" ? "开启" : "关闭")),
+    cfg.engine === "claude"
+      ? hostT(locale, "Claude Fast Mode：{0}", hostT(locale, cfg.claudeFastMode === true ? "开启" : "关闭"))
+      : hostT(
+          locale,
+          "Codex Fast Mode：{0}",
+          cfg.codexServiceTier === "ultrafast"
+            ? "Ultrafast"
+            : cfg.codexServiceTier === "flex"
+              ? "Flex"
+              : hostT(locale, cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" ? "开启" : "关闭"),
+        ),
     hostT(locale, "审批模式：{0}", renderApprovalModeStatus(
       cfg.engine,
       rawConfig.approvalMode,
@@ -1840,14 +1850,47 @@ async function handleCoreEffortCommand(
 }
 
 async function handleCoreFastCommand(stateDir: string, cfg: InstanceConfig, action: string, locale: Locale): Promise<string> {
-  if (cfg.engine !== "codex") {
-    return hostT(locale, "Fast Mode 仅 Codex 支持。");
+  if (cfg.engine === "claude") {
+    if (action === "on" || action === "enable" || action === "fast") {
+      await updateInstanceConfig(stateDir, (config) => {
+        config.claudeFastMode = true;
+      });
+      return hostT(locale, "Claude Fast Mode 已开启（通过 --settings fastMode=true 应用；支持的模型输出更快，会消耗更多额度并使用独立 prompt cache）。");
+    }
+    if (action === "off" || action === "disable" || action === "standard" || action === "default") {
+      await updateInstanceConfig(stateDir, (config) => {
+        config.claudeFastMode = false;
+      });
+      return hostT(locale, "Claude Fast Mode 已关闭。");
+    }
+    if (action === "ultrafast") {
+      return hostT(locale, "Claude Code 不提供 Ultrafast 档位，仅支持 Fast 模式（/fast on|off|status）。");
+    }
+    if (action === "status") {
+      return hostT(locale, "Claude Fast Mode：{0}", hostT(locale, cfg.claudeFastMode === true ? "开启" : "关闭"));
+    }
+    return hostT(locale, "用法: /fast [on|off|status]");
   }
-  if (action === "on" || action === "enable" || action === "fast") {
+  if (cfg.engine !== "codex") {
+    return hostT(locale, "当前引擎（{0}）不支持原生 Fast Mode。", cfg.engine);
+  }
+  if (action === "on" || action === "enable" || action === "fast" || action === "priority") {
     await updateInstanceConfig(stateDir, (config) => {
       config.codexServiceTier = "fast";
     });
     return hostT(locale, "Codex Fast Mode 已开启。支持的模型会更快，但会消耗更多 credits。");
+  }
+  if (action === "ultrafast") {
+    await updateInstanceConfig(stateDir, (config) => {
+      config.codexServiceTier = "ultrafast";
+    });
+    return hostT(locale, "Codex 速度模式已设为 Ultrafast（仅支持该档位的模型生效，不支持的模型会回退到标准速度；会消耗更多 credits）。");
+  }
+  if (action === "flex") {
+    await updateInstanceConfig(stateDir, (config) => {
+      config.codexServiceTier = "flex";
+    });
+    return hostT(locale, "Codex 速度模式已设为 Flex（低成本、较高延迟）。");
   }
   if (action === "off" || action === "disable" || action === "standard" || action === "default") {
     await updateInstanceConfig(stateDir, (config) => {
@@ -1856,7 +1899,12 @@ async function handleCoreFastCommand(stateDir: string, cfg: InstanceConfig, acti
     return hostT(locale, "Codex Fast Mode 已关闭。");
   }
   if (action === "status") {
-    return hostT(locale, "Codex Fast Mode：{0}", hostT(locale, cfg.codexServiceTier === "fast" ? "开启" : "关闭"));
+    const label = cfg.codexServiceTier === "ultrafast"
+      ? "Ultrafast"
+      : cfg.codexServiceTier === "flex"
+        ? "Flex"
+        : hostT(locale, cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" ? "开启" : "关闭");
+    return hostT(locale, "Codex Fast Mode：{0}", label);
   }
   return hostT(locale, "用法: /fast [on|off|status]");
 }

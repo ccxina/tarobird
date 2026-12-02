@@ -91,7 +91,9 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
       : resolvedApprovalMode === "full-auto"
         ? "full-auto"
         : hostT(input.locale, "普通审批");
-  const fastOn = cfg.codexServiceTier === "fast";
+  const fastOn = cfg.engine === "claude"
+    ? cfg.claudeFastMode === true
+    : cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" || cfg.codexServiceTier === "ultrafast";
   const modelLabel = renderEngineModelSetting(cfg.engine, cfg.model, codexDefaults, input.locale);
   const effortLabel = renderEngineEffortSetting(cfg.engine, cfg.effort, codexDefaults, input.locale);
   const requiresMention = input.bridgeChatType === "group"
@@ -314,8 +316,23 @@ async function applyEngineAction(stateDir: string, value: string | undefined, lo
 
 async function applyFastAction(stateDir: string, value: string | undefined, locale: Locale): Promise<string> {
   const cfg = await loadInstanceConfig(stateDir);
+  if (cfg.engine === "claude") {
+    if (value === "on") {
+      await updateInstanceConfig(stateDir, (config) => {
+        config.claudeFastMode = true;
+      });
+      return hostT(locale, "Claude Fast Mode 已开启（通过 --settings fastMode=true 应用；支持的模型输出更快，会消耗更多额度并使用独立 prompt cache）。");
+    }
+    if (value === "off") {
+      await updateInstanceConfig(stateDir, (config) => {
+        config.claudeFastMode = false;
+      });
+      return hostT(locale, "Claude Fast Mode 已关闭。");
+    }
+    return hostT(locale, "无效的 Fast Mode 选择。");
+  }
   if (cfg.engine !== "codex") {
-    return hostT(locale, "Fast Mode 仅 Codex 支持。");
+    return hostT(locale, "当前引擎（{0}）不支持原生 Fast Mode。", cfg.engine);
   }
   if (value === "on") {
     await updateInstanceConfig(stateDir, (config) => {
@@ -500,7 +517,14 @@ function configFormSection(
       ["antigravity", "Antigravity"],
       ...(cfg.role === "dispatcher" ? [] : [["pi", "Pi"] as [string, string], ["omp", "omp"] as [string, string]]),
     ]),
-    selectStatic("fast", cfg.codexServiceTier === "fast" ? "on" : "off", [
+    selectStatic(
+      "fast",
+      (cfg.engine === "claude"
+        ? cfg.claudeFastMode === true
+        : cfg.codexServiceTier === "fast" || cfg.codexServiceTier === "priority" || cfg.codexServiceTier === "ultrafast")
+        ? "on"
+        : "off",
+      [
       ["on", hostT(locale, "Fast 开")],
       ["off", hostT(locale, "Fast 关")],
     ]),

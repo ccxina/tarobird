@@ -8,6 +8,7 @@ export interface CodexUserDefaults {
   configPath: string;
   model?: string;
   effort?: string;
+  serviceTier?: string;
   warning?: string;
 }
 
@@ -73,6 +74,7 @@ export async function loadCodexUserDefaults(): Promise<CodexUserDefaults> {
       configPath,
       model: readTopLevelTomlString(raw, "model"),
       effort: readTopLevelTomlString(raw, "model_reasoning_effort"),
+      serviceTier: readTopLevelTomlString(raw, "service_tier"),
     };
   } catch (error) {
     return {

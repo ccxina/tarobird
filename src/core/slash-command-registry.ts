@@ -26,7 +26,7 @@ export const CORE_SLASH_COMMANDS: readonly CoreSlashCommandDefinition[] = [
   defineCommand("engine", "Inspect or switch the agent engine", "查看或切换 Agent 引擎", "Agent エンジンを確認または切り替える"),
   defineCommand("model", "Inspect or change the current model", "查看或切换当前模型", "現在のモデルを確認または変更する"),
   defineCommand("effort", "Inspect or change reasoning effort", "查看或调整推理强度", "推論レベルを確認または変更する"),
-  defineCommand("fast", "Inspect or toggle Codex Fast Mode", "查看或切换 Codex 快速模式", "Codex 高速モードを確認または切り替える"),
+  defineCommand("fast", "Inspect or toggle native speed mode", "查看或切换原生速度模式", "ネイティブ速度モードを確認または切り替える"),
   defineCommand("yolo", "Inspect or change tool approval mode", "查看或调整工具审批模式", "ツール承認モードを確認または変更する"),
   defineCommand("config", "Open the interactive settings panel", "打开交互式设置面板", "対話型の設定パネルを開く"),
   defineCommand("stream", "Inspect or toggle typewriter streaming", "查看或切换打字机流式输出", "タイプライターストリーミングを確認または切り替える"),

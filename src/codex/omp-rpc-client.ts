@@ -411,6 +411,12 @@ export class OmpRpcClient {
   setThinkingLevel(level: string): Promise<void> {
     return this.command({ type: "set_thinking_level", level }).then(() => undefined);
   }
+  setFastMode(enabled: boolean): Promise<{ enabled?: boolean; active?: boolean }> {
+    return this.command<{ enabled?: boolean; active?: boolean }>({ type: "set_fast_mode", enabled }).then(r => r.data ?? {});
+  }
+  setSlowMode(enabled: boolean): Promise<{ enabled?: boolean }> {
+    return this.command<{ enabled?: boolean }>({ type: "set_slow_mode", enabled }).then(r => r.data ?? {});
+  }
   prompt(message: string, images?: PiImageContent[], streamingBehavior?: "steer" | "followUp", explicitId?: string): Promise<{ id: string; data?: { agentInvoked?: boolean } }> {
     return this.command<{ agentInvoked?: boolean }>(
       { type: "prompt", message, ...(images?.length ? { images } : {}), ...(streamingBehavior ? { streamingBehavior } : {}) },
@@ -573,7 +579,7 @@ export async function queryOmpCatalog(options: {
   env: NodeJS.ProcessEnv;
   spawnFn?: OmpSpawn;
   timeoutMs?: number;
-}): Promise<{ models: OmpModel[]; current?: { provider: string; modelId: string } }> {
+}): Promise<{ models: OmpModel[]; current?: { provider: string; modelId: string }; state?: OmpSessionState }> {
   const client = await OmpRpcClient.start({
     launch: options.launch,
     cwd: options.cwd,
@@ -586,7 +592,7 @@ export async function queryOmpCatalog(options: {
   try {
     const [modelsRes, state] = await Promise.all([client.getAvailableModels(), client.getState()]);
     const current = state.model?.provider && state.model?.id ? { provider: state.model.provider, modelId: state.model.id } : undefined;
-    return { models: modelsRes.models ?? [], ...(current ? { current } : {}) };
+    return { models: modelsRes.models ?? [], ...(current ? { current } : {}), state };
   } finally {
     await client.close();
   }

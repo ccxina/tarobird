@@ -10,6 +10,7 @@ export interface OmpSessionRecord {
   cwd?: string;
   title?: string;
   external?: boolean;
+  serviceTier?: "default" | "priority" | "ultrafast" | "flex";
   touchedAt?: number;
 }
 
@@ -143,6 +144,7 @@ export class OmpSessionStore {
             ...(typeof r.cwd === "string" && r.cwd.trim() ? { cwd: r.cwd } : {}),
             ...(typeof r.title === "string" && r.title.trim() ? { title: r.title } : {}),
             ...(r.external === true ? { external: true } : {}),
+            ...(r.serviceTier === "default" || r.serviceTier === "priority" || r.serviceTier === "ultrafast" || r.serviceTier === "flex" ? { serviceTier: r.serviceTier } : {}),
             ...(typeof r.touchedAt === "number" ? { touchedAt: r.touchedAt } : {}),
           };
         }

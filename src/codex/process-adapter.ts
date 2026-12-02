@@ -27,6 +27,7 @@ import { mergeAllowedTurnExtraEnv } from "./turn-env.js";
 import { codexManagedSearchCliOverrides, collectCodexSearchMcpEntries, searchMcpBlocksManaged, type NativeSearchMcpPlanner } from "../runtime/native-search-mcp.js";
 import { prependPrivateTurnInstructions } from "./turn-instructions.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, type ApprovalMode } from "../state/approval-mode.js";
+import { normalizeCodexServiceTier } from "../client-protocol/speed.js";
 import { readValidatedConfigFile, resolveEngineOverride } from "../state/instance-config.js";
 
 type SpawnOptions = {
@@ -569,7 +570,7 @@ export class ProcessCodexAdapter implements CodexAdapter {
     return false;
   }
 
-  private async loadEngineOptions(): Promise<{ approvalMode: ApprovalMode; effort?: string; model?: string; codexServiceTier?: "fast" }> {
+  private async loadEngineOptions(): Promise<{ approvalMode: ApprovalMode; effort?: string; model?: string; codexServiceTier?: "priority" | "ultrafast" | "flex" | "default" }> {
     if (!this.configPath) return { approvalMode: "normal" };
     // Permissions and model settings must come from the same file snapshot.
     const parsed = await readValidatedConfigFile(this.configPath, { forExecution: true });
@@ -577,7 +578,7 @@ export class ProcessCodexAdapter implements CodexAdapter {
       approvalMode: normalizeApprovalMode(parsed.approvalMode) ?? DEFAULT_APPROVAL_MODE,
       effort: typeof parsed.effort === "string" ? parsed.effort : undefined,
       model: typeof parsed.model === "string" ? parsed.model : undefined,
-      codexServiceTier: parsed.codexServiceTier === "fast" ? "fast" : undefined,
+      codexServiceTier: normalizeCodexServiceTier(parsed.codexServiceTier),
     };
   }
 
@@ -795,8 +796,14 @@ export class ProcessCodexAdapter implements CodexAdapter {
     if (engineOptions.model) {
       engineFlags.push("-m", engineOptions.model);
     }
-    if (engineOptions.codexServiceTier === "fast") {
+    if (engineOptions.codexServiceTier === "priority") {
       engineFlags.push("--enable", "fast_mode", "-c", 'service_tier="fast"');
+    } else if (engineOptions.codexServiceTier === "ultrafast") {
+      engineFlags.push("--enable", "fast_mode", "--enable", "ultrafast_mode", "-c", 'service_tier="ultrafast"');
+    } else if (engineOptions.codexServiceTier === "flex") {
+      engineFlags.push("-c", 'service_tier="flex"');
+    } else if (engineOptions.codexServiceTier === "default") {
+      engineFlags.push("-c", 'service_tier="default"');
     }
     // No await without a planner: spawn timing stays unchanged for other callers.
     const search = this.nativeSearchMcp ? await this.managedSearchOverrides(input.workspaceOverride ?? this.workspacePath) : { flags: [], env: {} };

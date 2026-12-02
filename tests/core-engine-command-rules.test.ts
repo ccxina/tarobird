@@ -166,10 +166,19 @@ describe("shared engine command rules", () => {
     });
   });
 
-  it("rejects /fast for Claude instances", async () => {
+  it("supports /fast on/off/status for Claude and rejects unsupported Ultrafast and non-speed engines", async () => {
     await withCommandInstance({ engine: "claude" }, async (send, stateDir) => {
-      expect(await send("/fast on")).toContain("Fast Mode is Codex-only.");
+      expect((await send("/fast on")).join("\n")).toContain("Claude Fast Mode enabled");
+      expect((await readConfig(stateDir)).claudeFastMode).toBe(true);
+      expect((await send("/fast status")).join("\n")).toContain("Claude Fast Mode: on");
+      expect((await send("/fast ultrafast")).join("\n")).toContain("does not offer an Ultrafast tier");
+      expect((await send("/fast off")).join("\n")).toContain("Claude Fast Mode disabled.");
+      expect((await readConfig(stateDir)).claudeFastMode).toBe(false);
+    });
+    await withCommandInstance({ engine: "kimi" }, async (send, stateDir) => {
+      expect((await send("/fast on")).join("\n")).toContain("does not offer a native Fast Mode");
       expect((await readConfig(stateDir)).codexServiceTier).toBeUndefined();
+      expect((await readConfig(stateDir)).claudeFastMode).toBeUndefined();
     });
   });
 
