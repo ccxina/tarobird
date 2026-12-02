@@ -1108,13 +1108,20 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     { scenario: "one new active-branch entry", outcomes: ["applied"] },
     { scenario: "one new entry for two steers", outcomes: ["applied", "dropped"] },
     { scenario: "one live adoption also in history", outcomes: ["applied", "dropped"] },
+    { scenario: "delayed main prompt event", outcomes: ["dropped"] },
+    { scenario: "late main event and distinct durable steering", outcomes: ["applied"] },
+    { scenario: "replayed live event", outcomes: ["applied", "dropped"] },
+    { scenario: "distinct live event with the main prompt text", outcomes: ["applied"] },
     { scenario: "an entry on another branch", outcomes: ["dropped"] },
     { scenario: "no pre-turn boundary", outcomes: ["dropped"] },
   ])("requires fresh OMP steering transcript evidence: $scenario", async ({ scenario, outcomes }) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-steer-transcript-"));
     dirs.push(dir);
     const steerText = "Keep the current plan";
-    const promptText = scenario === "matching main prompt only" ? steerText : "Review the record";
+    const lateMain = scenario === "delayed main prompt event" || scenario === "late main event and distinct durable steering";
+    const distinctLive = scenario === "distinct live event with the main prompt text";
+    const sameAsPrompt = scenario === "matching main prompt only" || lateMain || distinctLive;
+    const promptText = sameAsPrompt ? steerText : "Review the record";
     const messages: OmpSessionEntry[] = [
       { id: "earlier", parentId: null, type: "message", message: { role: "user", content: steerText } },
       { id: "boundary", parentId: "earlier", type: "message", message: { role: "assistant", content: "Past answer" } },
@@ -1132,7 +1139,11 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       } else if (cmd.type === "prompt") {
         reply();
         rpc.send({ type: "agent_start" });
-        append("main", { role: "user", content: promptText });
+        const main = { role: "user", content: promptText, timestamp: 1000 };
+        append("main", main);
+        if (distinctLive) {
+          rpc.send({ type: "message_start", messageId: "native-main", message: main });
+        }
         finish = () => {
           if (scenario === "one new active-branch entry" || scenario === "one new entry for two steers" || scenario === "no pre-turn boundary") {
             append("new-steer", { role: "user", content: steerText });
@@ -1146,10 +1157,16 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
           rpc.send({ type: "prompt_result", id: cmd.id, agentInvoked: true, status: "completed", sessionSettled: true });
         };
       } else if (cmd.type === "steer") {
-        if (scenario === "one live adoption also in history" && leafId === "main") {
-          const message = { role: "user", content: steerText };
-          append("live-steer", message);
-          rpc.send({ type: "message_start", messageId: "live-steer", message });
+        if (lateMain) {
+          rpc.send({ type: "message_start", messageId: "native-main", message: messages.at(-1)!.message });
+        }
+        if (distinctLive || ["one live adoption also in history", "replayed live event", "late main event and distinct durable steering"].includes(scenario)) {
+          const message = { role: "user", content: steerText, timestamp: 2000 };
+          const first = leafId === "main";
+          if (first) append("live-steer", message);
+          if (first || scenario === "replayed live event") {
+            rpc.send({ type: "message_start", messageId: "live-steer", message });
+          }
         }
         reply();
       } else return false;
@@ -1162,6 +1179,10 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       for (let index = 0; index < outcomes.length; index++) {
         expect(await adapter.steerActiveTurn("steer-transcript", { text: steerText, onOutcome: outcome => receipts.push([index, outcome]) })).toBe(true);
       }
+      if (distinctLive) {
+        expect(receipts).toEqual([[0, { status: "applied", via: "fold" }]]);
+      }
+      if (lateMain) expect(receipts).toEqual([]);
       finish!();
       expect((await result).text).toBe("Done");
       expect(receipts).toEqual(outcomes.map((status, index) => [index, status === "applied"

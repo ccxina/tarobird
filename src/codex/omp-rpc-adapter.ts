@@ -89,15 +89,20 @@ interface PendingSteer {
   appliedFromStream?: boolean;
 }
 
+interface OmpUserMessageStart {
+  id?: string;
+  message: NonNullable<OmpSessionEntry["message"]>;
+}
+
 interface OmpHistoryInput {
-  promptText: string;
   previousLeaf: string | null;
   previousIds: ReadonlySet<string>;
-  userEvent?: { id?: string; message: NonNullable<OmpSessionEntry["message"]> } | null;
+  userEvent?: OmpUserMessageStart | null;
 }
 
 interface ActiveOmpTurn {
   promptId?: string;
+  promptText?: string;
   manualCompaction?: true;
   input: CodexUserMessageInput;
   textChunks: string[];
@@ -110,6 +115,8 @@ interface ActiveOmpTurn {
   aborting: boolean;
   promptResult?: OmpPromptResultFrame;
   pendingSteers: PendingSteer[];
+  userMessageStarts?: OmpUserMessageStart[];
+  mainMessageStart?: "observed" | "ambiguous";
   compactionId?: string;
   compactionStartedAt?: number;
   humanWaits: number;
@@ -1181,7 +1188,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     const appended = appendedHistoryEntries(history, branch);
     if (!appended) return;
     const [prompt, ...laterInputs] = appended.filter(isUserMessageEntry);
-    if (!prompt || extractMessageText(prompt.message).trim() !== history.promptText.trim()) return;
+    if (!prompt || extractMessageText(prompt.message).trim() !== turn.promptText?.trim()) return;
 
     const available = new Map<string, number>();
     for (const entry of laterInputs) {
@@ -1328,7 +1335,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       const before = await worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>({ type: "get_entries" }, 1500)
         .then(r => r.data).catch(() => undefined);
       if (Array.isArray(before?.entries) && (before.leafId === null || activeEntryBranch(before.entries, before.leafId).length > 0)) {
-        historyInput = { promptText, previousLeaf: before.leafId, previousIds: new Set(before.entries.map(entry => entry.id)) };
+        historyInput = { previousLeaf: before.leafId, previousIds: new Set(before.entries.map(entry => entry.id)) };
       }
     }
     if (this.destroyed || worker.closed) throw destroyedError();
@@ -1344,6 +1351,7 @@ export class OmpRpcAdapter implements CodexAdapter {
         promptId,
         input,
         historyInput,
+        promptText,
         textChunks: [],
         thinkingChunks: [],
         commandOutputs: [],
@@ -1509,7 +1517,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (!text) return reject("not_ready");
 
     const history = turn.historyInput;
-    if (history && history.userEvent === undefined && history.promptText.trim() === text) {
+    if (history && history.userEvent === undefined && turn.promptText?.trim() === text) {
       history.userEvent = null;
     }
     const entry: PendingSteer = { text: input.text, onOutcome: input.onOutcome, confirmed: false, settled: false };
@@ -2175,28 +2183,38 @@ export class OmpRpcAdapter implements CodexAdapter {
 
     if (event.type === "message_start" && turn && event.message && (event.message as { role?: unknown }).role === "user") {
       const delivered = extractMessageText(event.message);
+      const message = event.message as NonNullable<OmpSessionEntry["message"]>;
+      const eventId = typeof event.messageId === "string" && event.messageId ? event.messageId : undefined;
       const history = turn.historyInput;
       if (history) {
-        const message = event.message as NonNullable<OmpSessionEntry["message"]>;
-        const eventId = typeof event.messageId === "string" && event.messageId ? event.messageId : undefined;
         if (history.userEvent === undefined) {
           // The optional stream ID can detect a duplicate event. The durable
           // history ID still comes from the exact payload on the active branch.
-          history.userEvent = turn.sessionPublication && delivered === history.promptText
+          history.userEvent = turn.sessionPublication && delivered === turn.promptText
             && typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? { id: eventId, message } : null;
         } else if (history.userEvent && ((eventId !== undefined && eventId === history.userEvent.id)
           || isDeepStrictEqual(message, history.userEvent.message))) {
           history.userEvent = null;
         }
       }
-      // Detect real adoption of queued steers when omp delivers them into the turn.
-      if (delivered.trim()) {
-        const match = turn.pendingSteers.find(s => !s.settled && s.text.trim() === delivered.trim());
-        if (match) {
-          match.appliedFromStream = true;
-          match.settled = true;
-          match.onOutcome?.({ status: "applied", via: "fold" });
-        }
+      const text = delivered.trim();
+      if (!text) return;
+      const starts = turn.userMessageStarts ??= [];
+      if (starts.some(start => start.id !== undefined && eventId !== undefined
+        ? start.id === eventId : isDeepStrictEqual(start.message, message))) return;
+      starts.push({ id: eventId, message });
+
+      const match = turn.pendingSteers.find(steer => !steer.settled && steer.text.trim() === text);
+      if (text === turn.promptText?.trim() && turn.mainMessageStart !== "observed") {
+        // If admission raced the first same-text event, only the completed
+        // transcript can distinguish the prompt from the pending steering.
+        turn.mainMessageStart ??= match ? "ambiguous" : "observed";
+        return;
+      }
+      if (match) {
+        match.appliedFromStream = true;
+        match.settled = true;
+        match.onOutcome?.({ status: "applied", via: "fold" });
       }
       return;
     }
