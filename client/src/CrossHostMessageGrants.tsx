@@ -138,11 +138,12 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   // Bot settings opens this page for one receiving Bot: list it first. It is
   // never a choice or an edit by itself.
   const ordered = targets.some(bot => bot.id === initialBotId) ? [...targets.filter(bot => bot.id === initialBotId), ...targets.filter(bot => bot.id !== initialBotId)] : targets;
-  const existing = (targetBot: string) => !!view && validSource && !revokeOnly({ sourceHost, sourceBot: source, targetBot }) && allowed(view, { sourceHost, sourceBot: source, targetBot });
-  const checked = (targetBot: string) => edits[targetBot] ?? existing(targetBot);
+  const isRevokeOnlyTarget = (targetBot: string) => validSource && revokeOnly({ sourceHost, sourceBot: source, targetBot });
+  const existing = (targetBot: string) => !!view && validSource && !isRevokeOnlyTarget(targetBot) && allowed(view, { sourceHost, sourceBot: source, targetBot });
+  const checked = (targetBot: string) => isRevokeOnlyTarget(targetBot) ? false : (edits[targetBot] ?? existing(targetBot));
   const visible = ordered.filter(bot => targetName(bot.id).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const pageRows = visible.slice(0, CROSS_HOST_GRANT_PAGE_LIMIT);
-  const rowSelectable = (targetBot: string) => existing(targetBot) || targetBot in edits || canGrant;
+  const rowSelectable = (targetBot: string) => !isRevokeOnlyTarget(targetBot) && (existing(targetBot) || targetBot in edits || canGrant);
   const pageCandidates = pageRows.map(bot => ({
     id: bot.id,
     selectable: rowSelectable(bot.id),
@@ -156,11 +157,17 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const blocked = locked || !!error;
   const selectPageDisabled = locked || pageSelection.eligibleIds.length === 0;
   const formShown = !!view && view.hosts.some(host => host.available);
+  useEffect(() => {
+    if (!internalSource || !Object.keys(draft.current).length) return;
+    // Sender directory reconnected and identified this manual ID as an internal worker:
+    // drop ordinary draft edits so the dedicated revoke-only entry is unlocked immediately.
+    draft.current = {}; setEdits({}); setNotice("");
+  }, [internalSource]);
   useLayoutEffect(() => {
     if (selectPageRef.current) selectPageRef.current.indeterminate = pageSelection.partial;
   }, [formShown, pageSelection.partial, pageSelection.allSelected, selectPageDisabled]);
   const canSave = !!view && dirty && !blocked && changes.length <= 256 && validSource && view.hosts.some(host => host.id === sourceHost)
-    && changes.every(change => !change.allowed || canGrant && live(change.targetBot));
+    && changes.every(change => !isRevokeOnlyTarget(change.targetBot) && (!change.allowed || canGrant && live(change.targetBot)));
   const toggle = (targetBot: string, value: boolean) => {
     if (!current.current || writing.current || !rowSelectable(targetBot)) return;
     const next = { ...draft.current };

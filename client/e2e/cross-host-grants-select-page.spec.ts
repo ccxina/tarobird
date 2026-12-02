@@ -381,3 +381,92 @@ test("Select all on this page respects the 100-row display limit, includes scrol
     await f.close();
   }
 });
+
+test("sender reconnect identifying an internal worker clears ordinary revoke drafts and unlocks dedicated revocation", async ({ page }) => {
+  const receivingBots: [string, string][] = [
+    ["alpha", "开发精灵"],
+    ["beta", "复核助手"],
+    ["gamma", "资料助手"],
+    ["delta", "设计助手"],
+    ["ops_1", "运营甲"],
+    ["ops_2", "运营乙"],
+    ["ops_3", "运营丙"],
+  ];
+  const f = await setupCrossHostFixture(page, receivingBots);
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  try {
+    await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "worker", targetBot: "alpha" }, guard);
+    await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "remote", targetBot: "beta" }, guard);
+
+    let blockPeerWs = false;
+    const peerSockets: Array<{ close: () => void }> = [];
+    const peerHostPort = new URL(f.peer.url).host;
+    await page.routeWebSocket(new RegExp(`^wss?://${peerHostPort.replaceAll(".", "\\.")}/`), (ws) => {
+      if (blockPeerWs) {
+        ws.close();
+        return;
+      }
+      const server = ws.connectToServer();
+      peerSockets.push({ close: () => { try { ws.close(); } catch {} try { server.close(); } catch {} } });
+      ws.onMessage((msg) => server.send(msg));
+      server.onMessage((msg) => ws.send(msg));
+    });
+
+    await f.pairAll();
+    let writes = 0;
+    await page.route("**/api/bot-messages/cross-host-grants", async (route) => {
+      if (route.request().method() === "POST") writes++;
+      await route.continue();
+    });
+
+    await openCrossHostGrants(page);
+    const p = page.locator(".cross-host-message-grants");
+    const selectPage = p.getByRole("checkbox", { name: "全选本页", exact: true });
+    const search = p.getByRole("textbox", { name: "查找接收方 Bot", exact: true });
+    const saveButton = p.getByRole("button", { name: "保存授权", exact: true });
+    const dedicatedRevoke = p.locator(".cross-grants-unavailable").getByRole("button", { name: "撤销 来源电脑 · worker → 授权接收主机 · 开发精灵", exact: true });
+
+    await p.getByText("说明与手动 Bot ID", { exact: true }).click();
+    await p.getByRole("button", { name: "使用 Bot ID", exact: true }).click();
+    await p.getByLabel("发送方 Bot ID", { exact: true }).fill("worker");
+    await expect(p.getByRole("alert")).toContainText("内部执行者不参与手动消息授权");
+
+    // Disconnect only the sender Hub WebSocket: worker role is temporarily unknown, so ordinary form enables.
+    blockPeerWs = true;
+    for (const sock of peerSockets.splice(0)) sock.close();
+    await expect(p.getByRole("alert")).toHaveCount(0);
+    await search.fill("开发精灵");
+    await expect(selectPage).toBeEnabled();
+    await expect(selectPage).toBeChecked();
+
+    // Uncheck via Select all on this page -> creates an ordinary revoke draft while offline (0 POSTs).
+    await selectPage.click();
+    await expect(selectPage).not.toBeChecked();
+    await expect(saveButton).toBeEnabled();
+    expect(writes).toBe(0);
+
+    // Reconnect sender Hub -> App re-identifies worker, clears the invalid ordinary draft, disables Save/rows/Select-all, and unlocks dedicated revoke.
+    blockPeerWs = false;
+    await expect(p.getByRole("alert")).toContainText("内部执行者不参与手动消息授权", { timeout: 15_000 });
+    await expect(saveButton).toBeDisabled();
+    await expect(selectPage).toBeDisabled();
+    await expect(selectPage).not.toBeChecked();
+    await expect(selectPage).toHaveJSProperty("indeterminate", false);
+    const alphaRow = p.getByRole("checkbox", { name: "允许 来源电脑 · worker → 开发精灵", exact: true });
+    await expect(alphaRow).toBeDisabled();
+    await expect(alphaRow).not.toBeChecked();
+    await expect(dedicatedRevoke).toBeEnabled();
+    expect(writes).toBe(0);
+
+    // Confirm dedicated revoke removes only the worker grant and preserves the ordinary grant.
+    await dedicatedRevoke.click();
+    await expect(p.getByRole("status")).toHaveText("已撤销授权，并从接收主机核对生效。");
+    expect(writes).toBe(1);
+    const remaining = (await f.hub.botMessages.readCrossHostGrants("owner", guard)).grants;
+    expect(remaining).toEqual([{ sourceHost: f.peerHostId, sourceBot: "remote", targetBot: "beta" }]);
+    expect(errors).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
