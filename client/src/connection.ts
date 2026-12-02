@@ -66,7 +66,7 @@ import { rememberRouteTrust } from "./route-trust.js";
 import { connectionErrorMessage, connectionVerificationFailure, nativeLifecycleErrorCode } from "./connection-verification.js";
 import { classifyRouteTransportFailure, diagnoseRouteFailures, type RouteDiagnosis } from "./route-diagnostics.js";
 import { runtimeHostId } from "./host-registry.js";
-import { isEdgeTlsRoute, orderedRoutes, localRoutesSchema, deploymentSchema, deploymentMatchesRoutes, type Deployment, type RouteHealth } from "../../src/client-protocol/routes.js";
+import { isEdgeTlsRoute, isRelayRoute, orderedRoutes, localRoutesSchema, deploymentSchema, deploymentMatchesRoutes, type Deployment, type RouteHealth } from "../../src/client-protocol/routes.js";
 import { HOST_CLOUDFLARE_CAPABILITY, HOST_CLOUDFLARE_PATH, HOST_CLOUDFLARE_QUICK_PATH, cloudflareQuickActionProofText, cloudflareQuickActionSchema, cloudflareUpdateProofText, cloudflareUpdateSchema, cloudflareViewSchema, type CloudflareQuickAction, type CloudflareUpdate, type CloudflareView } from "../../src/client-protocol/cloudflare.js";
 import { avatarSchema, avatarKey, profileUserSchema, type ProfileAvatar, type ProfileCache, type AvatarTarget } from "../../src/client-protocol/avatars.js";
 import type { CreateBotInput } from "../../src/client-protocol/bots.js";
@@ -91,6 +91,7 @@ import { z } from "zod";
 import { AUDIO_RECORDING_CAPABILITY, CAPABILITIES, REQUEST_LOCALES_CAPABILITY, MAX_FRAME_BYTES, MAX_FILE_BYTES, uploadLimitsSchema, clientFrameSchema, conversationSchema, eventSchema, type ClientFrame, type Conversation, type Json } from "../../src/client-protocol/index.js";
 import { CONVERSATION_SYNC_CAPABILITY, SNAPSHOT_ACTIVITY_CAPABILITY, SYNC_LINEAGE_CAPABILITY, snapshotFrameSchema } from "../../src/client-protocol/snapshot.js";
 import { cache as legacyCache, type ClientCache, type OutboxEntry, type Identity, type Route, type PendingPairing, type PendingPinChange } from "./storage.js";
+import type { WatchEnqueue } from "./apple-watch-contract.js";
 import { screenQualityProfile } from "../../src/client-protocol/screen-quality.js";
 import { screenRtcOfferText } from "../../src/client-protocol/screen-rtc.js";
 import { screenViewerRtcAvailable } from "./mobile-screen-viewer-transport.js";
@@ -498,17 +499,19 @@ export class HubConnection {
   }
   private async selectRoute(allowCooldown = false, generation = this.generation): Promise<{ route: Route; latency: number }> {
     rememberRouteTrust(this.identity.routes, this.identity.hubPublicKey);
-    const configuredRoutes = this.identity.routes, routes = orderedRoutes(configuredRoutes);
-    // Probe the last working path first. At most four requests per host enter
-    // the shared transport queue, so a large route list cannot monopolize it.
-    // Reserve the 4th initial slot for the first VPS relay when 4+ direct routes
-    // would otherwise starve relay fallback behind unreachable LAN candidates.
-    const last = routes.findIndex(route => route.url === this.lastConnectedUrl);
-    if (last > 0) routes.unshift(...routes.splice(last, 1));
-    if (routes.length > 4 && !routes.slice(0, 4).some(route => route.name === "VPS")) {
-      const firstRelay = routes.findIndex(route => route.name === "VPS");
-      if (firstRelay >= 4) routes.splice(3, 0, ...routes.splice(firstRelay, 1));
-    }
+    const configuredRoutes = this.identity.routes, prioritized = orderedRoutes(configuredRoutes);
+    // Keep the last working path first unless it is cooling down. Give two
+    // relays a slot in the initial four so stale LAN addresses cannot make the
+    // backup relay wait for the first pass of probe deadlines.
+    const last = prioritized.findIndex(route => route.url === this.lastConnectedUrl);
+    if (last > 0) prioritized.unshift(...prioritized.splice(last, 1));
+    const now = Date.now();
+    const cooling = (route: Route) => (this.failedRoutes.get(route.url)?.until ?? 0) > now;
+    prioritized.sort((a, b) => Number(cooling(a)) - Number(cooling(b)));
+    const parallel = 4;
+    const firstRelays = prioritized.filter(route => isRelayRoute(route) && !cooling(route)).slice(0, 2);
+    const firstBatch = new Set([...firstRelays, ...prioritized.filter(route => !firstRelays.includes(route)).slice(0, parallel - firstRelays.length)]);
+    const routes = [...prioritized.filter(route => firstBatch.has(route)), ...prioritized.filter(route => !firstBatch.has(route))];
     const batch = ++this.probeBatch;
     const current = () => !this.closed && generation === this.generation && configuredRoutes === this.identity.routes && batch === this.probeBatch;
     // Drain canceled work before another batch enters the queue. Cold-start
@@ -519,7 +522,8 @@ export class HubConnection {
     const settled: (RouteHealth | undefined)[] = [];
     const attemptErrors = new Map<string, unknown>();
     let localFailure: string | undefined, cursor = 0;
-    let release: (() => void) | undefined, grace: ReturnType<typeof setTimeout> | undefined;
+    let release: (() => void) | undefined;
+    let grace: ReturnType<typeof setTimeout> | undefined, fallbackGrace: ReturnType<typeof setTimeout> | undefined;
     const early = allowCooldown ? new Promise<void>(resolve => { release = resolve; }) : undefined;
     const probe = async (route: Route): Promise<RouteHealth> => {
       const started = performance.now();
@@ -550,13 +554,20 @@ export class HubConnection {
         this.update({ routeHealth: settled.filter((value): value is RouteHealth => !!value) });
         // A blackholed route must not delay a reachable alternative. Late
         // health results are informational; only the authenticated WS is live.
-        if (release && !grace && (result.status === "reachable" || result.status === "cooldown")) grace = setTimeout(release, 200);
+        if (release && !grace && (result.status === "reachable" || result.status === "cooldown")) {
+          // HTTP health alone has not cleared a past WebSocket failure, even
+          // after the cooldown expires. Currently unfailed routes get first
+          // choice, with a deadline if every other route is a black hole.
+          if (result.status === "reachable" && !this.failedRoutes.has(result.url)) grace = setTimeout(release, 200);
+          else if (!fallbackGrace) fallbackGrace = setTimeout(release, 1000);
+        }
       }
     };
-    const all = Promise.all(Array.from({ length: Math.min(4, routes.length) }, worker));
+    const all = Promise.all(Array.from({ length: Math.min(parallel, routes.length) }, worker));
     const completion = all.then(() => undefined); this.probeCompletion = completion;
     void completion.finally(() => { if (this.probeCompletion === completion) this.probeCompletion = undefined; controller.abort(); }).catch(() => undefined);
-    await (early ? Promise.race([all, early]) : all); clearTimeout(grace); release = undefined;
+    await (early ? Promise.race([all, early]) : all); clearTimeout(grace); clearTimeout(fallbackGrace); release = undefined;
+    if (!current()) throw new Error("route_probe_superseded");
     const probes = this.routePerformance.rank(settled.filter((value): value is RouteHealth => !!value), Date.now());
     const candidate = (allowCooldown ? probes.find(probe => probe.status === "reachable" && !this.failedRoutes.has(probe.url)) : undefined)
       ?? probes.find(probe => probe.status === "reachable")
@@ -597,10 +608,21 @@ export class HubConnection {
       // the cold-start race can select the faster relay forever. Consume the
       // verified target once; edits, expiry and failures restore normal probing.
       // The new socket still performs the full TLS/Hub identity handshake.
-      const chosen = handoff && handoff.routes === this.identity.routes && handoff.expiresAt > Date.now()
-        && (this.failedRoutes.get(handoff.route.url)?.until ?? 0) <= Date.now()
-        ? { route: handoff.route, latency: handoff.latency } : await this.selectRoute(true, generation);
-      if (generation !== this.generation || this.closed) return;
+      let chosen: { route: Route; latency: number } | undefined;
+      do {
+        const routes = this.identity.routes;
+        try {
+          chosen = handoff && handoff.routes === routes && handoff.expiresAt > Date.now()
+            && (this.failedRoutes.get(handoff.route.url)?.until ?? 0) <= Date.now()
+            ? { route: handoff.route, latency: handoff.latency } : await this.selectRoute(true, generation);
+        } catch (error) {
+          if (routes === this.identity.routes) throw error;
+        }
+        if (generation !== this.generation || this.closed) return;
+        // Before the first connect returns, resume() is still blocked by
+        // bootstrap. A save during that interval needs a fresh selection here.
+        if (routes !== this.identity.routes) chosen = undefined;
+      } while (!chosen);
       const handshakeStarted = performance.now();
       this.update({ ...chosen, routeDiagnosis: undefined, ...(this.state.routeDiagnosis ? { error: undefined } : {}) }); const ws = hubSocket(chosen.route.url, this.identity.hubPublicKey); this.ws = ws;
       let preparation: "socket" | "cache" | "host" | "signature" = "socket";
@@ -854,7 +876,7 @@ export class HubConnection {
           }
           return;
         }
-        if (frame.type === "interaction.ack" && typeof frame.clientActionId === "string") { await this.ack(frame.clientActionId); return; }
+        if (frame.type === "interaction.ack" && typeof frame.clientActionId === "string") { if (!receiveFailed) await this.ack(frame.clientActionId, false, undefined, true); return; }
         if (frame.type === "notifications.changed") { void this.refreshNotificationPreferences().catch(() => undefined); return; }
         if (frame.type === "avatar.updated") { this.acceptAvatar(avatarSchema.parse(frame.avatar)); return; }
         if (frame.type === "bot.status") { this.acceptBot(botSchema.parse(frame.bot)); return; }
@@ -1388,7 +1410,7 @@ export class HubConnection {
     const conversation = conversationSchema.parse(await this.http("/api/conversations", { method: "POST", body: JSON.stringify(frame), signal: timeoutSignal(20_000) }));
     const current = await this.cache.seedConversation(conversation); this.update({}, true); return current;
   }
-  async send(frame: ClientFrame, designComments?: WorkbenchDraft): Promise<void> {
+  async send(frame: ClientFrame, designComments?: WorkbenchDraft, watch?: WatchEnqueue): Promise<void> {
     if (this.pairingRequired) throw new Error(connectionErrorMessage("device_pairing_required"));
     if (this.deviceRevoked) throw new Error(t("此设备已被吊销，请重新配对"));
     if (this.networkBlocked) throw new Error(t("网络授权已失效"));
@@ -1403,7 +1425,8 @@ export class HubConnection {
     if (new TextEncoder().encode(JSON.stringify(frame)).byteLength > MAX_FRAME_BYTES) throw new Error(t("消息过大，请作为文件发送"));
     if ("clientMsgId" in frame || "clientActionId" in frame) {
       if (this.cache.isClosed) { this.cacheUnavailable(); throw new Error(connectionErrorMessage("local_cache_unavailable")); }
-      await this.cache.enqueue(frame, designComments ? { identity: this.identity, userId: this.state.user?.id ?? "", draft: designComments } : undefined); markSendTimingByClientMsgId(frame, "enqueueDoneAt"); this.outboxQueued.forEach(listener => listener(frame)); this.outboxChanged(); this.update({ outbox: (await this.cache.outbox()).length }); await this.flush();
+      if (watch && (watch.identity !== this.identity || watch.userId !== this.state.user?.id)) throw new Error("watch_identity_changed");
+      await this.cache.enqueue(frame, designComments ? { identity: this.identity, userId: this.state.user?.id ?? "", draft: designComments } : undefined, watch); markSendTimingByClientMsgId(frame, "enqueueDoneAt"); this.outboxQueued.forEach(listener => listener(frame)); this.outboxChanged(); this.update({ outbox: (await this.cache.outbox()).length }); await this.flush();
     }
     else { if (this.ws?.readyState !== WebSocket.OPEN || this.state.status !== "online") throw new Error(t("连接恢复后即可操作")); this.ws.send(JSON.stringify(frame)); }
   }
@@ -1473,10 +1496,10 @@ export class HubConnection {
     if (removed && this.inflightEntry?.id === removed.id && this.inflightEntry.order === removed.order) this.inflightEntry = undefined;
     this.settleOutbox(removed, false); if (removed) this.outboxChanged(); await this.flush();
   }
-  private async ack(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance): Promise<void> {
+  private async ack(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance, watchAccepted = messageAccepted): Promise<void> {
     const settled = typeof this.cache.acknowledgeReceipt === "function"
-      ? await this.cache.acknowledgeReceipt(id, messageAccepted, acceptance)
-      : { entry: await this.cache.acknowledge(id, messageAccepted, acceptance), alreadyDeleted: false };
+      ? await this.cache.acknowledgeReceipt(id, messageAccepted, acceptance, watchAccepted)
+      : { entry: await this.cache.acknowledge(id, messageAccepted, acceptance, watchAccepted), alreadyDeleted: false };
     // Another window sharing this cache may have committed the deletion first.
     // Our own sent entry still proves what this authenticated ACK confirms.
     // An already-committed deletion tombstone retires immediately without
@@ -1532,6 +1555,9 @@ export class HubConnection {
         this.identity.pendingPairing = options.pairing.next;
       } else await this.cache.saveIdentityRoutes({ ...this.identity }, routes, deployment);
       this.identity.routes = routes; this.identity.deployment = deployment;
+      // A replaced route can be stalled until the probe deadline. Release
+      // its transport slot so the new configuration is checked promptly.
+      this.probeAbort?.abort();
       rememberRouteTrust(routes, this.identity.hubPublicKey);
       this.routeHandoff = undefined;
       this.routePerformance.retain(routes.map(route => route.url));
