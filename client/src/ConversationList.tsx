@@ -31,6 +31,7 @@ import { RenameConversation } from "./RenameConversation.js";
 import { RemoveConversation } from "./RemoveConversation.js";
 import { GroupSettings } from "./GroupSettings.js";
 import { BotSettings } from "./BotSettings.js";
+import { isLiveConversation, resolveConversationSettingsBots, resolveSidebarBotSettingsTargets, type SidebarBotSettingsRequest } from "./conversation-bot-settings.js";
 import { RuntimeHostContext } from "./RuntimeHost.js";
 export type SidebarSlice = { kind: "bot"; id: string } | { kind: "conversation"; id: string; inbox?: InboxRow } | { kind: "folders" } | { kind: "folder"; folderId: string | null; crossHost: CrossHostFolderActionsContext };
 
@@ -68,27 +69,47 @@ export const ConversationList = memo(function ConversationList({ connection, hos
   const [menu, setMenu] = useState<{ conversation: Conversation; point: { x: number; y: number } }>();
   const [botMenu, setBotMenu] = useState<{ id: string; point: { x: number; y: number } }>();
   const [editingGroup, setEditingGroup] = useState<{ id: string; members: boolean }>();
-  const [settingsBot, setSettingsBot] = useState<string>();
+  const [settingsBot, setSettingsBot] = useState<SidebarBotSettingsRequest>();
+  const settingsOrigin = useRef<SidebarBotSettingsRequest | undefined>(undefined);
+  if (settingsBot) settingsOrigin.current = settingsBot;
   const botTrigger = useRef<HTMLElement | null>(null);
   const [renaming, setRenaming] = useState<Conversation>();
   const trigger = useRef<HTMLElement | null>(null);
+  const settingsReturn = useMemo(() => ({
+    get current() {
+      const origin = settingsOrigin.current;
+      if (origin?.kind === "conversation") {
+        return trigger.current?.isConnected ? trigger.current : rows.current.get(origin.id) ?? null;
+      }
+      return botTrigger.current;
+    },
+  }), []);
+  const botsById = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
+  const conversationsById = useMemo(() => new Map(conversations.map(c => [c.id, c])), [conversations]);
+  const settingsTargets = useMemo(
+    () => resolveSidebarBotSettingsTargets(settingsBot, conversationsById, botsById, labels),
+    [settingsBot, conversationsById, botsById, labels],
+  );
   useEffect(() => { setEditingAvatar(undefined); setMoving(undefined); setMenu(undefined); setBotMenu(undefined); setSettingsBot(undefined); setEditingGroup(undefined); setRenaming(undefined); setRemoving(undefined); setActionError(""); }, [selected, visible, connection, layout]);
   useEffect(() => {
-    if (menu && !conversations.some(c => c.id === menu.conversation.id && !c.archived)) setMenu(undefined);
-    if (editingAvatar && !conversations.some(c => c.id === editingAvatar && !c.archived)) setEditingAvatar(undefined);
-    if (editingGroup && !conversations.some(c => c.id === editingGroup.id && !c.archived)) setEditingGroup(undefined);
-    if (renaming && !conversations.some(c => c.id === renaming.id && !c.archived)) setRenaming(undefined);
-  }, [conversations, menu, renaming, editingGroup, editingAvatar]);
+    if (menu && !isLiveConversation(conversationsById.get(menu.conversation.id), conversationsById)) setMenu(undefined);
+    if (editingAvatar && !isLiveConversation(conversationsById.get(editingAvatar), conversationsById)) setEditingAvatar(undefined);
+    if (editingGroup && !isLiveConversation(conversationsById.get(editingGroup.id), conversationsById)) setEditingGroup(undefined);
+    if (renaming && !isLiveConversation(conversationsById.get(renaming.id), conversationsById)) setRenaming(undefined);
+  }, [conversationsById, menu, renaming, editingGroup, editingAvatar]);
   useEffect(() => {
-    if (botMenu && !bots.some(bot => bot.id === botMenu.id)) setBotMenu(undefined);
-    if (settingsBot && !bots.some(bot => bot.id === settingsBot)) setSettingsBot(undefined);
-  }, [bots, botMenu, settingsBot]);
+    if (botMenu && !botsById.has(botMenu.id)) setBotMenu(undefined);
+    if (settingsBot && !settingsTargets.length) setSettingsBot(undefined);
+  }, [botsById, botMenu, settingsBot, settingsTargets.length]);
+  const openBotSettings = (request: SidebarBotSettingsRequest) => {
+    settingsOrigin.current = request;
+    setSettingsBot(request);
+  };
   const openBotMenu = (id: string, row: HTMLButtonElement, point?: { x: number; y: number }) => {
     if (bulk?.active) return;
     const rect = row.getBoundingClientRect(); botTrigger.current = row; setMenu(undefined);
     setBotMenu({ id, point: point ?? { x: rect.left + 20, y: rect.bottom } });
   };
-  const settingsTarget = bots.find(bot => bot.id === settingsBot);
   const avatarTarget = conversations.find(c => c.id === editingAvatar && !c.archived);
   const groupTarget = conversations.find(c => c.id === editingGroup?.id);
   const isGroup = (c: Conversation) => c.type === "group" && !c.parentId;
@@ -98,7 +119,12 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     const rect = node.getBoundingClientRect();
     setMenu({ conversation, point: point ?? { x: rect.left + 20, y: rect.bottom } });
   };
-  const menuTarget = conversations.find(c => c.id === menu?.conversation.id);
+  const menuTargetRaw = menu ? conversationsById.get(menu.conversation.id) : undefined;
+  const menuTarget = isLiveConversation(menuTargetRaw, conversationsById) ? menuTargetRaw : undefined;
+  const menuBots = useMemo(
+    () => resolveConversationSettingsBots(menuTarget, botsById, labels),
+    [menuTarget, botsById, labels],
+  );
   const canEdit = (conversation: Conversation) => state.status === "online" && state.user?.id === conversation.ownerId;
   const pin = async (id: string, value: boolean, scope: "group" | "global" = "group") => {
     if (pinBusy) return;
@@ -130,8 +156,6 @@ export const ConversationList = memo(function ConversationList({ connection, hos
       return find(".folder-heading", node => node.dataset.renameFolderId === folder);
     });
   }, [foldScope, pins, globalPins, menu, layout, conversations, connection]);
-  const botsById = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
-  const conversationsById = useMemo(() => new Map(conversations.map(c => [c.id, c])), [conversations]);
   const pinSet = useMemo(() => new Set(pins), [pins]);
   const globalPinSet = useMemo(() => new Set(globalPins), [globalPins]);
   const parent = conversationsById.get(selected)?.parentId;
@@ -275,7 +299,11 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     </>}
     {actionError && <p className="error-text" role="alert">{actionError}</p>}
     {visible && menu && menuTarget && <DesktopMenu id={`${prefix}_actions`} label={isGroup(menuTarget) ? t("群组操作") : t("对话操作")} open point={menu.point} placement="down-start" trigger={trigger} close={() => setMenu(undefined)}>
-      {isGroup(menuTarget) && <><button type="button" role="menuitem" onClick={() => setEditingGroup({ id: menuTarget.id, members: false })}><Settings size={16}/>{t("群组设置")}</button><button type="button" role="menuitem" disabled={!canEdit(menuTarget)} onClick={() => setEditingGroup({ id: menuTarget.id, members: true })}><UsersRound size={16}/>{t("添加 / 移除 Bot")}</button><hr/></>}
+      {(isGroup(menuTarget) || layout === "conversations") && <>
+        {isGroup(menuTarget) && <><button type="button" role="menuitem" onClick={() => setEditingGroup({ id: menuTarget.id, members: false })}><Settings size={16}/>{t("群组设置")}</button><button type="button" role="menuitem" disabled={!canEdit(menuTarget)} onClick={() => setEditingGroup({ id: menuTarget.id, members: true })}><UsersRound size={16}/>{t("添加 / 移除 Bot")}</button></>}
+        {layout === "conversations" && <button type="button" role="menuitem" disabled={!menuBots.length} onClick={() => { if (menuBots.length) openBotSettings({ kind: "conversation", id: menuTarget.id }); }}><Settings size={16}/>{t("Bot 设置")}</button>}
+        <hr/>
+      </>}
       {bulk && <button type="button" role="menuitem" onClick={() => { bulk.begin(connection, menuTarget, trigger.current); setMenu(undefined); }}><ListChecks size={16}/>{t("多选")}</button>}
       <button type="button" role="menuitem" disabled={pinBusy} onClick={() => { void pin(menuTarget.id, !globalPins.includes(menuTarget.id), "global"); }}>{globalPins.includes(menuTarget.id) ? <PinOff size={16}/> : <Pin size={16}/>}<span>{globalPins.includes(menuTarget.id) ? t("取消全局置顶") : t("全局置顶")}</span></button>
       <button type="button" role="menuitem" disabled={pinBusy} onClick={() => { void pin(menuTarget.id, !pins.includes(menuTarget.id)); }}>{pins.includes(menuTarget.id) ? <PinOff size={16}/> : <Pin size={16}/>}<span>{pins.includes(menuTarget.id) ? t("取消分组置顶") : t("分组置顶")}</span></button>
@@ -287,7 +315,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
       {!canEdit(menuTarget) && <p className="desktop-menu-note">{state.status !== "online" ? t("连接恢复后即可操作") : t("仅对话创建者可修改或删除此对话。")}</p>}
     </DesktopMenu>}
     {visible && botMenu && <DesktopMenu id={`${prefix}_bot_actions`} label={t("Bot 操作")} className="sidebar-list-menu" open point={botMenu.point} placement="down-start" trigger={botTrigger} close={() => setBotMenu(undefined)}>
-      <button type="button" role="menuitem" onClick={() => setSettingsBot(botMenu.id)}><Settings size={16}/>{t("Bot 设置")}</button>
+      <button type="button" role="menuitem" onClick={() => openBotSettings({ kind: "bot", id: botMenu.id })}><Settings size={16}/>{t("Bot 设置")}</button>
       <button type="button" role="menuitem" onClick={() => { botFolds.set(botMenu.id, false); newChat(botMenu.id); }}><MessageSquarePlus size={16}/>{t("新建对话")}</button>
       <hr/>
       <button type="button" role="menuitem" onClick={() => openBot(botMenu.id, "capabilities")}><Plug size={16}/>Skills &amp; MCP</button>
@@ -308,7 +336,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
         select(next?.id ?? "");
       }
     }}/></RuntimeHostContext.Provider>}
-    {visible && settingsTarget && <RuntimeHostContext.Provider value={hostName}><BotSettings key={settingsTarget.id} connection={connection} bot={settingsTarget} name={labels.get(settingsTarget.id) ?? settingsTarget.name} close={() => setSettingsBot(undefined)} returnFocus={botTrigger}/></RuntimeHostContext.Provider>}
+    {visible && settingsBot && settingsTargets[0] && <RuntimeHostContext.Provider value={hostName}><BotSettings key={`${settingsBot.kind}:${settingsBot.id}`} connection={connection} bot={settingsTargets[0]} name={settingsTargets[0].name} choices={settingsTargets} close={() => setSettingsBot(undefined)} returnFocus={settingsReturn}/></RuntimeHostContext.Provider>}
     {visible && renaming && <RuntimeHostContext.Provider value={hostName}><RenameConversation key={renaming.id} connection={connection} conversation={renaming} returnFocus={trigger} close={() => setRenaming(undefined)}/></RuntimeHostContext.Provider>}
     </>, document.body)}
   </Container>;
