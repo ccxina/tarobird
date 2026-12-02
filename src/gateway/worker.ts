@@ -132,8 +132,8 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         Object.assign(process.env, workerEnv);
         const startupConfig = await loadInstanceConfig(stateDir);
         const cliLaunchEnv = pickEngineLaunchEnv(process.env);
-        let cliSnapshot = inspectEngineCli(startupConfig.engine, cliLaunchEnv);
-        if (requireCliReady && !cliSnapshot.fingerprint) {
+        const startupSnapshot = inspectEngineCli(startupConfig.engine, cliLaunchEnv);
+        if (requireCliReady && !startupSnapshot.fingerprint) {
           restarting = true;
           startupComplete = true;
           await notifyWorkerCliNotReady(startupConfig.engine);
@@ -149,10 +149,16 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         }
         if (stopRequested) break startup;
         // Re-check right before adapter creation and report the worker's
-        // authoritative CLI snapshot + launch env to the parent watcher.
+        // authoritative CLI snapshot + launch env ONCE to the parent watcher.
         const postMigrationConfig = await loadInstanceConfig(stateDir);
-        cliSnapshot = inspectEngineCli(postMigrationConfig.engine, cliLaunchEnv);
-        if (requireCliReady && !cliSnapshot.fingerprint) {
+        const cliSnapshot = inspectEngineCli(postMigrationConfig.engine, cliLaunchEnv);
+        if (
+          requireCliReady
+          && (
+            !cliSnapshot.fingerprint
+            || (startupSnapshot.engine === cliSnapshot.engine && startupSnapshot.fingerprint && cliSnapshot.fingerprint !== startupSnapshot.fingerprint)
+          )
+        ) {
           restarting = true;
           startupComplete = true;
           await notifyWorkerCliNotReady(postMigrationConfig.engine);
@@ -163,22 +169,31 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         workerBridge = bridge;
         const config = await loadInstanceConfig(stateDir), runtime = createCoreServiceRuntime({ transcribeMedia: createDefaultTranscribeVoice({ stateDir, ...(process.env.ASR_MAX_AUDIO_SECONDS ? { maxAudioSeconds: Number(process.env.ASR_MAX_AUDIO_SECONDS) } : {}) }) });
         // Re-verify CLI readiness immediately before opening the Hub WebSocket
-        // so a CLI disappearing during startup never connects and consumes queued turns.
+        // so a CLI disappearing or changing during startup never connects with a mismatched baseline.
         const preAttachSnapshot = inspectEngineCli(config.engine, cliLaunchEnv);
-        if (requireCliReady && !preAttachSnapshot.fingerprint) {
+        if (
+          requireCliReady
+          && (
+            !preAttachSnapshot.fingerprint
+            || (config.engine === cliSnapshot.engine && cliSnapshot.fingerprint && preAttachSnapshot.fingerprint !== cliSnapshot.fingerprint)
+          )
+        ) {
           restarting = true;
           startupComplete = true;
           await notifyWorkerCliNotReady(config.engine);
           break startup;
         }
-        if (preAttachSnapshot.fingerprint !== cliSnapshot.fingerprint) {
-          cliSnapshot = preAttachSnapshot;
-          sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
-        }
         let cliAdmissionReadyConfirmed = !requireCliReady;
         const checkCliReadyLive = (): boolean => {
           const latest = inspectEngineCli(config.engine, cliLaunchEnv);
-          if (!latest.fingerprint) {
+          // Never overwrite the worker's loaded CLI baseline with a newer on-disk
+          // generation: an already-spawned engine child still runs `cliSnapshot`,
+          // so any missing or changed on-disk fingerprint before commit must defer
+          // input and hand off to BotManager's settle-and-respawn flow.
+          if (
+            !latest.fingerprint
+            || (config.engine === cliSnapshot.engine && cliSnapshot.fingerprint && latest.fingerprint !== cliSnapshot.fingerprint)
+          ) {
             if (!restartRequested) {
               restartRequested = true;
               restarting = true;
@@ -189,10 +204,6 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
               idleWatch.want(true);
             }
             return false;
-          }
-          if (latest.fingerprint !== cliSnapshot.fingerprint) {
-            cliSnapshot = latest;
-            sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
           }
           return true;
         };

@@ -69,7 +69,7 @@ function fakeChild(pid = 10_000): ChildProcess {
  * are genuinely tested; `gen` identifies which installed generation ran each turn. */
 async function writeSyntheticCodexCli(
   filePath: string,
-  options: { gen: string; logFile: string; gateFile?: string; stallThreadStartFile?: string; atomicReplace?: boolean },
+  options: { gen: string; logFile: string; gateFile?: string; stallThreadStartFile?: string; holdThreadStartFile?: string; atomicReplace?: boolean },
 ): Promise<void> {
   const script = `#!/usr/bin/env node
 import { appendFileSync, existsSync } from "node:fs";
@@ -79,6 +79,7 @@ const GEN = ${JSON.stringify(options.gen)};
 const LOG_FILE = ${JSON.stringify(options.logFile)};
 const GATE_FILE = ${JSON.stringify(options.gateFile ?? "")};
 const STALL_THREAD_START_FILE = ${JSON.stringify(options.stallThreadStartFile ?? "")};
+const HOLD_THREAD_START_FILE = ${JSON.stringify(options.holdThreadStartFile ?? "")};
 
 if (process.argv.includes("--version") || process.argv.includes("-V")) {
   process.stdout.write("codex-cli 0.172.0\\n");
@@ -138,6 +139,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       return;
     }
     const threadId = "thr_fixture_" + process.pid + "_" + (++threadSeq);
+    if (HOLD_THREAD_START_FILE && existsSync(HOLD_THREAD_START_FILE)) {
+      log({ event: "thread.start.held", id: msg.id, threadId });
+      void (async () => {
+        while (existsSync(HOLD_THREAD_START_FILE)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        log({ event: "thread.start", threadId });
+        send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+      })();
+      return;
+    }
     log({ event: "thread.start", threadId });
     send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
     return;
@@ -3518,4 +3530,93 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       await expect(promise).resolves.toEqual({ text: "RECOVERED_AFTER_COMMIT" });
     }
   }, 30_000);
+
+  it("does not overwrite loaded CLI baseline when v3 replaces v2 while v2 app-server awaits thread/start, deferring queued work onto a fresh v3 worker", async () => {
+    const root = await makeTempDir("cli-update-v2-v3-baseline-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex-v123.jsonl");
+    const gateFile = path.join(root, "turn1.gate");
+    const holdThreadFile = path.join(root, "thread-start.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeFile(gateFile, "1", "utf8");
+    await writeSyntheticCodexCli(codexBin, { gen: "base-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-v123-baseline", name: "Baseline Bot", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 15_000, "v123_bot_online");
+    const pid1 = mgr.childPids().get(bot.id)!;
+    expect(pid1).toBeTypeOf("number");
+
+    const conv1 = await hub.store.createConversation("owner", [bot.id], "Conv 1", "conv-v123-1");
+    const conv2 = await hub.store.createConversation("owner", [bot.id], "Conv 2", "conv-v123-2");
+
+    // Start Turn 1 on v1 and hold it so v2 triggers an idle restart.
+    await hub.store.sendMessage("owner", { conversationId: conv1.id, clientMsgId: "v123-1", text: "HOLD_TURN_V123_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && e.gen === "base-v1"), 15_000, "v123_t1_held");
+
+    // Atomically install v2 (which holds thread/start via holdThreadFile) and wait for idle restart to confirm.
+    await writeFile(holdThreadFile, "1", "utf8");
+    await writeSyntheticCodexCli(codexBin, { gen: "base-v2", logFile, gateFile, holdThreadStartFile: holdThreadFile, atomicReplace: true });
+    await until(() => mgr.isRestartPending(bot.id), 15_000, "v123_v2_restart_pending");
+
+    // Queue Turn 2 on Conv 2 while v1 is finishing Turn 1, then release Turn 1 so v2 boots.
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv2.id, clientMsgId: "v123-2", text: "SURVIVES_V2_TO_V3_BASELINE", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await rm(gateFile, { force: true });
+
+    // Wait for v2 worker to boot and v2 app-server to hold Turn 2's thread/start!
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1;
+    }, 15_000, "v123_v2_booted");
+    const pid2 = mgr.childPids().get(bot.id)!;
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "thread.start.held" && e.gen === "base-v2"), 15_000, "v123_v2_thread_start_held");
+
+    // Verify Turn 2 has zero turn/start yet and delivery is still pending.
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_V2_TO_V3_BASELINE"))).toBe(false);
+    expect((await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [bot.id, msg2.id]))?.status).toBe("pending");
+
+    // Atomically replace same-path CLI with complete same-version v3 while v2 holds thread/start, then release thread/start!
+    await writeSyntheticCodexCli(codexBin, { gen: "base-v3", logFile, atomicReplace: true });
+    await rm(holdThreadFile, { force: true });
+
+    // v2 worker must NOT overwrite its baseline with v3 or execute Turn 2; it must defer, exit, and hand off to a fresh v3 worker!
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1 && pid !== pid2;
+    }, 15_000, "v123_v3_booted");
+    await until(async () => (await botRepliesInConversation(hub, conv2.id)).some(t => t.includes("SURVIVES_V2_TO_V3_BASELINE")), 20_000, "v123_t2_done_on_v3");
+
+    // Also verify a subsequent Turn 3 runs on base-v3 (no lingering v2 worker).
+    await hub.store.sendMessage("owner", { conversationId: conv2.id, clientMsgId: "v123-3", text: "FOLLOWUP_AFTER_V3_BOOT", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await botRepliesInConversation(hub, conv2.id)).some(t => t.includes("FOLLOWUP_AFTER_V3_BOOT")), 15_000, "v123_t3_done_on_v3");
+
+    const events = await readEventLog(logFile);
+    expect(events.filter(e => e.event === "turn.completed" && String(e.prompt ?? "").includes("SURVIVES_V2_TO_V3_BASELINE")).map(e => e.gen)).toEqual(["base-v3"]);
+    expect(events.filter(e => e.event === "turn.completed" && String(e.prompt ?? "").includes("FOLLOWUP_AFTER_V3_BOOT")).map(e => e.gen)).toEqual(["base-v3"]);
+    expect(events.some(e => e.event === "turn.completed" && e.gen === "base-v2")).toBe(false);
+
+    const conv2Replies = await botRepliesInConversation(hub, conv2.id);
+    expect(conv2Replies.filter(t => t.includes("SURVIVES_V2_TO_V3_BASELINE"))).toHaveLength(1);
+    expect(conv2Replies.find(t => t.includes("SURVIVES_V2_TO_V3_BASELINE"))).toContain("CODEX_REPLY[base-v3|");
+    expect(conv2Replies.find(t => t.includes("FOLLOWUP_AFTER_V3_BOOT"))).toContain("CODEX_REPLY[base-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id IN (?,?) AND status='error'", [conv1.id, conv2.id])).toHaveLength(0);
+  }, 60_000);
 });
