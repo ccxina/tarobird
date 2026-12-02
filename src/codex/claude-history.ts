@@ -23,6 +23,8 @@ export interface ClaudeHistoryRequest {
   operation: "inspect" | "fork";
   sessionId: string;
   workspace: string;
+  /** Inspection used only for state display. The helper still validates the complete chain. */
+  summaryOnly?: true;
   /** Fork only: the last message to keep, inclusive. */
   upToMessageId?: string;
   /** Fork only: the helper refuses, before writing, when the session's head is not this. */
@@ -33,7 +35,7 @@ export interface ClaudeHistoryRequest {
 export interface ClaudeHistoryMessage { uuid: string; type: "user" | "assistant" | "system" }
 
 export type ClaudeHistoryReply =
-  | { v: 1; ok: true; sessionId: string; messages?: ClaudeHistoryMessage[]; head?: string }
+  | { v: 1; ok: true; sessionId: string; messages?: ClaudeHistoryMessage[]; hasConversationMessages?: boolean; head?: string }
   | { v: 1; ok: false; phase: "validate" | "inspect" | "fork"; error: { code: string; message: string } };
 
 /** What running the helper once came to. */
@@ -82,6 +84,10 @@ export function parseClaudeHistoryReply(text: string): ClaudeHistoryReply | unde
       messages.push({ uuid: item.uuid, type: item.type });
     }
     reply.messages = messages;
+  }
+  if (record.hasConversationMessages !== undefined) {
+    if (typeof record.hasConversationMessages !== "boolean") return undefined;
+    reply.hasConversationMessages = record.hasConversationMessages;
   }
   if (record.head !== undefined) {
     if (typeof record.head !== "string" || !record.head) return undefined;
@@ -182,18 +188,27 @@ function logHelper(operation: "inspect" | "fork", sessionId: string, outcome: Cl
 }
 
 type Blocked = NonNullable<NativeHistoryState["blocked"]>;
-type Inspected = { messages: ClaudeHistoryMessage[]; head: string } | { rejected: NativeHistoryRejection; detail: string } | { lost: string };
+type InspectionFailure = { rejected: NativeHistoryRejection; detail: string } | { lost: string };
 
-async function inspect(helper: ClaudeHistoryHelper, env: NodeJS.ProcessEnv, sessionId: string, workspace: string, signal?: AbortSignal): Promise<Inspected> {
-  const outcome = await helper({ v: 1, operation: "inspect", sessionId, workspace }, { env, ...(signal ? { signal } : {}) });
+async function readInspection(helper: ClaudeHistoryHelper, env: NodeJS.ProcessEnv, sessionId: string, workspace: string, signal?: AbortSignal, summaryOnly?: true):
+  Promise<(Extract<ClaudeHistoryReply, { ok: true }> & { head: string }) | InspectionFailure> {
+  const outcome = await helper({ v: 1, operation: "inspect", sessionId, workspace, ...(summaryOnly ? { summaryOnly } : {}) }, { env, ...(signal ? { signal } : {}) });
   logHelper("inspect", sessionId, outcome);
   if (outcome.kind === "not-started") return { rejected: "not_ready", detail: outcome.detail };
   if (outcome.kind === "lost") return { lost: outcome.detail };
   const reply = outcome.reply;
   // An inspection writes nothing, so any refusal of it is a refusal.
   if (!reply.ok) return { rejected: refusal(reply.error.code), detail: reply.error.message };
-  if (reply.sessionId !== sessionId || !reply.messages || !reply.head) return { lost: "Claude history helper answered an inspection without the session's messages" };
-  return { messages: reply.messages, head: reply.head };
+  if (reply.sessionId !== sessionId || !reply.head) return { lost: "Claude history helper answered an inspection without the session's history head" };
+  return { ...reply, head: reply.head };
+}
+
+async function inspect(helper: ClaudeHistoryHelper, env: NodeJS.ProcessEnv, sessionId: string, workspace: string, signal?: AbortSignal):
+  Promise<{ messages: ClaudeHistoryMessage[]; head: string } | InspectionFailure> {
+  const read = await readInspection(helper, env, sessionId, workspace, signal);
+  if ("lost" in read || "rejected" in read) return read;
+  if (!read.messages) return { lost: "Claude history helper answered an inspection without the session's messages" };
+  return { messages: read.messages, head: read.head };
 }
 
 /** One signal that fires when either does. */
@@ -206,11 +221,13 @@ export async function claudeHistoryState(input: {
   helper: ClaudeHistoryHelper; env: NodeJS.ProcessEnv; sessionId: string; workspace: string; blocked: () => Blocked | undefined;
   signal?: AbortSignal; lifetime?: AbortSignal;
 }): Promise<NativeHistoryState> {
-  const seen = await inspect(input.helper, input.env, input.sessionId, input.workspace, either(input.signal, input.lifetime));
+  const seen = await readInspection(input.helper, input.env, input.sessionId, input.workspace, either(input.signal, input.lifetime), true);
   if ("lost" in seen) return { head: null, blocked: "not_ready" };
   if ("rejected" in seen) return seen.rejected === "unsupported" ? { head: null } : { head: null, blocked: seen.rejected === "source_missing" ? "source_missing" : "not_ready" };
+  const whole = seen.hasConversationMessages ?? seen.messages?.some(message => message.type !== "system");
+  if (whole === undefined) return { head: null, blocked: "not_ready" };
   const blocked = input.blocked();
-  return { fork: { whole: conversationLength(seen.messages) > 0, anchored: true }, head: seen.head, ...(blocked ? { blocked } : {}) };
+  return { fork: { whole, anchored: true }, head: seen.head, ...(blocked ? { blocked } : {}) };
 }
 
 /** The message a fork at this anchor ends with, when the anchor is one this module could have made. */

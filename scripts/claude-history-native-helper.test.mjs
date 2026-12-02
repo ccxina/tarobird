@@ -51,6 +51,19 @@ test('inspects the complete ordered native chain without returning text or paths
   assert.ok(!JSON.stringify(result).includes(workspace)); assert.ok(!JSON.stringify(result).includes('private fixture text'));
   assert.equal((await handle(request(), sdk)).head, result.head);
 });
+test('summarizes the same validated chain without returning every anchor', async () => {
+  const { sdk } = sdkFixture();
+  const full = await handle(request(), sdk);
+  const summary = await handle(request('inspect', { summaryOnly: true }), sdk);
+  assert.deepEqual(summary, { v: 1, ok: true, sessionId, head: full.head, hasConversationMessages: true });
+  const onlySystem = sdkFixture({
+    getSessionMessages: async () => [{ uuid: ids[0], session_id: sessionId, type: 'system' }],
+  });
+  const system = await handle(request('inspect', { summaryOnly: true }), onlySystem.sdk);
+  assert.equal(system.ok, true);
+  assert.equal(system.hasConversationMessages, false);
+  assert.equal((await handle(request('fork', { summaryOnly: true }), sdk)).error.code, 'invalid_request');
+});
 test('checks expected head and exact inclusive anchor before any write', async () => {
   const { sdk, calls } = sdkFixture(); const state = await handle(request(), sdk);
   assert.equal((await handle(request('fork', { expectedHead: '0'.repeat(64) }), sdk)).error.code, 'source_changed');
@@ -159,6 +172,8 @@ test('a session recorded the way TaroBird runs Claude can be inspected and forke
   const before = await readFile(session.file);
   const inspected = await session.run(ask());
   assert.equal(inspected.ok, true, JSON.stringify(inspected));
+  assert.deepEqual(await session.run(ask('inspect', { summaryOnly: true })),
+    { v: 1, ok: true, sessionId: appSessionId, head: inspected.head, hasConversationMessages: true });
   assert.deepEqual(inspected.messages.map(message => message.type), ['user', 'assistant', 'system', 'user', 'assistant']);
   assert.ok(!JSON.stringify(inspected).includes(session.directory)); assert.ok(!JSON.stringify(inspected).includes('fruit'));
   const anchored = await session.run(ask('fork', { expectedHead: inspected.head, upToMessageId: inspected.messages[1].uuid }));
