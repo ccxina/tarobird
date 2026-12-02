@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { DESIGN_DOCUMENT_BYTES, DESIGN_FILE_BYTES, designPath, designPublishSchema, designReadSchema } from "../../src/client-protocol/workbench-design.js";
 import { DESIGN_SHARE_LIMITS, designShareCommitEntrySchema } from "../../src/client-protocol/workbench-design-sharing.js";
-import { applyDesignFiles, decodeDesignFile, designListing, designTextFile, encodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
+import { createDesignEditValidator, decodeDesignFile, designListing, designTextFile, encodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
 import { DesignCommentsError, agentViews, applyDesignComment, botDraft, commentsSnapshot, commentsViewer, designCommentsReadSchema, designCommentsReplySchema, designCommentsResolveSchema, designCommentsSchema, emptyDesignComments, locateComment,
   type DesignActor, type DesignBotDraft, type DesignCommentMutation, type DesignCommentsDoc, type DesignRole } from "./workbench-design-comments.js";
 import { DesignHistoryError, designAtVersion, designHistoryDiff, designHistoryDiffSchema, designHistoryListSchema, designHistoryRows, designHistorySchema, designRestoreSchema, planDesignHistory, planDesignRestore,
@@ -62,6 +62,7 @@ const commitSchema = z.object({ baseRevision: z.number().int().nonnegative().saf
 const personalOwner = (path: string) => /^project\/db\/data\/users\/([^/]+)\//.exec(path)?.[1];
 
 export class DesignSession {
+  private readonly applyDesignEdit = createDesignEditValidator();
   private queue: Promise<unknown> = Promise.resolve();
   private commentsQueue: Promise<unknown> = Promise.resolve();
   private listeners = new Set<() => void>();
@@ -216,7 +217,7 @@ export class DesignSession {
           try { own = this.dbOwn.get(`${ctx.writer}\0${designDbPath(path, this.dbViewer(ctx)).path}`); } catch { own = undefined; }
           const plan = planDesignDbWrite(document, payload, this.dbViewer(ctx), own);
           if ("noop" in plan) { await ctx.guard?.(); return { status: 200, body: { ok: true, writes: [{ op: "delete", path: plan.path, existed: false }] } }; }
-          const next = applyDesignFiles(document, plan.batch);
+          const next = this.applyDesignEdit(document, plan.batch);
           await this.save(next, { source: ctx.remote ? "remote" : "editor", guard: ctx.guard, ...(ctx.remote ? { author: this.historyAuthor(ctx.actor) } : {}) });
           this.rememberDbWrite(`${ctx.writer}\0${plan.path}`, canonicalJson(plan.next ?? null));
           return { status: 200, body: { ok: true, writes: [{ op: plan.op, path: plan.path, created: !plan.existed && plan.op !== "delete", existed: plan.existed }], ...(plan.merged ? { merged: true, conflicts: plan.conflicts } : {}) } };
@@ -225,7 +226,7 @@ export class DesignSession {
       if (operation === "publish") {
         if (!this.canEdit(ctx)) return { status: 403, body: { code: "not_writer", message: "This design is read-only here." } };
         try {
-          const { files } = z.object({ files: z.unknown() }).strict().parse(payload), next = applyDesignFiles(document, files);
+          const { files } = z.object({ files: z.unknown() }).strict().parse(payload), next = this.applyDesignEdit(document, files);
           await this.save(next, { source: "editor", guard: ctx.guard });
           return { status: 200, body: { version: `local-${next.revision}`, seq: next.revision, shas: Object.fromEntries(Object.entries(next.files).map(([path, file]) => [path, file.sha256])) } };
         } catch (error) {
@@ -433,7 +434,7 @@ export class DesignSession {
         if (!paths.length) return { revision: document.revision, changed: [], replayed: false };
         const files = Object.fromEntries(paths.map(path => [path, changes[path] ? { base64: changes[path]!.base64, contentType: changes[path]!.contentType, ifMatch: document.files[path]?.sha256 ?? null } : { delete: true, ifMatch: document.files[path]?.sha256 ?? null }]));
         // Restoring keeps the document's format: validation rejects a cross-format index.
-        const next = applyDesignFiles(document, files); next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
+        const next = this.applyDesignEdit(document, files); next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
         await this.save(next, { author: this.historyAuthor(ctx.actor, requestId, fallback), restoredFrom: payload.version, restoredPart: !!payload.paths, source, guard: ctx.guard });
         return { revision: next.revision, changed: paths, replayed: false };
       });
@@ -528,7 +529,7 @@ export class DesignSession {
         batch[path] = "sha256" in entry ? { base64: content(entry.sha256, entry.contentType).base64, contentType: entry.contentType, ifMatch: entry.ifMatch } : { delete: true, ifMatch: entry.ifMatch };
       }
       // Per-file CAS (each entry's ifMatch) and full document validation, as a local editor save.
-      const next = applyDesignFiles({ ...document, files: merged }, batch);
+      const next = this.applyDesignEdit({ ...document, files: merged }, batch);
       next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
       await this.save(next, { author: this.historyAuthor(ctx.actor), source: "remote", guard: ctx.guard });
       return { revision: next.revision, baseRevision, shas: Object.fromEntries(Object.keys(files).map(path => [path, next.files[path]?.sha256 ?? null])) };
@@ -562,7 +563,7 @@ export class DesignSession {
       const files = Object.fromEntries(Object.entries(payload.files).map(([path, entry]) => [path, entry ? { ...designTextFile(entry.content, entry.contentType ?? (path.endsWith(".json") ? "application/json" : path.endsWith(".html") ? "text/html" : "text/plain")), ifMatch: document.files[path]?.sha256 ?? null } : { delete: true, ifMatch: document.files[path]?.sha256 ?? null }]));
       // Wire entry shape omits computed metadata.
       for (const file of Object.values(files)) { delete (file as Record<string, unknown>).size; delete (file as Record<string, unknown>).sha256; }
-      const next = applyDesignFiles(document, files); next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
+      const next = this.applyDesignEdit(document, files); next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
       await this.save(next, { author: this.historyAuthor(actor, requestId, "agent"), source: "bot", guard: assertActive }); return next.revision;
     });
     // Persistence has committed. A failed renderer refresh must never turn
