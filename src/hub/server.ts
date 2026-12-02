@@ -3606,14 +3606,14 @@ export class HubServer {
         "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; worker-src 'none'" });
       res.end(await readFile(file)); return;
     }
-    const localConnect = this.options.tls ? "" : " http://127.0.0.1:* ws://127.0.0.1:* http://localhost:*";
+    const localConnect = this.options.tls ? "" : " http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*";
     const compressible = req.method === "GET" && relative.startsWith("assets/") && [".js", ".mjs", ".css"].includes(path.extname(file))
       && metadata.size >= 4 * 1024 && metadata.size <= 4 * 1024 * 1024;
     const encoding = req.headers["accept-encoding"];
     const compressed = compressible && acceptsGzip(encoding) ? await this.staticEncoding.gzip(file, metadata) : undefined;
     const bytes = compressed ?? await readFile(file);
     res.writeHead(200, { "Content-Type": mime, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": `default-src 'self'; connect-src 'self' https: wss:${localConnect}; img-src 'self' blob: data:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob: data:; font-src 'self' data:; frame-ancestors 'none'`,
+      "Content-Security-Policy": `default-src 'self'; connect-src 'self' https: wss:${localConnect}; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob: data:; font-src 'self' data:; frame-ancestors 'none'`,
       ...(compressible ? { Vary: "Accept-Encoding", "Content-Length": bytes.length } : {}),
       ...(compressed ? { "Content-Encoding": "gzip" } : {}),
     });
