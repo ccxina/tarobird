@@ -125,12 +125,14 @@ function prune(rows: DeliveryObligationRecord[], now: number): DeliveryObligatio
   const cutoff = now - RETENTION_MS;
   let kept = rows.filter((row) => !((row.state === "delivered" || row.state === "abandoned") && row.updatedAt < cutoff));
   if (kept.length > MAX_ROWS) {
-    // Drop settled rows first, then oldest.
+    // The history budget can trim only settled deliveries. Pending retries
+    // stay claimable until recovery settles them through its normal rules.
     const rank = (row: DeliveryObligationRecord): number =>
       row.state === "delivered" ? 0 : row.state === "abandoned" ? 1 : 2;
+    const activeCount = kept.filter(row => rank(row) === 2).length;
     kept = [...kept]
       .sort((a, b) => rank(b) - rank(a) || b.updatedAt - a.updatedAt)
-      .slice(0, MAX_ROWS);
+      .slice(0, Math.max(MAX_ROWS, activeCount));
   }
   return kept;
 }

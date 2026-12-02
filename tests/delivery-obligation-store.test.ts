@@ -77,6 +77,36 @@ describe("delivery obligation store", () => {
     }
   });
 
+  it("retains eligible undelivered rows when the ledger exceeds its settled history budget", async () => {
+    const stateDir = await tempDir();
+    try {
+      const now = Date.now();
+      const obligations: DeliveryObligationRecord[] = Array.from({ length: 202 }, (_, index) => ({
+        id: `existing-${index}`,
+        channel: "lark",
+        chatId: "oc_chat",
+        content: `Test response ${index}`,
+        state: index < 200 ? "failed" : index === 200 ? "delivered" : "abandoned",
+        attempts: 0,
+        createdAt: now - 60_000 + index,
+        updatedAt: now - 60_000 + index,
+        ownerPid: DEAD_PID,
+      }));
+      await writeFile(resolveDeliveryObligationsPath(stateDir), JSON.stringify({ obligations }), "utf8");
+      const latest = await recordDeliveryObligation(stateDir, {
+        channel: "lark", chatId: "oc_chat", replyTo: "last_message", content: "Last response",
+      });
+      expect(latest).toBeTruthy();
+      const rows = await readDeliveryObligations(stateDir);
+      expect(new Set(rows.map(row => row.id))).toEqual(new Set([...obligations.slice(0, 200).map(row => row.id), latest]));
+      const recoverable = await sweepRecoverableDeliveries(stateDir, { now: now + 3000 });
+      expect(recoverable).toHaveLength(201);
+      expect(recoverable.find(row => row.id === "existing-0")?.needsMarker).toBe(true);
+    } finally {
+      await removeTempRoot(stateDir);
+    }
+  });
+
   it("declines oversize content instead of bloating the state file", async () => {
     const stateDir = await tempDir();
     try {
