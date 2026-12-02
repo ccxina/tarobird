@@ -889,6 +889,7 @@ export const HOST_EN = {
   "已被中断": "Interrupted",
   "已中断": "Interrupted",
   "已达运行时限": "Stopped at runtime limit",
+  "停止前的最后进展（非最终结果）": "Last progress update before stopping (not a final result)",
   "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Reached the {0}-minute runtime limit and stopped (not a crash). The update above is only the last progress before stopping, not a final result, and any next step mentioned is not still running. The conversation and completed work are preserved; review completed steps and reply in this conversation to continue remaining work without blindly rerunning completed actions.",
   "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。": "Reached the {0}-minute runtime limit and stopped (not a crash). The conversation is preserved; reply in this conversation to continue remaining work.",
   "本轮达到配置的运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。": "Reached the configured runtime limit and stopped (not a crash). The update above is only the last progress before stopping, not a final result, and any next step mentioned is not still running. The conversation and completed work are preserved; review completed steps and reply in this conversation to continue remaining work without blindly rerunning completed actions.",

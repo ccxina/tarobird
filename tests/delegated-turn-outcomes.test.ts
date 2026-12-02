@@ -14,6 +14,7 @@ import {
 } from "../src/codex/antigravity-acp-adapter.js";
 import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
 import { nativeRun, runOutcomeHint } from "../src/client-protocol/run.js";
+import { runPlanPreview } from "../src/client-protocol/run-plan.js";
 import { stopCoreConversation } from "../src/core/card-actions.js";
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
@@ -1065,5 +1066,264 @@ describe("delegated turn outcomes & Antigravity runtime policy end-to-end (#371)
     // 4th rejected at capacity -> failed (NEVER completed), preserving legacy status="completed" and reply text.
     expect(zipWaits[3]).toMatchObject({ status: "completed", replyReceived: true, turnOutcome: "failed" });
     expect(zipWaits[3].text).toContain("Too many active file tasks");
+  }, 30_000);
+
+  it("preserves partial progress on minimal terminal card fallback, honors ACK incomplete over settled stale card, and keeps nativeRunPlan coherent without stale current (#371 R3 P2-1, P2-2 & P3)", async () => {
+    await setupBot("sender", "codex");
+    const { secret: minSecret, stateDir: minDir, configPath: minConfig } = await setupBot("minbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "minbot" });
+
+    // R3 P2-1: Allow live answering progress to land on the card, then reject full, compact, and
+    // both fresh-card re-sends on terminal stop — allowing ONLY the minimal terminal card update!
+    const PROGRESS_MARKER = "已核对第 1–4 项资产，准备核对第 5 项。";
+    let rejectedLargerTerminalCards = 0;
+    let minimalTerminalCardsAccepted = 0;
+    const origPublish = hub!.store.publishBotMessage.bind(hub!.store);
+    const publishSpy = vi.spyOn(hub!.store, "publishBotMessage").mockImplementation(async (botId, input, validate) => {
+      if (botId === "minbot") {
+        const terminalCard = input.blocks.find((b) => {
+          if (b.type !== "card") return false;
+          const run = nativeRun(b);
+          return Boolean(run && !["thinking", "working", "answering"].includes(run.phase));
+        });
+        if (terminalCard && terminalCard.type === "card") {
+          const serialized = JSON.stringify(terminalCard.elements);
+          // Full, compact, and fresh re-send cards contain the partial progress prose;
+          // renderCoreRunCardMinimal omits the partial prose and keeps only the status + stop note.
+          if (serialized.includes(PROGRESS_MARKER)) {
+            rejectedLargerTerminalCards += 1;
+            throw new Error("simulated_full_compact_fresh_terminal_card_rejected");
+          }
+          minimalTerminalCardsAccepted += 1;
+        }
+      }
+      return origPublish(botId, input, validate);
+    });
+
+    const minChildren: FakeAcpChild[] = [];
+    const minAdapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: minDir,
+      configPath: minConfig,
+      brainDir: path.join(minDir, "brain"),
+      spawnFn: () => {
+        const child = new FakeAcpChild(9400 + minChildren.length, SESSION_A);
+        minChildren.push(child);
+        return child;
+      },
+      killProcessTreeFn: () => {},
+      turnTimeoutMs: 650,
+      inactivityTimeoutMs: 400,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(minAdapter);
+    const minGw = await attachGateway({
+      stateDir: minDir,
+      url: hub!.instanceUrl.replace("http", "ws") + "/instance",
+      secret: minSecret,
+      botId: "minbot",
+      engine: "antigravity",
+      runtime: createCoreServiceRuntime(),
+      bridge: makeAdapterBridge(minAdapter),
+    });
+    gateways.push(minGw);
+
+    const minTaskFile = path.join(root, "task-minimal-card.txt");
+    await writeFile(minTaskFile, "Audit assets and report live progress.");
+    const sentMin: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/minbot",
+      "source-bot": "sender",
+      "text-file": minTaskFile,
+      "request-id": "req_min_card_rl",
+    });
+    const minTo = `${sentMin.hostId}/${sentMin.botId}/${sentMin.conversationId}`;
+    await waitFor(() => minChildren[0]?.server.prompts.length === 1);
+    const minServer = minChildren[0]!.server;
+    minServer.text(PROGRESS_MARKER);
+    // Confirm the partial progress actually landed on the live card before the runtime limit fires.
+    await waitFor(async () => {
+      const list = await hub!.store.listMessages("owner", sentMin.conversationId);
+      return list.messages.some((m) =>
+        m.authorType === "bot" && m.replyTo === sentMin.messageId && JSON.stringify(m.blocks).includes(PROGRESS_MARKER),
+      );
+    });
+    let pulseCount = 0;
+    const pulse = setInterval(() => {
+      pulseCount += 1;
+      minServer.text(` 第 ${pulseCount} 步心跳进展。`);
+    }, 150);
+    try {
+      const minWait: any = await runBotMessagesCommand(root, "wait", {
+        to: minTo,
+        message: sentMin.messageId,
+        "source-bot": "sender",
+        timeout: "6",
+      });
+      expect(rejectedLargerTerminalCards).toBeGreaterThanOrEqual(3);
+      expect(minimalTerminalCardsAccepted).toBe(1);
+      expect(minWait).toMatchObject({
+        status: "completed",
+        replyReceived: true,
+        turnOutcome: "runtime_limit",
+        limitMinutes: 1,
+      });
+      // Original partial progress MUST survive in CLI wait text AND be explicitly labeled non-final!
+      expect(minWait.text).toContain(PROGRESS_MARKER);
+      expect(minWait.text).toContain("停止前的最后进展（非最终结果）");
+      expect(minWait.text).toContain("运行上限");
+
+      // Re-read conversation history: minimal settled card carries runtime_limit AND follow-up preserves partial progress.
+      const history = await hub!.store.listMessages("owner", sentMin.conversationId);
+      const replies = history.messages.filter((m) => m.authorType === "bot" && m.replyTo === sentMin.messageId);
+      const settledCard = replies
+        .flatMap((m) => m.blocks)
+        .find((b): b is Extract<typeof b, { type: "card" }> => b.type === "card" && Boolean(nativeRun(b)));
+      expect(settledCard).toBeDefined();
+      const settledRun = nativeRun(settledCard!)!;
+      expect(settledRun.phase).toBe("interrupted");
+      expect(runOutcomeHint(settledCard!, settledRun)).toMatchObject({ reason: "runtime_limit", limitMinutes: 1 });
+      const combinedHistoryText = JSON.stringify(replies.map((m) => m.blocks));
+      expect(combinedHistoryText).toContain(PROGRESS_MARKER);
+      expect(combinedHistoryText).toContain("停止前的最后进展（非最终结果）");
+    } finally {
+      clearInterval(pulse);
+      publishSpy.mockRestore();
+    }
+
+    // R3 P2-2: Stale active foreground card + ACK `incomplete` MUST report `turnOutcome: "incomplete"`, NOT `"failed"`.
+    await setupBot("incbot", "antigravity");
+    await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "incbot" });
+    const incPrompt = path.join(root, "inc-prompt.txt");
+    await writeFile(incPrompt, "Ack incomplete with stale foreground card.");
+    const sentInc: any = await runBotMessagesCommand(root, "send", {
+      to: "Local/incbot",
+      "source-bot": "sender",
+      "text-file": incPrompt,
+      "request-id": "req_ack_incomplete_stale",
+    });
+    const incTo = `${sentInc.hostId}/${sentInc.botId}/${sentInc.conversationId}`;
+    await hub!.store.publishBotMessage("incbot", {
+      id: "msg_inc_stale_card",
+      conversationId: sentInc.conversationId,
+      replyTo: sentInc.messageId,
+      status: "streaming",
+      blocks: [{
+        type: "card",
+        summary: "正在输出",
+        elements: [{ type: "markdown", text: "Incomplete partial draft" }],
+        extra: {
+          nativeRun: {
+            version: 1,
+            id: "run_inc_stale",
+            revision: 2,
+            phase: "answering",
+            startedAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            count: 1,
+            completed: 1,
+            failed: 0,
+            truncated: false,
+          },
+        },
+      }],
+    });
+    await hub!.store.acknowledgeDelivery("incbot", sentInc.messageId, { outcome: "incomplete" });
+    const incWait: any = await runBotMessagesCommand(root, "wait", {
+      to: incTo,
+      message: sentInc.messageId,
+      "source-bot": "sender",
+      timeout: "2",
+    });
+    expect(incWait).toMatchObject({
+      status: "completed",
+      replyReceived: true,
+      turnOutcome: "incomplete",
+    });
+
+    // R3 P3: ACK settlement bumping `nativeRun.revision` MUST preserve valid `nativeRunPlan`
+    // at the bumped revision and clear stale active `current` + `nativeRunThinking` metadata.
+    const planPrompt = path.join(root, "plan-prompt.txt");
+    await writeFile(planPrompt, "Ack runtime_limit on active card with plan and current tool.");
+    const sentPlan: any = await runBotMessagesCommand(root, "send", {
+      to: incTo,
+      "source-bot": "sender",
+      "text-file": planPrompt,
+      "request-id": "req_ack_plan_revision",
+    });
+    const now = Date.now();
+    await hub!.store.publishBotMessage("incbot", {
+      id: "msg_plan_stale_card",
+      conversationId: sentPlan.conversationId,
+      replyTo: sentPlan.messageId,
+      status: "streaming",
+      blocks: [{
+        type: "card",
+        summary: "执行中",
+        elements: [{ type: "markdown", text: "Plan step 1 done, working on step 2." }],
+        extra: {
+          nativeRun: {
+            version: 1,
+            id: "run_plan_stale",
+            revision: 3,
+            phase: "working",
+            startedAt: now - 5000,
+            updatedAt: now,
+            count: 2,
+            completed: 1,
+            failed: 0,
+            current: {
+              seq: 4,
+              revision: 3,
+              kind: "tool",
+              status: "running",
+              at: now - 1000,
+              name: "exec_command",
+            },
+            truncated: false,
+          },
+          nativeRunPlan: {
+            version: 1,
+            runId: "run_plan_stale",
+            revision: 3,
+            seq: 2,
+            items: [
+              { content: "核对配置", status: "completed" },
+              { content: "校验发布结果", status: "in_progress" },
+            ],
+          },
+          nativeRunThinking: {
+            version: 1,
+            runId: "run_plan_stale",
+            revision: 3,
+            seq: 3,
+            text: "Checking step 2...",
+            truncated: false,
+          },
+        },
+      }],
+    });
+    await hub!.store.acknowledgeDelivery("incbot", sentPlan.messageId, { outcome: "runtime_limit", limitMinutes: 1 });
+    const planHistory = await hub!.store.listMessages("owner", sentPlan.conversationId);
+    const settledPlanMsg = planHistory.messages.find((m) => m.id === "msg_plan_stale_card");
+    expect(settledPlanMsg).toBeDefined();
+    expect(settledPlanMsg!.status).toBe("complete");
+    const settledPlanBlock = settledPlanMsg!.blocks.find((b): b is Extract<typeof b, { type: "card" }> => b.type === "card")!;
+    const settledPlanRun = nativeRun(settledPlanBlock)!;
+    expect(settledPlanRun.revision).toBe(4);
+    expect(settledPlanRun.phase).toBe("interrupted");
+    expect(settledPlanRun.endedAt).toEqual(expect.any(Number));
+    expect(settledPlanRun.current).toBeUndefined();
+    expect(runOutcomeHint(settledPlanBlock, settledPlanRun)).toMatchObject({
+      runId: "run_plan_stale",
+      revision: 4,
+      reason: "runtime_limit",
+      limitMinutes: 1,
+    });
+    const parsedPlan = runPlanPreview(settledPlanBlock, settledPlanRun);
+    expect(parsedPlan).toBeDefined();
+    expect(parsedPlan!.revision).toBe(4);
+    expect(parsedPlan!.items).toHaveLength(2);
+    expect(parsedPlan!.items.map((item) => item.content)).toEqual(["核对配置", "校验发布结果"]);
+    expect(settledPlanBlock.extra?.nativeRunThinking).toBeUndefined();
   }, 30_000);
 });

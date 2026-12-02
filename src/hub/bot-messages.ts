@@ -716,6 +716,9 @@ export class BotMessages {
     } else if (deliveryStatus === "cancelled") {
       replyReceived = hasReplies;
       turnOutcome = "cancelled";
+    } else if (deliveryStatus === "failed" || errorCount > 0) {
+      replyReceived = hasReplies;
+      turnOutcome = "failed";
     } else if (deliveryOutcome?.outcome === "runtime_limit" || runtimeLimit) {
       replyReceived = hasReplies;
       turnOutcome = "runtime_limit";
@@ -731,12 +734,17 @@ export class BotMessages {
     } else if (deliveryOutcome?.outcome === "cancelled" || foregroundCancelled) {
       replyReceived = hasReplies;
       turnOutcome = "cancelled";
-    } else if (deliveryStatus === "failed" || deliveryOutcome?.outcome === "failed" || foregroundFailed) {
+    } else if (deliveryOutcome?.outcome === "failed") {
       replyReceived = hasReplies;
       turnOutcome = "failed";
     } else if (deliveryOutcome?.outcome === "incomplete") {
+      // Authoritative delivery-bound `incomplete` takes precedence over inferred failure
+      // from a stale foreground card that ACK itself settled to `phase: "interrupted"`.
       replyReceived = hasReplies;
       turnOutcome = "incomplete";
+    } else if (foregroundFailed) {
+      replyReceived = hasReplies;
+      turnOutcome = "failed";
     } else if (foregroundCount > 0) {
       replyReceived = true;
       turnOutcome = foregroundAllDone ? "completed" : "incomplete";

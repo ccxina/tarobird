@@ -3260,6 +3260,10 @@ export type CoreRunFinishReason =
 export interface CoreRunFinishResult {
   /** Whether the full answer is visible in a card (in place or a fresh one). */
   shown: boolean;
+  /** Whether the terminal status/stop notice itself landed on a card (including minimal fallback). */
+  noticeShown?: boolean;
+  /** Whether any displayed partial progress text is still preserved on the landed card. */
+  progressShown?: boolean;
   reason: CoreRunFinishReason;
 }
 
@@ -3444,7 +3448,22 @@ export async function createCoreRunCardController(input: {
       liveElementId !== null && element.element_id === liveElementId ? { ...element, content: "" } : element);
     return JSON.stringify({ ...card, body: { ...body, elements } });
   };
+  let lastPublishedProgress = "";
+  const visiblePartialProgress = (): string => state.blocks
+    .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, input.locale).trim()] : []))
+    .filter((chunk) => chunk.length > 0)
+    .join("\n\n");
+  const sendPreservedProgressNotice = async (partialProgress: string, notice?: string): Promise<void> => {
+    const banner = hostT(input.locale, "停止前的最后进展（非最终结果）");
+    const body = notice
+      ? `**${banner}**\n\n${partialProgress}\n\n${notice}`
+      : `**${banner}**\n\n${partialProgress}`;
+    await sendCoreMarkdown(input.channel, input.chatId, body, {
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+    }).catch(() => undefined);
+  };
   const update = async (): Promise<boolean> => {
+    const progressAtRender = visiblePartialProgress();
     if (!degraded) {
       // Snapshot the live element from the SAME synchronous state the card was
       // rendered from, BEFORE the network await — deltas keep arriving during
@@ -3455,6 +3474,7 @@ export async function createCoreRunCardController(input: {
       const liveAtRender = elementStreamEnabled ? liveRunCardStreamElement(state, input.locale) : null;
       if (await tryUpdate(card)) {
         consecutiveFullUpdateFailures = 0;
+        lastPublishedProgress = progressAtRender;
         // Native App patches do not use CardKit element addresses. Avoid
         // serializing the complete process journal just to compare that path.
         if (elementStreamEnabled) {
@@ -3476,7 +3496,11 @@ export async function createCoreRunCardController(input: {
       }
       degraded = true;
     }
-    return await tryUpdate(renderCoreRunCardCompact(state, input.locale));
+    if (await tryUpdate(renderCoreRunCardCompact(state, input.locale))) {
+      lastPublishedProgress = progressAtRender;
+      return true;
+    }
+    return false;
   };
   // Coalesce live updates to at most one patch per THROTTLE_MS, and run every
   // patch through a single serial chain so they never race — same idea as the
@@ -3577,6 +3601,7 @@ export async function createCoreRunCardController(input: {
       if (await updateManagedCardElement(input.channel, handle, live.elementId, trimmed)) {
         elementStreamRetryAt = 0;
         lastElementContentSent = trimmed;
+        lastPublishedProgress = visiblePartialProgress();
       } else {
         // Retry element streaming after a short cooldown. A single transient
         // failure must not disable native streaming for the rest of a long turn.
@@ -3682,13 +3707,16 @@ export async function createCoreRunCardController(input: {
     const answerFitsCard = nativeApp || !text
       || (text.length <= CORE_CARD_ANSWER_MAX && Buffer.byteLength(text, "utf8") <= ELEMENT_CONTENT_MAX_BYTES);
     const fitReason: CoreRunFinishReason = answerFitsCard ? "fit" : "too-big";
+    const partialProgress = visiblePartialProgress();
     if ((nativeApp || !degraded) && await tryUpdate(renderCoreRunCard(state, input.locale))) {
       consecutiveFullUpdateFailures = 0;
-      return { shown: answerFitsCard, reason: fitReason };
+      lastPublishedProgress = partialProgress;
+      return { shown: answerFitsCard, noticeShown: true, progressShown: true, reason: fitReason };
     }
     degraded = true;
     if (await tryUpdate(renderCoreRunCardCompact(state, input.locale))) {
-      return { shown: answerFitsCard, reason: fitReason };
+      lastPublishedProgress = partialProgress;
+      return { shown: answerFitsCard, noticeShown: true, progressShown: true, reason: fitReason };
     }
     // Every in-place update was rejected. When the card is a fits-in-a-card answer,
     // the usual cause is a post-interaction inline patch that Feishu reverts — but a
@@ -3718,7 +3746,8 @@ export async function createCoreRunCardController(input: {
         sent = { messageId: freshManaged.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        return { shown: true, reason: "fresh-card" };
+        lastPublishedProgress = partialProgress;
+        return { shown: true, noticeShown: true, progressShown: true, reason: "fresh-card" };
       }
       const freshInline = await trySendFreshInlineCard(renderCoreRunCard(state, input.locale));
       if (freshInline) {
@@ -3727,17 +3756,27 @@ export async function createCoreRunCardController(input: {
         sent = { messageId: freshInline.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        return { shown: true, reason: "fresh-card" };
+        lastPublishedProgress = partialProgress;
+        return { shown: true, noticeShown: true, progressShown: true, reason: "fresh-card" };
       }
     }
     // Both the full and compact cards can be rejected when a single element
     // (e.g. a long CJK answer) exceeds Feishu's limit. Fall back to a guaranteed-
-    // tiny terminal card so the card never freezes in "running"; the caller then
-    // delivers the answer or stop explanation as text.
+    // tiny terminal card so the card never freezes in "running"; track separately
+    // whether the terminal notice landed and whether previously visible partial
+    // progress is still preserved (minimal cards strip the body prose, so callers
+    // must preserve partial progress as an explicitly non-final follow-up).
     const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
+    const noticeShown = isTerminalStopOrError && minimalLanded;
+    const progressShown = minimalLanded
+      ? partialProgress.length === 0
+      : (partialProgress.length === 0 || partialProgress === lastPublishedProgress);
+    const shown = !text && noticeShown && progressShown;
     return {
-      shown: !text && isTerminalStopOrError && minimalLanded,
-      reason: answerFitsCard ? (minimalLanded && !text && isTerminalStopOrError ? "fit" : "update-failed") : "too-big",
+      shown,
+      noticeShown,
+      progressShown,
+      reason: answerFitsCard ? (shown ? "fit" : "update-failed") : "too-big",
     };
   };
   const stopping = () => {
@@ -3875,7 +3914,13 @@ export async function createCoreRunCardController(input: {
       };
       cancelScheduledUpdate();
       const result = await enqueuePatch(() => finalize());
-      if (!result.shown && text) {
+      const partialProgress = visiblePartialProgress();
+      if (!result.progressShown && partialProgress) {
+        await sendPreservedProgressNotice(
+          partialProgress,
+          !result.noticeShown || (text && text.trim().length > 400) ? text : undefined,
+        );
+      } else if (!result.noticeShown && text) {
         await sendCoreMarkdown(input.channel, input.chatId, text, {
           ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
         }).catch(() => undefined);
@@ -3889,9 +3934,21 @@ export async function createCoreRunCardController(input: {
       state = { ...state, status: "interrupted", footer: null, ...(text ? { resultText: text } : {}) };
       cancelScheduledUpdate();
       const result = await enqueuePatch(() => finalize(text));
-      if (!result.shown) await sendCoreMarkdown(input.channel, input.chatId, text || hostT(input.locale, "已停止。"), {
-        ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-      }).catch(() => undefined);
+      const partialProgress = visiblePartialProgress();
+      if (!result.progressShown && partialProgress) {
+        await sendPreservedProgressNotice(
+          partialProgress,
+          text || (!result.noticeShown ? hostT(input.locale, "已停止。") : undefined),
+        );
+      } else if (!result.noticeShown) {
+        await sendCoreMarkdown(input.channel, input.chatId, text || hostT(input.locale, "已停止。"), {
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+        }).catch(() => undefined);
+      } else if (text && !result.shown) {
+        await sendCoreMarkdown(input.channel, input.chatId, text, {
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+        }).catch(() => undefined);
+      }
     },
     discard: async (reason) => {
       state = {
@@ -3910,12 +3967,15 @@ export async function createCoreRunCardController(input: {
       state = { ...state, status: "idle_timeout", idleTimeoutMinutes: minutes, footer: null };
       cancelScheduledUpdate();
       const result = await enqueuePatch(() => finalize());
-      if (!result.shown) {
-        const notice = hostT(
-          input.locale,
-          "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。",
-          minutes,
-        );
+      const partialProgress = visiblePartialProgress();
+      const notice = hostT(
+        input.locale,
+        "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。",
+        minutes,
+      );
+      if (!result.progressShown && partialProgress) {
+        await sendPreservedProgressNotice(partialProgress, notice);
+      } else if (!result.noticeShown) {
         await sendCoreMarkdown(input.channel, input.chatId, notice, {
           ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
         }).catch(() => undefined);
@@ -3925,19 +3985,22 @@ export async function createCoreRunCardController(input: {
       state = { ...state, status: "runtime_limit", runtimeLimitMinutes: minutes, footer: null };
       cancelScheduledUpdate();
       const result = await enqueuePatch(() => finalize());
-      if (!result.shown) {
-        const hasPartial = state.blocks.some((block) => block.kind === "text" && block.content.trim().length > 0);
-        const notice = hasPartial
-          ? hostT(
-              input.locale,
-              "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。",
-              minutes,
-            )
-          : hostT(
-              input.locale,
-              "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。",
-              minutes,
-            );
+      const partialProgress = visiblePartialProgress();
+      const hasPartial = partialProgress.length > 0;
+      const notice = hasPartial
+        ? hostT(
+            input.locale,
+            "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。",
+            minutes,
+          )
+        : hostT(
+            input.locale,
+            "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。",
+            minutes,
+          );
+      if (!result.progressShown && hasPartial) {
+        await sendPreservedProgressNotice(partialProgress, notice);
+      } else if (!result.noticeShown) {
         await sendCoreMarkdown(input.channel, input.chatId, notice, {
           ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
         }).catch(() => undefined);
