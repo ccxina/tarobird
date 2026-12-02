@@ -174,7 +174,7 @@ export function useConversationMessages(connection: HubConnection, conversationI
         running = false;
       })();
     };
-    const unsubscribe = connection.subscribe(() => {
+    const onRevision = () => {
       const next = scoped ? connection.conversationRevision(conversationId) : connection.state.cacheRevision;
       const nextUrgent = immediateRevision(connection, conversationId);
       if (next === revision && nextUrgent === urgentRevision) return;
@@ -182,7 +182,8 @@ export function useConversationMessages(connection: HubConnection, conversationI
       revision = next;
       urgentRevision = nextUrgent;
       refresh(urgent);
-    });
+    };
+    const unsubscribe = scoped ? connection.subscribeConversationHistory(conversationId, onRevision) : connection.subscribe(onRevision);
     request.current = () => refresh(true);
     refresh();
     return () => { disposed = true; wake?.(); unsubscribe(); request.current = () => {}; };
