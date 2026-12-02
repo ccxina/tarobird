@@ -181,6 +181,26 @@ test("cleans permanently revoked device receipts without replaying notifications
   expect((await store.db.all<{ device_id: string }>("SELECT device_id FROM push_outbox")).map(row => row.device_id)).toEqual(["second"]);
 });
 
+test("defers an existing UnifiedPush delivery until the provider is configured again", async () => {
+  const origin = "https://ntfy.example.test";
+  const endpoint = `${origin}/upabcdefghijklmnop`;
+  await store.db.run("UPDATE devices SET push_json=? WHERE id='device'", [JSON.stringify({ provider: "unifiedpush", endpoint })]);
+  await message("Resume delivery when the provider is enabled");
+  const request = vi.fn(async () => new Response(null, { status: 201 }));
+  const state = () => store.db.get("SELECT status,attempts,next_at FROM push_outbox");
+
+  const disabled = new PushWorker(store, createPushSender({}, request), () => false, () => now);
+  await disabled.tick();
+  expect(await state()).toMatchObject({ status: "pending", attempts: 0, next_at: now + 300_000 });
+  expect(request).not.toHaveBeenCalled();
+
+  now += 300_000;
+  const restored = new PushWorker(store, createPushSender({ unifiedpush: { origins: [origin] } }, request), () => false, () => now);
+  await restored.tick();
+  expect(await state()).toMatchObject({ status: "sent", attempts: 0 });
+  expect(request).toHaveBeenCalledExactlyOnceWith(endpoint, expect.objectContaining({ method: "POST" }));
+});
+
 test("rolls back a failed notification admission together with its message and compact receipt", async () => {
   await store.db.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON push_receipts BEGIN SELECT RAISE(ABORT,'receipt fixture failure'); END");
   await expect(message("must not partly commit")).rejects.toThrow("receipt fixture failure");
