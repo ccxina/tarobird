@@ -1,9 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { attachGateway } from "../src/gateway/service.js";
+import { GatewayReceipts } from "../src/gateway/receipts.js";
+import { HubServer } from "../src/hub/server.js";
+import { hashSecret } from "../src/hub/auth.js";
 import { HubStore } from "../src/hub/store.js";
 import { RouteMonitor, routeMonitorSchema, type RouteAlert } from "../src/hub/route-monitor.js";
 import { desktopTls } from "../src/hub/desktop-tls.js";
@@ -92,5 +98,55 @@ it("preserves loopback HTTP routes with an unused CA field from manual configura
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await store.db.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("a default Gateway leaves the App alert available and resumes external delivery when a sender is attached", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "route-alert-capability-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub") });
+  const stateDir = path.join(root, "worker");
+  const secret = randomBytes(32).toString("base64url");
+  const startGateway = (notifyRouteAlert?: (alert: RouteAlert) => Promise<void>) => attachGateway({
+    stateDir, botId: "alpha", secret, url: hub.instanceUrl.replace("http", "ws") + "/instance",
+    bridge: { handleAuthorizedMessage: async () => ({ text: "unused" }) }, runtime: createCoreServiceRuntime(), notifyRouteAlert,
+  });
+  let gateway: Awaited<ReturnType<typeof startGateway>> | undefined;
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','Alpha',?)", [hashSecret(secret)]);
+    const conversation = await hub.store.createConversation("owner", ["alpha"], "Routes", "route-capability");
+    const config = routeMonitorSchema.parse({ routes: [{ name: "VPS", url: "https://relay.test" }], botId: "alpha", conversationId: conversation.id });
+    const warning = vi.fn();
+    let now = 1000;
+    const monitor = () => new RouteMonitor(hub.store, config, hub.auth.publicKey, (id, alert) => hub.notifyRouteAlert(id, alert), async () => false, () => now, warning);
+    const original = monitor();
+    gateway = await startGateway();
+    await vi.waitFor(async () => expect((await hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id='alpha'"))?.online).toBe(1));
+    await original.tick();
+    now += 300_000;
+    await original.tick();
+    const [message] = (await hub.store.snapshot("owner", conversation.id)).messages;
+    expect(message?.status).toBe("error");
+    const receipts = new GatewayReceipts(stateDir);
+    expect(await receipts.inspect(`route-alert:${message!.id}`)).toBeNull();
+    await original.stop();
+
+    const restarted = monitor();
+    await restarted.tick();
+    expect(warning.mock.calls).toEqual([["route_alert_external_unconfigured"]]);
+    await gateway.disconnect();
+    const deliver = vi.fn<(alert: RouteAlert) => Promise<void>>().mockRejectedValueOnce(new Error("fixture transient")).mockResolvedValue(undefined);
+    gateway = await startGateway(deliver);
+    await vi.waitFor(async () => expect((await hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id='alpha'"))?.online).toBe(1));
+    await restarted.tick();
+    await restarted.tick();
+    await restarted.tick();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(deliver.mock.calls.map(([alert]) => alert.id)).toEqual([message!.id, message!.id]);
+    expect((await hub.store.snapshot("owner", conversation.id)).messages.map(item => item.id)).toEqual([message!.id]);
+    await restarted.stop();
+  } finally {
+    await gateway?.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

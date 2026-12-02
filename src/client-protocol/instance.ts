@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { blockSchema, idSchema, jsonSchema } from "./index.js";
 
+export const EXTERNAL_ROUTE_ALERT_UNCONFIGURED = "route-alert.external-unconfigured.v1";
+
 export const botPublishSchema = z.object({ id: idSchema.optional(), conversationId: idSchema, blocks: z.array(blockSchema), runPlanRefresh: z.literal(true).optional(), status: z.enum(["pending", "streaming", "complete", "error", "deleted"]).optional(), replyTo: idSchema.optional(), version: z.number().int().positive().optional() });
 export const botRuntimeStatusSchema = z.object({ engine: z.string().max(64), model: z.string().max(512), effort: z.string().max(32), workspacePath: z.string().max(4096).optional() }).refine(value => value.engine === "pi" || value.engine === "omp" || value.engine === "deepseek" || value.model.length <= 128, { path: ["model"] });
 export const instanceFrameSchema = z.discriminatedUnion("type", [

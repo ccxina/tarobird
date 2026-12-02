@@ -256,7 +256,7 @@ explicit CA continue to use system trust. Example placeholders:
 {
   "routeMonitor": {
     "routes": [
-      { "name": "Tailscale", "url": "https://mac.example.ts.net:8788" },
+      { "name": "Tailscale", "url": "https://tailnet-host.example.com:8788" },
       { "name": "VPS", "url": "https://hub.example.com" }
     ],
     "botId": "your-instance",
@@ -265,15 +265,17 @@ explicit CA continue to use system trust. Example placeholders:
 }
 ```
 
-Create the alert conversation with that bot first, and configure
-`gateway.alertChatId` on the same instance to an existing Feishu chat receiving
-operational alerts. A continuously failing route triggers after five minutes:
-Hub persists one alert message (available through the surviving route), then asks
-the local instance to deliver the Feishu notification. The Hub tracks these two
-deliveries separately, and the instance records the outbound notification receipt.
-Restarting the Hub does not start a second outage or duplicate the Hub message.
-A recovered route resets the outage timer. This configuration is inactive unless
-explicitly provided; development tests use fake delivery and do not send alerts.
+Create the alert conversation with that Bot first. After five minutes of
+continuous failure, the Hub persists one alert in that conversation. You can
+read it through a surviving route. Restarting the Hub preserves the outage and
+the alert. A recovered route resets the outage timer.
+
+The standard Gateway Worker has no external route-alert sender. The legacy
+`gateway.alertChatId` key is accepted for compatibility with existing
+configuration files and can be removed. If the connected Worker reports that
+no sender is configured, the Hub records that status once for the outage and
+continues delivering the App alert. An explicitly integrated external sender
+can be detected when the Worker reconnects.
 
 ## Client pairing, preferences and local reset
 
@@ -392,9 +394,9 @@ References: [UnifiedPush Android connector](https://unifiedpush.org/kdoc/connect
 ## Relay installation and alert retry
 
 See [Relay deployment command](relay-deployment.md) for the implemented
-`hub relay deploy --host … --dry-run` and SSH status commands. No real VPS has
-been changed. Route-alert delivery uses the same Feishu message UUID across
-retries for 45 minutes, below the provider's one-hour dedupe interval. Completed
-receipts never resend; ordinary commands and approvals remain at-most-once.
-After that retry window, an uncertain notification requires operator inspection;
-the Hub's persisted outage message remains available through the surviving route.
+`hub relay deploy --host … --dry-run` and SSH status commands.
+
+If an integration supplies an external route-alert sender, it receives the same
+outage ID for retries. The Gateway retries an uncertain external receipt
+within 45 minutes. Completed receipts stay settled. The App alert stays
+available through the surviving route.
