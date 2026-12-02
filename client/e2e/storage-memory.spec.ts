@@ -451,3 +451,50 @@ test("cross-tab early returns in apply() and acceptSnapshot() invalidate stale m
     idsAfterSnapEarlyReturn: ["s2"],
   });
 });
+
+test("reads a message status by ID without decoding a long conversation", async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const cache = (window as unknown as { streamCache: ClientCache }).streamCache;
+    await cache.activeMessages();
+    const open = indexedDB.open(cache.databaseName);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
+    const bytes = "placeholder ".repeat(90);
+    const tx = db.transaction("messages", "readwrite");
+    for (let index = 0; index < 13_000; index++) tx.objectStore("messages").put({
+      id: `point-${index}`, conversationId: "long-fixture", authorType: "bot", authorId: "bot",
+      blocks: [{ type: "text", text: bytes }], status: index === 7 ? "deleted" : "complete", createdAt: index, version: 1,
+    });
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error); });
+    const get = IDBObjectStore.prototype.get;
+    const getAll = IDBIndex.prototype.getAll;
+    let values = 0;
+    IDBObjectStore.prototype.get = function (...args) {
+      const request = get.apply(this, args);
+      if (this.name === "messages") request.addEventListener("success", () => { if (request.result) values++; });
+      return request;
+    };
+    IDBIndex.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      if (this.objectStore.name === "messages") request.addEventListener("success", () => { values += request.result.length; });
+      return request;
+    };
+    try {
+      const row = "point-12999";
+      const baseline = (await cache.messages("long-fixture")).find(message => message.id === row)?.status;
+      const baselineRows = values;
+      values = 0;
+      const current = await cache.messageStatus("long-fixture", row);
+      const currentRows = values;
+      return { baseline, current, baselineRows, currentRows,
+        wrongConversation: await cache.messageStatus("other-fixture", row) ?? null,
+        missing: await cache.messageStatus("long-fixture", "missing") ?? null,
+        deleted: await cache.messageStatus("long-fixture", "point-7") };
+    } finally {
+      IDBObjectStore.prototype.get = get;
+      IDBIndex.prototype.getAll = getAll;
+      db.close();
+    }
+  });
+  expect(result).toEqual({ baseline: "complete", current: "complete", baselineRows: 13_000, currentRows: 1,
+    wrongConversation: null, missing: null, deleted: "deleted" });
+});

@@ -1714,9 +1714,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     } catch (error) { timing?.fail(error); throw error; }
   };
   const checkReplySource = async () => {
-    if (reply && !(await cache.messages(selected)).some(message => message.id === reply.id && message.status !== "deleted")) {
-      throw new Error(t("原消息已删除或当前不可访问"));
-    }
+    if (!reply) return;
+    const status = await cache.messageStatus(selected, reply.id);
+    if (!status || status === "deleted") throw new Error(t("原消息已删除或当前不可访问"));
   };
   const sendVoice = async (file: File) => {
     // Keep bytes in the originating durable draft before uploading. A successful
@@ -1957,8 +1957,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // quota can be read: under the computer's name when several are paired, by itself otherwise.
   const phoneQuota = phone ? usage.quota : undefined;
   const locateMessage = useCallback((conversationId: string, messageId: string) => {
-    void cache.messages(conversationId).then(items => {
-      if (!items.some(item => item.id === messageId && item.status !== "deleted")) { setError(t("原消息已删除或当前不可访问")); return; }
+    void cache.messageStatus(conversationId, messageId).then(status => {
+      if (!status || status === "deleted") { setError(t("原消息已删除或当前不可访问")); return; }
       followLatest.current = false; setShowLatest(true); setFocusTarget({ conversationId, messageId });
     }).catch(error => setError(error instanceof Error ? error.message : String(error)));
   }, [cache]);
@@ -2056,11 +2056,14 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => {
     if (!reply && !forwarding) return;
     let cancelled = false;
-    void cache.messages(selected).then(items => {
+    void Promise.all([
+      reply && cache.messageStatus(selected, reply.id),
+      forwarding && cache.messageStatus(selected, forwarding.id),
+    ]).then(([replyStatus, forwardStatus]) => {
       if (cancelled) return;
-      if (reply && items.some(item => item.id === reply.id && item.status === "deleted")) setReply(undefined);
-      if (forwarding && items.some(item => item.id === forwarding.id && item.status === "deleted")) setForwarding(undefined);
-    });
+      if (replyStatus === "deleted") setReply(undefined);
+      if (forwardStatus === "deleted") setForwarding(undefined);
+    }).catch(() => { /* A failed cache read is not a deletion receipt. */ });
     return () => { cancelled = true; };
   }, [cache, selected, selectedRevision, reply, forwarding]);
   useMessageHold(scroll, selected, visible && phone && chatVisible && searchResults === undefined && !deletion.active, (messageId, trigger) => {

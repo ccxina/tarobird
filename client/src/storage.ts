@@ -1545,6 +1545,12 @@ export class ClientCache {
     this.ensureMessageChannel();
     return this.messageCache.peek(conversationId, this.messageEpoch(conversationId))?.messages;
   }
+  async messageStatus(conversationId: string, messageId: string): Promise<Message["status"] | undefined> {
+    if (this.closed) throw new Error("local_cache_closed");
+    const message = await (await this.db).get("messages", messageId);
+    if (this.closed) throw new Error("local_cache_closed");
+    return message?.conversationId === conversationId ? message.status : undefined;
+  }
   async messages(conversationId: string): Promise<Message[]> {
     this.ensureMessageChannel();
     const cached = this.closed ? undefined : this.messageCache.peek(conversationId, this.messageEpoch(conversationId));
