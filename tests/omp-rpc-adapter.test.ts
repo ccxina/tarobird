@@ -201,6 +201,59 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     });
   }
 
+  it("reuses a session only within the same OMP workspace", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-worker-workspace-"));
+    dirs.push(dir);
+    const other = path.join(dir, "other");
+    await mkdir(other);
+    const prompts: unknown[] = [];
+    const adapter = launchScriptedOmp(dir, (cmd, p) => {
+      if (cmd.type !== "prompt") return false;
+      prompts.push(cmd.message);
+      p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
+      p.send({ type: "prompt_result", id: cmd.id, agentInvoked: false, status: "completed", sessionSettled: true });
+      return true;
+    });
+    const send = (text: string, workspaceOverride?: string, authoredText?: string) =>
+      adapter.sendUserMessage("bound-session", { text, files: [], workspaceOverride, authoredText });
+    try {
+      await send("first");
+      await send("same directory", dir + path.sep + ".");
+      await expect.soft(send("different directory", other)).rejects.toThrow("OMP session is open in another workspace");
+      await expect.soft(send("/fast on", other, "/fast on")).rejects.toThrow("OMP session is open in another workspace");
+      await send("still reusable");
+      expect(prompts).toEqual(["first", "same directory", "still reusable"]);
+    } finally { await adapter.destroy(); }
+  });
+
+  it("rejects a different OMP workspace while the session worker is starting", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-start-workspace-"));
+    dirs.push(dir);
+    const other = path.join(dir, "other");
+    await mkdir(other);
+    let releaseStartup: (() => void) | undefined;
+    let goalsCreated = 0;
+    const adapter = launchScriptedOmp(dir, (cmd, p) => {
+      if (cmd.type === "goal") {
+        goalsCreated++;
+        p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { goal: null } });
+        return true;
+      }
+      if (cmd.type !== "get_state" || releaseStartup) return false;
+      releaseStartup = () => p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: defaultState() });
+      return true;
+    });
+    try {
+      const first = adapter.setThreadGoal("starting-session", { objective: "same workspace" });
+      await vi.waitFor(() => expect(releaseStartup).toBeTypeOf("function"));
+      const second = adapter.setThreadGoal("starting-session", { objective: "different workspace", workspaceOverride: other });
+      releaseStartup!();
+      await expect.soft(second).rejects.toThrow("OMP session is open in another workspace");
+      await expect(first).resolves.toMatchObject({ sessionId: "starting-session" });
+      expect(goalsCreated).toBe(1);
+    } finally { await adapter.destroy(); }
+  });
+
   it("finishes a native compact no-op without reporting a failed or completed compaction", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-compact-noop-"));
     dirs.push(dir);

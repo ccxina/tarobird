@@ -19,6 +19,7 @@ import type { Locale } from "../runtime/locale.js";
 import { decodePiModel } from "./pi-models.js";
 import { piLabelAnswer, piQuestionSelection, piQuestionText } from "./pi-question-identity.js";
 import { parsePiSlashCommand } from "./pi-rpc-protocol.js";
+import { samePiWorkspace } from "./pi-session-store.js";
 import { piQuestionWithDetail, piSkippedImagesNotice, type PiSkippedImageReason } from "./pi-turn-mapper.js";
 import { prependPrivateTurnInstructions } from "./turn-instructions.js";
 import { DEFAULT_APPROVAL_MODE, resolveApprovalModeForEngine } from "../state/approval-mode.js";
@@ -634,6 +635,13 @@ export class OmpRpcAdapter implements CodexAdapter {
     }
   }
 
+  private workerInWorkspace(worker: OmpWorker, cwd: string): OmpWorker {
+    if (worker.cwd !== cwd && !samePiWorkspace(worker.cwd, cwd)) {
+      throw new Error("OMP session is open in another workspace");
+    }
+    return worker;
+  }
+
   private async ensureWorkerForExistingSession(
     sessionId: string,
     workspaceOverride?: string,
@@ -641,7 +649,9 @@ export class OmpRpcAdapter implements CodexAdapter {
   ): Promise<OmpWorker | undefined> {
     if (this.destroyed) return undefined;
     const existing = this.workers.get(sessionId);
-    if (existing && !existing.closed && existing.client.alive) return existing;
+    if (existing && !existing.closed && existing.client.alive) {
+      return this.workerInWorkspace(existing, workspaceOverride || this.options.workspacePath);
+    }
     const persisted = await this.store.resolvePersistedSessionFile(sessionId);
     if (this.destroyed || !persisted) return undefined;
     return this.getOrStartWorker(sessionId, workspaceOverride, signal);
@@ -650,8 +660,9 @@ export class OmpRpcAdapter implements CodexAdapter {
   private async getOrStartWorker(sessionKey: string, workspaceOverride?: string, signal?: AbortSignal): Promise<OmpWorker> {
     if (this.destroyed) throw destroyedError();
     throwIfAborted(signal);
+    const cwd = workspaceOverride || this.options.workspacePath;
     const existing = this.workers.get(sessionKey);
-    if (existing && !existing.closed && existing.client.alive) return existing;
+    if (existing && !existing.closed && existing.client.alive) return this.workerInWorkspace(existing, cwd);
     const waitSignal = signal ? AbortSignal.any([signal, this.retiring.signal]) : this.retiring.signal;
     const inflight = this.starting.get(sessionKey);
     if (inflight) {
@@ -665,7 +676,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       }
       if (this.destroyed || worker.closed) throw destroyedError();
       throwIfAborted(signal);
-      return worker;
+      return this.workerInWorkspace(worker, cwd);
     }
 
     const work = (async (): Promise<OmpWorker> => {
@@ -693,7 +704,6 @@ export class OmpRpcAdapter implements CodexAdapter {
 
       try {
         assertRunning();
-        const cwd = workspaceOverride || this.options.workspacePath;
         const sessionDir = this.store.sessionDirFor(sessionKey);
         await untilAborted(mkdir(sessionDir, { recursive: true }), startSignal);
         assertRunning();
