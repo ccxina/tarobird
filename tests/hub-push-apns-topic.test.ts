@@ -10,10 +10,10 @@ const apns = vi.hoisted(() => ({ tokenTopics: new Map<string, string>(), request
 vi.mock("node:http2", async (original) => ({
   ...await original<typeof import("node:http2")>(),
   connect: () => {
-    const session = Object.assign(new EventEmitter(), { setTimeout() {}, destroy() {} });
+    const session = Object.assign(new EventEmitter(), { setTimeout() {}, unref() {}, destroy() { this.emit("close"); } });
     return Object.assign(session, { request(headers: Record<string, string>) {
       const stream = new EventEmitter();
-      return Object.assign(stream, { end(body: string) {
+      return Object.assign(stream, { close() { stream.emit("close"); }, end(body: string) {
         apns.bodies.push(JSON.parse(body));
         const token = headers[":path"]!.split("/").pop()!, topic = headers["apns-topic"]!;
         apns.requests.push({ topic, token });
