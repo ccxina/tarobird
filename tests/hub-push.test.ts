@@ -131,6 +131,45 @@ test("three reminders are atomically enqueued separately, survive restart and de
   await worker.tick(); await worker.tick(); expect(sent).toHaveLength(3); expect(new Set(sent.map((p) => p.id)).size).toBe(3); expect(sent.map((p) => p.messageId)).toContain(first.id);
   expect(await store.db.all("SELECT id FROM push_outbox WHERE status='pending'")).toHaveLength(0); await worker.stop();
 });
+
+test("cancels a queued reply when the Bot retracts it before delivery", async () => {
+  const removed = await message("Content withdrawn before notification");
+  const control = await message("Still visible");
+  await store.publishBotMessage("alpha", {
+    id: removed.id, conversationId: conversation, version: removed.version + 1, status: "deleted", blocks: [],
+  });
+  const sent: PushPayload[] = [];
+  const worker = new PushWorker(store, async (_subscription, payload) => { sent.push(payload); return "sent"; }, () => false, () => now);
+  await worker.tick();
+  expect(sent.map(payload => payload.messageId)).toEqual([control.id]);
+  expect((await store.db.get("SELECT status FROM push_outbox WHERE json_extract(payload_json,'$.messageId')=?", [removed.id]))?.status).toBe("cancelled");
+});
+
+test("does not retry an approval alert after the actions are resolved", async () => {
+  await store.db.run("UPDATE conversations SET hidden=1 WHERE id=?", [conversation]);
+  const prompt = (disabled: boolean) => [{
+    type: "card" as const,
+    elements: [{
+      type: "button" as const, text: "Allow", actionId: "allow", disabled,
+      value: { cctb_lark: "approval", requestId: "review_request", decision: "allow_once" },
+    }],
+  }];
+  const resolved = await store.publishBotMessage("alpha", { conversationId: conversation, blocks: prompt(false) });
+  const pending = await store.publishBotMessage("alpha", { conversationId: conversation, blocks: prompt(false) });
+  const sent: PushPayload[] = [];
+  const worker = new PushWorker(store, async (_subscription, payload) => { sent.push(payload); return "retry"; }, () => false, () => now);
+  await worker.tick();
+  expect(sent.map(payload => payload.messageId).sort()).toEqual([resolved.id, pending.id].sort());
+  await store.publishBotMessage("alpha", {
+    id: resolved.id, conversationId: conversation, version: resolved.version + 1, blocks: prompt(true),
+  });
+  sent.length = 0;
+  now += 1000;
+  await worker.tick();
+  expect(sent.map(payload => [payload.messageId, payload.kind])).toEqual([[pending.id, "action"]]);
+  expect((await store.db.get("SELECT status FROM push_outbox WHERE json_extract(payload_json,'$.messageId')=?", [resolved.id]))?.status).toBe("cancelled");
+});
+
 test.each(["sent", "suppressed", "cancelled", "failed"])("retains %s notification deduplication when old transport payloads are pruned", async status => {
   const original = await message("completed once");
   await store.db.run("UPDATE push_outbox SET status=?,next_at=?", [status, now - 8 * 86400_000]);
