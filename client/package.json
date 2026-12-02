@@ -27,6 +27,7 @@
     "desktop:release": "node scripts/electron-build.mjs --production",
     "visual:fixtures": "node scripts/visual-fixtures.mjs",
     "test:webkit": "playwright test --config playwright.webkit.config.ts",
+    "test:audit:browser:types": "tsc -p tsconfig.audit-browser.json",
     "test:audit:browser": "npm run build && npm run test:webkit -- --workers=1 e2e/directory-performance.spec.ts e2e/storage-memory.spec.ts e2e/deletion-result-sync.spec.ts",
     "desktop:prepare": "npm run build --prefix .. && npm run build && node ../scripts/prepare-desktop-host.mjs",
     "ios:doctor": "node scripts/ios-build.mjs --doctor",

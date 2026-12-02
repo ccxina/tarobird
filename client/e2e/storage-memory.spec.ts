@@ -94,7 +94,7 @@ test("version 7 upgrade preserves drafts, outbox and history and tracks later st
     };
     const db = await new Promise<IDBDatabase>((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     const identity: Identity = { deviceId: "device", hubPublicKey: "hub", publicKey: "key", name: "test", routes: [] };
-    const original: Message = { id: "pending-old", conversationId: "chat", authorType: "bot", authorId: "bot", blocks: [{ type: "text", text: "keep history" }], status: "pending", createdAt: 1, version: 1 };
+    const original = { id: "pending-old", conversationId: "chat", authorType: "bot", authorId: "bot", blocks: [{ type: "text", text: "keep history" }], status: "pending", createdAt: 1, version: 1 } satisfies Message;
     const tx = db.transaction(["settings", "messages", "outbox", "conversationDrafts"], "readwrite");
     tx.objectStore("settings").put(identity, "identity"); tx.objectStore("settings").put("keep text", "draft:chat");
     tx.objectStore("messages").put(original); tx.objectStore("messages").put({ ...original, id: "complete-old", status: "complete" });
