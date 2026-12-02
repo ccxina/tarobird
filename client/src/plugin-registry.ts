@@ -357,6 +357,12 @@ export function clearLegacyCanvasCredentials(factory = globalThis.indexedDB): Pr
   return clearing;
 }
 
+interface PluginInstallAdmission {
+  readonly scope: string;
+  readonly key: string;
+  invalidated: boolean;
+}
+
 export class PluginRegistry {
   private readonly hasInjectedVault: boolean;
   private readonly canvasStore?: Pick<CanvasDataStore, "clear">;
@@ -372,6 +378,7 @@ export class PluginRegistry {
   private listeners = new Set<() => void>();
   private readonly clearingPlugins = new Set<string>();
   private readonly storageWork = new Map<string, Set<Promise<unknown>>>();
+  private readonly pendingInstalls = new Map<string, Set<PluginInstallAdmission>>();
 
   constructor(options?: {
     storage?: PluginStorageAdapter;
@@ -658,12 +665,16 @@ export class PluginRegistry {
     if (!this.isActive(record)) return Promise.reject(new Error("plugin_storage_inactive"));
     const scope = this.scopeId;
     const key = this.storageKey(scope, record.manifest.id);
-    const pending = this.storageWork.get(key) ?? new Set<Promise<unknown>>();
-    this.storageWork.set(key, pending);
     const operation = Promise.resolve().then(() => {
       if (this.scopeId !== scope || !this.isActive(record)) throw new Error("plugin_storage_inactive");
       return run();
     });
+    return this.trackStorageWork(key, operation);
+  }
+
+  private trackStorageWork<T>(key: string, operation: Promise<T>): Promise<T> {
+    const pending = this.storageWork.get(key) ?? new Set<Promise<unknown>>();
+    this.storageWork.set(key, pending);
     pending.add(operation);
     return operation.finally(() => {
       pending.delete(operation);
@@ -673,6 +684,62 @@ export class PluginRegistry {
 
   private assertNotClearing(scope: string, pluginId: string): void {
     if (this.clearingPlugins.has(this.storageKey(scope, pluginId))) throw new Error("plugin_uninstalling");
+  }
+
+  private async runInstall(
+    pluginId: string,
+    run: (admission: PluginInstallAdmission) => Promise<InstalledPluginRecord>,
+  ): Promise<InstalledPluginRecord> {
+    const scope = this.scopeId;
+    this.assertNotClearing(scope, pluginId);
+    const key = this.storageKey(scope, pluginId);
+    const pending = this.pendingInstalls.get(key) ?? new Set<PluginInstallAdmission>();
+    this.pendingInstalls.set(key, pending);
+    const admission = { scope, key, invalidated: false };
+    pending.add(admission);
+    try {
+      return await run(admission);
+    } finally {
+      pending.delete(admission);
+      if (!pending.size) this.pendingInstalls.delete(key);
+    }
+  }
+
+  private assertInstallCurrent(admission: PluginInstallAdmission): void {
+    if (admission.invalidated) throw new Error("plugin_install_cancelled");
+    if (admission.scope !== this.scopeId) throw new Error("plugin_scope_changed");
+  }
+
+  private async commitInstall(
+    admission: PluginInstallAdmission,
+    record: InstalledPluginRecord,
+  ): Promise<InstalledPluginRecord> {
+    this.assertInstallCurrent(admission);
+    const id = record.manifest.id;
+    const bundleStore = this.bundleStore;
+    let stored: boolean | undefined;
+    if (bundleStore) {
+      const write = Promise.resolve().then(() => {
+        this.assertInstallCurrent(admission);
+        return bundleStore.putBundle(admission.scope, id, record.bundleHtml).catch(() => false);
+      });
+      stored = await this.trackStorageWork(admission.key, write);
+      this.assertInstallCurrent(admission);
+    }
+    const prevState = this.state;
+    const prevIdbStored = this.idbStoredIds.has(id);
+    if (stored === true) this.idbStoredIds.add(id);
+    else if (stored === false) this.idbStoredIds.delete(id);
+    this.state = { ...this.state, installed: { ...this.state.installed, [id]: record } };
+    try {
+      this.save();
+    } catch (error) {
+      this.state = prevState;
+      if (prevIdbStored) this.idbStoredIds.add(id);
+      else this.idbStoredIds.delete(id);
+      throw error;
+    }
+    return record;
   }
 
   private assertNotReservedOfficialId(pluginId: string): void {
@@ -695,54 +762,28 @@ export class PluginRegistry {
     const manifest = pluginManifestSchema.parse(pinned.manifest);
     if (JSON.stringify(requested) !== JSON.stringify(manifest)) throw new Error("plugin_catalog_mismatch");
     if (!manifest.official && !this.state.allowThirdParty) throw new Error("plugin_third_party_disabled");
-    const scope = this.scopeId;
-    this.assertNotClearing(scope, manifest.id);
-    const bundleHtml = entry.bundleHtml ?? (manifest.id === OFFICIAL_CANVAS_PLUGIN_ID ? await options?.loadCanvasBundle?.() : undefined);
-    if (bundleHtml === undefined) throw new Error("plugin_artifact_missing");
-    const actualSizeBytes = new TextEncoder().encode(bundleHtml).byteLength;
-    if (actualSizeBytes !== manifest.artifact.sizeBytes) {
-      throw new Error("plugin_size_mismatch");
-    }
-    const hashOk = await verifyPluginArtifactHash(bundleHtml, manifest.artifact.sha256);
-    if (!hashOk) {
-      throw new Error("plugin_hash_mismatch");
-    }
-    const previous = this.state.installed[manifest.id];
-    const reviewedCapabilities = intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities);
-    const reviewedDomains = intersectReviewedDomains(manifest.domains, options?.grantedDomains);
-    if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
-    this.assertNotClearing(scope, manifest.id);
-    const record: InstalledPluginRecord = {
-      manifest,
-      bundleHtml,
-      enabled: true,
-      installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
-      sourceKind: manifest.official ? "official" : "third-party",
-      grantedCapabilities: reviewedCapabilities,
-      grantedDomains: reviewedDomains,
-    };
-    const prevIdbStored = this.idbStoredIds.has(manifest.id);
-    if (this.bundleStore) {
-      const stored = await this.bundleStore.putBundle(this.scopeId, manifest.id, bundleHtml).catch(() => false);
-      if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
-      this.assertNotClearing(scope, manifest.id);
-      if (stored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-    }
-    const prevState = this.state;
-    this.state = {
-      ...this.state,
-      installed: { ...this.state.installed, [manifest.id]: record },
-    };
-    try {
-      this.save();
-    } catch (error) {
-      this.state = prevState;
-      if (prevIdbStored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-      throw error;
-    }
-    return record;
+    return this.runInstall(manifest.id, async admission => {
+      const bundleHtml = entry.bundleHtml ?? (manifest.id === OFFICIAL_CANVAS_PLUGIN_ID ? await options?.loadCanvasBundle?.() : undefined);
+      this.assertInstallCurrent(admission);
+      if (bundleHtml === undefined) throw new Error("plugin_artifact_missing");
+      const actualSizeBytes = new TextEncoder().encode(bundleHtml).byteLength;
+      if (actualSizeBytes !== manifest.artifact.sizeBytes) {
+        throw new Error("plugin_size_mismatch");
+      }
+      const hashOk = await verifyPluginArtifactHash(bundleHtml, manifest.artifact.sha256);
+      if (!hashOk) {
+        throw new Error("plugin_hash_mismatch");
+      }
+      return this.commitInstall(admission, {
+        manifest,
+        bundleHtml,
+        enabled: true,
+        installedAt: Math.max(Date.now(), (this.state.installed[manifest.id]?.installedAt ?? 0) + 1),
+        sourceKind: manifest.official ? "official" : "third-party",
+        grantedCapabilities: intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities),
+        grantedDomains: intersectReviewedDomains(manifest.domains, options?.grantedDomains),
+      });
+    });
   }
 
   /** Validates a local development folder's manifest and bundle without installing
@@ -752,7 +793,10 @@ export class PluginRegistry {
     if (!this.state.developerMode) {
       throw new Error("plugin_developer_mode_disabled");
     }
-    const raw = JSON.parse(manifestJson) as Record<string, unknown>;
+    return this.prepareLocalDevSource(JSON.parse(manifestJson) as Record<string, unknown>, bundleHtml);
+  }
+
+  private async prepareLocalDevSource(raw: Record<string, unknown>, bundleHtml: string): Promise<PreparedLocalDevPlugin> {
     const actualHash = await sha256Hex(bundleHtml);
     const sizeBytes = new TextEncoder().encode(bundleHtml).byteLength;
     const declaredSha = typeof (raw.artifact as Record<string, unknown> | undefined)?.sha256 === "string"
@@ -785,6 +829,14 @@ export class PluginRegistry {
     prepared: PreparedLocalDevPlugin,
     options?: PluginInstallGrantOptions,
   ): Promise<InstalledPluginRecord> {
+    return this.runInstall(prepared.manifest.id, admission => this.installReviewedLocalDev(prepared, options, admission));
+  }
+
+  private async installReviewedLocalDev(
+    prepared: PreparedLocalDevPlugin,
+    options: PluginInstallGrantOptions | undefined,
+    admission: PluginInstallAdmission,
+  ): Promise<InstalledPluginRecord> {
     if (!this.state.developerMode) {
       throw new Error("plugin_developer_mode_disabled");
     }
@@ -801,38 +853,15 @@ export class PluginRegistry {
     if (!hashOk) {
       throw new Error("plugin_hash_mismatch");
     }
-    const grantedCapabilities = intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities);
-    const grantedDomains = intersectReviewedDomains(manifest.domains, options?.grantedDomains);
-    const previous = this.state.installed[manifest.id];
-    const record: InstalledPluginRecord = {
+    return this.commitInstall(admission, {
       manifest,
       bundleHtml: prepared.bundleHtml,
       enabled: true,
-      installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
+      installedAt: Math.max(Date.now(), (this.state.installed[manifest.id]?.installedAt ?? 0) + 1),
       sourceKind: "local-dev",
-      grantedCapabilities,
-      grantedDomains,
-    };
-    const prevIdbStored = this.idbStoredIds.has(manifest.id);
-    if (this.bundleStore) {
-      const stored = await this.bundleStore.putBundle(this.scopeId, manifest.id, prepared.bundleHtml).catch(() => false);
-      if (stored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-    }
-    const prevState = this.state;
-    this.state = {
-      ...this.state,
-      installed: { ...this.state.installed, [manifest.id]: record },
-    };
-    try {
-      this.save();
-    } catch (error) {
-      this.state = prevState;
-      if (prevIdbStored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-      throw error;
-    }
-    return record;
+      grantedCapabilities: intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities),
+      grantedDomains: intersectReviewedDomains(manifest.domains, options?.grantedDomains),
+    });
   }
 
   async installLocalDev(
@@ -840,8 +869,14 @@ export class PluginRegistry {
     bundleHtml: string,
     options?: PluginInstallGrantOptions,
   ): Promise<InstalledPluginRecord> {
-    const prepared = await this.prepareLocalDev(manifestJson, bundleHtml);
-    return this.installPreparedLocalDev(prepared, options);
+    if (!this.state.developerMode) throw new Error("plugin_developer_mode_disabled");
+    const raw = JSON.parse(manifestJson) as Record<string, unknown>;
+    const pluginId = typeof raw?.id === "string" ? raw.id : "";
+    return this.runInstall(pluginId, async admission => {
+      const prepared = await this.prepareLocalDevSource(raw, bundleHtml);
+      this.assertInstallCurrent(admission);
+      return this.installReviewedLocalDev(prepared, options, admission);
+    });
   }
 
   setEnabled(pluginId: string, enabled: boolean): void {
@@ -879,6 +914,9 @@ export class PluginRegistry {
     const key = this.storageKey(scope, pluginId);
     this.assertNotClearing(scope, pluginId);
     this.clearingPlugins.add(key);
+    // Cancel installs still fetching or preparing. Only operations that
+    // reached the bundle store need to finish before removal can proceed.
+    for (const admission of this.pendingInstalls.get(key) ?? []) admission.invalidated = true;
     try {
       // Stop admitting work synchronously, then let writes that had already
       // reached the trusted host finish before any namespace is erased.

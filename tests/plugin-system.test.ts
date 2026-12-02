@@ -101,6 +101,12 @@ function memoryBundleStore(): PluginBundleStore & {
   };
 }
 
+function completionGate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
 /** Explicit test-only third-party catalog fixture (never shipped in production THIRD_PARTY_PLUGIN_CATALOG). */
 async function createTestThirdPartyFixture(): Promise<PluginCatalogEntry> {
   const bundleHtml = "<!doctype html><html><body><h1>Test Community Widget</h1></body></html>";
@@ -134,6 +140,79 @@ async function createTestThirdPartyFixture(): Promise<PluginCatalogEntry> {
 }
 
 describe("Plugin manifest, integrity and registry (#101)", () => {
+  it("does not resurrect an uninstalled catalog plugin when the old download finishes", async () => {
+    const html = "<html><body>Test canvas</body></html>";
+    const entry = OFFICIAL_PLUGIN_CATALOG.find(item => item.manifest.id === "tarobird.infinite-canvas")!;
+    const manifest = {
+      ...entry.manifest,
+      artifact: { sha256: await sha256Hex(html), sizeBytes: new TextEncoder().encode(html).byteLength },
+    };
+    const storage = memoryStorage();
+    const bundleStore = memoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore, catalog: [{ manifest }] });
+    await registry.install({ manifest, bundleHtml: html });
+
+    const download = completionGate();
+    const pending = registry.install({ manifest }, {
+      loadCanvasBundle: async () => { await download.promise; return html; },
+    }).catch(error => error);
+    await registry.uninstall(manifest.id, { keepData: true });
+    expect(registry.getPlugin(manifest.id)).toBeUndefined();
+    expect(bundleStore.bundles.size).toBe(0);
+
+    download.release();
+    expect(await pending).toMatchObject({ message: "plugin_install_cancelled" });
+    expect(registry.getPlugin(manifest.id)).toBeUndefined();
+    expect(new PluginRegistry({ storage, bundleStore }).getPlugin(manifest.id)).toBeUndefined();
+    expect(bundleStore.bundles.size).toBe(0);
+    await expect(registry.install({ manifest, bundleHtml: html })).resolves.toMatchObject({ bundleHtml: html });
+  });
+
+  it("drains an in-flight local plugin bundle write before wiping its scope", async () => {
+    const entry = await createTestThirdPartyFixture();
+    const storage = memoryStorage();
+    const bundleStore = memoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore, scopeId: "scope-a" });
+    registry.setDeveloperMode(true);
+    const prepared = await registry.prepareLocalDev(JSON.stringify(entry.manifest), entry.bundleHtml!);
+    const id = prepared.manifest.id;
+    await registry.installPreparedLocalDev(prepared);
+    await bundleStore.putBundle("scope-b", id, "Retain the other scope");
+
+    const started = completionGate();
+    const write = completionGate();
+    const put = bundleStore.putBundle;
+    bundleStore.putBundle = async (...args) => {
+      started.release();
+      await write.promise;
+      return put(...args);
+    };
+    const pending = registry.installPreparedLocalDev(prepared).catch(error => error);
+    await started.promise;
+    const removal = registry.uninstall(id, { keepData: true });
+    const rejectAfterAdmission = registry.installPreparedLocalDev(prepared).catch(error => error);
+    await Promise.resolve();
+    write.release();
+    await removal;
+
+    expect(await pending).toMatchObject({ message: "plugin_install_cancelled" });
+    expect(await rejectAfterAdmission).toMatchObject({ message: "plugin_uninstalling" });
+    expect(registry.getPlugin(id)).toBeUndefined();
+    expect(new PluginRegistry({ storage, bundleStore, scopeId: "scope-a" }).getPlugin(id)).toBeUndefined();
+    expect(await bundleStore.getBundle("scope-a", id)).toBeNull();
+    expect(await bundleStore.getBundle("scope-b", id)).toBe("Retain the other scope");
+  });
+
+  it("invalidates a one-step local install while its manifest is still being prepared", async () => {
+    const entry = await createTestThirdPartyFixture();
+    const registry = new PluginRegistry({ storage: memoryStorage() });
+    registry.setDeveloperMode(true);
+    const pending = registry.installLocalDev(JSON.stringify(entry.manifest), entry.bundleHtml!).catch(error => error);
+    await registry.uninstall(entry.manifest.id);
+    expect(await pending).toMatchObject({ message: "plugin_install_cancelled" });
+    expect(registry.getPlugin(entry.manifest.id)).toBeUndefined();
+  });
+
   it("lists Infinite Canvas as an official desktop-only plugin, hides it on phone, and keeps third-party catalog clean", () => {
     expect(THIRD_PARTY_PLUGIN_CATALOG).toEqual([]);
     expect(OFFICIAL_PLUGIN_CATALOG.some((item) => item.manifest.id === "community.focus-timer")).toBe(false);
