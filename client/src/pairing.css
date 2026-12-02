@@ -117,7 +117,7 @@
 .pairing-import-actions>button:first-child { flex-basis:100%; }
 .pairing-import-actions>button svg { flex:none; }
 .pairing-card .pairing-import-actions .pairing-scan { margin:0; }
-.pairing-card .pair-qr { width:min(300px,100%); height:auto; }
+.pairing-card .pair-qr { width:min(320px,100%); height:auto; }
 
 .pairing-journey { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 0; list-style-position: inside; color: var(--muted); font-size: 12px; margin: 20px 0; }
 .pairing-journey [aria-current="step"] { color: var(--accent); font-weight: 600; }

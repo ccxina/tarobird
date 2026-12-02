@@ -2,7 +2,8 @@ import { test, expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import QRCode from "qrcode";
 import { createServer } from "./fixtures/vite.js";
-import { pairingLink, type PairingPayload } from "../src/pairing-link.js";
+import { pairingLink, parsePairingLink, type PairingPayload } from "../src/pairing-link.js";
+import { pairingQrErrorCorrectionLevel } from "../src/PairingCode.js";
 import { qrPublicCertificate } from "./fixtures/qr-public-certificate.js";
 import type { CameraFrame } from "./fixtures/qr-camera.js";
 
@@ -80,5 +81,161 @@ for (const failure of ["draw", "ended"] as const) test(`camera ${failure} failur
     await expect(page.getByRole("button", { name: "打开摄像头", exact: true })).toBeEnabled();
     expect(await page.evaluate(() => (window as unknown as { cameraStream: MediaStream }).cameraStream.getTracks().every(t => t.readyState === "ended"))).toBe(true);
     await expect(page.locator("output")).toBeEmpty();
+  } finally { await server.close(); }
+});
+
+test("dense multi-route certificate QR uses level L and decodes from washed-out desktop-screen camera frames (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas screen-camera simulation runs in Chromium.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  try {
+    const shortApprove = pairingLink({ v: 1, kind: "approve", hubPublicKey: "A".repeat(48), code: "12345678" });
+    expect(pairingQrErrorCorrectionLevel(shortApprove)).toBe("M");
+
+    const payload: PairingPayload = {
+      v: 2,
+      kind: "connect",
+      hubPublicKey: "MCowBQYDK2VwAyEA" + "A".repeat(43) + "=",
+      routes: [
+        { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: qrPublicCertificate },
+        { name: "Direct", url: "https://10.0.0.15:8788", certificateAuthority: qrPublicCertificate },
+        { name: "Direct", url: "https://172.16.20.30:8788", certificateAuthority: qrPublicCertificate },
+        { name: "VPS", url: "https://relay.example.test" },
+      ],
+      invite: "j".repeat(43),
+    };
+    const text = pairingLink(payload);
+    expect(pairingQrErrorCorrectionLevel(text)).toBe("L");
+    expect(parsePairingLink(text)).toEqual(payload);
+
+    const qrBase = QRCode.create(text, { errorCorrectionLevel: "M" });
+    const qrCand = QRCode.create(text, { errorCorrectionLevel: "L" });
+    expect(qrCand.version).toBeLessThan(qrBase.version);
+
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    const outcome = await page.evaluate(async ({ text, baseModules, baseSize, candModules, candSize }) => {
+      const { QrCameraReader } = await import("/src/qr-camera.ts");
+      const BaseReader = Object.getPrototypeOf(QrCameraReader);
+      const drawScreenFrame = (modules: number[], size: number, side: number) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1280; canvas.height = 720;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+        ctx.fillStyle = "#181b20"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#e2e8f0"; ctx.fillRect(24, 100, 220, 520);
+        const q = document.createElement("canvas");
+        const total = size + 8;
+        q.width = q.height = total * 6;
+        const qctx = q.getContext("2d")!;
+        qctx.fillStyle = "rgb(190,190,190)"; qctx.fillRect(0, 0, q.width, q.height);
+        qctx.fillStyle = "rgb(65,65,65)";
+        for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (modules[r * size + c]) qctx.fillRect((c + 4) * 6, (r + 4) * 6, 6, 6);
+        const left = Math.round((canvas.width - side) / 2), top = Math.round((canvas.height - side) / 2);
+        ctx.save(); ctx.filter = "blur(0.7px)"; ctx.drawImage(q, left, top, side, side); ctx.restore();
+        const grad = ctx.createLinearGradient(left, top, left + side, top + side);
+        grad.addColorStop(0, "rgba(255,255,255,0.09)"); grad.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = grad; ctx.fillRect(left, top, side, side);
+        q.width = q.height = 1;
+        return canvas;
+      };
+      const baseCanvas = drawScreenFrame(baseModules, baseSize, Math.round(720 * 0.35));
+      const candCanvas = drawScreenFrame(candModules, candSize, Math.round(720 * 0.35 * (320 / 264)));
+      const baseReader = new BaseReader();
+      const candReader = new QrCameraReader();
+      try {
+        let baseOk = false;
+        try { baseOk = baseReader.decodeFromCanvas(baseCanvas).getText() === text; } catch { baseOk = false; }
+        const candText = candReader.decodeFromCanvas(candCanvas).getText();
+        return { baseOk, candOk: candText === text };
+      } finally {
+        candReader.dispose();
+        baseCanvas.width = baseCanvas.height = 1;
+        candCanvas.width = candCanvas.height = 1;
+      }
+    }, {
+      text,
+      baseModules: Array.from(qrBase.modules.data),
+      baseSize: qrBase.modules.size,
+      candModules: Array.from(qrCand.modules.data),
+      candSize: qrCand.modules.size,
+    });
+    expect(outcome.baseOk).toBe(false);
+    expect(outcome.candOk).toBe(true);
+  } finally { await server.close(); }
+});
+
+test("OverconstrainedError relaxes camera constraints and a stalled BarcodeDetector falls back cleanly (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  const payload: PairingPayload = {
+    v: 1,
+    kind: "connect",
+    hubPublicKey: "MCowBQYDK2VwAyEA" + "A".repeat(43) + "=",
+    routes: [{ name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: qrPublicCertificate }],
+    invite: "i".repeat(43),
+  };
+  try {
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    const qrUrl = await QRCode.toDataURL(pairingLink(payload), { scale: 6, margin: 4, errorCorrectionLevel: "L" });
+    await page.evaluate(async url => {
+      const canvas = document.createElement("canvas"); canvas.width = 1280; canvas.height = 720;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#181b20"; ctx.fillRect(0, 0, 1280, 720);
+      const img = new Image(); img.src = url; await img.decode();
+      ctx.drawImage(img, 420, 140, 440, 440);
+      const stream = canvas.captureStream(12);
+      const attempts: MediaStreamConstraints[] = [];
+      Object.assign(window, { cameraFallbackProbe: { attempts, stream } });
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async (constraints: MediaStreamConstraints) => {
+        attempts.push(constraints);
+        if (attempts.length === 1) throw new DOMException("overconstrained", "OverconstrainedError");
+        return stream;
+      };
+      // Simulate a stalled native BarcodeDetector whose detect() promise never settles.
+      class StalledBarcodeDetector {
+        static async getSupportedFormats() { return ["qr_code"]; }
+        detect() { return new Promise(() => {}); }
+      }
+      Object.defineProperty(window, "BarcodeDetector", { configurable: true, value: StalledBarcodeDetector });
+    }, qrUrl);
+
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 10_000 });
+    expect(JSON.parse(await page.locator("output").innerText())).toEqual(payload);
+    const probe = await page.evaluate(() => {
+      const p = (window as unknown as { cameraFallbackProbe: { attempts: MediaStreamConstraints[]; stream: MediaStream } }).cameraFallbackProbe;
+      return { attemptCount: p.attempts.length, allStopped: p.stream.getTracks().every(t => t.readyState === "ended") };
+    });
+    expect(probe).toEqual({ attemptCount: 2, allStopped: true });
+  } finally { await server.close(); }
+});
+
+test("live camera surfaces slow-scan recovery guidance without blocking image import or paste (#403)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Synthetic canvas captureStream is Chromium-only.");
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
+  const payload: PairingPayload = { v: 1, kind: "approve", hubPublicKey: "A".repeat(48), code: "87654321" };
+  try {
+    await page.goto(server.resolvedUrls!.local[0]! + "e2e/fixtures/qr-scanner.html");
+    await page.evaluate(() => {
+      const canvas = document.createElement("canvas"); canvas.width = 640; canvas.height = 480;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#222"; ctx.fillRect(0, 0, 640, 480);
+      const stream = canvas.captureStream(10);
+      Object.assign(window, { slowScanStream: stream });
+      Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async () => stream;
+    });
+    await page.getByRole("button", { name: "Open scanner" }).click();
+    await page.getByRole("button", { name: "打开摄像头", exact: true }).click();
+    const status = page.getByRole("dialog").getByRole("status");
+    await expect(status).toHaveText("对准二维码，识别后自动继续");
+    await expect(page.locator(".scanner-reticle")).toBeVisible();
+    await expect(status).toContainText("仍未识别？请移近屏幕、在电脑上点「放大二维码」", { timeout: 9000 });
+    // Live camera remains active while recovery actions stay one tap away.
+    await expect(page.locator("video")).toBeVisible();
+    await page.getByRole("button", { name: "粘贴配对信息", exact: true }).click();
+    expect(await page.evaluate(() => (window as unknown as { slowScanStream: MediaStream }).slowScanStream.getTracks().every(t => t.readyState === "ended"))).toBe(true);
+    await page.getByLabel("配对信息", { exact: true }).fill(pairingLink(payload));
+    await page.getByRole("button", { name: "使用配对信息", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.locator("output")).toHaveText(JSON.stringify(payload));
   } finally { await server.close(); }
 });

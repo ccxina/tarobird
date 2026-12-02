@@ -9,7 +9,13 @@
 .scanner-placeholder>svg { color:var(--accent,var(--blue)); margin-bottom:4px; flex-shrink:0; }
 .scanner-placeholder strong { font-size:16px; font-weight:550; }
 .scanner-placeholder span { max-width:250px; font-size:13px; line-height:1.6; color:var(--grey); }
+.scanner-reticle { position:absolute; inset:0; margin:auto; width:min(64%,220px); aspect-ratio:1; border:2px solid #ffffffc4; border-radius:16px; box-shadow:0 0 0 9999px #00000038; pointer-events:none; }
 .scanner-live-hint { position:absolute; bottom:14px; left:12px; right:12px; width:fit-content; max-width:calc(100% - 24px); margin:auto; padding:8px 12px; border-radius:8px; background:#000b; color:white; text-align:center; font-size:12px; line-height:1.5; }
+.scanner-live-hint.is-slow { background:#000d; }
+.creation-dialog.pair-qr-enlarged-dialog { width:min(540px,calc(100vw - 32px)); padding:24px; text-align:center; }
+.pair-qr-enlarged-frame { display:flex; align-items:center; justify-content:center; padding:16px; border-radius:16px; background:white; margin:4px auto 12px; }
+.pair-qr-enlarged-frame .pair-qr-enlarged { width:min(460px,80vmin,100%); height:auto; margin:0; border-radius:0; }
+.pair-qr-enlarged-hint { margin:0; color:var(--grey); font-size:13px; line-height:1.6; }
 .pairing-scanner .scanner-actions { display:grid; gap:8px; margin-top:20px; }
 .pairing-scanner .scanner-actions>button { min-height:46px; border-radius:10px; gap:10px; font-size:14px; }
 .pairing-scanner .scanner-image-button { border:1px solid var(--border); background:transparent; color:var(--text); }
