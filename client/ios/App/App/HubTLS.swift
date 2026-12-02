@@ -60,7 +60,9 @@ struct HubNetworkError: LocalizedError {
             switch status {
             case errSecHostNameMismatch: return "native_tls_hostname_mismatch"
             case errSecCertificateExpired, errSecCertificateNotValidYet: return "native_tls_cert_expired"
-            case errSecInvalidExtendedKeyUsage, errSecInvalidKeyUsageForPolicy, errSecCertificateValidityPeriodTooLong:
+            case errSecInvalidExtendedKeyUsage, errSecInvalidKeyUsageForPolicy, errSecCertificateValidityPeriodTooLong,
+                 errSecCertificatePolicyNotAllowed, errSecCertificateNameNotAllowed, errSecCertificateIsCA,
+                 errSecCertificateDuplicateExtension:
                 return "native_tls_cert_policy_rejected"
             default: break
             }
@@ -68,8 +70,9 @@ struct HubNetworkError: LocalizedError {
         if let code = urlCode {
             switch code {
             case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff: return "native_network_offline"
-            case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid: return "native_tls_untrusted"
+            case .serverCertificateHasBadDate, .serverCertificateNotYetValid: return "native_tls_cert_expired"
+            case .secureConnectionFailed, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot: return "native_tls_untrusted"
             case .clientCertificateRejected, .clientCertificateRequired: return "native_tls_handshake_failed"
             case .appTransportSecurityRequiresSecureConnection: return "native_ats_blocked"
             case .cannotFindHost, .dnsLookupFailed: return "native_dns_failed"

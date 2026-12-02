@@ -27,7 +27,7 @@ export type RouteDiagnosisSnapshot = {
   hostName?: string;
   online: boolean;
   verificationFailure?: ConnectionVerificationFailure;
-  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure }>;
+  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure; missingPrivateCa?: boolean }>;
   unprobedTailscale: boolean;
   unprobedVps: boolean;
 };
@@ -40,7 +40,7 @@ export type RouteDiagnosis = {
 };
 
 export type RouteFailureAttempt = {
-  route: Pick<Route, "name" | "url">;
+  route: Pick<Route, "name" | "url"> & { certificateAuthority?: string };
   error: unknown;
 };
 
@@ -58,14 +58,14 @@ function parseHostname(url: string): string {
   }
 }
 
-function isTailscaleIp(host: string): boolean {
+export function isTailscaleIp(host: string): boolean {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ip = ipv4Octets(bare);
   if (ip) return ip[0] === 100 && ip[1]! >= 64 && ip[1]! <= 127;
   return bare.startsWith("fd7a:115c:a1e0:");
 }
 
-function isPrivateLanHost(host: string): boolean {
+export function isPrivateLanHost(host: string): boolean {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ip = ipv4Octets(bare);
   if (ip) {
@@ -251,7 +251,23 @@ function resolveRouteDiagnosis(
     };
   }
 
-  if (parsed.length > 0 && parsed.every((entry) => entry.reason === "tls-untrusted")) {
+  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
+  if (untrusted.length > 0) {
+    const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
+    if (allTailscaleUntrusted) {
+      const missingCa = untrusted.some((entry) => entry.missingPrivateCa);
+      return {
+        code: "tls-untrusted",
+        message: context === "pairing"
+          ? (missingCa
+            ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
+            : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
+          : (missingCa
+            ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；或先在局域网连上主机自动同步线路。")
+            : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。")),
+        actionRequired: true,
+      };
+    }
     return {
       code: "tls-untrusted",
       message: t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。"),
@@ -386,10 +402,15 @@ export function diagnoseRouteFailures(
 ): RouteDiagnosis {
   const online = options.online ?? (typeof navigator === "undefined" ? true : navigator.onLine);
   const verificationFailure = preferredVerificationFailure(attempts.map((attempt) => connectionVerificationFailure(attempt.error)));
-  const parsed = attempts.map((attempt) => ({
-    kind: classifyRouteKind(attempt.route),
-    reason: classifyRouteTransportFailure(attempt.error, attempt.route),
-  }));
+  const parsed = attempts.map((attempt) => {
+    const host = parseHostname(attempt.route.url);
+    const missingPrivateCa = (isTailscaleIp(host) || isPrivateLanHost(host)) && !attempt.route.certificateAuthority;
+    return {
+      kind: classifyRouteKind(attempt.route),
+      reason: classifyRouteTransportFailure(attempt.error, attempt.route),
+      ...(missingPrivateCa ? { missingPrivateCa: true } : {}),
+    };
+  });
   const attemptedUrls = new Set(attempts.map((attempt) => attempt.route.url));
   const unprobed = (options.configuredRoutes ?? []).filter((route) => !attemptedUrls.has(route.url));
   const snapshot: RouteDiagnosisSnapshot = {

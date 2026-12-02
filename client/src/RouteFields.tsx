@@ -42,7 +42,7 @@ export function DirectRouteFields({ routes, change, disabled = false }: { routes
     const update = (index: number, url: string) => change(index < 0 ? [...routes, { name, url }] : routes.map((route, i) => i === index ? { ...route, url } : route));
     return <fieldset className="vps-routes direct-route-group" disabled={disabled} key={name}><legend>{name === "Direct" ? t("局域网 / 主机直连") : "Tailscale"}</legend>
       <p className="route-entry-help">{name === "Direct" ? t("填写这台主机的局域网连接地址，可与 Tailscale 和中转同时保留。") : t("各设备需连接同一 Tailscale 网络。首次连接此主机需配对；已通过其他方式配对的设备无需重复配对。")}</p>
-      {name === "Tailscale" && <p className="route-entry-help">{t("在运行 TaroBird 主机的电脑上，打开「局域网与 Tailscale」复制完整地址（含端口），不要填写手机自身的地址。")}</p>}
+      {name === "Tailscale" && <p className="route-entry-help">{t("主机的 Tailscale IP 使用私有 TLS 证书，仅手动复制地址不会导入证书，原生 App 会提示证书不受信任。请优先在上方用「扫描二维码更新连接」扫描主机「添加设备 → Tailscale」二维码，或先在局域网连上主机自动同步；此处仅适用于已同步地址、或使用系统受信任证书的 Tailscale HTTPS 域名（不要填写手机自身的地址）。")}</p>}
       {shown.map(({ route, index }, position) => <div className="direct-route-entry" key={position}>
         <label>{name === "Direct" ? (position ? t("主机的其他直连地址 {0}", position + 1) : t("主机的直连地址（可选）")) : (position ? t("主机的其他 Tailscale 连接地址 {0}", position + 1) : t("主机的 Tailscale 连接地址（可选）"))}
           <input type="url" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={2048} value={route.url}
