@@ -1,6 +1,7 @@
 import { GlobalPinSection } from "./GlobalPinSection.js";
 import { Fragment, type ReactNode } from "react";
 import { SidebarListHeading } from "./SidebarListOptions.js";
+import { emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { buildBotRows, buildConversationRows, isTicketConversation, navigationItems, folderSectionHosts, type InboxHost } from "./conversation-inbox.js";
 import { filterUnreadHostItems, type InboxFilter, type UnreadHostMatch } from "./conversation-unread.js";
 import { resolveCrossHostFolderOrder, visibleCrossHostFolders } from "./cross-host-folder-order.js";
@@ -33,7 +34,9 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
       : undefined;
     if (match) matchByHost.set(host.id, match);
     const hostRetained = retained?.(host.id);
-    const retainedIds = match ? (hostRetained ? new Set([...hostRetained, ...match.matchingIds]) : match.matchingIds) : hostRetained;
+    const retainedIds = match && inboxFilter !== "working"
+      ? (hostRetained ? new Set([...hostRetained, ...match.matchingIds]) : match.matchingIds)
+      : hostRetained;
     return { ...host, ...navigationItems(match ? { ...host, conversations: match.conversations } : host, showDisconnectedBots, retainedIds) };
   });
   const visibleHosts = hosts.map((host, i) => ({ ...host, conversations: listed[i]!.conversations }));
@@ -49,7 +52,7 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
   const globals = allRows.filter(row => row.globallyPinned);
   const globalSection = globals.length > 0 && <GlobalPinSection>{globals.map(row => <Fragment key={row.key}>{render(row.hostId, { kind: "conversation", id: row.conversation.id, ...(layout === "conversations" ? { inbox: row } : {}) }, true)}</Fragment>)}</GlobalPinSection>;
   const hiddenItems = layout === "conversations" ? allRows.length < buildConversationRows(hosts).length : hiddenBots;
-  const emptyText = inboxFilter === "pending" ? t("没有等你回答的问题") : filterActive ? t("没有未读会话") : hiddenItems ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。");
+  const emptyText = inboxFilter ? emptyInboxFilterMessage(inboxFilter) : hiddenItems ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。");
   if (layout === "conversations") {
     const folderHosts = folderSectionHosts(hosts, rows);
     const folderHostIds = new Set(folderHosts.map(host => host.id));

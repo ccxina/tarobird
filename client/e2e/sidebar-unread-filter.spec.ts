@@ -426,3 +426,200 @@ test("desktop 待处理 filter lists chats where a Bot waits for an answer to a 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("desktop 工作中 filter tracks per-conversation working turns live across both layouts, multi-host, narrow sidebar, and matches Conversation Overview", async ({ page }) => {
+  test.setTimeout(150_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-working-filter-"));
+  const a = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
+  const b = await HubServer.start({ stateDir: path.join(root, "b"), origins: [a.url] });
+  try {
+    await a.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1),('beta','Beta Bot','fixture',1),('offline_bot','Offline Bot','fixture',0)");
+    await b.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('gamma','Gamma Bot','fixture',1)");
+
+    const alphaActive = await a.store.createConversation("owner", ["alpha"], "Alpha Active", "w_alpha_active");
+    const alphaIdle = await a.store.createConversation("owner", ["alpha"], "Alpha Idle", "w_alpha_idle");
+    const betaApprove = await a.store.createConversation("owner", ["beta"], "Beta Approval", "w_beta_approve");
+    const offlineChat = await a.store.createConversation("owner", ["offline_bot"], "Offline Stale", "w_offline");
+    const gammaRemote = await b.store.createConversation("owner", ["gamma"], "Gamma Remote", "w_gamma_remote");
+    const gammaIdle = await b.store.createConversation("owner", ["gamma"], "Gamma Idle", "w_gamma_idle");
+
+    await new ConversationFolders(a.store.db).change("owner", { type: "create", id: "work", name: "Work", conversationId: alphaActive.id, revision: 0 });
+    await new ConversationFolders(a.store.db).change("owner", { type: "create", id: "quiet", name: "Quiet", conversationId: alphaIdle.id, revision: 1 });
+
+    // Stale streaming message on a disconnected Bot: hidden in Overview and Working until 显示未连接 Bot is enabled.
+    await a.store.publishBotMessage("offline_bot", { conversationId: offlineChat.id, blocks: [{ type: "text", text: "Stale run" }], status: "streaming" });
+
+    await pair(page, a, "macmini");
+    await pair(page, b, "studio-b", true);
+
+    const row = (id: string) => sidebar(page).locator(`[data-conversation-id="${id}"]`);
+    const filterGroup = sidebar(page).getByRole("group", { name: "筛选会话", exact: true });
+    const allChip = filterGroup.getByRole("button", { name: "全部", exact: true });
+    const pendingChip = filterGroup.getByRole("button", { name: /^待处理/ });
+    const workingChip = filterGroup.getByRole("button", { name: /^工作中/ });
+    const hostChip = filterGroup.getByRole("button", { name: "本主机", exact: true });
+    const hostSelect = sidebar(page).getByLabel("筛选运行主机", { exact: true });
+    const views = sidebar(page).getByRole("group", { name: "列表排列方式", exact: true });
+
+    // Open Alpha Active while idle so we prove a currently-open chat enters and exits 工作中 live without refreshing.
+    await row(alphaActive.id).click();
+    await expect(workspace(page).getByRole("heading", { name: "Alpha Active", exact: true })).toBeVisible();
+
+    // 1. Zero-working state matches Conversation Overview (offline bot excluded by default).
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveCount(0);
+    await workingChip.click();
+    await expect(workingChip).toHaveAttribute("aria-pressed", "true");
+    await expect(sidebar(page).locator(".conversation-row")).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("没有工作中的对话");
+
+    // Cross-check Conversation Overview has 0 working groups too.
+    await views.getByRole("button", { name: "全览", exact: true }).click();
+    await expect(sidebar(page).locator('.overview-group[data-group="working"]')).toHaveCount(0);
+    await views.getByRole("button", { name: "按 Bot", exact: true }).click();
+    await expect(workingChip).toHaveAttribute("aria-pressed", "true");
+
+    // 2. Start turn in Alpha Active -> automatically enters 工作中; Alpha Idle (same Bot) does NOT leak in!
+    const alphaRun = await a.store.publishBotMessage("alpha", { conversationId: alphaActive.id, blocks: [{ type: "text", text: "Running step 1…" }], status: "streaming" });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1", { timeout: 20_000 });
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(alphaIdle.id)).toHaveCount(0);
+    await expect(row(offlineChat.id)).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveCount(0);
+
+    // 3. Pause Alpha Active for a question -> remains in 工作中 AND is accessible through 待处理.
+    const questionMsg = await a.store.publishBotMessage("alpha", {
+      conversationId: alphaActive.id,
+      blocks: [{ type: "card", title: "需要确认", elements: [{ type: "button", text: "提交", actionId: "askq_submit", value: { cctb_lark: "ask_user_question", action: "form_submit", requestId: "q_384" } }] }],
+    });
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("1", { timeout: 20_000 });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1");
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(alphaIdle.id)).toHaveCount(0);
+
+    await pendingChip.click();
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(alphaIdle.id)).toHaveCount(0);
+    await workingChip.click();
+    await expect(row(alphaActive.id)).toBeVisible();
+
+    // 4. Resume Alpha Active after answering (question resolved, turn still streaming) -> stays in 工作中, leaves 待处理.
+    await a.store.publishBotMessage("alpha", {
+      id: questionMsg.id,
+      conversationId: alphaActive.id,
+      blocks: [{ type: "card", title: "已提交", elements: [{ type: "markdown", text: "已回答" }] }],
+    });
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveCount(0, { timeout: 20_000 });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1");
+    await expect(row(alphaActive.id)).toBeVisible();
+
+    // 5. Add a paused approval on Beta (macmini) and an active turn on Gamma (studio-b) -> multi-host 工作中 shows all 3.
+    const approvalMsg = await a.store.publishBotMessage("beta", {
+      conversationId: betaApprove.id,
+      blocks: [{ type: "card", title: "命令审批", elements: [{ type: "button", text: "允许此次", actionId: "approve", value: { cctb_lark: "approval", decision: "allow_once", requestId: "a_384" } }] }],
+    });
+    const gammaRun = await b.store.publishBotMessage("gamma", { conversationId: gammaRemote.id, blocks: [{ type: "text", text: "Remote running…" }], status: "streaming" });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("3", { timeout: 20_000 });
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(betaApprove.id)).toBeVisible();
+    await expect(row(gammaRemote.id)).toBeVisible();
+    await expect(row(alphaIdle.id)).toHaveCount(0);
+    await expect(row(gammaIdle.id)).toHaveCount(0);
+
+    // Cross-check Conversation Overview lists the exact same 3 working conversations across both hosts.
+    await views.getByRole("button", { name: "全览", exact: true }).click();
+    await expect(sidebar(page).locator('.overview-group[data-group="working"] .overview-tile')).toHaveCount(3);
+    await expect(sidebar(page).getByRole("group", { name: "macmini · 工作中", exact: true }).locator(`[data-conversation-id="${alphaActive.id}"]`)).toBeVisible();
+    await expect(sidebar(page).getByRole("group", { name: "macmini · 工作中", exact: true }).locator(`[data-conversation-id="${betaApprove.id}"]`)).toBeVisible();
+    await expect(sidebar(page).getByRole("group", { name: "studio-b · 工作中", exact: true }).locator(`[data-conversation-id="${gammaRemote.id}"]`)).toBeVisible();
+
+    // Verify By chat layout (folders), group-by-host, host filter, 本主机, and narrowest sidebar (200px).
+    await views.getByRole("button", { name: "按对话", exact: true }).click();
+    await expect(workingChip).toHaveAttribute("aria-pressed", "true");
+    await expect(sidebar(page).locator(".conversation-row")).toHaveCount(3);
+    await expect(sidebar(page).locator('.conversation-folder[data-folder-id="work"]')).toBeVisible();
+    await expect(sidebar(page).locator('.conversation-folder[data-folder-id="quiet"]')).toHaveCount(0);
+
+    await setListOption(page, "按主机分组", true);
+    await expect(sidebar(page).locator(".host-directory-section")).toHaveCount(2);
+    await setListOption(page, "按主机分组", false);
+
+    // Toggling 显示未连接 Bot brings the disconnected Bot's working chat into Working & Overview alike.
+    await setListOption(page, "显示未连接 Bot", true);
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("4");
+    await expect(row(offlineChat.id)).toBeVisible();
+    await setListOption(page, "显示未连接 Bot", false);
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("3");
+    await expect(row(offlineChat.id)).toHaveCount(0);
+
+    // Narrowest desktop sidebar (200px) with all 5 multi-host chips wraps without overflow or overlapping chips.
+    const separator = workspace(page).getByRole("separator", { name: "调整侧栏宽度" });
+    await separator.focus();
+    await page.keyboard.press("Home");
+    const layoutCheck = await filterGroup.evaluate((group) => {
+      const container = group.getBoundingClientRect();
+      const rects = [...group.querySelectorAll<HTMLButtonElement>(".sidebar-filter-chip")].map((btn) => ({
+        rect: btn.getBoundingClientRect(),
+        fitsSelf: btn.scrollWidth <= btn.clientWidth + 1,
+      }));
+      let overlaps = false;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i]!.rect, b = rects[j]!.rect;
+          if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) overlaps = true;
+        }
+      }
+      return {
+        count: rects.length,
+        noHorizontalOverflow: group.scrollWidth <= group.clientWidth + 1,
+        allWithinContainer: rects.every(({ rect, fitsSelf }) => fitsSelf && rect.left >= container.left - 1 && rect.right <= container.right + 1),
+        overlaps,
+      };
+    });
+    expect(layoutCheck).toEqual({ count: 5, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
+    await separator.dblclick();
+
+    // Host dropdown narrows Working; 本主机 switches cleanly and clicking Working restores all hosts.
+    await hostSelect.selectOption({ label: "studio-b" });
+    await expect(row(gammaRemote.id)).toBeVisible();
+    await expect(row(alphaActive.id)).toHaveCount(0);
+    await hostChip.click();
+    await expect(hostChip).toHaveAttribute("aria-pressed", "true");
+    await expect(workingChip).toHaveAttribute("aria-pressed", "false");
+    await expect(row(gammaIdle.id)).toBeVisible();
+    await workingChip.click();
+    await expect(workingChip).toHaveAttribute("aria-pressed", "true");
+    await expect(hostSelect).toHaveValue("");
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(gammaRemote.id)).toBeVisible();
+
+    // Return to By Bot and select Alpha Active so it is open when its turn finishes.
+    await views.getByRole("button", { name: "按 Bot", exact: true }).click();
+    await row(alphaActive.id).click();
+    await expect(workspace(page).getByRole("heading", { name: "Alpha Active", exact: true })).toBeVisible();
+
+    // 6. Complete all turns -> all 3 exit 工作中 automatically (including the currently open Alpha Active!), returning to zero-working state.
+    await a.store.publishBotMessage("alpha", { id: alphaRun.id, conversationId: alphaActive.id, blocks: [{ type: "text", text: "All done." }] });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("2", { timeout: 20_000 });
+    await expect(row(alphaActive.id)).toHaveCount(0);
+
+    await a.store.publishBotMessage("beta", { id: approvalMsg.id, conversationId: betaApprove.id, blocks: [{ type: "card", title: "已批准", elements: [{ type: "markdown", text: "已完成" }] }] });
+    await b.store.publishBotMessage("gamma", { id: gammaRun.id, conversationId: gammaRemote.id, blocks: [{ type: "text", text: "Remote complete." }] });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveCount(0, { timeout: 20_000 });
+    await expect(sidebar(page).locator(".conversation-row")).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("没有工作中的对话");
+
+    // Conversation Overview also reports 0 working.
+    await views.getByRole("button", { name: "全览", exact: true }).click();
+    await expect(sidebar(page).locator('.overview-group[data-group="working"]')).toHaveCount(0);
+    await views.getByRole("button", { name: "按 Bot", exact: true }).click();
+    await allChip.click();
+    await expect(row(alphaActive.id)).toBeVisible();
+    await expect(row(alphaIdle.id)).toBeVisible();
+  } finally {
+    await page.close();
+    await a.close();
+    await b.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
