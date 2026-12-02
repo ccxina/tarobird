@@ -14,7 +14,7 @@ export function useConversationHold(root: RefObject<HTMLElement | null>, scope: 
     const cancel = () => { clearTimeout(timer); timer = undefined; pending = undefined; };
     const eligible = (target: EventTarget | null) => {
       const row = target instanceof Element ? target.closest<HTMLElement>(selector) : null;
-      return row && root.current?.contains(row) ? row : undefined;
+      return row && root.current?.contains(row) && !row.closest("[hidden],[inert]") ? row : undefined;
     };
     const key = (row: HTMLElement) => `${row.dataset.hostId}\0${row.dataset.conversationId}\0${row.dataset.renameFolderId}`;
     const down = (event: PointerEvent) => {

@@ -42,6 +42,8 @@ import { routeDiagnosisMessage } from './route-diagnostics.js';
 import { useLocalDay } from './local-day.js';
 import { useBackAction } from './back-navigation.js';
 import { useConversationHold } from './useConversationHold.js';
+import { MobileFilterSwipeViewport } from './MobileFilterSwipeViewport.js';
+import { MOBILE_INBOX_FILTERS } from './mobile-filter-swipe.js';
 import { MobileConversationActions } from './MobileConversationActions.js';
 import { mobileListAvatarSizes, type LayoutDensity } from './layout-density.js';
 import { getPluginRegistry, resolvePluginScopeId, type PluginStoreState } from './plugin-registry.js';
@@ -209,7 +211,14 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     positions.current[tab] = 0;
     updateInbox(tab === 'bots' ? { ...inbox, botQuery: query } : { ...inbox, query });
   };
-  const setFilter = (filter: MobileFilter) => { positions.current.messages = 0; updateInbox({ ...inbox, filter }); };
+  const setFilter = (nextFilter: MobileFilter) => {
+    positions.current.messages = 0;
+    if (nextFilter === filter) {
+      if (body.current) body.current.scrollTop = 0;
+      return;
+    }
+    updateInbox({ ...inbox, filter: nextFilter });
+  };
   const closeSearch = () => {
     setQuery(''); setSearchTab(undefined);
     searchTrigger.current?.focus({ preventScroll: true });
@@ -297,7 +306,19 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     <ListAvatarSize.Provider value={mobileListAvatarSizes[props.density ?? 'standard']}><div className="mobile-home" data-tab={tab} data-bulk={bulk?.active || undefined}>
       {tab !== 'me' && header}
       <div className="mh-body" key={tab} ref={body} onScroll={(event) => { if (visible) positions.current[tab] = event.currentTarget.scrollTop; }}>
-        {tab === 'messages' && <MessagesPane {...pane} />}
+        {tab === 'messages' && (
+          <MobileFilterSwipeViewport
+            filter={filter}
+            visible={visible}
+            disabled={!!actionTarget}
+            resetKey={`${query}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`}
+            bodyRef={body}
+            onSelectFilter={setFilter}
+            renderPane={(paneFilter, active) => (
+              <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+            )}
+          />
+        )}
         {tab === 'bots' && <BotsPane {...pane} />}
         {tab === 'me' && <>{header}<MePane {...pane} /></>}
       </div>
@@ -368,15 +389,16 @@ type PaneProps = MobileHomeProps & {
   botCounts: Map<string, number>;
   browseBot: (hostId: string, botId: string) => void;
   openActions: (row: HTMLElement) => void;
+  preview?: boolean;
 };
 
 function MessagesPane({
-  hosts, registeredHostCount, rows, hiddenConversations, activeHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true,
+  hosts, registeredHostCount, rows, hiddenConversations, activeHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true, preview = false,
 }: PaneProps) {
   useHostFolderUpdates(hosts);
   const crossHostOrder = useCrossHostFolderOrder();
   if (hosts.length === 0) {
-    return <EmptyState text={t('还没有可用的主机')} action={{ label: t('主机管理'), onClick: () => open('hosts') }} />;
+    return <EmptyState text={t('还没有可用的主机')} action={{ label: t('主机管理'), onClick: () => open('hosts') }} preview={preview} />;
   }
   const multiHost = Math.max(hosts.length, registeredHostCount ?? 0) > 1;
   const grouped = multiHost && groupByHost && !botScope;
@@ -408,9 +430,9 @@ function MessagesPane({
   const renderRow = (row: MobileConversationRow, showHost: boolean) => {
     const host = hostById.get(row.hostId); if (!host) return null;
     const dispatcherBotIds = row.conversation.botIds.filter(id => isDispatcher(host.bots.find(bot => bot.id === id)));
-    return <AvatarProvider connection={host.connection} conversations={host.conversations} directory={host.bots}><BotReferences bots={host.bots}><ConversationRow row={row} connection={host.connection} conversations={host.conversations} dispatcher={row.conversation.type === 'direct' && !row.conversation.parentId && dispatcherBotIds.length > 0} dispatcherBotIds={dispatcherBotIds} multiHost={showHost} locale={locale} attentionOnly={filter === 'attention'} onSelect={select} onActions={openActions}/></BotReferences></AvatarProvider>;
+    return <AvatarProvider connection={host.connection} conversations={host.conversations} directory={host.bots}><BotReferences bots={host.bots}><ConversationRow row={row} connection={host.connection} conversations={host.conversations} dispatcher={row.conversation.type === 'direct' && !row.conversation.parentId && dispatcherBotIds.length > 0} dispatcherBotIds={dispatcherBotIds} multiHost={showHost} locale={locale} attentionOnly={filter === 'attention'} preview={preview} onSelect={select} onActions={openActions}/></BotReferences></AvatarProvider>;
   };
-  const renderFolders = (host: MobileHost, showHostBadge: boolean) => <FolderSections connection={host.connection} hostId={host.id} hostName={host.name} showHostBadge={showHostBadge} visible={paneVisible} holdActions rows={ordinary.filter(row => row.hostId === host.id)} filtered={!!needle || filter !== 'all' || !!botScope} renderRow={row => renderRow(row, false)}/>;
+  const renderFolders = (host: MobileHost, showHostBadge: boolean) => <FolderSections connection={host.connection} hostId={host.id} hostName={host.name} showHostBadge={showHostBadge} visible={paneVisible} holdActions={!preview} rows={ordinary.filter(row => row.hostId === host.id)} filtered={!!needle || filter !== 'all' || !!botScope} renderRow={row => renderRow(row, false)}/>;
   const renderList = (items: MobileConversationRow[], showHost: boolean) => <ul className="mh-list">{items.map(row => <li key={row.key}>{renderRow(row, showHost)}</li>)}</ul>;
   const emptyText = rows.length === 0
     ? hiddenConversations ? t('未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。') : !scopeAvailable ? t('此 Bot 已不可用，请选择其他 Bot') : botScope ? t('还没有与此 Bot 的会话') : t('还没有会话')
@@ -426,7 +448,18 @@ function MessagesPane({
     <>
       {botScope && <p className="mh-scope-help">{t('含参与的群组 · 不含已归档对话')}</p>}
       {filter === 'attention' && <p className="mh-attention-help">{t('待回答、待审批或待主机确认的请求；仅显示已同步到本机的消息。')}</p>}
-      {needle && !botScope && (
+      {needle && !botScope && (preview ? (
+        <div className="mh-history">
+          <span className="mh-history-icon" aria-hidden="true"><SearchIcon size={18} /></span>
+          <span className="mh-history-text">
+            <span className="mh-history-label">{t('搜索历史消息')}</span>
+            <span className="mh-history-scope">
+              {activeHost ? t('仅当前主机：{0}', activeHost.name) : t('未选择主机')}
+            </span>
+          </span>
+          <span className="mh-cell-chevron" aria-hidden="true"><ChevronIcon size={18} /></span>
+        </div>
+      ) : (
         <button
           type="button"
           className="mh-history"
@@ -443,7 +476,7 @@ function MessagesPane({
           </span>
           <span className="mh-cell-chevron" aria-hidden="true"><ChevronIcon size={18} /></span>
         </button>
-      )}
+      ))}
       {bots.length > 0 && (
         <section>
           <SectionHead title={t('Bot')} />
@@ -451,7 +484,7 @@ function MessagesPane({
             {bots.map(({ host, bot }) => (
               <li key={`${host.id}\u0000${bot.id}`}>
                 <AvatarProvider connection={host.connection} conversations={host.conversations} directory={host.bots}>
-                  <BotRow host={host} bot={bot} count={botCounts.get(botScopeKey(host.id, bot.id)) ?? 0} showHost={multiHost} onBrowse={browseBot} onNew={newChat} onSettings={settingsBot} />
+                  <BotRow host={host} bot={bot} count={botCounts.get(botScopeKey(host.id, bot.id)) ?? 0} showHost={multiHost} preview={preview} onBrowse={browseBot} onNew={newChat} onSettings={settingsBot} />
                 </AvatarProvider>
               </li>
             ))}
@@ -466,14 +499,14 @@ function MessagesPane({
       {combinedMultiHostFolders ? crossHostFolders.map(item => {
         const host = hostById.get(item.hostId);
         if (!host) return null;
-        return <section key={item.key} className="mh-folder-host" data-folder-host={host.id} data-pin-scope={host.connection.identity.hubPublicKey ? JSON.stringify([host.connection.identity.hubPublicKey, host.connection.identity.publicKey]) : undefined}>
+        return <section key={item.key} className="mh-folder-host" data-folder-host={preview ? undefined : host.id} data-pin-scope={!preview && host.connection.identity.hubPublicKey ? JSON.stringify([host.connection.identity.hubPublicKey, host.connection.identity.publicKey]) : undefined}>
           <FolderSections
             connection={host.connection}
             hostId={host.id}
             hostName={host.name}
             showHostBadge
             visible={paneVisible}
-            holdActions
+            holdActions={!preview}
             folderFilter={item.folderId}
             crossHost={{ sources: allFolderSources, visibleKeys: crossHostVisibleKeys, itemKey: item.key, hasAnyPinned: crossHostHasPinned }}
             rows={ordinary.filter(row => row.hostId === host.id)}
@@ -481,7 +514,7 @@ function MessagesPane({
             renderRow={row => renderRow(row, false)}
           />
         </section>;
-      }) : sectionHosts.map(host => <section key={host.id} className="mh-folder-host" data-folder-host={host.id} data-pin-scope={host.connection.identity.hubPublicKey ? JSON.stringify([host.connection.identity.hubPublicKey, host.connection.identity.publicKey]) : undefined} hidden={!hasVisibleRows(host)}>
+      }) : sectionHosts.map(host => <section key={host.id} className="mh-folder-host" data-folder-host={preview ? undefined : host.id} data-pin-scope={!preview && host.connection.identity.hubPublicKey ? JSON.stringify([host.connection.identity.hubPublicKey, host.connection.identity.publicKey]) : undefined} hidden={!hasVisibleRows(host)}>
         {grouped && <h3 className="mh-folder-host-title">{host.name}</h3>}
         {folderHostIds.has(host.id) ? renderFolders(host, multiHost && !grouped && !botScope) : renderList(ordinary.filter(row => row.hostId === host.id), false)}
       </section>)}
@@ -491,6 +524,7 @@ function MessagesPane({
       {visible.length === 0 && bots.length === 0 && (
         <EmptyState
           text={emptyText}
+          preview={preview}
           action={rows.length === 0 && scopeAvailable && (!hiddenConversations || connectedBotAvailable) ? { label: t('新建对话'), onClick: () => botScope ? newChat(botScope.hostId, botScope.botId) : create('direct') } : undefined}
         />
       )}
@@ -498,7 +532,7 @@ function MessagesPane({
   );
 }
 
-function ConversationRow({ row, connection, conversations, dispatcher, dispatcherBotIds, multiHost, locale, attentionOnly, onSelect, onActions }: {
+function ConversationRow({ row, connection, conversations, dispatcher, dispatcherBotIds, multiHost, locale, attentionOnly, preview: isPreview = false, onSelect, onActions }: {
   row: MobileConversationRow;
   connection: HubConnection;
   conversations: Conversation[];
@@ -507,6 +541,7 @@ function ConversationRow({ row, connection, conversations, dispatcher, dispatche
   multiHost: boolean;
   locale: Locale;
   attentionOnly: boolean;
+  preview?: boolean;
   onActions: (row: HTMLElement) => void;
   onSelect: (hostId: string, conversationId: string, messageId?: string) => void;
 }) {
@@ -530,25 +565,8 @@ function ConversationRow({ row, connection, conversations, dispatcher, dispatche
       ? t('{0}：{1}', row.previewTopic, row.preview)
       : row.preview;
 
-  return (
-    <button
-      type="button"
-      className={`mh-row ${bulk?.active ? 'conversation-bulk-row' : ''}`}
-      role={bulk?.active ? 'checkbox' : undefined}
-      aria-checked={bulk?.active ? bulk.checked(connection, conversation) : undefined}
-      aria-label={bulk?.active ? t('选择对话：{0}', title) : undefined}
-      disabled={bulk?.active && !!bulk.reason(connection, conversation)}
-      title={bulk?.active ? bulk.reason(connection, conversation) : undefined}
-      data-host-id={row.hostId}
-      data-pin-scope={connection.identity.hubPublicKey ? JSON.stringify([connection.identity.hubPublicKey, connection.identity.publicKey]) : undefined}
-      data-conversation-id={conversation.id}
-      data-unread={row.unread > 0 || undefined}
-      data-attention={row.attention.length || undefined}
-      aria-haspopup={bulk?.active ? undefined : "dialog"}
-      onContextMenu={event => { event.preventDefault(); onActions(event.currentTarget); }}
-      onKeyDown={event => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); onActions(event.currentTarget); } }}
-      onClick={() => bulk?.active ? bulk.toggle(connection, conversation) : onSelect(row.hostId, target?.conversationId ?? conversation.id, target?.messageId)}
-    >
+  const content = (
+    <>
       <AgentAvatar signal={row.agent} size={avatarSize} className="mh-avatar" dispatcher={dispatcher} tickets={dispatcherBotIds.length ? { connection, botIds: dispatcherBotIds, conversationIds: isGroup ? [conversation.id, ...conversations.filter(child => child.parentId === conversation.id && !child.archived).map(child => child.id)] : [conversation.id] } : undefined}>
         <ConversationAvatar conversation={conversation} size={avatarSize}/>
         {row.unread > 0 && <span className="mh-badge"><span aria-hidden="true">{badgeText(row.unread)}</span></span>}
@@ -570,15 +588,52 @@ function ConversationRow({ row, connection, conversations, dispatcher, dispatche
           {row.unread > 0 && <span className="mh-sr-only">{t('{0} 条未读', String(row.unread))}</span>}
         </span>
       </span>
+    </>
+  );
+
+  if (isPreview) {
+    return (
+      <div
+        className={`mh-preview-row ${bulk?.active ? 'conversation-bulk-row' : ''}`}
+        data-unread={row.unread > 0 || undefined}
+        data-bulk-checked={bulk?.active && bulk.checked(connection, conversation) || undefined}
+        data-bulk-disabled={bulk?.active && !!bulk.reason(connection, conversation) || undefined}
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`mh-row ${bulk?.active ? 'conversation-bulk-row' : ''}`}
+      role={bulk?.active ? 'checkbox' : undefined}
+      aria-checked={bulk?.active ? bulk.checked(connection, conversation) : undefined}
+      aria-label={bulk?.active ? t('选择对话：{0}', title) : undefined}
+      disabled={bulk?.active && !!bulk.reason(connection, conversation)}
+      title={bulk?.active ? bulk.reason(connection, conversation) : undefined}
+      data-host-id={row.hostId}
+      data-pin-scope={connection.identity.hubPublicKey ? JSON.stringify([connection.identity.hubPublicKey, connection.identity.publicKey]) : undefined}
+      data-conversation-id={conversation.id}
+      data-unread={row.unread > 0 || undefined}
+      data-attention={row.attention.length || undefined}
+      aria-haspopup={bulk?.active ? undefined : "dialog"}
+      onContextMenu={event => { event.preventDefault(); onActions(event.currentTarget); }}
+      onKeyDown={event => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); onActions(event.currentTarget); } }}
+      onClick={() => bulk?.active ? bulk.toggle(connection, conversation) : onSelect(row.hostId, target?.conversationId ?? conversation.id, target?.messageId)}
+    >
+      {content}
     </button>
   );
 }
 
-function BotRow({ host, bot, count, showHost, onBrowse, onNew, onSettings }: {
+function BotRow({ host, bot, count, showHost, preview = false, onBrowse, onNew, onSettings }: {
   host: MobileHost;
   bot: Bot;
   count: number;
   showHost: boolean;
+  preview?: boolean;
   onBrowse: (hostId: string, botId: string) => void;
   onNew: (hostId: string, botId: string) => void;
   onSettings: (hostId: string, botId: string) => void;
@@ -606,6 +661,19 @@ function BotRow({ host, bot, count, showHost, onBrowse, onNew, onSettings }: {
       </span>
     </>
   );
+
+  if (preview) {
+    return (
+      <div className="mh-bot-row">
+        <div className="mh-bot-main">{body}</div>
+        <span className="mh-new-chat">
+          <PlusIcon size={16} />
+          <span>{t('新对话')}</span>
+        </span>
+        <span className="mh-bot-settings"><Settings size={20} /></span>
+      </div>
+    );
+  }
 
   return (
     <div className="mh-bot-row">
@@ -832,13 +900,15 @@ function SectionHead({ title, children }: { title: string; children?: ReactNode 
   );
 }
 
-function EmptyState({ text, action }: { text: string; action?: { label: string; onClick: () => void } }) {
+function EmptyState({ text, action, preview = false }: { text: string; action?: { label: string; onClick: () => void }; preview?: boolean }) {
   return (
     <div className="mh-empty">
       <p>{text}</p>
-      {action && (
+      {action && (preview ? (
+        <span className="mh-empty-action">{action.label}</span>
+      ) : (
         <button type="button" className="mh-empty-action" onClick={action.onClick}>{action.label}</button>
-      )}
+      ))}
     </div>
   );
 }
@@ -891,17 +961,32 @@ function SearchField({ value, onChange, scoped, close, inputRef }: { value: stri
 
 /** Owner-picked mockup 30 A: the same red 未读 and amber 待处理 counts as the desktop sidebar filter. */
 function FilterBar({ value, onChange, unread, attention }: { value: MobileFilter; onChange: (value: MobileFilter) => void; unread: number; attention: number }) {
-  const items: Array<[MobileFilter, string]> = [
-    ['all', t('全部')],
-    ['unread', t('未读')],
-    ['attention', t('待处理')],
-    ['groups', t('群组')],
-  ];
+  const labels: Record<MobileFilter, string> = {
+    all: t('全部'),
+    unread: t('未读'),
+    attention: t('待处理'),
+    groups: t('群组'),
+  };
+  const items: Array<[MobileFilter, string]> = MOBILE_INBOX_FILTERS.map((id) => [id, labels[id]]);
+  const stripRef = useRef<HTMLDivElement>(null);
   const descriptionId = useId();
   const counts: Partial<Record<MobileFilter, number>> = { unread, attention };
+  useEffect(() => {
+    const strip = stripRef.current;
+    if (!strip || strip.scrollWidth <= strip.clientWidth + 1) return;
+    const active = strip.querySelector<HTMLElement>(".mh-chip[aria-pressed='true']");
+    if (!active) return;
+    const stripRect = strip.getBoundingClientRect();
+    const chipRect = active.getBoundingClientRect();
+    if (chipRect.left < stripRect.left) {
+      strip.scrollLeft += chipRect.left - stripRect.left - 8;
+    } else if (chipRect.right > stripRect.right) {
+      strip.scrollLeft += chipRect.right - stripRect.right + 8;
+    }
+  }, [value]);
   // The count is a description, so each chip keeps its plain name (未读 / 待处理) for screen readers and tests.
   return (
-    <div className="mh-filters" data-tauri-drag-region="false" role="group" aria-label={t('筛选会话')}>
+    <div ref={stripRef} className="mh-filters" data-tauri-drag-region="false" role="group" aria-label={t('筛选会话')}>
       {items.map(([id, label]) => {
         const count = counts[id] ?? 0;
         return (

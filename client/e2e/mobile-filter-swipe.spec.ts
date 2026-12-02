@@ -1,0 +1,508 @@
+import { preparePairing } from './fixtures/pairing-invite.js';
+import { test, expect, type Page, type CDPSession } from '@playwright/test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { HubServer } from '../../src/hub/server.js';
+import type { Block } from '../../src/client-protocol/index.js';
+import { mobileHome, openMobileSearch, showDisconnectedBots, waitForClientOnline } from './fixtures/mobile.js';
+
+test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 }, hasTouch: true });
+
+function approvalCard(title: string): Block[] {
+  return [{
+    type: 'card',
+    title,
+    elements: [{
+      type: 'columns',
+      children: [{
+        type: 'column',
+        children: [{
+          type: 'button',
+          actionId: 'approve',
+          text: '允许此次',
+          value: { cctb_lark: 'approval', requestId: title, decision: 'allow_once' },
+        }],
+      }],
+    }],
+  }];
+}
+
+async function setupPhoneInbox(page: Page, options: {
+  seedUnread?: boolean;
+  seedAttention?: boolean;
+  seedGroup?: boolean;
+  extraRows?: number;
+} = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-filter-swipe-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','研发助手','fixture')");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','设计助手','fixture')");
+
+  const readChat = await hub.store.createConversation('owner', ['alpha'], '已读普通对话', 'read-direct');
+  await hub.store.publishBotMessage('alpha', {
+    conversationId: readChat.id,
+    blocks: [{ type: 'text', text: '普通回复内容' }],
+    status: 'complete',
+  });
+  // Mark readChat as read so it appears in All, not Unread.
+  const readSeqRow = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events WHERE conversation_id=?', [readChat.id]);
+  if (readSeqRow?.seq) await hub.store.markRead('owner', readChat.id, readSeqRow.seq);
+
+  let unreadChat: Awaited<ReturnType<typeof hub.store.createConversation>> | undefined;
+  if (options.seedUnread !== false) {
+    unreadChat = await hub.store.createConversation('owner', ['alpha'], '未读提醒对话', 'unread-direct');
+    await hub.store.publishBotMessage('alpha', {
+      conversationId: unreadChat.id,
+      blocks: [{ type: 'text', text: '这是一条未读消息' }],
+      status: 'complete',
+    });
+  }
+
+  let attentionChat: Awaited<ReturnType<typeof hub.store.createConversation>> | undefined;
+  if (options.seedAttention !== false) {
+    attentionChat = await hub.store.createConversation('owner', ['beta'], '待审批工单', 'attention-direct');
+    await hub.store.publishBotMessage('beta', {
+      conversationId: attentionChat.id,
+      blocks: approvalCard('部署确认'),
+      status: 'complete',
+    });
+    const attSeqRow = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events WHERE conversation_id=?', [attentionChat.id]);
+    if (attSeqRow?.seq) await hub.store.markRead('owner', attentionChat.id, attSeqRow.seq);
+  }
+
+  let groupChat: Awaited<ReturnType<typeof hub.store.createConversation>> | undefined;
+  if (options.seedGroup !== false) {
+    groupChat = await hub.store.createConversation('owner', ['alpha', 'beta'], '核心研发群', 'team-group', { type: 'group' });
+    await hub.store.publishBotMessage('alpha', {
+      conversationId: groupChat.id,
+      blocks: [{ type: 'text', text: '群组最新进展' }],
+      status: 'complete',
+    });
+    const grpSeqRow = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events WHERE conversation_id=?', [groupChat.id]);
+    if (grpSeqRow?.seq) await hub.store.markRead('owner', groupChat.id, grpSeqRow.seq);
+  }
+
+  for (let i = 0; i < (options.extraRows ?? 0); i++) {
+    const extra = await hub.store.createConversation('owner', ['alpha'], `长列表对话 ${i}`, `extra-${i}`);
+    await hub.store.publishBotMessage('alpha', {
+      conversationId: extra.id,
+      blocks: [{ type: 'text', text: `用于竖向滚动验证的内容 ${i}` }],
+      status: 'complete',
+    });
+    const extraSeq = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events WHERE conversation_id=?', [extra.id]);
+    if (extraSeq?.seq) await hub.store.markRead('owner', extra.id, extraSeq.seq);
+  }
+
+  await page.goto(hub.url);
+  await preparePairing(page, hub);
+  await page.getByRole('button', { name: '配对此设备', exact: true }).click();
+  await hub.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
+  await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
+  await waitForClientOnline(page);
+  await showDisconnectedBots(page);
+
+  return {
+    hub,
+    readChat,
+    unreadChat,
+    attentionChat,
+    groupChat,
+    close: async () => {
+      await page.close();
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function activeFilterChip(page: Page) {
+  return mobileHome(page).locator('.mh-filters .mh-chip[aria-pressed="true"]');
+}
+
+function pager(page: Page) {
+  return mobileHome(page).locator('.mh-filter-pager');
+}
+
+function track(page: Page) {
+  return mobileHome(page).locator('.mh-filter-track');
+}
+
+async function readTrackTranslateX(page: Page): Promise<number> {
+  return await track(page).evaluate((el) => {
+    const tf = getComputedStyle(el).transform;
+    if (!tf || tf === 'none') return 0;
+    return new DOMMatrixReadOnly(tf).m41;
+  });
+}
+
+async function cdpSwipe(
+  cdp: CDPSession,
+  page: Page,
+  start: { x: number; y: number },
+  end: { x: number; y: number },
+  options: {
+    steps?: number;
+    stepDelayMs?: number;
+    cancel?: boolean;
+    onMidDrag?: () => Promise<void>;
+  } = {},
+) {
+  const steps = options.steps ?? 8;
+  const stepDelayMs = options.stepDelayMs ?? 16;
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x: start.x, y: start.y, id: 1 }],
+  });
+  for (let step = 1; step <= steps; step++) {
+    const progress = step / steps;
+    const x = Math.round(start.x + (end.x - start.x) * progress);
+    const y = Math.round(start.y + (end.y - start.y) * progress);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x, y, id: 1 }],
+    });
+    if (stepDelayMs > 0) await page.waitForTimeout(stepDelayMs);
+    if (options.onMidDrag && step === Math.ceil(steps / 2)) {
+      await options.onMidDrag();
+    }
+  }
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: options.cancel ? 'touchCancel' : 'touchEnd',
+    touchPoints: [],
+  });
+}
+
+test('swiping across the messages list slides directionally between All -> Unread -> Pending -> Groups and back, keeping chip and list synced', async ({ page }) => {
+  const h = await setupPhoneInbox(page);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await expect(activeFilterChip(page)).toContainText('全部');
+    await expect(pager(page)).toHaveAttribute('data-filter', 'all');
+    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(4);
+
+    // 1. From All, outward right swipe stays on All (never wraps around).
+    await cdpSwipe(cdp, page, { x: 110, y: 320 }, { x: 260, y: 322 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+    await expect(pager(page)).toHaveAttribute('data-filter', 'all');
+
+    // 2. From All, swipe left starting directly on a conversation row -> Unread enters from right without opening the row.
+    const firstRowBox = (await mobileHome(page).locator('.mh-row').first().boundingBox())!;
+    const rowY = Math.round(firstRowBox.y + firstRowBox.height / 2);
+    let midDragAllToUnread: {
+      tx: number;
+      currentX: number;
+      adjacentX: number;
+      adjacentFilter: string | null;
+      activeRows: number;
+      adjacentRows: number;
+      adjacentPreviewRows: number;
+    } | undefined;
+    await cdpSwipe(cdp, page, { x: 290, y: rowY }, { x: 110, y: rowY + 3 }, {
+      onMidDrag: async () => {
+        midDragAllToUnread = await pager(page).evaluate((root) => {
+          const trackEl = root.querySelector<HTMLElement>('.mh-filter-track')!;
+          const cur = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="current"]')!;
+          const adj = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="adjacent"]');
+          const tf = getComputedStyle(trackEl).transform;
+          const tx = tf && tf !== 'none' ? new DOMMatrixReadOnly(tf).m41 : 0;
+          return {
+            tx,
+            currentX: cur.getBoundingClientRect().x,
+            adjacentX: adj ? adj.getBoundingClientRect().x : Number.NaN,
+            adjacentFilter: adj?.dataset.filter ?? null,
+            activeRows: root.querySelectorAll('.mh-row[data-conversation-id]').length,
+            adjacentRows: adj ? adj.querySelectorAll('.mh-row').length : -1,
+            adjacentPreviewRows: adj ? adj.querySelectorAll('.mh-preview-row').length : 0,
+          };
+        });
+      },
+    });
+    expect(midDragAllToUnread).toBeDefined();
+    expect(midDragAllToUnread!.tx).toBeLessThan(-20);
+    expect(midDragAllToUnread!.adjacentFilter).toBe('unread');
+    expect(midDragAllToUnread!.adjacentX).toBeGreaterThan(midDragAllToUnread!.currentX + 100);
+    expect(midDragAllToUnread!.activeRows).toBe(4);
+    expect(midDragAllToUnread!.adjacentRows).toBe(0);
+    expect(midDragAllToUnread!.adjacentPreviewRows).toBe(1);
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await expect(pager(page)).toHaveAttribute('data-filter', 'unread');
+    // Swiping across the row must NEVER open the conversation!
+    await expect(mobileHome(page)).toBeVisible();
+    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(1);
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('未读提醒对话');
+
+    // 3. From Unread, swipe left -> Pending (attention) slides in from right.
+    let midDragUnreadToPending: { tx: number; currentX: number; adjacentX: number; adjacentFilter: string | null } | undefined;
+    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 362 }, {
+      onMidDrag: async () => {
+        midDragUnreadToPending = await pager(page).evaluate((root) => {
+          const trackEl = root.querySelector<HTMLElement>('.mh-filter-track')!;
+          const cur = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="current"]')!;
+          const adj = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="adjacent"]');
+          const tf = getComputedStyle(trackEl).transform;
+          const tx = tf && tf !== 'none' ? new DOMMatrixReadOnly(tf).m41 : 0;
+          return {
+            tx,
+            currentX: cur.getBoundingClientRect().x,
+            adjacentX: adj ? adj.getBoundingClientRect().x : Number.NaN,
+            adjacentFilter: adj?.dataset.filter ?? null,
+          };
+        });
+      },
+    });
+    expect(midDragUnreadToPending!.tx).toBeLessThan(-20);
+    expect(midDragUnreadToPending!.adjacentFilter).toBe('attention');
+    expect(midDragUnreadToPending!.adjacentX).toBeGreaterThan(midDragUnreadToPending!.currentX + 100);
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
+
+    // 4. From Pending, swipe left -> Groups slides in from right.
+    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('群组');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
+
+    // 5. At Groups (right boundary), outward left swipe stays on Groups.
+    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 100, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('群组');
+    await expect(pager(page)).toHaveAttribute('data-filter', 'groups');
+
+    // 6. Swipe right: Groups -> Pending -> Unread -> All (adjacent enters from LEFT!).
+    await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+
+    await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    let midDragUnreadToAll: { tx: number; currentX: number; adjacentX: number; adjacentFilter: string | null } | undefined;
+    await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 }, {
+      onMidDrag: async () => {
+        midDragUnreadToAll = await pager(page).evaluate((root) => {
+          const trackEl = root.querySelector<HTMLElement>('.mh-filter-track')!;
+          const cur = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="current"]')!;
+          const adj = root.querySelector<HTMLElement>('.mh-filter-pane[data-role="adjacent"]');
+          const tf = getComputedStyle(trackEl).transform;
+          const tx = tf && tf !== 'none' ? new DOMMatrixReadOnly(tf).m41 : 0;
+          return {
+            tx,
+            currentX: cur.getBoundingClientRect().x,
+            adjacentX: adj ? adj.getBoundingClientRect().x : Number.NaN,
+            adjacentFilter: adj?.dataset.filter ?? null,
+          };
+        });
+      },
+    });
+    expect(midDragUnreadToAll!.tx).toBeGreaterThan(20);
+    expect(midDragUnreadToAll!.adjacentFilter).toBe('all');
+    expect(midDragUnreadToAll!.adjacentX).toBeLessThan(midDragUnreadToAll!.currentX - 100);
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('全部');
+    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(4);
+
+    // 7. Tapping a filter chip still works and updates both chip and list; tapping a row immediately after (without waiting for settle) opens cleanly with zero duplicate rows.
+    await mobileHome(page).getByRole('button', { name: '群组', exact: true }).tap();
+    await expect(activeFilterChip(page)).toContainText('群组');
+    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(1);
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
+    await mobileHome(page).locator('.mh-row').filter({ has: page.getByText('核心研发群', { exact: true }) }).tap();
+    await expect(page.getByRole('heading', { name: '核心研发群', exact: true, level: 1 })).toBeVisible();
+  } finally {
+    await cdp.detach();
+    await h.close();
+  }
+});
+
+test('empty filters remain swipeable across full list area; short, cancelled, reversed, and reduced-motion swipes behave accurately', async ({ page }) => {
+  const h = await setupPhoneInbox(page, { seedUnread: false, seedAttention: false, seedGroup: false });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // Move to Unread (empty!) by swiping left from All.
+    await cdpSwipe(cdp, page, { x: 290, y: 500 }, { x: 100, y: 500 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await expect(mobileHome(page).getByText('没有未读会话', { exact: true })).toBeVisible();
+
+    // Swipe left from the LOWER empty whitespace area (y = 620) -> moves to Pending (also empty!).
+    await cdpSwipe(cdp, page, { x: 290, y: 620 }, { x: 100, y: 620 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).getByText('暂无待处理请求', { exact: true })).toBeVisible();
+
+    // Short drag (30px) -> snaps back, stays on Pending.
+    await cdpSwipe(cdp, page, { x: 240, y: 520 }, { x: 210, y: 520 }, { steps: 6, stepDelayMs: 25 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    expect(await readTrackTranslateX(page)).toBeCloseTo(0, 1);
+
+    // Cancelled drag (`touchCancel`) after moving 150px -> snaps back, stays on Pending.
+    await cdpSwipe(cdp, page, { x: 290, y: 520 }, { x: 120, y: 520 }, { cancel: true });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    expect(await readTrackTranslateX(page)).toBeCloseTo(0, 1);
+
+    // Rapid reversal: drag left 120px then reverse back right 100px before lifting -> stays on Pending.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 290, y: 500, id: 1 }] });
+    for (const x of [260, 220, 170, 210, 250, 270]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: 500, id: 1 }] });
+      await page.waitForTimeout(18);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+
+    // Reduced-motion mode: swipe still switches filters with ZERO horizontal track translation and ZERO adjacent sliding pane.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    let reducedMidDrag: { tx: number; adjacentCount: number } | undefined;
+    await cdpSwipe(cdp, page, { x: 290, y: 500 }, { x: 100, y: 500 }, {
+      onMidDrag: async () => {
+        reducedMidDrag = await pager(page).evaluate((root) => {
+          const trackEl = root.querySelector<HTMLElement>('.mh-filter-track')!;
+          const tf = getComputedStyle(trackEl).transform;
+          return {
+            tx: tf && tf !== 'none' ? new DOMMatrixReadOnly(tf).m41 : 0,
+            adjacentCount: root.querySelectorAll('.mh-filter-pane[data-role="adjacent"]').length,
+          };
+        });
+      },
+    });
+    expect(reducedMidDrag).toEqual({ tx: 0, adjacentCount: 0 });
+    await expect(activeFilterChip(page)).toContainText('群组');
+    await expect(mobileHome(page).getByText('没有群组', { exact: true })).toBeVisible();
+    expect(await pager(page).locator('.mh-filter-pane[data-role="adjacent"]').count()).toBe(0);
+    expect(await readTrackTranslateX(page)).toBe(0);
+  } finally {
+    await cdp.detach();
+    await h.close();
+  }
+});
+
+test('preserves vertical scrolling, system edge-back zones, long-press actions, search/scope, and bulk selection across filter swipes', async ({ page }) => {
+  const h = await setupPhoneInbox(page, { extraRows: 18 });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // 1. Vertical touch scroll on tall All list scrolls .mh-body without switching filters.
+    const scrollBefore = await mobileHome(page).locator('.mh-body').evaluate(el => el.scrollTop);
+    await cdpSwipe(cdp, page, { x: 195, y: 600 }, { x: 204, y: 260 }, { steps: 10, stepDelayMs: 12 });
+    const scrollAfter = await mobileHome(page).locator('.mh-body').evaluate(el => el.scrollTop);
+    expect(scrollAfter).toBeGreaterThan(scrollBefore + 50);
+    await expect(activeFilterChip(page)).toContainText('全部');
+    await expect(mobileHome(page)).toBeVisible();
+
+    // 2. Left edge-back zone (x = 12) and right edge-back zone (x = 378 on 390px) NEVER trigger filter swipe.
+    await mobileHome(page).getByRole('button', { name: '未读', exact: true }).tap();
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    await cdpSwipe(cdp, page, { x: 12, y: 360 }, { x: 240, y: 360 });
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await cdpSwipe(cdp, page, { x: 378, y: 360 }, { x: 150, y: 360 });
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    // 3. Long-press on a conversation row still opens the action sheet (without swiping or opening chat).
+    await mobileHome(page).getByRole('button', { name: '全部', exact: true }).tap();
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    const row = mobileHome(page).locator('.mh-row').filter({ has: page.getByText('未读提醒对话', { exact: true }) });
+    await row.scrollIntoViewIfNeeded();
+    const box = (await row.boundingBox())!;
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: Math.round(box.x + 120), y: Math.round(box.y + box.height / 2), id: 1 }],
+    });
+    const sheet = page.getByRole('dialog', { name: '对话操作', exact: true });
+    await expect(sheet).toBeVisible();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(mobileHome(page)).toBeVisible();
+
+    // 4. Enter bulk selection mode from action sheet -> swiping directly across the visible checked row preserves bulk selection without unchecking it!
+    await sheet.getByRole('button', { name: '多选', exact: true }).tap();
+    await expect(mobileHome(page)).toHaveAttribute('data-bulk', 'true');
+    const bulkToolbar = mobileHome(page).getByText('已选 1 项', { exact: true });
+    await expect(bulkToolbar).toBeVisible();
+    await row.scrollIntoViewIfNeeded();
+    const bulkRowBox = (await row.boundingBox())!;
+    await cdpSwipe(cdp, page, { x: 290, y: Math.round(bulkRowBox.y + bulkRowBox.height / 2) }, { x: 100, y: Math.round(bulkRowBox.y + bulkRowBox.height / 2) });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await expect(bulkToolbar).toBeVisible();
+    // Native Back exits bulk mode without switching filter.
+    await page.evaluate(() => window.dispatchEvent(new Event('tarocub-native-back', { cancelable: true })));
+    await expect(mobileHome(page)).not.toHaveAttribute('data-bulk', 'true');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    // 5. Search query stays intact across filter swipes, and native Back closes search without changing filter.
+    await openMobileSearch(page);
+    await mobileHome(page).getByLabel('查找会话或 Bot', { exact: true }).fill('审批');
+    await cdpSwipe(cdp, page, { x: 290, y: 420 }, { x: 100, y: 420 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
+    await expect(mobileHome(page).getByLabel('查找会话或 Bot', { exact: true })).toHaveValue('审批');
+    await page.evaluate(() => window.dispatchEvent(new Event('tarocub-native-back', { cancelable: true })));
+    await expect(activeFilterChip(page)).toContainText('待处理');
+  } finally {
+    await cdp.detach();
+    await h.close();
+  }
+});
+
+test('handles scrolled-down commits, rapid consecutive/reverse swipes, multi-touch cancel, and Bot-scoped filtering cleanly', async ({ page }) => {
+  const h = await setupPhoneInbox(page, { extraRows: 16 });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // 1. Scroll down in All, then swipe left -> Unread settles at scrollTop = 0 with chip synced.
+    await mobileHome(page).locator('.mh-body').evaluate(el => { el.scrollTop = 320; el.dispatchEvent(new Event('scroll')); });
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+    expect(await mobileHome(page).locator('.mh-body').evaluate(el => el.scrollTop)).toBe(0);
+
+    // 2. Multi-touch mid-swipe cancels cleanly without changing filter.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 280, y: 400, id: 1 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 200, y: 400, id: 1 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 200, y: 400, id: 1 }, { x: 120, y: 440, id: 2 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+
+    // 3. Rapid consecutive & reverse swipes interrupting mid-transition: Unread -> Pending -> Groups -> Pending.
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 }, { steps: 4, stepDelayMs: 6 });
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 }, { steps: 4, stepDelayMs: 6 });
+    await cdpSwipe(cdp, page, { x: 100, y: 400 }, { x: 290, y: 400 }, { steps: 4, stepDelayMs: 6 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(pager(page).locator('.mh-filter-pane')).toHaveCount(1);
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
+
+    // 4. Bot scope survives filter swipes (alpha has unread + group, NO pending attention!).
+    await mobileHome(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: 'Bot', exact: true }).tap();
+    await mobileHome(page).getByRole('button', { name: '查看 研发助手 的全部对话', exact: true }).tap();
+    await expect(mobileHome(page).getByRole('heading', { name: '研发助手 的对话', exact: true })).toBeVisible();
+    await expect(activeFilterChip(page)).toContainText('全部');
+
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('未读');
+    await expect(mobileHome(page).getByRole('heading', { name: '研发助手 的对话', exact: true })).toBeVisible();
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('未读提醒对话');
+
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).getByText('暂无待处理请求', { exact: true })).toBeVisible();
+
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toContainText('群组');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
+  } finally {
+    await cdp.detach();
+    await h.close();
+  }
+});

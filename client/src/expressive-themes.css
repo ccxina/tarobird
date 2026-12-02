@@ -295,7 +295,7 @@
 :root[data-palette=cli] .mobile-home .mh-search:focus-within{box-shadow:inset 0 0 0 1px var(--focus),0 0 0 1px var(--focus)}
 :root[data-palette=cli] .mobile-home .mh-chip[aria-pressed=true]{background-color:var(--cli-rev-bg);color:var(--cli-rev-fg)}
 :root[data-palette=cli] .mobile-home .mh-row-title{font-weight:600}
-:root[data-palette=cli] .mobile-home .mh-row[data-unread] .mh-row-title{font-weight:800}
+:root[data-palette=cli] .mobile-home :is(.mh-row,.mh-preview-row)[data-unread] .mh-row-title{font-weight:800}
 :root[data-palette=cli] .mobile-home .mh-row-tag{padding:0;background:transparent;color:var(--muted)}
 :root[data-palette=cli] .mobile-home .mh-row-tag::before{content:"[" / ""}
 :root[data-palette=cli] .mobile-home .mh-row-tag::after{content:"]" / ""}
