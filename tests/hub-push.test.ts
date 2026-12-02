@@ -129,7 +129,45 @@ test("three reminders are atomically enqueued separately, survive restart and de
   await store.db.close(); store = await HubStore.open(root); const sent: PushPayload[] = [];
   const worker = new PushWorker(store, async (_subscription, payload) => { sent.push(payload); return "sent"; }, () => false, () => now);
   await worker.tick(); await worker.tick(); expect(sent).toHaveLength(3); expect(new Set(sent.map((p) => p.id)).size).toBe(3); expect(sent.map((p) => p.messageId)).toContain(first.id);
+  expect(sent.find(payload => payload.messageId === first.id)?.body).toBe("「Private conversation」 · Alpha\n回复完成：edited private content");
+  expect(sent.map(payload => payload.body).join("\n")).not.toContain("secret reminder one");
   expect(await store.db.all("SELECT id FROM push_outbox WHERE status='pending'")).toHaveLength(0); await worker.stop();
+});
+
+test("rebuilds the preview of an edited message on a provider retry", async () => {
+  const original = await message("Original draft excerpt");
+  const sent: PushPayload[] = [];
+  const worker = new PushWorker(store, async (_subscription, payload) => {
+    sent.push(payload);
+    return sent.length === 1 ? "retry" : "sent";
+  }, () => false, () => now);
+  await worker.tick();
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.body).toContain("Original draft excerpt");
+  await store.publishBotMessage("alpha", {
+    id: original.id, conversationId: conversation, version: original.version + 1, blocks: [{ type: "text", text: "Edited excerpt" }],
+  });
+  now += 2000;
+  await worker.tick();
+  await worker.tick();
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toMatchObject({ id: sent[0]?.id, messageId: original.id, kind: "answer", at: sent[0]?.at,
+    body: "「Private conversation」 · Alpha\n回复完成：Edited excerpt" });
+});
+
+test.each([false, true])("keeps edited notifications generic if previews are off at enqueue or delivery (initially off: %s)", async initiallyOff => {
+  const setPreview = (showPreview: boolean) => store.db.run(
+    "INSERT OR REPLACE INTO device_notification_options(device_id,options_json) VALUES('device',?)", [JSON.stringify({ showPreview })]);
+  await setPreview(!initiallyOff);
+  const original = await message("Previous message text");
+  await store.publishBotMessage("alpha", {
+    id: original.id, conversationId: conversation, version: original.version + 1, blocks: [{ type: "text", text: "Updated message text" }],
+  });
+  await setPreview(initiallyOff);
+  const sent: PushPayload[] = [];
+  const worker = new PushWorker(store, async (_subscription, payload) => { sent.push(payload); return "sent"; }, () => false, () => now);
+  await worker.tick();
+  expect(sent.map(payload => payload.body)).toEqual(["Bot 已完成回复，点按查看。"]);
 });
 
 test("cancels a queued reply when the Bot retracts it before delivery", async () => {

@@ -2,7 +2,7 @@ import { notificationAllowed, notificationShowsPreview, pushPayloadSchema, pushS
 import type { HubStore } from "../store.js";
 import { classifyNotification, decodeNotificationClass, genericNotificationBody } from "../../client-protocol/notification-content.js";
 import { HubError } from "../errors.js";
-import { effectivePreferences, quietNow } from "./model.js";
+import { effectivePreferences, pushPreviewForMessage, quietNow } from "./model.js";
 import type { PushSender } from "./providers.js";
 
 type Row = { id: string; device_id: string; user_id: string; conversation_id: string; event_seq: number; payload_json: string; attempts: number; push_json: string | null; binding_revision: string | null; revoked: number; muted: number; read_seq: number; preferences_json: string | null; options_json: string | null; notice_class: string | null };
@@ -23,19 +23,27 @@ export class PushWorker {
       const notice = parsed.success ? decodeNotificationClass(row.notice_class, parsed.data.kind) : undefined;
       if (!parsed.success || !notice || !sub.success || row.revoked || row.muted || !prefs.enabled || !notificationAllowed(prefs, notice.topics) || row.read_seq >= row.event_seq || this.now() - parsed.data.at > 86400_000) { await update("cancelled"); return; }
       if (this.foreground(row.device_id) || quietNow(prefs, this.now())) { await update("suppressed"); return; }
-      // Recheck visibility and notification kind at each send, including
-      // retries after a message was withdrawn or a card action was resolved.
-      const message = await this.store.messageForUser(row.user_id, parsed.data.messageId).catch(error => {
-        if (error instanceof HubError && (error.status === 403 || error.status === 404)) return undefined;
-        throw error;
+      // The outbox owns delivery identity. Rebuild the body from the current
+      // visible message for every attempt, including same-kind replacements.
+      const body = await this.store.db.serial(async () => {
+        const message = await this.store.messageForUserInTransaction(row.user_id, parsed.data.messageId).catch(error => {
+          if (error instanceof HubError && (error.status === 403 || error.status === 404)) return undefined;
+          throw error;
+        });
+        if (!message || message.conversationId !== row.conversation_id) return undefined;
+        const current = classifyNotification(message);
+        if (!current || current.kind !== parsed.data.kind || !notificationAllowed(prefs, current.topics)) return undefined;
+        // The wire preview has two lines. Previously queued generic notices
+        // stay generic even if previews have since been enabled.
+        const showPreview = notificationShowsPreview(prefs) && parsed.data.body.includes("\n");
+        return showPreview ? pushPreviewForMessage(this.store.db, message, current) : genericNotificationBody(current.generic);
       });
-      const current = message?.conversationId === row.conversation_id ? classifyNotification(message) : undefined;
-      if (!current || current.kind !== parsed.data.kind || !notificationAllowed(prefs, current.topics)) {
+      if (body === undefined) {
         await update("cancelled");
         return;
       }
       if (this.stopped) return;
-      const payload = notificationShowsPreview(prefs) ? parsed.data : { ...parsed.data, body: genericNotificationBody(notice.generic) };
+      const payload = { ...parsed.data, body };
       const result = await this.send(sub.data, payload).catch(() => "retry" as const);
       if (result === "sent") await update("sent");
       else if (result === "gone") { await this.store.db.transaction(async () => { await this.store.db.run("UPDATE devices SET push_json=NULL WHERE id=? AND push_json=? AND (SELECT revision FROM push_bindings WHERE device_id=devices.id) IS ?", [row.device_id, row.push_json, row.binding_revision]); await this.store.db.run("UPDATE push_outbox SET status='cancelled' WHERE id=?", [row.id]); }); }
