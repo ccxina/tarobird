@@ -794,3 +794,34 @@ test("Stop control stays enabled during the stale grace window, releases once, k
   await expect(stopBtn).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "release").length)).toBe(releasesBefore + 1);
 });
+
+test("pressing Stop control cannot turn into Start control if the lease ends and frames recover before release", async ({ page }) => {
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  const stopBtn = page.getByRole("button", { name: "停止控制", exact: true });
+  await expect(stopBtn).toBeVisible();
+  const controlsBefore = await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "control").length);
+
+  // Press down on Stop control, then expire the lease while frames recover before releasing the pointer.
+  const box = await stopBtn.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  await page.mouse.down();
+
+  await page.evaluate(() => { (window as any).screenFixture.active = false; });
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeDisabled({ timeout: 4500 });
+  await page.evaluate(() => { (window as any).screenFixture.active = true; });
+  const startBtn = page.getByRole("button", { name: "开始控制", exact: true });
+  await expect(startBtn).toBeEnabled({ timeout: 4500 });
+
+  // Releasing the original Stop gesture over the newly mounted Start button must NOT request control.
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  await expect(stopBtn).toHaveCount(0);
+  await expect(startBtn).toBeEnabled();
+  expect(await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "control").length)).toBe(controlsBefore);
+
+  // A subsequent explicit click on Start control still acquires control cleanly.
+  await startBtn.click();
+  await expect(stopBtn).toBeVisible({ timeout: 4500 });
+  expect(await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "control").length)).toBe(controlsBefore + 1);
+});
