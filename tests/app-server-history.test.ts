@@ -18,7 +18,7 @@ import { CodexAppServerAdapter } from "../src/codex/app-server-adapter.js";
  */
 
 type Request = { id: number; method: string; params: Record<string, unknown> };
-type Reply = { result: unknown } | { error: string } | "silent";
+type Reply = { result: unknown } | { error: string; code?: number } | "silent";
 type Turn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress" };
 
 const SOURCE = "0199a1b2-0000-7000-8000-00000000aaaa";
@@ -29,11 +29,12 @@ const turn = (n: number): Turn => ({ id: `turn-${String(n).padStart(4, "0")}`, s
 const adapters: CodexAppServerAdapter[] = [];
 afterEach(() => { for (const adapter of adapters.splice(0)) adapter.destroy(); vi.restoreAllMocks(); });
 
-function appServer(options: { turns?: number; override?: (request: Request) => Reply | undefined } = {}) {
+function appServer(options: { turns?: number; turnItems?: unknown[]; override?: (request: Request) => Reply | undefined } = {}) {
   const threads = new Map<string, Turn[]>([[SOURCE, Array.from({ length: options.turns ?? 3 }, (_, index) => turn(index + 1))]]);
   const goals = new Map<string, unknown>();
   const requests: Request[] = [];
   let forks = 0, started = 0;
+  const turnReplyBytes: number[] = [];
   const answer = (request: Request): Reply => {
     const overridden = options.override?.(request);
     if (overridden) return overridden;
@@ -46,7 +47,13 @@ function appServer(options: { turns?: number; override?: (request: Request) => R
         if (!turns) return { error: `thread not loaded: ${threadId}` };
         const from = request.params.cursor ? Number(request.params.cursor) : 0, limit = Number(request.params.limit ?? 25);
         const page = turns.slice(from, from + limit);
-        return { result: { data: page, nextCursor: from + limit < turns.length ? String(from + limit) : null, backwardsCursor: null } };
+        const result = {
+          data: options.turnItems ? page.map(value => ({ ...value, items: request.params.itemsView === "notLoaded" ? [] : options.turnItems })) : page,
+          nextCursor: from + limit < turns.length ? String(from + limit) : null,
+          backwardsCursor: null,
+        };
+        turnReplyBytes.push(Buffer.byteLength(JSON.stringify(result)));
+        return { result };
       }
       case "thread/goal/get": return { result: { goal: goals.get(threadId) ?? null } };
       case "thread/fork": {
@@ -82,7 +89,7 @@ function appServer(options: { turns?: number; override?: (request: Request) => R
           const request = { id: message.id, method: message.method, params: message.params ?? {} };
           requests.push(request);
           const reply = answer(request);
-          if (reply !== "silent") queueMicrotask(() => emit("error" in reply ? { id: request.id, error: { message: reply.error } } : { id: request.id, result: reply.result }));
+          if (reply !== "silent") queueMicrotask(() => emit("error" in reply ? { id: request.id, error: { message: reply.error, code: reply.code } } : { id: request.id, result: reply.result }));
         }
         callback?.(null);
         return true;
@@ -108,7 +115,7 @@ function appServer(options: { turns?: number; override?: (request: Request) => R
     return { events, finish };
   };
   const ids = (threadId: string) => threads.get(threadId)?.map(item => item.id);
-  return { adapter, child, requests, sent, anchorAt, runningTurn, ids, goals, threads };
+  return { adapter, child, requests, sent, anchorAt, runningTurn, ids, goals, threads, turnReplyBytes };
 }
 
 const writes = (server: ReturnType<typeof appServer>) => [...server.sent("thread/fork"), ...server.sent("thread/revert"), ...server.sent("thread/start")];
@@ -137,6 +144,25 @@ describe("what a Codex thread's history can do now", () => {
     const server = appServer({ turns: 250 });
     expect((await server.adapter.getHistoryState(SOURCE)).head).toBe(turn(250).id);
     expect(server.sent("thread/turns/list").length).toBe(3);
+  });
+
+  it("does not fetch unused item bodies and still sees an older in-progress turn", async () => {
+    const server = appServer({ turns: 250, turnItems: [{ type: "agentMessage", text: "sample text ".repeat(1_000) }] });
+    server.threads.get(SOURCE)![1]!.status = "inProgress";
+    expect(await server.adapter.getHistoryState(SOURCE)).toMatchObject({ head: turn(250).id, blocked: "busy" });
+    expect(server.sent("thread/turns/list").map(request => request.params.itemsView)).toEqual(["notLoaded", "notLoaded", "notLoaded"]);
+    expect(server.turnReplyBytes.reduce((sum, count) => sum + count, 0)).toBeLessThan(20_000);
+    expect(writes(server)).toEqual([]);
+  });
+
+  it("falls back for a legacy app-server once and keeps the same pages and guard", async () => {
+    const server = appServer({ turns: 250, override: request =>
+      request.method === "thread/turns/list" && request.params.itemsView ? { error: "Unknown field itemsView", code: -32602 } : undefined,
+    });
+    expect(await server.adapter.getHistoryState(SOURCE)).toMatchObject({ head: turn(250).id });
+    expect(server.sent("thread/turns/list").map(request => request.params.itemsView)).toEqual(["notLoaded", undefined, undefined, undefined]);
+    expect(await server.adapter.getHistoryState(SOURCE)).toMatchObject({ head: turn(250).id });
+    expect(server.sent("thread/turns/list").slice(4).map(request => request.params.itemsView)).toEqual([undefined, undefined, undefined]);
   });
 
   it("says why nothing can be done, without starting or replacing anything", async () => {
