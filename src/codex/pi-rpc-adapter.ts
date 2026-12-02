@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { hostT } from "../locales/index.js";
 import { EngineSessionRestarts } from "./engine-session-restart.js";
+import { raceAbort } from "../runtime/abort-race.js";
 import { APP_STOP_PROCESS_GRACE_MS } from "../runtime/turn-cancellation.js";
 
 import {
@@ -755,7 +756,7 @@ export class PiRpcAdapter implements CodexAdapter {
         defaultsNotice = hostT(input.locale ?? "en", "Bot 默认设置暂时无法应用。可以用 /model 或 /thinking 调整当前对话。");
       }
       this.throwIfStopped(turn);
-      await this.emit(turn, { type: "session", sessionId: turn.worker.sessionId });
+      await this.unlessStopped(turn, this.emit(turn, { type: "session", sessionId: turn.worker.sessionId }));
       this.flushBacklog(turn);
 
       if (text.startsWith("/") || text.startsWith("!")) {
@@ -1270,8 +1271,11 @@ export class PiRpcAdapter implements CodexAdapter {
     void (async () => {
       let decision: EngineApprovalDecision = { behavior: "deny" };
       try {
-        await this.emit(turn, { type: "permission_request", toolName: "AskUserQuestion", toolInput: { questions: [question] }, sessionId: worker.sessionId });
-        decision = await ask({ engine: "pi", toolName: "AskUserQuestion", toolInput: { questions: [question] }, cwd: worker.cwd, sessionId: worker.sessionId, abortSignal });
+        decision = await raceAbort<EngineApprovalDecision>(async () => {
+          await this.emit(turn, { type: "permission_request", toolName: "AskUserQuestion", toolInput: { questions: [question] }, sessionId: worker.sessionId });
+          if (abortSignal.aborted) return { behavior: "deny" };
+          return ask({ engine: "pi", toolName: "AskUserQuestion", toolInput: { questions: [question] }, cwd: worker.cwd, sessionId: worker.sessionId, abortSignal });
+        }, abortSignal, () => ({ behavior: "deny" }));
       } catch { decision = { behavior: "deny" }; }
       clearTimeout(timeout);
       turn.humanWaits = Math.max(0, turn.humanWaits - 1);
@@ -1407,11 +1411,14 @@ export class PiRpcAdapter implements CodexAdapter {
     turn.humanWaits++;
     let decision: EngineApprovalDecision = { behavior: "deny" };
     try {
-      await this.emit(turn, { type: "permission_request", toolName: name, toolInput: request.input, toolUseId: request.toolCallId, sessionId: worker.sessionId });
-      decision = await ask({
-        engine: "pi", toolName: name, toolInput: request.input, cwd: worker.cwd, sessionId: worker.sessionId, abortSignal,
-        approvalScopes: useGrants ? { once: "once", session: "session" } : { once: "once" },
-      });
+      decision = await untilAborted((async (): Promise<EngineApprovalDecision> => {
+        await this.emit(turn, { type: "permission_request", toolName: name, toolInput: request.input, toolUseId: request.toolCallId, sessionId: worker.sessionId });
+        if (abortSignal.aborted) return { behavior: "deny" };
+        return ask({
+          engine: "pi", toolName: name, toolInput: request.input, cwd: worker.cwd, sessionId: worker.sessionId, abortSignal,
+          approvalScopes: useGrants ? { once: "once", session: "session" } : { once: "once" },
+        });
+      })(), abortSignal);
     } catch { decision = { behavior: "deny" }; } finally {
       turn.humanWaits = Math.max(0, turn.humanWaits - 1);
       this.noteActivity(turn);

@@ -1,3 +1,4 @@
+import { raceAbort } from "../runtime/abort-race.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebSource, type CodexWebSources } from "../runtime/codex-web-citations.js";
 import { SIDE_TOOL_INSTRUCTIONS } from "./side-instructions.js";
 import { AdapterQuotaCache, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
@@ -1114,7 +1115,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
         // (new chat, after /reset, or after a `thread not found` → startThread)
         // discarded the new thread id and the next message silently started over.
         // Mirrors process-adapter.ts:140.
-        await this.emitSessionEvent(threadId, input.onEngineEvent);
+        const announce = () => this.emitSessionEvent(threadId, input.onEngineEvent);
+        if (input.abortSignal) {
+          await raceAbort(announce, input.abortSignal, () => undefined);
+          if (input.abortSignal.aborted) throw new Error("Codex app-server turn aborted");
+        } else {
+          await announce();
+        }
         const suppliedTools = input.appPlatformTools;
         const appTools = suppliedTools?.forSession ? await suppliedTools.forSession(threadId)
           : suppliedTools && await suppliedTools.isRegistered(threadId) ? suppliedTools : undefined;

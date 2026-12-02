@@ -956,6 +956,41 @@ function createAdapterWithWriterLockProbe(
 }
 
 describe("CodexAppServerAdapter", () => {
+  it("stops before dispatch when the initial session observer never returns", async () => {
+    const { child, spawnFn } = createSpawnHarness();
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
+    const controller = new AbortController();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let observed = false;
+    let outcome: unknown;
+    let settled = false;
+    const result = adapter.sendUserMessage("tarobot-held-session", {
+      text: "sample", files: [], abortSignal: controller.signal,
+      onEngineEvent: event => {
+        if (event.type === "session") { observed = true; return held; }
+      },
+    });
+    void result.then(() => { settled = true; }, error => { settled = true; outcome = error; });
+    const frames = () => child.stdin.lines.map(line => JSON.parse(line));
+    try {
+      for (const [method, response] of [["initialize", {}], ["thread/start", { thread: { id: "held-session" } }]] as const) {
+        await waitFor(() => frames().some(frame => frame.method === method));
+        child.stdout.emitData(JSON.stringify({ id: frames().find(frame => frame.method === method)!.id, result: response }) + "\n");
+      }
+      await waitFor(() => observed);
+      controller.abort();
+      await waitFor(() => settled);
+      expect(outcome).toEqual(new Error("Codex app-server turn aborted"));
+      expect(frames().some(frame => frame.method === "turn/start")).toBe(false);
+      expect(Reflect.get(adapter, "isIdle").call(adapter)).toBe(true);
+    } finally {
+      release();
+      await result.catch(() => {});
+      await adapter.destroy();
+    }
+  });
+
   it.each([false, true])("captures native in-turn compaction and rejects foreign turns (throwing observer=%s)", async throwing => {
     const { child, spawnFn } = createSpawnHarness();
     const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
