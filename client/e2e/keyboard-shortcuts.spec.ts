@@ -22,6 +22,52 @@ async function pairDesktop(page: Page, hub: HubServer) {
   await waitForClientOnline(page);
 }
 
+test("restores the global shortcut after desktop migration without a paired host (#191)", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "keyboard-shortcuts-pairing-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const restored = { show_app: "Mod+Shift+U", toggle_side: "Alt+Shift+K" };
+  try {
+    await page.addInitScript(() => {
+      const probe = { finishMigration: undefined as (() => void) | undefined, shortcuts: [] as Record<string, unknown>[] };
+      Object.assign(window, { shortcutBootProbe: probe, tarobotDesktop: {
+        version: 1, engine: "electron", platform: "darwin",
+        on: () => () => {}, openSocket: async () => { throw new Error("unpaired_socket"); },
+        async invoke(command: string, args: Record<string, unknown>) {
+          if (command === "desktop_migration_inspect") return { state: "profile" };
+          if (command === "desktop_migration_complete") {
+            await new Promise<void>(resolve => { probe.finishMigration = resolve; });
+            return null;
+          }
+          if (command === "desktop_host") return { available: true, running: false };
+          if (command === "desktop_set_global_shortcut") {
+            probe.shortcuts.push(args);
+            return { ok: true, registered: true, accelerator: args.accelerator };
+          }
+          throw new Error(`fixture_unhandled_${command}`);
+        },
+      } });
+    });
+    const recorded = () => page.evaluate(() => (window as any).shortcutBootProbe.shortcuts);
+    const welcome = page.getByRole("heading", { name: "从这台电脑开始" });
+    await page.goto(hub.url);
+    await page.waitForFunction(() => Boolean((window as any).shortcutBootProbe.finishMigration));
+    expect(await recorded()).toEqual([]);
+    await expect(welcome).toHaveCount(0);
+
+    await page.evaluate(shortcuts => {
+      localStorage.setItem("tarobot.keyboard-shortcuts.v1", JSON.stringify(shortcuts));
+      (window as any).shortcutBootProbe.finishMigration();
+    }, restored);
+    await expect(welcome).toBeVisible();
+    await expect(page.locator(".host-workspace")).toHaveCount(0);
+    await expect.poll(recorded).toEqual([{ action: "show_app", accelerator: "CommandOrControl+Shift+U" }]);
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem("tarobot.keyboard-shortcuts.v1")!))).toEqual(restored);
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("desktop voice shortcut starts/finishes/cancels recording, enforces strict platform modifiers & reserved keys, translates feedback on locale switch, and serializes capture (#191)", async ({ page }, info) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1360, height: 900 });

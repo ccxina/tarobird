@@ -389,13 +389,13 @@ export function findShortcutConflict(
 
 function readStoredShortcuts(): KeyboardShortcutMap {
   const next: KeyboardShortcutMap = { ...DEFAULT_KEYBOARD_SHORTCUTS };
-  if (typeof localStorage === "undefined") return next;
-  const isMac = isMacKeyboard();
   try {
+    if (typeof localStorage === "undefined") return next;
     const raw = localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY);
     if (!raw) return next;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return next;
+    const isMac = isMacKeyboard();
     const seen = new Set<string>();
     for (const def of SHORTCUT_DEFINITIONS) {
       const value = parsed[def.id];
@@ -743,7 +743,7 @@ export function syncDesktopGlobalShortcutsOnBoot(): Promise<void> {
   bootSynced = true;
   if (!isDesktop() && !testGlobalShortcutUpdater()) return Promise.resolve();
   return enqueueGlobalShortcutTask(async () => {
-    const saved = getKeyboardShortcuts();
+    const saved = reloadKeyboardShortcutsFromStorage();
     pendingGlobalTarget = saved.show_app;
     pendingGlobalFallback = DEFAULT_KEYBOARD_SHORTCUTS.show_app;
     let outcome: GlobalShortcutApplyOutcome;

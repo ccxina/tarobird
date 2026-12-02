@@ -4,6 +4,7 @@ import { HostApp, type WorkspaceProps } from "./HostApp.js";
 import { Pairing } from "./Pairing.js";
 import { BrandMark } from "./BrandScenes.js";
 import { t, useLocale } from "./i18n.js";
+import { syncDesktopGlobalShortcutsOnBoot } from "./keyboard-shortcuts.js";
 
 // Unpaired devices need identity and connection setup, not chat/cards/settings.
 // The service worker still precaches all chunks for offline use. Native shells
@@ -38,4 +39,8 @@ function WorkspaceLoader(props: WorkspaceProps) {
   </div>;
 }
 
-export default function App() { return <HostApp Workspace={WorkspaceLoader} Pairing={Pairing}/>; }
+export default function App() {
+  // DesktopMigrationGate mounts this shell after restoring browser storage.
+  useEffect(() => { void syncDesktopGlobalShortcutsOnBoot(); }, []);
+  return <HostApp Workspace={WorkspaceLoader} Pairing={Pairing}/>;
+}

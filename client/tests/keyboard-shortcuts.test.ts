@@ -54,6 +54,30 @@ describe("keyboard-shortcuts (#191)", () => {
     }
   });
 
+  it("reads shortcuts restored by desktop migration before registering the global shortcut once", async () => {
+    expect(getKeyboardShortcuts()).toEqual(DEFAULT_KEYBOARD_SHORTCUTS);
+    const calls: string[] = [];
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        __tarobotGlobalShortcutUpdate: async (_action: string, accelerator: string) => {
+          calls.push(accelerator);
+          return { ok: true, registered: true, accelerator };
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    const restored = { show_app: "Mod+Shift+U", toggle_side: "Alt+Shift+K" };
+    localStorage.setItem(KEYBOARD_SHORTCUTS_STORAGE_KEY, JSON.stringify(restored));
+
+    await Promise.all([syncDesktopGlobalShortcutsOnBoot(), syncDesktopGlobalShortcutsOnBoot()]);
+
+    expect(calls).toEqual(["CommandOrControl+Shift+U"]);
+    expect(getKeyboardShortcuts()).toMatchObject(restored);
+    expect(getGlobalShortcutRuntimeState()).toMatchObject({ status: "ok", activeBinding: restored.show_app });
+    expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!)).toEqual(restored);
+  });
+
   it("normalizes, formats, and converts shortcuts cleanly for macOS and Windows", () => {
     expect(DEFAULT_KEYBOARD_SHORTCUTS.voice_message).toBe("Alt+Shift+V");
     expect(normalizeShortcut("shift+commandorcontrol+v")).toBe("Mod+Shift+V");

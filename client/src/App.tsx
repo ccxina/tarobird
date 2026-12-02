@@ -35,7 +35,7 @@ import { clearNativeInputDraft, hasNativeInputDraft, retireEditedNativeInputDraf
 import { useSceneMotion } from "./use-scene-motion.js";
 import { focusComposerBackground, useComposerPaste } from "./composer-paste.js";
 import { ComposerVoiceButton, ComposerVoiceRecording } from "./ComposerVoice.js";
-import { formatShortcut, isMacKeyboard, matchesShortcut, shortcutAriaKey, syncDesktopGlobalShortcutsOnBoot, useKeyboardShortcuts } from "./keyboard-shortcuts.js";
+import { formatShortcut, isMacKeyboard, matchesShortcut, shortcutAriaKey, useKeyboardShortcuts } from "./keyboard-shortcuts.js";
 import { groupMentions } from "./group-mentions.js";
 import { groupRecipientOptions, insertScopedGroupMention } from "./group-recipient-options.js";
 import { blocksModalHistory } from "./modal-history.js";
@@ -206,7 +206,6 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const locale = useLocale();
   const macKeyboard = isMacKeyboard();
   const shortcuts = useKeyboardShortcuts();
-  useEffect(() => { syncDesktopGlobalShortcutsOnBoot(); }, []);
   const narrow = useSyncExternalStore(
     useCallback((notify: () => void) => subscribeMediaQuery("(max-width:760px)", notify), []),
     () => matchMedia("(max-width:760px)").matches,
