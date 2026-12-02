@@ -50,6 +50,7 @@ export type PiTrustDecision = "yes" | "no";
 interface PiStateFile {
   version: 1;
   sessions: Record<string, PiSessionRecord>;
+  legacyImports?: Record<string, string>;
   /** Keyed by a hash of the workspace path. */
   trust: Record<string, { decision: PiTrustDecision; decidedAt: number }>;
   /** This Bot's model scope in the Host's canonical model form (`encodePiModel`); decoded and passed to Pi with `--models`. */
@@ -64,6 +65,8 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PI_OWN_SESSION_FILE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i;
 /** How many files that Pi did not name are opened to look for a session by its header. */
 const MAX_HEADER_LOOKUP_FILES = 200;
+const isLegacyImportName = (value: unknown): value is string => typeof value === "string"
+  && value.endsWith(".jsonl") && !/[\/\\\0]/.test(value) && !PI_OWN_SESSION_FILE.test(value);
 
 /** Ids become file-name suffixes and CLI arguments; accept only what Pi itself generates or a UUID we chose. */
 export function isSafePiSessionId(value: string): boolean {
@@ -283,13 +286,36 @@ export class PiSessionStore {
       const found = await this.describe(file, origin, true);
       return found?.sessionId === sessionId ? found : undefined;
     };
-    for (const file of (await this.sessionFilesIn(this.sessionDir)).filter(name => name.endsWith(suffix))) {
+    const botFiles = await this.sessionFilesIn(this.sessionDir);
+    for (const file of botFiles.filter(name => name.endsWith(suffix))) {
       const found = await check(file, "bot");
       if (found) return found;
     }
-    const kept = await this.findByHeader(sessionId);
-    if (kept) return kept;
-    const remembered = (await this.record(sessionId)).externalPath;
+    const loaded = await this.load().then(state => ({ state }), (error: unknown) => ({ error }));
+    const imports = "state" in loaded ? loaded.state.legacyImports : undefined;
+    const hint = imports?.[sessionId];
+    let hintInOtherWorkspace = false;
+    if (hint) {
+      const file = path.join(this.sessionDir, hint);
+      if (botFiles.includes(file)) {
+        const found = await check(file, "bot");
+        if (found) {
+          if (!cwd || samePiWorkspace(found.cwd, cwd)) return found;
+          hintInOtherWorkspace = true;
+        }
+      }
+    }
+    const kept = await this.findByHeader(sessionId, botFiles, hint ? cwd : undefined, Boolean(hint));
+    if (kept) {
+      if (hint && !hintInOtherWorkspace) await this.rememberLegacyImports([kept]);
+      return kept;
+    }
+    if (imports && hint && !hintInOtherWorkspace && imports[sessionId] === hint) {
+      delete imports[sessionId];
+      await this.save().catch(() => undefined);
+    }
+    if ("error" in loaded) throw loaded.error;
+    const remembered = loaded.state.sessions[sessionId]?.externalPath;
     if (remembered) {
       const found = await check(remembered, "native");
       if (found) return found;
@@ -305,27 +331,20 @@ export class PiSessionStore {
     return;
   }
 
-  /**
-   * A session in the Bot's directory whose file name does not carry its id.
-   * Imports used to keep the owner's file name (`backup.jsonl`, `backup-1.jsonl`),
-   * and such a copy says who it is only in its header. Files Pi named itself
-   * are never opened here, so this costs nothing for a Bot without such copies,
-   * and at most `MAX_HEADER_LOOKUP_FILES` files are read. When an old double
-   * import left several copies of one id, the one written last is the one the
-   * conversation was using.
-   */
-  private async findByHeader(sessionId: string): Promise<PiSessionFile | undefined> {
-    const files = (await this.sessionFilesIn(this.sessionDir))
-      .filter(file => !PI_OWN_SESSION_FILE.test(path.basename(file)) && !file.endsWith(`_${sessionId}.jsonl`)).sort();
+  /** Old copies kept the owner's filename. Preserve the cold lookup bound
+   * for unknown IDs. A stale, previously verified locator may need a wider
+   * search to recover a renamed file. */
+  private async findByHeader(sessionId: string, botFiles: string[], cwd: string | undefined, previouslyListed: boolean): Promise<PiSessionFile | undefined> {
+    const files = botFiles.filter(file => isLegacyImportName(path.basename(file)) && !file.endsWith(`_${sessionId}.jsonl`)).sort();
     let latest: PiSessionFile | undefined;
-    for (const file of files.slice(0, MAX_HEADER_LOOKUP_FILES)) {
+    for (const file of previouslyListed ? files : files.slice(0, MAX_HEADER_LOOKUP_FILES)) {
       const found = await this.describe(file, "bot", false);
-      if (found?.sessionId === sessionId && (!latest || found.updatedAt > latest.updatedAt)) latest = found;
+      if (found?.sessionId === sessionId && (!cwd || samePiWorkspace(found.cwd, cwd)) && (!latest || found.updatedAt > latest.updatedAt)) latest = found;
     }
     if (!latest) return;
     // Read once more for the name; the file may have been replaced meanwhile, so the id is checked again.
     const named = await this.describe(latest.path, "bot", true);
-    return named?.sessionId === sessionId ? named : undefined;
+    return named?.sessionId === sessionId && (!cwd || samePiWorkspace(named.cwd, cwd)) ? named : undefined;
   }
 
   /** Sessions that belong to `cwd`, newest first: the Bot's own and those started in Pi's terminal UI. */
@@ -348,7 +367,33 @@ export class PiSessionStore {
       seen.add(session.sessionId);
       sessions.push(session);
     }
+    await this.rememberLegacyImports(sessions);
     return sessions;
+  }
+
+  private async rememberLegacyImports(sessions: PiSessionFile[]): Promise<void> {
+    const hints = sessions.filter(session => session.origin === "bot" && isSafePiSessionId(session.sessionId)
+      && isLegacyImportName(path.basename(session.path)) && !session.path.endsWith(`_${session.sessionId}.jsonl`));
+    if (!hints.length) return;
+    // A lookup hint is additive, so a state write failure must not hide the
+    // list or prevent reading an otherwise valid session.
+    try {
+      const state = await this.load();
+      const imports = state.legacyImports ??= Object.create(null);
+      let changed = false;
+      for (const session of hints) {
+        const name = path.basename(session.path);
+        if (imports[session.sessionId] === name) continue;
+        delete imports[session.sessionId];
+        imports[session.sessionId] = name;
+        changed = true;
+      }
+      if (changed) {
+        const ids = Object.keys(imports);
+        for (const id of ids.slice(0, Math.max(0, ids.length - MAX_SESSION_RECORDS))) delete imports[id];
+        await this.save();
+      }
+    } catch { /* still usable as a hint in this process if only the write failed */ }
   }
 
   /** Single flight: concurrent first uses must share one in-memory state, or the later load would drop the earlier update. */
@@ -377,7 +422,12 @@ export class PiSessionStore {
         }
         sessions[id] = record;
       }
-      this.state = { version: 1, sessions, trust: { ...object(parsed?.trust) }, ...(scope.length ? { scopedModels: scope } : {}) };
+      const legacyImports: Record<string, string> = Object.create(null);
+      for (const [id, name] of Object.entries(object(parsed?.legacyImports)).slice(-MAX_SESSION_RECORDS)) {
+        if (isSafePiSessionId(id) && isLegacyImportName(name)) legacyImports[id] = name;
+      }
+      this.state = { version: 1, sessions, trust: { ...object(parsed?.trust) },
+        ...(Object.keys(legacyImports).length ? { legacyImports } : {}), ...(scope.length ? { scopedModels: scope } : {}) };
       return this.state;
     })();
     this.loading = loading;
