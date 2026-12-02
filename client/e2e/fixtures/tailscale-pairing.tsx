@@ -26,7 +26,7 @@ const invites = inviteApiFixture();
 const inviteConnection = { identity: { deviceId: "tailscale-fixture", hubPublicKey: key },
   state: { status: "online", user: { role: "owner" }, pairingInvitesAvailable: true, networkAvailable: false },
   subscribe: () => () => {}, http: invites.http } as unknown as HubConnection;
-const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, selectionAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
+const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, replacementPending: false, switchFailCode: "", syncStatus: "current" as "standalone" | "current" | "waiting", selectionAvailable: true, sharedDirectAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
 mockIPC(async (command, args) => {
   if (command === "desktop_network_settings") {
     state.networkSettingsCalls++;
@@ -68,12 +68,15 @@ const buildHostRoutesView = (includeManaged = true) => {
       routes.push({ source: "managed", route: { name: "Tailscale", url: tailscaleUrl, certificateAuthority: state.certificateAuthority } });
     }
   }
+  const notices: string[] = [];
+  if (state.local.lan.enabled && state.lanSelectionRequired) notices.push("lan_selection_required");
+  if (state.replacementPending) notices.push("replacement_pending");
   return {
     v: 1,
     hostPublicKey: state.statusWrongHost ? "other-host" : key,
     routes,
     local: state.local,
-    notices: state.local.lan.enabled && state.lanSelectionRequired ? ["lan_selection_required"] : [],
+    notices,
     observedAt: Date.now(),
   };
 };
@@ -123,7 +126,7 @@ const renderDeviceInvite = () => {
   root.render(<FlowDialog title="添加设备" close={() => root.render(null)} className="pairing-wizard"><DeviceInviteCode connection={connection} localHost={true}/></FlowDialog>);
 };
 const settingsConnection = {
-  identity: { hubPublicKey: key }, state: { status: "online", user: { role: "owner" }, hostRoutesAvailable: true, hostLanSelectionAvailable: true, networkAvailable: true },
+  identity: { hubPublicKey: key }, state: { status: "online", user: { role: "owner" }, hostRoutesAvailable: true, hostLanSelectionAvailable: true, hostSharedDirectAvailable: true, networkAvailable: true },
   subscribe: () => () => {},
   http: async (path: string, init?: RequestInit) => {
     if (path === HOST_LAN_SELECTION_PATH) {
@@ -135,14 +138,27 @@ const settingsConnection = {
       state.lanSelectionRequired = false;
     }
     ++state.reads; if (state.statusFail) throw Error("read_failed"); return buildHostRoutesView(true); },
-  refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, membership: { manifest: { id: "network-fixture" } } }),
-  networkCommand: async (command: { routes: Route[] }) => { networkCalls.push(command); if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; }); shared.splice(0, shared.length, ...command.routes); if (command.routes.some(route => route.name === "Direct")) state.lanSelectionRequired = false; }
+  refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, sync: state.syncStatus, membership: { manifest: { id: "network-fixture" } } }),
+  networkCommand: async (command: { operation: string; routes?: Route[]; route?: Route }) => {
+    networkCalls.push(command);
+    if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; });
+    if (state.switchFailCode) throw Error(state.switchFailCode);
+    if (command.operation === "share-direct" && command.route) {
+      const relays = shared.filter(r => r.name === "VPS" || r.name === "Cloudflare");
+      shared.splice(0, shared.length, command.route, ...relays);
+      if (command.route.name === "Direct") state.lanSelectionRequired = false;
+    } else if (command.routes) {
+      shared.splice(0, shared.length, ...command.routes);
+      if (command.routes.some(route => route.name === "Direct")) state.lanSelectionRequired = false;
+    }
+    return { view: { host: { publicKey: key, routes: [...shared] }, sync: state.syncStatus } };
+  }
 } as unknown as HubConnection;
 function SettingsDialog() {
   const [busy, setBusy] = useState(false);
   return <FlowDialog title="局域网与 Tailscale" busy={busy} closeLabel="关闭本机对外连接" close={() => root.render(null)}><LocalConnectionSettings connection={settingsConnection} busyChange={setBusy}/></FlowDialog>;
 }
-const renderSettings = () => { settingsConnection.state.hostRoutesAvailable = !state.legacy; settingsConnection.state.hostLanSelectionAvailable = state.selectionAvailable; root.render(<SettingsDialog/>); };
+const renderSettings = () => { settingsConnection.state.hostRoutesAvailable = !state.legacy; settingsConnection.state.hostLanSelectionAvailable = state.selectionAvailable; settingsConnection.state.hostSharedDirectAvailable = !state.legacy && state.sharedDirectAvailable; root.render(<SettingsDialog/>); };
 // Exercise the same bounded pixel samplers as a real imported pairing image.
 const decode = async () => {
   const image = document.querySelector(".pair-qr") as HTMLImageElement;

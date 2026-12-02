@@ -54,6 +54,7 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
   const mode = access.method === "tailscale" ? "tailscale" : "lan";
   const listening = view?.local[mode].listening;
   const needsSelection = mode === "lan" && !!view?.notices.includes("lan_selection_required");
+  const replacementPending = !!view?.notices.includes("replacement_pending");
   const selectionNeedsUpdate = needsSelection && !state.hostLanSelectionAvailable && !!view?.routes.some(entry => entry.source === "shared" && entry.route.name === "Tailscale");
   const addresses = view?.routes.filter(({ route }) => route.name === (mode === "tailscale" ? "Tailscale" : "Direct")) ?? [];
   const sharedDirect = view?.routes.find(entry => entry.source === "shared" && isDirectRoute(entry.route))?.route;
@@ -72,22 +73,75 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
   const switchSharedDirect = async (target: Route) => {
     if (busy || !allowed || !state.networkAvailable) return;
     const targetHubKey = hubKey;
+    const targetMode: "lan" | "tailscale" = target.name === "Tailscale" ? "tailscale" : "lan";
     setSwitchingShared(true); setSwitchNotice(""); setSwitchError("");
     try {
+      const latestHostRoutes = hostRoutesViewSchema.parse(await connection.http(HOST_ROUTES_PATH));
+      if (!mounted.current || activeHubKey.current !== targetHubKey) return;
+      const alreadySharedInHostView = latestHostRoutes.routes.some(entry =>
+        entry.source === "shared"
+        && entry.route.name === target.name
+        && entry.route.url === target.url
+        && entry.route.certificateAuthority === target.certificateAuthority,
+      );
+      if (
+        latestHostRoutes.hostPublicKey !== targetHubKey
+        || latestHostRoutes.notices.includes("replacement_pending")
+        || !latestHostRoutes.local[targetMode].listening
+        || (!alreadySharedInHostView && !latestHostRoutes.routes.some(entry =>
+          entry.source === "managed"
+          && entry.route.name === target.name
+          && entry.route.url === target.url
+          && entry.route.certificateAuthority === target.certificateAuthority,
+        ))
+      ) {
+        throw new Error("managed_direct_route_unavailable");
+      }
       const fresh = await connection.refreshNetwork();
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
       if (!fresh || fresh.host.publicKey !== targetHubKey) throw new Error("network_view_unavailable");
-      const next = mergeNetworkInviteRoute(fresh.host.routes, target, true);
-      if (networkCanonical(next) !== networkCanonical(fresh.host.routes)) {
-        await connection.networkCommand({ operation: "routes", networkId: fresh.membership?.manifest.id ?? "", routes: next });
+      let syncState = fresh.sync;
+      if (state.hostSharedDirectAvailable) {
+        const result = await connection.networkCommand({
+          operation: "share-direct",
+          networkId: fresh.membership?.manifest.id ?? "",
+          route: target,
+        });
+        syncState = result?.view.sync ?? syncState;
+      } else {
+        const next = mergeNetworkInviteRoute(fresh.host.routes, target, true);
+        if (networkCanonical(next) !== networkCanonical(fresh.host.routes)) {
+          const result = await connection.networkCommand({
+            operation: "routes",
+            networkId: fresh.membership?.manifest.id ?? "",
+            routes: next,
+          });
+          syncState = result?.view.sync ?? syncState;
+        }
       }
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
-      setSwitchNotice(target.name === "Tailscale"
-        ? t("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。")
-        : t("已将向网络共享的直连线路切换为局域网，备用中转保持不变。"));
+      if (syncState === "waiting") {
+        setSwitchNotice(target.name === "Tailscale"
+          ? t("本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。")
+          : t("本机已将首选共享直连线路保存为局域网（备用中转保持不变），正在等待协调主机同步给其他网络成员。"));
+      } else {
+        setSwitchNotice(target.name === "Tailscale"
+          ? t("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。")
+          : t("已将向网络共享的直连线路切换为局域网，备用中转保持不变。"));
+      }
       setAttempt(value => value + 1);
-    } catch {
-      if (mounted.current && activeHubKey.current === targetHubKey) setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
+    } catch (cause) {
+      if (!mounted.current || activeHubKey.current !== targetHubKey) return;
+      const message = cause instanceof Error ? cause.message : "";
+      if (message.includes("managed_direct_route_unavailable")) {
+        setSwitchError(t("本机连接地址已变化或尚未就绪，已刷新最新状态，请核对后再切换。"));
+        setAttempt(value => value + 1);
+      } else if (message.includes("network_routes_changed")) {
+        setSwitchError(t("网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。"));
+        setAttempt(value => value + 1);
+      } else {
+        setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
+      }
     } finally {
       if (mounted.current) setSwitchingShared(false);
     }
@@ -117,7 +171,7 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
         {!addresses.length && <p className="muted">{t("当前没有此方式的连接地址。")}</p>}
         {copy?.key === hubKey && copy.failed && addresses.some(({ route }) => route.url === copy.url) && <p role="alert">{t("复制失败，请选择地址手动复制。")}</p>}
       </div>}
-      {otherSharedDirect && listening && !needsSelection && managedTarget && <div className="local-access-shared">
+      {otherSharedDirect && listening && !needsSelection && !replacementPending && managedTarget && <div className="local-access-shared">
         <p className="muted">{mode === "tailscale"
           ? t("其他网络主机当前通过局域网访问本机；Tailscale 线路已就绪，可供本机配对码和已配对设备使用。")
           : t("其他网络主机当前通过 Tailscale 访问本机；局域网线路已就绪，可供本机配对码和已配对设备使用。")}</p>

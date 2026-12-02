@@ -8,8 +8,8 @@ import { HubServer } from "../src/hub/server.js";
 import { deviceProof } from "../src/hub/auth.js";
 import * as desktopTls from "../src/hub/desktop-tls.js";
 import { loadHubTls } from "../src/hub/tls.js";
-import { CAPABILITIES } from "../src/client-protocol/index.js";
-import { HOST_ROUTES_CAPABILITY, HOST_ROUTES_PATH, HOST_LAN_SELECTION_CAPABILITY, HOST_LAN_SELECTION_PATH, hostRoutesViewSchema } from "../src/client-protocol/host-routes.js";
+import { CAPABILITIES, SERVER_CAPABILITIES } from "../src/client-protocol/index.js";
+import { HOST_ROUTES_CAPABILITY, HOST_ROUTES_PATH, HOST_LAN_SELECTION_CAPABILITY, HOST_LAN_SELECTION_PATH, HOST_SHARED_DIRECT_CAPABILITY, hostRoutesViewSchema } from "../src/client-protocol/host-routes.js";
 import { routesSchema, type Route } from "../src/client-protocol/routes.js";
 import { networkViewSchema, sharedRoutesSchema } from "../src/client-protocol/private-network.js";
 import {
@@ -183,7 +183,9 @@ describe("explicit managed LAN selection", () => {
     await target.network.replaceManagedRoutes([], shared);
     await writeFile(path.join(directory!, "desktop-network-enabled.json"), "true\n");
     await writeFile(path.join(directory!, "desktop-tailscale-enabled.json"), "true\n");
-    const routes = new HostRoutes({ store: target.store, network: target.network, publicKey: target.auth.publicKey, stateDir: directory!, listeners: () => [listener("192.168.10.10"), listener("100.64.0.7")] });
+    let live = [listener("192.168.10.10"), listener("100.64.0.7")];
+    const routes = new HostRoutes({ store: target.store, network: target.network, publicKey: target.auth.publicKey, stateDir: directory!, listeners: () => live });
+    expect(SERVER_CAPABILITIES).toContain(HOST_SHARED_DIRECT_CAPABILITY);
     // Even before an explicit refresh tick finishes, view() exposes the live managed Tailscale route while keeping shared LAN + VPS untouched.
     const immediate = await routes.view();
     expect(immediate.routes).toEqual([
@@ -191,16 +193,25 @@ describe("explicit managed LAN selection", () => {
       { source: "shared", route: vps },
       { source: "managed", route: tailscale("https://100.64.0.7:8443") },
     ]);
+    expect(routes.isListeningManagedDirect(tailscale("https://100.64.0.7:8443"))).toBe(true);
+    expect(routes.isListeningManagedDirect(tailscale("https://100.64.0.7:8443", { certificateAuthority: OTHER_CA }))).toBe(false);
+    expect(routes.isListeningManagedDirect(direct("https://192.168.10.10:8443"))).toBe(true);
+    expect(routes.isListeningManagedDirect(vps)).toBe(false);
     expect(await target.network.sharedRoutes()).toEqual(shared);
     expect(sharedRoutesSchema.safeParse(await target.network.sharedRoutes()).success).toBe(true);
     await routes.refresh();
     const afterRefresh = await routes.view();
     expect(afterRefresh.routes).toEqual(immediate.routes);
+    // When Tailscale rotates from .7 to .8 during pending replacement, .7 is no longer accepted as a live direct target.
+    live = [listener("192.168.10.10"), listener("100.64.0.8")];
+    expect(routes.isListeningManagedDirect(tailscale("https://100.64.0.7:8443"))).toBe(false);
+    expect(routes.isListeningManagedDirect(tailscale("https://100.64.0.8:8443"))).toBe(true);
+    expect((await routes.view()).notices).toContain("replacement_pending");
     // Deliberate owner replacement to [Tailscale, VPS] keeps LAN available as managed.
-    expect(await target.network.replaceManagedRoutes(shared, [tailscale("https://100.64.0.7:8443"), vps])).toBe(true);
+    expect(await target.network.replaceManagedRoutes(shared, [tailscale("https://100.64.0.8:8443"), vps])).toBe(true);
     const afterSwitch = await routes.view();
     expect(afterSwitch.routes).toEqual([
-      { source: "shared", route: tailscale("https://100.64.0.7:8443") },
+      { source: "shared", route: tailscale("https://100.64.0.8:8443") },
       { source: "shared", route: vps },
       { source: "managed", route: direct("https://192.168.10.10:8443") },
     ]);

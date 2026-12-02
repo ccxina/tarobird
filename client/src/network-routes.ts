@@ -4,10 +4,20 @@ import { isDirectRoute, isRelayRoute, routesSchema, type Route } from '../../src
  * Tailscale), unless the owner explicitly replaces the network-wide direct
  * route (`replaceDirect = true`). */
 export function mergeNetworkInviteRoute(existing: Route[], selected: Route, replaceDirect = false): Route[] {
-  if (isRelayRoute(selected)) return routesSchema.parse([...existing.filter(route => route.url !== selected.url), selected]);
+  if (isRelayRoute(selected)) {
+    if (existing.some(route => route.name === selected.name && route.url === selected.url && route.certificateAuthority === selected.certificateAuthority)) {
+      return routesSchema.parse([...existing]);
+    }
+    return routesSchema.parse([...existing.filter(route => route.url !== selected.url), selected]);
+  }
   const existingDirect = existing.find(isDirectRoute);
-  const direct = !replaceDirect && existingDirect && existingDirect.name !== selected.name ? existingDirect : selected;
-  const merged = [direct, ...existing.filter(route => isRelayRoute(route) && route.url !== direct.url)];
+  if (!replaceDirect && existingDirect && existingDirect.name !== selected.name) {
+    return routesSchema.parse([...existing]);
+  }
+  if (existingDirect && existingDirect.name === selected.name && existingDirect.url === selected.url && existingDirect.certificateAuthority === selected.certificateAuthority) {
+    return routesSchema.parse([...existing]);
+  }
+  const merged = [selected, ...existing.filter(route => isRelayRoute(route) && route.url !== selected.url)];
   return routesSchema.parse(merged);
 }
 

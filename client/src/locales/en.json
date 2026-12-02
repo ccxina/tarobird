@@ -7370,5 +7370,9 @@
   "改为向网络共享 Tailscale 线路": "Share Tailscale route with network",
   "改为向网络共享局域网线路": "Share LAN route with network",
   "选择向网络共享的直连线路": "Choose the direct route shared with the network",
-  "向网络共享的直连线路": "Direct route shared with the network"
+  "向网络共享的直连线路": "Direct route shared with the network",
+  "本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。": "Saved Tailscale as this host’s preferred shared direct route (relay fallbacks kept). Waiting for the coordinating host to sync it to other network members.",
+  "本机已将首选共享直连线路保存为局域网（备用中转保持不变），正在等待协调主机同步给其他网络成员。": "Saved LAN as this host’s preferred shared direct route (relay fallbacks kept). Waiting for the coordinating host to sync it to other network members.",
+  "本机连接地址已变化或尚未就绪，已刷新最新状态，请核对后再切换。": "This host’s address changed or is not ready yet. The latest status was refreshed; verify it before switching.",
+  "网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。": "Network routes were updated on another device. The latest status was refreshed; verify it before switching."
 }

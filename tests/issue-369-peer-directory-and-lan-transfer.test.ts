@@ -362,4 +362,153 @@ describe("Issue #369: Tailscale pairing preserves peer directory LAN + VPS and e
       );
     }
   }, 60_000);
+
+  it("enforces live managed listener, atomic VPS preservation, non-coordinator waiting status, and [VPS, LAN] order preservation", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "tb-369-r2-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const lanIp = nonLoopbackLanIPv4();
+    const tsOldIp = "fd7a:115c:a1e0::7";
+    const tsNewIp = "fd7a:115c:a1e0::8";
+    const cert = await desktopTls(root, [lanIp, tsOldIp, tsNewIp]);
+    const otherCert = await desktopTls(path.join(root, "other-ca"), [lanIp, tsOldIp, tsNewIp]);
+    const tls = await loadHubTls({ cert: cert.cert, key: cert.key });
+    const lanPort = await freePort(lanIp);
+
+    const desktop = await HubServer.start({
+      stateDir: path.join(root, "desktop"),
+      tlsListeners: [{ host: lanIp, port: lanPort, tls, exposure: "public", managed: true }],
+    });
+    cleanups.push(() => desktop.close());
+    const member = await HubServer.start({ stateDir: path.join(root, "member") });
+    cleanups.push(() => member.close());
+
+    const lanRoute: Route = { name: "Direct", url: `https://${lanIp}:${lanPort}`, certificateAuthority: cert.certificateAuthority };
+    const tsOldRoute: Route = { name: "Tailscale", url: `https://[${tsOldIp}]:${lanPort}`, certificateAuthority: cert.certificateAuthority };
+    const tsNewRoute: Route = { name: "Tailscale", url: `https://[${tsNewIp}]:${lanPort}`, certificateAuthority: cert.certificateAuthority };
+    const tsWrongCaRoute: Route = { name: "Tailscale", url: `https://[${tsNewIp}]:${lanPort}`, certificateAuthority: otherCert.certificateAuthority };
+    const oldVps: Route = { name: "VPS", url: "https://relay-old.example.test" };
+    const newVps: Route = { name: "VPS", url: "https://relay-new.example.test" };
+
+    // Start desktop with valid [VPS, LAN] order (VPS first!) to verify zero spurious re-sign.
+    const genesis = randomBytes(32).toString("base64url");
+    const manifest: NetworkManifest = {
+      v: 2,
+      id: networkId(desktop.auth.publicKey, genesis),
+      authorityKey: desktop.auth.publicKey,
+      genesisNonce: genesis,
+      name: "Order & Atomicity Net",
+      revision: 1,
+      hosts: [
+        { publicKey: desktop.auth.publicKey, name: "Desktop Authority", routes: [oldVps, lanRoute], protocol: 2, state: "active", revoked: false },
+        { publicKey: member.auth.publicKey, name: "Member Host", routes: [lanRoute, oldVps], protocol: 2, state: "active", revoked: false },
+      ],
+      devices: [],
+      revokedMembers: [],
+      blockedBindings: [],
+    };
+    const signedMembership = { manifest, signature: desktop.auth.signNetworkManifest(manifest) };
+    for (const [hub, routes] of [[desktop, [oldVps, lanRoute]], [member, [lanRoute, oldVps]]] as const) {
+      await hub.store.db.run(
+        "INSERT INTO meta(key,value) VALUES('private-network:v1',?)",
+        [JSON.stringify({
+          v: 1,
+          routes,
+          membership: signedMembership,
+          imported: {},
+          revokedMembers: [],
+          revokedHosts: [],
+          retiredNetworks: [],
+          admissions: [],
+          peers: [],
+          proofs: [],
+          intents: {},
+          lastSyncedAt: Date.now(),
+          waiting: false,
+        })],
+      );
+    }
+
+    const ownerA = await enrollOwner(desktop, "owner_a");
+    const ownerB = await enrollOwner(desktop, "owner_b");
+    const memberOwner = await enrollOwner(member, "member_owner");
+
+    const postManage = async (hub: HubServer, actor: Awaited<ReturnType<typeof enrollOwner>>, rawCommand: unknown) => {
+      const command = networkCommandSchema.parse(rawCommand);
+      const proof = await actor.signAction("network", hashSecret(networkCanonical(command)));
+      const res = await fetch(hub.url + "/api/network/manage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...actor.headers },
+        body: JSON.stringify({ command, proof }),
+      });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    };
+
+    // (P3 #4) Valid [VPS, LAN] order stays verbatim when preparing Tailscale or re-preparing same LAN -> no directory write.
+    const initialDesktop = networkViewSchema.parse(await desktop.network.view());
+    expect(initialDesktop.host.routes).toEqual([oldVps, lanRoute]);
+    expect(networkCanonical(mergeNetworkInviteRoute(initialDesktop.host.routes, tsOldRoute))).toBe(networkCanonical(initialDesktop.host.routes));
+    expect(networkCanonical(mergeNetworkInviteRoute(initialDesktop.host.routes, lanRoute))).toBe(networkCanonical(initialDesktop.host.routes));
+
+    // (P2 #1) Record managed Tailscale .7, then shift listener to .8 (pending replacement):
+    // share-direct(.7) and wrong-CA(.8) MUST fail with 409 managed_direct_route_unavailable without touching directory.
+    await writeFile(path.join(root, "desktop", "desktop-network-enabled.json"), "true\n");
+    await writeFile(path.join(root, "desktop", "desktop-tailscale-enabled.json"), "true\n");
+    const realManaged = desktop.managedListeners.bind(desktop);
+    let activeTsIp: string | undefined = tsOldIp;
+    vi.spyOn(desktop, "managedListeners").mockImplementation(() => [
+      ...realManaged(),
+      ...(activeTsIp ? [{ host: activeTsIp, port: lanPort, listening: true, authority: cert.certificateAuthority }] : []),
+    ]);
+    await desktop.refreshHostRoutes();
+
+    // Rotate live listener to .8 while .7 is still in pending replacement.
+    activeTsIp = tsNewIp;
+    const hostRoutesPending = hostRoutesViewSchema.parse(await fetch(desktop.url + HOST_ROUTES_PATH, { headers: ownerA.headers }).then(r => r.json()));
+    expect(hostRoutesPending.notices).toContain("replacement_pending");
+
+    const staleSwitch = await postManage(desktop, ownerA, { operation: "share-direct", networkId: manifest.id, route: tsOldRoute });
+    expect(staleSwitch.status).toBe(409);
+    expect(staleSwitch.body.error).toBe("managed_direct_route_unavailable");
+    const wrongCaSwitch = await postManage(desktop, ownerA, { operation: "share-direct", networkId: manifest.id, route: tsWrongCaRoute });
+    expect(wrongCaSwitch.status).toBe(409);
+    expect(wrongCaSwitch.body.error).toBe("managed_direct_route_unavailable");
+    expect((await desktop.network.view()).host.routes).toEqual([oldVps, lanRoute]);
+
+    // (P2 #2) Concurrent owner B saves new VPS before owner A's share-direct(tsNewRoute) lands:
+    // share-direct atomically preserves newVps instead of restoring oldVps!
+    const preConcurrentHash = hashSecret(networkCanonical((await desktop.network.view()).host.routes));
+    const ownerBUpdate = await postManage(desktop, ownerB, { operation: "routes", networkId: manifest.id, routes: [lanRoute, newVps] });
+    expect(ownerBUpdate.status).toBe(200);
+    expect(networkViewSchema.parse(ownerBUpdate.body.view).host.routes).toEqual([lanRoute, newVps]);
+
+    // Stale `routes` with expectedRoutesHash is rejected with 409 network_routes_changed (while legacy routes without expectedRoutesHash remains valid).
+    const staleCas = await postManage(desktop, ownerA, { operation: "routes", networkId: manifest.id, routes: [tsNewRoute, oldVps], expectedRoutesHash: preConcurrentHash });
+    expect(staleCas.status).toBe(409);
+    expect(staleCas.body.error).toBe("network_routes_changed");
+
+    // Atomic share-direct with live tsNewRoute succeeds and preserves owner B's newVps!
+    const atomicSwitch = await postManage(desktop, ownerA, { operation: "share-direct", networkId: manifest.id, route: tsNewRoute });
+    expect(atomicSwitch.status).toBe(200);
+    const afterAtomic = networkViewSchema.parse(atomicSwitch.body.view);
+    expect(afterAtomic.sync).toBe("current");
+    expect(afterAtomic.host.routes).toEqual([tsNewRoute, newVps]);
+
+    // If Tailscale stops listening, share-direct for Tailscale is rejected again.
+    activeTsIp = undefined;
+    const stoppedSwitch = await postManage(desktop, ownerA, { operation: "share-direct", networkId: manifest.id, route: tsNewRoute });
+    expect(stoppedSwitch.status).toBe(409);
+    expect(stoppedSwitch.body.error).toBe("managed_direct_route_unavailable");
+
+    // (P3 #3) Non-coordinator member Host: share-direct returns sync="waiting" while signed manifest still holds [LAN, oldVps].
+    vi.spyOn(member, "managedListeners").mockReturnValue([
+      { host: lanIp, port: lanPort, listening: true, authority: cert.certificateAuthority },
+      { host: tsNewIp, port: lanPort, listening: true, authority: cert.certificateAuthority },
+    ]);
+    const memberSwitch = await postManage(member, memberOwner, { operation: "share-direct", networkId: manifest.id, route: tsNewRoute });
+    expect(memberSwitch.status).toBe(200);
+    const memberView = networkViewSchema.parse(memberSwitch.body.view);
+    expect(memberView.sync).toBe("waiting");
+    expect(memberView.host.routes).toEqual([tsNewRoute, oldVps]);
+    expect(memberView.membership!.manifest.hosts.find(h => h.publicKey === member.auth.publicKey)!.routes).toEqual([lanRoute, oldVps]);
+  }, 30_000);
 });

@@ -43,3 +43,15 @@ it('projectNetworkSyncRoutes honors deliberate owner direct-route choice and pre
   expect(projectNetworkSyncRoutes([ts, vps], [lan, ts, vps], lan.url)).toEqual([lan, vps]);
   expect(projectNetworkSyncRoutes([lan, vps], [lan, ts, vps], ts.url)).toEqual([ts, vps]);
 });
+
+it('preserves [VPS, LAN] order verbatim when keeping the existing direct route or re-preparing the same route', () => {
+  const ca = 'A'.repeat(120);
+  const lan = { name: 'Direct' as const, url: 'https://192.168.1.3:8788', certificateAuthority: ca };
+  const ts = { name: 'Tailscale' as const, url: 'https://100.80.1.2:8788', certificateAuthority: ca };
+  const vps = { name: 'VPS' as const, url: 'https://relay.test' };
+  expect(mergeNetworkInviteRoute([vps, lan], ts)).toEqual([vps, lan]);
+  expect(mergeNetworkInviteRoute([vps, lan], lan)).toEqual([vps, lan]);
+  expect(mergeNetworkInviteRoute([vps, lan], vps)).toEqual([vps, lan]);
+  expect(mergeNetworkInviteRoute([vps, ts], lan)).toEqual([vps, ts]);
+  expect(mergeNetworkInviteRoute([vps, ts], ts)).toEqual([vps, ts]);
+});
