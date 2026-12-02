@@ -155,15 +155,25 @@ it("records Antigravity-style unified diffs identically in a non-Git directory a
   expect(listRo.items).toEqual([]);
 });
 
-it("records a dense 90,000-line rewrite as a bounded partial change through a real Hub and Gateway", async () => {
+it("marks dense rewrites and beyond-Myers edits with unchanged interiors as unavailable/partial without miscounting unchanged lines", async () => {
   const worktreeDir = path.join(root, "git-worktree-dense");
   await mkdir(worktreeDir, { recursive: true });
   const tablePath = path.join(worktreeDir, "dense-table.txt");
+  const interiorPath = path.join(worktreeDir, "interior-unchanged.txt");
   const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
   const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
+  const keepMid = Array.from({ length: 600 }, (_, i) => `keep_${i}`);
+  const interiorOld = ["first_old", ...keepMid, ...Array.from({ length: 520 }, (_, i) => `end_old_${i}`)].join("\n") + "\n";
+  const interiorNew = ["first_new", ...keepMid, ...Array.from({ length: 520 }, (_, i) => `end_new_${i}`)].join("\n") + "\n";
 
   gateway = await attachGateway({ stateDir, botId: "alpha", secret, engine: "antigravity", url: hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: {
     handleAuthorizedMessage: async input => {
+      if (input.text === "interior") {
+        await writeFile(interiorPath, interiorNew);
+        await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_int_1", toolInput: { Path: interiorPath } });
+        await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_int_1", changes: [{ path: interiorPath, diff: unifiedPatchFromTexts(interiorOld, interiorNew)! }] });
+        return { text: "Updated interior-unchanged.txt." };
+      }
       await writeFile(tablePath, denseNew);
       await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_dense_1", toolInput: { Path: tablePath } });
       await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_dense_1", changes: [{ path: tablePath, diff: unifiedPatchFromTexts(denseOld, denseNew)! }] });
@@ -171,28 +181,37 @@ it("records a dense 90,000-line rewrite as a bounded partial change through a re
     },
   } });
 
-  const chat = await hub.store.createConversation("owner", ["alpha"], "Dense Rewrite", "dense_conv");
-  await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "m_dense", text: "rewrite", attachments: [] });
-  const deadline = Date.now() + 10_000;
-  let done: { messageId: string; card: Extract<(Awaited<ReturnType<typeof hub.store.snapshot>>)["messages"][number]["blocks"][number], { type: "card" }> } | undefined;
-  while (Date.now() < deadline && !done) {
-    const snap = await hub.store.snapshot("owner", chat.id);
-    for (const message of snap.messages) {
-      if (message.authorType !== "bot") continue;
-      const card = message.blocks.find(b => b.type === "card" && !!nativeRun(b) && !isRunActive(nativeRun(b)!.phase));
-      if (card?.type === "card") done = { messageId: message.id, card };
+  const waitDone = async (conversationId: string) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const snap = await hub.store.snapshot("owner", conversationId);
+      for (const message of snap.messages) {
+        if (message.authorType !== "bot") continue;
+        const card = message.blocks.find(b => b.type === "card" && !!nativeRun(b) && !isRunActive(nativeRun(b)!.phase));
+        if (card?.type === "card") return { messageId: message.id, card, run: nativeRun(card)! };
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
     }
-    if (!done) await new Promise(resolve => setTimeout(resolve, 20));
+    throw new Error("timed_out");
+  };
+
+  for (const [title, key, prompt, expectedPath] of [
+    ["Dense Rewrite", "dense_conv", "rewrite", tablePath],
+    ["Beyond Myers With Unchanged Interior", "interior_conv", "interior", interiorPath],
+  ] as const) {
+    const chat = await hub.store.createConversation("owner", ["alpha"], title, key);
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: `m_${key}`, text: prompt, attachments: [] });
+    const done = await waitDone(chat.id);
+    const summary = runChangesSummarySchema.parse(done.card.extra?.runChanges);
+    expect(summary).toMatchObject({ runId: done.run.id, revision: done.run.revision, files: 1, edits: 1, additions: null, deletions: null, unavailable: 1, partial: true });
+    const list = runChangesSchema.parse(await hub.runChanges.read("owner", done.messageId, { conversationId: chat.id, botId: "alpha", runId: done.run.id }, new AbortController().signal, async () => {}));
+    expect(list).toMatchObject({ state: "recorded", partial: true, unavailable: 1 });
+    expect(list.items).toHaveLength(1);
+    expect(list.items[0]).toMatchObject({ path: expectedPath, additions: null, deletions: null, partial: true });
+    const detail = runChangeDetailSchema.parse(await hub.runChanges.read("owner", done.messageId, { conversationId: chat.id, botId: "alpha", runId: done.run.id, key: list.items[0]!.key, revision: list.revision }, new AbortController().signal, async () => {}));
+    expect(detail.reason).toBe("unavailable");
+    expect(detail.hunks).toEqual([]);
   }
-  expect(done).toBeDefined();
-  const run = nativeRun(done!.card)!;
-  const summary = runChangesSummarySchema.parse(done!.card.extra?.runChanges);
-  expect(summary).toMatchObject({ runId: run.id, revision: run.revision, files: 1, edits: 1, partial: true });
-  const list = runChangesSchema.parse(await hub.runChanges.read("owner", done!.messageId, { conversationId: chat.id, botId: "alpha", runId: run.id }, new AbortController().signal, async () => {}));
-  expect(list.state).toBe("recorded");
-  expect(list.partial).toBe(true);
-  expect(list.items).toHaveLength(1);
-  expect(list.items[0]).toMatchObject({ path: tablePath, partial: true });
 });
 
 it("records a single-line edit at the end of a >4 MiB file accurately and marks >4 MiB full rewrites unavailable", async () => {

@@ -85,22 +85,29 @@ describe("recorded patch evidence", () => {
     const crlf = parseRecordedPatch(unifiedPatchFromTexts("one\r\ntwo\r\n", "one\r\nTWO\r\n")!);
     expect(crlf).toMatchObject({ format: "unified", additions: 1, deletions: 1, partial: false });
 
-    // Changes beyond the Myers distance bound fall back to a valid unified hunk instead of throwing.
-    const bigOld = Array.from({ length: 700 }, (_, i) => `old_${i}`).join("\n") + "\n";
-    const bigNew = Array.from({ length: 700 }, (_, i) => `new_${i}`).join("\n") + "\n";
-    const bigParsed = parseRecordedPatch(unifiedPatchFromTexts(bigOld, bigNew)!, 2000);
-    expect(bigParsed).toMatchObject({ format: "unified", additions: 700, deletions: 700, partial: false });
+    // Changes beyond the Myers distance bound return "" (preserving path with unavailable/partial
+    // evidence) instead of mislabeling unchanged interior lines as deletions/additions.
+    const unchangedMiddle = Array.from({ length: 600 }, (_, i) => `keep_${i}`);
+    const beyondOld = ["head_old", ...unchangedMiddle, ...Array.from({ length: 520 }, (_, i) => `tail_old_${i}`)].join("\n") + "\n";
+    const beyondNew = ["head_new", ...unchangedMiddle, ...Array.from({ length: 520 }, (_, i) => `tail_new_${i}`)].join("\n") + "\n";
+    expect(beyondOld.length + beyondNew.length).toBeLessThan(RECORDED_DIFF_MAX_CHARS);
+    expect(unifiedPatchFromTexts(beyondOld, beyondNew)).toBe("");
 
-    // Dense 90,000-line (~180 KB+) rewrite never throws RangeError, stays within RECORDED_DIFF_MAX_CHARS,
-    // and parses as explicitly partial with no invented annotation anchors.
+    // Dense 90,000-line (~180 KB+) rewrite also exceeds Myers without throwing RangeError and
+    // returns "" so recordedEdits keeps the path with unavailable/partial evidence.
     const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
     const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
-    const densePatch = unifiedPatchFromTexts(denseOld, denseNew)!;
-    expect(densePatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
-    expect(densePatch.startsWith("@@ -1,90000 +1,90000 @@\n")).toBe(true);
-    const denseParsed = parseRecordedPatch(densePatch, 200);
-    expect(denseParsed).toMatchObject({ format: "unified", partial: true });
-    expect(denseParsed.hunks.flatMap(h => h.lines).every(l => l.oldLine === null && l.newLine === null)).toBe(true);
+    expect(unifiedPatchFromTexts(denseOld, denseNew)).toBe("");
+
+    // Pure insertion exceeding 32 KiB streams a bounded partial unified patch (all lines genuinely added).
+    const pureInsertOld = "anchor_top\nanchor_bottom\n";
+    const pureInsertNew = "anchor_top\n" + Array.from({ length: 9_000 }, (_, i) => `added_row_${i}`).join("\n") + "\nanchor_bottom\n";
+    const pureInsertPatch = unifiedPatchFromTexts(pureInsertOld, pureInsertNew)!;
+    expect(pureInsertPatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
+    expect(pureInsertPatch.startsWith("@@ -1,2 +1,9002 @@\n")).toBe(true);
+    const pureInsertParsed = parseRecordedPatch(pureInsertPatch, 200);
+    expect(pureInsertParsed).toMatchObject({ format: "unified", partial: true });
+    expect(pureInsertParsed.hunks.flatMap(h => h.lines).every(l => l.oldLine === null && l.newLine === null)).toBe(true);
 
     // Sparse edits at opposite ends of a 90,000-line file stay compact and complete via O(d) backtracking.
     const sparseBase = Array.from({ length: 90_000 }, (_, i) => `row_${i + 1}`);

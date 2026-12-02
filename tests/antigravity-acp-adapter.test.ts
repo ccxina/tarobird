@@ -1798,12 +1798,10 @@ describe("AntigravityAcpAdapter ACP diff receipts", () => {
     const toolEntries = record.entries.filter((e) => e.kind === "tool");
     expect(toolEntries).toHaveLength(2);
     expect(toolEntries.every((e) => e.status === "done")).toBe(true);
-    expect(toolEntries[0]!.changes![0]!.diff.startsWith("@@ -1,90000 +1,90000 @@\n")).toBe(true);
-    expect(toolEntries[0]!.changes![0]!.diff.length).toBeLessThanOrEqual(recordedDiff.RECORDED_DIFF_MAX_CHARS);
-    expect(recordedDiff.parseRecordedPatch(toolEntries[0]!.changes![0]!.diff, 200)).toMatchObject({ format: "unified", partial: true });
+    expect(toolEntries[0]!.changes).toEqual([{ path: tablePath, diff: "" }]);
     expect(toolEntries[1]!.changes).toEqual([{ path: fallbackPath, diff: "" }]);
 
     const summary = recordedDiff.summarizeRecordedChanges(record.entries);
-    expect(summary).toMatchObject({ files: 2, edits: 2, additions: null, deletions: null, unavailable: 1, partial: true });
+    expect(summary).toMatchObject({ files: 2, edits: 2, additions: null, deletions: null, unavailable: 2, partial: true });
   });
 });

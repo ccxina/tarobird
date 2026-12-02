@@ -102,7 +102,7 @@ function splitPatchLines(text: string): { lines: string[]; trailingNewline: bool
   return { lines, trailingNewline };
 }
 
-function emitFallbackSingleHunk(
+function emitPureInsertOrDeleteHunk(
   oldLines: string[],
   oldTrailingNl: boolean,
   newLines: string[],
@@ -217,7 +217,7 @@ function unifiedPatchForWindow(oldText: string, newText: string, maxChars: numbe
   if (midOldLen === 0 && midNewLen === 0) return undefined;
 
   if (midOldLen === 0 || midNewLen === 0) {
-    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars, lineOffset);
+    return emitPureInsertOrDeleteHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars, lineOffset);
   }
 
   const eqMid = (i: number, j: number) => lineEq(prefix + i, prefix + j);
@@ -245,7 +245,10 @@ function unifiedPatchForWindow(oldText: string, newText: string, maxChars: numbe
   }
 
   if (!solved) {
-    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars, lineOffset);
+    // Beyond the bounded Myers edit distance, we cannot distinguish unchanged interior lines from
+    // edits without guessing. Return "" so recordedEdits keeps the file path and marks counts and
+    // patch content unavailable/partial instead of reporting unchanged lines as deletions/additions.
+    return "";
   }
 
   // O(d) backtracking: skip diagonal snakes in O(1) and record only the <= MYERS_MAX_D edit steps.
