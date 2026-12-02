@@ -141,7 +141,7 @@ interface OmpWorker {
   appliedEffortOverride: boolean;
   queue: { steering: string[]; followUp: string[] };
   readonly subagents: Map<string, SubagentRecord>;
-  pendingBtwRequests: number;
+  pendingBtwOperations: number;
   readonly activeBtw: Map<string, { resolve: (rec: OmpBtwRecord) => void; reject: (err: Error) => void; onDelta?: (delta: string) => void }>;
   readonly bufferedBtwDeltas: Map<string, string[]>;
   readonly completedBtw: Map<string, OmpBtwRecord>;
@@ -323,7 +323,7 @@ function toCodexThreadGoal(
 }
 
 function hasPendingAside(worker: OmpWorker): boolean {
-  return worker.pendingBtwRequests > 0 || worker.activeBtw.size > 0;
+  return worker.pendingBtwOperations > 0;
 }
 
 function isOmpStateBusy(state: OmpSessionState): boolean {
@@ -554,6 +554,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (this.starting.size > 0) return true;
     for (const worker of this.workers.values()) {
       if (worker.closed) continue;
+      if (hasPendingAside(worker)) return true;
       if (worker.activeTurn && !worker.activeTurn.settled) return true;
       if (worker.goalWatcher && !worker.goalWatcher.settled) return true;
       for (const sub of worker.subagents.values()) {
@@ -765,7 +766,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           appliedEffortOverride: false,
           queue: { steering: [], followUp: [] },
           subagents: new Map(),
-          pendingBtwRequests: 0,
+          pendingBtwOperations: 0,
           activeBtw: new Map(),
           bufferedBtwDeltas: new Map(),
           completedBtw: new Map(),
@@ -1533,7 +1534,8 @@ export class OmpRpcAdapter implements CodexAdapter {
     throwIfAborted(options.signal, "Side question aborted");
     if (!worker) throw new Error("no_main_session");
 
-    const result = this.trackAside(worker, question, options);
+    worker.pendingBtwOperations++;
+    const result = this.trackAside(worker, question, options).finally(() => { worker.pendingBtwOperations--; });
     const signal = options.signal;
     if (!signal) return result;
     // The caller can stop waiting before OMP has issued the record ID. The
@@ -1547,8 +1549,7 @@ export class OmpRpcAdapter implements CodexAdapter {
   }
 
   private async trackAside(worker: OmpWorker, question: string, options: OmpAsideOptions): Promise<OmpBtwRecord> {
-    worker.pendingBtwRequests++;
-    const { record } = await worker.client.btw(question, options.recordId).finally(() => { worker.pendingBtwRequests--; });
+    const { record } = await worker.client.btw(question, options.recordId);
     worker.lastUsedAt = Date.now();
 
     // Flush any early btw_delta chunks that arrived while `btw` response was in flight.

@@ -633,6 +633,7 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     const abort = new AbortController();
     try {
       await adapter.sendUserMessage("aside-cancel", { text: "Open context", files: [] });
+      expect(adapter.hasPendingNativeWork()).toBe(false);
       const session = dispose ? await adapter.openSideSession({ sourceSessionId: "aside-cancel" }) : undefined;
       let outcome: unknown;
       const result = session
@@ -643,20 +644,26 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
         error => { outcome = error; },
       );
       await vi.waitFor(() => expect(acknowledge).toBeTypeOf("function"));
+      expect.soft(adapter.hasPendingNativeWork()).toBe(true);
       expect.soft(await adapter.getHistoryState("aside-cancel")).toMatchObject({ blocked: "busy" });
       if (session) await session.dispose();
       else abort.abort();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect.soft(outcome).toMatchObject({ name: "AbortError" });
+      expect.soft(adapter.hasPendingNativeWork()).toBe(true);
       if (late) {
         expect(cancellations).toEqual([]);
         acknowledge();
       }
       await vi.waitFor(() => expect(cancellations).toEqual([record.id]));
+      expect.soft(adapter.hasPendingNativeWork()).toBe(true);
       expect.soft(await adapter.getHistoryState("aside-cancel")).toMatchObject({ blocked: "busy" });
       finalize();
       await side;
-      await vi.waitFor(async () => expect((await adapter.getHistoryState("aside-cancel")).blocked).toBeUndefined());
+      await vi.waitFor(async () => {
+        expect(adapter.hasPendingNativeWork()).toBe(false);
+        expect((await adapter.getHistoryState("aside-cancel")).blocked).toBeUndefined();
+      });
     } finally { await adapter.destroy(); }
   });
 
