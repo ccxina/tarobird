@@ -3,7 +3,7 @@ import { wholeFilePatch } from "../core/recorded-diff.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
-import { EngineCancellationUnconfirmedError, EngineStopTooLateError, EngineSteeringRejectedError } from "./adapter.js";
+import { EngineCancellationUnconfirmedError, EngineStopTooLateError, EngineSteeringRejectedError, withFailedTurnUsage } from "./adapter.js";
 import { EngineRetryableError, type EngineRetryReason } from "./turn-retry.js";
 import { hostT } from "../locales/index.js";
 import { deepseekGoalUsageSchema } from "./deepseek-goal-usage.js";
@@ -3337,10 +3337,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
         this.cleanupPending(pending);
         pending.resolve(response);
       })
-      .catch((error) => {
-        this.cleanupPending(pending);
-        pending.reject(error);
-      });
+      .catch((error) => this.settleFailure(pending, error));
   }
 
   /**
@@ -3381,7 +3378,10 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       return;
     }
     this.cleanupPending(pending);
-    pending.reject(error);
+    // An eligible retry already carries its usage for recovery accounting.
+    pending.reject(error instanceof EngineRetryableError
+      ? error
+      : withFailedTurnUsage(error, aggregateUsage(pending.usageByStep.values())));
   }
 
   private cleanupPending(pending: PendingTurn): void {
