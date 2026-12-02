@@ -89,7 +89,12 @@ it("marks an accepted continuation only as accepted, with the parent's settled o
 it("bounds helper results to the newest rows and characters, and stays far below the CLI reply limit", async () => {
   const { ticket, helper } = await helperRunning("bounds");
   await take(helper); await complete(helper, `${"前".repeat(5000)}END`);
-  const base = (await hub.store.db.get<Record<string, unknown>>("SELECT * FROM dispatch_assists WHERE ticket_id=?", [ticket.id]))!;
+  const base = (await hub.store.db.get<{
+    worker_bot_id: string;
+    parent_attempt_id: string;
+    parent_json: string;
+    created_at: number;
+  }>("SELECT worker_bot_id,parent_attempt_id,parent_json,created_at FROM dispatch_assists WHERE ticket_id=?", [ticket.id]))!;
   await hub.store.db.transaction(async () => {
     for (let i = 0; i < 70; i++) await hub.store.db.run(`INSERT INTO dispatch_assists(id,ticket_id,worker_bot_id,request_id,payload_hash,parent_attempt_id,parent_json,engine,model,effort,text,note,state,child_attempt_id,outcome,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'returned',?,'completed',?,?)`, [`as_extra_${String(i).padStart(2, "0")}`, ticket.id, base.worker_bot_id, `r${i}`, "h", base.parent_attempt_id, base.parent_json, "claude", "", "",
