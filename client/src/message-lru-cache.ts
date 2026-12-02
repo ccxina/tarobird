@@ -27,6 +27,20 @@ export type PatchMessageCacheOptions = {
 export const DEFAULT_MESSAGE_CACHE_CONVERSATIONS = 16;
 export const DEFAULT_MESSAGE_CACHE_MAX_MESSAGES = 12_000;
 
+// Keep the committed lineage attached to the exact array read from storage.
+// Existing history consumers still receive plain arrays.
+const historyLineages = new WeakMap<readonly Message[], string>();
+
+export function withMessageHistoryLineage<T extends readonly Message[]>(messages: T, lineage?: string): T {
+  if (lineage === undefined) historyLineages.delete(messages);
+  else historyLineages.set(messages, lineage);
+  return messages;
+}
+
+export function messageHistoryLineage(messages: readonly Message[]): string | undefined {
+  return historyLineages.get(messages);
+}
+
 /**
  * Match IndexedDB `getAllFromIndex("messages", "conversation", id).sort((a, b) => a.createdAt - b.createdAt)`:
  * primary sort by `createdAt` ascending, tie-broken by UTF-16 code-unit `id` order.

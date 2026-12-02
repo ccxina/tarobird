@@ -26,7 +26,7 @@ import { forgetSavedQuotaHost } from "./usage-readings.js";
 import type { NamedBot } from "./bot-references.js";
 import { profileCacheSchema, type ProfileCache } from "../../src/client-protocol/avatars.js";
 import { openDB, type DBSchema, type StoreNames, type IDBPTransaction, type IDBPDatabase } from "idb";
-import { compareMessages, ConversationMessageCache } from "./message-lru-cache.js";
+import { compareMessages, ConversationMessageCache, withMessageHistoryLineage } from "./message-lru-cache.js";
 import { activeQuestionDrafts, questionDraftPrefix, questionDraftSchema, type QuestionDraft } from "./question-draft.js";
 import { messageAttention, type MessageAttention } from "./attention.js";
 import { projectReply, projectWorkingReply, type BotReply } from "./agent-state.js";
@@ -1542,12 +1542,13 @@ export class ClientCache {
   peekMessages(conversationId: string): readonly Message[] | undefined {
     if (this.closed) return undefined;
     this.ensureMessageChannel();
-    return this.messageCache.peek(conversationId, this.messageEpoch(conversationId))?.messages;
+    const cached = this.messageCache.peek(conversationId, this.messageEpoch(conversationId));
+    if (cached) return withMessageHistoryLineage(cached.messages, cached.lineage);
   }
   async messages(conversationId: string): Promise<Message[]> {
     this.ensureMessageChannel();
     const cached = this.closed ? undefined : this.messageCache.peek(conversationId, this.messageEpoch(conversationId));
-    if (cached) return cached.messages.slice();
+    if (cached) return withMessageHistoryLineage(cached.messages.slice(), cached.lineage);
     const epoch = this.messageEpoch(conversationId);
     const tx = (await this.db).transaction(["messages", "cursors", "settings"]);
     const [rawMessages, rawCursor, rawLineage] = await Promise.all([
@@ -1571,7 +1572,7 @@ export class ClientCache {
         this.messageCache.set(conversationId, loaded, cursor, { epoch, hasFullSnapshot: true, lineage });
       }
     }
-    return loaded.slice();
+    return withMessageHistoryLineage(loaded.slice(), lineage);
   }
   async deletedMessageIds(): Promise<Set<string>> { return new Set(await (await this.db).getAllKeysFromIndex("messages", "status", "deleted")); }
   async activeMessages(): Promise<string[]> {
