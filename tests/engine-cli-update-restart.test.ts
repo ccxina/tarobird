@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { unlinkSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -15,6 +16,7 @@ import { SessionStore } from "../src/state/session-store.js";
 import { CronStore } from "../src/state/cron-store.js";
 import { CronScheduler } from "../src/runtime/cron-scheduler.js";
 import { CodexAppServerAdapter } from "../src/codex/app-server-adapter.js";
+import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
 import type { CodexAdapter } from "../src/codex/adapter.js";
 import { ReceiptDeferredError } from "../src/core/types.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
@@ -2870,4 +2872,365 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     expect(metrics.some(m => m.name === "command_fail")).toBe(false);
     expect(errors).toHaveLength(0);
   });
+
+  it("defers a queued turn on a warm reused CodexAppServerAdapter without rebuild when idle restart confirms during loadRuntimeOptions", async () => {
+    const root = await makeTempDir("cli-update-warm-codex-reuse-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, botDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "warm-old", logFile });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", workspacePath: workspace, locale: "en", effort: "low" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_warm_codex";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Warm Codex", hashSecret(secret)]);
+    const conv = await hub.store.createConversation("owner", [botId], "Warm Codex Conv", "conv-warm-codex");
+
+    const adapter1 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await adapter1.destroy?.(); });
+    const sessionManager1 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter1);
+    const allowAllAccess = {
+      load: async () => ({ multiChat: true, policy: "allowlist" as const, allowlist: [] as number[], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    };
+    const bridge1 = new Bridge(allowAllAccess, sessionManager1, adapter1);
+    vi.spyOn(bridge1, "checkAccess").mockResolvedValue({ kind: "allow" });
+    let restartRequested = false;
+    let committedCount = 0;
+    const channel1 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge1,
+      runtime: createCoreServiceRuntime(),
+      engine: "codex",
+      isQueueAdmissionPaused: () => restartRequested,
+      assertCliReadyForChildSpawn: () => !restartRequested,
+      confirmEngineInputCommitted: () => { committedCount++; },
+    });
+    cleanups.push(() => channel1.disconnect());
+
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botId && b.online === 1), 10_000, "warm_codex_online");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "wc-1", text: "WARM_CODEX_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("WARM_CODEX_1")), 15_000, "warm_codex_t1_done");
+    const committedAfterT1 = committedCount;
+    expect(committedAfterT1).toBeGreaterThanOrEqual(1);
+
+    // Pause Turn 2 inside loadRuntimeOptions with UNCHANGED config (warm child reuse — no rebuild!).
+    let loadPaused!: () => void;
+    const loadPausedPromise = new Promise<void>(resolve => { loadPaused = resolve; });
+    let releaseLoad!: () => void;
+    const releaseLoadPromise = new Promise<void>(resolve => { releaseLoad = resolve; });
+    const origLoadRuntimeOptions = (adapter1 as unknown as { loadRuntimeOptions: () => Promise<unknown> }).loadRuntimeOptions.bind(adapter1);
+    let interceptOnce = true;
+    const loadSpy = vi.spyOn(adapter1 as unknown as { loadRuntimeOptions: () => Promise<unknown> }, "loadRuntimeOptions").mockImplementation(async () => {
+      if (interceptOnce) {
+        interceptOnce = false;
+        loadPaused();
+        await releaseLoadPromise;
+      }
+      return await origLoadRuntimeOptions();
+    });
+    cleanups.push(async () => { releaseLoad(); loadSpy.mockRestore(); });
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "wc-2", text: "WARM_CODEX_DEFERRED_2", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await loadPausedPromise;
+
+    // Replace CLI on the same path and confirm idle restart WITHOUT changing effort/config.
+    await writeSyntheticCodexCli(codexBin, { gen: "warm-new", logFile, atomicReplace: true });
+    restartRequested = true;
+    channel1.pauseQueueAdmission?.();
+    releaseLoad();
+
+    await until(() => !channel1.isBusy(), 15_000, "warm_codex_idle_after_defer");
+    await channel1.disconnect();
+    await adapter1.destroy?.();
+
+    // warm-old must have executed Turn 2 ZERO times, with zero error replies and rollback to pending.
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("WARM_CODEX_DEFERRED_2"))).toBe(false);
+    expect(committedCount).toBe(committedAfterT1);
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    expect(await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [botId, msg2.id])).toEqual({ status: "pending" });
+    const receiptPath = path.join(botDir, "gateway-receipts", `${createHash("sha256").update(`message:${msg2.id}`).digest("hex")}.json`);
+    expect(await new JsonStore<unknown>(receiptPath, (value) => value).read(null)).toBeNull();
+
+    // Replacement gateway boots warm-new and executes Turn 2 strictly once on warm-new.
+    const adapter2 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await adapter2.destroy?.(); });
+    const sessionManager2 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter2);
+    const bridge2 = new Bridge(allowAllAccess, sessionManager2, adapter2);
+    vi.spyOn(bridge2, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const channel2 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge2,
+      runtime: createCoreServiceRuntime(),
+      engine: "codex",
+    });
+    cleanups.push(() => channel2.disconnect());
+
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("WARM_CODEX_DEFERRED_2")), 15_000, "warm_codex_t2_on_new");
+    const replies = await botRepliesInConversation(hub, conv.id);
+    const t2Replies = replies.filter(t => t.includes("WARM_CODEX_DEFERRED_2"));
+    expect(t2Replies).toHaveLength(1);
+    expect(t2Replies[0]).toContain("CODEX_REPLY[warm-new|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 45_000);
+
+  it("defers a queued turn on a warm reused ClaudeStreamAdapter before stdin write when idle restart confirms", async () => {
+    const root = await makeTempDir("cli-update-warm-claude-reuse-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, botDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "claude.jsonl");
+    const claudeBin = path.join(cliDir, "claude");
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-warm-old", logFile });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "claude", workspacePath: workspace, locale: "en", approvalMode: "bypass" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_warm_claude";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Warm Claude", hashSecret(secret)]);
+    const conv = await hub.store.createConversation("owner", [botId], "Warm Claude Conv", "conv-warm-claude");
+
+    const adapter1 = new ClaudeStreamAdapter(claudeBin, { workspacePath: workspace, configPath, childEnv: { ...process.env }, idleSweepIntervalMs: 0 });
+    cleanups.push(async () => { await adapter1.destroy?.(); });
+    const sessionManager1 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter1);
+    const allowAllAccess = {
+      load: async () => ({ multiChat: true, policy: "allowlist" as const, allowlist: [] as number[], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    };
+    const bridge1 = new Bridge(allowAllAccess, sessionManager1, adapter1);
+    vi.spyOn(bridge1, "checkAccess").mockResolvedValue({ kind: "allow" });
+    let restartRequested = false;
+    let committedCount = 0;
+    const channel1 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge1,
+      runtime: createCoreServiceRuntime(),
+      engine: "claude",
+      isQueueAdmissionPaused: () => restartRequested,
+      assertCliReadyForChildSpawn: () => !restartRequested,
+      confirmEngineInputCommitted: () => { committedCount++; },
+    });
+    cleanups.push(() => channel1.disconnect());
+
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botId && b.online === 1), 10_000, "warm_claude_online");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "wcl-1", text: "WARM_CLAUDE_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("WARM_CLAUDE_1")), 15_000, "warm_claude_t1_done");
+    const committedAfterT1 = committedCount;
+    expect(committedAfterT1).toBeGreaterThanOrEqual(1);
+
+    // Pause Turn 2 inside loadEngineOptions with UNCHANGED config (warm Claude worker reuse).
+    let loadPaused!: () => void;
+    const loadPausedPromise = new Promise<void>(resolve => { loadPaused = resolve; });
+    let releaseLoad!: () => void;
+    const releaseLoadPromise = new Promise<void>(resolve => { releaseLoad = resolve; });
+    const origLoadEngineOptions = (adapter1 as unknown as { loadEngineOptions: () => Promise<unknown> }).loadEngineOptions.bind(adapter1);
+    let interceptOnce = true;
+    const loadSpy = vi.spyOn(adapter1 as unknown as { loadEngineOptions: () => Promise<unknown> }, "loadEngineOptions").mockImplementation(async () => {
+      if (interceptOnce) {
+        interceptOnce = false;
+        loadPaused();
+        await releaseLoadPromise;
+      }
+      return await origLoadEngineOptions();
+    });
+    cleanups.push(async () => { releaseLoad(); loadSpy.mockRestore(); });
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "wcl-2", text: "WARM_CLAUDE_DEFERRED_2", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await loadPausedPromise;
+
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-warm-new", logFile, atomicReplace: true });
+    restartRequested = true;
+    channel1.pauseQueueAdmission?.();
+    releaseLoad();
+
+    await until(() => !channel1.isBusy(), 15_000, "warm_claude_idle_after_defer");
+    await channel1.disconnect();
+    await adapter1.destroy?.();
+
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("WARM_CLAUDE_DEFERRED_2"))).toBe(false);
+    expect(committedCount).toBe(committedAfterT1);
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    expect(await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [botId, msg2.id])).toEqual({ status: "pending" });
+
+    const adapter2 = new ClaudeStreamAdapter(claudeBin, { workspacePath: workspace, configPath, childEnv: { ...process.env }, idleSweepIntervalMs: 0 });
+    cleanups.push(async () => { await adapter2.destroy?.(); });
+    const sessionManager2 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter2);
+    const bridge2 = new Bridge(allowAllAccess, sessionManager2, adapter2);
+    vi.spyOn(bridge2, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const channel2 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge2,
+      runtime: createCoreServiceRuntime(),
+      engine: "claude",
+    });
+    cleanups.push(() => channel2.disconnect());
+
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("WARM_CLAUDE_DEFERRED_2")), 15_000, "warm_claude_t2_on_new");
+    const replies = await botRepliesInConversation(hub, conv.id);
+    const t2Replies = replies.filter(t => t.includes("WARM_CLAUDE_DEFERRED_2"));
+    expect(t2Replies).toHaveLength(1);
+    expect(t2Replies[0]).toContain("CLAUDE_REPLY[claude-warm-new|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 45_000);
+
+  it("routes ClaudeStreamAdapter real Node async spawn ENOENT through onPreInputStartupFailure without committing input and replays once on Hub after CLI restore", async () => {
+    const root = await makeTempDir("cli-update-claude-async-enoent-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, botDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "claude-enoent.jsonl");
+    const claudeBin = path.join(cliDir, "claude");
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "claude", workspacePath: workspace, locale: "en", approvalMode: "bypass" }), "utf8");
+
+    // Part (a): Direct ClaudeStreamAdapter with real Node spawn — remove CLI right inside assertBeforeChildSpawn
+    // so the guard passes and real child_process.spawn emits async ENOENT.
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-direct-v1", logFile });
+    const directAdapter = new ClaudeStreamAdapter(claudeBin, { workspacePath: workspace, configPath, childEnv: { ...process.env }, idleSweepIntervalMs: 0 });
+    cleanups.push(async () => { await directAdapter.destroy?.(); });
+    let startupFailureCalls = 0;
+    let startupFailureCode: unknown;
+    let committedCalls = 0;
+    await expect(directAdapter.sendUserMessage("tarobot-enoent-direct", {
+      text: "CLAUDE_ASYNC_ENOENT_DIRECT",
+      files: [],
+      assertBeforeChildSpawn: () => {
+        unlinkSync(claudeBin);
+      },
+      onPreInputStartupFailure: (error) => {
+        startupFailureCalls++;
+        startupFailureCode = (error as NodeJS.ErrnoException)?.code;
+        throw new ReceiptDeferredError();
+      },
+      onEngineInputCommitted: () => {
+        committedCalls++;
+      },
+    })).rejects.toBeInstanceOf(ReceiptDeferredError);
+    expect(startupFailureCalls).toBe(1);
+    expect(startupFailureCode).toBe("ENOENT");
+    expect(committedCalls).toBe(0);
+    expect((directAdapter as unknown as { workers: Map<string, unknown> }).workers.size).toBe(0);
+
+    // Part (b): Real Hub + attachGateway + Bridge + ClaudeStreamAdapter (real Node spawn).
+    // Remove CLI right after assertCliReadyForChildSpawn passes, forcing async ENOENT on real spawn.
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-hub-v1", logFile });
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_claude_enoent";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Claude Enoent", hashSecret(secret)]);
+    const conv = await hub.store.createConversation("owner", [botId], "Claude Enoent Conv", "conv-claude-enoent");
+
+    const adapter1 = new ClaudeStreamAdapter(claudeBin, { workspacePath: workspace, configPath, childEnv: { ...process.env }, idleSweepIntervalMs: 0 });
+    cleanups.push(async () => { await adapter1.destroy?.(); });
+    const sessionManager1 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter1);
+    const allowAllAccess = {
+      load: async () => ({ multiChat: true, policy: "allowlist" as const, allowlist: [] as number[], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    };
+    const bridge1 = new Bridge(allowAllAccess, sessionManager1, adapter1);
+    vi.spyOn(bridge1, "checkAccess").mockResolvedValue({ kind: "allow" });
+    let unlinkBeforeSpawnOnce = true;
+    let hubCommitted = 0;
+    let cliNotReady = false;
+    const channel1 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge1,
+      runtime: createCoreServiceRuntime(),
+      engine: "claude",
+      isQueueAdmissionPaused: () => cliNotReady,
+      assertCliReadyForChildSpawn: () => {
+        if (unlinkBeforeSpawnOnce) {
+          unlinkBeforeSpawnOnce = false;
+          // Simulate CLI disappearing in the race window between pre-spawn check and Node spawn().
+          unlinkSync(claudeBin);
+          return true;
+        }
+        const snap = inspectEngineCli("claude", { PATH: process.env.PATH, CLAUDE_EXECUTABLE: claudeBin });
+        if (!snap.fingerprint) {
+          cliNotReady = true;
+          return false;
+        }
+        return true;
+      },
+      confirmEngineInputCommitted: () => { hubCommitted++; },
+    });
+    cleanups.push(() => channel1.disconnect());
+
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botId && b.online === 1), 10_000, "claude_enoent_bot_online");
+    const msg = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "ce-1", text: "SURVIVES_CLAUDE_ASYNC_ENOENT", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+
+    await until(() => cliNotReady && !channel1.isBusy(), 15_000, "claude_enoent_deferred");
+    await channel1.disconnect();
+    await adapter1.destroy?.();
+
+    expect(hubCommitted).toBe(0);
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    expect(await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [botId, msg.id])).toEqual({ status: "pending" });
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_CLAUDE_ASYNC_ENOENT"))).toBe(false);
+    const receiptPath = path.join(botDir, "gateway-receipts", `${createHash("sha256").update(`message:${msg.id}`).digest("hex")}.json`);
+    expect(await new JsonStore<unknown>(receiptPath, (value) => value).read(null)).toBeNull();
+
+    // Restore CLI as claude-hub-v2 and attach replacement gateway -> message runs strictly once on claude-hub-v2.
+    await writeSyntheticClaudeCli(claudeBin, { gen: "claude-hub-v2", logFile, atomicReplace: true });
+    const adapter2 = new ClaudeStreamAdapter(claudeBin, { workspacePath: workspace, configPath, childEnv: { ...process.env }, idleSweepIntervalMs: 0 });
+    cleanups.push(async () => { await adapter2.destroy?.(); });
+    const sessionManager2 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter2);
+    const bridge2 = new Bridge(allowAllAccess, sessionManager2, adapter2);
+    vi.spyOn(bridge2, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const channel2 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge2,
+      runtime: createCoreServiceRuntime(),
+      engine: "claude",
+      assertCliReadyForChildSpawn: () => Boolean(inspectEngineCli("claude", { PATH: process.env.PATH, CLAUDE_EXECUTABLE: claudeBin }).fingerprint),
+    });
+    cleanups.push(() => channel2.disconnect());
+
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_CLAUDE_ASYNC_ENOENT")), 15_000, "claude_enoent_replayed_on_v2");
+    const replies = await botRepliesInConversation(hub, conv.id);
+    const msgReplies = replies.filter(t => t.includes("SURVIVES_CLAUDE_ASYNC_ENOENT"));
+    expect(msgReplies).toHaveLength(1);
+    expect(msgReplies[0]).toContain("CLAUDE_REPLY[claude-hub-v2|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 45_000);
 });

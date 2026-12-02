@@ -561,6 +561,8 @@ export interface CodexUserMessageInput {
   engineRecoveryContinuation?: boolean;
   /** Runs synchronously right before spawning a fresh native CLI child process (before any user input is submitted). */
   assertBeforeChildSpawn?: () => void;
+  /** Runs synchronously right before committing user input to a native engine process (including warm reused children). */
+  assertBeforeInputCommit?: () => void;
   /** Called if launching/initializing the native CLI fails provably before any user input is submitted. */
   onPreInputStartupFailure?: (error: unknown) => void;
   /** Called once the adapter is committing user input to an initialized native engine process. */

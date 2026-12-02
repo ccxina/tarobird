@@ -196,6 +196,8 @@ export interface CoreBridgeLike {
     assertBeforeEngineStart?: () => void;
     /** Runs synchronously right before an adapter spawns a fresh native CLI child process. */
     assertBeforeChildSpawn?: () => void;
+    /** Runs synchronously right before an adapter commits user input to a native engine process. */
+    assertBeforeInputCommit?: () => void;
     /** Called if native CLI startup fails provably before any user input is submitted. */
     onPreInputStartupFailure?: (error: unknown) => void;
     /** Called once user input is being committed to an initialized native engine process. */

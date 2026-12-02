@@ -1070,6 +1070,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
   async sendUserMessage(sessionId: string, input: CodexUserMessageInput): Promise<CodexAdapterResponse> {
     const runtimeOptions = await this.loadRuntimeOptions();
+    input.assertBeforeInputCommit?.();
     const turnSettings = codexTurnSettings(runtimeOptions, input.engineOverride);
     try {
       await this.ensureInitialized(runtimeOptions, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
@@ -1079,6 +1080,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     const personaInstructions = this.instructionsPath ? await this.loadInstructions() : null;
+    input.assertBeforeInputCommit?.();
     const instructions = combineInstructions(
       personaInstructions,
       input.instructions ?? null,
@@ -1112,6 +1114,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
         reserve(resolvedThreadId);
         threadId = await this.prepareThreadForTurn(resolvedThreadId, cwd, input.appPlatformTools, input.onEngineEvent, input.abortSignal);
         reserve(threadId);
+        if (!writerRecoveryAttempted) {
+          input.assertBeforeInputCommit?.();
+        }
         // Announce the thread BEFORE the turn can fail. Every other adapter emits a
         // mid-turn `session` event that Bridge.handleAuthorizedTurn binds on; the
         // app-server adapter only reported its thread id through a SUCCESSFUL
@@ -1132,6 +1137,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
         const prompt = input.appPlatformTools
           ? this.buildPrompt({ ...input, turnInstructions: undefined }, null)
           : this.buildPrompt(input, instructions);
+        if (!writerRecoveryAttempted) {
+          input.assertBeforeInputCommit?.();
+        }
         input.onEngineInputCommitted?.();
         const turn = await this.startTurn(
           threadId,

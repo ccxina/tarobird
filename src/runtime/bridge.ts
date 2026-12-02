@@ -167,6 +167,8 @@ export interface BridgeAuthorizedMessageInput {
   assertBeforeEngineStart?: () => void;
   /** Runs synchronously right before an adapter spawns a fresh native CLI child process. */
   assertBeforeChildSpawn?: () => void;
+  /** Runs synchronously right before an adapter commits user input to a native engine process. */
+  assertBeforeInputCommit?: () => void;
   /** Called if launching/initializing the native CLI fails provably before any user input is submitted. */
   onPreInputStartupFailure?: (error: unknown) => void;
   /** Called once user input is being committed to an initialized native engine process. */
@@ -730,7 +732,14 @@ export class Bridge {
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
             onEngineEvent: event => {
-              if (event.type !== "engine_retry") input.onEngineInputCommitted?.();
+              if (
+                event.type !== "engine_retry"
+                && event.type !== "session"
+                && event.type !== "background_review_wait"
+                && event.type !== "native_input_wait"
+              ) {
+                input.onEngineInputCommitted?.();
+              }
               return handleEngineEvent(event, anchorAttempt);
             },
             onNativeGoal: input.onNativeGoal,
@@ -741,6 +750,7 @@ export class Bridge {
             disableRuntimeTimeout: disableRuntimeTimeout || undefined,
             ...(continuation ? { engineRecoveryContinuation: true } : {}),
             ...(!receipt && !continuation && input.assertBeforeChildSpawn ? { assertBeforeChildSpawn: input.assertBeforeChildSpawn } : {}),
+            ...(!receipt && !continuation && input.assertBeforeInputCommit ? { assertBeforeInputCommit: input.assertBeforeInputCommit } : {}),
             ...(!receipt && !continuation && input.onPreInputStartupFailure ? { onPreInputStartupFailure: input.onPreInputStartupFailure } : {}),
             ...(input.onEngineInputCommitted ? { onEngineInputCommitted: input.onEngineInputCommitted } : {}),
             ...(input.engineOverride ? { engineOverride: input.engineOverride } : {}),

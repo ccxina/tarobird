@@ -294,6 +294,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
             }
           }
           : undefined;
+        const assertBeforeInputCommit = assertBeforeEngineStart;
         const assertBeforeChildSpawn = canDeferBeforeEngine
           ? () => {
             if (channel.shouldDeferNewInput?.() || (options.assertCliReadyForChildSpawn && !options.assertCliReadyForChildSpawn())) {
@@ -314,6 +315,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         let response = await target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
           ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
           ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
+          ...(assertBeforeInputCommit ? { assertBeforeInputCommit } : {}),
           ...(onPreInputStartupFailure ? { onPreInputStartupFailure } : {}),
           ...(options.confirmEngineInputCommitted ? { onEngineInputCommitted: options.confirmEngineInputCommitted } : {}),
           onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
