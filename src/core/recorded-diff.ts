@@ -3,15 +3,70 @@ import type { WorkspaceDiffHunk, WorkspaceDiffLine } from "../client-protocol/wo
 import { isCredentialStylePath } from "../runtime/credential-files.js";
 
 const utf8 = new TextEncoder();
+export const RECORDED_DIFF_MAX_CHARS = 32768;
+const MAX_DIFF_INPUT_CHARS = 4 * 1024 * 1024;
 export const generatedChange = (file: string) => /(?:^|[\\/])(?:node_modules|dist|build|coverage|vendor)[\\/]/i.test(file) || /(?:^|[\\/])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$|\.(?:min\.(?:js|css)|map|generated\.[^/]+)$/i.test(file);
-/** Native add/delete receipts contain the complete side, not a unified patch. */
-export function wholeFilePatch(text: string, side: "add" | "delete"): string {
-  const lines = text ? text.replace(/\r\n/g, "\n").split("\n") : [];
-  if (text.endsWith("\n")) lines.pop();
-  const header = side === "add" ? `@@ -0,0 +${lines.length ? 1 : 0},${lines.length} @@` : `@@ -${lines.length ? 1 : 0},${lines.length} +0,0 @@`;
-  return [header, ...lines.map(line => (side === "add" ? "+" : "-") + line), ...(text && !text.endsWith("\n") ? ["\\ No newline at end of file"] : [])].join("\n");
+
+function countPatchLines(text: string): { count: number; trailingNewline: boolean } {
+  if (!text) return { count: 0, trailingNewline: true };
+  let count = 1;
+  const endsNl = text.charCodeAt(text.length - 1) === 10;
+  const limit = endsNl ? text.length - 1 : text.length;
+  for (let i = 0; i < limit; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return { count, trailingNewline: endsNl };
 }
-type PatchOp = { kind: "context" | "delete" | "add"; oldIdx?: number; newIdx?: number; text: string };
+
+type BoundedPatchBuffer = { parts: string[]; chars: number; maxChars: number; truncated: boolean };
+function appendBoundedLine(buf: BoundedPatchBuffer, line: string): boolean {
+  const add = (buf.parts.length ? 1 : 0) + line.length;
+  if (buf.chars + add > buf.maxChars) {
+    buf.truncated = true;
+    return false;
+  }
+  buf.parts.push(line);
+  buf.chars += add;
+  return true;
+}
+
+function streamRawTextLines(text: string, prefixChar: "+" | "-", buf: BoundedPatchBuffer): boolean {
+  if (!text) return true;
+  const endsNl = text.charCodeAt(text.length - 1) === 10;
+  const limit = endsNl ? text.length - 1 : text.length;
+  let pos = 0;
+  while (pos <= limit) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 || nl > limit ? limit : nl;
+    const cr = end > pos && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    if (!appendBoundedLine(buf, prefixChar + text.slice(pos, cr))) return false;
+    if (nl === -1 || nl >= limit) break;
+    pos = nl + 1;
+  }
+  if (!endsNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return false;
+  return true;
+}
+
+/** Native add/delete receipts contain the complete side, not a unified patch. */
+export function wholeFilePatch(text: string, side: "add" | "delete", maxChars?: number): string {
+  const { count, trailingNewline } = countPatchLines(text);
+  const header = side === "add" ? `@@ -0,0 +${count ? 1 : 0},${count} @@` : `@@ -${count ? 1 : 0},${count} +0,0 @@`;
+  if (maxChars === undefined) {
+    const lines = text ? text.replace(/\r\n/g, "\n").split("\n") : [];
+    if (text.endsWith("\n")) lines.pop();
+    const out: string[] = [header];
+    const sign = side === "add" ? "+" : "-";
+    for (let i = 0; i < lines.length; i++) out.push(sign + lines[i]!);
+    if (text && !trailingNewline) out.push("\\ No newline at end of file");
+    return out.join("\n");
+  }
+  const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
+  if (!appendBoundedLine(buf, header)) return "";
+  streamRawTextLines(text, side === "add" ? "+" : "-", buf);
+  return buf.parts.join("\n");
+}
+
+type DiffEdit = { kind: "delete" | "add"; oldIdx: number; newIdx: number };
 const MYERS_MAX_D = 1024;
 const UNIFIED_CONTEXT = 3;
 function splitPatchLines(text: string): { lines: string[]; trailingNewline: boolean } {
@@ -22,16 +77,75 @@ function splitPatchLines(text: string): { lines: string[]; trailingNewline: bool
   if (trailingNewline) lines.pop();
   return { lines, trailingNewline };
 }
-/** Build a compact unified patch from complete before/after file texts (e.g. ACP diff receipts). */
-export function unifiedPatchFromTexts(oldText: string | null | undefined, newText: string): string | undefined {
+
+function emitFallbackSingleHunk(
+  oldLines: string[],
+  oldTrailingNl: boolean,
+  newLines: string[],
+  newTrailingNl: boolean,
+  prefix: number,
+  suffix: number,
+  maxChars: number,
+): string {
+  const oldLen = oldLines.length, newLen = newLines.length;
+  const midOldLen = oldLen - prefix - suffix;
+  const midNewLen = newLen - prefix - suffix;
+  const leadStart = Math.max(0, prefix - UNIFIED_CONTEXT);
+  const leadCount = prefix - leadStart;
+  const trailCount = Math.min(suffix, UNIFIED_CONTEXT);
+  const oldCount = leadCount + midOldLen + trailCount;
+  const newCount = leadCount + midNewLen + trailCount;
+  const oldStart = oldCount > 0 ? leadStart + 1 : leadStart;
+  const newStart = newCount > 0 ? leadStart + 1 : leadStart;
+  const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+  const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
+  if (!appendBoundedLine(buf, header)) return "";
+
+  for (let i = leadStart; i < prefix; i++) {
+    if (!appendBoundedLine(buf, " " + oldLines[i]!)) return buf.parts.join("\n");
+  }
+  for (let i = prefix; i < prefix + midOldLen; i++) {
+    if (!appendBoundedLine(buf, "-" + oldLines[i]!)) return buf.parts.join("\n");
+    if (i === oldLen - 1 && !oldTrailingNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return buf.parts.join("\n");
+  }
+  for (let j = prefix; j < prefix + midNewLen; j++) {
+    if (!appendBoundedLine(buf, "+" + newLines[j]!)) return buf.parts.join("\n");
+    if (j === newLen - 1 && !newTrailingNl && !appendBoundedLine(buf, "\\ No newline at end of file")) return buf.parts.join("\n");
+  }
+  const oldTrailStart = oldLen - suffix;
+  const newTrailStart = newLen - suffix;
+  for (let k = 0; k < trailCount; k++) {
+    const oi = oldTrailStart + k, ni = newTrailStart + k;
+    if (!appendBoundedLine(buf, " " + oldLines[oi]!)) return buf.parts.join("\n");
+    if (((oi === oldLen - 1 && !oldTrailingNl) || (ni === newLen - 1 && !newTrailingNl)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
+      return buf.parts.join("\n");
+    }
+  }
+  return buf.parts.join("\n");
+}
+
+/** Build a compact, bounded unified patch from complete before/after file texts (e.g. ACP diff receipts). */
+export function unifiedPatchFromTexts(oldText: string | null | undefined, newText: string, maxChars = RECORDED_DIFF_MAX_CHARS): string | undefined {
   if (oldText == null) {
     if (newText.includes("\0")) return "Binary files differ";
-    return wholeFilePatch(newText, "add");
+    return wholeFilePatch(newText, "add", maxChars);
   }
   if (oldText === newText) return undefined;
   if (oldText.includes("\0") || newText.includes("\0")) return "Binary files differ";
-  if (newText === "") return wholeFilePatch(oldText, "delete");
-  if (oldText === "") return wholeFilePatch(newText, "add");
+  if (newText === "") return wholeFilePatch(oldText, "delete", maxChars);
+  if (oldText === "") return wholeFilePatch(newText, "add", maxChars);
+
+  // Guard multi-megabyte inputs without splitting the entire file into line arrays.
+  if (oldText.length + newText.length > MAX_DIFF_INPUT_CHARS) {
+    const oldMeta = countPatchLines(oldText);
+    const newMeta = countPatchLines(newText);
+    const header = `@@ -${oldMeta.count ? 1 : 0},${oldMeta.count} +${newMeta.count ? 1 : 0},${newMeta.count} @@`;
+    const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
+    if (!appendBoundedLine(buf, header)) return "";
+    if (streamRawTextLines(oldText, "-", buf)) streamRawTextLines(newText, "+", buf);
+    return buf.parts.join("\n");
+  }
+
   const oldSplit = splitPatchLines(oldText), newSplit = splitPatchLines(newText);
   const oldLines = oldSplit.lines, newLines = newSplit.lines;
   const oldLen = oldLines.length, newLen = newLines.length;
@@ -47,115 +161,120 @@ export function unifiedPatchFromTexts(oldText: string | null | undefined, newTex
   const midNewLen = newLen - prefix - suffix;
   if (midOldLen === 0 && midNewLen === 0) return undefined;
 
-  const midOps: PatchOp[] = [];
-  const eqMid = (i: number, j: number) => lineEq(prefix + i, prefix + j);
-  if (midOldLen === 0) {
-    for (let j = 0; j < midNewLen; j++) midOps.push({ kind: "add", newIdx: prefix + j, text: newLines[prefix + j]! });
-  } else if (midNewLen === 0) {
-    for (let i = 0; i < midOldLen; i++) midOps.push({ kind: "delete", oldIdx: prefix + i, text: oldLines[prefix + i]! });
-  } else {
-    const maxD = Math.min(midOldLen + midNewLen, MYERS_MAX_D);
-    const v = new Int32Array(2 * maxD + 1);
-    const trace: Int32Array[] = [];
-    let solved = false;
-    for (let d = 0; d <= maxD; d++) {
-      for (let k = -d; k <= d; k += 2) {
-        let x: number;
-        if (d === 0) x = 0;
-        else if (k === -d || (k !== d && v[maxD + k - 1]! < v[maxD + k + 1]!)) x = v[maxD + k + 1]!;
-        else x = v[maxD + k - 1]! + 1;
-        let y = x - k;
-        while (x < midOldLen && y < midNewLen && eqMid(x, y)) { x++; y++; }
-        v[maxD + k] = x;
-        if (x >= midOldLen && y >= midNewLen) {
-          trace.push(v.slice(maxD - d, maxD + d + 1));
-          solved = true;
-          break;
-        }
-      }
-      if (solved) break;
-      trace.push(v.slice(maxD - d, maxD + d + 1));
-    }
-    if (solved) {
-      let x = midOldLen, y = midNewLen;
-      for (let d = trace.length - 1; d >= 1; d--) {
-        const prev = trace[d - 1]!;
-        const k = x - y;
-        const prevK = (k === -d || (k !== d && prev[k - 1 + (d - 1)]! < prev[k + 1 + (d - 1)]!)) ? k + 1 : k - 1;
-        const prevX = prev[prevK + (d - 1)]!;
-        const prevY = prevX - prevK;
-        while (x > prevX && y > prevY) {
-          midOps.push({ kind: "context", oldIdx: prefix + x - 1, newIdx: prefix + y - 1, text: oldLines[prefix + x - 1]! });
-          x--; y--;
-        }
-        if (x === prevX) {
-          midOps.push({ kind: "add", newIdx: prefix + y - 1, text: newLines[prefix + y - 1]! });
-          y--;
-        } else {
-          midOps.push({ kind: "delete", oldIdx: prefix + x - 1, text: oldLines[prefix + x - 1]! });
-          x--;
-        }
-      }
-      while (x > 0 && y > 0) {
-        midOps.push({ kind: "context", oldIdx: prefix + x - 1, newIdx: prefix + y - 1, text: oldLines[prefix + x - 1]! });
-        x--; y--;
-      }
-      midOps.reverse();
-    } else {
-      for (let i = 0; i < midOldLen; i++) midOps.push({ kind: "delete", oldIdx: prefix + i, text: oldLines[prefix + i]! });
-      for (let j = 0; j < midNewLen; j++) midOps.push({ kind: "add", newIdx: prefix + j, text: newLines[prefix + j]! });
-    }
+  if (midOldLen === 0 || midNewLen === 0) {
+    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars);
   }
 
-  // Group non-context runs with up to UNIFIED_CONTEXT lines on each side.
-  const allOps: PatchOp[] = [];
-  for (let i = 0; i < prefix; i++) allOps.push({ kind: "context", oldIdx: i, newIdx: i, text: oldLines[i]! });
-  allOps.push(...midOps);
-  for (let i = 0; i < suffix; i++) allOps.push({ kind: "context", oldIdx: oldLen - suffix + i, newIdx: newLen - suffix + i, text: oldLines[oldLen - suffix + i]! });
+  const eqMid = (i: number, j: number) => lineEq(prefix + i, prefix + j);
+  const maxD = Math.min(midOldLen + midNewLen, MYERS_MAX_D);
+  const v = new Int32Array(2 * maxD + 1);
+  const trace: Int32Array[] = [];
+  let solved = false;
+  for (let d = 0; d <= maxD; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (d === 0) x = 0;
+      else if (k === -d || (k !== d && v[maxD + k - 1]! < v[maxD + k + 1]!)) x = v[maxD + k + 1]!;
+      else x = v[maxD + k - 1]! + 1;
+      let y = x - k;
+      while (x < midOldLen && y < midNewLen && eqMid(x, y)) { x++; y++; }
+      v[maxD + k] = x;
+      if (x >= midOldLen && y >= midNewLen) {
+        trace.push(v.slice(maxD - d, maxD + d + 1));
+        solved = true;
+        break;
+      }
+    }
+    if (solved) break;
+    trace.push(v.slice(maxD - d, maxD + d + 1));
+  }
 
-  const hunks: string[] = [];
-  let idx = 0;
-  while (idx < allOps.length) {
-    while (idx < allOps.length && allOps[idx]!.kind === "context") idx++;
-    if (idx >= allOps.length) break;
-    const start = Math.max(0, idx - UNIFIED_CONTEXT);
-    let end = idx;
-    while (end < allOps.length) {
-      if (allOps[end]!.kind !== "context") { end++; continue; }
-      let nextChange = end;
-      while (nextChange < allOps.length && allOps[nextChange]!.kind === "context") nextChange++;
-      if (nextChange < allOps.length && nextChange - end <= UNIFIED_CONTEXT * 2) { end = nextChange; continue; }
-      end = Math.min(allOps.length, end + UNIFIED_CONTEXT);
+  if (!solved) {
+    return emitFallbackSingleHunk(oldLines, oldSplit.trailingNewline, newLines, newSplit.trailingNewline, prefix, suffix, maxChars);
+  }
+
+  // O(d) backtracking: skip diagonal snakes in O(1) and record only the <= MYERS_MAX_D edit steps.
+  const edits: DiffEdit[] = [];
+  let x = midOldLen, y = midNewLen;
+  for (let d = trace.length - 1; d >= 1; d--) {
+    const prev = trace[d - 1]!;
+    const k = x - y;
+    const prevK = (k === -d || (k !== d && prev[k - 1 + (d - 1)]! < prev[k + 1 + (d - 1)]!)) ? k + 1 : k - 1;
+    const prevX = prev[prevK + (d - 1)]!;
+    const prevY = prevX - prevK;
+    edits.push({ kind: prevK === k + 1 ? "add" : "delete", oldIdx: prefix + prevX, newIdx: prefix + prevY });
+    x = prevX;
+    y = prevY;
+  }
+  edits.reverse();
+  if (!edits.length) return undefined;
+
+  const editOldEnd = (e: DiffEdit) => e.kind === "delete" ? e.oldIdx + 1 : e.oldIdx;
+  const editNewEnd = (e: DiffEdit) => e.kind === "add" ? e.newIdx + 1 : e.newIdx;
+
+  // Stream hunks directly from oldLines/newLines within the maxChars budget.
+  const buf: BoundedPatchBuffer = { parts: [], chars: 0, maxChars, truncated: false };
+  let eIdx = 0;
+  while (eIdx < edits.length) {
+    let eEnd = eIdx;
+    while (eEnd + 1 < edits.length && edits[eEnd + 1]!.oldIdx - editOldEnd(edits[eEnd]!) <= UNIFIED_CONTEXT * 2) {
+      eEnd++;
+    }
+    const first = edits[eIdx]!, last = edits[eEnd]!;
+    const ctxBefore = Math.min(UNIFIED_CONTEXT, first.oldIdx, first.newIdx);
+    const hunkOldStartIdx = first.oldIdx - ctxBefore;
+    const hunkNewStartIdx = first.newIdx - ctxBefore;
+    const ctxAfter = Math.min(UNIFIED_CONTEXT, oldLen - editOldEnd(last), newLen - editNewEnd(last));
+    const hunkOldEndIdx = editOldEnd(last) + ctxAfter;
+    const hunkNewEndIdx = editNewEnd(last) + ctxAfter;
+    const oldCount = hunkOldEndIdx - hunkOldStartIdx;
+    const newCount = hunkNewEndIdx - hunkNewStartIdx;
+    const oldStart = oldCount > 0 ? hunkOldStartIdx + 1 : hunkOldStartIdx;
+    const newStart = newCount > 0 ? hunkNewStartIdx + 1 : hunkNewStartIdx;
+    const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+
+    if (!appendBoundedLine(buf, header)) {
+      // Truncated at a hunk boundary: drop the final line of the previous complete hunk so
+      // parseRecordedPatch still sees an incomplete hunk and marks the patch partial.
+      if (buf.parts.length > 1) buf.parts.pop();
+      else if (buf.parts.length === 0) return "";
       break;
     }
-    const slice = allOps.slice(start, end);
-    let oldCount = 0, newCount = 0, firstOld: number | undefined, firstNew: number | undefined;
-    for (const op of slice) {
-      if (op.kind !== "add") { oldCount++; if (firstOld === undefined) firstOld = op.oldIdx; }
-      if (op.kind !== "delete") { newCount++; if (firstNew === undefined) firstNew = op.newIdx; }
-    }
-    // For pure-insert or pure-delete hunks with 0 context, anchor at the preceding 1-based line (0 at BOF).
-    let oldAnchor = 0, newAnchor = 0;
-    if (firstOld === undefined || firstNew === undefined) {
-      for (let p = 0; p < start; p++) {
-        if (allOps[p]!.kind !== "add") oldAnchor++;
-        if (allOps[p]!.kind !== "delete") newAnchor++;
+
+    let o = hunkOldStartIdx, n = hunkNewStartIdx;
+    let stopped = false;
+    for (let i = eIdx; i <= eEnd; i++) {
+      const e = edits[i]!;
+      while (o < e.oldIdx) {
+        if (!appendBoundedLine(buf, " " + oldLines[o]!)) { stopped = true; break; }
+        if (((o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
+          stopped = true; break;
+        }
+        o++; n++;
+      }
+      if (stopped) break;
+      if (e.kind === "delete") {
+        if (!appendBoundedLine(buf, "-" + oldLines[o]!)) { stopped = true; break; }
+        if (o === oldLen - 1 && !oldSplit.trailingNewline && !appendBoundedLine(buf, "\\ No newline at end of file")) { stopped = true; break; }
+        o++;
+      } else {
+        if (!appendBoundedLine(buf, "+" + newLines[n]!)) { stopped = true; break; }
+        if (n === newLen - 1 && !newSplit.trailingNewline && !appendBoundedLine(buf, "\\ No newline at end of file")) { stopped = true; break; }
+        n++;
       }
     }
-    const oldStart = oldCount > 0 ? firstOld! + 1 : oldAnchor;
-    const newStart = newCount > 0 ? firstNew! + 1 : newAnchor;
-    const out = [`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`];
-    for (const op of slice) {
-      const marker = op.kind === "add" ? "+" : op.kind === "delete" ? "-" : " ";
-      out.push(marker + op.text);
-      if (op.kind === "delete" && op.oldIdx === oldLen - 1 && !oldSplit.trailingNewline) out.push("\\ No newline at end of file");
-      else if (op.kind === "add" && op.newIdx === newLen - 1 && !newSplit.trailingNewline) out.push("\\ No newline at end of file");
-      else if (op.kind === "context" && ((op.oldIdx === oldLen - 1 && !oldSplit.trailingNewline) || (op.newIdx === newLen - 1 && !newSplit.trailingNewline))) out.push("\\ No newline at end of file");
+    if (stopped) break;
+    while (o < hunkOldEndIdx) {
+      if (!appendBoundedLine(buf, " " + oldLines[o]!)) { stopped = true; break; }
+      if (((o === oldLen - 1 && !oldSplit.trailingNewline) || (n === newLen - 1 && !newSplit.trailingNewline)) && !appendBoundedLine(buf, "\\ No newline at end of file")) {
+        stopped = true; break;
+      }
+      o++; n++;
     }
-    hunks.push(out.join("\n"));
-    idx = end;
+    if (stopped) break;
+    eIdx = eEnd + 1;
   }
-  return hunks.length ? hunks.join("\n") : undefined;
+  return buf.parts.length ? buf.parts.join("\n") : undefined;
 }
 export type RecordedPatch = { format: "unified" | "signed" | "raw" | "empty" | "binary"; hunks: WorkspaceDiffHunk[]; additions: number | null; deletions: number | null; partial: boolean; rows: number; bytes: number };
 /** Engine evidence only. Never opens a path, executes Git, or invents coordinates. */
@@ -224,9 +343,13 @@ export function recordedEdits(entries: RunEntry[]): { edits: RecordedEdit[]; una
       if (!change.path || change.path.length >= 2048 || /[\x00-\x1f\x7f]/.test(change.path)) { unavailable++; partial = true; return; }
       const protectedPath = isCredentialStylePath(change.path);
       const stats = protectedPath ? { format: "empty" as const, hunks: [], additions: null, deletions: null, partial: false, rows: 0, bytes: 0 } : recordedPatchStats(change);
+      const emptyEvidence = !protectedPath && stats.format === "empty";
+      const editPartial = stats.partial || !!entry.truncated || emptyEvidence;
+      if (emptyEvidence) unavailable++;
+      if (editPartial) partial = true;
       // Capture-budget exhaustion can retain proposal content with a final
       // status. No step in a truncated entry is a trusted annotation anchor.
-      edits.push({ entry, index, ...change, partial: stats.partial || !!entry.truncated, stats });
+      edits.push({ entry, index, ...change, partial: editPartial, stats });
     });
   }
   return { edits, unavailable, childEdits, partial };

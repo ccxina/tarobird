@@ -154,3 +154,43 @@ it("records Antigravity-style unified diffs identically in a non-Git directory a
   expect(listRo.state).toBe("not_recorded");
   expect(listRo.items).toEqual([]);
 });
+
+it("records a dense 90,000-line rewrite as a bounded partial change through a real Hub and Gateway", async () => {
+  const worktreeDir = path.join(root, "git-worktree-dense");
+  await mkdir(worktreeDir, { recursive: true });
+  const tablePath = path.join(worktreeDir, "dense-table.txt");
+  const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
+  const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
+
+  gateway = await attachGateway({ stateDir, botId: "alpha", secret, engine: "antigravity", url: hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: {
+    handleAuthorizedMessage: async input => {
+      await writeFile(tablePath, denseNew);
+      await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_dense_1", toolInput: { Path: tablePath } });
+      await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_dense_1", changes: [{ path: tablePath, diff: unifiedPatchFromTexts(denseOld, denseNew)! }] });
+      return { text: "Rewrote dense-table.txt." };
+    },
+  } });
+
+  const chat = await hub.store.createConversation("owner", ["alpha"], "Dense Rewrite", "dense_conv");
+  await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "m_dense", text: "rewrite", attachments: [] });
+  const deadline = Date.now() + 10_000;
+  let done: { messageId: string; card: Extract<(Awaited<ReturnType<typeof hub.store.snapshot>>)["messages"][number]["blocks"][number], { type: "card" }> } | undefined;
+  while (Date.now() < deadline && !done) {
+    const snap = await hub.store.snapshot("owner", chat.id);
+    for (const message of snap.messages) {
+      if (message.authorType !== "bot") continue;
+      const card = message.blocks.find(b => b.type === "card" && !!nativeRun(b) && !isRunActive(nativeRun(b)!.phase));
+      if (card?.type === "card") done = { messageId: message.id, card };
+    }
+    if (!done) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  expect(done).toBeDefined();
+  const run = nativeRun(done!.card)!;
+  const summary = runChangesSummarySchema.parse(done!.card.extra?.runChanges);
+  expect(summary).toMatchObject({ runId: run.id, revision: run.revision, files: 1, edits: 1, partial: true });
+  const list = runChangesSchema.parse(await hub.runChanges.read("owner", done!.messageId, { conversationId: chat.id, botId: "alpha", runId: run.id }, new AbortController().signal, async () => {}));
+  expect(list.state).toBe("recorded");
+  expect(list.partial).toBe(true);
+  expect(list.items).toHaveLength(1);
+  expect(list.items[0]).toMatchObject({ path: tablePath, partial: true });
+});

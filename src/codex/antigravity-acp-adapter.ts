@@ -72,7 +72,7 @@ import { extractAntigravityTaskPlan, parseAcpPlanSummary, type AntigravityTodoIt
 import { renderPrivateTurnInstructions } from "./turn-instructions.js";
 import { isChineseLocale } from "../runtime/locale.js";
 import { discoverAntigravityModels } from "./antigravity-models.js";
-import { unifiedPatchFromTexts } from "../core/recorded-diff.js";
+import { RECORDED_DIFF_MAX_CHARS, unifiedPatchFromTexts } from "../core/recorded-diff.js";
 
 type SpawnOptions = {
   stdio: ["pipe", "pipe", "pipe"];
@@ -2079,12 +2079,29 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       const capturedDiffs = tool.diffs;
       tool.diffs = undefined;
       tool.lastDiffNewText = undefined;
-      const changes = tool.status === "completed" && capturedDiffs?.length
-        ? capturedDiffs.flatMap((entry) => {
-            const diff = unifiedPatchFromTexts(entry.oldText, entry.newText);
-            return diff === undefined ? [] : [{ path: entry.path, diff }];
-          })
-        : undefined;
+      let changes: Array<{ path: string; diff: string }> | undefined;
+      if (tool.status === "completed" && capturedDiffs?.length) {
+        let diffBudget = RECORDED_DIFF_MAX_CHARS;
+        const built: Array<{ path: string; diff: string }> = [];
+        for (const entry of capturedDiffs) {
+          if (diffBudget <= 0) {
+            built.push({ path: entry.path, diff: "" });
+            continue;
+          }
+          try {
+            const diff = unifiedPatchFromTexts(entry.oldText, entry.newText, diffBudget);
+            if (diff !== undefined) {
+              built.push({ path: entry.path, diff });
+              diffBudget = Math.max(0, diffBudget - diff.length);
+            }
+          } catch {
+            // Never drop tool completion if diff generation fails; record the path with empty diff so
+            // recordedEdits flags unavailable/partial evidence honestly.
+            built.push({ path: entry.path, diff: "" });
+          }
+        }
+        if (built.length > 0) changes = built;
+      }
       const output = toolText(update);
       const exitCode = asRecord(update.rawOutput)?.exit_code;
       this.emit(owner, {

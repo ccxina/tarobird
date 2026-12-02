@@ -12,6 +12,7 @@ import {
   type SpawnAgyAcp,
 } from "../src/codex/antigravity-acp-adapter.js";
 import { createRunRecord, recordRunEvent, summarizeRun } from "../src/core/run-record.js";
+import * as recordedDiff from "../src/core/recorded-diff.js";
 
 type JsonRpcMessage = {
   jsonrpc: "2.0";
@@ -1745,5 +1746,64 @@ describe("AntigravityAcpAdapter ACP diff receipts", () => {
 
     const results = events.filter((e): e is Extract<EngineStreamEvent, { type: "tool_result" }> => e.type === "tool_result");
     expect(results.every((r) => !r.changes?.length)).toBe(true);
+  });
+
+  it("completes dense 90,000-line rewrites with bounded partial patches and still emits tool_result if diff generation throws", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }));
+    const record = createRunRecord();
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "rewrite table",
+      files: [],
+      onEngineEvent: (event) => { recordRunEvent(record, event); },
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    const tablePath = "/tmp/wt-379/table.txt";
+    const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
+    const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_dense", name: "edit_file", kind: "edit", title: `Edit ${tablePath}`, status: "in_progress", rawInput: { Path: tablePath } });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_dense",
+      status: "completed",
+      content: [{ type: "diff", path: tablePath, oldText: denseOld, newText: denseNew }],
+      rawOutput: { output: "Rewritten." },
+    });
+    await waitFor(() => record.entries.some((e) => e.callId === "call_dense" && e.status === "done"));
+
+    // If diff construction ever throws unexpectedly, tool_result is still emitted and marks unavailable/partial evidence.
+    const spy = vi.spyOn(recordedDiff, "unifiedPatchFromTexts").mockImplementationOnce(() => {
+      throw new RangeError("synthetic diff failure");
+    });
+    const fallbackPath = "/tmp/wt-379/fallback.ts";
+    try {
+      server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_throw", name: "edit_file", kind: "edit", title: `Edit ${fallbackPath}`, status: "in_progress", rawInput: { Path: fallbackPath } });
+      server.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_throw",
+        status: "completed",
+        content: [{ type: "diff", path: fallbackPath, oldText: "x\n", newText: "y\n" }],
+        rawOutput: { output: "Edited." },
+      });
+      server.text("Done.");
+      server.respondPrompt();
+      await settleWithin(reply);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const toolEntries = record.entries.filter((e) => e.kind === "tool");
+    expect(toolEntries).toHaveLength(2);
+    expect(toolEntries.every((e) => e.status === "done")).toBe(true);
+    expect(toolEntries[0]!.changes![0]!.diff.startsWith("@@ -1,90000 +1,90000 @@\n")).toBe(true);
+    expect(toolEntries[0]!.changes![0]!.diff.length).toBeLessThanOrEqual(recordedDiff.RECORDED_DIFF_MAX_CHARS);
+    expect(recordedDiff.parseRecordedPatch(toolEntries[0]!.changes![0]!.diff, 200)).toMatchObject({ format: "unified", partial: true });
+    expect(toolEntries[1]!.changes).toEqual([{ path: fallbackPath, diff: "" }]);
+
+    const summary = recordedDiff.summarizeRecordedChanges(record.entries);
+    expect(summary).toMatchObject({ files: 2, edits: 2, additions: null, deletions: null, unavailable: 1, partial: true });
   });
 });

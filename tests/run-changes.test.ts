@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { parseRecordedPatch, recordedEdits, summarizeRecordedChanges, unifiedPatchFromTexts, wholeFilePatch } from "../src/core/recorded-diff.js";
+import { parseRecordedPatch, RECORDED_DIFF_MAX_CHARS, recordedEdits, summarizeRecordedChanges, unifiedPatchFromTexts, wholeFilePatch } from "../src/core/recorded-diff.js";
 import { HubRunChanges } from "../src/hub/run-changes.js";
 import { HubStore } from "../src/hub/store.js";
 import { RunJournal } from "../src/hub/run-journal.js";
@@ -90,6 +90,56 @@ describe("recorded patch evidence", () => {
     const bigNew = Array.from({ length: 700 }, (_, i) => `new_${i}`).join("\n") + "\n";
     const bigParsed = parseRecordedPatch(unifiedPatchFromTexts(bigOld, bigNew)!, 2000);
     expect(bigParsed).toMatchObject({ format: "unified", additions: 700, deletions: 700, partial: false });
+
+    // Dense 90,000-line (~180 KB+) rewrite never throws RangeError, stays within RECORDED_DIFF_MAX_CHARS,
+    // and parses as explicitly partial with no invented annotation anchors.
+    const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
+    const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
+    const densePatch = unifiedPatchFromTexts(denseOld, denseNew)!;
+    expect(densePatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
+    expect(densePatch.startsWith("@@ -1,90000 +1,90000 @@\n")).toBe(true);
+    const denseParsed = parseRecordedPatch(densePatch, 200);
+    expect(denseParsed).toMatchObject({ format: "unified", partial: true });
+    expect(denseParsed.hunks.flatMap(h => h.lines).every(l => l.oldLine === null && l.newLine === null)).toBe(true);
+
+    // Sparse edits at opposite ends of a 90,000-line file stay compact and complete via O(d) backtracking.
+    const sparseBase = Array.from({ length: 90_000 }, (_, i) => `row_${i + 1}`);
+    const sparseOld = sparseBase.join("\n") + "\n";
+    sparseBase[0] = "row_1_changed";
+    sparseBase[89_999] = "row_90000_changed";
+    const sparsePatch = unifiedPatchFromTexts(sparseOld, sparseBase.join("\n") + "\n")!;
+    expect(sparsePatch.length).toBeLessThan(600);
+    const sparseParsed = parseRecordedPatch(sparsePatch);
+    expect(sparseParsed).toMatchObject({ format: "unified", additions: 2, deletions: 2, partial: false });
+    expect(sparseParsed.hunks).toHaveLength(2);
+    expect(sparseParsed.hunks[0]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 1 });
+    expect(sparseParsed.hunks[1]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 90_000 });
+
+    // Bounded whole-file creation and hunk-boundary truncation always surface partial=true.
+    const boundedNew = unifiedPatchFromTexts(undefined, denseNew)!;
+    expect(boundedNew.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
+    expect(parseRecordedPatch(boundedNew, 200)).toMatchObject({ format: "unified", partial: true });
+
+    const twoHunkOld = Array.from({ length: 30 }, (_, i) => `line_${i + 1}_payload`).join("\n") + "\n";
+    const twoHunkArr = Array.from({ length: 30 }, (_, i) => `line_${i + 1}_payload`);
+    twoHunkArr[0] = "line_1_changed";
+    twoHunkArr[25] = "line_26_changed";
+    const hunk1Only = unifiedPatchFromTexts(twoHunkOld, twoHunkArr.join("\n") + "\n", 130)!;
+    expect(hunk1Only.length).toBeLessThanOrEqual(130);
+    expect(parseRecordedPatch(hunk1Only)).toMatchObject({ format: "unified", partial: true });
+
+    // Tiny budget that cannot fit even a hunk header returns "" so recordedEdits flags unavailable/partial.
+    expect(unifiedPatchFromTexts("a\n", "b\n", 5)).toBe("");
+    expect(summarizeRecordedChanges([edit(1, { changes: [{ path: "/wt/huge.txt", diff: "" }] })])).toMatchObject({
+      files: 1, edits: 1, additions: null, deletions: null, unavailable: 1, partial: true,
+    });
+
+    // Multi-megabyte (>4 MiB) rewrite bypasses full line splitting and still yields a bounded partial patch.
+    const hugeOld = ("0123456789abcdef\n").repeat(140_000);
+    const hugeNew = ("fedcba9876543210\n").repeat(140_000);
+    const hugePatch = unifiedPatchFromTexts(hugeOld, hugeNew)!;
+    expect(hugePatch.length).toBeLessThanOrEqual(RECORDED_DIFF_MAX_CHARS);
+    expect(parseRecordedPatch(hugePatch, 200)).toMatchObject({ format: "unified", partial: true });
   });
   it("flags Antigravity edit tools lacking recorded changes as unavailable", () => {
     const missing = summarizeRecordedChanges([
