@@ -1650,7 +1650,8 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     const steerMsg = snap.find((m) => blocksText(m.blocks).includes("同毫秒引导"))!;
     const contMsg = snap.find((m) => blocksText(m.blocks).includes("引导续答正文"))!;
     const queuedMsg = snap.find((m) => blocksText(m.blocks).includes("普通排队消息"))!;
-    expect(contMsg.createdAt).toBeGreaterThan(steerMsg.createdAt);
+    expect(compareMessages(steerMsg, contMsg)).toBeLessThan(0);
+    expect(compareMessages(contMsg, queuedMsg)).toBeLessThan(0);
     expect(queuedMsg.createdAt).toBeGreaterThan(contMsg.createdAt);
     expect(appSorted.indexOf(steerMsg)).toBeLessThan(appSorted.indexOf(contMsg));
     expect(appSorted.indexOf(contMsg)).toBeLessThan(appSorted.indexOf(queuedMsg));
@@ -1864,7 +1865,8 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     for (let i = 1; i < snap.length; i++) {
-      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+      expect(snap[i]!.createdAt).toBeGreaterThanOrEqual(snap[i - 1]!.createdAt);
+      expect(compareMessages(snap[i - 1]!, snap[i]!)).toBeLessThan(0);
     }
     const texts = snap.map((m) => blocksText(m.blocks));
     expect(texts[0]).toContain("总任务");
@@ -1964,7 +1966,8 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     for (let i = 1; i < snap.length; i++) {
-      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+      expect(snap[i]!.createdAt).toBeGreaterThanOrEqual(snap[i - 1]!.createdAt);
+      expect(compareMessages(snap[i - 1]!, snap[i]!)).toBeLessThan(0);
     }
     const texts = snap.map((m) => blocksText(m.blocks));
     expect(texts[0]).toContain("原始任务");
@@ -2082,7 +2085,8 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
     for (let i = 1; i < snap.length; i++) {
-      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+      expect(snap[i]!.createdAt).toBeGreaterThanOrEqual(snap[i - 1]!.createdAt);
+      expect(compareMessages(snap[i - 1]!, snap[i]!)).toBeLessThan(0);
     }
     const texts = snap.map((m) => blocksText(m.blocks));
     expect(texts[0]).toContain("原始任务");
@@ -2100,5 +2104,143 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     const segCards = [snap[1]!, snap[4]!, snap[5]!].map((m) => m.blocks.find((b) => b.type === "card")!);
     const segMeta = segCards.map((b) => (b.type === "card" ? b.extra?.nativeRunSegment : undefined));
     expect(segMeta).toEqual([{ index: 0 }, { index: 1 }, { index: 2 }]);
+  });
+
+  it("keeps a delayed post-answer continuation before a subsequent steer arriving 1 ms after an already-published predecessor segment (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Tight 1ms boundary after landed predecessor", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    const outcomes: Array<{ text: string; resolve: (o: { status: "applied"; via: "fold" }) => void }> = [];
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          outcomes.push({ text: steerInput.text, resolve: steerInput.onOutcome as (o: { status: "applied"; via: "fold" }) => void });
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前段输出", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "tight_1ms_async_1",
+            toolInput: { questions: [{ title: "呈现形式？", options: ["表格", "清单"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "引导二后正文", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_tight_1ms", text: "原始任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    // Pause ONLY segment 2 (the post-answer continuation) until AFTER Steer 2 is persisted on Hub.
+    const originalSend = gateway.send.bind(gateway);
+    let releaseSeg2!: () => void;
+    let seg2Paused = false;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (seg === 2 && !seg2Paused) {
+        seg2Paused = true;
+        await new Promise<void>((resolve) => { releaseSeg2 = resolve; });
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    let clockNow = Date.now() + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockNow);
+    try {
+      // 1. Phone submits async question card first via Hub, while engine holds answer adoption pending.
+      const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+      await submitViaHub(askCard, submitBtn, "tight_1ms_action_1", { q0: "0" });
+      await until(() => outcomes.length === 1);
+
+      // 2. Desktop sends Steer 1; engine adopts Steer 1 FIRST and publishes middle segment (index 1) to Hub.
+      const status = await steerStatus(headers, chat.id);
+      const s1Res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+        method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "tight_1ms_s1", targetId: status.targetId, text: "第一条引导" }),
+      });
+      expect(s1Res.status).toBe(200);
+      await until(() => outcomes.length === 2);
+      outcomes.find((o) => o.text === "第一条引导")!.resolve({ status: "applied", via: "fold" });
+      await emitEvent?.({ type: "assistant_text", text: "引导一后中段", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("引导一后中段")));
+      const seg1Msg = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => m.authorType === "bot" && blocksText(m.blocks).includes("引导一后中段"))!;
+
+      // 3. Engine now adopts the earlier-submitted answer (segment 2 paused), generating post-answer text.
+      outcomes.find((o) => o.text.includes("request_user_input_async"))!.resolve({ status: "applied", via: "fold" });
+      await until(() => seg2Paused);
+      await emitEvent?.({ type: "assistant_text", text: "答后但引导二前正文", delta: true });
+
+      // 4. Advance wall clock by literally 1 ms past the landed predecessor segment, then send and adopt Steer 2.
+      clockNow = seg1Msg.createdAt + 1;
+      const s2Res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+        method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "tight_1ms_s2", targetId: status.targetId, text: "第二条引导" }),
+      });
+      expect(s2Res.status).toBe(200);
+      await until(() => outcomes.length === 3);
+      outcomes.find((o) => o.text === "第二条引导")!.resolve({ status: "applied", via: "fold" });
+      await emitEvent?.({ type: "assistant_text", text: "引导二后正文", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => blocksText(m.blocks).includes("第二条引导")));
+
+      // 5. Release segment 2 card creation and finish the turn.
+      releaseSeg2();
+      finishTurn();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(8);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThanOrEqual(snap[i - 1]!.createdAt);
+      expect(compareMessages(snap[i - 1]!, snap[i]!)).toBeLessThan(0);
+    }
+    // Proves exact ordering even when the landed predecessor segment and Steer 2
+    // are literally 1 ms apart (zero free integer milliseconds between them),
+    // including cursor pagination across the shared-millisecond boundary.
+    expect(snap[6]!.createdAt - snap[4]!.createdAt).toBe(1);
+    const pagedBeforeSeg2 = (await hub.store.listMessages("owner", chat.id, snap[5]!.id)).messages.reverse();
+    expect(pagedBeforeSeg2.map((m) => m.id)).toEqual(snap.slice(0, 5).map((m) => m.id));
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("原始任务");
+    expect(texts[1]).toContain("前段输出");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("第一条引导");
+    expect(texts[4]).toContain("引导一后中段");
+    expect(texts[5]).toContain("答后但引导二前正文");
+    expect(texts[6]).toContain("第二条引导");
+    expect(texts[7]).toContain("引导二后正文");
+    expect(snap[4]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[7]!.replyTo).toBe(snap[0]!.id);
+    const segMeta = [snap[1]!, snap[4]!, snap[5]!, snap[7]!].map((m) => {
+      const card = m.blocks.find((b) => b.type === "card")!;
+      return card.type === "card" ? card.extra?.nativeRunSegment : undefined;
+    });
+    expect(segMeta).toEqual([{ index: 0 }, { index: 1 }, { index: 2 }, { index: 3 }]);
   });
 });

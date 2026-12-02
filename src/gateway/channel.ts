@@ -503,7 +503,19 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {
-    const input = inputSchema.parse(raw); const blocks: Block[] = []; const id = newId("msg");
+    const input = inputSchema.parse(raw); const blocks: Block[] = [];
+    const segmentIndex = (() => {
+      if (!input.card || typeof input.card !== "object" || Array.isArray(input.card)) return undefined;
+      const seg = (input.card as { appRunSegment?: { index?: unknown } }).appRunSegment;
+      return typeof seg?.index === "number" && Number.isInteger(seg.index) && seg.index > 0 ? seg.index : undefined;
+    })();
+    // Continuation cards use monotonically ordered `msg_z<index>_<hex>` IDs
+    // (lexicographically greater than standard `msg_<hex>` IDs and ordered by
+    // segment index) so Hub `(created_at, id)` and App `compareMessages` agree
+    // even when adjacent messages share the exact same millisecond.
+    const id = segmentIndex !== undefined
+      ? newId(`msg_z${String(segmentIndex).padStart(6, "0")}`)
+      : newId("msg");
     let widgetFallback: Block | undefined;
     if (input.widget !== undefined) {
       const widget = validateWidget(input.widget);
