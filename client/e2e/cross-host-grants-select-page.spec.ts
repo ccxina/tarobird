@@ -130,6 +130,8 @@ test("Select all on this page handles partial selection, discard, search with ou
     await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "remote", targetBot: "deleted_target" }, guard);
     await f.hub.store.db.run("UPDATE bots SET deleted_at=? WHERE id='deleted_target'", [Date.now() - 1000]);
     await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "stale_bot", targetBot: "beta" }, guard);
+    // Historical grant for a known internal worker belongs strictly to the revoke-only section.
+    await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "worker", targetBot: "alpha" }, guard);
 
     await f.pairAll();
     let writes = 0;
@@ -150,15 +152,16 @@ test("Select all on this page handles partial selection, discard, search with ou
     await expect(p.getByText("已选择 1 个", { exact: true })).toBeVisible();
     await expect(selectPage).not.toBeChecked();
     await expect(selectPage).toHaveJSProperty("indeterminate", true);
-    const indeterminateVisual = await selectPage.evaluate((node) => {
+    await expect.poll(() => selectPage.evaluate((node) => {
       const mark = getComputedStyle(node, "::before");
       return {
         transform: mark.transform,
         maskImage: mark.maskImage || mark.webkitMaskImage,
       };
+    })).toEqual({
+      transform: "none",
+      maskImage: expect.stringMatching(/M5(?:%20|\s)12h14/),
     });
-    expect(indeterminateVisual.transform).toBe("none");
-    expect(indeterminateVisual.maskImage).toMatch(/M5(?:%20|\s)12h14/);
     await expect(p.locator(".cross-grants-unavailable")).toContainText("已删接收方");
     await page.screenshot({ path: info.outputPath("cross-grants-select-page-partial.png"), animations: "disabled" });
 
@@ -251,13 +254,22 @@ test("Select all on this page handles partial selection, discard, search with ou
     await expect(disabledAlpha).not.toBeChecked();
     await expect(saveButton).toBeDisabled();
 
-    // Internal worker disables all rows and Select all on this page.
+    // Internal worker with a historical grant belongs exclusively to the revoke-only section:
+    // ordinary rows and Select all on this page stay disabled/unchecked, zero drafts are created,
+    // and the dedicated revoke button remains enabled.
+    await expect(p.locator(".cross-grants-unavailable")).toContainText("来源为内部执行者，仅可撤销");
     await p.getByText("说明与手动 Bot ID", { exact: true }).click();
     await p.getByRole("button", { name: "使用 Bot ID", exact: true }).click();
     await p.getByLabel("发送方 Bot ID", { exact: true }).fill("worker");
+    const workerAlphaRow = p.getByRole("checkbox", { name: "允许 来源电脑 · worker → 开发精灵", exact: true });
+    await expect(workerAlphaRow).toBeDisabled();
+    await expect(workerAlphaRow).not.toBeChecked();
     await expect(selectPage).toBeDisabled();
     await expect(selectPage).not.toBeChecked();
     await expect(selectPage).toHaveJSProperty("indeterminate", false);
+    await expect(p.getByText("已选择 0 个", { exact: true })).toBeVisible();
+    await expect(saveButton).toBeDisabled();
+    await expect(p.locator(".cross-grants-unavailable").getByRole("button", { name: "撤销 来源电脑 · worker → 授权接收主机 · 开发精灵", exact: true })).toBeEnabled();
     await p.getByRole("button", { name: "从列表选择 Bot", exact: true }).click();
     await p.getByLabel("发送方 Bot", { exact: true }).selectOption("remote");
 

@@ -138,7 +138,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   // Bot settings opens this page for one receiving Bot: list it first. It is
   // never a choice or an edit by itself.
   const ordered = targets.some(bot => bot.id === initialBotId) ? [...targets.filter(bot => bot.id === initialBotId), ...targets.filter(bot => bot.id !== initialBotId)] : targets;
-  const existing = (targetBot: string) => !!view && validSource && allowed(view, { sourceHost, sourceBot: source, targetBot });
+  const existing = (targetBot: string) => !!view && validSource && !revokeOnly({ sourceHost, sourceBot: source, targetBot }) && allowed(view, { sourceHost, sourceBot: source, targetBot });
   const checked = (targetBot: string) => edits[targetBot] ?? existing(targetBot);
   const visible = ordered.filter(bot => targetName(bot.id).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const pageRows = visible.slice(0, CROSS_HOST_GRANT_PAGE_LIMIT);
@@ -162,7 +162,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const canSave = !!view && dirty && !blocked && changes.length <= 256 && validSource && view.hosts.some(host => host.id === sourceHost)
     && changes.every(change => !change.allowed || canGrant && live(change.targetBot));
   const toggle = (targetBot: string, value: boolean) => {
-    if (!current.current || writing.current) return;
+    if (!current.current || writing.current || !rowSelectable(targetBot)) return;
     const next = { ...draft.current };
     if (value === existing(targetBot)) delete next[targetBot]; else next[targetBot] = value;
     draft.current = next; setEdits(next); setNotice("");
