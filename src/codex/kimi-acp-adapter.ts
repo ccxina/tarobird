@@ -6,6 +6,7 @@ import { KimiHistoryError, KimiHistoryReplay, kimiHistoryRejection } from "./kim
 import { isLogicalSessionId as isHostLogicalSessionId } from "../runtime/logical-session.js";
 import { withFileMutex } from "../state/file-mutex.js";
 import { raceAbort } from "../runtime/abort-race.js";
+import { BoundedJsonlDecoder } from "../runtime/bounded-jsonl-decoder.js";
 import { hostT } from "../locales/index.js";
 import { spawnEngine } from "../runtime/engine-process.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -1909,9 +1910,7 @@ function createBoundedAcpStream(
   stdin: KimiWritable,
   onActivity: () => void,
 ): Stream {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let buffer = "";
+  const decoder = new BoundedJsonlDecoder(MAX_ACP_LINE_BYTES, () => new Error("Kimi ACP structured output exceeded maximum buffer size"));
   let settled = false;
 
   const readable = new ReadableStream<unknown>({
@@ -1927,10 +1926,6 @@ function createBoundedAcpStream(
         if (!trimmed) {
           return;
         }
-        if (Buffer.byteLength(trimmed, "utf8") > MAX_ACP_LINE_BYTES) {
-          fail(new Error("Kimi ACP structured output exceeded maximum buffer size"));
-          return;
-        }
         try {
           controller.enqueue(JSON.parse(trimmed) as unknown);
         } catch {
@@ -1938,39 +1933,29 @@ function createBoundedAcpStream(
           fail(new Error(`Kimi ACP emitted invalid JSON: ${preview}`));
         }
       };
+      const consume = (read: () => string[]) => {
+        try {
+          for (const line of read()) {
+            enqueueLine(line);
+            if (settled) return;
+          }
+        } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+      };
 
       stdout.on("data", (chunk) => {
         if (settled) {
           return;
         }
         onActivity();
-        const bytes = typeof chunk === "string"
-          ? encoder.encode(chunk)
-          : chunk instanceof Uint8Array
-            ? chunk
-            : encoder.encode(chunk.toString());
-        buffer += decoder.decode(bytes, { stream: true });
-        if (Buffer.byteLength(buffer, "utf8") > MAX_ACP_LINE_BYTES) {
-          fail(new Error("Kimi ACP structured output exceeded maximum buffer size"));
-          return;
-        }
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          enqueueLine(line);
-          if (settled) {
-            return;
-          }
-        }
+        const input = chunk instanceof Uint8Array ? chunk : chunk.toString();
+        consume(() => decoder.push(input));
       });
       stdout.on("error", fail);
       stdout.on("end", () => {
         if (settled) {
           return;
         }
-        const tail = buffer + decoder.decode();
-        buffer = "";
-        enqueueLine(tail);
+        consume(() => decoder.end());
         if (!settled) {
           settled = true;
           try { controller.close(); } catch { /* the reader already cancelled */ }

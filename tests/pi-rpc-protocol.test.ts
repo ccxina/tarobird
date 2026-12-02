@@ -205,6 +205,17 @@ describe("parsePiFrame", () => {
 });
 
 describe("PiJsonlDecoder", () => {
+  it("accepts each complete record when a chunk finishes one and contains the next", () => {
+    const first = JSON.stringify({ text: "汉🙂" });
+    const second = JSON.stringify({ text: "hello" });
+    const decoder = new PiJsonlDecoder(Buffer.byteLength(first));
+    const bytes = Buffer.from(`${first}\n${second}\n`);
+    const split = bytes.indexOf(Buffer.from("汉")) + 1;
+    expect(decoder.push(bytes.subarray(0, split))).toEqual([]);
+    expect(decoder.push(bytes.subarray(split))).toEqual([first, second]);
+    expect(decoder.end()).toEqual([]);
+  });
+
   it("enforces the UTF-8 byte limit for fragmented Unicode records", () => {
     const exact = new PiJsonlDecoder(7);
     expect(exact.push(Buffer.from("汉🙂\n"))).toEqual(["汉🙂"]);

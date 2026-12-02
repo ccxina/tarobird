@@ -1,4 +1,5 @@
 import { raceAbort } from "../runtime/abort-race.js";
+import { BoundedJsonlDecoder } from "../runtime/bounded-jsonl-decoder.js";
 import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -337,8 +338,7 @@ function buildCommandInvocation(command: string, args: string[]): { command: str
 }
 
 function createAcpStream(stdout: AgyReadable, stdin: AgyWritable, onActivity: () => void, onFailure: (error: Error) => void): Stream {
-  const decoder = new TextDecoder();
-  let buffer = "";
+  const decoder = new BoundedJsonlDecoder(MAX_ACP_LINE_BYTES, () => new Error("Antigravity ACP output exceeded the maximum line size"));
   let settled = false;
   const readable = new ReadableStream<unknown>({
     start(controller) {
@@ -350,20 +350,20 @@ function createAcpStream(stdout: AgyReadable, stdin: AgyWritable, onActivity: ()
         try { controller.enqueue(JSON.parse(trimmed) as unknown); }
         catch { fail(new Error("Antigravity ACP emitted invalid JSON")); }
       };
+      const consume = (read: () => string[]) => {
+        try {
+          for (const line of read()) { enqueueLine(line); if (settled) return; }
+        } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+      };
       stdout.on("data", (chunk) => {
         if (settled) return;
         onActivity();
-        buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-        if (Buffer.byteLength(buffer, "utf8") > MAX_ACP_LINE_BYTES) { fail(new Error("Antigravity ACP output exceeded the maximum line size")); return; }
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) { enqueueLine(line); if (settled) return; }
+        consume(() => decoder.push(chunk));
       });
       stdout.on("error", fail);
       stdout.on("end", () => {
         if (settled) return;
-        enqueueLine(buffer + decoder.decode());
-        buffer = "";
+        consume(() => decoder.end());
         if (!settled) { settled = true; try { controller.close(); } catch { /* the reader already cancelled */ } }
       });
     },
