@@ -1581,7 +1581,7 @@ export class HubStore {
     const row = input.id ? await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [input.id]) : undefined;
     if (row && (row.author_id !== botId || row.author_type !== "bot" || row.conversation_id !== input.conversationId)) throw new HubError("message_forbidden", 403);
     const old = row ? this.decodeMessage(row) : undefined;
-    const supersedeAutoSeal = Boolean(old && input.status === "complete" && this.autoSealedRunMessageIds.has(old.id));
+    const supersedeAutoSeal = Boolean(old && (input.status === "complete" || input.status === "deleted") && this.autoSealedRunMessageIds.has(old.id));
     if (old && !supersedeAutoSeal && input.version !== undefined && input.version <= old.version) return { message: old };
     if (input.runPlanRefresh) {
       const before = old?.blocks.length === 1 ? old.blocks[0] : undefined;

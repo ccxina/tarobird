@@ -646,7 +646,25 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const controller: CoreStreamControllerLike = { messageId: result.messageId, current: input.card.initial, update: async (next) => { controller.current = typeof next === "function" ? next(controller.current) : next; await this.updateCard(result.messageId, controller.current); } };
     await input.card.producer(controller); return result;
   }
-  async recallMessage(id: string): Promise<void> { const message = await this.message(id); await this.transport.request("publish", { id, conversationId: message.conversationId, blocks: [], status: "deleted", version: message.version + 1 }); this.forgetMessage(id); }
+  async recallMessage(id: string): Promise<void> {
+    const message = await this.message(id);
+    let published = messageSchema.parse(await this.transport.request("publish", {
+      id, conversationId: message.conversationId, blocks: [], status: "deleted", version: message.version + 1,
+    }));
+    if (published.status !== "deleted") {
+      // Hub version advanced (e.g. atomic auto-seal before recall or restart
+      // recovery) while Gateway held a stale cached version; retry once against
+      // the returned current Hub version and verify the tombstone took effect.
+      published = messageSchema.parse(await this.transport.request("publish", {
+        id, conversationId: published.conversationId, blocks: [], status: "deleted", version: published.version + 1,
+      }));
+      if (published.status !== "deleted") {
+        this.rememberMessage(published);
+        throw new Error("recall_not_applied");
+      }
+    }
+    this.forgetMessage(id);
+  }
   async addReaction(id: string, emojiType: string): Promise<string> { const message = await this.message(id); const reactionId = newId("reaction"); await this.transport.request("reaction", { conversationId: message.conversationId, payload: { messageId: id, emojiType, reactionId, removed: false } }); return reactionId; }
   async removeReaction(id: string, reactionId: string): Promise<void> { const message = await this.message(id); await this.transport.request("reaction", { conversationId: message.conversationId, payload: { messageId: id, reactionId, removed: true } }); }
   async removeReactionByEmoji(id: string, emojiType: string): Promise<boolean> { await this.removeReaction(id, emojiType); return true; }

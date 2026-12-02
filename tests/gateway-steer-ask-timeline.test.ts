@@ -2372,4 +2372,131 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("tombstones the superseded same-segment streaming card without duplicating text when finalize falls back after 503 updates and recall succeeds (#381)", async () => {
+    const betaSecret = randomBytes(32).toString("base64url");
+    await hub.profile.update({ name: "LocalHost", revision: 0 });
+    await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('beta','Beta','codex',?)", [hashSecret(betaSecret)]);
+    const guard = async () => undefined;
+    await hub.botMessages.grant({ sourceHost: "LocalHost", sourceBot: "beta", targetBot: "alpha" }, guard);
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "首段正文", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "首段正文\n\n同段唯一终稿", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    const resolved = await hub.botMessages.local({
+      operation: "resolve",
+      host: "LocalHost",
+      bot: "alpha",
+      requestId: "recall_ok_resolve_1",
+      data: {},
+    }, "beta", guard, true) as { conversationId: string };
+    const sent = await hub.botMessages.local({
+      operation: "send",
+      host: "LocalHost",
+      bot: "alpha",
+      conversation: resolved.conversationId,
+      requestId: "recall_ok_send_1",
+      data: { text: "初始任务", attachments: [] },
+    }, "beta", guard, true) as { conversationId: string; messageId: string };
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("首段正文")));
+
+    const fixedNow = Date.now() + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const steered = await hub.botMessages.local({
+        operation: "send",
+        host: "LocalHost",
+        bot: "alpha",
+        conversation: sent.conversationId,
+        requestId: "recall_ok_steer_1",
+        data: { text: "同段正常撤回引导", attachments: [], delivery: "steer" },
+      }, "beta", guard, true) as { delivery?: { actual: string } };
+      expect(steered.delivery?.actual).toBe("steered");
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).filter((m) => m.authorType === "bot").length === 2);
+      await emitEvent?.({ type: "assistant_text", text: "同段唯一终稿", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("同段唯一终稿")));
+
+      const beforeFinish = visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages);
+      const steerMsg = beforeFinish.find((m) => blocksText(m.blocks).includes("同段正常撤回引导"))!;
+      const oldSeg1 = beforeFinish.find((m) => m.authorType === "bot" && blocksText(m.blocks).includes("同段唯一终稿"))!;
+      expect(oldSeg1.createdAt - steerMsg.createdAt).toBe(1);
+
+      // Fail ONLY oldSeg1's terminal updates with 503; leave replacement send and recall completely healthy.
+      const originalUpdateCard = gateway.updateCard.bind(gateway);
+      let failedUpdates = 0;
+      gateway.updateCard = async (messageId, card, options) => {
+        if (messageId === oldSeg1.id) {
+          failedUpdates++;
+          throw new Error("fixture_update_only_503");
+        }
+        return await originalUpdateCard(messageId, card, options);
+      };
+
+      finishTurn();
+      await until(async () => !runtime.activeRuns.has(`lark:${sent.conversationId}`) && (await hub.store.pendingForBot("alpha")).length === 0);
+      expect(failedUpdates).toBeGreaterThanOrEqual(2);
+
+      const allSnap = (await hub.store.snapshot("owner", sent.conversationId)).messages;
+      const oldStored = allSnap.find((m) => m.id === oldSeg1.id)!;
+      expect(oldStored.status).toBe("deleted");
+
+      const visible = visibleMessages(allSnap);
+      const listed = (await hub.store.listMessages("owner", sent.conversationId)).messages.reverse();
+      const appSorted = [...visible].sort(compareMessages);
+      expect(visible).toHaveLength(4);
+      expect(listed.map((m) => m.id)).toEqual(visible.map((m) => m.id));
+      expect(appSorted.map((m) => m.id)).toEqual(visible.map((m) => m.id));
+      expect(visible.filter((m) => blocksText(m.blocks).includes("同段唯一终稿"))).toHaveLength(1);
+
+      const waited = await hub.botMessages.local({
+        operation: "wait",
+        host: "LocalHost",
+        bot: "alpha",
+        conversation: sent.conversationId,
+        requestId: "recall_ok_wait_1",
+        data: { messageId: sent.messageId },
+      }, "beta", guard, true) as { status: string; text: string };
+      expect(waited.status).toBe("completed");
+      expect(waited.text.split("同段唯一终稿").length - 1).toBe(1);
+
+      // Also verify GatewayChannel.recallMessage retries against Hub's current version
+      // when Hub advanced the version outside Gateway's cache (e.g. post-restart).
+      const staleCard = await gateway.send(sent.conversationId, { text: "待撤回旧版本消息" });
+      await hub.store.publishBotMessage("alpha", {
+        id: staleCard.messageId,
+        conversationId: sent.conversationId,
+        blocks: [{ type: "text", text: "远端已升版" }],
+        status: "complete",
+        version: 2,
+      });
+      await gateway.recallMessage(staleCard.messageId);
+      const recalledStored = (await hub.store.snapshot("owner", sent.conversationId)).messages.find((m) => m.id === staleCard.messageId)!;
+      expect(recalledStored.status).toBe("deleted");
+      expect(recalledStored.version).toBe(3);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
