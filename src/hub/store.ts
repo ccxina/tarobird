@@ -1347,11 +1347,38 @@ export class HubStore {
       blocks,
     };
   }
+  private parseNativeRunSegmentAnchor(raw: unknown): {
+    afterMessageId?: string;
+    afterActionId?: string;
+    afterClientMsg?: { userId: string; requestId: string };
+  } | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    const afterMessageId = typeof rec.afterMessageId === "string" && rec.afterMessageId ? rec.afterMessageId : undefined;
+    const afterActionId = typeof rec.afterActionId === "string" && rec.afterActionId ? rec.afterActionId : undefined;
+    const acm = rec.afterClientMsg && typeof rec.afterClientMsg === "object" && !Array.isArray(rec.afterClientMsg)
+      ? rec.afterClientMsg as Record<string, unknown>
+      : undefined;
+    const afterClientMsg = acm && typeof acm.userId === "string" && acm.userId && typeof acm.requestId === "string" && acm.requestId
+      ? { userId: acm.userId, requestId: acm.requestId }
+      : undefined;
+    if (!afterMessageId && !afterActionId && !afterClientMsg) return undefined;
+    return {
+      ...(afterMessageId ? { afterMessageId } : {}),
+      ...(afterActionId ? { afterActionId } : {}),
+      ...(afterClientMsg ? { afterClientMsg } : {}),
+    };
+  }
   private extractNativeRunSegment(blocks: Block[]): {
     index: number;
     afterMessageId?: string;
     afterActionId?: string;
     afterClientMsg?: { userId: string; requestId: string };
+    priorAnchors?: Array<{
+      afterMessageId?: string;
+      afterActionId?: string;
+      afterClientMsg?: { userId: string; requestId: string };
+    }>;
   } | undefined {
     for (const block of blocks) {
       if (block.type !== "card" || block.extra?.scopedRun !== undefined) continue;
@@ -1359,19 +1386,14 @@ export class HubStore {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const rec = raw as Record<string, unknown>;
       if (typeof rec.index !== "number" || !Number.isInteger(rec.index) || rec.index < 0) continue;
-      const afterMessageId = typeof rec.afterMessageId === "string" && rec.afterMessageId ? rec.afterMessageId : undefined;
-      const afterActionId = typeof rec.afterActionId === "string" && rec.afterActionId ? rec.afterActionId : undefined;
-      const acm = rec.afterClientMsg && typeof rec.afterClientMsg === "object" && !Array.isArray(rec.afterClientMsg)
-        ? rec.afterClientMsg as Record<string, unknown>
-        : undefined;
-      const afterClientMsg = acm && typeof acm.userId === "string" && acm.userId && typeof acm.requestId === "string" && acm.requestId
-        ? { userId: acm.userId, requestId: acm.requestId }
+      const own = this.parseNativeRunSegmentAnchor(rec);
+      const priorAnchors = Array.isArray(rec.priorAnchors)
+        ? rec.priorAnchors.map((item) => this.parseNativeRunSegmentAnchor(item)).filter((item): item is NonNullable<typeof item> => Boolean(item))
         : undefined;
       return {
         index: rec.index,
-        ...(afterMessageId ? { afterMessageId } : {}),
-        ...(afterActionId ? { afterActionId } : {}),
-        ...(afterClientMsg ? { afterClientMsg } : {}),
+        ...(own ?? {}),
+        ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       };
     }
     return undefined;
@@ -1379,44 +1401,77 @@ export class HubStore {
   private extractNativeRunSegmentIndex(blocks: Block[]): number | undefined {
     return this.extractNativeRunSegment(blocks)?.index;
   }
+  private async resolveSegmentAnchorCreatedAtInTransaction(
+    conversationId: string,
+    anchor: {
+      afterMessageId?: string;
+      afterActionId?: string;
+      afterClientMsg?: { userId: string; requestId: string };
+    },
+  ): Promise<number | undefined> {
+    if (anchor.afterMessageId) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM messages WHERE id=? AND conversation_id=?",
+        [anchor.afterMessageId, conversationId],
+      );
+      if (row) return row.created_at;
+    }
+    if (anchor.afterActionId) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM action_deliveries WHERE id=? AND conversation_id=?",
+        [anchor.afterActionId, conversationId],
+      );
+      if (row) return row.created_at;
+    }
+    if (anchor.afterClientMsg) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM messages WHERE conversation_id=? AND author_id=? AND client_msg_id=?",
+        [conversationId, anchor.afterClientMsg.userId, anchor.afterClientMsg.requestId],
+      );
+      if (row) return row.created_at;
+    }
+    return undefined;
+  }
   /** Resolve createdAt for a newly created bot message. Continuation cards
-   * carrying an adoption anchor stay placed strictly after their anchor and
-   * before any later turn boundary (e.g. a subsequent steer or higher segment)
-   * even when their initial publish was delayed or retried. */
+   * carrying adoption anchors stay placed strictly after their own anchor AND
+   * every predecessor segment's adoption anchor (even if an earlier segment's
+   * card publish failed and is still retrying), while reserving integer slots
+   * for any unlanded predecessor segments so retried cards always slot in exact
+   * engine adoption order (`0 -> 1 -> 2`). */
   private async resolveBotMessageCreatedAtInTransaction(
     botId: string,
     conversationId: string,
     replyTo: string | undefined,
     segment: ReturnType<HubStore["extractNativeRunSegment"]>,
   ): Promise<number> {
-    if (!segment || (!segment.afterMessageId && !segment.afterActionId && !segment.afterClientMsg)) {
+    const ownAnchor = segment && (segment.afterMessageId || segment.afterActionId || segment.afterClientMsg)
+      ? {
+          ...(segment.afterMessageId ? { afterMessageId: segment.afterMessageId } : {}),
+          ...(segment.afterActionId ? { afterActionId: segment.afterActionId } : {}),
+          ...(segment.afterClientMsg ? { afterClientMsg: segment.afterClientMsg } : {}),
+        }
+      : undefined;
+    const allAnchors = [
+      ...(segment?.priorAnchors ?? []),
+      ...(ownAnchor ? [ownAnchor] : []),
+    ];
+    if (!segment || allAnchors.length === 0) {
       return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: Boolean(segment && segment.index > 0) });
     }
-    let anchorRow: { id: string; created_at: number } | undefined;
-    if (segment.afterMessageId) {
-      anchorRow = await this.db.get<{ id: string; created_at: number }>(
-        "SELECT id,created_at FROM messages WHERE id=? AND conversation_id=?",
-        [segment.afterMessageId, conversationId],
-      );
+    let effectiveAnchorAt: number | undefined;
+    for (const anchor of allAnchors) {
+      const at = await this.resolveSegmentAnchorCreatedAtInTransaction(conversationId, anchor);
+      if (at !== undefined) {
+        effectiveAnchorAt = effectiveAnchorAt === undefined ? at : Math.max(effectiveAnchorAt, at);
+      }
     }
-    if (!anchorRow && segment.afterActionId) {
-      anchorRow = await this.db.get<{ id: string; created_at: number }>(
-        "SELECT id,created_at FROM action_deliveries WHERE id=? AND conversation_id=?",
-        [segment.afterActionId, conversationId],
-      );
-    }
-    if (!anchorRow && segment.afterClientMsg) {
-      anchorRow = await this.db.get<{ id: string; created_at: number }>(
-        "SELECT id,created_at FROM messages WHERE conversation_id=? AND author_id=? AND client_msg_id=?",
-        [conversationId, segment.afterClientMsg.userId, segment.afterClientMsg.requestId],
-      );
-    }
-    if (!anchorRow) {
+    if (effectiveAnchorAt === undefined) {
       return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
     }
     // A later segment must never be placed earlier than an already-published
-    // predecessor segment of the same turn.
-    let effectiveAnchorAt = anchorRow.created_at;
+    // predecessor segment of the same turn, and must leave room for any
+    // unlanded predecessor segments (e.g. a 503-retrying earlier continuation).
+    let maxLandedPriorIndex = 0;
     if (replyTo && segment.index > 0) {
       const sameTurnRows = await this.db.all<MessageRow>(
         "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,rowid",
@@ -1426,9 +1481,11 @@ export class HubStore {
         const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
         if (rowIndex !== undefined && rowIndex < segment.index) {
           effectiveAnchorAt = Math.max(effectiveAnchorAt, row.created_at);
+          maxLandedPriorIndex = Math.max(maxLandedPriorIndex, rowIndex);
         }
       }
     }
+    const missingBefore = Math.max(0, segment.index - 1 - maxLandedPriorIndex);
     const laterRows = await this.db.all<MessageRow>(
       "SELECT * FROM messages WHERE conversation_id=? AND created_at>? AND status!='deleted' ORDER BY created_at,rowid",
       [conversationId, effectiveAnchorAt],
@@ -1462,16 +1519,20 @@ export class HubStore {
     if (nextAction && (nextBoundaryAt === undefined || nextAction.created_at < nextBoundaryAt)) {
       nextBoundaryAt = nextAction.created_at;
     }
+    const minSlot = floorAt + 1 + missingBefore;
     if (nextBoundaryAt === undefined) {
-      return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
+      const base = await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
+      return Math.max(base, minSlot);
     }
     // Never emit a same-millisecond tie with the anchor (App's compareMessages
     // breaks ties by random message ID, which can invert anchor vs reply). Use
-    // a strictly intermediate integer when space exists; otherwise append
-    // strictly after the latest message so Hub and App always agree.
-    return floorAt + 1 < nextBoundaryAt
-      ? floorAt + 1
-      : await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
+    // a strictly intermediate integer leaving room for any unlanded predecessor
+    // segments when space exists; otherwise append strictly after the latest
+    // message so Hub and App always agree.
+    if (minSlot < nextBoundaryAt) return minSlot;
+    if (floorAt + 1 < nextBoundaryAt) return nextBoundaryAt - 1;
+    const base = await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
+    return Math.max(base, minSlot);
   }
   /** Atomically settle earlier foreground streaming run cards for the same turn
    * inside the caller's SQLite write transaction so a transient seal patch
@@ -1565,7 +1626,7 @@ export class HubStore {
       if (block.type !== "card") return block;
       const hasPlanActivity = block.extra?.[RUN_PLAN_ACTIVITY] !== undefined;
       const seg = block.extra?.nativeRunSegment;
-      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg));
+      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg || "priorAnchors" in seg));
       if (!hasPlanActivity && !hasSegAnchor) return block;
       const extra = { ...block.extra };
       if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];

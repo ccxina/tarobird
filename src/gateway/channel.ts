@@ -423,11 +423,14 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // Always consume producer-only grouping: translation would otherwise keep it
     // as an unknown property and bypass the Hub capability gate.
     const { appRun, appRunSegment, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
-    const runSegment = z.object({
-      index: z.number().int().nonnegative(),
+    const runSegmentAnchor = z.object({
       afterMessageId: idSchema.optional(),
       afterActionId: idSchema.optional(),
       afterClientMsg: z.object({ userId: idSchema, requestId: idSchema }).strict().optional(),
+    }).strict();
+    const runSegment = runSegmentAnchor.extend({
+      index: z.number().int().nonnegative(),
+      priorAnchors: z.array(runSegmentAnchor).max(64).optional(),
     }).strict().safeParse(appRunSegment);
     let translated = translateCard(fallback, () => this.transport.options.onWarning?.("card_property_preserved"));
     const queue = queueNoticeSchema.safeParse(appQueue);

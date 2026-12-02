@@ -1979,4 +1979,126 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(snap[3]!.replyTo).toBe(snap[0]!.id);
     expect(snap[5]!.replyTo).toBe(snap[0]!.id);
   });
+
+  it("orders answer submitted first but adopted second after a 503-retrying steer segment in strict adoption order (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Answer submitted first, steer adopted first with 503", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+    let releaseAnswerAdoption!: () => void;
+    let answerPending = false;
+    let steerAdopted = false;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async (steerInput) => {
+          if (steerInput.text.includes("request_user_input_async")) {
+            // Answer arrives first from phone, but engine keeps its adoption pending until after desktop steer.
+            answerPending = true;
+            await new Promise<void>((resolve) => { releaseAnswerAdoption = resolve; });
+            return true;
+          }
+          steerAdopted = true;
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前段输出", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "codex_submit_first_adopt_second_1",
+            toolInput: { questions: [{ title: "输出形式？", options: ["表格", "清单"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "前段输出\n\n引导后中段\n\n答后续答", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_sub1_adopt2", text: "原始任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    // Fail ONLY segment 1 (the steer's middle card) with 503 so segment 2 (answer continuation) lands on Hub FIRST.
+    const originalSend = gateway.send.bind(gateway);
+    let failSeg1 = true;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (failSeg1 && seg === 1) {
+        throw new Error("fixture_middle_seg1_503");
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    // 1. Submit the async question card via Hub first (recording earlier action_deliveries.created_at), while engine holds adoption pending.
+    const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await submitViaHub(askCard, submitBtn, "sub1_adopt2_action_1", { q0: "0" });
+    await until(() => answerPending);
+
+    // 2. Send a desktop steer; engine adopts the steer FIRST and streams the middle segment, whose card creation returns 503.
+    const status = await steerStatus(headers, chat.id);
+    const steerRes = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "sub1_adopt2_steer_1", targetId: status.targetId, text: "先被采纳的引导" }),
+    });
+    expect(steerRes.status).toBe(200);
+    expect(steerAdopted).toBe(true);
+    await emitEvent?.({ type: "assistant_text", text: "引导后中段", delta: true });
+
+    // 3. Now release the earlier-submitted answer adoption; segment 2 lands on Hub while segment 1 is still missing (503).
+    releaseAnswerAdoption();
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot").length === 3);
+    await emitEvent?.({ type: "assistant_text", text: "答后续答", delta: true });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("答后续答")));
+
+    // 4. Lift 503 so segment 1 retries and lands strictly between the steer and segment 2, keeping segment 2 streaming.
+    failSeg1 = false;
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("引导后中段")));
+
+    const liveSnap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(liveSnap).toHaveLength(6);
+    expect(liveSnap[5]!.status).toBe("streaming");
+    expect(hasStopButton(liveSnap[5]!)).toBe(true);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(6);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+    }
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("原始任务");
+    expect(texts[1]).toContain("前段输出");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("先被采纳的引导");
+    expect(texts[4]).toContain("引导后中段");
+    expect(texts[5]).toContain("答后续答");
+    expect(texts[5]).not.toContain("前段输出");
+    expect(texts[5]).not.toContain("引导后中段");
+    expect(snap[4]!.replyTo).toBe(snap[0]!.id);
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
+
+    // Segment metadata strictly follows adoption order 0 -> 1 -> 2 and strips all transient anchors.
+    const segCards = [snap[1]!, snap[4]!, snap[5]!].map((m) => m.blocks.find((b) => b.type === "card")!);
+    const segMeta = segCards.map((b) => (b.type === "card" ? b.extra?.nativeRunSegment : undefined));
+    expect(segMeta).toEqual([{ index: 0 }, { index: 1 }, { index: 2 }]);
+  });
 });

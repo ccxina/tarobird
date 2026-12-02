@@ -3303,22 +3303,26 @@ export async function createCoreRunCardController(input: {
   let handle: ManagedCardHandle | undefined;
   let sent: { messageId: string; fallback: boolean } = { messageId: "", fallback: true };
 
+  const serializeAnchor = (anchor: CoreContinuationAnchor): Record<string, unknown> => ({
+    ...(anchor.afterMessageId ? { afterMessageId: anchor.afterMessageId } : {}),
+    ...(anchor.afterActionId ? { afterActionId: anchor.afterActionId } : {}),
+    ...(anchor.afterClientMsg ? { afterClientMsg: anchor.afterClientMsg } : {}),
+  });
   const withSegmentMeta = (
     card: Record<string, unknown>,
-    segment: { id: number; anchor?: CoreContinuationAnchor },
-  ): Record<string, unknown> => (
-    nativeApp
-      ? {
-          ...card,
-          appRunSegment: {
-            index: segment.id,
-            ...(segment.anchor?.afterMessageId ? { afterMessageId: segment.anchor.afterMessageId } : {}),
-            ...(segment.anchor?.afterActionId ? { afterActionId: segment.anchor.afterActionId } : {}),
-            ...(segment.anchor?.afterClientMsg ? { afterClientMsg: segment.anchor.afterClientMsg } : {}),
-          },
-        }
-      : card
-  );
+    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[] },
+  ): Record<string, unknown> => {
+    if (!nativeApp) return card;
+    const priorAnchors = segment.priorAnchors?.map(serializeAnchor).filter((a) => Object.keys(a).length > 0).slice(-64);
+    return {
+      ...card,
+      appRunSegment: {
+        index: segment.id,
+        ...(segment.anchor ? serializeAnchor(segment.anchor) : {}),
+        ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
+      },
+    };
+  };
   const initialSegmentMeta = { id: 0 };
 
   // 1) Take the queued card over as the run card, in place.
@@ -3391,6 +3395,7 @@ export async function createCoreRunCardController(input: {
   type SegmentRecord = {
     id: number;
     anchor?: CoreContinuationAnchor;
+    priorAnchors?: CoreContinuationAnchor[];
     messageId: string;
     handle: ManagedCardHandle | undefined;
     frozen?: FrozenSegment;
@@ -4108,9 +4113,13 @@ export async function createCoreRunCardController(input: {
       card: frozenCard,
       compactCard: frozenCompact,
     };
+    const priorAnchors = allSegments
+      .filter((seg): seg is SegmentRecord & { anchor: CoreContinuationAnchor } => seg.id > 0 && Boolean(seg.anchor))
+      .map((seg) => seg.anchor);
     const nextSegment: SegmentRecord = {
       id: ++segmentId,
       ...(anchor ? { anchor } : {}),
+      ...(priorAnchors.length > 0 ? { priorAnchors } : {}),
       messageId: "",
       handle: undefined,
       settled: false,
