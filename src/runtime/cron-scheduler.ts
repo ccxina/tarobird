@@ -650,6 +650,11 @@ export class CronScheduler {
           await this.store.releaseUnstartedRunOnce(job.id, executionJob.runOnceExecution!.id, executionJob.updatedAt);
           controller.signal.throwIfAborted();
         }
+      } else {
+        // A recurring job can wait in the conversation queue while its schedule is changed.
+        const current = await this.store.get(job.id);
+        controller.signal.throwIfAborted();
+        if (!current?.enabled || current.updatedAt !== job.updatedAt) throw new Error("schedule_conflict");
       }
       started = true;
       if (job.runOnce) this.unscheduleJob(job.id);
