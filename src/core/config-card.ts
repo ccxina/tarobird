@@ -246,11 +246,16 @@ async function applySubmitAction(
   const selectedLocale = stringFormValue(formValue.locale);
   const noticeLocale: Locale = isSupportedLocale(selectedLocale) ? selectedLocale : locale;
 
+  const hasExplicitFastKeep = value.value === "fast_keep_v1";
   const notices: string[] = [];
   if (selectedEngine) {
     notices.push(await applyEngineAction(stateDir, selectedEngine, noticeLocale));
   }
-  if ((!selectedEngine || selectedEngine === "codex" || selectedEngine === "claude") && selectedFast && selectedFast !== "keep") {
+  // Only apply form-submitted `fast` when the card carries the versioned `fast_keep_v1`
+  // marker (where `fast` defaults to `"keep"`). Historical pre-upgrade `/config` cards
+  // prefilled `fast` as `"off"`/`"on"` with no `"keep"` option, so submitting unrelated
+  // fields (e.g. locale or approval) from an old card must never overwrite speed state.
+  if (hasExplicitFastKeep && (!selectedEngine || selectedEngine === "codex" || selectedEngine === "claude") && selectedFast && selectedFast !== "keep") {
     notices.push(await applyFastAction(stateDir, selectedFast, noticeLocale));
   }
   if (selectedYolo) {
@@ -584,6 +589,7 @@ function configFormSection(
     behaviors: [callbackBehavior({
       cctb_lark: "config",
       action: "submit",
+      value: "fast_keep_v1",
       conversationKey: context.conversationKey,
       bridgeChatType: context.bridgeChatType,
       ...(context.replyInThread ? { replyInThread: true } : {}),

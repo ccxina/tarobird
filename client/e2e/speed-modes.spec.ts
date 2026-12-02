@@ -541,6 +541,48 @@ test("inherited Codex Fast can be turned off via chat speed menu and /fast off, 
     await fastOnBtn.click();
     await expect(page.locator(".message-blocks").filter({ hasText: "本次尚未修改设置" })).toHaveCount(1);
     expect((await f.config("claudebot")).claudeFastMode).toBeUndefined();
+
+    // 4. Historical pre-upgrade Claude /config card (exact 4ed5c0da shape: no fast_keep_v1 marker, prefilled fast="off"):
+    // enable Claude Fast via /fast on confirm, reload App, reopen that historical card, change ONLY locale -> claudeFastMode stays true!
+    const history = await f.hub.store.listMessages("owner", f.claudeChat.id);
+    const currentConfigCard = [...history.messages]
+      .reverse()
+      .flatMap((message) => message.blocks)
+      .find((block): block is Extract<typeof block, { type: "card" }> => block.type === "card" && block.elements.some((el) => el.type === "form"));
+    expect(currentConfigCard).toBeDefined();
+    const legacyCardPayload = JSON.parse(JSON.stringify(currentConfigCard));
+    const legacyForm = legacyCardPayload.elements.find((el: { type: string }) => el.type === "form");
+    const legacyFastSelect = legacyForm.children.find((el: { name?: string }) => el.name === "fast");
+    legacyFastSelect.options = [{ label: "Fast 开", value: "on" }, { label: "Fast 关", value: "off" }];
+    legacyFastSelect.extra = { ...(legacyFastSelect.extra ?? {}), initial_option: "off" };
+    const legacySubmit = legacyForm.children.find((el: { extra?: { form_action_type?: string } }) => el.extra?.form_action_type === "submit");
+    legacySubmit.text = "保存历史旧卡";
+    if (legacySubmit.value && typeof legacySubmit.value === "object") delete legacySubmit.value.value;
+    if (Array.isArray(legacySubmit.extra?.behaviors)) {
+      for (const behavior of legacySubmit.extra.behaviors) {
+        if (behavior?.value && typeof behavior.value === "object") delete behavior.value.value;
+      }
+    }
+    await f.hub.store.publishBotMessage("claudebot", {
+      conversationId: f.claudeChat.id,
+      status: "complete",
+      blocks: [legacyCardPayload],
+    });
+    await page.getByLabel("消息", { exact: true }).fill("/fast on confirm");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect.poll(async () => (await f.config("claudebot")).claudeFastMode).toBe(true);
+
+    await page.reload();
+    await waitForClientOnline(page);
+    await selectConversation(page, f.claudeChat.title);
+    const legacySubmitBtn = page.getByRole("button", { name: "保存历史旧卡", exact: true });
+    await expect(legacySubmitBtn).toBeVisible();
+    const legacyCard = page.locator(".rich-card").filter({ has: legacySubmitBtn });
+    await expect(legacyCard.locator('select[name="fast"]')).toHaveValue("off");
+    await legacyCard.locator('select[name="locale"]').selectOption("en");
+    await legacySubmitBtn.click();
+    await expect.poll(async () => (await f.config("claudebot")).locale).toBe("en");
+    expect((await f.config("claudebot")).claudeFastMode).toBe(true);
   } finally {
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
