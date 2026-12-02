@@ -26,7 +26,7 @@ describe("Apple Watch authorization scope", () => {
     const conversation = { id: "conv_demo", type: "direct" as const, ownerId: "user_demo", title: "Demo", botIds: ["bot_demo"], archived: false, createdAt: 0 };
     expect(watchConversationAllowed(conversation, "user_demo")).toBe(true);
     expect(watchConversationAllowed(conversation, "user_other")).toBe(false);
-    for (const patch of [{ archived: true }, { hidden: true }, { type: "group" as const }, { botIds: [] }]) {
+    for (const patch of [{ archived: true }, { hidden: true as const }, { type: "group" as const }, { botIds: [] }]) {
       expect(watchConversationAllowed({ ...conversation, ...patch }, "user_demo")).toBe(false);
     }
   });

@@ -11,6 +11,7 @@
     "dev": "node ../scripts/acknowledgements.mjs generate --json-only && vite --host 127.0.0.1",
     "build": "node scripts/watch-vendor.mjs --check && node ../scripts/acknowledgements.mjs check && node ../scripts/acknowledgements.mjs generate --json-only && node scripts/check-translations.mjs && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
+    "test:types": "tsc --project tsconfig.tests.json --noEmit",
     "test:e2e": "playwright test",
     "test:audit-runner": "node --test scripts/native-audit-runner.test.mjs",
     "test:electron": "node --import tsx --test electron/tests/*.test.mjs",

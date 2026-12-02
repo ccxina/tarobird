@@ -169,7 +169,7 @@ async function createPairedDevice(hub: HubServer, deviceId: string, dbName: stri
     publicKey,
     privateKey: keys.privateKey as unknown as CryptoKey,
     hubPublicKey: hub.auth.publicKey,
-    routes: [{ name: "LAN", url: hub.url }],
+    routes: [{ name: "Direct", url: hub.url }],
   };
   const cache = new ClientCache(dbName);
   await cache.saveIdentity(identity);
@@ -384,7 +384,7 @@ describe("client HubConnection conversation pin sync", () => {
       platform: "web",
       publicKey: "pub",
       hubPublicKey: "old-hub-key",
-      routes: [{ name: "LAN", url: "http://127.0.0.1:1" }],
+      routes: [{ name: "Direct", url: "http://127.0.0.1:1" }],
     };
     const oldCache = new ClientCache("db-old-host");
     await oldCache.saveIdentity(oldIdentity);

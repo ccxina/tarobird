@@ -184,7 +184,6 @@ describe("Baoyu history in the session", () => {
 });
 
 describe("Baoyu history panel helpers and preview", () => {
-  const word = (zh: string) => zh;
   it("restores within the document's own format only", async () => {
     const { session, store } = memoryDesign();
     await session.publish("b1", 0, botPublish("first"), () => {}, bot);
@@ -199,20 +198,19 @@ describe("Baoyu history panel helpers and preview", () => {
   });
   it("labels an incomplete history for the panel", async () => {
     const { historyStatusText } = await import("../src/WorkbenchDesignHistory.js");
-    const word = (zh: string) => zh;
-    expect(historyStatusText({ status: "gap", code: "QuotaExceededError" }, word)).toContain("未能记入历史");
-    expect(historyStatusText({ status: "unavailable" }, word)).toContain("无法读取");
-    expect(historyStatusText({ status: "ok" }, word)).toBeUndefined();
-    expect(historyStatusText(undefined, word)).toBeUndefined();
+      expect(historyStatusText({ status: "gap", code: "QuotaExceededError" })).toContain("未能记入历史");
+    expect(historyStatusText({ status: "unavailable" })).toContain("无法读取");
+    expect(historyStatusText({ status: "ok" })).toBeUndefined();
+    expect(historyStatusText(undefined)).toBeUndefined();
   });
   it("labels authors and notes honestly", async () => {
     const { historyAuthorLabel, historyNotes, historyErrorText } = await import("../src/WorkbenchDesignHistory.js");
-    expect(historyAuthorLabel({ by: "agent", name: "Helper Bot" }, word)).toBe("Helper Bot · Bot");
-    expect(historyAuthorLabel({ by: "system", name: "" }, word)).toBe("系统记录");
-    expect(historyNotes({ n: 3, first: "", at: "", by: "human", name: "Ann", userId: "user:u1", revision: 3, files: [], restoredFrom: 1, restoredPart: true, gap: true }, word)).toEqual(["部分恢复自 #1", "此处有未记录的修改"]);
-    expect(historyErrorText(new Error("design_artboard_missing"), word)).toContain("恢复整版");
-    expect(historyErrorText(new Error("design_revision_conflict"), word)).toContain("刚被修改");
-    expect(historyErrorText(new Error("anything"), word)).toContain("设计保持原样");
+    expect(historyAuthorLabel({ by: "agent", name: "Helper Bot" })).toBe("Helper Bot · Bot");
+    expect(historyAuthorLabel({ by: "system", name: "" })).toBe("系统记录");
+    expect(historyNotes({ n: 3, first: "", at: "", by: "human", name: "Ann", userId: "user:u1", revision: 3, files: [], restoredFrom: 1, restoredPart: true, gap: true })).toEqual(["部分恢复自 #1", "此处有未记录的修改"]);
+    expect(historyErrorText(new Error("design_artboard_missing"))).toContain("恢复整版");
+    expect(historyErrorText(new Error("design_revision_conflict"))).toContain("刚被修改");
+    expect(historyErrorText(new Error("anything"))).toContain("设计保持原样");
   });
   it("previews in a session that refuses every write", async () => {
     const { DesignSession } = await import("../src/workbench-design-session.js");

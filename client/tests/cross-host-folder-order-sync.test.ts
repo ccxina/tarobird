@@ -199,7 +199,7 @@ async function createPairedDevice(hub: HubServer, deviceId: string, dbName: stri
     publicKey,
     privateKey: keys.privateKey as unknown as CryptoKey,
     hubPublicKey: hub.auth.publicKey,
-    routes: [{ name: "LAN", url: hub.url }],
+    routes: [{ name: "Direct", url: hub.url }],
   };
   const cache = new ClientCache(dbName);
   await cache.saveIdentity(identity);

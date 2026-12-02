@@ -537,7 +537,7 @@ describe("useUsageReadings and useEngineQuota hook regression tests (#137)", () 
 
     // The list is read again for the new login, but that read fails: the page keeps the old list.
     conn.readEngineQuotas.mockRejectedValueOnce(new Error("network"));
-    const moved = { ...initial, revision: "rev_2", reason: "auth_changed", observedAt: undefined, pools: [], state: "unknown" as const };
+    const moved = { ...initial, revision: "rev_2", reason: "auth_changed" as const, observedAt: undefined, pools: [], state: "unknown" as const };
     await act(async () => { applyHostQuotaScope(conn, "alpha", moved, BASE_NOW); });
     const shown = result.value!.directory!.scopes[0]!;
     expect(shown.revision).toBe("rev_2");

@@ -10,7 +10,7 @@ const deferred = <T>() => { let resolve!: (value: T) => void, reject!: (error: E
 
 describe("Mac window chrome lifecycle", () => {
   let cleanup: (() => void) | undefined, resize: () => void, mutated: MutationCallback;
-  let frames: Map<number, FrameRequestCallback>, disconnect: ReturnType<typeof vi.fn>, stop: ReturnType<typeof vi.fn>;
+  let frames: Map<number, FrameRequestCallback>, disconnect: ReturnType<typeof vi.fn<() => void>>, stop: ReturnType<typeof vi.fn<() => void>>;
   const flushFrames = () => { for (const [id, run] of frames) { frames.delete(id); run(0); } };
   beforeEach(() => {
     vi.resetAllMocks();
@@ -77,7 +77,7 @@ describe("Mac window chrome lifecycle", () => {
     document.body.insertAdjacentHTML("beforeend", '<section class="file-preview"><header>加载中</header></section>');
     cleanup = installDesktopWindowChrome(); await tick();
     const preview = document.querySelector(".file-preview")!, header = preview.firstElementChild!;
-    const changed = () => mutated([{ type: "attributes", target: preview, attributeName: "class" } as MutationRecord], {} as MutationObserver);
+    const changed = () => mutated([{ type: "attributes", target: preview, attributeName: "class" } as unknown as MutationRecord], {} as MutationObserver);
     expect(header.getAttribute("data-tauri-drag-region")).toBe("deep");
     const scan = vi.spyOn(document, "querySelectorAll");
     preview.classList.add("is-movable"); changed();

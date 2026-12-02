@@ -75,10 +75,10 @@ describe("the lightweight Design opener", () => {
         .toBeLessThan(f.sent.findIndex(value => value.type === "workbench.receipt"));
     } finally { f.endpoint.dispose(); }
   });
-  it.each([{ userId: "other" }, { conversationId: "other" }, { generation: "old" }, { target: { deviceId: "other", windowId: "placeholder" } }])("refuses stale or wrong identity %j", async override => {
+  it.each<Partial<WorkbenchCommandFrame>>([{ userId: "other" }, { conversationId: "other" }, { generation: "old" }, { target: { deviceId: "other", windowId: "placeholder" } }])("refuses stale or wrong identity %j", async override => {
     const f = fixture();
     try {
-      const target = "target" in override ? { ...override.target, windowId: f.endpoint.windowId } : undefined;
+      const target = override.target ? { ...override.target, windowId: f.endpoint.windowId } : undefined;
       f.emit(f.frame("wrong", { ...override, ...(target ? { target } : {}) }));
       await vi.waitFor(() => expect(f.receipt("wrong")).toMatchObject({ status: "not_executed", error: "workbench_target_mismatch" }));
       expect(f.open).not.toHaveBeenCalled();
