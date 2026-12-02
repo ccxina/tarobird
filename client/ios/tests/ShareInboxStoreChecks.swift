@@ -10,6 +10,15 @@ import Foundation
         let bytes = Data(repeating: 65, count: 2 * 1024 * 1024 + 13); try bytes.write(to: source)
         let file = try store.copyFile(source, id: id, index: 0, name: "../a.txt", mime: "text/plain", remaining: store.maxBytes)
         precondition(file["name"] as? String == ".._a.txt")
+        let longName = String(repeating: "👩‍🔧", count: 120) + ".txt"
+        let longFile = try store.copyFile(source, id: id, index: 1, name: longName, mime: "text/plain", remaining: store.maxBytes)
+        let normalized = longFile["name"] as! String
+        guard normalized.unicodeScalars.count <= 255, normalized.hasSuffix(".txt") else {
+            throw store.failure("share filename exceeds the Client limit or lost its extension: \(normalized.unicodeScalars.count)")
+        }
+        let exactName = String(repeating: "😀", count: 251) + ".txt"
+        let exactFile = try store.copyFile(source, id: id, index: 2, name: exactName, mime: "text/plain", remaining: store.maxBytes)
+        precondition(exactFile["name"] as? String == exactName)
         try store.write(id, ["id": id, "createdAt": Date().timeIntervalSince1970 * 1000, "text": "hello", "files": [file]])
         let delivery: [String: Any] = ["hubKey": "hub", "deviceId": "device_one", "conversationId": "conv_one", "text": "hello"]
         _ = try store.prepare(id, delivery: delivery)
