@@ -8,8 +8,11 @@ export class BoundedJsonlDecoder {
   constructor(private readonly maxFrameBytes: number, private readonly overflowError: () => Error) {}
 
   push(chunk: Uint8Array | string): string[] {
+    return Array.from(this.records(chunk));
+  }
+
+  *records(chunk: Uint8Array | string): IterableIterator<string> {
     const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
-    const lines: string[] = [];
     let start = 0;
     // Scan only new text and join once per record. Repeatedly concatenating and
     // searching a growing transcript makes fragmented large records quadratic.
@@ -24,11 +27,10 @@ export class BoundedJsonlDecoder {
         throw this.overflowError();
       }
       const record = line.endsWith("\r") ? line.slice(0, -1) : line;
-      if (record.length) lines.push(record);
+      if (record.length) yield record;
       start = end + 1;
     }
     this.append(text.slice(start));
-    return lines;
   }
   /** Flush a final unterminated record at end of stream. */
   end(): string[] {
