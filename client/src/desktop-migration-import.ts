@@ -34,22 +34,32 @@ export interface ImportTarget {
   /** One transaction: registry stores, the import marker, the hosts needing
    * explicit repair and any localStorage entries still to be applied. */
   commitRegistry(records: RegistryRecords, exportId: string, extras: { repair: string[]; local: [string, string][] }): Promise<void>;
-  setLocalStorage(entries: [string, string][]): Promise<void>;
+  setLocalStorage(entries: [string, string][], options?: { preserveExisting?: boolean }): Promise<void>;
   /** Removes the pending localStorage copy once it has been applied. */
   finishLocalStorage(): Promise<void>;
 }
 export type NotEmptyReason = "hosts" | "network_candidates" | "previous_import" | "legacy_identity" | "database_in_use";
+type LocalStorageResult = "saved" | "quota" | "failed";
 export type ImportResult =
-  | { state: "already_imported"; exportId: string; localStorage: "saved" | "failed" }
+  | { state: "already_imported"; exportId: string; localStorage: LocalStorageResult }
   | { state: "target_not_empty"; reason: NotEmptyReason; database?: string; importedExportId?: string }
-  | { state: "imported"; exportId: string; records: number; requiresRepair: string[]; skipped: number; orphanDatabases: string[]; localStorage: "saved" | "failed" };
+  | { state: "imported"; exportId: string; records: number; requiresRepair: string[]; skipped: number; orphanDatabases: string[]; localStorage: LocalStorageResult };
 
 const BATCH_RECORDS = 256, BATCH_BYTES = 8 * 1024 * 1024;
 const fail = (code: string): never => { throw new Error(code); };
 
-async function applyLocalStorage(target: ImportTarget, entries: [string, string][]): Promise<"saved" | "failed"> {
-  try { await target.setLocalStorage(entries); await target.finishLocalStorage(); return "saved"; }
-  catch { return "failed"; } // The pending copy stays in the registry; the next start retries.
+export async function applyMigrationLocalStorage(
+  target: ImportTarget,
+  entries: [string, string][],
+  options?: { preserveExisting?: boolean },
+): Promise<LocalStorageResult> {
+  try { await target.setLocalStorage(entries, options); }
+  catch (error) {
+    // The registry already holds the pending preferences together with the data receipt.
+    return error instanceof DOMException && error.name === "QuotaExceededError" ? "quota" : "failed";
+  }
+  try { await target.finishLocalStorage(); return "saved"; }
+  catch { return "failed"; }
 }
 
 export async function importDesktopData(source: ImportSource, target: ImportTarget): Promise<ImportResult> {
@@ -57,7 +67,7 @@ export async function importDesktopData(source: ImportSource, target: ImportTarg
   if (manifest?.format !== "tarobot-desktop-migration" || manifest.version !== 1 || !isExportId(manifest.exportId)) fail("migration_manifest_invalid");
   const current = await target.state();
   if (current.importedExportId === manifest.exportId) {
-    return { state: "already_imported", exportId: manifest.exportId, localStorage: current.pendingLocalStorage ? await applyLocalStorage(target, current.pendingLocalStorage) : "saved" };
+    return { state: "already_imported", exportId: manifest.exportId, localStorage: current.pendingLocalStorage ? await applyMigrationLocalStorage(target, current.pendingLocalStorage) : "saved" };
   }
   // Never merge into a profile that already holds hosts, candidates, a
   // previous import, a legacy single-host identity (HostApp would import it on
@@ -133,7 +143,7 @@ export async function importDesktopData(source: ImportSource, target: ImportTarg
   const repair = [...manifest.requiresRepair];
   await target.commitRegistry(registryRecords, manifest.exportId, { repair, local });
   return { state: "imported", exportId: manifest.exportId, records, requiresRepair: repair, skipped: manifest.skipped.length, orphanDatabases,
-    localStorage: local.length ? await applyLocalStorage(target, local) : "saved" };
+    localStorage: local.length ? await applyMigrationLocalStorage(target, local) : "saved" };
 }
 
 function request<T>(value: IDBRequest<T>): Promise<T> {
@@ -223,7 +233,12 @@ export async function indexedDbImportTarget(factory: IDBFactory = indexedDB, sto
       if (repair.length) meta.put(JSON.stringify(repair), MIGRATION_REPAIR_KEY);
       if (local.length) meta.put(JSON.stringify(local), MIGRATION_LOCAL_KEY);
     }),
-    async setLocalStorage(entries) { for (const [key, value] of entries) storage.setItem(key, value); },
+    async setLocalStorage(entries, options) {
+      for (const [key, value] of entries) {
+        if (options?.preserveExisting && storage.getItem(key) !== null) continue;
+        storage.setItem(key, value);
+      }
+    },
     finishLocalStorage: () => write(REGISTRY_DATABASE, ["meta"], tx => { tx.objectStore("meta").delete(MIGRATION_LOCAL_KEY); }),
   };
 }

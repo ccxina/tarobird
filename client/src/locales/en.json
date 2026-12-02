@@ -4990,6 +4990,7 @@
   "请退出旧版 TaroBird 窗口，再重试。主机可以继续运行。": "Quit the old TaroBird window, then retry. Your Host can keep running.",
   "桌面数据迁移尚未完成，原有数据已保留。": "Desktop data migration is incomplete. Your original data is preserved.",
   "旧版另有数据变更。当前继续使用新版数据，两份记录均已保留，未自动合并。": "The old App's data has changed. You can keep using your current data. Both copies are preserved and have not been merged.",
+  "旧版偏好暂时无法全部写入。会话可用，剩余偏好会在下次启动时尝试恢复。": "Some preferences from the old App could not be saved. Your conversations are available. The remaining preferences will be retried the next time you start the App.",
   "部分桌面配对凭据无法迁移，请在连接设置中重新配对。历史和草稿已保留。": "Some desktop pairing credentials could not be migrated. Re-pair in connection settings. History and drafts are preserved.",
   "旧版数据超出自动迁移上限，原记录未删除。请先在旧版中清理大附件或缓存，再重试。": "Legacy data exceeds the automatic migration limit. Your records have not been deleted. Remove large attachments or caches in the old version, then retry.",
   "旧版数据仍在写入。请退出旧版窗口，稍后重试。原记录已保留。": "Legacy data is still being written. Quit the old window and retry shortly. Your records have been preserved.",
