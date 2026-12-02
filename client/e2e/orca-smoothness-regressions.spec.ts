@@ -98,3 +98,44 @@ test("global-event-hub honors preventDefault() on active touchstart and passive-
     await server.close();
   }
 });
+
+test("mixed global wheel listeners preserve native passive behavior and listener order", async ({ page }) => {
+  const server = await createServer({ server: { port: 0, host: "127.0.0.1" } });
+  await server.listen();
+  try {
+    await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/stream.html");
+    const result = await page.evaluate(async () => {
+      const modulePath = "/src/global-event-hub.ts";
+      const { addGlobalListener, getGlobalListenerStats } = await import(/* @vite-ignore */ modulePath) as typeof import("../src/global-event-hub.js");
+      const calls: string[] = [];
+      const withoutActiveCancel = new WheelEvent("wheel", { cancelable: true });
+      const withActiveCancel = new WheelEvent("wheel", { cancelable: true });
+      const cleanup = [
+        addGlobalListener(window, "wheel", (event) => {
+          calls.push(`active:${event.defaultPrevented}`);
+          if (event === withActiveCancel) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        }, { capture: true }),
+        addGlobalListener(window, "wheel", event => {
+          Event.prototype.preventDefault.call(event);
+          event.returnValue = false;
+          calls.push(`first:${event.defaultPrevented}`);
+        }, { capture: true, passive: true, first: true }),
+        addGlobalListener(window, "wheel", event => {
+          event.preventDefault();
+          calls.push(`last:${event.defaultPrevented}`);
+        }, { capture: true, passive: true }),
+      ];
+      const nativeCount = getGlobalListenerStats(window).nativeCount;
+      const first = window.dispatchEvent(withoutActiveCancel), second = window.dispatchEvent(withActiveCancel);
+      cleanup.forEach(off => off());
+      return { calls, first, second, nativeCount, after: getGlobalListenerStats(window).nativeCount };
+    });
+    expect(result).toEqual({
+      calls: ["first:false", "active:false", "last:false", "first:false", "active:false"],
+      first: true, second: false, nativeCount: 3, after: 0,
+    });
+  } finally { await server.close(); }
+});

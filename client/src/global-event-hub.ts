@@ -12,11 +12,18 @@ type Registration = {
   passive: boolean;
 };
 
-type Bucket = {
+type ListenerGroup = {
   registrations: Registration[];
   nativeListener: EventListener;
-  capture: boolean;
   passive: boolean;
+};
+
+type Bucket = {
+  registrations: Registration[];
+  groups: ListenerGroup[];
+  capture: boolean;
+  dispatchDepth: number;
+  refreshQueued: boolean;
 };
 
 const targetBuckets = new WeakMap<GlobalTarget, Map<string, Bucket>>();
@@ -26,8 +33,9 @@ function bucketKey(type: string, capture: boolean): string {
   return `${type}:${capture ? "1" : "0"}`;
 }
 
-function dispatchBucket(bucket: Bucket, event: Event): void {
-  const snapshot = bucket.registrations.slice();
+function dispatchGroup(bucket: Bucket, group: ListenerGroup, event: Event): void {
+  const snapshot = group.registrations;
+  bucket.dispatchDepth++;
   let stoppedImmediately = false;
   const originalStop = event.stopImmediatePropagation;
   event.stopImmediatePropagation = () => {
@@ -46,27 +54,56 @@ function dispatchBucket(bucket: Bucket, event: Event): void {
     }
   } finally {
     event.stopImmediatePropagation = originalStop;
+    bucket.dispatchDepth--;
   }
 }
 
-function attachBucket(target: GlobalTarget, type: string, bucket: Bucket): void {
-  // Always pass `passive` explicitly so default-passive events (wheel, touchstart,
-  // touchmove on window/document) genuinely become active when passive is false.
-  target.addEventListener(type, bucket.nativeListener, { capture: bucket.capture, passive: bucket.passive });
-}
-
-function detachBucket(target: GlobalTarget, type: string, bucket: Bucket): void {
-  if (!bucket.capture) {
-    target.removeEventListener(type, bucket.nativeListener);
+function refreshGroups(target: GlobalTarget, type: string, bucket: Bucket, buckets: Map<string, Bucket>, key: string): void {
+  if (bucket.dispatchDepth) {
+    // Keep existing DOM callbacks attached through this event. Removed
+    // registrations are already inactive; added ones join the next dispatch.
+    if (!bucket.refreshQueued) {
+      bucket.refreshQueued = true;
+      queueMicrotask(() => {
+        bucket.refreshQueued = false;
+        refreshGroups(target, type, bucket, buckets, key);
+      });
+    }
     return;
   }
-  target.removeEventListener(type, bucket.nativeListener, { capture: true });
+
+  const runs: Registration[][] = [];
+  for (const registration of bucket.registrations) {
+    const previous = runs.at(-1);
+    if (previous?.[0]?.passive === registration.passive) previous.push(registration);
+    else runs.push([registration]);
+  }
+  let index = 0;
+  // Leave listeners in place when their native options and order still fit.
+  for (; index < runs.length && index < bucket.groups.length; index++) {
+    const group = bucket.groups[index]!, registrations = runs[index]!;
+    if (group.passive !== registrations[0]!.passive) break;
+    group.registrations = registrations;
+  }
+  for (const group of bucket.groups.splice(index)) {
+    target.removeEventListener(type, group.nativeListener, { capture: bucket.capture });
+  }
+  for (const registrations of runs.slice(index)) {
+    const group: ListenerGroup = {
+      registrations,
+      passive: registrations[0]!.passive,
+      nativeListener: (event) => dispatchGroup(bucket, group, event),
+    };
+    bucket.groups.push(group);
+    target.addEventListener(type, group.nativeListener, { capture: bucket.capture, passive: group.passive });
+  }
+  if (!bucket.registrations.length && buckets.get(key) === bucket) buckets.delete(key);
 }
 
 /**
- * Pool global window/document listeners behind a single native listener per
- * (target, type, capture) tuple, matching Orca's keyboard-router pattern.
- * Preserves stopImmediatePropagation and isolates per-subscriber errors.
+ * Pool adjacent subscribers with the same capture/passive settings. Separate
+ * native callbacks give mixed buckets the browser's passive semantics while
+ * preserving registration order and stopImmediatePropagation.
  */
 export function addGlobalListener<K extends keyof WindowEventMap>(
   target: Window,
@@ -102,41 +139,22 @@ export function addGlobalListener(
   const key = bucketKey(type, capture);
   let bucket = buckets.get(key);
   if (!bucket) {
-    const next: Bucket = {
-      registrations: [],
-      capture,
-      passive,
-      nativeListener: (event: Event) => dispatchBucket(next, event),
-    };
-    bucket = next;
+    bucket = { registrations: [], groups: [], capture, dispatchDepth: 0, refreshQueued: false };
     buckets.set(key, bucket);
-    attachBucket(target, type, bucket);
-  } else if (bucket.passive && !passive) {
-    // Upgrade from passive to active if any subscriber needs preventDefault().
-    detachBucket(target, type, bucket);
-    bucket.passive = false;
-    attachBucket(target, type, bucket);
   }
 
   const registration: Registration = { listener, active: true, passive };
   if (options.first) bucket.registrations.unshift(registration);
   else bucket.registrations.push(registration);
+  refreshGroups(target, type, bucket, buckets, key);
 
+  const registeredBucket = bucket, targetGroupMap = buckets;
   return () => {
     if (!registration.active) return;
     registration.active = false;
-    const index = bucket.registrations.indexOf(registration);
-    if (index !== -1) bucket.registrations.splice(index, 1);
-    if (!bucket.registrations.length) {
-      detachBucket(target, type, bucket);
-      buckets.delete(key);
-      return;
-    }
-    if (!registration.passive && !bucket.passive && bucket.registrations.every(item => item.passive)) {
-      detachBucket(target, type, bucket);
-      bucket.passive = true;
-      attachBucket(target, type, bucket);
-    }
+    const index = registeredBucket.registrations.indexOf(registration);
+    registeredBucket.registrations.splice(index, 1);
+    refreshGroups(target, type, registeredBucket, targetGroupMap, key);
   };
 }
 
@@ -167,10 +185,11 @@ export function getGlobalListenerStats(target: GlobalTarget): { nativeCount: num
   const buckets = targetBuckets.get(target);
   if (!buckets) return { nativeCount: 0, subscriberCount: 0, byKey: {} };
   const byKey: Record<string, number> = {};
-  let subscriberCount = 0;
+  let subscriberCount = 0, nativeCount = 0;
   for (const [key, bucket] of buckets.entries()) {
     byKey[key] = bucket.registrations.length;
     subscriberCount += bucket.registrations.length;
+    nativeCount += bucket.groups.length;
   }
-  return { nativeCount: buckets.size, subscriberCount, byKey };
+  return { nativeCount, subscriberCount, byKey };
 }
