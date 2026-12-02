@@ -1,3 +1,4 @@
+import { literalCommandOutput } from "./literal-command-output.js";
 import type { RunPlanItem } from "../client-protocol/run-plan.js";
 import { hostT } from "../locales/index.js";
 import { randomUUID } from "node:crypto";
@@ -51,6 +52,7 @@ export interface OmpRpcAdapterOptions {
   /** Compiled approval-gating extension. Defaults to the packaged one; null disables bridge gating (tests only). */
   bridgeExtensionPath?: string | null;
   openBridgeFn?: typeof openOmpBridgeEndpoint;
+  carriesHostDirectives?: (text: string) => boolean;
   spawnFn?: OmpSpawn;
   killProcessTreeFn?: (pid: number | undefined) => void | Promise<void>;
   startupTimeoutMs?: number;
@@ -558,6 +560,10 @@ export class OmpRpcAdapter implements CodexAdapter {
 
   advertisedCommands(): Array<{ name: string; description: string }> {
     return this.cachedCommands.map(({ name, description }) => ({ name, description }));
+  }
+
+  private presentCommandOutput(text: string): string {
+    return literalCommandOutput(text, this.options.carriesHostDirectives, () => "[OMP] Command output is unavailable.");
   }
 
   private updateAdvertisedCommands(commands: OmpSlashCommand[] | undefined): void {
@@ -1347,7 +1353,7 @@ export class OmpRpcAdapter implements CodexAdapter {
             this.settlePendingSteers(turn, "dropped", "not_started");
             if (worker.activeTurn === turn) worker.activeTurn = undefined;
             worker.lastUsedAt = Date.now();
-            const text = turn.commandOutputs.join("\n").trim() || "";
+            const text = this.presentCommandOutput(turn.commandOutputs.join("\n").trim());
             turn.resolve({ sessionId, text });
             return;
           }
@@ -1416,7 +1422,8 @@ export class OmpRpcAdapter implements CodexAdapter {
           ? (result as { summary: string }).summary.trim()
           : "";
         const fallback = input.locale === "zh" ? "上下文已压缩。" : "Context compacted.";
-        const text = turn.commandOutputs.join("\n").trim() || summary || fallback;
+        const output = turn.commandOutputs.join("\n").trim() || summary;
+        const text = output ? this.presentCommandOutput(output) : fallback;
         turn.resolve({ sessionId, text });
       }, error => {
         if (!finishRpc()) return;
@@ -2222,7 +2229,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       const out = (typeof event.text === "string" ? event.text : typeof event.output === "string" ? event.output : "").trim();
       if (out) {
         turn?.commandOutputs.push(out);
-        void emit?.({ type: "assistant_text", text: out, delta: false });
+        void emit?.({ type: "assistant_text", text: this.presentCommandOutput(out), delta: false });
       }
       return;
     }
@@ -2330,7 +2337,8 @@ export class OmpRpcAdapter implements CodexAdapter {
       return;
     }
 
-    const text = (turn.finalText || turn.textChunks.join("") || turn.commandOutputs.join("\n")).trim();
+    const assistantText = turn.finalText || turn.textChunks.join("");
+    const text = assistantText ? assistantText.trim() : this.presentCommandOutput(turn.commandOutputs.join("\n").trim());
 
     // Keep worker.activeTurn occupied until metadata refresh and resolution finish so no concurrent turn interleaves!
     const finalizeAsync = async () => {

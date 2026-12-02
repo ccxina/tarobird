@@ -183,9 +183,11 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     while (dirs.length) await rm(dirs.pop()!, { recursive: true, force: true });
   });
 
-  function launchScriptedOmp(dir: string, handler: (cmd: Record<string, unknown>, p: FakeOmpProcess) => boolean) {
+  function launchScriptedOmp(dir: string, handler: (cmd: Record<string, unknown>, p: FakeOmpProcess) => boolean,
+    carriesHostDirectives?: (text: string) => boolean) {
     return new OmpRpcAdapter({
       launch: { command: "omp", args: [] }, workspacePath: dir, stateDir: dir, childEnv: {},
+      carriesHostDirectives,
       spawnFn: () => {
         const p = new FakeOmpProcess((cmd, proc) => {
           if (handler(cmd, proc)) return;
@@ -200,6 +202,41 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       },
     });
   }
+
+  it.each(["local", "fallback", "compact", "assistant"] as const)("preserves command output as literal presentation in the %s path", async mode => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-output-"));
+    dirs.push(dir);
+    const sample = "Sample presentation text with ```";
+    const events: EngineStreamEvent[] = [];
+    const adapter = launchScriptedOmp(dir, (cmd, p) => {
+      if (cmd.type === "compact" && mode === "compact") {
+        p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { summary: sample } });
+        return true;
+      }
+      if (cmd.type !== "prompt") return false;
+      if (mode !== "assistant") p.send({ type: "command_output", text: sample });
+      const agentInvoked = mode !== "local";
+      p.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { agentInvoked } });
+      if (mode === "assistant") {
+        p.send({ type: "message_end", messageId: "sample-result", message: { role: "assistant", content: [{ type: "text", text: sample }], stopReason: "stop" } });
+      }
+      if (agentInvoked) p.send({ type: "prompt_result", id: cmd.id, agentInvoked, status: "completed", sessionSettled: true });
+      return true;
+    }, text => text.startsWith("Sample presentation"));
+    try {
+      const text = mode === "compact" ? "/compact" : "sample request";
+      const result = await adapter.sendUserMessage("conv-presentation", {
+        text, authoredText: text, files: [], onEngineEvent: event => { events.push(event); },
+      });
+      const literal = "````\n" + sample + "\n````";
+      expect(result.text).toBe(mode === "assistant" ? sample : literal);
+      if (mode === "local" || mode === "fallback") {
+        expect(events).toContainEqual(expect.objectContaining({ type: "assistant_text", text: literal }));
+      }
+    } finally {
+      await adapter.destroy();
+    }
+  });
 
   it("finishes a native compact no-op without reporting a failed or completed compaction", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-compact-noop-"));

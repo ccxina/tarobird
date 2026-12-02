@@ -1,3 +1,4 @@
+import { literalCommandOutput } from "./literal-command-output.js";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { copyFile, lstat, mkdir, rm, writeFile } from "node:fs/promises";
@@ -1048,16 +1049,8 @@ export class PiRpcAdapter implements CodexAdapter {
    * Should even that still read as an instruction, the text is withheld.
    */
   private shownNotExecuted(text: string, locale: string | undefined): string {
-    const carries = this.options.carriesHostDirectives;
-    if (!text || !carries || !carries(text)) return text;
-    // Longer than any backtick run inside, so nothing in the text can close it. Counted in a loop:
-    // a long reply can hold more runs than a call can take as arguments.
-    let longest = 2;
-    for (const run of text.match(/`+/g) ?? []) if (run.length > longest) longest = run.length;
-    const fence = "`".repeat(longest + 1);
-    const literal = `${fence}\n${text}\n${fence}`;
-    if (!carries(literal)) return literal;
-    return hostT(locale ?? "en", "[Pi] 这条命令的回复里有会被当作投递指令的文本，没有在这里显示。");
+    return literalCommandOutput(text, this.options.carriesHostDirectives,
+      () => hostT(locale ?? "en", "[Pi] 这条命令的回复里有会被当作投递指令的文本，没有在这里显示。"));
   }
 
   /** What the owner typed for this turn, trimmed, when it can be a command at all: their own message, without files. */
