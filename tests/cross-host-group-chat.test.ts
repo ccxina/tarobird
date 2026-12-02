@@ -148,6 +148,47 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     }
   });
 
+  it("reads join history names in one query with the existing source and visibility rules", async () => {
+    const { hub } = await startHub("history-authors");
+    const { db } = hub.store;
+    await db.run("INSERT INTO users(id,name,role) VALUES('reader','Current Reader','member')");
+    await db.run("INSERT INTO bots(id,name,secret_hash) VALUES('assistant','Local Assistant','fixture')");
+    const chat = await hub.store.createConversation("owner", ["assistant"], "History fixture", "history_authors", { type: "group" });
+    const rows = [
+      ["reader", "user", null],
+      ["missing-user", "user", null],
+      ["assistant", "bot", null],
+      ["assistant", "bot", JSON.stringify({ botName: "Remote Assistant" })],
+      ["assistant", "bot", "malformed"],
+      ["missing-bot", "bot", null],
+      ["reader", "user", null],
+      ["reader", "user", null],
+      ["reader", "user", null],
+    ] as const;
+    await db.transaction(async () => {
+      for (const [index, [author, kind, source]] of rows.entries()) {
+        const n = index + 1, id = `history-${n}`;
+        await db.run(`INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,created_at,bot_source_json)
+          VALUES(?,?,?,?,?,'complete',1,?,?)`, [id, chat.id, author, kind, JSON.stringify([{ type: "text", text: `Line ${n}` }]), n, source]);
+        await db.run("INSERT INTO events VALUES(?,?,'message.created',?,?)", [chat.id, 100 + n, JSON.stringify({ id }), n]);
+      }
+      await db.run("INSERT INTO message_deletions VALUES(?,?,?)", ["reader", "history-7", 7]);
+    });
+    const lookups = vi.spyOn(db, "get");
+    try {
+      const history = await db.transaction(() => Reflect.get(hub.crossHostGroups, "visibleHistoryInTransaction").call(
+        hub.crossHostGroups, "reader", chat.id, { historyVisibility: { kind: "all" }, joinedAfterSeq: 108 }, "history-8",
+      ));
+      expect(history.map(({ authorName, text }) => [authorName, text])).toEqual([
+        ["Current Reader", "Line 1"], ["User", "Line 2"], ["Local Assistant", "Line 3"],
+        ["Remote Assistant", "Line 4"], ["assistant", "Line 5"], ["missing-bot", "Line 6"],
+      ]);
+      expect(lookups.mock.calls.filter(([sql]) => /SELECT name FROM (users|bots)/.test(sql))).toHaveLength(0);
+    } finally {
+      lookups.mockRestore();
+    }
+  });
+
   it("projects only distinct active remote portraits into visible group conversations", async () => {
     const { hub } = await startHub("portrait-fixture");
     await hub.store.db.run("INSERT INTO users(id,name,role) VALUES('member','Member','member'),('outsider','Outsider','member')");

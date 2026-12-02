@@ -1903,15 +1903,16 @@ export class HubCrossHostGroups {
     if (member.joinedAfterSeq <= 0) return [];
     const limit = member.historyVisibility.kind === "recent" ? member.historyVisibility.count : 200;
     const rows = await this.store.db.all<{
-      id: string;
       author_id: string;
+      author_name: string | null;
       author_type: string;
       blocks_json: string;
       bot_source_json: string | null;
       created_at: number;
       event_seq: number;
     }>(
-      `SELECT m.id, m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq
+      `WITH history AS (
+       SELECT m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq
        FROM messages m
        JOIN events e ON e.conversation_id = m.conversation_id AND e.kind = 'message.created' AND json_extract(e.payload_json, '$.id') = m.id
        WHERE m.conversation_id = ?
@@ -1927,7 +1928,14 @@ export class HubCrossHostGroups {
              AND gd.stage = 'blind' AND gd.status IN ('running','pausing','paused','ending')
              AND m.author_type = 'bot'
          )
-       ORDER BY e.seq DESC LIMIT ?`,
+       ORDER BY e.seq DESC LIMIT ?
+       )
+       SELECT h.*, COALESCE(u.name, b.name) AS author_name
+       FROM history h
+       LEFT JOIN users u ON h.author_type = 'user' AND u.id = h.author_id
+       LEFT JOIN bots b ON h.author_type != 'user'
+         AND COALESCE(h.bot_source_json, '') = '' AND b.id = h.author_id
+       ORDER BY h.event_seq DESC`,
       [conversationId, sourceMessageId, member.joinedAfterSeq, userId, limit],
     );
 
@@ -1935,8 +1943,7 @@ export class HubCrossHostGroups {
     for (const row of rows.reverse()) {
       let authorName: string;
       if (row.author_type === "user") {
-        const u = await this.store.db.get<{ name: string }>("SELECT name FROM users WHERE id=?", [row.author_id]);
-        authorName = u?.name || "User";
+        authorName = row.author_name || "User";
       } else if (row.bot_source_json) {
         try {
           const src = JSON.parse(row.bot_source_json) as BotSource;
@@ -1945,8 +1952,7 @@ export class HubCrossHostGroups {
           authorName = row.author_id;
         }
       } else {
-        const b = await this.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [row.author_id]);
-        authorName = b?.name || row.author_id;
+        authorName = row.author_name || row.author_id;
       }
       const text = blocksText(JSON.parse(row.blocks_json) as Block[]).slice(0, 4000);
       if (!text.trim()) continue;
