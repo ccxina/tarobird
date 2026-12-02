@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { access, stat } from "node:fs/promises";
 import os from "node:os";
+import { queryOmpCatalog } from "../src/codex/omp-rpc-client.js";
+import { discoverOmpModels, resetOmpModelDiscoveryForTest } from "../src/runtime/omp-model-discovery.js";
 import { queryPiCatalog } from "../src/codex/pi-rpc-client.js";
 import { discoverPiModels, resetPiModelDiscoveryForTest } from "../src/runtime/pi-model-discovery.js";
 vi.mock("../src/codex/pi-rpc-client.js", () => ({ queryPiCatalog: vi.fn() }));
+vi.mock("../src/codex/omp-rpc-client.js", () => ({ queryOmpCatalog: vi.fn() }));
 // Removal of the workspace-free directory can be made to fail the way it does while a process still runs in it.
 const removal = vi.hoisted(() => ({ failures: 0, calls: 0 }));
 vi.mock("node:fs/promises", async importOriginal => {
@@ -104,4 +107,20 @@ describe("native Pi model discovery", () => {
     }
     await expect(access(directory)).rejects.toThrow();
   });
+});
+
+it.each(["pi", "omp"] as const)("joins a pending %s read even beyond the settled entry cap", async engine => {
+  const probe = engine === "pi" ? query : vi.mocked(queryOmpCatalog);
+  resetOmpModelDiscoveryForTest();
+  if (engine === "omp") probe.mockReset();
+  const discover = engine === "pi" ? discoverPiModels : discoverOmpModels;
+  const probes: ((value: { models: [] }) => void)[] = [];
+  probe.mockImplementation(() => new Promise(resolve => { probes.push(resolve); }));
+  const lookups = Array.from({ length: 17 }, (_, index) => discover(env, `/fixture/project-${index}`));
+  const same = discover(env, "/fixture/project-0", true);
+  const probeCount = probes.length;
+  for (const finish of probes) finish({ models: [] });
+  const results = await Promise.all([...lookups, same]);
+  expect(probeCount).toBe(17);
+  expect(results.at(-1)).toEqual(results[0]);
 });

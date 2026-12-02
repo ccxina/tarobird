@@ -85,6 +85,7 @@ const sortedEnv = (env: NodeJS.ProcessEnv) => Object.keys(env).sort().map(key =>
  * discovery caches (joining a read in progress): this cache decides freshness. */
 export class ModelCatalogCache {
   private entries = new Map<string, Entry>();
+  private pending = new Map<string, Entry>();
   constructor(private readonly options: { deepseekCatalogHome?: string } = {}, private readonly read: Reader = readModelCatalogAnswer, private readonly now: () => number = Date.now) {}
 
   key(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd?: string): string {
@@ -96,7 +97,7 @@ export class ModelCatalogCache {
   async get(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, request: ModelCatalogRequest = {}): Promise<CachedModelCatalog> {
     // Kimi reads one local file and starts no process: nothing to save.
     if (engine === "kimi") return { ...await this.read(engine, env, cwd, false, {}), readAt: this.now() };
-    const key = this.key(engine, env, executable, cwd), entry = this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
+    const key = this.key(engine, env, executable, cwd), entry = this.pending.get(key) ?? this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
     const now = this.now(), answer = (): CachedModelCatalog => ({ ...entry.value!, readAt: entry.readAt });
     if (entry.value && !request.refresh) {
       if (request.after !== undefined) {
@@ -116,7 +117,7 @@ export class ModelCatalogCache {
     return request.refresh || !entry.value ? { ...result, readAt: entry.readAt || this.now() } : answer();
   }
 
-  /** At most 64 entries; the one least recently read goes first, never the one being filed. */
+  /** Bound saved answers separately from native probes that have not returned. */
   private file(key: string, entry: Entry): void {
     this.entries.delete(key);
     if (this.entries.size >= 64) this.entries.delete(this.entries.keys().next().value!);
@@ -134,13 +135,17 @@ export class ModelCatalogCache {
       entry.retryAt = this.now() + MODEL_CATALOG_RETRY_MS;
       // A CLI may refresh its own sign-in file while answering. File the
       // answer under the state it left too, so the next request still finds it.
-      const after = this.key(engine, env, executable, cwd);
-      if (after !== key && !this.entries.has(after)) this.file(after, entry);
+      if (this.pending.get(key) === entry) {
+        this.pending.delete(key);
+        const after = this.key(engine, env, executable, cwd);
+        if (after !== key && !this.entries.has(after) && !this.pending.has(after)) this.file(after, entry);
+      }
       return result;
     });
     entry.inflight = promise;
+    this.pending.set(key, entry);
     return promise;
   }
 
-  clear(): void { this.entries.clear(); }
+  clear(): void { this.entries.clear(); this.pending.clear(); }
 }

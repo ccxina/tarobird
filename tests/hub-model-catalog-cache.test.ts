@@ -127,3 +127,15 @@ it("keeps workspaces apart only for the engines that read one, and passes the De
   expect(calls[3]!.options).toEqual({ reread: true, deepseekCatalogHome: path.join(root, "catalog") });
   calls[3]!.resolve(answer("d")); await ds;
 });
+
+it("joins the oldest in-flight probe after more than 64 distinct keys", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read);
+  const workspaces = Array.from({ length: 65 }, (_, index) => `/fixture/workspace-${index}`);
+  const original = workspaces.map(cwd => cache.get("pi", env, "pi", cwd));
+  const same = cache.get("pi", env, "pi", workspaces[0], { refresh: true });
+  const probeCount = calls.length;
+  for (const call of calls) call.resolve(answer("model"));
+  const results = await Promise.all([...original, same]);
+  expect(probeCount).toBe(65);
+  expect(results.at(-1)?.choices).toEqual(results[0]?.choices);
+});
