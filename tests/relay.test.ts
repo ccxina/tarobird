@@ -44,6 +44,42 @@ function get(port: number, route: string, servername = "hub.test", origin?: stri
 }
 function port(url: string): number { return Number(new URL(url).port); }
 
+test("one configured public slot admits one device with an active control tunnel", async () => {
+  let release: (() => void) | undefined;
+  const target = createHttpsServer(hubPair, (req, res) => {
+    res.setHeader("Connection", "close");
+    if (req.url === "/hold") release = () => res.end("held");
+    else res.end("normal");
+  });
+  await new Promise<void>(resolve => target.listen(0, "127.0.0.1", resolve));
+  const address = target.address();
+  if (!address || typeof address === "string") throw new Error("test_target_not_listening");
+  const relay = await RelayServer.start({
+    publicHost: "127.0.0.1", publicPort: 0, tunnelHost: "127.0.0.1", tunnelPort: 0,
+    serverName: "hub.test", clientFingerprint256: new X509Certificate(clientPair.cert).fingerprint256,
+    tls: { ...relayPair, ca }, maxConnections: 1,
+  });
+  const tunnel = new RelayTunnel({
+    host: "127.0.0.1", port: relay.status.tunnelPort, servername: "relay.test",
+    tls: { ...clientPair, ca }, targetHost: "127.0.0.1", targetPort: address.port,
+  });
+  tunnel.start();
+  try {
+    await expect.poll(() => relay.status.connected).toBe(true);
+    const first = get(relay.status.publicPort, "/hold").catch(error => error);
+    await expect.poll(() => typeof release).toBe("function");
+    await expect(get(relay.status.publicPort, "/busy")).rejects.toThrow();
+    release!();
+    expect(await first).toEqual({ status: 200, body: "held" });
+    await expect.poll(() => relay.status.connections).toBe(1);
+    expect(await get(relay.status.publicPort, "/again")).toEqual({ status: 200, body: "normal" });
+  } finally {
+    release?.(); tunnel.stop(); await relay.close();
+    target.closeAllConnections();
+    await new Promise<void>(resolve => target.close(() => resolve()));
+  }
+});
+
 test("authenticated relay sources isolate proof quotas, and pairing needs an invite from every source", async () => {
   const sources = new RelaySources();
   const hub = await HubServer.start({ stateDir: path.join(root, "source-isolation"), tls: hubPair, relaySources: sources });
