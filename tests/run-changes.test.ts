@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { parseRecordedPatch, recordedEdits, summarizeRecordedChanges, wholeFilePatch } from "../src/core/recorded-diff.js";
+import { parseRecordedPatch, recordedEdits, summarizeRecordedChanges, unifiedPatchFromTexts, wholeFilePatch } from "../src/core/recorded-diff.js";
 import { HubRunChanges } from "../src/hub/run-changes.js";
 import { HubStore } from "../src/hub/store.js";
 import { RunJournal } from "../src/hub/run-journal.js";
@@ -45,6 +45,60 @@ describe("recorded patch evidence", () => {
     const data = recordedEdits([edit(1, { truncated: true, changes: [{ path: "/one", diff: "x".repeat(32768) }, { path: "/two", diff: "" }] })]);
     expect(data.partial).toBe(true); expect(data.edits.every(value => value.partial)).toBe(true);
     expect(data.edits[1]!.stats.additions).toBeNull();
+  });
+  it("builds compact unified hunks from full before/after file texts", () => {
+    expect(unifiedPatchFromTexts("same\n", "same\n")).toBeUndefined();
+    const added = unifiedPatchFromTexts(undefined, "first\nsecond\n");
+    expect(added).toBe("@@ -0,0 +1,2 @@\n+first\n+second");
+    expect(parseRecordedPatch(added!)).toMatchObject({ format: "unified", additions: 2, deletions: 0, partial: false });
+    expect(parseRecordedPatch(unifiedPatchFromTexts(null, "")!)).toMatchObject({ format: "unified", additions: 0, deletions: 0, partial: false });
+    expect(parseRecordedPatch(unifiedPatchFromTexts("gone\n", "")!)).toMatchObject({ format: "unified", additions: 0, deletions: 1, partial: false });
+    expect(parseRecordedPatch(unifiedPatchFromTexts("a", "a\0b")!)).toMatchObject({ format: "binary" });
+
+    // Editing one line inside a 400-line file stays compact with exact unified line numbers.
+    const lines = Array.from({ length: 400 }, (_, i) => `export const line_${i + 1} = ${i + 1};`);
+    const before = lines.join("\n") + "\n";
+    const updated = [...lines];
+    updated[200] = "export const line_201 = 999;";
+    updated.splice(201, 0, "export const added_202 = true;");
+    const compact = unifiedPatchFromTexts(before, updated.join("\n") + "\n")!;
+    expect(compact.length).toBeLessThan(600);
+    const parsedCompact = parseRecordedPatch(compact);
+    expect(parsedCompact).toMatchObject({ format: "unified", additions: 2, deletions: 1, partial: false });
+    expect(parsedCompact.hunks).toHaveLength(1);
+    expect(parsedCompact.hunks[0]!.lines.find(l => l.kind === "delete")).toMatchObject({ oldLine: 201, newLine: null, text: "export const line_201 = 201;" });
+    expect(parsedCompact.hunks[0]!.lines.find(l => l.text === "export const added_202 = true;")).toMatchObject({ oldLine: null, newLine: 202 });
+
+    // Multi-hunk edit preserves both hunks and accurate line numbers.
+    const multi = [...lines];
+    multi[2] = "export const line_3 = 30;";
+    multi[380] = "export const line_381 = 3810;";
+    const parsedMulti = parseRecordedPatch(unifiedPatchFromTexts(before, multi.join("\n") + "\n")!);
+    expect(parsedMulti).toMatchObject({ format: "unified", additions: 2, deletions: 2, partial: false });
+    expect(parsedMulti.hunks).toHaveLength(2);
+    expect(parsedMulti.hunks[0]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 3 });
+    expect(parsedMulti.hunks[1]!.lines.find(l => l.kind === "add")).toMatchObject({ newLine: 381 });
+
+    // Trailing-newline change and CRLF normalization remain valid unified patches.
+    const eofChange = parseRecordedPatch(unifiedPatchFromTexts("alpha\nbeta", "alpha\nbeta\n")!);
+    expect(eofChange).toMatchObject({ format: "unified", additions: 1, deletions: 1, partial: false });
+    const crlf = parseRecordedPatch(unifiedPatchFromTexts("one\r\ntwo\r\n", "one\r\nTWO\r\n")!);
+    expect(crlf).toMatchObject({ format: "unified", additions: 1, deletions: 1, partial: false });
+
+    // Changes beyond the Myers distance bound fall back to a valid unified hunk instead of throwing.
+    const bigOld = Array.from({ length: 700 }, (_, i) => `old_${i}`).join("\n") + "\n";
+    const bigNew = Array.from({ length: 700 }, (_, i) => `new_${i}`).join("\n") + "\n";
+    const bigParsed = parseRecordedPatch(unifiedPatchFromTexts(bigOld, bigNew)!, 2000);
+    expect(bigParsed).toMatchObject({ format: "unified", additions: 700, deletions: 700, partial: false });
+  });
+  it("flags Antigravity edit tools lacking recorded changes as unavailable", () => {
+    const missing = summarizeRecordedChanges([
+      edit(1, { name: "write_to_file", changes: undefined }),
+      edit(2, { name: "replace_file_content", changes: undefined }),
+      edit(3, { name: "multi_replace_file_content", changes: undefined }),
+      edit(4, { name: "read_file", changes: undefined }),
+    ]);
+    expect(missing).toMatchObject({ files: 0, edits: 0, unavailable: 3, childEdits: 0 });
   });
 });
 

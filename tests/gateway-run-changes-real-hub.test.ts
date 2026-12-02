@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { isRunActive, nativeRun } from "../src/client-protocol/run.js";
-import { runChangesSummarySchema } from "../src/client-protocol/run-changes.js";
+import { runChangesSchema, runChangesSummarySchema } from "../src/client-protocol/run-changes.js";
+import { unifiedPatchFromTexts } from "../src/core/recorded-diff.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
 import { attachGateway } from "../src/gateway/service.js";
@@ -39,4 +40,117 @@ it("a reply through a real Hub and Gateway carries the counts of the edits its r
   const card = (await finished())!, run = card.type === "card" ? nativeRun(card)! : undefined;
   expect(run?.detailsUnavailable).toBeFalsy();
   expect(runChangesSummarySchema.parse(card.type === "card" ? card.extra?.runChanges : undefined)).toMatchObject({ runId: run!.id, revision: run!.revision, files: 1, edits: 1, additions: 2, deletions: 1 });
+});
+
+it("records Antigravity-style unified diffs identically in a non-Git directory and an isolated Git worktree while isolating attribution per conversation", async () => {
+  // Set up BOTH an ordinary non-Git directory AND a linked Git worktree layout (external .git gitdir redirect file).
+  const plainDir = path.join(root, "plain-workspace");
+  await mkdir(plainDir, { recursive: true });
+  const repoGitWorktreeDir = path.join(root, "git-repo", ".git", "worktrees", "isolated-379");
+  const worktreeDir = path.join(root, "git-worktree");
+  await mkdir(repoGitWorktreeDir, { recursive: true });
+  await mkdir(worktreeDir, { recursive: true });
+  await writeFile(path.join(worktreeDir, ".git"), `gitdir: ${repoGitWorktreeDir}\n`);
+  await writeFile(path.join(worktreeDir, "feature.ts"), "export const version = 1;\nexport const mode = 'old';\n");
+
+  // Unrelated dirty file already present in the isolated worktree (negative control).
+  const unrelatedDiskFile = path.join(worktreeDir, "untracked-by-other-tool.txt");
+  await writeFile(unrelatedDiskFile, "must never be attributed to any run\n");
+
+  const worktreeFeature = path.join(worktreeDir, "feature.ts");
+  const worktreeOtherConv = path.join(worktreeDir, "other-conversation.ts");
+  const plainNotes = path.join(plainDir, "notes.md");
+
+  let releaseActiveTurn!: () => void;
+  const activeGate = new Promise<void>(resolve => { releaseActiveTurn = resolve; });
+
+  gateway = await attachGateway({ stateDir, botId: "alpha", secret, engine: "antigravity", url: hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: {
+    handleAuthorizedMessage: async input => {
+      if (input.text === "edit-worktree-conv-a") {
+        const before = "export const version = 1;\nexport const mode = 'old';\n";
+        const after = "export const version = 2;\nexport const mode = 'new';\nexport const ready = true;\n";
+        await writeFile(worktreeFeature, after);
+        await input.onEngineEvent?.({ type: "tool_use", toolName: "edit_file", toolUseId: "ag_wt_1", toolInput: { Path: worktreeFeature } });
+        await input.onEngineEvent?.({ type: "tool_result", toolName: "edit_file", toolUseId: "ag_wt_1", changes: [{ path: worktreeFeature, diff: unifiedPatchFromTexts(before, after)! }] });
+        await activeGate;
+        return { text: "Updated feature.ts in isolated worktree." };
+      }
+      if (input.text === "edit-worktree-conv-b") {
+        const created = "export const convB = true;\n";
+        await writeFile(worktreeOtherConv, created);
+        await input.onEngineEvent?.({ type: "tool_use", toolName: "write_file", toolUseId: "ag_wt_2", toolInput: { Path: worktreeOtherConv } });
+        await input.onEngineEvent?.({ type: "tool_result", toolName: "write_file", toolUseId: "ag_wt_2", changes: [{ path: worktreeOtherConv, diff: unifiedPatchFromTexts(undefined, created)! }] });
+        return { text: "Created other-conversation.ts in the same worktree." };
+      }
+      if (input.text === "edit-plain-dir") {
+        const created = "# Plain Dir\n\nNo git metadata here.\n";
+        await writeFile(plainNotes, created);
+        await input.onEngineEvent?.({ type: "tool_use", toolName: "write_file", toolUseId: "ag_plain_1", toolInput: { Path: plainNotes } });
+        await input.onEngineEvent?.({ type: "tool_result", toolName: "write_file", toolUseId: "ag_plain_1", changes: [{ path: plainNotes, diff: unifiedPatchFromTexts(undefined, created)! }] });
+        return { text: "Created notes.md in plain directory." };
+      }
+      // Read-only turn in the same dirty worktree.
+      await input.onEngineEvent?.({ type: "tool_use", toolName: "read_file", toolUseId: "ag_ro_1", toolInput: { Path: worktreeFeature } });
+      await input.onEngineEvent?.({ type: "tool_result", toolName: "read_file", toolUseId: "ag_ro_1", output: "ok" });
+      return { text: "Read only." };
+    },
+  } });
+
+  const waitForBotRun = async (conversationId: string, predicate: (active: boolean) => boolean) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const snap = await hub.store.snapshot("owner", conversationId);
+      for (const message of snap.messages) {
+        if (message.authorType !== "bot") continue;
+        const card = message.blocks.find(b => b.type === "card" && !!nativeRun(b));
+        if (card?.type === "card" && predicate(isRunActive(nativeRun(card)!.phase))) return { message, card, run: nativeRun(card)! };
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`timed_out_waiting_for_run:${conversationId}`);
+  };
+
+  const convA = await hub.store.createConversation("owner", ["alpha"], "Worktree A", "wt_conv_a");
+  await hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "m_wt_a", text: "edit-worktree-conv-a", attachments: [] });
+
+  // While active: extra.runChanges is withheld and HubRunChanges reports state="active" (not "not_recorded").
+  const activeA = await waitForBotRun(convA.id, active => active);
+  expect(activeA.card.extra?.runChanges).toBeUndefined();
+  const activeEvidence = runChangesSchema.parse(await hub.runChanges.read("owner", activeA.message.id, { conversationId: convA.id, botId: "alpha", runId: activeA.run.id }, new AbortController().signal, async () => {}));
+  expect(activeEvidence.state).toBe("active");
+
+  releaseActiveTurn();
+  const doneA = await waitForBotRun(convA.id, active => !active);
+  const summaryA = runChangesSummarySchema.parse(doneA.card.extra?.runChanges);
+  expect(summaryA).toMatchObject({ runId: doneA.run.id, revision: doneA.run.revision, files: 1, edits: 1, additions: 3, deletions: 2, unavailable: 0, childEdits: 0 });
+  const listA = runChangesSchema.parse(await hub.runChanges.read("owner", doneA.message.id, { conversationId: convA.id, botId: "alpha", runId: doneA.run.id }, new AbortController().signal, async () => {}));
+  expect(listA.state).toBe("recorded");
+  expect(listA.items.map(i => i.path)).toEqual([worktreeFeature]);
+
+  // Negative control: Conversation B edits a different file in the SAME isolated Git worktree.
+  const convB = await hub.store.createConversation("owner", ["alpha"], "Worktree B", "wt_conv_b");
+  await hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "m_wt_b", text: "edit-worktree-conv-b", attachments: [] });
+  const doneB = await waitForBotRun(convB.id, active => !active);
+  const listB = runChangesSchema.parse(await hub.runChanges.read("owner", doneB.message.id, { conversationId: convB.id, botId: "alpha", runId: doneB.run.id }, new AbortController().signal, async () => {}));
+  expect(listB.items.map(i => i.path)).toEqual([worktreeOtherConv]);
+  // Re-read Conv A after Conv B's edit in the same worktree: zero cross-conversation leakage.
+  const listAAfterB = runChangesSchema.parse(await hub.runChanges.read("owner", doneA.message.id, { conversationId: convA.id, botId: "alpha", runId: doneA.run.id }, new AbortController().signal, async () => {}));
+  expect(listAAfterB.items.map(i => i.path)).toEqual([worktreeFeature]);
+
+  // Ordinary non-Git directory works identically.
+  const convPlain = await hub.store.createConversation("owner", ["alpha"], "Plain Dir", "plain_conv");
+  await hub.store.sendMessage("owner", { conversationId: convPlain.id, clientMsgId: "m_plain", text: "edit-plain-dir", attachments: [] });
+  const donePlain = await waitForBotRun(convPlain.id, active => !active);
+  expect(runChangesSummarySchema.parse(donePlain.card.extra?.runChanges)).toMatchObject({ files: 1, edits: 1, additions: 3, deletions: 0, unavailable: 0 });
+  const listPlain = runChangesSchema.parse(await hub.runChanges.read("owner", donePlain.message.id, { conversationId: convPlain.id, botId: "alpha", runId: donePlain.run.id }, new AbortController().signal, async () => {}));
+  expect(listPlain.items.map(i => i.path)).toEqual([plainNotes]);
+
+  // Completed read-only turn in the same dirty worktree produces 0 changes (no false positive).
+  const convRo = await hub.store.createConversation("owner", ["alpha"], "Read Only", "ro_conv");
+  await hub.store.sendMessage("owner", { conversationId: convRo.id, clientMsgId: "m_ro", text: "read-only", attachments: [] });
+  const doneRo = await waitForBotRun(convRo.id, active => !active);
+  expect(runChangesSummarySchema.parse(doneRo.card.extra?.runChanges)).toMatchObject({ files: 0, edits: 0, additions: 0, deletions: 0, unavailable: 0, childEdits: 0 });
+  const listRo = runChangesSchema.parse(await hub.runChanges.read("owner", doneRo.message.id, { conversationId: convRo.id, botId: "alpha", runId: doneRo.run.id }, new AbortController().signal, async () => {}));
+  expect(listRo.state).toBe("not_recorded");
+  expect(listRo.items).toEqual([]);
 });
