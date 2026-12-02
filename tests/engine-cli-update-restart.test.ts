@@ -2207,4 +2207,117 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     expect(m2Replies[0]).toContain("CODEX_REPLY[toctou-v3|");
     expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
   }, 60_000);
+
+  it("defers back to CLI-install wait if CLI disappears while the replacement worker's first queue.take response is in flight", async () => {
+    const root = await makeTempDir("cli-update-first-pull-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "pull-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "pull-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-first-pull", name: "First Pull Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "first_pull_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "First Pull Conv", "conv-first-pull");
+
+    // Hold Turn 1 on pull-v1, queue Turn 2, and confirm idle restart for pull-v2.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "fp-1", text: "HOLD_TURN_PULL_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_PULL_1")), 15_000, "first_pull_t1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "fp-2", text: "SURVIVES_FIRST_PULL_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    await writeSyntheticCodexCli(codexBin, { gen: "pull-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "first_pull_v2_confirmed");
+
+    // Suspend the replacement worker's FIRST queue.take response right after SQLite marks dispatched=1!
+    let pullInterceptArmed = false;
+    let pullPaused!: () => void;
+    const pullPausedPromise = new Promise<void>(resolve => { pullPaused = resolve; });
+    let releasePull!: () => void;
+    const releasePullPromise = new Promise<void>(resolve => { releasePull = resolve; });
+    const originalConversationForBot = hub.store.conversationForBot.bind(hub.store);
+    const spy = vi.spyOn(hub.store, "conversationForBot").mockImplementation(async (botId, conversationId) => {
+      const value = await originalConversationForBot(botId, conversationId);
+      if (pullInterceptArmed && botId === bot.id && conversationId === conv.id) {
+        const row = await hub.store.db.get<{ status: string; dispatched: number }>(
+          "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+          [bot.id, msg2.id],
+        );
+        if (row?.status === "pending" && row.dispatched === 1) {
+          pullInterceptArmed = false;
+          pullPaused();
+          await releasePullPromise;
+        }
+      }
+      return value;
+    });
+    cleanups.push(async () => { releasePull(); spy.mockRestore(); });
+
+    // Arm intercept right before releasing Turn 1 so pid1 exits cleanly and pid2's first queue.take pauses in flight.
+    pullInterceptArmed = true;
+    await unlink(gateFile);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("HOLD_TURN_PULL_1")), 15_000, "first_pull_t1_done");
+    await pullPausedPromise;
+
+    const pid2 = mgr.childPids().get(bot.id);
+    expect(pid2).toBeDefined();
+    expect(pid2).not.toBe(pid1);
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_FIRST_PULL_GAP"))).toBe(false);
+
+    // Delete CLI while pid2's first queue.take response is in flight, then release the Hub response!
+    await unlink(codexBin);
+    releasePull();
+
+    // pid2 MUST detect the missing CLI upon queue.take return, defer without acking or posting error replies,
+    // notify parent via worker.cli_not_ready, exit 75 cleanly, and return BotManager to CLI-install wait!
+    await until(() => mgr.childPids().get(bot.id) === undefined && mgr.serviceStatus(bot.id).text.includes("等待引擎 CLI 安装完成"), 15_000, "first_pull_returned_to_wait");
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap?.status).toBe("pending");
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_FIRST_PULL_GAP"))).toBe(false);
+
+    // Restore CLI as pull-v3 -> fresh pid3 spawns after settle, replays Turn 2, and runs it strictly once on pull-v3!
+    await writeSyntheticCodexCli(codexBin, { gen: "pull-v3", logFile, gateFile, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1 && pid !== pid2;
+    }, 15_000, "first_pull_respawned_on_v3");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_FIRST_PULL_GAP")), 20_000, "first_pull_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_PULL_1"))).toContain("CODEX_REPLY[pull-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_FIRST_PULL_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[pull-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
 });
