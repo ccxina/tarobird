@@ -1,5 +1,5 @@
 import { isPluginSandboxSupported } from "./plugin-sandbox-runtime.js";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import {
   AlertTriangle,
   BadgeCheck,
@@ -176,6 +176,7 @@ type PendingInstallReview =
       entry: PluginCatalogEntry;
       sanitizedDomains: string[];
       blockedDomains: string[];
+      fromVersion?: string;
     }
   | {
       kind: "local-dev";
@@ -185,6 +186,17 @@ type PendingInstallReview =
 const EMPTY_PLUGIN_STORE: PluginStoreState = { allowThirdParty: false, developerMode: false, installed: {} };
 const noopSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY_PLUGIN_STORE;
+
+function isCatalogTrustError(code: string | undefined): boolean {
+  return (
+    code === "catalog_signature_invalid"
+    || code === "catalog_signature_context_mismatch"
+    || code === "catalog_rollback_rejected"
+    || code === "catalog_schema_invalid"
+    || code === "catalog_invalid_json"
+    || code === "catalog_public_key_invalid"
+  );
+}
 
 function splitDeclaredDomains(domains: readonly string[]): {
   sanitizedDomains: string[];
@@ -223,6 +235,10 @@ export function PluginsView({
     activeRegistry ? activeRegistry.subscribe : noopSubscribe,
     activeRegistry ? activeRegistry.getSnapshot : emptySnapshot,
   );
+  const connectionState = useSyncExternalStore(
+    useCallback((listener) => (connection ? connection.subscribe(listener) : noopSubscribe()), [connection]),
+    () => connection?.state,
+  );
   const [tab, setTab] = useState<MarketplaceTab>("discover");
   const [category, setCategory] = useState<MarketplaceCategory>("all");
   const [query, setQuery] = useState("");
@@ -233,7 +249,82 @@ export function PluginsView({
   const [confirmThirdParty, setConfirmThirdParty] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
+  const [catalogNotice, setCatalogNotice] = useState<{ text: string; error?: boolean }>();
+  const autoRefreshedKeyRef = useRef<string>("");
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const searchId = useId();
+
+  const refreshOfficialCatalog = useCallback(async (userInitiated: boolean) => {
+    if (!activeRegistry) return;
+    if (!connection || connectionState?.status !== "online") {
+      if (userInitiated) {
+        setCatalogNotice({ text: t("主机离线，当前显示已校验缓存或内置插件目录。") });
+      }
+      return;
+    }
+    if (!connectionState.officialPluginCatalogAvailable) {
+      if (userInitiated) {
+        setCatalogNotice({ text: t("请更新主机以使用官方在线插件目录。") });
+      }
+      return;
+    }
+    setCatalogRefreshing(true);
+    try {
+      const response = await connection.fetchOfficialPluginCatalog(true);
+      if (!mountedRef.current) return;
+      const applied = activeRegistry.applyOfficialCatalogResponse(response);
+      if (applied.refreshError) {
+        if (applied.refreshError === "catalog_public_key_unconfigured") {
+          setCatalogNotice(userInitiated ? { text: t("当前主机未配置官方目录签名公钥，已使用内置目录。") } : undefined);
+        } else if (isCatalogTrustError(applied.refreshError)) {
+          setCatalogNotice({
+            text: applied.source === "cached"
+              ? t("官方插件目录签名校验未通过，已拒绝更新并保留上次已校验目录；已安装插件不受影响。")
+              : t("官方插件目录签名校验未通过，已回退到内置目录；已安装插件不受影响。"),
+            error: true,
+          });
+        } else {
+          setCatalogNotice({
+            text: applied.source === "cached"
+              ? t("无法连接官方插件目录，已继续使用上次已校验目录；已安装插件不受影响。")
+              : t("无法连接官方插件目录，已继续使用内置目录；已安装插件不受影响。"),
+          });
+        }
+      } else {
+        setCatalogNotice(undefined);
+        if (userInitiated) {
+          setFeedback({
+            text: applied.catalogVersion > 0
+              ? t("已刷新官方插件目录（v{0}）", applied.catalogVersion)
+              : t("已刷新官方插件目录"),
+          });
+        }
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      const current = activeRegistry.getOfficialCatalogState();
+      setCatalogNotice({
+        text: current.source === "cached"
+          ? t("无法连接官方插件目录，已继续使用上次已校验目录；已安装插件不受影响。")
+          : t("无法连接官方插件目录，已继续使用内置目录；已安装插件不受影响。"),
+      });
+    } finally {
+      if (mountedRef.current) setCatalogRefreshing(false);
+    }
+  }, [activeRegistry, connection, connectionState?.status, connectionState?.officialPluginCatalogAvailable]);
+
+  useEffect(() => {
+    if (!activeRegistry || !connection || connectionState?.status !== "online" || !connectionState.officialPluginCatalogAvailable) return;
+    const key = `${activeRegistry.getScopeId()}:${connection.identity.hubPublicKey ?? ""}`;
+    if (autoRefreshedKeyRef.current === key) return;
+    autoRefreshedKeyRef.current = key;
+    void refreshOfficialCatalog(false);
+  }, [activeRegistry, connection, connectionState?.status, connectionState?.officialPluginCatalogAvailable, refreshOfficialCatalog]);
 
   useEffect(() => {
     if (!backActionRef) return;
@@ -258,7 +349,15 @@ export function PluginsView({
     };
   }, [backActionRef, uninstallTarget, reviewTarget, selectedPluginId]);
 
-  const catalog = useMemo(() => (activeRegistry ?? defaultPluginRegistry).catalogForPlatform(platform), [activeRegistry, platform]);
+  const compatibilityOverrides = useMemo(() => ({
+    hostCapabilities: connectionState?.hostCapabilities ?? activeRegistry?.getOfficialCatalogState().hostCapabilities,
+    sandboxSupported,
+  }), [connectionState?.hostCapabilities, activeRegistry, state, sandboxSupported]);
+
+  const catalog = useMemo(
+    () => (activeRegistry ?? defaultPluginRegistry).catalogForPlatform(platform, compatibilityOverrides),
+    [activeRegistry, state, platform, compatibilityOverrides],
+  );
   const installedList = useMemo(() => (activeRegistry ? activeRegistry.installedForPlatform(platform) : []), [activeRegistry, state.installed, platform]);
   const localDevInstalled = useMemo(
     () => installedList.filter((item) => item.sourceKind === "local-dev"),
@@ -338,11 +437,11 @@ export function PluginsView({
     ? allEntries.find((entry) => entry.manifest.id === selectedPluginId)
     : undefined;
 
-  const openReview = (entry: PluginCatalogEntry) => {
+  const openReview = (entry: PluginCatalogEntry, fromVersion?: string) => {
     if (!sandboxSupported || !entry.manifest.official) return;
     setConsentError(undefined);
     const { sanitizedDomains, blockedDomains } = splitDeclaredDomains(entry.manifest.domains);
-    setReviewTarget({ kind: "catalog", entry, sanitizedDomains, blockedDomains });
+    setReviewTarget({ kind: "catalog", entry, sanitizedDomains, blockedDomains, fromVersion });
   };
 
   const closeReview = () => {
@@ -364,14 +463,27 @@ export function PluginsView({
     setFeedback(undefined);
     try {
       if (target.kind === "catalog") {
+        const isUpdate = !!target.fromVersion;
         await activeRegistry.install(target.entry, {
           grantedCapabilities: manifest.capabilities,
           grantedDomains: target.sanitizedDomains,
+          compatibilityContext: {
+            platform,
+            hostCapabilities: connectionState?.hostCapabilities ?? activeRegistry.getOfficialCatalogState().hostCapabilities,
+            sandboxSupported,
+          },
+          loadArtifact: connection
+            ? (item) => connection.fetchOfficialPluginArtifact(item.manifest.id, item.manifest.version, item.manifest.artifact.sizeBytes)
+            : undefined,
           loadCanvasBundle: connection ? () => connection.fetchInfiniteCanvasArtifact() : undefined,
         });
         setReviewTarget(undefined);
         setConsentError(undefined);
-        setFeedback({ text: t("已安装插件「{0}」", displayTitle(manifest, locale)) });
+        setFeedback({
+          text: isUpdate
+            ? t("已更新插件「{0}」至 v{1}", displayTitle(manifest, locale), manifest.version)
+            : t("已安装插件「{0}」", displayTitle(manifest, locale)),
+        });
       } else {
         const installed = await activeRegistry.installPreparedLocalDev(target.prepared, {
           grantedCapabilities: target.prepared.manifest.capabilities,
@@ -386,18 +498,26 @@ export function PluginsView({
       const message = code === "canvas_agent_unavailable"
         ? t("请更新主机以安装无限画布扩展。")
         : code === "plugin_size_mismatch"
-        ? t("校验失败：插件构建产物的体积与声明不符，已阻止安装。")
-        : code === "plugin_hash_mismatch"
-          ? t("校验失败：插件构建产物的 SHA-256 哈希不匹配，已阻止安装。")
-          : code === "plugin_catalog_mismatch"
-            ? t("插件与内置目录不一致，已阻止安装。")
-            : code === "plugin_third_party_disabled"
-              ? t("请先开启「允许第三方插件」后再安装。")
-              : code === "plugin_developer_mode_disabled"
-                ? t("请先开启开发者模式后再加载本地插件。")
-                : code === "plugin_official_id_reserved"
-                  ? t("本地开发插件不能使用官方保留的插件 ID。")
-                  : t("插件安装失败：{0}", code);
+          ? t("校验失败：插件构建产物的体积与声明不符，已阻止安装。")
+          : code === "plugin_hash_mismatch"
+            ? t("校验失败：插件构建产物的 SHA-256 哈希不匹配，已阻止安装。")
+            : code === "plugin_incompatible"
+              ? t("当前客户端、主机或运行环境不兼容此插件版本，已阻止安装。")
+              : code === "plugin_catalog_unverified"
+                ? t("官方插件目录尚未通过签名校验，请刷新目录后重试。")
+                : code === "plugin_artifact_unavailable"
+                  ? t("无法下载官方插件构建产物，请稍后重试；已安装插件不受影响。")
+                  : code === "official_plugin_catalog_unavailable"
+                    ? t("请更新主机以使用官方在线插件目录。")
+                    : code === "plugin_catalog_mismatch"
+                      ? t("插件与内置目录不一致，已阻止安装。")
+                      : code === "plugin_third_party_disabled"
+                        ? t("请先开启「允许第三方插件」后再安装。")
+                        : code === "plugin_developer_mode_disabled"
+                          ? t("请先开启开发者模式后再加载本地插件。")
+                          : code === "plugin_official_id_reserved"
+                            ? t("本地开发插件不能使用官方保留的插件 ID。")
+                            : t("插件安装失败：{0}", code);
       setConsentError(message);
       setFeedback({ text: message, error: true });
     } finally {
@@ -469,7 +589,9 @@ export function PluginsView({
     const isBusy = busyId === manifest.id;
     const thirdPartyBlocked = !manifest.official && installed?.sourceKind !== "local-dev" && !state.allowThirdParty;
     const primaryContribution = manifest.contributions[0];
-    const updateEntry = installed && activeRegistry ? activeRegistry.hasUpdate(manifest.id) : undefined;
+    const updateEntry = installed && activeRegistry
+      ? activeRegistry.hasUpdate(manifest.id, platform, compatibilityOverrides)
+      : undefined;
 
     if (!installed && catalogEntry) {
       return (
@@ -488,26 +610,37 @@ export function PluginsView({
     if (!installed) return null;
 
     if (compact) {
-      if (installed.enabled && primaryContribution && onOpenContribution) {
-        return (
-          <button
-            type="button"
-            className="primary"
-            disabled={!sandboxSupported || !manifest.official}
-            onClick={() => openContribution(manifest, primaryContribution)}
-          >
-            {t("打开")}
-          </button>
-        );
-      }
       return (
-        <button
-          type="button"
-          className={installed.enabled ? "secondary" : "primary"}
-          onClick={() => activeRegistry?.setEnabled(manifest.id, !installed.enabled)}
-        >
-          {installed.enabled ? t("停用") : t("启用")}
-        </button>
+        <>
+          {updateEntry && (
+            <button
+              type="button"
+              className="secondary"
+              disabled={isBusy || !sandboxSupported || !updateEntry.manifest.official}
+              onClick={() => openReview(updateEntry, installed.manifest.version)}
+            >
+              <RefreshCw size={13}/>{t("更新到 v{0}", updateEntry.manifest.version)}
+            </button>
+          )}
+          {installed.enabled && primaryContribution && onOpenContribution ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={!sandboxSupported || !manifest.official}
+              onClick={() => openContribution(manifest, primaryContribution)}
+            >
+              {t("打开")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={installed.enabled ? "secondary" : "primary"}
+              onClick={() => activeRegistry?.setEnabled(manifest.id, !installed.enabled)}
+            >
+              {installed.enabled ? t("停用") : t("启用")}
+            </button>
+          )}
+        </>
       );
     }
 
@@ -535,7 +668,7 @@ export function PluginsView({
             type="button"
             className="secondary"
             disabled={isBusy || !sandboxSupported || !updateEntry.manifest.official}
-            onClick={() => openReview(updateEntry)}
+            onClick={() => openReview(updateEntry, installed.manifest.version)}
           >
             <RefreshCw size={14}/>{t("更新到 v{0}", updateEntry.manifest.version)}
           </button>
@@ -558,7 +691,9 @@ export function PluginsView({
     const description = displayDescription(manifest, locale);
     const publisher = pluginPublisherLabel(manifest, installed?.sourceKind);
     const cat = pluginMarketplaceCategory(manifest);
-    const updateEntry = installed && activeRegistry ? activeRegistry.hasUpdate(manifest.id) : undefined;
+    const updateEntry = installed && activeRegistry
+      ? activeRegistry.hasUpdate(manifest.id, platform, compatibilityOverrides)
+      : undefined;
 
     if (variant === "featured") {
       return (
@@ -573,7 +708,9 @@ export function PluginsView({
             {installed && (
               <span className="plugin-featured-installed-pill">
                 <CheckCircle2 size={12}/>
-                {installed.enabled ? t("已安装") : t("已停用")}
+                {updateEntry
+                  ? t("可更新 v{0}", updateEntry.manifest.version)
+                  : installed.enabled ? t("已安装") : t("已停用")}
               </span>
             )}
           </div>
@@ -728,12 +865,16 @@ export function PluginsView({
     ? (reviewTarget.kind === "catalog" ? reviewTarget.blockedDomains : reviewTarget.prepared.blockedDomains)
     : [];
 
+  const reviewIsUpdate = reviewTarget?.kind === "catalog" && !!reviewTarget.fromVersion;
+
   const consentOverlay = reviewTarget && reviewManifest && (
     <div className="plugin-consent-backdrop" role="presentation">
-      <section className="plugin-consent-box" role="alertdialog" aria-label={t("安装前权限确认")}>
+      <section className="plugin-consent-box" role="alertdialog" aria-label={reviewIsUpdate ? t("更新前权限确认") : t("安装前权限确认")}>
         <header>
           <strong>
-            {t("确认安装「{0}」v{1}", displayTitle(reviewManifest, locale), reviewManifest.version)}
+            {reviewTarget.kind === "catalog" && reviewTarget.fromVersion
+              ? t("确认更新「{0}」v{1} → v{2}", displayTitle(reviewManifest, locale), reviewTarget.fromVersion, reviewManifest.version)
+              : t("确认安装「{0}」v{1}", displayTitle(reviewManifest, locale), reviewManifest.version)}
             {reviewTarget.kind === "local-dev" && (
               <>{" "}<span className="plugin-badge is-dev">{t("本地开发")}</span></>
             )}
@@ -768,7 +909,8 @@ export function PluginsView({
         <div className="plugin-consent-actions">
           <button type="button" className="secondary" onClick={closeReview}>{t("取消")}</button>
           <button type="button" className="primary" disabled={busyId === reviewManifest.id} onClick={() => void performInstall(reviewTarget)}>
-            <Download size={14}/>{t("确认并安装")}
+            {reviewIsUpdate ? <RefreshCw size={14}/> : <Download size={14}/>}
+            {reviewIsUpdate ? t("确认并更新") : t("确认并安装")}
           </button>
         </div>
       </section>
@@ -1029,6 +1171,17 @@ export function PluginsView({
             </button>
           )}
         </label>
+        {connection && (
+          <button
+            type="button"
+            className="secondary plugins-refresh-button"
+            disabled={catalogRefreshing || connectionState?.status !== "online"}
+            onClick={() => void refreshOfficialCatalog(true)}
+          >
+            <RefreshCw size={14} className={catalogRefreshing ? "is-spinning" : undefined} aria-hidden="true"/>
+            {catalogRefreshing ? t("正在刷新…") : t("刷新目录")}
+          </button>
+        )}
       </div>
 
       {tab !== "developer" && (
@@ -1057,6 +1210,13 @@ export function PluginsView({
         <p className="plugins-phone-note" role="status">
           {t("手机端仅显示支持移动端的插件；仅限桌面端的插件（如无限画布）已自动隐藏。")}
         </p>
+      )}
+
+      {catalogNotice && (
+        <div className={`plugins-feedback plugins-catalog-notice${catalogNotice.error ? " is-error" : ""}`} role={catalogNotice.error ? "alert" : "status"}>
+          {catalogNotice.error ? <AlertTriangle size={15}/> : <RefreshCw size={15}/>}
+          <span>{catalogNotice.text}</span>
+        </div>
       )}
 
       {feedback && (

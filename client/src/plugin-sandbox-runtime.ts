@@ -7,6 +7,7 @@ import {
   type PluginCapability,
   type PluginHostResponse,
 } from "../../src/client-protocol/plugins.js";
+import type { PluginRuntimeFamily } from "../../src/client-protocol/plugin-catalog.js";
 import { handleCanvasNodeRequest, type NodeConsent } from "./canvas-node-host.js";
 import { writeClipboardText } from "./clipboard-write.js";
 import { handleCanvasDataRequest, requireCanvasStorageAccess } from "./canvas-data-store.js";
@@ -29,6 +30,22 @@ export function isPluginSandboxSupported(): boolean {
     : isElectron() ? "electron"
       : isDesktop() ? "native-desktop" : "web";
   return supportsPluginEngine(runtime, navigator.userAgent);
+}
+
+export function detectPluginRuntimeFamily(
+  runtime?: "electron" | "native-desktop" | "native-mobile" | "web",
+  userAgent?: string,
+): PluginRuntimeFamily {
+  const env = runtime ?? (typeof navigator === "undefined"
+    ? "web"
+    : Capacitor.isNativePlatform() ? "native-mobile"
+      : isElectron() ? "electron"
+        : isDesktop() ? "native-desktop" : "web");
+  const ua = userAgent ?? (typeof navigator === "undefined" ? "" : navigator.userAgent);
+  if (env === "web") {
+    return supportsPluginEngine("web", ua) ? "web-chromium" : "web";
+  }
+  return env;
 }
 
 /** Unambiguous per-plugin KV storage key (`/` is forbidden in pluginId). */

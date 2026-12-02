@@ -1,4 +1,5 @@
 import "./plugin-crypto.js";
+import { version as CLIENT_APP_VERSION } from "../package.json";
 import { isElectron } from "./desktop-bridge.js";
 import canvasArtifact from "./infinite-canvas-artifact.json";
 import canvasCatalog from "./infinite-canvas-catalog.json";
@@ -18,22 +19,60 @@ import {
   type PluginPlatform,
 } from "../../src/client-protocol/plugins.js";
 import {
+  evaluateOfficialPluginCompatibility,
+  isOfficialManifestUpgrade,
+  officialPluginCatalogEntrySchema,
+  officialPluginCatalogResponseSchema,
+  type OfficialPluginCatalogEntry,
+  type OfficialPluginCatalogResponse,
+  type OfficialPluginCatalogSource,
+  type OfficialPluginCompatibility,
+  type OfficialPluginCompatibilityContext,
+  type OfficialPluginIncompatibilityReason,
+} from "../../src/client-protocol/plugin-catalog.js";
+import {
 
   QUICK_SCRATCHPAD_BUNDLE_HTML,
 } from "./plugin-bundles.js";
 import {
+  detectPluginRuntimeFamily,
+  isPluginSandboxSupported,
   pluginStorageBucketKey,
   sanitizePluginDomain,
   type PluginKvStore,
 } from "./plugin-sandbox-runtime.js";
 
 export type { PluginKvStore, PluginCredentialVault };
+export { CLIENT_APP_VERSION };
 
 export const PLUGIN_STORE_KEY = "tarobird.plugins.v1";
 
 export type PluginCatalogEntry = {
   manifest: PluginManifest;
   bundleHtml?: string;
+  compatibility?: OfficialPluginCompatibility;
+  /** True when the entry originates from a verified remote official catalog. */
+  remoteCatalog?: boolean;
+};
+
+export type OfficialCatalogState = {
+  source: OfficialPluginCatalogSource;
+  catalogVersion: number;
+  publishedAt?: string;
+  verifiedAt?: number;
+  hostVersion?: string;
+  hostCapabilities: string[];
+  entries: OfficialPluginCatalogEntry[];
+  refreshError?: string;
+  /** True once the current Hub session delivered a cryptographically verified
+   * catalog response. Cached localStorage metadata alone never grants runtime
+   * sandbox admission. */
+  runtimeVerified: boolean;
+};
+
+export type IncompatibleOfficialPluginEntry = {
+  entry: PluginCatalogEntry;
+  reasons: OfficialPluginIncompatibilityReason[];
 };
 
 export const OFFICIAL_PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
@@ -107,6 +146,8 @@ export type PreparedLocalDevPlugin = {
 
 export type PluginInstallGrantOptions = {
   loadCanvasBundle?: () => Promise<string>;
+  loadArtifact?: (entry: PluginCatalogEntry) => Promise<string>;
+  compatibilityContext?: Partial<OfficialPluginCompatibilityContext>;
   grantedCapabilities?: readonly PluginCapability[];
   grantedDomains?: readonly string[];
 };
@@ -357,6 +398,20 @@ export function clearLegacyCanvasCredentials(factory = globalThis.indexedDB): Pr
   return clearing;
 }
 
+function emptyOfficialCatalogState(): OfficialCatalogState {
+  return {
+    source: "bundled",
+    catalogVersion: 0,
+    hostCapabilities: [],
+    entries: [],
+    runtimeVerified: false,
+  };
+}
+
+function manifestIdentityKey(manifest: PluginManifest): string {
+  return `${manifest.id}\0${manifest.version}\0${manifest.artifact.sha256.toLowerCase()}`;
+}
+
 export class PluginRegistry {
   private readonly hasInjectedVault: boolean;
   private readonly canvasStore?: Pick<CanvasDataStore, "clear">;
@@ -365,6 +420,10 @@ export class PluginRegistry {
   readonly kvStore?: PluginKvStore;
   private readonly bundleStore?: PluginBundleStore;
   private readonly catalog: PluginCatalogEntry[];
+  private officialCatalog: OfficialCatalogState = emptyOfficialCatalogState();
+  /** In-memory Hub-verified official manifests (current + minisign-verified history).
+   * Populated ONLY by `applyOfficialCatalogResponse`, never by localStorage cache. */
+  private verifiedOfficialManifests = new Map<string, PluginManifest>();
   private scopeId: string;
   private idbStoredIds = new Set<string>();
   private state: PluginStoreState;
@@ -398,6 +457,7 @@ export class PluginRegistry {
     }
     this.scopeId = options?.scopeId?.trim() || "default";
     this.catalog = [...(options?.catalog ?? [...OFFICIAL_PLUGIN_CATALOG, ...THIRD_PARTY_PLUGIN_CATALOG])];
+    this.officialCatalog = this.loadOfficialCatalogDisplayCache();
     this.state = this.load();
     void clearLegacyCanvasCredentials().catch(() => undefined);
     void this.hydrateBundles();
@@ -405,6 +465,67 @@ export class PluginRegistry {
 
   private storeKey(): string {
     return this.scopeId === "default" ? PLUGIN_STORE_KEY : `${PLUGIN_STORE_KEY}.${this.scopeId}`;
+  }
+
+  private officialCatalogCacheKey(): string {
+    return `${this.storeKey()}.officialCatalog`;
+  }
+
+  private loadOfficialCatalogDisplayCache(): OfficialCatalogState {
+    const raw = this.storage.getItem(this.officialCatalogCacheKey());
+    if (!raw) return emptyOfficialCatalogState();
+    try {
+      const parsed = JSON.parse(raw) as {
+        catalogVersion?: unknown;
+        publishedAt?: unknown;
+        verifiedAt?: unknown;
+        hostVersion?: unknown;
+        hostCapabilities?: unknown;
+        entries?: unknown;
+      };
+      if (typeof parsed.catalogVersion !== "number" || !Number.isInteger(parsed.catalogVersion) || parsed.catalogVersion <= 0) {
+        return emptyOfficialCatalogState();
+      }
+      if (!Array.isArray(parsed.entries)) return emptyOfficialCatalogState();
+      const entries: OfficialPluginCatalogEntry[] = [];
+      for (const item of parsed.entries) {
+        const res = officialPluginCatalogEntrySchema.safeParse(item);
+        if (res.success) entries.push(res.data);
+      }
+      return {
+        source: "cached",
+        catalogVersion: parsed.catalogVersion,
+        publishedAt: typeof parsed.publishedAt === "string" ? parsed.publishedAt : undefined,
+        verifiedAt: typeof parsed.verifiedAt === "number" && Number.isFinite(parsed.verifiedAt) ? parsed.verifiedAt : undefined,
+        hostVersion: typeof parsed.hostVersion === "string" ? parsed.hostVersion : undefined,
+        hostCapabilities: Array.isArray(parsed.hostCapabilities)
+          ? parsed.hostCapabilities.filter((c): c is string => typeof c === "string")
+          : [],
+        entries,
+        runtimeVerified: false,
+      };
+    } catch {
+      return emptyOfficialCatalogState();
+    }
+  }
+
+  private persistOfficialCatalogDisplayCache(next: OfficialCatalogState): void {
+    try {
+      if ((next.source === "remote" || next.source === "cached") && next.catalogVersion > 0) {
+        this.storage.setItem(this.officialCatalogCacheKey(), JSON.stringify({
+          catalogVersion: next.catalogVersion,
+          publishedAt: next.publishedAt,
+          verifiedAt: next.verifiedAt,
+          hostVersion: next.hostVersion,
+          hostCapabilities: next.hostCapabilities,
+          entries: next.entries,
+        }));
+      } else if (next.source === "bundled") {
+        this.storage.removeItem(this.officialCatalogCacheKey());
+      }
+    } catch {
+      // Non-fatal: catalog stays usable in memory.
+    }
   }
 
   getScopeId(): string {
@@ -416,9 +537,69 @@ export class PluginRegistry {
     if (this.scopeId === clean) return;
     this.scopeId = clean;
     this.inlineCanvasPending.clear();
+    this.verifiedOfficialManifests.clear();
+    this.officialCatalog = this.loadOfficialCatalogDisplayCache();
     this.state = this.load();
     for (const listener of this.listeners) listener();
     void this.hydrateBundles();
+  }
+
+  getOfficialCatalogState(): OfficialCatalogState {
+    return this.officialCatalog;
+  }
+
+  /** Applies a Hub-verified official plugin catalog response. Never installs,
+   * enables, or updates any installed plugin automatically. */
+  applyOfficialCatalogResponse(raw: OfficialPluginCatalogResponse): OfficialCatalogState {
+    const parsed = officialPluginCatalogResponseSchema.parse(raw);
+    for (const entry of parsed.entries) {
+      this.verifiedOfficialManifests.set(manifestIdentityKey(entry.manifest), entry.manifest);
+    }
+    for (const manifest of parsed.verifiedManifests ?? []) {
+      this.verifiedOfficialManifests.set(manifestIdentityKey(manifest), manifest);
+    }
+    const next: OfficialCatalogState = {
+      source: parsed.source,
+      catalogVersion: parsed.catalogVersion,
+      publishedAt: parsed.publishedAt,
+      verifiedAt: parsed.verifiedAt,
+      hostVersion: parsed.hostVersion,
+      hostCapabilities: [...parsed.hostCapabilities],
+      entries: parsed.entries,
+      refreshError: parsed.refreshError,
+      runtimeVerified: true,
+    };
+    this.officialCatalog = next;
+    this.persistOfficialCatalogDisplayCache(next);
+    // Notify React useSyncExternalStore consumers without mutating installed plugins.
+    this.state = { ...this.state, installed: { ...this.state.installed } };
+    for (const listener of this.listeners) listener();
+    void this.hydrateBundles();
+    return next;
+  }
+
+  private matchesVerifiedOfficialManifest(manifest: PluginManifest): boolean {
+    const match = this.verifiedOfficialManifests.get(manifestIdentityKey(manifest));
+    return !!match && JSON.stringify(match) === JSON.stringify(manifest);
+  }
+
+  /** Whether an installed record is an active, integrity-backed official plugin
+   * admitted by either the compiled-in catalog or a Hub minisign-verified catalog. */
+  isVerifiedOfficialRecord(record: InstalledPluginRecord): boolean {
+    if (!record.enabled || record.sourceKind !== "official" || !record.manifest.official || !record.bundleHtml) {
+      return false;
+    }
+    const bundledMatch = this.catalog.some((entry) =>
+      entry.manifest.official
+      && JSON.stringify(entry.manifest) === JSON.stringify(record.manifest)
+      && (entry.bundleHtml === undefined || entry.bundleHtml === record.bundleHtml));
+    if (bundledMatch) return true;
+    return this.matchesVerifiedOfficialManifest(record.manifest);
+  }
+
+  /** Whether an installed record is the verified official Infinite Canvas plugin. */
+  isVerifiedOfficialCanvas(record: InstalledPluginRecord): boolean {
+    return record.manifest.id === OFFICIAL_CANVAS_PLUGIN_ID && this.isVerifiedOfficialRecord(record);
   }
 
   private async hydrateBundles(): Promise<void> {
@@ -450,11 +631,21 @@ export class PluginRegistry {
           }
         }
         if (this.scopeId !== scope) return;
-        if (html && id === OFFICIAL_CANVAS_PLUGIN_ID) {
-          const pinned = pinnedCanvasManifest(this.catalog);
-          if (!pinned || !matchesPinnedCanvas(current, pinned) ||
-            new TextEncoder().encode(html).length !== pinned.artifact.sizeBytes ||
-            !(await verifyPluginArtifactHash(html, pinned.artifact.sha256))) html = null;
+        if (html && current.sourceKind === "official") {
+          const expectedSize = current.manifest.artifact.sizeBytes;
+          const expectedSha = current.manifest.artifact.sha256;
+          if (id === OFFICIAL_CANVAS_PLUGIN_ID) {
+            const pinned = pinnedCanvasManifest(this.catalog);
+            const admittedCanvas = matchesPinnedCanvas(current, pinned) || this.matchesVerifiedOfficialManifest(current.manifest);
+            if (!admittedCanvas ||
+              new TextEncoder().encode(html).byteLength !== expectedSize ||
+              !(await verifyPluginArtifactHash(html, expectedSha))) html = null;
+          } else if (
+            new TextEncoder().encode(html).byteLength !== expectedSize ||
+            !(await verifyPluginArtifactHash(html, expectedSha))
+          ) {
+            html = null;
+          }
         }
         if (this.scopeId !== scope) return;
         const latest = this.state.installed[id];
@@ -582,8 +773,65 @@ export class PluginRegistry {
 
   getSnapshot = (): PluginStoreState => this.state;
 
-  catalogForPlatform(platform: PluginPlatform): PluginCatalogEntry[] {
-    return this.catalog.filter((entry) => entry.manifest.platforms.includes(platform));
+  buildCompatibilityContext(
+    platform: PluginPlatform,
+    overrides?: Partial<OfficialPluginCompatibilityContext>,
+  ): OfficialPluginCompatibilityContext {
+    return {
+      clientVersion: overrides?.clientVersion ?? CLIENT_APP_VERSION,
+      hostVersion: overrides?.hostVersion ?? this.officialCatalog.hostVersion,
+      hostCapabilities: overrides?.hostCapabilities ?? this.officialCatalog.hostCapabilities,
+      platform,
+      runtime: overrides?.runtime ?? detectPluginRuntimeFamily(),
+      sandboxSupported: overrides?.sandboxSupported ?? isPluginSandboxSupported(),
+    };
+  }
+
+  private mergedCatalogForPlatform(
+    platform: PluginPlatform,
+    overrides?: Partial<OfficialPluginCompatibilityContext>,
+  ): { compatible: PluginCatalogEntry[]; incompatible: IncompatibleOfficialPluginEntry[] } {
+    const ctx = this.buildCompatibilityContext(platform, overrides);
+    const merged = new Map<string, PluginCatalogEntry>();
+    for (const entry of this.catalog) {
+      if (entry.manifest.platforms.includes(platform)) {
+        merged.set(entry.manifest.id, entry);
+      }
+    }
+    const incompatible: IncompatibleOfficialPluginEntry[] = [];
+    for (const remote of this.officialCatalog.entries) {
+      const candidate: PluginCatalogEntry = {
+        manifest: remote.manifest,
+        compatibility: remote.compatibility,
+        remoteCatalog: true,
+      };
+      const check = evaluateOfficialPluginCompatibility(remote, ctx);
+      if (!check.compatible) {
+        incompatible.push({ entry: candidate, reasons: check.reasons });
+        continue;
+      }
+      const existing = merged.get(remote.manifest.id);
+      if (!existing) {
+        merged.set(remote.manifest.id, candidate);
+      } else if (existing.manifest.official && isOfficialManifestUpgrade(remote.manifest, existing.manifest)) {
+        merged.set(remote.manifest.id, candidate);
+      }
+    }
+    return { compatible: [...merged.values()], incompatible };
+  }
+
+  catalogForPlatform(
+    platform: PluginPlatform,
+    overrides?: Partial<OfficialPluginCompatibilityContext>,
+  ): PluginCatalogEntry[] {
+    return this.mergedCatalogForPlatform(platform, overrides).compatible;
+  }
+
+  incompatibleOfficialCatalog(
+    platform: PluginPlatform,
+    overrides?: Partial<OfficialPluginCompatibilityContext>,
+  ): IncompatibleOfficialPluginEntry[] {
+    return this.mergedCatalogForPlatform(platform, overrides).incompatible;
   }
 
   installedForPlatform(platform: PluginPlatform): InstalledPluginRecord[] {
@@ -604,10 +852,15 @@ export class PluginRegistry {
     return out;
   }
 
-  hasUpdate(pluginId: string): PluginCatalogEntry | undefined {
+  hasUpdate(
+    pluginId: string,
+    platform?: PluginPlatform,
+    overrides?: Partial<OfficialPluginCompatibilityContext>,
+  ): PluginCatalogEntry | undefined {
     const current = this.state.installed[pluginId];
     if (!current || current.sourceKind === "local-dev") return undefined;
-    const entry = this.catalog.find((item) => item.manifest.id === pluginId);
+    const effectivePlatform = platform ?? current.manifest.platforms[0] ?? "desktop";
+    const entry = this.catalogForPlatform(effectivePlatform, overrides).find((item) => item.manifest.id === pluginId);
     if (!entry) return undefined;
     const cmp = comparePluginVersions(entry.manifest.version, current.manifest.version);
     if (cmp > 0) return entry;
@@ -679,10 +932,40 @@ export class PluginRegistry {
     if (
       pluginId.startsWith("tarobird.")
       || this.catalog.some((item) => item.manifest.official && item.manifest.id === pluginId)
+      || this.officialCatalog.entries.some((item) => item.manifest.id === pluginId)
       || this.state.installed[pluginId]?.sourceKind === "official"
     ) {
       throw new Error("plugin_official_id_reserved");
     }
+  }
+
+  private resolvePinnedCatalogEntry(
+    requested: PluginManifest,
+    options?: PluginInstallGrantOptions,
+  ): PluginCatalogEntry {
+    const bundled = this.catalog.find((item) => item.manifest.id === requested.id);
+    if (bundled && JSON.stringify(requested) === JSON.stringify(pluginManifestSchema.parse(bundled.manifest))) {
+      return bundled;
+    }
+    const remote = this.officialCatalog.entries.find((item) => item.manifest.id === requested.id);
+    if (!remote) throw new Error("plugin_catalog_mismatch");
+    if (!this.officialCatalog.runtimeVerified) throw new Error("plugin_catalog_unverified");
+    const remoteManifest = pluginManifestSchema.parse(remote.manifest);
+    if (JSON.stringify(requested) !== JSON.stringify(remoteManifest)) {
+      throw new Error("plugin_catalog_mismatch");
+    }
+    if (bundled?.manifest.official && !isOfficialManifestUpgrade(remoteManifest, bundled.manifest)) {
+      throw new Error("plugin_catalog_mismatch");
+    }
+    const platform = options?.compatibilityContext?.platform ?? remoteManifest.platforms[0] ?? "desktop";
+    const compat = evaluateOfficialPluginCompatibility(
+      remote,
+      this.buildCompatibilityContext(platform, options?.compatibilityContext),
+    );
+    if (!compat.compatible) {
+      throw new Error("plugin_incompatible");
+    }
+    return { manifest: remoteManifest, compatibility: remote.compatibility, remoteCatalog: true };
   }
 
   async install(
@@ -690,14 +973,17 @@ export class PluginRegistry {
     options?: PluginInstallGrantOptions,
   ): Promise<InstalledPluginRecord> {
     const requested = pluginManifestSchema.parse(entry.manifest);
-    const pinned = this.catalog.find(item => item.manifest.id === requested.id);
-    if (!pinned) throw new Error("plugin_catalog_mismatch");
+    const pinned = this.resolvePinnedCatalogEntry(requested, options);
     const manifest = pluginManifestSchema.parse(pinned.manifest);
-    if (JSON.stringify(requested) !== JSON.stringify(manifest)) throw new Error("plugin_catalog_mismatch");
     if (!manifest.official && !this.state.allowThirdParty) throw new Error("plugin_third_party_disabled");
     const scope = this.scopeId;
     this.assertNotClearing(scope, manifest.id);
-    const bundleHtml = entry.bundleHtml ?? (manifest.id === OFFICIAL_CANVAS_PLUGIN_ID ? await options?.loadCanvasBundle?.() : undefined);
+    const bundleHtml = entry.bundleHtml
+      ?? (options?.loadArtifact
+        ? await options.loadArtifact(pinned)
+        : manifest.id === OFFICIAL_CANVAS_PLUGIN_ID
+          ? await options?.loadCanvasBundle?.()
+          : undefined);
     if (bundleHtml === undefined) throw new Error("plugin_artifact_missing");
     const actualSizeBytes = new TextEncoder().encode(bundleHtml).byteLength;
     if (actualSizeBytes !== manifest.artifact.sizeBytes) {
@@ -715,7 +1001,7 @@ export class PluginRegistry {
     const record: InstalledPluginRecord = {
       manifest,
       bundleHtml,
-      enabled: true,
+      enabled: previous ? previous.enabled : true,
       installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
       sourceKind: manifest.official ? "official" : "third-party",
       grantedCapabilities: reviewedCapabilities,

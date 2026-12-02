@@ -1,0 +1,355 @@
+import { test, expect } from "@playwright/test";
+import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import http from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  OFFICIAL_PLUGIN_CATALOG_CAPABILITY,
+  type OfficialPluginCatalog,
+  type OfficialPluginCatalogEntry,
+} from "../../src/client-protocol/plugin-catalog.js";
+import { HubServer } from "../../src/hub/server.js";
+import { preparePairing } from "./fixtures/pairing-invite.js";
+import { openWorkspacePage } from "./fixtures/mobile.js";
+
+function createTestMinisignKeypair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  const keyId = randomBytes(8);
+  const pubPayload = Buffer.concat([Buffer.from("Ed", "ascii"), keyId, rawPub]).toString("base64");
+  const rawPublicKey = `untrusted comment: e2e test minisign key\n${pubPayload}`;
+  const encodedPublicKey = Buffer.from(`${rawPublicKey}\n`, "utf8").toString("base64");
+  return { keyId, privateKey, encodedPublicKey };
+}
+
+function signMinisign(data: Buffer, keypair: ReturnType<typeof createTestMinisignKeypair>, catalogVersion: number) {
+  const trustedComment = `catalog:official-v1\tcatalog_version:${catalogVersion}\tfile:official-catalog.v1.json`;
+  const digest = createHash("blake2b512").update(data).digest();
+  const rawSig = cryptoSign(null, digest, keypair.privateKey);
+  const globalSig = cryptoSign(
+    null,
+    Buffer.concat([rawSig, Buffer.from(trustedComment, "utf8")]),
+    keypair.privateKey,
+  );
+  const sigLine = Buffer.concat([Buffer.from("ED", "ascii"), keypair.keyId, rawSig]).toString("base64");
+  const text = [
+    "untrusted comment: e2e test catalog sig",
+    sigLine,
+    `trusted comment: ${trustedComment}`,
+    globalSig.toString("base64"),
+  ].join("\n");
+  return Buffer.from(`${text}\n`, "utf8").toString("base64");
+}
+
+function buildPluginEntry(options: {
+  id: string;
+  name: string;
+  nameZh: string;
+  version: string;
+  html: string;
+  downloadUrl: string;
+  capabilities?: OfficialPluginCatalogEntry["manifest"]["capabilities"];
+  domains?: string[];
+  compatibility?: OfficialPluginCatalogEntry["compatibility"];
+}): OfficialPluginCatalogEntry {
+  const bytes = Buffer.from(options.html, "utf8");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  return {
+    manifest: {
+      schemaVersion: 1,
+      id: options.id,
+      name: options.name,
+      nameZh: options.nameZh,
+      version: options.version,
+      description: `${options.name} official test plugin`,
+      descriptionZh: `${options.nameZh}官方测试扩展`,
+      icon: "sparkles",
+      source: { repository: "cloveric/tarobird-plugins", commit: "123456789abc" },
+      artifact: { sha256, sizeBytes: bytes.byteLength },
+      entry: `${options.id}-${options.version}.html`,
+      platforms: ["desktop", "phone"],
+      contributions: [
+        { kind: "side-panel", id: "main", title: options.name, titleZh: options.nameZh, icon: "sparkles" },
+      ],
+      domains: options.domains ?? [],
+      capabilities: options.capabilities ?? ["theme.read"],
+      requiresHost: false,
+      official: true,
+    },
+    download: { url: options.downloadUrl },
+    ...(options.compatibility ? { compatibility: options.compatibility } : {}),
+  };
+}
+
+test.describe("Official Plugin Catalog Discovery & Updates (#385)", () => {
+  test("discovers new official plugins & updates without upgrading TaroBird, enforces compatibility, consent, integrity, invalid-signature rejection, and offline fallback", async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 1280, height: 820 });
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "official-catalog-e2e-"));
+    const keypair = createTestMinisignKeypair();
+
+    const weatherV1Html = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.0.0\">Weather Card v1.0.0</main></body></html>";
+    const weatherV2Html = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.1.0\">Weather Card v1.1.0</main></body></html>";
+    const weatherV2TamperedSameLen = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.1.0\">Weather Card X1.1.0</main></body></html>";
+    expect(Buffer.byteLength(weatherV2TamperedSameLen)).toBe(Buffer.byteLength(weatherV2Html));
+    const unitHelperHtml = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.0.0\">Unit Helper v1.0.0</main></body></html>";
+
+    let catalogBytes = Buffer.alloc(0);
+    let signatureText = "";
+    let servedWeatherV2 = weatherV2Html;
+
+    const fixtureServer = http.createServer((req, res) => {
+      if (req.url === "/official-catalog.v1.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(catalogBytes);
+        return;
+      }
+      if (req.url === "/official-catalog.v1.json.sig") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(signatureText);
+        return;
+      }
+      if (req.url === "/weather-card-1.0.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(weatherV1Html);
+        return;
+      }
+      if (req.url === "/weather-card-1.1.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(servedWeatherV2);
+        return;
+      }
+      if (req.url === "/unit-helper-1.0.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(unitHelperHtml);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => fixtureServer.listen(0, "127.0.0.1", () => resolve()));
+    let fixtureClosed = false;
+    const closeFixture = async () => {
+      if (fixtureClosed) return;
+      fixtureClosed = true;
+      await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+    };
+    const origin = `http://127.0.0.1:${(fixtureServer.address() as { port: number }).port}`;
+
+    const publishCatalog = (version: number, entries: OfficialPluginCatalogEntry[], invalidSignature = false) => {
+      const payload: OfficialPluginCatalog = {
+        schemaVersion: 1,
+        catalogVersion: version,
+        publishedAt: "2026-12-02T12:00:00Z",
+        repository: "cloveric/tarobird-plugins",
+        entries,
+      };
+      catalogBytes = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+      signatureText = invalidSignature
+        ? signMinisign(Buffer.from("invalid-payload", "utf8"), keypair, version)
+        : signMinisign(catalogBytes, keypair, version);
+    };
+
+    const weatherV1 = buildPluginEntry({
+      id: "tarobird.weather-card",
+      name: "Weather Card",
+      nameZh: "天气卡片",
+      version: "1.0.0",
+      html: weatherV1Html,
+      downloadUrl: `${origin}/weather-card-1.0.0.html`,
+      capabilities: ["theme.read", "network.domains"],
+      domains: ["api.open-meteo.com"],
+      compatibility: {
+        minClientVersion: "1.7.0",
+        minHostVersion: "1.7.0",
+        requiredHostCapabilities: [OFFICIAL_PLUGIN_CATALOG_CAPABILITY],
+        platforms: ["desktop"],
+        runtimes: ["electron", "web-chromium"],
+      },
+    });
+    const weatherV2 = buildPluginEntry({
+      id: "tarobird.weather-card",
+      name: "Weather Card",
+      nameZh: "天气卡片",
+      version: "1.1.0",
+      html: weatherV2Html,
+      downloadUrl: `${origin}/weather-card-1.1.0.html`,
+      capabilities: ["theme.read", "network.domains", "clipboard.write"],
+      domains: ["api.open-meteo.com"],
+      compatibility: {
+        minClientVersion: "1.7.0",
+        minHostVersion: "1.7.0",
+        requiredHostCapabilities: [OFFICIAL_PLUGIN_CATALOG_CAPABILITY],
+        platforms: ["desktop"],
+        runtimes: ["electron", "web-chromium"],
+      },
+    });
+    const unitHelper = buildPluginEntry({
+      id: "tarobird.unit-helper",
+      name: "Unit Helper",
+      nameZh: "单位换算",
+      version: "1.0.0",
+      html: unitHelperHtml,
+      downloadUrl: `${origin}/unit-helper-1.0.0.html`,
+      compatibility: {
+        minClientVersion: "1.7.0",
+        minHostVersion: "1.7.0",
+        platforms: ["desktop", "phone"],
+        runtimes: ["electron", "web-chromium"],
+      },
+    });
+    const futureClientPlugin = buildPluginEntry({
+      id: "tarobird.future-client",
+      name: "Future Client Plugin",
+      nameZh: "未来客户端插件",
+      version: "1.0.0",
+      html: weatherV1Html,
+      downloadUrl: `${origin}/weather-card-1.0.0.html`,
+      compatibility: { minClientVersion: "99.0.0" },
+    });
+    const futureHostPlugin = buildPluginEntry({
+      id: "tarobird.future-host",
+      name: "Future Host Plugin",
+      nameZh: "未来主机插件",
+      version: "1.0.0",
+      html: weatherV1Html,
+      downloadUrl: `${origin}/weather-card-1.0.0.html`,
+      compatibility: { minHostVersion: "99.0.0" },
+    });
+    const electronOnlyPlugin = buildPluginEntry({
+      id: "tarobird.electron-only",
+      name: "Electron Only Plugin",
+      nameZh: "仅限桌面壳插件",
+      version: "1.0.0",
+      html: weatherV1Html,
+      downloadUrl: `${origin}/weather-card-1.0.0.html`,
+      compatibility: { runtimes: ["electron"] },
+    });
+
+    // Catalog v1: 1 compatible new plugin + 3 incompatible plugins (client, host, runtime).
+    publishCatalog(1, [weatherV1, futureClientPlugin, futureHostPlugin, electronOnlyPlugin]);
+
+    const hub = await HubServer.start({
+      stateDir: path.join(root, "hub"),
+      clientDir: path.resolve("dist"),
+      pluginArtifactsDir: path.resolve("../dist/plugins"),
+      officialPluginCatalog: {
+        publicKey: keypair.encodedPublicKey,
+        catalogUrl: `${origin}/official-catalog.v1.json`,
+        signatureUrl: `${origin}/official-catalog.v1.json.sig`,
+        allowedOrigins: [origin],
+        hostVersion: "1.7.0",
+      },
+    });
+
+    try {
+      await hub.profile.update({ name: "官方目录主机", revision: 0 });
+      await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+      await hub.store.createConversation("owner", ["alpha"], "插件目录验收", "catalog_chat");
+
+      await page.goto(hub.url);
+      await preparePairing(page, hub);
+      await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+      await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+      await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+      await expect(page.getByRole("heading", { name: "插件目录验收", level: 1 })).toBeVisible();
+
+      // 1. Open Plugin Center -> catalog v1 auto-refreshes; compatible new plugin appears (NOT auto-installed!), incompatible plugins are hidden.
+      await openWorkspacePage(page, "插件市场");
+      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      await expect(modal).toBeVisible();
+      const weatherCard = modal.locator('[data-plugin-id="tarobird.weather-card"]').first();
+      await expect(weatherCard).toBeVisible({ timeout: 15_000 });
+      await expect(weatherCard).toContainText("v1.0.0");
+      await expect(modal.getByRole("tab", { name: /已安装/ }).locator(".plugins-tab-count")).toHaveText("0");
+      await expect(modal.locator('[data-plugin-id="tarobird.future-client"]')).toHaveCount(0);
+      await expect(modal.locator('[data-plugin-id="tarobird.future-host"]')).toHaveCount(0);
+      await expect(modal.locator('[data-plugin-id="tarobird.electron-only"]')).toHaveCount(0);
+
+      // 2. Install Weather Card v1.0.0 after reviewing requested capabilities & domains -> opens & runs in sandbox!
+      await weatherCard.getByRole("button", { name: "下载并安装" }).click();
+      const consent = modal.locator(".plugin-consent-box");
+      await expect(consent).toContainText("确认安装「天气卡片」v1.0.0");
+      await expect(consent).toContainText("api.open-meteo.com");
+      await consent.getByRole("button", { name: "确认并安装" }).click();
+      await expect(modal.getByRole("tab", { name: /已安装/ }).locator(".plugins-tab-count")).toHaveText("1", { timeout: 15_000 });
+      await weatherCard.getByRole("button", { name: "打开" }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect.poll(async () => {
+        const guest = page.frames().find((f) => f.url() === "about:srcdoc");
+        if (!guest) return null;
+        return guest.evaluate(() => document.getElementById("plugin-root")?.textContent ?? "").catch(() => null);
+      }, { timeout: 10_000 }).toBe("Weather Card v1.0.0");
+      await page.locator("aside.conversation-side-panel.plugin-side-panel").getByRole("button", { name: "关闭侧边面板", exact: true }).click();
+
+      // 3. Publish catalog v2 (new plugin Unit Helper + Weather Card update to v1.1.0) against the SAME running App & Host!
+      publishCatalog(2, [weatherV2, unitHelper, futureClientPlugin]);
+      await openWorkspacePage(page, "插件市场");
+      await expect(modal).toBeVisible();
+      await expect(modal.locator('[data-plugin-id="tarobird.unit-helper"]').first()).toBeVisible({ timeout: 15_000 });
+      // Unit Helper is NOT auto-installed; Weather Card stays at v1.0.0 until approved, showing update action + target version v1.1.0!
+      await expect(modal.getByRole("tab", { name: /已安装/ }).locator(".plugins-tab-count")).toHaveText("1");
+      await expect(weatherCard).toContainText("v1.0.0");
+      await expect(weatherCard).toContainText("可更新 v1.1.0");
+      const updateBtn = weatherCard.getByRole("button", { name: "更新到 v1.1.0" });
+      await expect(updateBtn).toBeVisible();
+
+      // 4. Mismatched artifact hash during update is rejected safely; installed v1.0.0 remains intact!
+      servedWeatherV2 = weatherV2TamperedSameLen;
+      await updateBtn.click();
+      await expect(consent).toContainText("确认更新「天气卡片」v1.0.0 → v1.1.0");
+      await expect(consent).toContainText("写入剪贴板");
+      await consent.getByRole("button", { name: "确认并更新" }).click();
+      await expect(consent.locator(".plugins-feedback.is-error")).toContainText("SHA-256", { timeout: 15_000 });
+      await consent.locator(".plugin-consent-actions").getByRole("button", { name: "取消", exact: true }).click();
+      await expect(weatherCard).toContainText("v1.0.0");
+      await expect(weatherCard).toContainText("可更新 v1.1.0");
+
+      // 5. Restore valid v1.1.0 bundle -> explicit approval upgrades Weather Card to v1.1.0 & sandbox renders v1.1.0!
+      servedWeatherV2 = weatherV2Html;
+      await updateBtn.click();
+      await consent.getByRole("button", { name: "确认并更新" }).click();
+      await expect(modal.locator(".plugins-feedback").last()).toContainText("已更新插件「天气卡片」至 v1.1.0", { timeout: 15_000 });
+      await expect(weatherCard).toContainText("v1.1.0");
+      await expect(weatherCard.getByRole("button", { name: "更新到 v1.1.0" })).toHaveCount(0);
+
+      // 6. Serve invalid catalog signature -> click Refresh -> rejected safely, last verified catalog & installed plugin stay intact!
+      publishCatalog(3, [weatherV2], true);
+      await modal.getByRole("button", { name: "刷新目录", exact: true }).click();
+      await expect(modal.locator(".plugins-catalog-notice.is-error")).toContainText("官方插件目录签名校验未通过", { timeout: 15_000 });
+      await expect(modal.locator('[data-plugin-id="tarobird.unit-helper"]').first()).toBeVisible();
+      await expect(weatherCard).toContainText("v1.1.0");
+
+      // 7. Stop fixture server (offline), reload entire page, launch installed Weather Card directly from header BEFORE opening Plugin Center,
+      //    then reopen Plugin Center -> last verified catalog stays usable & installed v1.1.0 stays runnable!
+      await closeFixture();
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "插件目录验收", level: 1 })).toBeVisible({ timeout: 20_000 });
+
+      // Direct launch from header without opening Plugin Center first (verifies cache-only Hub minisign re-verification).
+      await page.locator(".conversation-header .plugin-panel-trigger").first().click();
+      await expect.poll(async () => {
+        const guest = page.frames().find((f) => f.url() === "about:srcdoc");
+        if (!guest) return null;
+        return guest.evaluate(() => document.getElementById("plugin-root")?.textContent ?? "").catch(() => null);
+      }, { timeout: 10_000 }).toBe("Weather Card v1.1.0");
+      await page.locator("aside.conversation-side-panel.plugin-side-panel").getByRole("button", { name: "关闭侧边面板", exact: true }).click();
+
+      await openWorkspacePage(page, "插件市场");
+      await expect(modal).toBeVisible();
+      await expect(modal.locator(".plugins-catalog-notice")).toContainText("无法连接官方插件目录", { timeout: 15_000 });
+      await expect(modal.locator('[data-plugin-id="tarobird.unit-helper"]').first()).toBeVisible();
+      await expect(modal.locator('[data-plugin-id="tarobird.weather-card"]').first()).toContainText("v1.1.0");
+    } finally {
+      await page.close();
+      await hub.close();
+      await closeFixture();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

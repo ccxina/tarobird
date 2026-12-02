@@ -1,5 +1,5 @@
 import { useCanvasNodeConsent } from "./CanvasNodeConsent.js";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { PLUGIN_HOST_PROTOCOL } from "../../src/client-protocol/plugins.js";
 import {
   isPinnedCanvas,
@@ -22,15 +22,15 @@ import {
 
 export { handlePluginHostMessage, isPluginSandboxSupported } from "./plugin-sandbox-runtime.js";
 
-/** Until arbitrary HTML has an independently verified runtime, only the known
- * reviewed artifacts may be executable. Folder imports receive no guest frame.
- * Today that is the two built-in SHA-256-pinned plugins, in desktop Chromium and
- * Electron only. This gate is the only barrier: a child frame the guest creates
- * runs in an unpatched realm, and WebRTC to a TURN server has not been proven
- * blocked. Before admitting any other HTML plugin, add an Electron WebRTC
- * policy, refuse guest frame creation and run a real TURN probe. */
-function isReviewedPlugin(plugin: InstalledPluginRecord): boolean {
+/** Until arbitrary HTML has an independently verified runtime, only known
+ * reviewed official artifacts may execute: either compiled-in SHA-256-pinned
+ * plugins or entries from a minisign-verified official catalog whose exact
+ * manifest, sizeBytes, and SHA-256 were verified by the Host and client.
+ * Local-dev folders, unsigned third-party HTML, and unverified localStorage
+ * records receive no guest frame. */
+function isReviewedPlugin(plugin: InstalledPluginRecord, registry: PluginRegistry): boolean {
   if (isPinnedCanvas(plugin)) return true;
+  if (registry.isVerifiedOfficialRecord(plugin)) return true;
   return plugin.enabled && plugin.sourceKind === "official" && OFFICIAL_PLUGIN_CATALOG.some(entry =>
     entry.bundleHtml !== undefined && entry.bundleHtml === plugin.bundleHtml
     && JSON.stringify(entry.manifest) === JSON.stringify(plugin.manifest));
@@ -41,6 +41,8 @@ type DomainPromptState = {
   reason?: string;
   resolve: (result: { granted: boolean; domain?: string; grantedDomains?: string[] }) => void;
 };
+
+const noopConnectionSubscribe = () => () => {};
 
 /** Isolated iframe runtime for an installed plugin. Loads the runtime-appropriate
  * `plugin-sandbox.html` shell inside `sandbox="allow-scripts"` WITHOUT `allow-same-origin`
@@ -65,9 +67,45 @@ export function PluginSandboxFrame({
   tabId?: string;
 }) {
   const activeRegistry = registry;
+  useSyncExternalStore(activeRegistry.subscribe, activeRegistry.getSnapshot);
+  const connectionState = useSyncExternalStore(
+    useCallback((listener) => (connection ? connection.subscribe(listener) : noopConnectionSubscribe()), [connection]),
+    () => connection?.state,
+  );
   const locale = useLocale();
   const supported = isPluginSandboxSupported();
-  const admitted = supported && isReviewedPlugin(plugin);
+  const catalogVerified = activeRegistry.getOfficialCatalogState().runtimeVerified;
+  const admitted = supported && isReviewedPlugin(plugin, activeRegistry);
+  const isOfficialCanvas = isPinnedCanvas(plugin) || activeRegistry.isVerifiedOfficialCanvas(plugin);
+  const [verifyingCatalog, setVerifyingCatalog] = useState(false);
+  const [catalogCheckAttempted, setCatalogCheckAttempted] = useState(false);
+
+  const awaitingCatalogCheck = !admitted
+    && supported
+    && plugin.sourceKind === "official"
+    && !catalogVerified
+    && !catalogCheckAttempted
+    && !!connection
+    && (connectionState?.status === "connecting"
+      || (connectionState?.status === "online" && !!connectionState.officialPluginCatalogAvailable));
+
+  useEffect(() => {
+    if (admitted || !supported || plugin.sourceKind !== "official" || catalogVerified || catalogCheckAttempted) return;
+    if (!connection || connectionState?.status !== "online" || !connectionState.officialPluginCatalogAvailable) return;
+    let cancelled = false;
+    setVerifyingCatalog(true);
+    void connection.fetchOfficialPluginCatalog(false)
+      .then((res) => { if (!cancelled) activeRegistry.applyOfficialCatalogResponse(res); })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setVerifyingCatalog(false);
+          setCatalogCheckAttempted(true);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [admitted, supported, plugin.sourceKind, catalogVerified, catalogCheckAttempted, connection, connectionState?.status, connectionState?.officialPluginCatalogAvailable, activeRegistry]);
+
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [domainPrompt, setDomainPrompt] = useState<DomainPromptState | null>(null);
   const domainPromptRef = useRef<DomainPromptState | null>(null);
@@ -76,14 +114,14 @@ export function PluginSandboxFrame({
   const frameTitle = title ?? (locale === "zh" ? plugin.manifest.nameZh ?? plugin.manifest.name : plugin.manifest.name);
   const grantedDomainsKey = plugin.grantedDomains.join(",");
   const bundleReady = plugin.bundleHtml.length > 0;
-  const frameKey = `${activeRegistry.getScopeId()}:${plugin.grantedCapabilities.join(",")}:${plugin.manifest.id}:${plugin.manifest.version}:${plugin.manifest.artifact.sha256}:${plugin.installedAt}:${grantedDomainsKey}:${bundleReady ? "1" : "0"}`;
+  const frameKey = `${activeRegistry.getScopeId()}:${plugin.grantedCapabilities.join(",")}:${plugin.manifest.id}:${plugin.manifest.version}:${plugin.manifest.artifact.sha256}:${plugin.installedAt}:${grantedDomainsKey}:${bundleReady ? "1" : "0"}:${admitted ? "1" : "0"}`;
   const nodeConsent = useCanvasNodeConsent(frameKey);
   const sensitiveActions = useMemo(() => createPluginSensitiveActionGate(), [frameKey]);
   useLayoutEffect(() => () => sensitiveActions.cancel(), [sensitiveActions]);
   const sandboxSrc = resolvePluginSandboxSrc();
   const wrappedDoc = useMemo(
-    () => (admitted && bundleReady ? wrapSandboxedDocument(plugin.bundleHtml, isPinnedCanvas(plugin) ? [] : plugin.grantedDomains) : ""),
-    [admitted, bundleReady, plugin],
+    () => (admitted && bundleReady ? wrapSandboxedDocument(plugin.bundleHtml, isOfficialCanvas ? [] : plugin.grantedDomains) : ""),
+    [admitted, bundleReady, plugin, isOfficialCanvas],
   );
 
   const initializedKeyRef = useRef<string>("");
@@ -121,7 +159,7 @@ export function PluginSandboxFrame({
 
   const canvasAgentClients = useMemo(() => new Map<string, Window>(), [connection, conversationId, windowId, tabId, frameKey]);
   const canvasAgent = useMemo<CanvasAgentBridgeAdapter | undefined>(() => {
-    if (!isPinnedCanvas(plugin) || !connection || !conversationId || !windowId || !tabId || !plugin.grantedCapabilities.includes("canvas.agent")) {
+    if (!isOfficialCanvas || !connection || !conversationId || !windowId || !tabId || !plugin.grantedCapabilities.includes("canvas.agent")) {
       return undefined;
     }
     const isCurrent = (frame: Window) =>
@@ -185,7 +223,7 @@ export function PluginSandboxFrame({
         return response.ok;
       },
     };
-  }, [connection, conversationId, windowId, tabId, plugin, activeRegistry, canvasAgentClients]);
+  }, [connection, conversationId, windowId, tabId, plugin, activeRegistry, canvasAgentClients, isOfficialCanvas]);
 
   useLayoutEffect(() => () => {
     for (const clientId of canvasAgentClients.keys()) {
@@ -234,7 +272,7 @@ export function PluginSandboxFrame({
       const dispatch = () => handlePluginHostMessage(event.data, {
         pluginId: ctx.pluginId,
         scopeId,
-        officialBundledCanvas: ctx.registry.isActive(plugin) && isPinnedCanvas(plugin),
+        officialBundledCanvas: ctx.registry.isActive(plugin) && isOfficialCanvas,
         declaredDomains: plugin.manifest.domains,
         confirmNode: nodeConsent.confirm,
         active: isActive,
@@ -277,7 +315,7 @@ export function PluginSandboxFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [admitted, bundleReady, frameKey, initialize, canvasAgent, plugin, activeRegistry, sensitiveActions, frameTitle]);
+  }, [admitted, bundleReady, frameKey, initialize, canvasAgent, plugin, activeRegistry, sensitiveActions, frameTitle, isOfficialCanvas]);
 
   if (!supported) {
     return (
@@ -287,11 +325,11 @@ export function PluginSandboxFrame({
     );
   }
 
-  if (bundleReady && !admitted) {
+  if (bundleReady && !admitted && !verifyingCatalog && !awaitingCatalogCheck) {
     return <div className="plugin-sandbox-unavailable" role="status">{t("此版本暂不运行未经审核的 HTML 插件。")}</div>;
   }
 
-  if (!bundleReady) {
+  if (!bundleReady || !admitted) {
     return (
       <div className="plugin-sandbox-unavailable" role="status">
         {t("正在加载插件沙箱…")}
