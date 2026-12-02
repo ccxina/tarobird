@@ -63,15 +63,19 @@ function memoryBundleStore(): PluginBundleStore & {
   return {
     bundles,
     kvData,
-    async getBundle(scopeId, pluginId) {
-      return bundles.get(`${scopeId}\0${pluginId}`) ?? null;
+    async getBundle(scopeId, pluginId, hash) {
+      const key = `${scopeId}\0${pluginId}`;
+      return bundles.get(hash === undefined ? key : `${key}\0${hash.toLowerCase()}`) ?? null;
     },
-    async putBundle(scopeId, pluginId, html) {
-      bundles.set(`${scopeId}\0${pluginId}`, html);
+    async putBundle(scopeId, pluginId, html, hash) {
+      bundles.set(`${scopeId}\0${pluginId}\0${hash.toLowerCase()}`, html);
       return true;
     },
     async deleteBundle(scopeId, pluginId) {
-      bundles.delete(`${scopeId}\0${pluginId}`);
+      const key = `${scopeId}\0${pluginId}`;
+      for (const candidate of [...bundles.keys()]) {
+        if (candidate === key || candidate.startsWith(`${key}\0`)) bundles.delete(candidate);
+      }
     },
     kv: {
       async get(scopeId, pluginId, key) {

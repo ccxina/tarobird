@@ -107,10 +107,17 @@ Both Tauri's base64-encoded minisign `.sig` format and standard 4-line raw `mini
 
 ## 4. Maintainer Publishing Steps
 
+The companion publisher tooling and catalog spec live in `cloveric/tarobird-plugins` (`catalog/official-catalog.spec.json`, `catalog/official-catalog.v1.json`, `scripts/official-catalog.mjs`, and `catalog/README.md`). In this repository, `scripts/official-plugin-catalog.mjs` loads the compiled Host schema (`dist/src/client-protocol/plugin-catalog.js`), URL allowlist, and minisign verifier directly so preflight checks share the exact Host rules (run `npm run build` first).
+
 1. **Publish the plugin release** in `cloveric/tarobird-plugins` (for example tag `weather-v1.1.0` with asset `weather-1.1.0.html`).
-2. **Update your local catalog spec** with the new or bumped plugin entry (increment `catalogVersion`, point `download.url` to the stable release asset URL, and set `compatibility` bounds if needed).
-3. **Build the catalog JSON** (computes & checks exact `sizeBytes` and `SHA-256` from local built HTML artifacts):
+2. **Update `catalog/official-catalog.spec.json`** in `cloveric/tarobird-plugins` with the new or bumped plugin entry (increment `catalogVersion`, point `download.url` to the stable release asset URL, and set `compatibility` bounds if needed).
+3. **Build and preflight-check the catalog JSON** (computes & checks exact `sizeBytes` and `SHA-256` from built HTML artifacts and validates with the exact Host schema):
    ```bash
+   # In cloveric/tarobird-plugins:
+   npm run build:catalog && npm run verify:catalog
+
+   # Or using this repository's compiled Host schema:
+   npm run build
    node scripts/official-plugin-catalog.mjs build \
      --spec path/to/catalog-spec.json \
      --out official-catalog.v1.json
@@ -141,10 +148,14 @@ Both Tauri's base64-encoded minisign `.sig` format and standard 4-line raw `mini
 
 - **Zero silent mutations**: Opening or refreshing Plugin Center fetches and verifies `official-catalog.v1.json` via `GET /api/plugins/official-catalog` (`plugins.official-catalog.v1`), surfacing newly published compatible plugins and available updates **without ever auto-installing, auto-enabling, or auto-updating** any plugin.
 - **Explicit permission review**: Both installing a new official plugin and updating an installed official plugin open the permission & declared-domain confirmation dialog before downloading and applying the artifact. Updating a disabled plugin preserves its disabled state.
-- **Fail-closed fallback**:
-  - Invalid signature, wrong signing key, trusted-comment mismatch, malformed schema, or version rollback (`catalog_rollback_rejected`) is rejected without overwriting the last verified cache.
-  - When offline or unreachable, the Host re-verifies the last signed catalog on disk (`stateDir/official-plugin-catalog/`) and serves `source: "cached"`, or falls back to `source: "bundled"` if no verified cache exists.
-  - Previously minisign-verified catalog snapshots are retained on the Host (bounded history, re-verified on read) so installed official plugins stay intact and runnable even after a newer catalog advertises an update that the user has not approved yet.
+- **Digest-addressed storage & legacy compatibility**:
+  - Installed bundles are keyed by SHA-256 digest in IndexedDB so a failed metadata write (`QuotaExceededError`) during an update never overwrites the previously committed version's bytes.
+  - All official HTML loaded from IndexedDB or inline storage passes exact `sizeBytes` + `SHA-256` verification before admission or migration.
+  - Online artifact fetches address exact digests via `GET /api/plugins/artifacts/:pluginId/:version/bundle.html?sha256=<hex>`, while legacy unparameterized requests for `tarobird.infinite-canvas/1.0.0/bundle.html` continue serving the pinned bundled artifact for older Apps.
+- **Atomic snapshots & durable proofs**:
+  - Verified catalog JSON and signatures are committed together as a single self-contained atomic snapshot file (`snapshots/v<N>-<hash>.snapshot.json`) before advancing `current.json`, recovering the highest verified snapshot automatically if a write is interrupted (`ENOSPC`).
+  - When the Host verifies and serves a cataloged artifact, it persists an independent minisign-verifiable proof under `proofs/<pluginId>/<version>/<sha256>.proof.json` decoupled from the 20-snapshot rolling window, so un-updated installed official plugins remain cryptographically certified and runnable even after 20+ subsequent catalog releases.
+  - Invalid signature, wrong signing key, trusted-comment mismatch, malformed schema, or version rollback (`catalog_rollback_rejected`) is rejected without overwriting the last verified cache; offline reopening falls back safely to the last verified cache or built-in catalog.
   - Any artifact `sizeBytes` or `SHA-256` mismatch aborts installation/update cleanly while leaving existing installed plugins untouched.
 
 ---

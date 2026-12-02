@@ -352,4 +352,169 @@ test.describe("Official Plugin Catalog Discovery & Updates (#385)", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("keeps committed v1 runnable offline after QuotaExceededError during v2 update and after 21+ catalog releases without updating", async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 1280, height: 820 });
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "official-catalog-durability-e2e-"));
+    const keypair = createTestMinisignKeypair();
+    const weatherV1Html = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.0.0\">Weather Durable v1.0.0</main></body></html>";
+    const weatherV2Html = "<!doctype html><html><body><main id=\"plugin-root\" data-version=\"1.1.0\">Weather Durable v1.1.0</main></body></html>";
+
+    let catalogBytes = Buffer.alloc(0);
+    let signatureText = "";
+    const fixtureServer = http.createServer((req, res) => {
+      if (req.url === "/official-catalog.v1.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(catalogBytes);
+        return;
+      }
+      if (req.url === "/official-catalog.v1.json.sig") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(signatureText);
+        return;
+      }
+      if (req.url === "/weather-1.0.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(weatherV1Html);
+        return;
+      }
+      if (req.url === "/weather-1.1.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(weatherV2Html);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => fixtureServer.listen(0, "127.0.0.1", () => resolve()));
+    let fixtureClosed = false;
+    const closeFixture = async () => {
+      if (fixtureClosed) return;
+      fixtureClosed = true;
+      await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+    };
+    const origin = `http://127.0.0.1:${(fixtureServer.address() as { port: number }).port}`;
+
+    const publishCatalog = (version: number, entries: OfficialPluginCatalogEntry[]) => {
+      const payload: OfficialPluginCatalog = {
+        schemaVersion: 1,
+        catalogVersion: version,
+        publishedAt: "2026-12-02T12:00:00Z",
+        repository: "cloveric/tarobird-plugins",
+        entries,
+      };
+      catalogBytes = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+      signatureText = signMinisign(catalogBytes, keypair, version);
+    };
+
+    const weatherV1 = buildPluginEntry({
+      id: "tarobird.weather-durable",
+      name: "Weather Durable",
+      nameZh: "持久天气",
+      version: "1.0.0",
+      html: weatherV1Html,
+      downloadUrl: `${origin}/weather-1.0.0.html`,
+      capabilities: ["theme.read", "network.domains"],
+      domains: ["api.open-meteo.com"],
+      compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["electron", "web-chromium"] },
+    });
+    const weatherV2 = buildPluginEntry({
+      id: "tarobird.weather-durable",
+      name: "Weather Durable",
+      nameZh: "持久天气",
+      version: "1.1.0",
+      html: weatherV2Html,
+      downloadUrl: `${origin}/weather-1.1.0.html`,
+      capabilities: ["theme.read", "network.domains", "clipboard.write"],
+      domains: ["api.open-meteo.com"],
+      compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["electron", "web-chromium"] },
+    });
+
+    publishCatalog(1, [weatherV1]);
+    const hub = await HubServer.start({
+      stateDir: path.join(root, "hub"),
+      clientDir: path.resolve("dist"),
+      pluginArtifactsDir: path.resolve("../dist/plugins"),
+      officialPluginCatalog: {
+        publicKey: keypair.encodedPublicKey,
+        catalogUrl: `${origin}/official-catalog.v1.json`,
+        signatureUrl: `${origin}/official-catalog.v1.json.sig`,
+        allowedOrigins: [origin],
+        hostVersion: "1.7.0",
+      },
+    });
+
+    try {
+      await hub.profile.update({ name: "持久目录主机", revision: 0 });
+      await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+      await hub.store.createConversation("owner", ["alpha"], "持久目录验收", "durable_chat");
+
+      await page.goto(hub.url);
+      await preparePairing(page, hub);
+      await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+      await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+      await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+      await expect(page.getByRole("heading", { name: "持久目录验收", level: 1 })).toBeVisible();
+
+      // 1. Install v1.0.0 and verify it renders.
+      await openWorkspacePage(page, "插件市场");
+      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      const card = modal.locator('[data-plugin-id="tarobird.weather-durable"]').first();
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await card.getByRole("button", { name: "下载并安装" }).click();
+      await modal.locator(".plugin-consent-box").getByRole("button", { name: "确认并安装" }).click();
+      await expect(card.getByRole("button", { name: "打开" })).toBeVisible({ timeout: 15_000 });
+
+      // 2. Publish v2 and inject a one-shot QuotaExceededError on localStorage.setItem during metadata commit!
+      publishCatalog(2, [weatherV2]);
+      await modal.getByRole("button", { name: "刷新目录", exact: true }).click();
+      await expect(card.getByRole("button", { name: "更新到 v1.1.0" })).toBeVisible({ timeout: 15_000 });
+
+      await page.evaluate(() => {
+        const orig = Storage.prototype.setItem;
+        let armed = true;
+        Storage.prototype.setItem = function (key: string, value: string) {
+          if (armed && key.startsWith("tarobird.plugins.v1") && !key.endsWith(".officialCatalog")) {
+            armed = false;
+            throw new DOMException("Simulated quota error", "QuotaExceededError");
+          }
+          return orig.call(this, key, value);
+        };
+      });
+
+      await card.getByRole("button", { name: "更新到 v1.1.0" }).click();
+      const consent = modal.locator(".plugin-consent-box");
+      await consent.getByRole("button", { name: "确认并更新" }).click();
+      await expect(consent.locator(".plugins-feedback.is-error")).toBeVisible({ timeout: 15_000 });
+      await consent.locator(".plugin-consent-actions").getByRole("button", { name: "取消", exact: true }).click();
+      await page.keyboard.press("Escape");
+
+      // 3. Roll the Host through 21 more catalog releases (v3..v23) while the user never approves v1.1.0!
+      for (let v = 3; v <= 23; v++) {
+        publishCatalog(v, [weatherV2]);
+        const res = await hub.officialPluginCatalog.getCatalog({ refresh: true });
+        expect(res.catalogVersion).toBe(v);
+      }
+
+      // 4. Stop remote fixture server (offline), reload page, and launch committed v1.0.0 directly from header!
+      await closeFixture();
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "持久目录验收", level: 1 })).toBeVisible({ timeout: 20_000 });
+
+      await page.locator(".conversation-header .plugin-panel-trigger").first().click();
+      await expect.poll(async () => {
+        const guest = page.frames().find((f) => f.url() === "about:srcdoc");
+        if (!guest) return null;
+        return guest.evaluate(() => document.getElementById("plugin-root")?.textContent ?? "").catch(() => null);
+      }, { timeout: 10_000 }).toBe("Weather Durable v1.0.0");
+    } finally {
+      await page.close();
+      await hub.close();
+      await closeFixture();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

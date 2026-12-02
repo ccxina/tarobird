@@ -93,9 +93,10 @@ export const officialPluginCatalogResponseSchema = z.object({
   hostVersion: z.string().trim().min(1).max(64),
   hostCapabilities: z.array(z.string().trim().min(1).max(128)).max(128),
   entries: z.array(officialPluginCatalogEntrySchema).max(200),
-  /** Previously minisign-verified official manifests still retained on the Host so already-installed
-   * official plugins remain runnable even after a newer catalog version advertises an update. */
-  verifiedManifests: z.array(officialPluginManifestSchema).max(500).optional(),
+  /** Previously minisign-verified official manifests still retained on the Host (both durable
+   * per-installed-artifact proofs and recent catalog snapshots) so already-installed official
+   * plugins remain runnable even after many newer catalog versions advertise updates. */
+  verifiedManifests: z.array(officialPluginManifestSchema).max(2000).optional(),
   refreshError: z.string().trim().min(1).max(128).optional(),
 }).strict();
 export type OfficialPluginCatalogResponse = z.infer<typeof officialPluginCatalogResponseSchema>;

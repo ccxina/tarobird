@@ -127,9 +127,20 @@ function createMemoryBundleStore(): PluginBundleStore & { bundles: Map<string, s
   const kvData = new Map<string, string>();
   return {
     bundles,
-    async getBundle(scopeId, pluginId) { return bundles.get(`${scopeId}\0${pluginId}`) ?? null; },
-    async putBundle(scopeId, pluginId, html) { bundles.set(`${scopeId}\0${pluginId}`, html); return true; },
-    async deleteBundle(scopeId, pluginId) { bundles.delete(`${scopeId}\0${pluginId}`); },
+    async getBundle(scopeId, pluginId, artifactHash) {
+      const key = `${scopeId}\0${pluginId}`;
+      return bundles.get(artifactHash === undefined ? key : `${key}\0${artifactHash.toLowerCase()}`) ?? null;
+    },
+    async putBundle(scopeId, pluginId, html, artifactHash) {
+      bundles.set(`${scopeId}\0${pluginId}\0${artifactHash.toLowerCase()}`, html);
+      return true;
+    },
+    async deleteBundle(scopeId, pluginId) {
+      const key = `${scopeId}\0${pluginId}`;
+      for (const candidate of [...bundles.keys()]) {
+        if (candidate === key || candidate.startsWith(`${key}\0`)) bundles.delete(candidate);
+      }
+    },
     kv: {
       async get(s, p, k) { return kvData.get(`${s}\0${p}\0${k}`) ?? null; },
       async set(s, p, k, v) { kvData.set(`${s}\0${p}\0${k}`, v); },
@@ -457,12 +468,188 @@ describe("OfficialPluginCatalogService & Hub endpoints", () => {
     expect(offlineRes.refreshError).toBe("catalog_unreachable");
 
     // 10. Tampered on-disk catalog fails closed cleanly to bundled (never trusts unverified disk JSON).
-    const cachedFile = path.join(dir, "state", "official-plugin-catalog", "official-catalog.v1.json");
-    const origCached = await readFile(cachedFile, "utf8");
-    await writeFile(cachedFile, `${origCached} `, "utf8");
+    const snapshotsDir = path.join(dir, "state", "official-plugin-catalog", "snapshots");
+    const snapNames = await (await import("node:fs/promises")).readdir(snapshotsDir);
+    for (const snap of snapNames) {
+      const p = path.join(snapshotsDir, snap);
+      await writeFile(p, `${await readFile(p, "utf8")}corrupt`, "utf8");
+    }
     const tamperedDisk = await service.getCatalog({ refresh: true });
     expect(tamperedDisk.source).toBe("bundled");
     expect(tamperedDisk.entries).toEqual([]);
+  });
+
+  it("recovers the last verified catalog across ENOSPC commit failures, retains installed proofs past 21+ catalog rolls, and keeps legacy Canvas 1.0.0 pinned", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "official-catalog-resilience-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const kp = createTestMinisignKeypair();
+    const htmlV1 = "<!doctype html><html><body>Weather V1 Durable</body></html>";
+    const htmlV2 = "<!doctype html><html><body>Weather V2 Newer</body></html>";
+    const canvasRevHtml = "<!doctype html><html><body>Canvas 1.0.0 remote revision</body></html>";
+    const canvasRevSha = createHash("sha256").update(canvasRevHtml, "utf8").digest("hex");
+
+    // Prepare a real pinned Infinite Canvas 1.0.0 local artifact fixture matching client/src/infinite-canvas-artifact.json.
+    const canvasPinnedMeta = JSON.parse(await readFile(path.resolve("client/src/infinite-canvas-artifact.json"), "utf8")) as {
+      sha256: string;
+      size: number;
+    };
+    const bundledArtifactsDir = path.join(dir, "bundled-plugins");
+    const realDistCanvas = path.resolve("dist/plugins/tarobird.infinite-canvas/1.0.0/bundle.html");
+    const hasRealDistCanvas = await readFile(realDistCanvas).then((buf) => (
+      buf.byteLength === canvasPinnedMeta.size && createHash("sha256").update(buf).digest("hex") === canvasPinnedMeta.sha256
+    )).catch(() => false);
+
+    let currentCatalogJson = Buffer.alloc(0);
+    let currentSig = "";
+    let offline = false;
+
+    const server = http.createServer((req, res) => {
+      if (offline) { req.socket.destroy(); return; }
+      if (req.url === "/official-catalog.v1.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(currentCatalogJson);
+        return;
+      }
+      if (req.url === "/official-catalog.v1.json.sig") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(currentSig);
+        return;
+      }
+      if (req.url === "/weather-1.0.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(htmlV1);
+        return;
+      }
+      if (req.url === "/weather-1.1.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(htmlV2);
+        return;
+      }
+      if (req.url === "/canvas-rev-1.0.0.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(canvasRevHtml);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(() => new Promise((resolve) => server.close(() => resolve())));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const setSigned = (catalogVersion: number, entries: OfficialPluginCatalogEntry[]) => {
+      const cat: OfficialPluginCatalog = {
+        schemaVersion: 1,
+        catalogVersion,
+        publishedAt: "2026-12-02T12:00:00Z",
+        repository: "cloveric/tarobird-plugins",
+        entries,
+      };
+      currentCatalogJson = Buffer.from(JSON.stringify(cat, null, 2), "utf8");
+      const comment = `catalog:official-v1\tcatalog_version:${catalogVersion}\tfile:official-catalog.v1.json`;
+      currentSig = signMinisign({ data: currentCatalogJson, keypair: kp, trustedComment: comment });
+    };
+
+    const weatherV1 = makeTestPluginEntry({
+      id: "tarobird.weather",
+      name: "Weather",
+      version: "1.0.0",
+      html: htmlV1,
+      downloadUrl: `${origin}/weather-1.0.0.html`,
+    });
+    const weatherV2 = makeTestPluginEntry({
+      id: "tarobird.weather",
+      name: "Weather",
+      version: "1.1.0",
+      html: htmlV2,
+      downloadUrl: `${origin}/weather-1.1.0.html`,
+    });
+    const canvasRevEntry = makeTestPluginEntry({
+      id: "tarobird.infinite-canvas",
+      name: "Infinite Canvas",
+      version: "1.0.0",
+      html: canvasRevHtml,
+      downloadUrl: `${origin}/canvas-rev-1.0.0.html`,
+    });
+
+    const stateDir = path.join(dir, "state");
+    const fsPromises = await import("node:fs/promises");
+    let failRenameOnce: ((oldPath: string, newPath: string) => boolean) | undefined;
+
+    const makeService = () => new OfficialPluginCatalogService({
+      stateDir,
+      pluginArtifactsDir: hasRealDistCanvas ? path.resolve("dist/plugins") : bundledArtifactsDir,
+      hostCapabilities: [OFFICIAL_PLUGIN_CATALOG_CAPABILITY],
+      options: {
+        publicKey: kp.encodedPublicKey,
+        catalogUrl: `${origin}/official-catalog.v1.json`,
+        signatureUrl: `${origin}/official-catalog.v1.json.sig`,
+        allowedOrigins: [origin],
+        hostVersion: "1.7.0",
+        renameImpl: async (oldPath, newPath) => {
+          if (failRenameOnce?.(oldPath, newPath)) {
+            failRenameOnce = undefined;
+            const err = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+            throw err;
+          }
+          await fsPromises.rename(oldPath, newPath);
+        },
+      },
+    });
+
+    const svc = makeService();
+    // 1. Commit v1 and serve weather v1 artifact (persists durable proof independent of snapshot window).
+    setSigned(1, [weatherV1]);
+    expect((await svc.getCatalog({ refresh: true })).catalogVersion).toBe(1);
+    const servedV1 = await svc.readArtifact("tarobird.weather", "1.0.0", weatherV1.manifest.artifact.sha256);
+    expect(servedV1.toString("utf8")).toBe(htmlV1);
+
+    // 2. Simulate ENOSPC when committing v2 snapshot file AND when advancing current.json -> restart offline MUST still recover v1!
+    setSigned(2, [weatherV2]);
+    failRenameOnce = (_old, next) => next.endsWith(".snapshot.json");
+    const enospcSnap = await svc.getCatalog({ refresh: true });
+    expect(enospcSnap.source).toBe("cached");
+    expect(enospcSnap.catalogVersion).toBe(1);
+
+    offline = true;
+    const restartedAfterSnapFail = makeService();
+    const recoveredV1 = await restartedAfterSnapFail.getCatalog({ refresh: true });
+    expect(recoveredV1.source).toBe("cached");
+    expect(recoveredV1.catalogVersion).toBe(1);
+    offline = false;
+
+    // Also test ENOSPC specifically on current.json pointer rename (after v2 snapshot already committed atomically).
+    failRenameOnce = (_old, next) => next.endsWith("current.json");
+    const enospcPtr = await svc.getCatalog({ refresh: true });
+    expect(enospcPtr.source).toBe("cached");
+    expect(enospcPtr.catalogVersion).toBe(1);
+
+    // 3. Roll through 24 subsequent catalog versions (v2..v25, exceeding the 20-snapshot window!) without ever updating weather v1.
+    for (let v = 2; v <= 25; v++) {
+      setSigned(v, [weatherV2, canvasRevEntry]);
+      const res = await svc.getCatalog({ refresh: true });
+      expect(res.source).toBe("remote");
+      expect(res.catalogVersion).toBe(v);
+    }
+
+    // Go offline and start a brand-new service instance -> durable proof STILL certifies weather v1.0.0!
+    offline = true;
+    const restartedAfter25 = makeService();
+    const after25 = await restartedAfter25.getCatalog({ refresh: true });
+    expect(after25.source).toBe("cached");
+    expect(after25.catalogVersion).toBe(25);
+    expect(after25.verifiedManifests?.some((m) => m.id === "tarobird.weather" && m.version === "1.0.0")).toBe(true);
+    offline = false;
+
+    // 4. Same-version Canvas 1.0.0 revision in remote catalog NEVER hijacks legacy unparameterized URL, while digest-addressed URL serves the revision!
+    const revBytes = await svc.readArtifact("tarobird.infinite-canvas", "1.0.0", canvasRevSha);
+    expect(revBytes.toString("utf8")).toBe(canvasRevHtml);
+    if (hasRealDistCanvas) {
+      const legacyBytes = await svc.readArtifact("tarobird.infinite-canvas", "1.0.0");
+      expect(legacyBytes.byteLength).toBe(canvasPinnedMeta.size);
+      expect(createHash("sha256").update(legacyBytes).digest("hex")).toBe(canvasPinnedMeta.sha256);
+    }
   });
 
   it("gates Hub /api/plugins/official-catalog and /api/plugins/artifacts/:id/:version/bundle.html behind owner auth", async () => {
@@ -596,10 +783,144 @@ describe("PluginRegistry verified remote discovery, opt-in updates, and fail-clo
     expect(unverifiedReload.isVerifiedOfficialRecord(unverifiedReload.getPlugin("tarobird.weather")!)).toBe(true);
 
     // Tampered IDB bundle fails closed on hydration!
-    bundleStore.bundles.set("test-scope\0tarobird.weather", "<!doctype html><html><body>TAMPERED IN IDB</body></html>");
+    bundleStore.bundles.set(
+      `test-scope\0tarobird.weather\0${entryV2.manifest.artifact.sha256.toLowerCase()}`,
+      "<!doctype html><html><body>TAMPERED IN IDB</body></html>",
+    );
     const tamperedHydration = new PluginRegistry({ storage, bundleStore, scopeId: "test-scope" });
     await new Promise((r) => setTimeout(r, 20));
     expect(tamperedHydration.getPlugin("tarobird.weather")?.bundleHtml).toBe("");
+    expect(tamperedHydration.isVerifiedOfficialRecord(tamperedHydration.getPlugin("tarobird.weather")!)).toBe(false);
+  });
+
+  it("preserves committed v1 artifact and grants when v2 metadata save throws QuotaExceededError, and verifies inline official HTML before admitting or migrating", async () => {
+    const htmlV1 = "<!doctype html><html><body>Weather Commit V1</body></html>";
+    const htmlV2 = "<!doctype html><html><body>Weather Commit V2</body></html>";
+    const entryV1 = makeTestPluginEntry({
+      id: "tarobird.weather",
+      name: "Weather",
+      version: "1.0.0",
+      html: htmlV1,
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/weather-v1.0.0/weather-1.0.0.html",
+      capabilities: ["theme.read", "network.domains"],
+      domains: ["api.open-meteo.com"],
+      compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["web-chromium"] },
+    });
+    const entryV2 = makeTestPluginEntry({
+      id: "tarobird.weather",
+      name: "Weather",
+      version: "1.1.0",
+      html: htmlV2,
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/weather-v1.1.0/weather-1.1.0.html",
+      capabilities: ["theme.read", "network.domains", "clipboard.write"],
+      domains: ["api.open-meteo.com"],
+      compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["web-chromium"] },
+    });
+    const ctx = { clientVersion: "1.7.0", hostVersion: "1.7.0", runtime: "web-chromium" as const, sandboxSupported: true };
+    const storage = createMemoryStorage();
+    const bundleStore = createMemoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore, scopeId: "quota-scope" });
+
+    const respV1: OfficialPluginCatalogResponse = {
+      schemaVersion: 1,
+      source: "remote",
+      catalogVersion: 1,
+      publishedAt: "2026-12-02T12:00:00Z",
+      verifiedAt: Date.now(),
+      hostVersion: "1.7.0",
+      hostCapabilities: [OFFICIAL_PLUGIN_CATALOG_CAPABILITY],
+      entries: [entryV1],
+      verifiedManifests: [entryV1.manifest],
+    };
+    registry.applyOfficialCatalogResponse(respV1);
+    const v1Entry = registry.catalogForPlatform("desktop", ctx).find((e) => e.manifest.id === "tarobird.weather")!;
+    await registry.install(v1Entry, {
+      compatibilityContext: ctx,
+      grantedCapabilities: ["theme.read", "network.domains"],
+      grantedDomains: ["api.open-meteo.com"],
+      loadArtifact: async () => htmlV1,
+    });
+
+    const respV2: OfficialPluginCatalogResponse = {
+      ...respV1,
+      catalogVersion: 2,
+      entries: [entryV2],
+      verifiedManifests: [entryV1.manifest, entryV2.manifest],
+    };
+    registry.applyOfficialCatalogResponse(respV2);
+    const updateEntry = registry.hasUpdate("tarobird.weather", "desktop", ctx)!;
+
+    // Simulate QuotaExceededError during v2 metadata save.
+    const origSetItem = storage.setItem;
+    storage.setItem = () => { throw new DOMException("Quota exceeded", "QuotaExceededError"); };
+    await expect(registry.install(updateEntry, {
+      compatibilityContext: ctx,
+      grantedCapabilities: entryV2.manifest.capabilities,
+      grantedDomains: entryV2.manifest.domains,
+      loadArtifact: async () => htmlV2,
+    })).rejects.toThrow("Quota exceeded");
+    storage.setItem = origSetItem;
+
+    // Reload fresh registry -> committed v1 bytes, grants, and verified admission remain intact!
+    const reloaded = new PluginRegistry({ storage, bundleStore, scopeId: "quota-scope" });
+    reloaded.applyOfficialCatalogResponse(respV2);
+    await new Promise((r) => setTimeout(r, 30));
+    const rec = reloaded.getPlugin("tarobird.weather")!;
+    expect(rec.manifest.version).toBe("1.0.0");
+    expect(rec.bundleHtml).toBe(htmlV1);
+    expect(rec.grantedCapabilities).toEqual(["theme.read", "network.domains"]);
+    expect(rec.grantedDomains).toEqual(["api.open-meteo.com"]);
+    expect(reloaded.isVerifiedOfficialRecord(rec)).toBe(true);
+
+    // Inline-stored official HTML with tampered bytes MUST NOT be admitted or migrated to IDB!
+    const inlineTamperStorage = createMemoryStorage();
+    const inlineTamperBundles = createMemoryBundleStore();
+    inlineTamperStorage.setItem("tarobird.plugins.v1.inline-scope", JSON.stringify({
+      allowThirdParty: false,
+      developerMode: false,
+      installed: {
+        "tarobird.weather": {
+          manifest: entryV1.manifest,
+          bundleHtml: "<!doctype html><html><body>TAMPERED INLINE!</body></html>",
+          enabled: true,
+          installedAt: 1000,
+          sourceKind: "official",
+          grantedCapabilities: ["theme.read"],
+          grantedDomains: [],
+        },
+      },
+    }));
+    const inlineTampered = new PluginRegistry({ storage: inlineTamperStorage, bundleStore: inlineTamperBundles, scopeId: "inline-scope" });
+    inlineTampered.applyOfficialCatalogResponse(respV1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(inlineTampered.getPlugin("tarobird.weather")?.bundleHtml).toBe("");
+    expect(inlineTampered.isVerifiedOfficialRecord(inlineTampered.getPlugin("tarobird.weather")!)).toBe(false);
+    expect(inlineTamperBundles.bundles.size).toBe(0);
+
+    // Valid inline-stored official HTML IS verified, migrated to digest-keyed IDB, and admitted!
+    const inlineValidStorage = createMemoryStorage();
+    const inlineValidBundles = createMemoryBundleStore();
+    inlineValidStorage.setItem("tarobird.plugins.v1.inline-ok", JSON.stringify({
+      allowThirdParty: false,
+      developerMode: false,
+      installed: {
+        "tarobird.weather": {
+          manifest: entryV1.manifest,
+          bundleHtml: htmlV1,
+          enabled: true,
+          installedAt: 1000,
+          sourceKind: "official",
+          grantedCapabilities: ["theme.read"],
+          grantedDomains: [],
+        },
+      },
+    }));
+    const inlineValid = new PluginRegistry({ storage: inlineValidStorage, bundleStore: inlineValidBundles, scopeId: "inline-ok" });
+    inlineValid.applyOfficialCatalogResponse(respV1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(inlineValid.getPlugin("tarobird.weather")?.bundleHtml).toBe(htmlV1);
+    expect(inlineValid.isVerifiedOfficialRecord(inlineValid.getPlugin("tarobird.weather")!)).toBe(true);
+    expect(inlineValidBundles.bundles.get(`inline-ok\0tarobird.weather\0${entryV1.manifest.artifact.sha256}`)).toBe(htmlV1);
   });
 });
 
@@ -674,6 +995,15 @@ describe("scripts/official-plugin-catalog.mjs CLI", () => {
     await writeFile(outCatalog, `${rawCatalog.toString("utf8")} `, "utf8");
     await expect(execFileAsync(process.execPath, [
       script, "verify", "--catalog", outCatalog, "--sig", sigPath, "--pubkey-file", pubFile,
+    ])).rejects.toThrow();
+
+    // Invalid runtime enum ("chromium" instead of "web-chromium") is rejected by CLI build using shared Host Zod schema!
+    const badSpecPath = path.join(dir, "bad-runtime-spec.json");
+    const badSpec = JSON.parse(await readFile(specPath, "utf8")) as { entries: Array<{ compatibility?: unknown }> };
+    badSpec.entries[0]!.compatibility = { runtimes: ["chromium"] };
+    await writeFile(badSpecPath, JSON.stringify(badSpec), "utf8");
+    await expect(execFileAsync(process.execPath, [
+      script, "build", "--spec", badSpecPath, "--out", path.join(dir, "bad-out.json"),
     ])).rejects.toThrow();
   });
 });

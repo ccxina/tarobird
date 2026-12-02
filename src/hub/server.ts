@@ -2183,9 +2183,17 @@ export class HubServer {
       }
       if (route.startsWith("/api/plugins/artifacts/")) {
         const artifactMatch = route.match(/^\/api\/plugins\/artifacts\/([a-z0-9][a-z0-9._-]{1,78}[a-z0-9])\/([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\/bundle\.html$/);
-        if (req.method !== "GET" || url.search || !artifactMatch) throw new HubError("not_found", 404);
+        if (req.method !== "GET" || !artifactMatch) throw new HubError("not_found", 404);
+        let expectedSha256: string | undefined;
+        if (url.search) {
+          const entries = [...url.searchParams.entries()];
+          if (entries.length !== 1 || entries[0]![0] !== "sha256" || !/^[a-f0-9]{64}$/i.test(entries[0]![1])) {
+            throw new HubError("not_found", 404);
+          }
+          expectedSha256 = entries[0]![1].toLowerCase();
+        }
         await requireOwner();
-        const data = await this.officialPluginCatalog.readArtifact(artifactMatch[1]!, artifactMatch[2]!);
+        const data = await this.officialPluginCatalog.readArtifact(artifactMatch[1]!, artifactMatch[2]!, expectedSha256);
         await validate();
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Content-Disposition": 'attachment; filename="bundle.html"',
           "Content-Length": data.byteLength, "Content-Security-Policy": "default-src 'none'; sandbox",

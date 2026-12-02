@@ -2045,14 +2045,24 @@ export class HubConnection {
     });
     return officialPluginCatalogResponseSchema.parse(raw);
   }
-  async fetchOfficialPluginArtifact(pluginId: string, version: string, expectedSizeBytes: number): Promise<string> {
+  async fetchOfficialPluginArtifact(
+    pluginId: string,
+    version: string,
+    expectedSizeBytes: number,
+    expectedSha256?: string,
+  ): Promise<string> {
     const { route } = this.state;
     const token = this.token;
     if (!route || !token || this.closed) throw new Error("plugin_download_failed");
-    const isBundledCanvas = pluginId === "tarobird.infinite-canvas" && version === "1.0.0";
+    const isBundledCanvas = pluginId === "tarobird.infinite-canvas"
+      && version === "1.0.0"
+      && (!expectedSha256 || expectedSha256.toLowerCase() === canvasArtifact.sha256.toLowerCase());
     if (isBundledCanvas && !this.state.canvasAgentAvailable) throw new Error("canvas_agent_unavailable");
     if (!isBundledCanvas && !this.state.officialPluginCatalogAvailable) throw new Error("official_plugin_catalog_unavailable");
-    const path = `/api/plugins/artifacts/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/bundle.html`;
+    const query = expectedSha256 && this.state.officialPluginCatalogAvailable
+      ? `?sha256=${encodeURIComponent(expectedSha256.toLowerCase())}`
+      : "";
+    const path = `/api/plugins/artifacts/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/bundle.html${query}`;
     const response = await hubFetch(route.url, path, this.identity.hubPublicKey, {
       headers: { Authorization: `Bearer ${token}` }, signal: this.httpEpoch.signal, cache: "no-store",
     });
@@ -2088,7 +2098,7 @@ export class HubConnection {
     } finally { await reader.cancel().catch(() => undefined); }
   }
   async fetchInfiniteCanvasArtifact(): Promise<string> {
-    return this.fetchOfficialPluginArtifact("tarobird.infinite-canvas", "1.0.0", canvasArtifact.size);
+    return this.fetchOfficialPluginArtifact("tarobird.infinite-canvas", "1.0.0", canvasArtifact.size, canvasArtifact.sha256);
   }
   issueCanvasAgentToken(conversationId: string, windowId: string, tabId: string, clientId: string, renewToken?: string): Promise<{ token: string; expiresAt: number; protocolVersion: number; clientId: string; conversationId: string; windowId: string; tabId: string }> {
     return this.httpRequest("/api/canvas-agent/token", {

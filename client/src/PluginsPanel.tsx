@@ -473,7 +473,12 @@ export function PluginsView({
             sandboxSupported,
           },
           loadArtifact: connection
-            ? (item) => connection.fetchOfficialPluginArtifact(item.manifest.id, item.manifest.version, item.manifest.artifact.sizeBytes)
+            ? (item) => connection.fetchOfficialPluginArtifact(
+              item.manifest.id,
+              item.manifest.version,
+              item.manifest.artifact.sizeBytes,
+              item.manifest.artifact.sha256,
+            )
             : undefined,
           loadCanvasBundle: connection ? () => connection.fetchInfiniteCanvasArtifact() : undefined,
         });

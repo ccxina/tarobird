@@ -2,19 +2,36 @@
 /**
  * Build and verify signed official TaroBird plugin catalogs (`official-catalog.v1.json`).
  *
+ * Uses the exact same compiled Zod schema (`officialPluginCatalogSchema`), URL allowlist
+ * (`assertAllowedOfficialCatalogUrl`), and minisign verifier (`verifyMinisignSignature`)
+ * executed by the TaroBird Host so preflight validation can never diverge from runtime rules.
+ *
  * This CLI never publishes GitHub releases and never holds production signing keys.
- * Maintainers sign the generated catalog offline with the desktop update minisign key
- * using the trusted comment printed by `trusted-comment` (or `build`).
  */
-import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-const DEFAULT_REPOSITORY = "cloveric/tarobird-plugins";
-const GITHUB_RELEASE_PREFIX = `https://github.com/${DEFAULT_REPOSITORY}/releases/download/`;
-const STRICT_SEMVER = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const SHA256_HEX = /^[a-f0-9]{64}$/;
-const MAX_SIG_BYTES = 4096;
+async function loadHostModules() {
+  try {
+    const [catalogMod, minisignMod, serviceMod] = await Promise.all([
+      import("../dist/src/client-protocol/plugin-catalog.js"),
+      import("../dist/src/hub/minisign.js"),
+      import("../dist/src/hub/official-plugin-catalog.js"),
+    ]);
+    return {
+      officialPluginCatalogSchema: catalogMod.officialPluginCatalogSchema,
+      DEFAULT_REPOSITORY: catalogMod.OFFICIAL_PLUGIN_REPOSITORY,
+      verifyMinisignSignature: minisignMod.verifyMinisignSignature,
+      assertAllowedOfficialCatalogUrl: serviceMod.assertAllowedOfficialCatalogUrl,
+    };
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ERR_MODULE_NOT_FOUND") {
+      throw new Error("Compiled Host modules not found in dist/src/. Run `npm run build` before running scripts/official-plugin-catalog.mjs.");
+    }
+    throw error;
+  }
+}
 
 function usage() {
   console.error(`Usage:
@@ -42,136 +59,31 @@ function parseArgs(argv) {
   return { command, opts };
 }
 
-function decodeStrictBase64(value, label) {
-  if (typeof value !== "string" || !value || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    throw new Error(`Invalid base64 for ${label}`);
-  }
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) throw new Error(`Non-canonical base64 for ${label}`);
-  return bytes;
-}
-
 function decodeUtf8(bytes, label) {
   try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
   catch { throw new Error(`Invalid UTF-8 for ${label}`); }
-}
-
-function parseMinisignPubkey(rawOrB64) {
-  const trimmed = rawOrB64.trim();
-  if (!trimmed || trimmed.length > MAX_SIG_BYTES) throw new Error("Invalid minisign public key");
-  const text = trimmed.startsWith("untrusted comment:")
-    ? trimmed
-    : decodeUtf8(decodeStrictBase64(trimmed, "public key"), "public key").trim();
-  const lines = text.split(/\r?\n/);
-  if (lines.length !== 2 || !lines[0].startsWith("untrusted comment:")) throw new Error("Invalid minisign public key format");
-  const bytes = decodeStrictBase64(lines[1], "public key payload");
-  if (bytes.length !== 42 || bytes.subarray(0, 2).toString("ascii") !== "Ed") throw new Error("Unsupported minisign public key algorithm");
-  return {
-    keyId: Buffer.from(bytes.subarray(2, 10)),
-    key: createPublicKey({
-      key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), bytes.subarray(10)]),
-      format: "der",
-      type: "spki",
-    }),
-  };
-}
-
-function verifyMinisign(data, sigInput, pubkeyInput, expectedCatalogVersion) {
-  const parsedKey = parseMinisignPubkey(pubkeyInput);
-  const trimmed = sigInput.trim();
-  if (!trimmed || trimmed.length > MAX_SIG_BYTES) throw new Error("Invalid minisign signature");
-  const text = trimmed.startsWith("untrusted comment:")
-    ? trimmed
-    : decodeUtf8(decodeStrictBase64(trimmed, "signature"), "signature");
-  const lines = text.split(/\r?\n/);
-  if (lines.at(-1) === "") lines.pop();
-  if (lines.length !== 4 || !lines[0].startsWith("untrusted comment:") || !lines[2].startsWith("trusted comment: ")) {
-    throw new Error("Invalid minisign signature format");
-  }
-  const sigBytes = decodeStrictBase64(lines[1], "signature payload");
-  const globalSig = decodeStrictBase64(lines[3], "global signature");
-  const alg = sigBytes.subarray(0, 2).toString("ascii");
-  if (sigBytes.length !== 74 || globalSig.length !== 64 || (alg !== "Ed" && alg !== "ED")) {
-    throw new Error("Unsupported minisign signature algorithm or length");
-  }
-  if (!sigBytes.subarray(2, 10).equals(parsedKey.keyId)) throw new Error("Signature key ID does not match public key");
-  const rawSig = sigBytes.subarray(10);
-  const trustedComment = lines[2].slice("trusted comment: ".length);
-  const msg = alg === "ED" ? createHash("blake2b512").update(data).digest() : data;
-  if (!cryptoVerify(null, msg, parsedKey.key, rawSig)) throw new Error("Catalog minisign signature verification failed");
-  if (!cryptoVerify(null, Buffer.concat([rawSig, Buffer.from(trustedComment, "utf8")]), parsedKey.key, globalSig)) {
-    throw new Error("Catalog trusted comment global signature verification failed");
-  }
-  const fields = new Map();
-  for (const token of trustedComment.split("\t")) {
-    const colon = token.indexOf(":");
-    if (colon <= 0) continue;
-    const k = token.slice(0, colon);
-    const v = token.slice(colon + 1);
-    const arr = fields.get(k) ?? [];
-    arr.push(v);
-    fields.set(k, arr);
-  }
-  const cat = fields.get("catalog");
-  const ver = fields.get("catalog_version");
-  if (!cat || cat.length !== 1 || cat[0] !== "official-v1") {
-    throw new Error("Trusted comment must bind exactly one catalog:official-v1 field");
-  }
-  if (!ver || ver.length !== 1 || ver[0] !== String(expectedCatalogVersion)) {
-    throw new Error(`Trusted comment catalog_version does not match catalogVersion ${expectedCatalogVersion}`);
-  }
-  return { algorithm: alg, keyIdHex: parsedKey.keyId.toString("hex"), trustedComment };
-}
-
-function assertAllowedDownloadUrl(rawUrl, allowedOrigins) {
-  let url;
-  try { url = new URL(rawUrl); } catch { throw new Error(`Invalid download URL: ${rawUrl}`); }
-  if (url.username || url.password) throw new Error(`Download URL must not embed credentials: ${rawUrl}`);
-  if (allowedOrigins.has(url.origin)) return;
-  if (url.protocol !== "https:" || !url.toString().startsWith(GITHUB_RELEASE_PREFIX)) {
-    throw new Error(`Download URL outside allowed official release prefix: ${rawUrl}`);
-  }
-}
-
-function validateCatalogObject(catalog, allowedOrigins) {
-  if (!catalog || typeof catalog !== "object") throw new Error("Catalog must be a JSON object");
-  if (catalog.schemaVersion !== 1) throw new Error("catalog.schemaVersion must be 1");
-  if (!Number.isInteger(catalog.catalogVersion) || catalog.catalogVersion <= 0) {
-    throw new Error("catalog.catalogVersion must be a positive integer");
-  }
-  if (typeof catalog.publishedAt !== "string" || Number.isNaN(Date.parse(catalog.publishedAt))) {
-    throw new Error("catalog.publishedAt must be an ISO-8601 timestamp");
-  }
-  if (typeof catalog.repository !== "string" || !catalog.repository.trim()) {
-    throw new Error("catalog.repository is required");
-  }
-  if (!Array.isArray(catalog.entries)) throw new Error("catalog.entries must be an array");
-  const seen = new Set();
-  for (const entry of catalog.entries) {
-    const manifest = entry?.manifest;
-    if (!manifest || manifest.schemaVersion !== 1 || manifest.official !== true) {
-      throw new Error(`Entry ${manifest?.id ?? "<unknown>"} must be a schemaVersion 1 official manifest`);
-    }
-    if (seen.has(manifest.id)) throw new Error(`Duplicate plugin ID in catalog: ${manifest.id}`);
-    seen.add(manifest.id);
-    if (!STRICT_SEMVER.test(manifest.version)) {
-      throw new Error(`Plugin ${manifest.id} version must be stable semver (got ${manifest.version})`);
-    }
-    if (!SHA256_HEX.test(manifest.artifact?.sha256 ?? "") || !Number.isInteger(manifest.artifact?.sizeBytes) || manifest.artifact.sizeBytes <= 0) {
-      throw new Error(`Plugin ${manifest.id} has invalid artifact sha256/sizeBytes`);
-    }
-    if (!entry.download || typeof entry.download.url !== "string") {
-      throw new Error(`Plugin ${manifest.id} is missing download.url`);
-    }
-    assertAllowedDownloadUrl(entry.download.url, allowedOrigins);
-  }
 }
 
 function formatTrustedComment(catalogVersion) {
   return `catalog:official-v1\tcatalog_version:${catalogVersion}\tfile:official-catalog.v1.json`;
 }
 
-async function cmdBuild(opts) {
+function validateCatalogWithHostRules(rawCatalog, allowedOrigins, hostMods) {
+  const parsed = hostMods.officialPluginCatalogSchema.safeParse(rawCatalog);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Catalog schema invalid (Host rules): ${details}`);
+  }
+  const catalog = parsed.data;
+  for (const entry of catalog.entries) {
+    hostMods.assertAllowedOfficialCatalogUrl(entry.download.url, allowedOrigins);
+  }
+  return catalog;
+}
+
+async function cmdBuild(opts, hostMods) {
   if (!opts.spec || !opts.out) usage();
   const allowedOrigins = new Set(opts.allowOrigins.map((o) => new URL(o).origin));
   const specPath = path.resolve(opts.spec);
@@ -200,14 +112,14 @@ async function cmdBuild(opts) {
     };
     entries.push(entry);
   }
-  const catalog = {
+  const candidate = {
     schemaVersion: 1,
     catalogVersion: spec.catalogVersion,
     publishedAt: spec.publishedAt ?? new Date().toISOString(),
-    repository: spec.repository ?? DEFAULT_REPOSITORY,
+    repository: spec.repository ?? hostMods.DEFAULT_REPOSITORY,
     entries,
   };
-  validateCatalogObject(catalog, allowedOrigins);
+  const catalog = validateCatalogWithHostRules(candidate, allowedOrigins, hostMods);
   const json = `${JSON.stringify(catalog, null, 2)}\n`;
   await writeFile(path.resolve(opts.out), json, "utf8");
   console.log(JSON.stringify({
@@ -219,7 +131,7 @@ async function cmdBuild(opts) {
   }, null, 2));
 }
 
-async function cmdVerify(opts) {
+async function cmdVerify(opts, hostMods) {
   if (!opts.catalog || !opts.sig) usage();
   const allowedOrigins = new Set(opts.allowOrigins.map((o) => new URL(o).origin));
   let pubkey = opts.pubkey ?? process.env.TAROBOT_UPDATE_PUBLIC_KEY ?? process.env.TAROCUB_UPDATE_PUBLIC_KEY;
@@ -235,9 +147,17 @@ async function cmdVerify(opts) {
   if (!pubkey) throw new Error("Missing --pubkey, --pubkey-file, or TAROBOT_UPDATE_PUBLIC_KEY");
   const rawCatalog = await readFile(path.resolve(opts.catalog));
   const sigText = await readFile(path.resolve(opts.sig), "utf8");
-  const catalog = JSON.parse(decodeUtf8(rawCatalog, "catalog"));
-  validateCatalogObject(catalog, allowedOrigins);
-  const verified = verifyMinisign(rawCatalog, sigText, pubkey, catalog.catalogVersion);
+  const rawObject = JSON.parse(decodeUtf8(rawCatalog, "catalog"));
+  const catalog = validateCatalogWithHostRules(rawObject, allowedOrigins, hostMods);
+  const verified = hostMods.verifyMinisignSignature({
+    data: rawCatalog,
+    encodedSignature: sigText,
+    encodedPublicKey: pubkey,
+    requiredTrustedFields: {
+      catalog: "official-v1",
+      catalog_version: String(catalog.catalogVersion),
+    },
+  });
   console.log(JSON.stringify({
     ok: true,
     catalogVersion: catalog.catalogVersion,
@@ -247,17 +167,19 @@ async function cmdVerify(opts) {
   }, null, 2));
 }
 
-async function cmdTrustedComment(opts) {
+async function cmdTrustedComment(opts, hostMods) {
   if (!opts.catalog) usage();
-  const catalog = JSON.parse(await readFile(path.resolve(opts.catalog), "utf8"));
-  if (!Number.isInteger(catalog.catalogVersion) || catalog.catalogVersion <= 0) {
-    throw new Error("Invalid catalogVersion in catalog");
+  const rawObject = JSON.parse(await readFile(path.resolve(opts.catalog), "utf8"));
+  const parsed = hostMods.officialPluginCatalogSchema.safeParse(rawObject);
+  if (!parsed.success) {
+    throw new Error(`Invalid catalog: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
   }
-  console.log(formatTrustedComment(catalog.catalogVersion));
+  console.log(formatTrustedComment(parsed.data.catalogVersion));
 }
 
 const { command, opts } = parseArgs(process.argv.slice(2));
-if (command === "build") await cmdBuild(opts);
-else if (command === "verify") await cmdVerify(opts);
-else if (command === "trusted-comment") await cmdTrustedComment(opts);
+const hostMods = await loadHostModules();
+if (command === "build") await cmdBuild(opts, hostMods);
+else if (command === "verify") await cmdVerify(opts, hostMods);
+else if (command === "trusted-comment") await cmdTrustedComment(opts, hostMods);
 else usage();
