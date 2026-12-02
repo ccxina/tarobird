@@ -2301,11 +2301,15 @@ exports[`Gateway card translation > translates actual config, board, status, res
         {
           "actionId": "fast",
           "extra": {
-            "initial_option": "off",
+            "initial_option": "keep",
           },
           "multiple": false,
           "name": "fast",
           "options": [
+            {
+              "label": "保持当前速度设置",
+              "value": "keep",
+            },
             {
               "label": "Fast 开",
               "value": "on",

@@ -1271,4 +1271,5 @@ export const HOST_EN = {
   "当前模型或 CLI 暂不支持设置该 Codex 速度档位。": "The current model or CLI does not support configuring this Codex speed tier.",
   "当前模型或 CLI 暂不支持启用 {0}：{1}": "Cannot enable {0} for the current model or CLI: {1}",
   "启用 Codex {0} 会消耗更多额度或 credits（仅对支持的模型生效），本次尚未修改设置。请在聊天内打开「速度模式」确认，或发送 `/fast {1} confirm` 确认启用。": "Enabling Codex {0} consumes extra usage or credits on supported models. No setting was changed yet. Open Speed mode in chat to confirm, or run `/fast {1} confirm`.",
+  "保持当前速度设置": "Keep current speed setting",
 } as const satisfies Record<string, string>;

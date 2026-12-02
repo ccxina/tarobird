@@ -106,6 +106,11 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
   const requiresMention = input.bridgeChatType === "group"
     ? (channelProfile() === "gateway" || input.requireMentionInGroup !== false) && !groupState.listenAll
     : true;
+  const fastSummary = cfg.engine === "codex" && effectiveCodexTier === "ultrafast"
+    ? "Ultrafast"
+    : cfg.engine === "codex" && effectiveCodexTier === "flex"
+      ? "Flex"
+      : (fastOn ? labels.on : labels.off);
   const summaryLines = [
     `**${labels.title}**`,
     "",
@@ -114,7 +119,7 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
     `- ${labels.engine}: ${cfg.engine}`,
     `- ${labels.model}: ${modelLabel}`,
     `- ${labels.effort}: ${effortLabel}`,
-    `- ${labels.fast}: ${fastOn ? labels.on : labels.off}`,
+    `- ${labels.fast}: ${fastSummary}`,
     `- ${labels.yolo}: ${approvalMode}`,
     `- ${labels.locale}: ${input.locale}`,
     `- ${labels.access}: ${channelProfile() === "gateway" ? hostT(input.locale, "Hub 已配对设备与会话成员") : accessState ? labels.accessSummary(accessState.pairedUsers.length, accessState.allowlist.length) : labels.defaultValue}`,
@@ -127,7 +132,7 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
   const normalizedLocale = normalizeLocale(input.locale, "en");
   const elements: unknown[] = [
     markdownElement(summaryLines.join("\n")),
-    configFormSection(input, cfg, resolvedApprovalMode, fastOn),
+    configFormSection(input, cfg, resolvedApprovalMode),
     section(labels.engineSection, [
       button(optionLabel(labels.codex, cfg.engine === "codex", labels), "engine", "codex", input, cfg.engine === "codex" ? "primary" : "default"),
       button(optionLabel(labels.claude, cfg.engine === "claude", labels), "engine", "claude", input, cfg.engine === "claude" ? "primary" : "default"),
@@ -245,7 +250,7 @@ async function applySubmitAction(
   if (selectedEngine) {
     notices.push(await applyEngineAction(stateDir, selectedEngine, noticeLocale));
   }
-  if ((!selectedEngine || selectedEngine === "codex") && selectedFast) {
+  if ((!selectedEngine || selectedEngine === "codex" || selectedEngine === "claude") && selectedFast && selectedFast !== "keep") {
     notices.push(await applyFastAction(stateDir, selectedFast, noticeLocale));
   }
   if (selectedYolo) {
@@ -530,7 +535,6 @@ function configFormSection(
   context: CoreConfigCardContext,
   cfg: InstanceConfig,
   approvalMode: unknown,
-  fastOn: boolean,
 ): Record<string, unknown> {
   const { locale } = context;
   const labels = coreConfigLabels(locale);
@@ -545,7 +549,8 @@ function configFormSection(
       ["antigravity", "Antigravity"],
       ...(cfg.role === "dispatcher" ? [] : [["pi", "Pi"] as [string, string], ["omp", "omp"] as [string, string]]),
     ]),
-    selectStatic("fast", fastOn ? "on" : "off", [
+    selectStatic("fast", "keep", [
+      ["keep", labels.fastKeep],
       ["on", hostT(locale, "Fast 开")],
       ["off", hostT(locale, "Fast 关")],
     ]),
@@ -714,6 +719,7 @@ function coreConfigLabels(locale: Locale): {
   omp: string;
   antigravity: string;
   speedSection: string;
+  fastKeep: string;
   fastOn: string;
   fastOff: string;
   approvalSection: string;
@@ -763,6 +769,7 @@ function coreConfigLabels(locale: Locale): {
     omp: "omp",
     antigravity: "Antigravity",
     speedSection: hostT(locale, "速度"),
+    fastKeep: hostT(locale, "保持当前速度设置"),
     fastOn: hostT(locale, "Fast 开"),
     fastOff: hostT(locale, "Fast 关"),
     approvalSection: hostT(locale, "审批"),

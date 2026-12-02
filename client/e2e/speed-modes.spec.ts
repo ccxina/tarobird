@@ -505,6 +505,33 @@ test("inherited Codex Fast can be turned off via chat speed menu and /fast off, 
     await expect(speedMenu).toContainText("当前生效：标准（默认）");
     await page.keyboard.press("Escape");
 
+    // 2b. Inherited Codex Ultrafast preserved when saving ONLY locale in /config form (no downgrade to fast)!
+    const ultratoml = 'model = "gpt-6.2-sol"\nservice_tier = "ultrafast"\n';
+    await writeFile(tomlPath, ultratoml, "utf8");
+    const resetCodexCfg = await f.config("codexbot");
+    delete resetCodexCfg.codexServiceTier;
+    await writeFile(path.join(f.root, "codexbot", "config.json"), JSON.stringify(resetCodexCfg));
+    await selectConversation(page, f.claudeChat.title);
+    await selectConversation(page, f.codexChat.title);
+    await expect(speedBtn).toHaveAccessibleName("速度模式：Ultrafast");
+
+    await page.getByLabel("消息", { exact: true }).fill("/config");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    const codexCard = page.locator(".rich-card").last();
+    await expect(codexCard).toBeVisible();
+    await expect(codexCard.locator('select[name="fast"]')).toHaveValue("keep");
+    await codexCard.locator('select[name="locale"]').selectOption("en");
+    await codexCard.getByRole("button", { name: "保存设置", exact: true }).click();
+    await expect.poll(async () => (await f.config("codexbot")).locale).toBe("en");
+    expect((await f.config("codexbot")).codexServiceTier).toBeUndefined();
+    expect(await readFile(tomlPath, "utf8")).toBe(ultratoml);
+    await speedBtn.click();
+    await expect(speedMenu).toContainText("当前生效：Ultrafast");
+    await page.keyboard.press("Escape");
+
+    // Restore original fast toml for cleanup consistency
+    await writeFile(tomlPath, originalToml, "utf8");
+
     // 3. Claude /config card: clicking "Fast 开" MUST NOT write claudeFastMode=true without confirmation!
     await selectConversation(page, f.claudeChat.title);
     await page.getByLabel("消息", { exact: true }).fill("/config");

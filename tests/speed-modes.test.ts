@@ -1123,6 +1123,73 @@ describe("speedSettings runtime, Hub routes, and older worker degradation", () =
     );
     expect(cardNotice).toContain("No setting was changed yet");
     expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")).claudeFastMode).toBeUndefined();
+
+    // /config form submission defaults fast="keep" so changing only locale/approval preserves inherited & explicit multi-tier speeds!
+    const prevCodexHome = process.env.CODEX_HOME;
+    const codexHome = path.join(dir, "cfg-codex-home");
+    await mkdir(codexHome, { recursive: true });
+    const tomlPath = path.join(codexHome, "config.toml");
+    const originalToml = 'model = "gpt-6.2-sol"\nservice_tier = "ultrafast"\n';
+    await writeFile(tomlPath, originalToml, "utf8");
+    process.env.CODEX_HOME = codexHome;
+    try {
+      // 1. Inherited Codex Ultrafast preserved when saving only locale & approval
+      await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "codex", model: "gpt-6.2-sol", locale: "zh" }), "utf8");
+      await applyCoreConfigCardAction(
+        dir,
+        { cctb_lark: "config", action: "submit", conversationKey: "lark:gw_cfg_1" },
+        "zh",
+        { engine: "codex", fast: "keep", yolo: "off", locale: "en" },
+      );
+      const savedInherited = JSON.parse(await readFile(path.join(dir, "config.json"), "utf8"));
+      expect(savedInherited.locale).toBe("en");
+      expect(savedInherited.approvalMode).toBe("normal");
+      expect(savedInherited.codexServiceTier).toBeUndefined();
+      expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
+
+      // 2. Explicit Codex ultrafast & flex preserved when saving only locale
+      for (const tier of ["ultrafast", "flex"] as const) {
+        await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "codex", model: "gpt-6.2-sol", codexServiceTier: tier, locale: "zh" }), "utf8");
+        await applyCoreConfigCardAction(
+          dir,
+          { cctb_lark: "config", action: "submit", conversationKey: "lark:gw_cfg_1" },
+          "zh",
+          { engine: "codex", fast: "keep", yolo: "on", locale: "ja" },
+        );
+        const savedExplicit = JSON.parse(await readFile(path.join(dir, "config.json"), "utf8"));
+        expect(savedExplicit).toMatchObject({ locale: "ja", approvalMode: "full-auto", codexServiceTier: tier });
+      }
+
+      // 3. Explicitly choosing fast="off" in /config form still turns off inherited Codex Ultrafast to "default"
+      await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "codex", model: "gpt-6.2-sol", locale: "zh" }), "utf8");
+      await applyCoreConfigCardAction(
+        dir,
+        { cctb_lark: "config", action: "submit", conversationKey: "lark:gw_cfg_1" },
+        "zh",
+        { engine: "codex", fast: "off", yolo: "off", locale: "en" },
+      );
+      expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8"))).toMatchObject({
+        locale: "en",
+        codexServiceTier: "default",
+      });
+      expect(await readFile(tomlPath, "utf8")).toBe(originalToml);
+
+      // 4. Explicit Claude Fast preserved when saving only locale
+      await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "claude", model: "opus", claudeFastMode: true, locale: "zh" }), "utf8");
+      await applyCoreConfigCardAction(
+        dir,
+        { cctb_lark: "config", action: "submit", conversationKey: "lark:gw_cfg_1" },
+        "zh",
+        { engine: "claude", fast: "keep", yolo: "off", locale: "en" },
+      );
+      expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8"))).toMatchObject({
+        locale: "en",
+        claudeFastMode: true,
+      });
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+    }
   });
 
   it("exposes GET/PUT /api/bots/:id/speed on Hub, advertises capability, and degrades cleanly on older Bot workers", async () => {
