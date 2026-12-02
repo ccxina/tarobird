@@ -180,7 +180,7 @@ test("By conversation avatar right-click opens Bot settings for clicked direct/g
 test("combined and grouped multi-host By conversation sidebars target the clicked row's Bot and Host with identical IDs", async ({ page }, info) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "avatar-bot-settings-multi-"));
   const hostA = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
-  const hostB = await HubServer.start({ stateDir: path.join(root, "b"), origins: [hostA.url] });
+  const hostB = await HubServer.start({ stateDir: path.join(root, "b"), clientDir: path.resolve("dist"), origins: [hostA.url] });
   const errors: string[] = [];
   page.on("pageerror", (err) => errors.push(err.message));
   try {
@@ -358,6 +358,160 @@ test("reuses the clicked Host's Bot settings permissions across multi-host owner
   } finally {
     await memberHost.close();
     await ownerHost.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("remote global pin/unpin during Bot settings preserves unsubmitted rename drafts and returns focus to the moved row in flat combined, folder combined, and single-host sidebars", async ({ browser }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "avatar-bot-settings-pin-move-"));
+  const hostA = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
+  const hostB = await HubServer.start({ stateDir: path.join(root, "b"), clientDir: path.resolve("dist"), origins: [hostA.url] });
+  const ctx1 = await browser.newContext({ serviceWorkers: "block" });
+  const ctx2 = await browser.newContext({ serviceWorkers: "block" });
+  const page = await ctx1.newPage();
+  const peer = await ctx2.newPage();
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  peer.on("pageerror", (err) => errors.push(err.message));
+  try {
+    await hostA.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine) VALUES('alpha','甲机助手','fixture','codex')",
+    );
+    await hostA.store.db.run(
+      "INSERT INTO conversations(id,type,title,owner_id,created_at,client_action_id) VALUES('same_chat','direct','甲机同名对话','owner',2000,'same')",
+    );
+    await hostA.store.db.run(
+      "INSERT INTO conversation_members VALUES('same_chat','user','owner',0),('same_chat','bot','alpha',0)",
+    );
+
+    await hostB.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine) VALUES('alpha','乙机助手','fixture','claude')",
+    );
+    await hostB.store.db.run(
+      "INSERT INTO conversations(id,type,title,owner_id,created_at,client_action_id) VALUES('same_chat','direct','乙机同名对话','owner',1000,'same')",
+    );
+    await hostB.store.db.run(
+      "INSERT INTO conversation_members VALUES('same_chat','user','owner',0),('same_chat','bot','alpha',0)",
+    );
+
+    await pairHost(page, hostA, "主机甲");
+    await pairHost(page, hostB, "主机乙", true);
+    await pairHost(peer, hostB, "主机乙");
+
+    await sidebar(page).getByRole("button", { name: "按对话", exact: true }).click();
+    await sidebar(peer).getByRole("button", { name: "按对话", exact: true }).click();
+    await expect(sidebar(page).locator(".combined-sidebar")).toBeVisible();
+
+    const hostARow = () =>
+      sidebar(page).locator(`[data-host-id="${hostKey(hostA)}"] .conversation-row[data-conversation-id="same_chat"]`);
+    const hostBRow = () =>
+      sidebar(page).locator(`[data-host-id="${hostKey(hostB)}"] .conversation-row[data-conversation-id="same_chat"]`);
+    const hostBPinnedRow = () =>
+      sidebar(page).locator(`.global-pin-section [data-host-id="${hostKey(hostB)}"] .conversation-row[data-conversation-id="same_chat"]`);
+    const peerRow = () =>
+      sidebar(peer).locator(`.conversation-row[data-conversation-id="same_chat"]`);
+
+    await hostARow().click();
+    await expect(hostARow()).toHaveAttribute("aria-current", "page");
+    const composer = workspace(page).getByRole("textbox", { name: "消息", exact: true });
+    await composer.fill("跨设备置顶保留甲机草稿");
+
+    const settings = botSettingsDialog(page);
+    const renameBot = page.getByRole("dialog", { name: "修改 Bot 名称", exact: true });
+
+    // 1. Flat combined multi-host sidebar: remote global pin moves B into GlobalPinSection.
+    await rightClickAvatar(hostBRow());
+    await page.getByRole("menuitem", { name: "Bot 设置", exact: true }).click();
+    await expect(settings).toContainText("运行于 主机乙");
+    await settings.getByRole("button", { name: "修改 Bot 名称", exact: true }).click();
+    await renameBot.getByLabel("Bot 名称", { exact: true }).fill("未提交的乙机新名");
+
+    await peerRow().click({ button: "right" });
+    await peer.getByRole("menuitem", { name: "全局置顶", exact: true }).click();
+    await expect(hostBPinnedRow()).toBeVisible();
+    await expect.poll(() => renameBot.evaluate((node) => node.matches(":modal"))).toBe(true);
+    await expect(renameBot.getByLabel("Bot 名称", { exact: true })).toHaveValue("未提交的乙机新名");
+    expect(await hostB.store.botName("owner", "alpha")).toEqual({ name: "乙机助手" });
+    expect(await hostA.store.botName("owner", "alpha")).toEqual({ name: "甲机助手" });
+
+    await renameBot.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(renameBot).toHaveCount(0);
+    await settings.getByRole("button", { name: "关闭 Bot 设置", exact: true }).click();
+    await expect(settings).toHaveCount(0);
+    await expect(hostBPinnedRow()).toBeFocused();
+    await expect(hostARow()).toHaveAttribute("aria-current", "page");
+    await expect(composer).toHaveValue("跨设备置顶保留甲机草稿");
+
+    // 2. Flat combined multi-host sidebar: remote global unpin moves B back out of GlobalPinSection.
+    await rightClickAvatar(hostBPinnedRow());
+    await page.getByRole("menuitem", { name: "Bot 设置", exact: true }).click();
+    await settings.getByRole("button", { name: "修改 Bot 名称", exact: true }).click();
+    await renameBot.getByLabel("Bot 名称", { exact: true }).fill("取消置顶未提交草稿");
+
+    await peerRow().click({ button: "right" });
+    await peer.getByRole("menuitem", { name: "取消全局置顶", exact: true }).click();
+    await expect(hostBPinnedRow()).toHaveCount(0);
+    await expect(hostBRow()).toBeVisible();
+    await expect.poll(() => renameBot.evaluate((node) => node.matches(":modal"))).toBe(true);
+    await expect(renameBot.getByLabel("Bot 名称", { exact: true })).toHaveValue("取消置顶未提交草稿");
+
+    await renameBot.getByRole("button", { name: "取消", exact: true }).click();
+    await settings.getByRole("button", { name: "关闭 Bot 设置", exact: true }).click();
+    await expect(hostBRow()).toBeFocused();
+    await expect(hostARow()).toHaveAttribute("aria-current", "page");
+
+    // 3. Combined multi-host sidebar WITH custom folders: remote global pin preserves draft & focuses pinned row.
+    await peerRow().click({ button: "right" });
+    await peer.getByRole("menuitem", { name: "移至分组", exact: true }).click();
+    const moveDialog = peer.getByRole("dialog", { name: "移至分组", exact: true });
+    await moveDialog.getByRole("button", { name: "新建分组", exact: true }).click();
+    await moveDialog.getByLabel("分组名称").fill("乙机分组");
+    await moveDialog.getByRole("button", { name: "创建并移入", exact: true }).click();
+    await expect(moveDialog).toHaveCount(0);
+    await expect(sidebar(page).locator(".folder-heading").filter({ hasText: "乙机分组" })).toBeVisible();
+
+    await rightClickAvatar(hostBRow());
+    await page.getByRole("menuitem", { name: "Bot 设置", exact: true }).click();
+    await settings.getByRole("button", { name: "修改 Bot 名称", exact: true }).click();
+    await renameBot.getByLabel("Bot 名称", { exact: true }).fill("分组内未提交草稿");
+
+    await peerRow().click({ button: "right" });
+    await peer.getByRole("menuitem", { name: "全局置顶", exact: true }).click();
+    await expect(hostBPinnedRow()).toBeVisible();
+    await expect.poll(() => renameBot.evaluate((node) => node.matches(":modal"))).toBe(true);
+    await expect(renameBot.getByLabel("Bot 名称", { exact: true })).toHaveValue("分组内未提交草稿");
+
+    await renameBot.getByRole("button", { name: "取消", exact: true }).click();
+    await settings.getByRole("button", { name: "关闭 Bot 设置", exact: true }).click();
+    await expect(hostBPinnedRow()).toBeFocused();
+    await expect(hostARow()).toHaveAttribute("aria-current", "page");
+
+    // 4. Single-host sidebar (peer on Host B with custom folder): remote unpin from Device 1 preserves draft & returns focus to moved row (never BODY).
+    const peerSettings = botSettingsDialog(peer);
+    const peerRename = peer.getByRole("dialog", { name: "修改 Bot 名称", exact: true });
+    const peerPinned = sidebar(peer).locator(`.global-pin-section .conversation-row[data-conversation-id="same_chat"]`);
+    await rightClickAvatar(peerPinned);
+    await peer.getByRole("menuitem", { name: "Bot 设置", exact: true }).click();
+    await peerSettings.getByRole("button", { name: "修改 Bot 名称", exact: true }).click();
+    await peerRename.getByLabel("Bot 名称", { exact: true }).fill("单主机未提交草稿");
+
+    await hostBPinnedRow().click({ button: "right" });
+    await page.getByRole("menuitem", { name: "取消全局置顶", exact: true }).click();
+    await expect(peerPinned).toHaveCount(0);
+    await expect(peerRow()).toBeVisible();
+    await expect.poll(() => peerRename.evaluate((node) => node.matches(":modal"))).toBe(true);
+    await expect(peerRename.getByLabel("Bot 名称", { exact: true })).toHaveValue("单主机未提交草稿");
+
+    await peerRename.getByRole("button", { name: "取消", exact: true }).click();
+    await peerSettings.getByRole("button", { name: "关闭 Bot 设置", exact: true }).click();
+    await expect(peerRow()).toBeFocused();
+
+    expect(errors).toEqual([]);
+  } finally {
+    await ctx1.close();
+    await ctx2.close();
+    await hostB.close();
+    await hostA.close();
     await rm(root, { recursive: true, force: true });
   }
 });

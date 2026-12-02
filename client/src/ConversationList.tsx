@@ -31,7 +31,8 @@ import { RenameConversation } from "./RenameConversation.js";
 import { RemoveConversation } from "./RemoveConversation.js";
 import { GroupSettings } from "./GroupSettings.js";
 import { BotSettings } from "./BotSettings.js";
-import { isLiveConversation, resolveConversationSettingsBots, resolveSidebarBotSettingsTargets, type SidebarBotSettingsRequest } from "./conversation-bot-settings.js";
+import { useSidebarBotSettings } from "./SidebarBotSettings.js";
+import { findSidebarBotSettingsReturnTarget, isLiveConversation, resolveConversationSettingsBots, resolveSidebarBotSettingsTargets, type HostedSidebarBotSettingsRequest, type SidebarBotSettingsRequest } from "./conversation-bot-settings.js";
 import { RuntimeHostContext } from "./RuntimeHost.js";
 export type SidebarSlice = { kind: "bot"; id: string } | { kind: "conversation"; id: string; inbox?: InboxRow } | { kind: "folders" } | { kind: "folder"; folderId: string | null; crossHost: CrossHostFolderActionsContext };
 
@@ -69,19 +70,20 @@ export const ConversationList = memo(function ConversationList({ connection, hos
   const [menu, setMenu] = useState<{ conversation: Conversation; point: { x: number; y: number } }>();
   const [botMenu, setBotMenu] = useState<{ id: string; point: { x: number; y: number } }>();
   const [editingGroup, setEditingGroup] = useState<{ id: string; members: boolean }>();
+  const sidebarBotSettings = useSidebarBotSettings();
+  const listRef = useRef<HTMLElement | null>(null);
   const [settingsBot, setSettingsBot] = useState<SidebarBotSettingsRequest>();
-  const settingsOrigin = useRef<SidebarBotSettingsRequest | undefined>(undefined);
-  if (settingsBot) settingsOrigin.current = settingsBot;
+  const settingsOrigin = useRef<HostedSidebarBotSettingsRequest | undefined>(undefined);
+  if (settingsBot) settingsOrigin.current = { ...settingsBot, hostId };
   const botTrigger = useRef<HTMLElement | null>(null);
   const [renaming, setRenaming] = useState<Conversation>();
   const trigger = useRef<HTMLElement | null>(null);
   const settingsReturn = useMemo(() => ({
     get current() {
       const origin = settingsOrigin.current;
-      if (origin?.kind === "conversation") {
-        return trigger.current?.isConnected ? trigger.current : rows.current.get(origin.id) ?? null;
-      }
-      return botTrigger.current;
+      const primary = origin?.kind === "conversation" ? trigger.current : botTrigger.current;
+      return findSidebarBotSettingsReturnTarget(listRef.current, origin, primary)
+        ?? (origin?.kind === "conversation" ? rows.current.get(origin.id) ?? null : null);
     },
   }), []);
   const botsById = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
@@ -101,8 +103,12 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     if (botMenu && !botsById.has(botMenu.id)) setBotMenu(undefined);
     if (settingsBot && !settingsTargets.length) setSettingsBot(undefined);
   }, [botsById, botMenu, settingsBot, settingsTargets.length]);
-  const openBotSettings = (request: SidebarBotSettingsRequest) => {
-    settingsOrigin.current = request;
+  const openBotSettings = (request: SidebarBotSettingsRequest, node: HTMLElement | null) => {
+    if (sidebarBotSettings && hostId) {
+      sidebarBotSettings.open({ ...request, hostId, connection }, node);
+      return;
+    }
+    settingsOrigin.current = { ...request, hostId };
     setSettingsBot(request);
   };
   const openBotMenu = (id: string, row: HTMLButtonElement, point?: { x: number; y: number }) => {
@@ -286,7 +292,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
   const globalRows = showGlobalPins ? buildConversationRows([{ id: "local", name: hostName ?? "", connection, conversations: listed.conversations, bots, pins, globalPins, activity }]).filter(item => item.globallyPinned && (!unreadMatch || unreadMatch.matchingIds.has(item.conversation.id) || unreadMatch.groupIds.has(item.conversation.id))) : [];
   const globalSection = globalRows.length > 0 && <GlobalPinSection>{globalRows.map(item => layout === "conversations" ? inboxRow(item) : isGroup(item.conversation) ? groupRow(item.conversation) : row(item.conversation))}</GlobalPinSection>;
   const Container = slice ? "div" : "nav";
-  return <Container data-pin-scope={foldScope} className={slice ? "conversation-list-slice" : `conversation-list${inbox ? " conversation-inbox" : ""}`}>
+  return <Container ref={node => { listRef.current = node; }} data-pin-scope={foldScope} className={slice ? "conversation-list-slice" : `conversation-list${inbox ? " conversation-inbox" : ""}`}>
     {slice ? slice.kind === "bot" ? botIds.includes(slice.id) ? botRow(slice.id) : null : slice.kind === "folders" ? <FolderSections connection={connection} hostId={hostId} rows={(inbox ?? []).filter(item => !item.globallyPinned)} visible={visible} hostName={hostName} showHostBadge filtered={effectiveFiltered} renderRow={inboxRow}/> : slice.kind === "folder" ? <FolderSections connection={connection} hostId={hostId} folderFilter={slice.folderId} crossHost={slice.crossHost} rows={(inbox ?? []).filter(item => !item.globallyPinned)} visible={visible} hostName={hostName} showHostBadge filtered={effectiveFiltered} renderRow={inboxRow}/> : slicedConversation ? slice.inbox ? inboxRow(slice.inbox) : isGroup(slicedConversation) ? groupRow(slicedConversation) : row(slicedConversation) : null : <>
     {inbox ? <>{globalSection}<FolderSections connection={connection} hostId={hostId} rows={inbox.filter(item => !item.globallyPinned)} visible={visible} hostName={hostName} filtered={effectiveFiltered} renderRow={inboxRow}/></> : <>
     {globalSection}
@@ -301,7 +307,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     {visible && menu && menuTarget && <DesktopMenu id={`${prefix}_actions`} label={isGroup(menuTarget) ? t("群组操作") : t("对话操作")} open point={menu.point} placement="down-start" trigger={trigger} close={() => setMenu(undefined)}>
       {(isGroup(menuTarget) || layout === "conversations") && <>
         {isGroup(menuTarget) && <><button type="button" role="menuitem" onClick={() => setEditingGroup({ id: menuTarget.id, members: false })}><Settings size={16}/>{t("群组设置")}</button><button type="button" role="menuitem" disabled={!canEdit(menuTarget)} onClick={() => setEditingGroup({ id: menuTarget.id, members: true })}><UsersRound size={16}/>{t("添加 / 移除 Bot")}</button></>}
-        {layout === "conversations" && <button type="button" role="menuitem" disabled={!menuBots.length} onClick={() => { if (menuBots.length) openBotSettings({ kind: "conversation", id: menuTarget.id }); }}><Settings size={16}/>{t("Bot 设置")}</button>}
+        {layout === "conversations" && <button type="button" role="menuitem" disabled={!menuBots.length} onClick={() => { if (menuBots.length) openBotSettings({ kind: "conversation", id: menuTarget.id }, trigger.current); }}><Settings size={16}/>{t("Bot 设置")}</button>}
         <hr/>
       </>}
       {bulk && <button type="button" role="menuitem" onClick={() => { bulk.begin(connection, menuTarget, trigger.current); setMenu(undefined); }}><ListChecks size={16}/>{t("多选")}</button>}
@@ -315,7 +321,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
       {!canEdit(menuTarget) && <p className="desktop-menu-note">{state.status !== "online" ? t("连接恢复后即可操作") : t("仅对话创建者可修改或删除此对话。")}</p>}
     </DesktopMenu>}
     {visible && botMenu && <DesktopMenu id={`${prefix}_bot_actions`} label={t("Bot 操作")} className="sidebar-list-menu" open point={botMenu.point} placement="down-start" trigger={botTrigger} close={() => setBotMenu(undefined)}>
-      <button type="button" role="menuitem" onClick={() => openBotSettings({ kind: "bot", id: botMenu.id })}><Settings size={16}/>{t("Bot 设置")}</button>
+      <button type="button" role="menuitem" onClick={() => openBotSettings({ kind: "bot", id: botMenu.id }, botTrigger.current)}><Settings size={16}/>{t("Bot 设置")}</button>
       <button type="button" role="menuitem" onClick={() => { botFolds.set(botMenu.id, false); newChat(botMenu.id); }}><MessageSquarePlus size={16}/>{t("新建对话")}</button>
       <hr/>
       <button type="button" role="menuitem" onClick={() => openBot(botMenu.id, "capabilities")}><Plug size={16}/>Skills &amp; MCP</button>
