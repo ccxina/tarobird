@@ -21,9 +21,35 @@ const cleanupIntervalMs = 60 * 60 * 1000;
 const journalReservationBytes = 4096;
 export const WORKBENCH_HISTORY_LIMITS = { maxEntries: 20_000, maxBytes: 32 * 1024 * 1024 };
 export type WorkbenchHistoryLimits = typeof WORKBENCH_HISTORY_LIMITS;
-type Budget = { entries: number; bytes: number; cleanedAt: number };
+type Budget = { version: 2; entries: number; bytes: number; cleanedAt: number };
 const storedBytes = "length(CAST(key AS BLOB))+length(CAST(value AS BLOB))";
 const chargedBytes = `CASE WHEN key GLOB '${journalPrefix}' THEN MAX(${journalReservationBytes},${storedBytes}) ELSE ${storedBytes} END`;
+
+// Source-less saved receipts are durable idempotency records. They no longer
+// occupy a live reservation, and stay at the original key for exact replay.
+const savedLocalReceipt = `CASE WHEN key GLOB '${journalPrefix}' AND json_valid(value) THEN
+  COALESCE(json_extract(value,'$.readOnly')=0
+    AND json_extract(value,'$.sourceMessageId') IS NULL
+    AND json_extract(value,'$.receipt.status')='applied'
+    AND json_extract(value,'$.receipt.saved')=1,0)
+  ELSE 0 END`;
+const chargedSize = (key: string, value: string) => {
+  const bytes = Buffer.byteLength(key) + Buffer.byteLength(value);
+  return key.startsWith("workbench-command:") ? Math.max(journalReservationBytes, bytes) : bytes;
+};
+
+/** Caller holds the write transaction. Settlement releases its reservation
+ * together with writing the summary, so interruption cannot permit replay. */
+export async function settleSavedWorkbenchMutation(db: HubDatabase, key: string, value: string): Promise<void> {
+  const active = await db.get<{ value: string }>(`SELECT value FROM meta WHERE key=? AND NOT (${savedLocalReceipt})`, [key]);
+  await db.run("UPDATE meta SET value=? WHERE key=?", [value, key]);
+  if (active) {
+    await db.run(`UPDATE meta SET value=json_set(value,
+      '$.entries',MAX(0,json_extract(value,'$.entries')-1),
+      '$.bytes',MAX(0,json_extract(value,'$.bytes')-?))
+      WHERE key=? AND json_extract(value,'$.version')=2`, [chargedSize(key, active.value), budgetKey]);
+  }
+}
 
 /** Called inside the caller's transaction. Ordinary commands touch one small
  * accounting row, without scanning historical messages or scene bodies. */
@@ -33,14 +59,14 @@ export async function reserveWorkbenchHistory(db: HubDatabase, key: string, valu
   if (stored) {
     try {
       const candidate = JSON.parse(stored.value) as Budget;
-      if ([candidate.entries, candidate.bytes, candidate.cleanedAt].every(value => Number.isSafeInteger(value) && value >= 0)) budget = candidate;
+      if (candidate.version === 2 && [candidate.entries, candidate.bytes, candidate.cleanedAt].every(value => Number.isSafeInteger(value) && value >= 0)) budget = candidate;
     } catch { /* Older backups without accounting are reconciled once. */ }
   }
   if (!budget) {
-    const inventory = await db.get<{ entries: number; bytes: number }>(`SELECT COUNT(*) AS entries,COALESCE(SUM(${chargedBytes}),0) AS bytes FROM meta WHERE key GLOB ? OR key GLOB ?`, [journalPrefix, contextPrefix]);
-    budget = { entries: inventory?.entries ?? 0, bytes: inventory?.bytes ?? 0, cleanedAt: 0 };
+    const inventory = await db.get<{ entries: number; bytes: number }>(`SELECT COUNT(*) AS entries,COALESCE(SUM(${chargedBytes}),0) AS bytes FROM meta WHERE (key GLOB ? OR key GLOB ?) AND NOT (${savedLocalReceipt})`, [journalPrefix, contextPrefix]);
+    budget = { version: 2, entries: inventory?.entries ?? 0, bytes: inventory?.bytes ?? 0, cleanedAt: 0 };
   }
-  const bytes = key.startsWith("workbench-command:") ? Math.max(journalReservationBytes, Buffer.byteLength(key) + Buffer.byteLength(value)) : Buffer.byteLength(key) + Buffer.byteLength(value);
+  const bytes = chargedSize(key, value);
   const exceeds = () => budget!.entries + 1 > limits.maxEntries || budget!.bytes + bytes > limits.maxBytes;
   if (now - budget.cleanedAt >= cleanupIntervalMs || exceeds()) {
     // Completed contexts can retire after one day; message-local digests keep

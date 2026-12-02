@@ -96,11 +96,53 @@ describe('authenticated workbench command lifecycle', () => {
   it('cannot claim saved application without a durable save receipt', () => {
     expect(workbenchReceiptSchema.safeParse({requestId:'x',target:{deviceId:'d',windowId:'w'},status:'applied'}).success).toBe(false);
   });
-  it('keeps a saved mutation receipt at capacity and refuses new operations before dispatch',async()=>{
-    broker.close();broker=new WorkbenchBroker(store,1500,{maxEntries:1,maxBytes:4096});await broker.register(peer,registration);
-    const request={requestId:'retained',operation:'whiteboard.patch',payload:{ops:[]}};const first=broker.request(actor,request);await finish(await dispatched(),'applied');expect(await first).toMatchObject({status:'applied'});commands.length=0;
-    expect(await broker.request(actor,{...request,requestId:'over-limit'})).toMatchObject({status:'not_executed',error:'workbench_history_limit'});expect(commands).toHaveLength(0);
-    expect(await broker.request(actor,request)).toMatchObject({status:'applied',saved:true});expect(commands).toHaveLength(0);
+  it('preserves old applied receipts without reserving a live command slot', async () => {
+    broker.close(); broker = new WorkbenchBroker(store, 1500, { maxEntries: 1, maxBytes: 4096 });
+    await broker.register(peer, registration);
+    const request = { requestId: 'retained', operation: 'whiteboard.patch', payload: { ops: [] } } as const;
+    const first = broker.request(actor, request);
+    await finish(await dispatched(), 'applied');
+    expect(await first).toMatchObject({ status: 'applied' });
+    commands.length = 0;
+    // An old snapshot charged this completed mutation at the full reservation.
+    await store.db.run("UPDATE meta SET value=? WHERE key='workbench-history-budget-v1'",
+      [JSON.stringify({ entries: 1, bytes: 4096, cleanedAt: Date.now() })]);
+    broker.close(); broker = new WorkbenchBroker(store, 1500, { maxEntries: 1, maxBytes: 4096 });
+    await broker.register(peer, registration);
+    for (let i = 0; i < 3; i++) {
+      const next = broker.request(actor, { ...request, requestId: `new-${i}` });
+      await finish(await dispatched(), 'applied');
+      expect(await next).toMatchObject({ status: 'applied', saved: true });
+      commands.length = 0;
+    }
+    expect(await broker.request(actor, request)).toMatchObject({ status: 'applied', saved: true });
+    expect(commands).toHaveLength(0);
+    await expect(broker.request(actor, { ...request, payload: { ops: [{ op: 'delete', id: 'other' }] } })).rejects.toThrow('request_id_conflict');
+  });
+  it('admits a saved mutation with 8192 old local receipts still in SQLite', async () => {
+    const journal = JSON.stringify({ readOnly: false, createdAt: 1, fingerprint: 'fixture',
+      target: { deviceId: 'device', windowId: 'window', tabId: 'board' }, receipt: { status: 'applied', saved: true } });
+    await store.db.run(`WITH RECURSIVE seeds(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seeds WHERE n<8192)
+      INSERT INTO meta(key,value) SELECT 'workbench-command:owner:'||?||':old-'||n,? FROM seeds`, [conversationId, journal]);
+    const request = { requestId: 'after-legacy-load', operation: 'whiteboard.patch', payload: { ops: [] } } as const;
+    const result = broker.request(actor, request);
+    await finish(await dispatched(), 'applied');
+    expect(await result).toMatchObject({ status: 'applied', saved: true });
+    expect(await store.db.get("SELECT COUNT(*) AS count FROM meta WHERE key GLOB 'workbench-command:*'")).toEqual({ count: 8193 });
+  });
+  it('keeps an uncertain mutation charged and does not replay it', async () => {
+    broker.close(); broker = new WorkbenchBroker(store, 1500, { maxEntries: 1, maxBytes: 4096 });
+    await broker.register(peer, registration);
+    const request = { requestId: 'uncertain', operation: 'whiteboard.patch', payload: { ops: [] } } as const;
+    const first = broker.request(actor, request);
+    const frame = await dispatched();
+    await broker.admit(peer, frame.dispatchId);
+    broker.unregister(peer);
+    expect(await first).toMatchObject({ status: 'unknown' });
+    commands.length = 0; await broker.register(peer, registration);
+    expect(await broker.request(actor, { ...request, requestId: 'full' })).toMatchObject({ status: 'not_executed', error: 'workbench_history_limit' });
+    expect(await broker.request(actor, request)).toMatchObject({ status: 'unknown' });
+    expect(commands).toHaveLength(0);
   });
   it('requires an explicit source or quoted attachment for Bot website uploads and never lets a Bot resume user takeover',async()=>{
     for(const id of ['supplied','unreferenced'])await store.db.run("INSERT INTO attachments VALUES(?,?,'owner',?,12,'image/png','p.png',?,1,?)",[id,conversationId,'a'.repeat(64),`${id}.blob`,Date.now()]);
