@@ -21,6 +21,7 @@ import { EngineCancellationUnconfirmedError, EngineSteeringRejectedError, Engine
 import { checkBudgetAvailability, recordBridgeTurnUsage, recordFailedTurnUsage } from "../runtime/bridge-turn.js";
 import type { ChatQueueWaitEvent } from "../runtime/chat-queue.js";
 import type { BridgeTurnLockWaitEvent } from "../runtime/turn-lock.js";
+import { EngineRecoveryTimeoutError } from "../runtime/engine-recovery.js";
 import type { TurnPoolWaitEvent } from "../runtime/turn-pool.js";
 import { engineEventTimelineMetadata, shouldPersistEngineTimelineEvent } from "../runtime/timeline-events.js";
 import { FileWorkflowStore } from "../state/file-workflow-store.js";
@@ -252,7 +253,7 @@ type CoreTurnTermination =
 // must classify as interrupted/idle_timeout — NOT "error" — so it is not stamped with
 // the failure reaction.
 export function classifyCoreTurnTermination(error: unknown, signal: AbortSignal | undefined): CoreTurnTermination {
-  if (error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError) return { kind: "error" };
+  if (error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError || error instanceof EngineRecoveryTimeoutError) return { kind: "error" };
   if (error instanceof EngineTurnCancelledError) return { kind: "interrupted" };
   const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
   const idleMatch = text.match(/inactive after (\d+)\s*minute/);
