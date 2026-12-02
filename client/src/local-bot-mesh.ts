@@ -41,13 +41,16 @@ export async function applyLocalMesh(
   let current = initial;
   for (const { sourceBot, targets } of missingLocalGrants(initial)) {
     const includesOwn = targets.includes(sourceBot);
-    if (includesOwn && !current.selfTargetSupported) throw new Error("grants_changed");
     for (let start = 0; start < targets.length; start += LOCAL_MESSAGE_GRANT_BATCH_LIMIT) {
+      // Re-check the latest receipt capability before every batch so a Host
+      // that drops `selfTargetSupported` on an earlier batch never receives a
+      // self-target write in a later batch for the same or subsequent source.
+      if (includesOwn && !includesSelf(current)) throw new Error("grants_changed");
       const changes = targets.slice(start, start + LOCAL_MESSAGE_GRANT_BATCH_LIMIT).map(targetBot => ({ targetBot, allowed: true }));
       current = await save({ operation: "local-message-grants", sourceBot, revision: current.revision, changes });
     }
     const granted = new Set(current.grants.filter(grant => grant.sourceBot === sourceBot).map(grant => grant.targetBot));
-    if (includesOwn && !current.selfTargetSupported || !targets.every(target => granted.has(target))) throw new Error("grants_changed");
+    if (includesOwn && !includesSelf(current) || !targets.every(target => granted.has(target))) throw new Error("grants_changed");
     onSourceComplete?.(current);
   }
 }

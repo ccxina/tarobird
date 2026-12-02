@@ -98,3 +98,68 @@ it("bounds each signed batch (including self-targets) and stops on a stale revis
   ]);
   expect(complete).not.toHaveBeenCalled();
 });
+
+it.each([
+  { label: "omits selfTargetSupported", capability: {} },
+  { label: "sets selfTargetSupported to false", capability: { selfTargetSupported: false as const } },
+])("stops before a later same-source self-target batch when an earlier batch receipt $label", async ({ capability }) => {
+  const crowded = Array.from({ length: 257 }, (_, index) => ({ id: `bot_${String(index).padStart(3, "0")}`, name: `Bot ${index}`, online: true }));
+  const lastSource = crowded[256]!.id;
+  // Every other Bot already has all 257 grants; only the last Bot is missing grants so its self-target lands in batch 2 (index 256).
+  const existingGrants = crowded.slice(0, 256).flatMap(source => crowded.map(target => ({ sourceBot: source.id, targetBot: target.id })));
+  const before = { revision, selfTargetSupported: true as const, bots: crowded, grants: existingGrants };
+  const nextRevision = "b".repeat(64);
+  const save = vi.fn(async (command: BotMessageGrantsCommand) => ({
+    revision: nextRevision,
+    ...capability,
+    bots: crowded,
+    grants: [...existingGrants, ...command.changes.map(({ targetBot }) => ({ sourceBot: command.sourceBot, targetBot }))],
+  }));
+  const complete = vi.fn();
+
+  await expect(applyLocalMesh(before, save, complete)).rejects.toThrow("grants_changed");
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save.mock.calls[0]![0]).toMatchObject({ sourceBot: lastSource, revision });
+  expect(save.mock.calls[0]![0].changes).toHaveLength(256);
+  expect(save.mock.calls[0]![0].changes.some(change => change.targetBot === lastSource)).toBe(false);
+  expect(complete).not.toHaveBeenCalled();
+});
+
+it("completes a multi-batch same-source self-target plan when every batch receipt retains selfTargetSupported, and still guards subsequent sources when revoked", async () => {
+  const crowded = Array.from({ length: 257 }, (_, index) => ({ id: `bot_${String(index).padStart(3, "0")}`, name: `Bot ${index}`, online: true }));
+  const lastSource = crowded[256]!.id;
+  const existingGrants = crowded.slice(0, 256).flatMap(source => crowded.map(target => ({ sourceBot: source.id, targetBot: target.id })));
+  const before = { revision, selfTargetSupported: true as const, bots: crowded, grants: existingGrants };
+  let persisted = [...existingGrants];
+  let rev = 1;
+  const save = vi.fn(async (command: BotMessageGrantsCommand) => {
+    persisted = [...persisted, ...command.changes.map(({ targetBot }) => ({ sourceBot: command.sourceBot, targetBot }))];
+    rev += 1;
+    return { revision: String(rev).repeat(64).slice(0, 64), selfTargetSupported: true as const, bots: crowded, grants: persisted };
+  });
+  const complete = vi.fn();
+  await applyLocalMesh(before, save, complete);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[0]![0].changes).toHaveLength(256);
+  expect(save.mock.calls[1]![0].changes).toEqual([{ targetBot: lastSource, allowed: true }]);
+  expect(complete).toHaveBeenCalledTimes(1);
+
+  // Also verify cross-source revocation: source 1 only writes cross-Bot, receipt drops capability -> source 2 never writes self-target.
+  const two = bots.slice(0, 2);
+  const crossBefore = {
+    revision,
+    selfTargetSupported: true as const,
+    bots: two,
+    grants: [{ sourceBot: "alpha", targetBot: "alpha" }, { sourceBot: "beta", targetBot: "alpha" }],
+  };
+  const crossSave = vi.fn(async (command: BotMessageGrantsCommand) => ({
+    revision: "c".repeat(64),
+    bots: two,
+    grants: [...crossBefore.grants, ...command.changes.map(({ targetBot }) => ({ sourceBot: command.sourceBot, targetBot }))],
+  }));
+  const crossComplete = vi.fn();
+  await expect(applyLocalMesh(crossBefore, crossSave, crossComplete)).rejects.toThrow("grants_changed");
+  expect(crossSave).toHaveBeenCalledTimes(1);
+  expect(crossSave.mock.calls[0]![0]).toMatchObject({ sourceBot: "alpha", changes: [{ targetBot: "beta", allowed: true }] });
+  expect(crossComplete).toHaveBeenCalledTimes(1);
+});
