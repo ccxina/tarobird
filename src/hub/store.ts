@@ -1494,7 +1494,7 @@ export class HubStore {
       }
       if (sameTurnBot) {
         const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
-        if (rowIndex !== undefined && rowIndex < segment.index) {
+        if (rowIndex !== undefined && rowIndex <= segment.index) {
           if (nextBoundaryAt === undefined) floorAt = Math.max(floorAt, row.created_at);
           continue;
         }
@@ -1546,9 +1546,9 @@ export class HubStore {
     replyTo: string,
     excludeMessageId: string | undefined,
     incomingIndex: number | undefined,
-    incomingCreatedAt: number,
+    incomingSettled: boolean,
   ): Promise<HubEvent[]> {
-    if (incomingIndex === undefined || incomingIndex <= 0) return [];
+    if (incomingIndex === undefined) return [];
     const rows = await this.db.all<MessageRow>(
       "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,id",
       [conversationId, replyTo, botId],
@@ -1559,7 +1559,8 @@ export class HubStore {
       if (excludeMessageId && row.id === excludeMessageId) continue;
       const prior = this.decodeMessage(row);
       const priorIndex = this.extractNativeRunSegmentIndex(prior.blocks);
-      if (priorIndex === undefined || priorIndex >= incomingIndex) continue;
+      if (priorIndex === undefined || priorIndex > incomingIndex) continue;
+      if (priorIndex === incomingIndex && !incomingSettled) continue;
       const sealed = this.sealedForegroundRunMessage(prior, now);
       if (!sealed) continue;
       await this.saveMessage(sealed);
@@ -1634,8 +1635,9 @@ export class HubStore {
       return { ...block, extra };
     })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
     validatePublication?.(message.blocks, old?.blocks ?? []);
-    const settledEvents = !old && replyTo && this.isForegroundNativeRunBlocks(message.blocks)
-      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id, incomingSegment?.index, message.createdAt)
+    const incomingSettled = message.status === "complete" || message.status === "error";
+    const settledEvents = replyTo && this.isForegroundNativeRunBlocks(message.blocks) && (!old || incomingSettled)
+      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id, incomingSegment?.index, incomingSettled)
       : undefined;
     await this.saveMessage(message);
     if (supersedeAutoSeal && old) this.autoSealedRunMessageIds.delete(old.id);
@@ -1741,20 +1743,27 @@ export class HubStore {
         "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,id",
         [input.conversation_id, id, botId],
       );
-      const foregroundCards = rows
+      const segmentedCards = rows
         .map((row) => this.decodeMessage(row))
-        .filter((m) => this.isForegroundNativeRunBlocks(m.blocks) && this.extractNativeRunSegmentIndex(m.blocks) !== undefined);
-      if (foregroundCards.length < 2) return [];
-      foregroundCards.sort((a, b) => {
-        const ai = this.extractNativeRunSegmentIndex(a.blocks);
-        const bi = this.extractNativeRunSegmentIndex(b.blocks);
-        if (ai !== undefined && bi !== undefined && ai !== bi) return ai - bi;
-        return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-      });
+        .filter((m) => this.isForegroundNativeRunBlocks(m.blocks))
+        .map((message) => ({ message, index: this.extractNativeRunSegmentIndex(message.blocks) }))
+        .filter((item): item is { message: Message; index: number } => item.index !== undefined);
+      if (segmentedCards.length < 2) return [];
+      const maxIndex = Math.max(...segmentedCards.map((item) => item.index));
+      const settledSegments = new Set<number>();
+      for (const { message, index } of segmentedCards) {
+        const active = ["pending", "streaming"].includes(message.status)
+          || message.blocks.some((block) => block.type === "card" && block.extra?.scopedRun === undefined && Boolean(nativeRun(block)) && isRunActive(nativeRun(block)!.phase));
+        if (!active) settledSegments.add(index);
+      }
       const now = Date.now();
       const events: HubEvent[] = [];
-      for (const prior of foregroundCards.slice(0, -1)) {
-        const sealed = this.sealedForegroundRunMessage(prior, now);
+      for (const { message, index } of segmentedCards) {
+        // Seal every strictly predecessor segment, plus any active card whose
+        // segment already has a settled replacement card (independent of
+        // display order).
+        if (index === maxIndex && !settledSegments.has(index)) continue;
+        const sealed = this.sealedForegroundRunMessage(message, now);
         if (!sealed) continue;
         await this.saveMessage(sealed);
         this.autoSealedRunMessageIds.add(sealed.id);

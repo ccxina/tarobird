@@ -77,6 +77,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   private runWriter: GatewayRunWriter;
   private scopedRunWriter: GatewayRunWriter;
   private readonly updates = new Map<string, Promise<void>>();
+  private segmentCardSeq = 0;
   private readonly tasks = new Set<Promise<void>>();
   private receiveMessage!: (message: Message, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
   prepareConversation?: CoreRuntimeChannelLike["prepareConversation"];
@@ -514,7 +515,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // segment index) so Hub `(created_at, id)` and App `compareMessages` agree
     // even when adjacent messages share the exact same millisecond.
     const id = segmentIndex !== undefined
-      ? newId(`msg_z${String(segmentIndex).padStart(6, "0")}`)
+      ? newId(`msg_z${String(segmentIndex).padStart(6, "0")}_${String(++this.segmentCardSeq).padStart(6, "0")}`)
       : newId("msg");
     let widgetFallback: Block | undefined;
     if (input.widget !== undefined) {

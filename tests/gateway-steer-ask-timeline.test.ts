@@ -2243,4 +2243,133 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     });
     expect(segMeta).toEqual([{ index: 0 }, { index: 1 }, { index: 2 }, { index: 3 }]);
   });
+
+  it("seals an old same-segment streaming card and completes bot messages wait when finalize falls back to a replacement complete card after 503 update and recall (#381)", async () => {
+    const betaSecret = randomBytes(32).toString("base64url");
+    await hub.profile.update({ name: "LocalHost", revision: 0 });
+    await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('beta','Beta','codex',?)", [hashSecret(betaSecret)]);
+    const guard = async () => undefined;
+    await hub.botMessages.grant({ sourceHost: "LocalHost", sourceBot: "beta", targetBot: "alpha" }, guard);
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "首段正文", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "首段正文\n\n同段改发完成正文", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    const resolved = await hub.botMessages.local({
+      operation: "resolve",
+      host: "LocalHost",
+      bot: "alpha",
+      requestId: "same_seg_resolve_1",
+      data: {},
+    }, "beta", guard, true) as { conversationId: string };
+    const sent = await hub.botMessages.local({
+      operation: "send",
+      host: "LocalHost",
+      bot: "alpha",
+      conversation: resolved.conversationId,
+      requestId: "same_seg_send_1",
+      data: { text: "初始任务", attachments: [] },
+    }, "beta", guard, true) as { conversationId: string; messageId: string };
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("首段正文")));
+
+    // Freeze clock so the segment 1 streaming card lands exactly 1 ms after the adopted steer.
+    const fixedNow = Date.now() + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const steered = await hub.botMessages.local({
+        operation: "send",
+        host: "LocalHost",
+        bot: "alpha",
+        conversation: sent.conversationId,
+        requestId: "same_seg_steer_1",
+        data: { text: "同段改发测试引导", attachments: [], delivery: "steer" },
+      }, "beta", guard, true) as { delivery?: { actual: string } };
+      expect(steered.delivery?.actual).toBe("steered");
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).filter((m) => m.authorType === "bot").length === 2);
+      await emitEvent?.({ type: "assistant_text", text: "同段流式草稿", delta: true });
+      await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("同段流式草稿")));
+
+      const beforeFinish = visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages);
+      const steerMsg = beforeFinish.find((m) => blocksText(m.blocks).includes("同段改发测试引导"))!;
+      const oldSeg1 = beforeFinish.find((m) => m.authorType === "bot" && blocksText(m.blocks).includes("同段流式草稿"))!;
+      expect(oldSeg1.createdAt - steerMsg.createdAt).toBe(1);
+
+      // Fail ONLY oldSeg1's terminal updates and recall with 503 so finalize sends a fresh complete card for segment 1.
+      const originalUpdateCard = gateway.updateCard.bind(gateway);
+      const originalRecall = gateway.recallMessage!.bind(gateway);
+      let failedUpdates = 0;
+      let failedRecalls = 0;
+      gateway.updateCard = async (messageId, card, options) => {
+        if (messageId === oldSeg1.id) {
+          failedUpdates++;
+          throw new Error("fixture_same_seg_update_503");
+        }
+        return await originalUpdateCard(messageId, card, options);
+      };
+      gateway.recallMessage = async (messageId) => {
+        if (messageId === oldSeg1.id) {
+          failedRecalls++;
+          throw new Error("fixture_same_seg_recall_503");
+        }
+        return await originalRecall(messageId);
+      };
+
+      finishTurn();
+      await until(async () => !runtime.activeRuns.has(`lark:${sent.conversationId}`) && (await hub.store.pendingForBot("alpha")).length === 0);
+      expect(failedUpdates).toBeGreaterThanOrEqual(2);
+      expect(failedRecalls).toBe(1);
+
+      const snap = visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages);
+      const listed = (await hub.store.listMessages("owner", sent.conversationId)).messages.reverse();
+      const appSorted = [...snap].sort(compareMessages);
+      expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+      expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+
+      const settledOld = snap.find((m) => m.id === oldSeg1.id)!;
+      const replacement = snap.find((m) => m.authorType === "bot" && m.id !== oldSeg1.id && blocksText(m.blocks).includes("同段改发完成正文"))!;
+      expect(settledOld.status).toBe("complete");
+      expect(runPhaseOf(settledOld)).toBe("done");
+      expect(hasStopButton(settledOld)).toBe(false);
+      expect(replacement.status).toBe("complete");
+      expect(runPhaseOf(replacement)).toBe("done");
+      expect(hasStopButton(replacement)).toBe(false);
+      // Replacement card must never be sorted earlier than the old streaming card of the same segment.
+      expect(compareMessages(settledOld, replacement)).toBeLessThan(0);
+      expect(snap.indexOf(settledOld)).toBeLessThan(snap.indexOf(replacement));
+
+      const waited = await hub.botMessages.local({
+        operation: "wait",
+        host: "LocalHost",
+        bot: "alpha",
+        conversation: sent.conversationId,
+        requestId: "same_seg_wait_1",
+        data: { messageId: sent.messageId },
+      }, "beta", guard, true) as { status: string; activeReplies?: number; text: string };
+      expect(waited.status).toBe("completed");
+      expect(waited.text).toContain("同段改发完成正文");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
