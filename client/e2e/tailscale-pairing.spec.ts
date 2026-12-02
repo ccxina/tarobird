@@ -730,3 +730,51 @@ test("Issue #369 R2: blocks switching during replacement_pending, shows waiting 
     { name: "VPS", url: "https://relay-concurrent.example.test" },
   ]);
 });
+
+test("Issue #369 R3: older Host without share-direct hides switch button with upgrade guidance, and lost ack reconciles honestly", async ({ page }) => {
+  // 1. Older Host with host-routes.v1 but without host-routes.share-direct.v1:
+  //    never offers the non-atomic switch button; shows honest upgrade guidance.
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+    f.state.local = { lan: { enabled: true, listening: true }, tailscale: { enabled: true, listening: true } };
+    f.state.sharedDirectAvailable = false;
+    f.renderSettings();
+  }, certificateAuthority);
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true })).toHaveCount(0);
+  await expect(page.getByText(/请先更新本机主机，或在「同步主机地址」中核对后确认/)).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+
+  // 2. Lost ack after Hub commit when reconciliation read succeeds -> reports switched, NEVER "原线路保持不变".
+  await page.getByRole("button", { name: "关闭本机对外连接", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.sharedDirectAvailable = true;
+    f.state.dropAckAfterCommit = true;
+    f.state.failRefreshAfterDrop = false;
+    f.renderSettings();
+  });
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true }).click();
+  await expect(page.getByText("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。", { exact: true })).toBeVisible();
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+
+  // 3. Lost ack after Hub commit when reconciliation read also fails -> reports uncertain with refresh guidance, NEVER "原线路保持不变".
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.dropAckAfterCommit = true;
+    f.state.failRefreshAfterDrop = true;
+  });
+  await page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("连接中断，暂无法确认共享直连线路是否已切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "刷新状态", exact: true })).toBeVisible();
+  await page.evaluate(() => { (window.tailscaleFixture.state as any).failRefreshAfterDrop = false; });
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true })).toHaveCount(0);
+});

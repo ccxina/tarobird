@@ -26,7 +26,7 @@ const invites = inviteApiFixture();
 const inviteConnection = { identity: { deviceId: "tailscale-fixture", hubPublicKey: key },
   state: { status: "online", user: { role: "owner" }, pairingInvitesAvailable: true, networkAvailable: false },
   subscribe: () => () => {}, http: invites.http } as unknown as HubConnection;
-const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, replacementPending: false, switchFailCode: "", syncStatus: "current" as "standalone" | "current" | "waiting", selectionAvailable: true, sharedDirectAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
+const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, replacementPending: false, switchFailCode: "", dropAckAfterCommit: false, failRefreshAfterDrop: false, syncStatus: "current" as "standalone" | "current" | "waiting", selectionAvailable: true, sharedDirectAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
 mockIPC(async (command, args) => {
   if (command === "desktop_network_settings") {
     state.networkSettingsCalls++;
@@ -125,6 +125,7 @@ const renderDeviceInvite = () => {
   networkConnection = connection;
   root.render(<FlowDialog title="添加设备" close={() => root.render(null)} className="pairing-wizard"><DeviceInviteCode connection={connection} localHost={true}/></FlowDialog>);
 };
+let failNextRefresh = false;
 const settingsConnection = {
   identity: { hubPublicKey: key }, state: { status: "online", user: { role: "owner" }, hostRoutesAvailable: true, hostLanSelectionAvailable: true, hostSharedDirectAvailable: true, networkAvailable: true },
   subscribe: () => () => {},
@@ -138,7 +139,10 @@ const settingsConnection = {
       state.lanSelectionRequired = false;
     }
     ++state.reads; if (state.statusFail) throw Error("read_failed"); return buildHostRoutesView(true); },
-  refreshNetwork: async () => ({ host: { publicKey: key, routes: [...shared] }, sync: state.syncStatus, membership: { manifest: { id: "network-fixture" } } }),
+  refreshNetwork: async () => {
+    if (failNextRefresh) { failNextRefresh = false; throw Error("network_unreachable"); }
+    return { host: { publicKey: key, routes: [...shared] }, sync: state.syncStatus, membership: { manifest: { id: "network-fixture" } } };
+  },
   networkCommand: async (command: { operation: string; routes?: Route[]; route?: Route }) => {
     networkCalls.push(command);
     if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; });
@@ -150,6 +154,11 @@ const settingsConnection = {
     } else if (command.routes) {
       shared.splice(0, shared.length, ...command.routes);
       if (command.routes.some(route => route.name === "Direct")) state.lanSelectionRequired = false;
+    }
+    if (state.dropAckAfterCommit) {
+      state.dropAckAfterCommit = false;
+      if (state.failRefreshAfterDrop) { state.failRefreshAfterDrop = false; failNextRefresh = true; }
+      throw Error("connection_reset_after_commit");
     }
     return { view: { host: { publicKey: key, routes: [...shared] }, sync: state.syncStatus } };
   }

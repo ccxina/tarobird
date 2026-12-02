@@ -2,10 +2,9 @@ import { writeClipboardText } from "./clipboard-write.js";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Check, CheckCircle2, Copy, Globe, LoaderCircle, Wifi } from "lucide-react";
 import { HOST_ROUTES_PATH, hostRoutesViewSchema, type HostRoutesView } from "../../src/client-protocol/host-routes.js";
-import { networkCanonical } from "../../src/client-protocol/private-network.js";
 import { isDirectRoute, type Route } from "../../src/client-protocol/routes.js";
 import type { HubConnection } from "./connection.js";
-import { mergeNetworkInviteRoute } from "./network-routes.js";
+import { HubHttpError } from "./http-error.js";
 import { useDesktopHostAccess } from "./useDesktopHostAccess.js";
 import { WindowsFirewallNotice } from "./WindowsFirewallNotice.js";
 import { describeNetworkCandidate } from "./network-address-label.js";
@@ -71,10 +70,22 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
     : !view.local[value].enabled ? t("未开启") : view.local[value].listening ? t("本机已就绪") : t("等待网络连接");
   const refresh = () => { setSwitchNotice(""); setSwitchError(""); setAttempt(value => value + 1); };
   const switchSharedDirect = async (target: Route) => {
-    if (busy || !allowed || !state.networkAvailable) return;
+    if (busy || !allowed || !state.networkAvailable || !state.hostSharedDirectAvailable) return;
     const targetHubKey = hubKey;
     const targetMode: "lan" | "tailscale" = target.name === "Tailscale" ? "tailscale" : "lan";
+    const announceSwitched = (syncState: "standalone" | "current" | "waiting" | "removed") => {
+      if (syncState === "waiting") {
+        setSwitchNotice(target.name === "Tailscale"
+          ? t("本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。")
+          : t("本机已将首选共享直连线路保存为局域网（备用中转保持不变），正在等待协调主机同步给其他网络成员。"));
+      } else {
+        setSwitchNotice(target.name === "Tailscale"
+          ? t("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。")
+          : t("已将向网络共享的直连线路切换为局域网，备用中转保持不变。"));
+      }
+    };
     setSwitchingShared(true); setSwitchNotice(""); setSwitchError("");
+    let submitted = false;
     try {
       const latestHostRoutes = hostRoutesViewSchema.parse(await connection.http(HOST_ROUTES_PATH));
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
@@ -100,35 +111,14 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
       const fresh = await connection.refreshNetwork();
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
       if (!fresh || fresh.host.publicKey !== targetHubKey) throw new Error("network_view_unavailable");
-      let syncState = fresh.sync;
-      if (state.hostSharedDirectAvailable) {
-        const result = await connection.networkCommand({
-          operation: "share-direct",
-          networkId: fresh.membership?.manifest.id ?? "",
-          route: target,
-        });
-        syncState = result?.view.sync ?? syncState;
-      } else {
-        const next = mergeNetworkInviteRoute(fresh.host.routes, target, true);
-        if (networkCanonical(next) !== networkCanonical(fresh.host.routes)) {
-          const result = await connection.networkCommand({
-            operation: "routes",
-            networkId: fresh.membership?.manifest.id ?? "",
-            routes: next,
-          });
-          syncState = result?.view.sync ?? syncState;
-        }
-      }
+      submitted = true;
+      const result = await connection.networkCommand({
+        operation: "share-direct",
+        networkId: fresh.membership?.manifest.id ?? "",
+        route: target,
+      });
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
-      if (syncState === "waiting") {
-        setSwitchNotice(target.name === "Tailscale"
-          ? t("本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。")
-          : t("本机已将首选共享直连线路保存为局域网（备用中转保持不变），正在等待协调主机同步给其他网络成员。"));
-      } else {
-        setSwitchNotice(target.name === "Tailscale"
-          ? t("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。")
-          : t("已将向网络共享的直连线路切换为局域网，备用中转保持不变。"));
-      }
+      announceSwitched(result?.view.sync ?? fresh.sync);
       setAttempt(value => value + 1);
     } catch (cause) {
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
@@ -139,8 +129,28 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
       } else if (message.includes("network_routes_changed")) {
         setSwitchError(t("网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。"));
         setAttempt(value => value + 1);
-      } else {
+      } else if (!submitted || (cause instanceof HubHttpError && cause.status >= 400 && cause.status < 500 && cause.status !== 408 && cause.code !== "device_action_cancelled")) {
         setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
+      } else {
+        // The signed share-direct command was already sent and its acknowledgement
+        // was lost or indeterminate. Reconcile from the host before claiming any outcome.
+        const reconciled = await connection.refreshNetwork().catch(() => undefined);
+        if (!mounted.current || activeHubKey.current !== targetHubKey) return;
+        if (reconciled && reconciled.host.publicKey === targetHubKey) {
+          const applied = reconciled.host.routes.some(route =>
+            route.name === target.name
+            && route.url === target.url
+            && route.certificateAuthority === target.certificateAuthority,
+          );
+          if (applied) {
+            announceSwitched(reconciled.sync);
+          } else {
+            setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
+          }
+          setAttempt(value => value + 1);
+        } else {
+          setSwitchError(t("连接中断，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。"));
+        }
       }
     } finally {
       if (mounted.current) setSwitchingShared(false);
@@ -175,10 +185,10 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
         <p className="muted">{mode === "tailscale"
           ? t("其他网络主机当前通过局域网访问本机；Tailscale 线路已就绪，可供本机配对码和已配对设备使用。")
           : t("其他网络主机当前通过 Tailscale 访问本机；局域网线路已就绪，可供本机配对码和已配对设备使用。")}</p>
-        {allowed && state.networkAvailable && <button type="button" disabled={busy} onClick={() => void switchSharedDirect(managedTarget)}>
+        {allowed && state.networkAvailable && (state.hostSharedDirectAvailable ? <button type="button" disabled={busy} onClick={() => void switchSharedDirect(managedTarget)}>
           {switchingShared && <LoaderCircle className="spin" size={16}/>}
           {mode === "tailscale" ? t("改为向网络共享 Tailscale 线路") : t("改为向网络共享局域网线路")}
-        </button>}
+        </button> : <p className="muted">{t("如需将全网共享的直连线路切换为此线路，请先更新本机主机，或在「同步主机地址」中核对后确认。")}</p>)}
       </div>}
       {switchNotice && <p className="settings-note" role="status">{switchNotice}</p>}
       {switchError && <p className="error-text" role="alert">{switchError}</p>}
