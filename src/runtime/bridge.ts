@@ -737,6 +737,7 @@ export class Bridge {
                 && event.type !== "session"
                 && event.type !== "background_review_wait"
                 && event.type !== "native_input_wait"
+                && event.type !== "context_compaction"
               ) {
                 input.onEngineInputCommitted?.();
               }

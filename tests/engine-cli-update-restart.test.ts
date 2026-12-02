@@ -69,7 +69,7 @@ function fakeChild(pid = 10_000): ChildProcess {
  * are genuinely tested; `gen` identifies which installed generation ran each turn. */
 async function writeSyntheticCodexCli(
   filePath: string,
-  options: { gen: string; logFile: string; gateFile?: string; atomicReplace?: boolean },
+  options: { gen: string; logFile: string; gateFile?: string; stallThreadStartFile?: string; atomicReplace?: boolean },
 ): Promise<void> {
   const script = `#!/usr/bin/env node
 import { appendFileSync, existsSync } from "node:fs";
@@ -78,6 +78,7 @@ import readline from "node:readline";
 const GEN = ${JSON.stringify(options.gen)};
 const LOG_FILE = ${JSON.stringify(options.logFile)};
 const GATE_FILE = ${JSON.stringify(options.gateFile ?? "")};
+const STALL_THREAD_START_FILE = ${JSON.stringify(options.stallThreadStartFile ?? "")};
 
 if (process.argv.includes("--version") || process.argv.includes("-V")) {
   process.stdout.write("codex-cli 0.172.0\\n");
@@ -132,6 +133,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (msg.method === "thread/start") {
+    if (STALL_THREAD_START_FILE && existsSync(STALL_THREAD_START_FILE)) {
+      log({ event: "thread.start.stalled", id: msg.id });
+      return;
+    }
     const threadId = "thr_fixture_" + process.pid + "_" + (++threadSeq);
     log({ event: "thread.start", threadId });
     send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
@@ -3233,4 +3238,284 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     expect(msgReplies[0]).toContain("CLAUDE_REPLY[claude-hub-v2|");
     expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
   }, 45_000);
+
+  it("defers instead of rebuilding a missing CLI when Codex thread/start times out before input commit, and replays once after CLI restore", async () => {
+    const root = await makeTempDir("cli-update-codex-thread-timeout-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, botDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex-thread-timeout.jsonl");
+    const stallFile = path.join(root, "stall-thread-start.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "thread-timeout-v1", logFile, stallThreadStartFile: stallFile });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", workspacePath: workspace, locale: "en", effort: "low" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_codex_thread_timeout";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Codex Thread Timeout", hashSecret(secret)]);
+    const conv1 = await hub.store.createConversation("owner", [botId], "Conv 1", "conv-tt-1");
+    const conv2 = await hub.store.createConversation("owner", [botId], "Conv 2", "conv-tt-2");
+
+    // Use short threadReadTimeoutMs (250ms) so stalled thread/start triggers retryThreadReadAfterTimeout deterministically.
+    const adapter1 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath, undefined, undefined, 250);
+    cleanups.push(async () => { await adapter1.destroy?.(); });
+    const sessionManager1 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter1);
+    const allowAllAccess = {
+      load: async () => ({ multiChat: true, policy: "allowlist" as const, allowlist: [] as number[], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    };
+    const bridge1 = new Bridge(allowAllAccess, sessionManager1, adapter1);
+    vi.spyOn(bridge1, "checkAccess").mockResolvedValue({ kind: "allow" });
+    let cliNotReady = false;
+    let committedCount = 0;
+    const checkCliLive = () => {
+      const snap = inspectEngineCli("codex", { PATH: process.env.PATH, CODEX_EXECUTABLE: codexBin });
+      if (!snap.fingerprint) { cliNotReady = true; return false; }
+      return true;
+    };
+    const channel1 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge1,
+      runtime: createCoreServiceRuntime(),
+      engine: "codex",
+      isQueueAdmissionPaused: () => cliNotReady,
+      assertCliReadyForChildSpawn: () => !cliNotReady && checkCliLive(),
+      confirmEngineInputCommitted: () => { committedCount++; },
+    });
+    cleanups.push(() => channel1.disconnect());
+
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botId && b.online === 1), 10_000, "tt_bot_online");
+    await hub.store.sendMessage("owner", { conversationId: conv1.id, clientMsgId: "tt-1", text: "THREAD_TIMEOUT_T1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await until(async () => (await botRepliesInConversation(hub, conv1.id)).some(t => t.includes("THREAD_TIMEOUT_T1")), 15_000, "tt_t1_done");
+    const committedAfterT1 = committedCount;
+    expect(committedAfterT1).toBeGreaterThanOrEqual(1);
+
+    // Stall thread/start on Conv 2, then unlink CLI while thread/start is stalled -> timeout rebuild must defer!
+    await writeFile(stallFile, "1", "utf8");
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv2.id, clientMsgId: "tt-2", text: "SURVIVES_THREAD_START_TIMEOUT", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "thread.start.stalled"), 10_000, "tt_thread_start_stalled");
+
+    // Confirm zero turn/start yet, then remove the CLI during the stalled thread/start!
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_THREAD_START_TIMEOUT"))).toBe(false);
+    await unlink(codexBin);
+
+    await until(() => cliNotReady && !channel1.isBusy(), 15_000, "tt_deferred_on_timeout_rebuild");
+    await channel1.disconnect();
+    await adapter1.destroy?.();
+
+    expect(committedCount).toBe(committedAfterT1);
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_THREAD_START_TIMEOUT"))).toBe(false);
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv2.id])).toHaveLength(0);
+    expect(await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [botId, msg2.id])).toEqual({ status: "pending" });
+    const receiptPath = path.join(botDir, "gateway-receipts", `${createHash("sha256").update(`message:${msg2.id}`).digest("hex")}.json`);
+    expect(await new JsonStore<unknown>(receiptPath, (value) => value).read(null)).toBeNull();
+
+    // Clear stall gate, restore CLI as thread-timeout-v2, attach replacement gateway -> executes strictly once on v2!
+    await rm(stallFile, { force: true });
+    await writeSyntheticCodexCli(codexBin, { gen: "thread-timeout-v2", logFile, atomicReplace: true });
+    const adapter2 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await adapter2.destroy?.(); });
+    const sessionManager2 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter2);
+    const bridge2 = new Bridge(allowAllAccess, sessionManager2, adapter2);
+    vi.spyOn(bridge2, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const channel2 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge2,
+      runtime: createCoreServiceRuntime(),
+      engine: "codex",
+      assertCliReadyForChildSpawn: () => Boolean(inspectEngineCli("codex", { PATH: process.env.PATH, CODEX_EXECUTABLE: codexBin }).fingerprint),
+    });
+    cleanups.push(() => channel2.disconnect());
+
+    await until(async () => (await botRepliesInConversation(hub, conv2.id)).some(t => t.includes("SURVIVES_THREAD_START_TIMEOUT")), 15_000, "tt_replayed_on_v2");
+    const replies = await botRepliesInConversation(hub, conv2.id);
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_THREAD_START_TIMEOUT"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[thread-timeout-v2|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv2.id])).toHaveLength(0);
+  }, 45_000);
+
+  it("defers own-child writer-lock conflict recovery before turn/start when admission pauses, while keeping post-commit recovery uninterrupted", async () => {
+    class MockAppServerChild extends EventEmitter {
+      pid = 42424;
+      stdin = {
+        lines: [] as string[],
+        write: (chunk: string, cb?: (error?: Error | null) => void) => {
+          const text = chunk.toString().trim();
+          if (text) this.stdin.lines.push(text);
+          cb?.(null);
+          return true;
+        },
+        on: () => undefined,
+      };
+      stdout = new EventEmitter();
+      stderr = new EventEmitter();
+      killCalls = 0;
+      kill() { this.killCalls++; }
+    }
+    const ownHolder = async () => ({ pid: 42424, command: "codex app-server", isOwnChild: true, appLabel: "this bot app-server" });
+
+    // Case (a): Admission pauses during thread/resume own-child writer conflict (before any turn/start) -> defers BEFORE rebuilding child!
+    {
+      const children: MockAppServerChild[] = [];
+      let paused = false;
+      let committed = 0;
+      const adapter = new CodexAppServerAdapter(
+        "codex",
+        process.cwd(),
+        { ...process.env },
+        (() => { const c = new MockAppServerChild(); children.push(c); return c; }) as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { findThreadWriterLockHolder: ownHolder },
+      );
+      cleanups.push(async () => { await adapter.destroy?.(); });
+
+      const promise = adapter.sendUserMessage("thr-writer-a", {
+        text: "DEFER_WRITER_A",
+        files: [],
+        assertBeforeInputCommit: () => { if (paused) throw new ReceiptDeferredError(); },
+        assertBeforeChildSpawn: () => { if (paused) throw new ReceiptDeferredError(); },
+        onEngineInputCommitted: () => { committed++; },
+      });
+      void promise.catch(() => undefined);
+
+      await until(() => children.length === 1 && children[0]!.stdin.lines.length >= 1, 5_000, "writer_a_init");
+      const initReq = JSON.parse(children[0]!.stdin.lines[0]!);
+      children[0]!.stdout.emit("data", `{"id":${initReq.id},"result":{"platformOs":"macos"}}\n`);
+      await until(() => children[0]!.stdin.lines.length >= 2, 5_000, "writer_a_resume");
+      const resumeReq = JSON.parse(children[0]!.stdin.lines[1]!);
+      expect(resumeReq.method).toBe("thread/resume");
+
+      paused = true;
+      children[0]!.stdout.emit("data", `{"id":${resumeReq.id},"error":{"code":-32600,"message":"thread thr-writer-a already has an active writer"}}\n`);
+
+      await expect(promise).rejects.toBeInstanceOf(ReceiptDeferredError);
+      expect(children).toHaveLength(1);
+      expect(children[0]!.stdin.lines.map(l => JSON.parse(l).method)).toEqual(["initialize", "thread/resume"]);
+      expect(committed).toBe(0);
+    }
+
+    // Case (b): Admission pauses AFTER child rebuild, DURING retry thread/resume (still before any turn/start) -> defers before turn/start!
+    {
+      const children: MockAppServerChild[] = [];
+      let paused = false;
+      let committed = 0;
+      const adapter = new CodexAppServerAdapter(
+        "codex",
+        process.cwd(),
+        { ...process.env },
+        (() => { const c = new MockAppServerChild(); children.push(c); return c; }) as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { findThreadWriterLockHolder: ownHolder },
+      );
+      cleanups.push(async () => { await adapter.destroy?.(); });
+
+      const promise = adapter.sendUserMessage("thr-writer-b", {
+        text: "DEFER_WRITER_B",
+        files: [],
+        assertBeforeInputCommit: () => { if (paused) throw new ReceiptDeferredError(); },
+        assertBeforeChildSpawn: () => { if (paused) throw new ReceiptDeferredError(); },
+        onEngineInputCommitted: () => { committed++; },
+      });
+      void promise.catch(() => undefined);
+
+      await until(() => children.length === 1 && children[0]!.stdin.lines.length >= 1, 5_000, "writer_b_init1");
+      children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+      await until(() => children[0]!.stdin.lines.length >= 2, 5_000, "writer_b_resume1");
+      children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[1]!).id},"error":{"code":-32600,"message":"thread thr-writer-b already has an active writer"}}\n`);
+
+      await until(() => children.length === 2 && children[1]!.stdin.lines.length >= 1, 5_000, "writer_b_init2");
+      children[1]!.stdout.emit("data", `{"id":${JSON.parse(children[1]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+      await until(() => children[1]!.stdin.lines.length >= 2, 5_000, "writer_b_resume2");
+      const resume2 = JSON.parse(children[1]!.stdin.lines[1]!);
+      expect(resume2.method).toBe("thread/resume");
+
+      paused = true;
+      children[1]!.stdout.emit("data", `{"id":${resume2.id},"result":{"thread":{"id":"thr-writer-b"}}}\n`);
+
+      await expect(promise).rejects.toBeInstanceOf(ReceiptDeferredError);
+      expect(children[1]!.stdin.lines.map(l => JSON.parse(l).method)).toEqual(["initialize", "thread/resume"]);
+      expect(committed).toBe(0);
+    }
+
+    // Case (c): Contrast — once turn/start WAS already submitted (inputCommitted === true), writer-lock recovery does NOT defer!
+    {
+      const children: MockAppServerChild[] = [];
+      let paused = false;
+      let committed = 0;
+      const adapter = new CodexAppServerAdapter(
+        "codex",
+        process.cwd(),
+        { ...process.env },
+        (() => { const c = new MockAppServerChild(); children.push(c); return c; }) as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { findThreadWriterLockHolder: ownHolder },
+      );
+      cleanups.push(async () => { await adapter.destroy?.(); });
+
+      const promise = adapter.sendUserMessage("thr-writer-c", {
+        text: "POST_COMMIT_WRITER_C",
+        files: [],
+        assertBeforeInputCommit: () => { if (paused) throw new ReceiptDeferredError(); },
+        assertBeforeChildSpawn: () => { if (paused) throw new ReceiptDeferredError(); },
+        onEngineInputCommitted: () => { committed++; },
+      });
+      void promise.catch(() => undefined);
+
+      await until(() => children.length === 1 && children[0]!.stdin.lines.length >= 1, 5_000, "writer_c_init1");
+      children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+      await until(() => children[0]!.stdin.lines.length >= 2, 5_000, "writer_c_resume1");
+      children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[1]!).id},"result":{"thread":{"id":"thr-writer-c"}}}\n`);
+      await until(() => children[0]!.stdin.lines.length >= 3, 5_000, "writer_c_turn1");
+      const turn1 = JSON.parse(children[0]!.stdin.lines[2]!);
+      expect(turn1.method).toBe("turn/start");
+      expect(committed).toBe(1);
+
+      // Pause admission AFTER turn/start was already sent -> writer recovery continues normally without deferring.
+      paused = true;
+      children[0]!.stdout.emit("data", `{"id":${turn1.id},"error":{"code":-32600,"message":"thread thr-writer-c already has an active writer"}}\n`);
+
+      await until(() => children.length === 2 && children[1]!.stdin.lines.length >= 1, 5_000, "writer_c_init2");
+      children[1]!.stdout.emit("data", `{"id":${JSON.parse(children[1]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
+      await until(() => children[1]!.stdin.lines.length >= 2, 5_000, "writer_c_resume2");
+      children[1]!.stdout.emit("data", `{"id":${JSON.parse(children[1]!.stdin.lines[1]!).id},"result":{"thread":{"id":"thr-writer-c"}}}\n`);
+      await until(() => children[1]!.stdin.lines.length >= 3, 5_000, "writer_c_turn2");
+      const turn2 = JSON.parse(children[1]!.stdin.lines[2]!);
+      expect(turn2.method).toBe("turn/start");
+      children[1]!.stdout.emit("data", `{"id":${turn2.id},"result":{"turn":{"id":"turn-c-recovered"}}}\n`);
+      children[1]!.stdout.emit("data", `{"method":"item/agentMessage/delta","params":{"threadId":"thr-writer-c","turnId":"turn-c-recovered","delta":"RECOVERED_AFTER_COMMIT"}}\n`);
+      children[1]!.stdout.emit("data", `{"method":"turn/completed","params":{"threadId":"thr-writer-c","turn":{"id":"turn-c-recovered","items":[],"status":"completed","error":null}}}\n`);
+
+      await expect(promise).resolves.toEqual({ text: "RECOVERED_AFTER_COMMIT" });
+    }
+  }, 30_000);
 });

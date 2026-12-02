@@ -1588,7 +1588,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     try {
       worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
     } catch (error) {
-      input.onPreInputStartupFailure?.(error);
+      if ((error as { name?: string })?.name !== "ReceiptDeferredError") {
+        input.onPreInputStartupFailure?.(error);
+      }
       throw error;
     }
     // Tool configuration can be deferred while background work owns a worker.
@@ -1630,7 +1632,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
             try {
               worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
             } catch (spawnError) {
-              input.onPreInputStartupFailure?.(spawnError);
+              if ((spawnError as { name?: string })?.name !== "ReceiptDeferredError") {
+                input.onPreInputStartupFailure?.(spawnError);
+              }
               throw spawnError;
             }
           }

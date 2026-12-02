@@ -1070,14 +1070,32 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
   async sendUserMessage(sessionId: string, input: CodexUserMessageInput): Promise<CodexAdapterResponse> {
     const runtimeOptions = await this.loadRuntimeOptions();
-    input.assertBeforeInputCommit?.();
     const turnSettings = codexTurnSettings(runtimeOptions, input.engineOverride);
-    try {
-      await this.ensureInitialized(runtimeOptions, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
-    } catch (error) {
-      input.onPreInputStartupFailure?.(error);
-      throw error;
-    }
+    let inputCommitted = false;
+    const preInputHooks = () => (!inputCommitted
+      ? {
+        assertBeforeChildSpawn: input.assertBeforeChildSpawn,
+        assertBeforeInputCommit: input.assertBeforeInputCommit,
+        onPreInputStartupFailure: input.onPreInputStartupFailure,
+      }
+      : undefined);
+    const ensureInitializedForTurn = async (): Promise<void> => {
+      if (!inputCommitted) {
+        input.assertBeforeInputCommit?.();
+      }
+      try {
+        await this.ensureInitialized(
+          runtimeOptions,
+          !inputCommitted ? { assertBeforeChildSpawn: input.assertBeforeChildSpawn } : undefined,
+        );
+      } catch (error) {
+        if (!inputCommitted && (error as { name?: string })?.name !== "ReceiptDeferredError") {
+          input.onPreInputStartupFailure?.(error);
+        }
+        throw error;
+      }
+    };
+    await ensureInitializedForTurn();
 
     const personaInstructions = this.instructionsPath ? await this.loadInstructions() : null;
     input.assertBeforeInputCommit?.();
@@ -1110,11 +1128,18 @@ export class CodexAppServerAdapter implements CodexAdapter {
       reserve(sessionId);
       let threadId = sessionId;
       try {
-        const resolvedThreadId = await this.resolveThreadForMessageWithRetry(sessionId, runtimeOptions, cwd, input.appPlatformTools);
+        const resolvedThreadId = await this.resolveThreadForMessageWithRetry(
+          sessionId,
+          runtimeOptions,
+          cwd,
+          input.appPlatformTools,
+          "start",
+          preInputHooks(),
+        );
         reserve(resolvedThreadId);
         threadId = await this.prepareThreadForTurn(resolvedThreadId, cwd, input.appPlatformTools, input.onEngineEvent, input.abortSignal);
         reserve(threadId);
-        if (!writerRecoveryAttempted) {
+        if (!inputCommitted) {
           input.assertBeforeInputCommit?.();
         }
         // Announce the thread BEFORE the turn can fail. Every other adapter emits a
@@ -1137,9 +1162,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
         const prompt = input.appPlatformTools
           ? this.buildPrompt({ ...input, turnInstructions: undefined }, null)
           : this.buildPrompt(input, instructions);
-        if (!writerRecoveryAttempted) {
+        if (!inputCommitted) {
           input.assertBeforeInputCommit?.();
         }
+        inputCommitted = true;
         input.onEngineInputCommitted?.();
         const turn = await this.startTurn(
           threadId,
@@ -1175,18 +1201,21 @@ export class CodexAppServerAdapter implements CodexAdapter {
           writerRecoveryAttempted = true;
           releaseReservations();
           if (error.childGeneration !== this.childGeneration) {
-            await this.ensureInitialized(runtimeOptions);
+            await ensureInitializedForTurn();
             continue;
           }
           if (this.isIdle()) {
             this.destroy(error.childGeneration, "Recycling Codex app-server after its own writer lock leaked");
-            await this.ensureInitialized(runtimeOptions);
+            await ensureInitializedForTurn();
             continue;
           }
           this.deferChildRecycle(
             error.childGeneration,
             "Recycling Codex app-server after its own writer lock leaked",
           );
+        }
+        if (!inputCommitted && !input.abortSignal?.aborted && (error as { name?: string })?.name !== "ReceiptDeferredError") {
+          input.onPreInputStartupFailure?.(error);
         }
         throw error;
       } finally {
@@ -3706,6 +3735,11 @@ export class CodexAppServerAdapter implements CodexAdapter {
     cwd: string = this.cwd,
     appTools?: AppPlatformTools,
     whenGone: "start" | "fail" = "start",
+    preInputHooks?: {
+      assertBeforeChildSpawn?: () => void;
+      assertBeforeInputCommit?: () => void;
+      onPreInputStartupFailure?: (error: unknown) => void;
+    },
   ): Promise<string> {
     return this.retryThreadReadAfterTimeout(
       async () => {
@@ -3714,6 +3748,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         return await this.startThread(cwd, appTools);
       },
       runtimeOptions,
+      preInputHooks,
     );
   }
 
@@ -3936,6 +3971,11 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private async retryThreadReadAfterTimeout<T>(
     operation: () => Promise<T>,
     runtimeOptions: Awaited<ReturnType<CodexAppServerAdapter["loadRuntimeOptions"]>>,
+    preInputHooks?: {
+      assertBeforeChildSpawn?: () => void;
+      assertBeforeInputCommit?: () => void;
+      onPreInputStartupFailure?: (error: unknown) => void;
+    },
   ): Promise<T> {
     try {
       return await operation();
@@ -3947,7 +3987,19 @@ export class CodexAppServerAdapter implements CodexAdapter {
       // destroyed"; for the turn that actually hit the read timeout that hides
       // the diagnosable cause. Pass the real reason so those rejections keep it.
       this.destroy(error.childGeneration, error.message);
-      await this.ensureInitialized(runtimeOptions);
+      preInputHooks?.assertBeforeInputCommit?.();
+      try {
+        await this.ensureInitialized(
+          runtimeOptions,
+          preInputHooks?.assertBeforeChildSpawn ? { assertBeforeChildSpawn: preInputHooks.assertBeforeChildSpawn } : undefined,
+        );
+      } catch (startupError) {
+        if ((startupError as { name?: string })?.name !== "ReceiptDeferredError") {
+          preInputHooks?.onPreInputStartupFailure?.(startupError);
+        }
+        throw startupError;
+      }
+      preInputHooks?.assertBeforeInputCommit?.();
       return await operation();
     }
   }
