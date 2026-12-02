@@ -63,15 +63,19 @@ function memoryBundleStore(): PluginBundleStore & {
   return {
     bundles,
     kvData,
-    async getBundle(scopeId, pluginId) {
-      return bundles.get(`${scopeId}\0${pluginId}`) ?? null;
+    async getBundle(scopeId, pluginId, hash) {
+      const key = `${scopeId}\0${pluginId}`;
+      return bundles.get(hash === undefined ? key : `${key}\0${hash.toLowerCase()}`) ?? null;
     },
-    async putBundle(scopeId, pluginId, html) {
-      bundles.set(`${scopeId}\0${pluginId}`, html);
+    async putBundle(scopeId, pluginId, html, hash) {
+      bundles.set(`${scopeId}\0${pluginId}\0${hash.toLowerCase()}`, html);
       return true;
     },
     async deleteBundle(scopeId, pluginId) {
-      bundles.delete(`${scopeId}\0${pluginId}`);
+      const key = `${scopeId}\0${pluginId}`;
+      for (const candidate of bundles.keys()) {
+        if (candidate === key || candidate.startsWith(`${key}\0`)) bundles.delete(candidate);
+      }
     },
     kv: {
       async get(scopeId, pluginId, key) {
@@ -421,6 +425,72 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
       if (origDescriptor) Object.defineProperty(globalThis, "localStorage", origDescriptor);
       else delete (globalThis as Record<string, unknown>).localStorage;
     }
+  });
+
+  it.each(["catalog", "local-dev"] as const)("preserves the committed %s artifact until the metadata write succeeds", async (kind) => {
+    const initial = await createTestThirdPartyFixture();
+    const bundleHtml = "<!doctype html><p>Updated fixture</p>";
+    const update: PluginCatalogEntry = {
+      manifest: {
+        ...initial.manifest,
+        version: "1.1.0",
+        artifact: { sha256: await sha256Hex(bundleHtml), sizeBytes: new TextEncoder().encode(bundleHtml).byteLength },
+      },
+      bundleHtml,
+    };
+    const storage = memoryStorage();
+    const bundleStore = memoryBundleStore();
+    const load = (entry: PluginCatalogEntry) => new PluginRegistry({ storage, bundleStore, catalog: [entry] });
+    const install = (registry: PluginRegistry, entry: PluginCatalogEntry) => kind === "catalog"
+      ? registry.install(entry)
+      : registry.installLocalDev(JSON.stringify(entry.manifest), entry.bundleHtml!);
+    const first = load(initial);
+    first.setAllowThirdParty(true);
+    first.setDeveloperMode(true);
+    const id = initial.manifest.id;
+    await install(first, initial);
+    const registry = load(update);
+    await expect.poll(() => registry.getPlugin(id)?.bundleHtml).toBe(initial.bundleHtml);
+    const committedMetadata = storage.getItem(PLUGIN_STORE_KEY);
+
+    const writeMetadata = storage.setItem;
+    storage.setItem = () => { throw new Error("fixture metadata write failed"); };
+    await expect(install(registry, update)).rejects.toThrow("fixture metadata write failed");
+    storage.setItem = writeMetadata;
+    expect(storage.getItem(PLUGIN_STORE_KEY)).toBe(committedMetadata);
+    expect(registry.getPlugin(id)?.bundleHtml).toBe(initial.bundleHtml);
+
+    const reloaded = load(update);
+    await expect.poll(() => reloaded.getPlugin(id)?.bundleHtml).toBe(initial.bundleHtml);
+    expect(reloaded.getPlugin(id)?.manifest.version).toBe("1.0.0");
+    await install(reloaded, update);
+    const updated = load(update);
+    await expect.poll(() => updated.getPlugin(id)?.bundleHtml).toBe(update.bundleHtml);
+    expect(updated.getPlugin(id)?.manifest.version).toBe("1.1.0");
+    await updated.uninstall(id);
+    expect(bundleStore.bundles.size).toBe(0);
+  });
+
+  it("restores matching legacy bundle slots and ignores a stale slot when the catalog has the committed artifact", async () => {
+    const entry = await createTestThirdPartyFixture();
+    const storage = memoryStorage();
+    const bundleStore = memoryBundleStore();
+    const registry = new PluginRegistry({ storage, catalog: [entry] });
+    registry.setAllowThirdParty(true);
+    const installed = await registry.install(entry);
+    const id = installed.manifest.id;
+    const prior = JSON.parse(storage.getItem(PLUGIN_STORE_KEY)!);
+    prior.installed[id] = { ...installed, bundleHtml: "", bundleStoredInIdb: true };
+    storage.setItem(PLUGIN_STORE_KEY, JSON.stringify(prior));
+    const legacyKey = `default\0${id}`;
+    bundleStore.bundles.set(legacyKey, installed.bundleHtml);
+    const legacy = new PluginRegistry({ storage, bundleStore, catalog: [] });
+    await expect.poll(() => legacy.getPlugin(id)?.bundleHtml).toBe(installed.bundleHtml);
+
+    bundleStore.bundles.set(legacyKey, "<!doctype html><p>A different revision</p>");
+    const recovered = new PluginRegistry({ storage, bundleStore, catalog: [entry] });
+    await expect.poll(() => recovered.getPlugin(id)?.bundleHtml).toBe(installed.bundleHtml);
+    expect(recovered.getPlugin(id)?.manifest.artifact).toEqual(installed.manifest.artifact);
   });
 
   it("detects newer catalog versions and same-version official artifact digest upgrades", async () => {

@@ -192,8 +192,8 @@ export function createDefaultPluginStorage(): PluginStorageAdapter {
 }
 
 export type PluginBundleStore = {
-  getBundle(scopeId: string, pluginId: string): Promise<string | null>;
-  putBundle(scopeId: string, pluginId: string, html: string): Promise<boolean>;
+  getBundle(scopeId: string, pluginId: string, artifactHash?: string): Promise<string | null>;
+  putBundle(scopeId: string, pluginId: string, html: string, artifactHash: string): Promise<boolean>;
   deleteBundle(scopeId: string, pluginId: string): Promise<void>;
   kv: PluginKvStore;
 };
@@ -214,25 +214,30 @@ function getPluginStoreDb(): Promise<IDBPDatabase | null> {
 
 function createIdbPluginBundleStore(): PluginBundleStore {
   const bundleKey = (scopeId: string, pluginId: string) => `${scopeId}\0${pluginId}`;
+  const artifactKey = (scopeId: string, pluginId: string, hash: string) => `${bundleKey(scopeId, pluginId)}\0${hash.toLowerCase()}`;
   const kvKey = (scopeId: string, pluginId: string, key: string) => `${scopeId}\0${pluginId}\0${key}`;
   const kvPrefix = (scopeId: string, pluginId: string) => `${scopeId}\0${pluginId}\0`;
   return {
-    async getBundle(scopeId, pluginId) {
+    async getBundle(scopeId, pluginId, hash) {
       const db = await getPluginStoreDb();
       if (!db) return null;
-      const val = await db.get("bundles", bundleKey(scopeId, pluginId));
+      const key = hash === undefined ? bundleKey(scopeId, pluginId) : artifactKey(scopeId, pluginId, hash);
+      const val = await db.get("bundles", key);
       return typeof val === "string" ? val : null;
     },
-    async putBundle(scopeId, pluginId, html) {
+    async putBundle(scopeId, pluginId, html, hash) {
       const db = await getPluginStoreDb();
       if (!db) return false;
-      await db.put("bundles", html, bundleKey(scopeId, pluginId));
+      await db.put("bundles", html, artifactKey(scopeId, pluginId, hash));
       return true;
     },
     async deleteBundle(scopeId, pluginId) {
       const db = await getPluginStoreDb();
       if (!db) return;
-      await db.delete("bundles", bundleKey(scopeId, pluginId));
+      const key = bundleKey(scopeId, pluginId);
+      const prefix = `${key}\0`;
+      const tx = db.transaction("bundles", "readwrite");
+      await Promise.all([tx.store.delete(key), tx.store.delete(IDBKeyRange.bound(prefix, prefix + "\uffff")), tx.done]);
     },
     kv: {
       async get(scopeId, pluginId, key) {
@@ -433,7 +438,10 @@ export class PluginRegistry {
     for (const current of records) {
       const id = current.manifest.id;
       if (this.bundleStore && current.bundleHtml && !this.idbStoredIds.has(id)) {
-        const stored = await this.bundleStore.putBundle(scope, id, current.bundleHtml).catch(() => false);
+        const hash = current.manifest.artifact.sha256;
+        const valid = await verifyPluginArtifactHash(current.bundleHtml, hash);
+        if (this.scopeId !== scope) return;
+        const stored = valid && await this.bundleStore.putBundle(scope, id, current.bundleHtml, hash).catch(() => false);
         if (this.scopeId !== scope) return;
         if (stored && this.state.installed[id]?.installedAt === current.installedAt) {
           this.idbStoredIds.add(id);
@@ -442,7 +450,7 @@ export class PluginRegistry {
         continue;
       }
       if (!current.bundleHtml) {
-        let html = this.inlineCanvasPending.get(id) ?? await this.bundleStore?.getBundle(scope, id).catch(() => null);
+        let html = this.inlineCanvasPending.get(id) ?? await this.readStoredBundle(scope, current.manifest);
         if (!html) {
           const inlineCatalog = this.catalog.find((entry) => entry.manifest.id === id && entry.bundleHtml);
           if (inlineCatalog?.bundleHtml && inlineCatalog.manifest.artifact.sha256 === current.manifest.artifact.sha256) {
@@ -480,6 +488,18 @@ export class PluginRegistry {
         // Ignore compaction errors; bundles are already safe in memory & IDB.
       }
     }
+  }
+
+  private async readStoredBundle(scope: string, manifest: PluginManifest): Promise<string | null> {
+    if (!this.bundleStore) return null;
+    const id = manifest.id;
+    const hash = manifest.artifact.sha256;
+    const artifact = await this.bundleStore.getBundle(scope, id, hash).catch(() => null);
+    if (artifact !== null) return artifact;
+    // Older installs have one mutable slot. A failed update may already have
+    // left that slot with bytes from a different manifest.
+    const legacy = await this.bundleStore.getBundle(scope, id).catch(() => null);
+    return legacy !== null && await verifyPluginArtifactHash(legacy, hash) ? legacy : null;
   }
 
   private parseStoreJson(raw: string): { state: PluginStoreState; idbIds: Set<string> } | null {
@@ -685,6 +705,32 @@ export class PluginRegistry {
     }
   }
 
+  private async commitInstall(scope: string, next: Omit<InstalledPluginRecord, "installedAt">): Promise<InstalledPluginRecord> {
+    const id = next.manifest.id;
+    if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
+    this.assertNotClearing(scope, id);
+    // The committed manifest selects a digest. Writing a candidate artifact
+    // cannot replace the bytes selected by the previous manifest.
+    const stored = await this.bundleStore?.putBundle(scope, id, next.bundleHtml, next.manifest.artifact.sha256).catch(() => false);
+    if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
+    this.assertNotClearing(scope, id);
+    const prevState = this.state;
+    const prevIdbStored = this.idbStoredIds.has(id);
+    const record = { ...next, installedAt: Math.max(Date.now(), (prevState.installed[id]?.installedAt ?? 0) + 1) };
+    if (stored) this.idbStoredIds.add(id);
+    else this.idbStoredIds.delete(id);
+    this.state = { ...prevState, installed: { ...prevState.installed, [id]: record } };
+    try {
+      this.save();
+    } catch (error) {
+      this.state = prevState;
+      if (prevIdbStored) this.idbStoredIds.add(id);
+      else this.idbStoredIds.delete(id);
+      throw error;
+    }
+    return record;
+  }
+
   async install(
     entry: PluginCatalogEntry,
     options?: PluginInstallGrantOptions,
@@ -707,42 +753,16 @@ export class PluginRegistry {
     if (!hashOk) {
       throw new Error("plugin_hash_mismatch");
     }
-    const previous = this.state.installed[manifest.id];
     const reviewedCapabilities = intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities);
     const reviewedDomains = intersectReviewedDomains(manifest.domains, options?.grantedDomains);
-    if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
-    this.assertNotClearing(scope, manifest.id);
-    const record: InstalledPluginRecord = {
+    return this.commitInstall(scope, {
       manifest,
       bundleHtml,
       enabled: true,
-      installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
       sourceKind: manifest.official ? "official" : "third-party",
       grantedCapabilities: reviewedCapabilities,
       grantedDomains: reviewedDomains,
-    };
-    const prevIdbStored = this.idbStoredIds.has(manifest.id);
-    if (this.bundleStore) {
-      const stored = await this.bundleStore.putBundle(this.scopeId, manifest.id, bundleHtml).catch(() => false);
-      if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
-      this.assertNotClearing(scope, manifest.id);
-      if (stored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-    }
-    const prevState = this.state;
-    this.state = {
-      ...this.state,
-      installed: { ...this.state.installed, [manifest.id]: record },
-    };
-    try {
-      this.save();
-    } catch (error) {
-      this.state = prevState;
-      if (prevIdbStored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-      throw error;
-    }
-    return record;
+    });
   }
 
   /** Validates a local development folder's manifest and bundle without installing
@@ -788,6 +808,7 @@ export class PluginRegistry {
     if (!this.state.developerMode) {
       throw new Error("plugin_developer_mode_disabled");
     }
+    const scope = this.scopeId;
     const manifest = pluginManifestSchema.parse({
       ...prepared.manifest,
       official: false,
@@ -803,36 +824,14 @@ export class PluginRegistry {
     }
     const grantedCapabilities = intersectReviewedCapabilities(manifest.capabilities, options?.grantedCapabilities);
     const grantedDomains = intersectReviewedDomains(manifest.domains, options?.grantedDomains);
-    const previous = this.state.installed[manifest.id];
-    const record: InstalledPluginRecord = {
+    return this.commitInstall(scope, {
       manifest,
       bundleHtml: prepared.bundleHtml,
       enabled: true,
-      installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
       sourceKind: "local-dev",
       grantedCapabilities,
       grantedDomains,
-    };
-    const prevIdbStored = this.idbStoredIds.has(manifest.id);
-    if (this.bundleStore) {
-      const stored = await this.bundleStore.putBundle(this.scopeId, manifest.id, prepared.bundleHtml).catch(() => false);
-      if (stored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-    }
-    const prevState = this.state;
-    this.state = {
-      ...this.state,
-      installed: { ...this.state.installed, [manifest.id]: record },
-    };
-    try {
-      this.save();
-    } catch (error) {
-      this.state = prevState;
-      if (prevIdbStored) this.idbStoredIds.add(manifest.id);
-      else this.idbStoredIds.delete(manifest.id);
-      throw error;
-    }
-    return record;
+    });
   }
 
   async installLocalDev(
