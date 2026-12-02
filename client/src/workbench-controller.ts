@@ -458,7 +458,7 @@ export class WorkbenchController {
   }
   async exportDesign(id:string,title:string):Promise<string> {
     this.check();this.tab(id,"design");await (await this.ensureDesign(id)).flush();this.check();
-    const backup=await this.connection.cache.readWorkbenchDesignBackup(this.scope,id,title);this.check();
+    const backup=await this.connection.cache.readWorkbenchDesignBackupContent(this.scope,id,title);this.check();
     return serializeDesignBackup(backup);
   }
   /** A Baoyu canvas kept from 1.6.0 or earlier has no editor here and is never
