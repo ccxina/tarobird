@@ -492,8 +492,30 @@ test.describe("Official Plugin Catalog Discovery & Updates (#385)", () => {
       await consent.locator(".plugin-consent-actions").getByRole("button", { name: "取消", exact: true }).click();
       await page.keyboard.press("Escape");
 
-      // 3. Roll the Host through 21 more catalog releases (v3..v23) while the user never approves v1.1.0!
-      for (let v = 3; v <= 23; v++) {
+      // 3. Publish a metadata-only rename of v1.0.0 (same id, version, HTML, sha256, permissions) and simulate
+      //    a second device downloading it, then roll through 21 more catalog releases (v4..v24) without updating!
+      const weatherV1Renamed = buildPluginEntry({
+        id: "tarobird.weather-durable",
+        name: "Weather Durable Renamed",
+        nameZh: "持久天气",
+        version: "1.0.0",
+        html: weatherV1Html,
+        downloadUrl: `${origin}/weather-1.0.0.html`,
+        capabilities: ["theme.read", "network.domains"],
+        domains: ["api.open-meteo.com"],
+        compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["electron", "web-chromium"] },
+      });
+      publishCatalog(3, [weatherV1Renamed]);
+      expect((await hub.officialPluginCatalog.getCatalog({ refresh: true })).catalogVersion).toBe(3);
+      // Simulate second device downloading v1.0.0 under renamed catalog v3 (must NOT overwrite Device A's proof!).
+      const devBBytes = await hub.officialPluginCatalog.readArtifact(
+        "tarobird.weather-durable",
+        "1.0.0",
+        weatherV1Renamed.manifest.artifact.sha256,
+      );
+      expect(devBBytes.toString("utf8")).toBe(weatherV1Html);
+
+      for (let v = 4; v <= 24; v++) {
         publishCatalog(v, [weatherV2]);
         const res = await hub.officialPluginCatalog.getCatalog({ refresh: true });
         expect(res.catalogVersion).toBe(v);

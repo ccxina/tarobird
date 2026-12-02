@@ -78,6 +78,7 @@ type PersistedArtifactProof = {
   pluginId: string;
   version: string;
   sha256: string;
+  manifestSha256?: string;
   catalogVersion: number;
   rawJsonBase64: string;
   signatureText: string;
@@ -86,6 +87,10 @@ type PersistedArtifactProof = {
 const SAFE_SEGMENT = /^[a-z0-9][a-z0-9._-]{1,78}[a-z0-9]$|^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const SNAPSHOT_FILE_PATTERN = /^v([1-9][0-9]*)-[a-f0-9]{16}\.snapshot\.json$/;
+
+function manifestDigestHex(manifest: PluginManifest): string {
+  return createHash("sha256").update(JSON.stringify(manifest), "utf8").digest("hex");
+}
 
 let cachedHostVersion: string | undefined;
 
@@ -326,12 +331,15 @@ export class OfficialPluginCatalogService {
     return path.join(this.catalogDir(), "proofs");
   }
 
-  private proofFilePath(pluginId: string, version: string, sha256: string): string {
+  private proofFilePath(pluginId: string, version: string, sha256: string, manifestSha256: string): string {
     assertSafeSegment(pluginId);
     assertSafeSegment(version);
     const normalizedSha = sha256.toLowerCase();
-    if (!SHA256_HEX.test(normalizedSha)) throw new HubError("not_found", 404);
-    return path.join(this.proofsDir(), pluginId, version, `${normalizedSha}.proof.json`);
+    const normalizedManifestSha = manifestSha256.toLowerCase();
+    if (!SHA256_HEX.test(normalizedSha) || !SHA256_HEX.test(normalizedManifestSha)) {
+      throw new HubError("not_found", 404);
+    }
+    return path.join(this.proofsDir(), pluginId, version, `${normalizedSha}-${normalizedManifestSha.slice(0, 16)}.proof.json`);
   }
 
   private cachedArtifactPath(pluginId: string, version: string, sha256: string): string {
@@ -533,25 +541,28 @@ export class OfficialPluginCatalogService {
     }
   }
 
-  /** Persists an independent, minisign-verifiable catalog proof for an artifact that the Host
-   * verified and served. Never pruned by rolling catalog updates, so installed plugins remain
-   * runnable even after 20+ subsequent catalog releases. */
+  /** Persists an independent, minisign-verifiable catalog proof keyed by both artifact SHA-256
+   * and full manifest digest, so neither rolling catalog updates nor same-artifact metadata
+   * revisions (e.g. a display-name edit downloaded by another device) overwrite an earlier
+   * installed device's proof. */
   private async persistArtifactProof(
     entry: OfficialPluginCatalogEntry,
     snapshot: VerifiedCatalogSnapshot,
   ): Promise<void> {
     const sha256 = entry.manifest.artifact.sha256.toLowerCase();
+    const manifestSha256 = manifestDigestHex(entry.manifest);
     const proof: PersistedArtifactProof = {
       schemaVersion: 1,
       pluginId: entry.manifest.id,
       version: entry.manifest.version,
       sha256,
+      manifestSha256,
       catalogVersion: snapshot.catalog.catalogVersion,
       rawJsonBase64: snapshot.rawJson.toString("base64"),
       signatureText: snapshot.signatureText,
     };
     await writeFileAtomic(
-      this.proofFilePath(entry.manifest.id, entry.manifest.version, sha256),
+      this.proofFilePath(entry.manifest.id, entry.manifest.version, sha256, manifestSha256),
       JSON.stringify(proof),
       this.renameImpl,
     );
@@ -579,7 +590,9 @@ export class OfficialPluginCatalogService {
     const seen = new Set<string>();
     const manifests: PluginManifest[] = [];
     const addManifest = (manifest: PluginManifest) => {
-      const key = `${manifest.id}\0${manifest.version}\0${manifest.artifact.sha256.toLowerCase()}`;
+      // Deduplicate by full canonical manifest so same-artifact metadata revisions
+      // (e.g. a renamed plugin title) never evict an already-installed manifest proof.
+      const key = JSON.stringify(manifest);
       if (!seen.has(key) && manifests.length < MAX_VERIFIED_MANIFESTS_RESPONSE) {
         seen.add(key);
         manifests.push(manifest);
@@ -606,11 +619,15 @@ export class OfficialPluginCatalogService {
         const rawJson = Buffer.from(parsed.rawJsonBase64, "base64");
         const { catalog } = this.verifyCatalogPayload(rawJson, parsed.signatureText, publicKey);
         const expectedSha = parsed.sha256.toLowerCase();
+        const expectedManifestSha = typeof parsed.manifestSha256 === "string"
+          ? parsed.manifestSha256.toLowerCase()
+          : undefined;
         const match = catalog.entries.find(
           (entry) =>
             entry.manifest.id === parsed.pluginId
             && entry.manifest.version === parsed.version
-            && entry.manifest.artifact.sha256.toLowerCase() === expectedSha,
+            && entry.manifest.artifact.sha256.toLowerCase() === expectedSha
+            && (!expectedManifestSha || manifestDigestHex(entry.manifest) === expectedManifestSha),
         );
         if (match) addManifest(match.manifest);
       } catch {

@@ -2059,7 +2059,7 @@ export class HubConnection {
       && (!expectedSha256 || expectedSha256.toLowerCase() === canvasArtifact.sha256.toLowerCase());
     if (isBundledCanvas && !this.state.canvasAgentAvailable) throw new Error("canvas_agent_unavailable");
     if (!isBundledCanvas && !this.state.officialPluginCatalogAvailable) throw new Error("official_plugin_catalog_unavailable");
-    const query = expectedSha256 && this.state.officialPluginCatalogAvailable
+    const query = !isBundledCanvas && expectedSha256 && this.state.officialPluginCatalogAvailable
       ? `?sha256=${encodeURIComponent(expectedSha256.toLowerCase())}`
       : "";
     const path = `/api/plugins/artifacts/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/bundle.html${query}`;

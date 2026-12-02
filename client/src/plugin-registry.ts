@@ -413,10 +413,6 @@ function emptyOfficialCatalogState(): OfficialCatalogState {
   };
 }
 
-function manifestIdentityKey(manifest: PluginManifest): string {
-  return `${manifest.id}\0${manifest.version}\0${manifest.artifact.sha256.toLowerCase()}`;
-}
-
 export class PluginRegistry {
   private readonly hasInjectedVault: boolean;
   private readonly canvasStore?: Pick<CanvasDataStore, "clear">;
@@ -426,9 +422,11 @@ export class PluginRegistry {
   private readonly bundleStore?: PluginBundleStore;
   private readonly catalog: PluginCatalogEntry[];
   private officialCatalog: OfficialCatalogState = emptyOfficialCatalogState();
-  /** In-memory Hub-verified official manifests (current + minisign-verified history).
-   * Populated ONLY by `applyOfficialCatalogResponse`, never by localStorage cache. */
-  private verifiedOfficialManifests = new Map<string, PluginManifest>();
+  /** In-memory Hub-verified canonical official manifest JSON strings (current + minisign-verified
+   * proofs/history). Keyed by exact full manifest so same-artifact metadata revisions (e.g. a title
+   * change) never overwrite an already-installed device's manifest proof. Populated ONLY by
+   * `applyOfficialCatalogResponse`, never by localStorage cache. */
+  private verifiedOfficialManifests = new Set<string>();
   private scopeId: string;
   private idbStoredIds = new Set<string>();
   private state: PluginStoreState;
@@ -561,10 +559,10 @@ export class PluginRegistry {
   applyOfficialCatalogResponse(raw: OfficialPluginCatalogResponse): OfficialCatalogState {
     const parsed = officialPluginCatalogResponseSchema.parse(raw);
     for (const entry of parsed.entries) {
-      this.verifiedOfficialManifests.set(manifestIdentityKey(entry.manifest), entry.manifest);
+      this.verifiedOfficialManifests.add(JSON.stringify(entry.manifest));
     }
     for (const manifest of parsed.verifiedManifests ?? []) {
-      this.verifiedOfficialManifests.set(manifestIdentityKey(manifest), manifest);
+      this.verifiedOfficialManifests.add(JSON.stringify(manifest));
     }
     const next: OfficialCatalogState = {
       source: parsed.source,
@@ -587,8 +585,7 @@ export class PluginRegistry {
   }
 
   private matchesVerifiedOfficialManifest(manifest: PluginManifest): boolean {
-    const match = this.verifiedOfficialManifests.get(manifestIdentityKey(manifest));
-    return !!match && JSON.stringify(match) === JSON.stringify(manifest);
+    return this.verifiedOfficialManifests.has(JSON.stringify(manifest));
   }
 
   /** Whether an installed record is an active, byte-verified official plugin

@@ -642,7 +642,36 @@ describe("OfficialPluginCatalogService & Hub endpoints", () => {
     expect(after25.verifiedManifests?.some((m) => m.id === "tarobird.weather" && m.version === "1.0.0")).toBe(true);
     offline = false;
 
-    // 4. Same-version Canvas 1.0.0 revision in remote catalog NEVER hijacks legacy unparameterized URL, while digest-addressed URL serves the revision!
+    // 4. Same-artifact metadata rename (same id, version, HTML, sha256, capabilities — only display name changed):
+    //    Device B downloading the renamed v1.0.0 MUST NOT overwrite Device A's durable proof or evict Device A's manifest!
+    const weatherV1Renamed = makeTestPluginEntry({
+      id: "tarobird.weather",
+      name: "Weather Renamed",
+      version: "1.0.0",
+      html: htmlV1,
+      downloadUrl: `${origin}/weather-1.0.0.html`,
+    });
+    setSigned(26, [weatherV1Renamed]);
+    const afterRename = await svc.getCatalog({ refresh: true });
+    expect(afterRename.catalogVersion).toBe(26);
+    // Simulate a second device downloading the same artifact under catalog v26 (with renamed manifest).
+    const servedV1DeviceB = await svc.readArtifact("tarobird.weather", "1.0.0", weatherV1Renamed.manifest.artifact.sha256);
+    expect(servedV1DeviceB.toString("utf8")).toBe(htmlV1);
+
+    // Go offline and restart -> BOTH Device A's original manifest ("Weather") AND Device B's ("Weather Renamed") are certified!
+    offline = true;
+    const restartedAfterRename = makeService();
+    const renamedOffline = await restartedAfterRename.getCatalog({ refresh: true });
+    const weatherV1Names = (renamedOffline.verifiedManifests ?? [])
+      .filter((m) => m.id === "tarobird.weather" && m.version === "1.0.0")
+      .map((m) => m.name)
+      .sort();
+    expect(weatherV1Names).toEqual(["Weather", "Weather Renamed"]);
+    offline = false;
+
+    // 5. Same-version Canvas 1.0.0 revision in remote catalog NEVER hijacks legacy unparameterized URL, while digest-addressed URL serves the revision!
+    setSigned(27, [weatherV2, canvasRevEntry]);
+    expect((await svc.getCatalog({ refresh: true })).catalogVersion).toBe(27);
     const revBytes = await svc.readArtifact("tarobird.infinite-canvas", "1.0.0", canvasRevSha);
     expect(revBytes.toString("utf8")).toBe(canvasRevHtml);
     if (hasRealDistCanvas) {
@@ -999,11 +1028,20 @@ describe("scripts/official-plugin-catalog.mjs CLI", () => {
 
     // Invalid runtime enum ("chromium" instead of "web-chromium") is rejected by CLI build using shared Host Zod schema!
     const badSpecPath = path.join(dir, "bad-runtime-spec.json");
-    const badSpec = JSON.parse(await readFile(specPath, "utf8")) as { entries: Array<{ compatibility?: unknown }> };
+    const badSpec = JSON.parse(await readFile(specPath, "utf8")) as { entries: Array<{ compatibility?: unknown; manifest: { contributions: Array<{ id: string }> } }> };
     badSpec.entries[0]!.compatibility = { runtimes: ["chromium"] };
     await writeFile(badSpecPath, JSON.stringify(badSpec), "utf8");
     await expect(execFileAsync(process.execPath, [
       script, "build", "--spec", badSpecPath, "--out", path.join(dir, "bad-out.json"),
+    ])).rejects.toThrow();
+
+    // Invalid contribution ID containing a dot ("calculator.main") is also rejected by CLI build!
+    const badContribSpecPath = path.join(dir, "bad-contrib-spec.json");
+    const badContribSpec = JSON.parse(await readFile(specPath, "utf8")) as { entries: Array<{ manifest: { contributions: Array<{ id: string }> } }> };
+    badContribSpec.entries[0]!.manifest.contributions[0]!.id = "calculator.main";
+    await writeFile(badContribSpecPath, JSON.stringify(badContribSpec), "utf8");
+    await expect(execFileAsync(process.execPath, [
+      script, "build", "--spec", badContribSpecPath, "--out", path.join(dir, "bad-contrib-out.json"),
     ])).rejects.toThrow();
   });
 });
