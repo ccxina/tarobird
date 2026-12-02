@@ -55,6 +55,11 @@ test("streaming updates coalesce slow history reads without dropping the final c
       // results behind a controlled slow-read barrier. No production hooks.
       const { ClientCache } = await import("/src/storage.ts");
       const original = ClientCache.prototype.messages;
+      const peek = ClientCache.prototype.peekMessages;
+      // Injection of a cold-read wait or failure must bypass a warm snapshot.
+      ClientCache.prototype.peekMessages = function(conversationId: string) {
+        return conversationId === id ? undefined : peek.call(this, conversationId);
+      };
       let release!: () => void;
       const barrier = new Promise<void>(resolve => { release = resolve; });
       const state = { calls: 0, current: 0, max: 0, valueRecords: 0, holding: true, failReads: false, firstReadAt: 0, releasedAt: 0, trailingReadAt: 0,
@@ -78,6 +83,7 @@ test("streaming updates coalesce slow history reads without dropping the final c
         try { return await new Promise<number>((resolve, reject) => { const get = db.transaction("messages").objectStore("messages").get(id); get.onsuccess = () => resolve(get.result?.version ?? 0); get.onerror = () => reject(get.error); }); }
         finally { db.close(); }
       }, { databaseName, id: initial.id })).toBe(i + 1);
+      if (i === 1) await expect.poll(() => page.evaluate(() => (window as any).refreshFixture.calls)).toBe(1);
     }
     const before = await page.evaluate(() => { const f = (window as any).refreshFixture; return { calls: f.calls, maxConcurrent: f.max, valueRecords: f.valueRecords }; });
     console.log("Held history reads", JSON.stringify(before));
@@ -153,6 +159,11 @@ for (const outcome of ["resolve", "reject"] as const) test(`late history ${outco
     await page.evaluate(async ({ id, outcome }) => {
       const { ClientCache } = await import("/src/storage.ts");
       const original = ClientCache.prototype.messages;
+      const peek = ClientCache.prototype.peekMessages;
+      // Injection of a cold-read wait or failure must bypass a warm snapshot.
+      ClientCache.prototype.peekMessages = function(conversationId: string) {
+        return conversationId === id ? undefined : peek.call(this, conversationId);
+      };
       let release!: () => void; const barrier = new Promise<void>(resolve => { release = resolve; });
       const state = { held: false, settled: false, calls: 0, current: 0, max: 0, release }; Object.assign(window, { navigationFixture: state });
       ClientCache.prototype.messages = async function(conversationId: string) {
@@ -217,6 +228,11 @@ test("first-read failure is not an empty chat and the phone inbox pauses hidden 
     await page.evaluate(async id => {
       const { ClientCache } = await import("/src/storage.ts");
       const original = ClientCache.prototype.messages;
+      const peek = ClientCache.prototype.peekMessages;
+      // Injection of a cold-read wait or failure must bypass a warm snapshot.
+      ClientCache.prototype.peekMessages = function(conversationId: string) {
+        return conversationId === id ? undefined : peek.call(this, conversationId);
+      };
       let release!: () => void; const barrier = new Promise<void>(resolve => { release = resolve; });
       const state = { mode: "fail", calls: 0, held: false, release }; Object.assign(window, { phoneRefreshFixture: state });
       ClientCache.prototype.messages = async function(conversationId: string) {

@@ -38,9 +38,10 @@ async function setupConnection(options: { withPeek?: boolean } = {}) {
   const hubPublicKey = Buffer.from("302a300506032b6570032100" + "01".repeat(32), "hex").toString("base64");
   const identity: Identity = { deviceId: "device", name: "Fixture", publicKey: "device-key", hubPublicKey, routes: [] };
   const stored: Message[] = [];
-  const invalidateMessages = vi.fn();
+  let snapshot: Message[] | undefined;
+  const invalidateMessages = vi.fn(() => { snapshot = undefined; });
   const messagesRead = vi.fn(async () => stored.slice());
-  const peekMessages = options.withPeek ? vi.fn(() => (stored.length ? stored : undefined)) : undefined;
+  const peekMessages = options.withPeek ? vi.fn(() => snapshot) : undefined;
 
   const cache = {
     operationRecord: async () => "",
@@ -59,6 +60,7 @@ async function setupConnection(options: { withPeek?: boolean } = {}) {
         const idx = stored.findIndex((m) => m.id === event.payload.id);
         if (idx >= 0) stored[idx] = event.payload;
         else stored.push(event.payload);
+        snapshot = stored.slice();
         return event.payload;
       }
       if (event.kind === "message.stream") {
@@ -66,6 +68,7 @@ async function setupConnection(options: { withPeek?: boolean } = {}) {
         if (prev) {
           const next = { ...prev, version: prev.version + 1, blocks: [{ type: "text" as const, text: "streamed" }] };
           stored[stored.length - 1] = next;
+          snapshot = stored.slice();
           return next;
         }
       }
@@ -173,12 +176,13 @@ describe("stream-gap bypass and fail-closed connection invalidation", () => {
     expect(MIN_HISTORY_READ_GAP_MS).toBe(80);
   });
 
-  it("skips MIN_HISTORY_READ_GAP_MS when authoritative peekMessages cache is warm", async () => {
+  it("reuses warm authoritative snapshots without another full-history copy or read delay", async () => {
     const container = setupDom();
     const { connection, messagesRead, receive } = await setupConnection({ withPeek: true });
 
+    let latest: Message[] = [];
     function Harness() {
-      useConversationMessages(connection, "c1", true, true);
+      latest = useConversationMessages(connection, "c1", true, true).messages;
       return null;
     }
 
@@ -195,7 +199,8 @@ describe("stream-gap bypass and fail-closed connection invalidation", () => {
         payload: { id: "bot_1", conversationId: "c1", authorId: "bot", authorType: "bot", blocks: [{ type: "text", text: "chunk 1" }], status: "streaming", version: 1, createdAt: 100 },
       });
     });
-    expect(messagesRead).toHaveBeenCalledTimes(2);
+    expect(messagesRead).toHaveBeenCalledTimes(1);
+    expect(latest[0]?.blocks).toEqual([{ type: "text", text: "chunk 1" }]);
 
     // Immediately receive another bot update within <10ms: because peekMessages is warm,
     // it does NOT wait 80ms!
@@ -205,7 +210,8 @@ describe("stream-gap bypass and fail-closed connection invalidation", () => {
         payload: { id: "bot_1", conversationId: "c1", authorId: "bot", authorType: "bot", blocks: [{ type: "text", text: "chunk 2" }], status: "complete", version: 2, createdAt: 100 },
       });
     });
-    expect(messagesRead).toHaveBeenCalledTimes(3);
+    expect(messagesRead).toHaveBeenCalledTimes(1);
+    expect(latest[0]?.blocks).toEqual([{ type: "text", text: "chunk 2" }]);
   });
 
   it("invalidates message cache on refreshConversation, refreshCache, deleteMessages, clearMessagesBatch, and confirmHistoryClear", async () => {
@@ -255,7 +261,7 @@ describe("send timing probe around the history read gap", () => {
     // The first read is far enough back that the next one starts without a wait.
     await act(async () => { await vi.advanceTimersByTimeAsync(MIN_HISTORY_READ_GAP_MS + 20); });
     await act(async () => { await setup.receive(botMessage(1, 1)); });
-    expect(setup.messagesRead).toHaveBeenCalledTimes(2);
+    expect(setup.messagesRead).toHaveBeenCalledTimes(withPeek ? 1 : 2);
     setSendTimingTestHook(true);
     return setup;
   }
@@ -294,12 +300,12 @@ describe("send timing probe around the history read gap", () => {
     expect(record.historyReadGapWaitMs).toBe(10);
   });
 
-  it("records zero when the in-memory copy lets the read skip the wait", async () => {
+  it("records zero when the cached snapshot lets the read skip the wait", async () => {
     const { messagesRead, receive } = await mount(true);
     beginSendTiming({ conversationId: "c1", kind: "direct", messageLength: 20, clientMsgId: "cm_1" });
     await act(async () => { await receive(botMessage(2, 2)); });
     await act(async () => { await receive(userMessage(3)); });
-    expect(messagesRead).toHaveBeenCalledTimes(4);
+    expect(messagesRead).toHaveBeenCalledTimes(1);
     const record = getSendTimingRecords().at(-1)!;
     expect(record.historyReadDoneAt).toBeDefined();
     expect(record.historyReadGapWaitMs).toBe(0);
