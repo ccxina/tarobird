@@ -157,6 +157,28 @@ it("reclaims old blob and chunk files left after a prior GC database commit", as
   expect((await readdir(directory)).sort()).toEqual(["att_recent.blob", "operator-notes.txt"]);
 });
 
+it("rechecks untracked bytes against an attachment admitted after the membership read", async () => {
+  await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('fixture','Fixture','synthetic')");
+  const conversation = await store.createConversation("owner", ["fixture"], "Race fixture", "gc-membership");
+  const id = "att_late_owner", directory = path.join(root, "attachments");
+  await mkdir(directory);
+  const file = path.join(directory, `${id}.blob`);
+  await writeFile(file, "fixture");
+  await utimes(file, new Date(0), new Date(0));
+  const all = store.db.all.bind(store.db);
+  const read = vi.spyOn(store.db, "all").mockImplementation(async (sql, values) => {
+    const rows = await all(sql, values);
+    if (sql.startsWith("WITH observed")) {
+      await store.db.run("INSERT INTO attachments VALUES(?,?,'owner','fixture',1,'text/plain','fixture.txt',?,0,?)",
+        [id, conversation.id, `${id}.blob`, Date.now()]);
+    }
+    return rows;
+  });
+  await new HubMaintenance(store, root).collectOrphans();
+  expect(read.mock.calls.some(([sql]) => sql.startsWith("WITH observed"))).toBe(true);
+  expect(await readFile(file, "utf8")).toBe("fixture");
+});
+
 it("exports active attachments while tolerating a retired blob already unlinked by interrupted GC", async () => {
   await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('fixture','Fixture','synthetic')");
   const conversation = await store.createConversation("owner", ["fixture"], "fixture", "export-retired");
