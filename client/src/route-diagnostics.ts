@@ -224,6 +224,24 @@ function lanUnreachableMessage(
     : t("无法通过局域网连接「{0}」，正在自动重试。你似乎已离开该 Wi-Fi / 局域网，或主机处于休眠、未运行 TaroBird。外出使用可在主机开启 Tailscale 后扫码添加，或在「编辑线路」中配置 VPS 中转。", hostName);
 }
 
+function tlsUntrustedMessage(
+  untrusted: ReadonlyArray<{ kind: RouteKind; missingPrivateCa?: boolean }>,
+  context: "pairing" | "paired",
+): string {
+  const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
+  if (allTailscaleUntrusted) {
+    const missingCa = untrusted.some((entry) => entry.missingPrivateCa);
+    return context === "pairing"
+      ? (missingCa
+        ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
+        : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
+      : (missingCa
+        ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；仅当主机支持自动线路同步且此设备具有所有者权限时，才可通过局域网重连自动同步（普通成员设备请直接扫码更新）。")
+        : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。"));
+  }
+  return t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。");
+}
+
 function resolveRouteDiagnosis(
   snapshot: RouteDiagnosisSnapshot,
   hostNameOverride?: string,
@@ -240,7 +258,19 @@ function resolveRouteDiagnosis(
     };
   }
 
+  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
   if (parsed.some((entry) => entry.reason === "local-network-denied" && entry.kind === "lan")) {
+    const nonLanUntrusted = untrusted.filter((entry) => entry.kind !== "lan" && entry.kind !== "loopback");
+    if (nonLanUntrusted.length > 0) {
+      return {
+        code: "local-network-denied",
+        message: t(
+          "TaroBird 没有获得“本地网络”权限，无法访问局域网主机（请在设备的「设置 → 隐私与安全性 → 本地网络」中允许 TaroBird）；同时，{0}",
+          tlsUntrustedMessage(nonLanUntrusted, context),
+        ),
+        actionRequired: true,
+      };
+    }
     const hasNonLan = parsed.some((entry) => entry.kind !== "lan" && entry.kind !== "loopback");
     return {
       code: "local-network-denied",
@@ -251,26 +281,10 @@ function resolveRouteDiagnosis(
     };
   }
 
-  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
   if (untrusted.length > 0) {
-    const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
-    if (allTailscaleUntrusted) {
-      const missingCa = untrusted.some((entry) => entry.missingPrivateCa);
-      return {
-        code: "tls-untrusted",
-        message: context === "pairing"
-          ? (missingCa
-            ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
-            : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
-          : (missingCa
-            ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；或先在局域网连上主机自动同步线路。")
-            : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。")),
-        actionRequired: true,
-      };
-    }
     return {
       code: "tls-untrusted",
-      message: t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。"),
+      message: tlsUntrustedMessage(untrusted, context),
       actionRequired: true,
     };
   }
