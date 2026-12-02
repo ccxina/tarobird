@@ -819,11 +819,22 @@ and the existing network/run/delete suites listed in that audit.
   Presentation only; Host and headless CLI are unchanged.
 
 - iOS packaging: `client/scripts/ios-build.mjs` and `ios-release-plan.mjs` build
-  fresh Capacitor assets, synchronize App/share-extension versions, and validate
+  fresh Capacitor assets, synchronize App/share/Watch/widget versions, and validate
   simulator bundles or exported TestFlight IPA signatures/entitlements. Tests:
   `npm run test:ios-release --prefix client`; native compilation remains the
   `ios-compile` workflow gate. [Build and acceptance guide](client/ios-build.md).
   Client distribution only; no host API or headless CLI behavior changes.
+
+- Apple Watch: `AppleWatch.tsx` binds the active phone Host to
+  `apple-watch-session.ts`; `storage.ts` atomically journals immutable commands
+  with the existing outbox, and `connection.ts` persists authoritative ACKs.
+  `client/scripts/watch-vendor.mjs` pins native/portable bridge source hashes;
+  the iOS project embeds Watch and widgets and registers the native plugin.
+  Tests: `apple-watch-contract`, `apple-watch-session`, `apple-watch-storage`,
+  `connection-revision-scope`, `connection-independent-sync`,
+  `storage-incremental-cache`, `connection-foreground-recovery`, iOS release-plan.
+  [Behavior, integration, validation and hardware limits](client/apple-watch.md).
+  Existing Host/CLI protocols remain authoritative and unchanged.
 
 - Windows full desktop hosting: `client/scripts/windows-build.mjs` and
   `scripts/prepare-desktop-host.mjs` bundle Windows Node/SQLite and the standalone
@@ -5585,3 +5596,27 @@ conversation. Unknown native results stay fenced and receipt reads never replay
 the mutation. Schema 26 requires the corresponding runtime; capability and native
 support are negotiated separately. Focused tests include `hub-conversation-history`,
 `gateway-conversation-history`, `history-gateway-roundtrip` and `host-cli-history`.
+
+### Managed relay
+
+- `tarobird relay managed --config` uses `src/relay/managed-cli.ts`.
+  `managed-control.ts` authenticates the node to the issuer, verifies and
+  persists signed snapshots and reports live presence. `managed-usage.ts`
+  durably seals minute usage reports.
+- The Linux unit and sample config in `deploy/managed-relay/` keep releases,
+  service credentials and durable state separate. The self-hosted installer
+  in `src/relay/deploy.ts` provisions its own release and settings layout and
+  preserves the old layout reader in `update.ts` for existing nodes.
+- `managed-server.ts` selects an exact SNI on one public listener and authenticates
+  Host tunnels against the signed tenant policies and configured TLS chain.
+  Policy expiry and tenant replacement close the affected sessions. Existing
+  device pairing and verification remain on the Host path.
+- `tarobird host managed-relay` applies assigned and staged tunnels through
+  `src/host-cli/managed-relay.ts`. `src/hub/managed-relays.ts` and
+  `RelayTunnels.reconcileManaged` update the running Hub's managed tunnels.
+  `managed-relay-probe.ts` verifies the staged route's public TLS and Hub key.
+  Paired owner devices discover promoted routes through the host routes view.
+- Regressions: `managed-control`, `managed-relay`, `relay`,
+  `relay-client-hello`, `relay-socket-lifecycle`, `multi-relay`,
+  `host-cli-managed-relay`, `hub-host-routes`.
+  Configuration and the portable node contract are in [Managed TLS relay](client/managed-relay.md).
