@@ -605,6 +605,61 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     await adapter.destroy();
   });
 
+  it.each([
+    { late: true, dispose: false },
+    { late: false, dispose: false },
+    { late: true, dispose: true },
+  ])("settles a cancelled side question locally while native work drains ($late, $dispose)", async ({ late, dispose }) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-side-cancel-"));
+    dirs.push(dir);
+    const record = { id: "side-fixture", question: "Review the context", answer: "", status: "running", createdAt: 1, updatedAt: 1 };
+    let acknowledge!: () => void, finalize!: () => void;
+    const cancellations: unknown[] = [];
+    const adapter = launchScriptedOmp(dir, (cmd, process) => {
+      const reply = (data?: object) => process.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
+      if (cmd.type === "prompt") {
+        reply();
+        process.send({ type: "prompt_result", id: cmd.id, agentInvoked: true, status: "completed", sessionSettled: true });
+      } else if (cmd.type === "btw") {
+        acknowledge = () => reply({ record });
+        finalize = () => process.send({ type: "btw_record", record: { ...record, status: "cancelled" } });
+        if (!late) acknowledge();
+      } else if (cmd.type === "btw_cancel") {
+        cancellations.push(cmd.recordId);
+        reply({ cancelled: true });
+      } else return false;
+      return true;
+    });
+    const abort = new AbortController();
+    try {
+      await adapter.sendUserMessage("aside-cancel", { text: "Open context", files: [] });
+      const session = dispose ? await adapter.openSideSession({ sourceSessionId: "aside-cancel" }) : undefined;
+      let outcome: unknown;
+      const result = session
+        ? session.send({ text: record.question, onEngineEvent: () => undefined })
+        : adapter.askAside("aside-cancel", record.question, { signal: abort.signal });
+      const side = result.then(
+        value => { outcome = value; },
+        error => { outcome = error; },
+      );
+      await vi.waitFor(() => expect(acknowledge).toBeTypeOf("function"));
+      expect.soft(await adapter.getHistoryState("aside-cancel")).toMatchObject({ blocked: "busy" });
+      if (session) await session.dispose();
+      else abort.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect.soft(outcome).toMatchObject({ name: "AbortError" });
+      if (late) {
+        expect(cancellations).toEqual([]);
+        acknowledge();
+      }
+      await vi.waitFor(() => expect(cancellations).toEqual([record.id]));
+      expect.soft(await adapter.getHistoryState("aside-cancel")).toMatchObject({ blocked: "busy" });
+      finalize();
+      await side;
+      await vi.waitFor(async () => expect((await adapter.getHistoryState("aside-cancel")).blocked).toBeUndefined());
+    } finally { await adapter.destroy(); }
+  });
+
   it("maps omp subagents (task) into scoped events, listTasks, and cancel_subagent", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-subagent-"));
     dirs.push(dir);
