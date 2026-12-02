@@ -68,6 +68,45 @@ afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 async function hideSource(): Promise<void> { await rename(source, path.join(root, "original-preserved")); }
 async function changeManifest(change: (manifest: HubStateBackup) => void): Promise<void> { const manifest = JSON.parse(await readFile(path.join(bundle, "manifest.json"), "utf8")); change(manifest); await writeFile(path.join(bundle, "manifest.json"), JSON.stringify(manifest)); }
 
+it.each(["missing", "truncated", "same-size"] as const)("recovers a %s upload chunk and can back up again", async damage => {
+  const pending = path.join(source, "attachments", `${pendingId}.0.chunk`);
+  if (damage === "missing") await rm(pending);
+  else await writeFile(pending, Buffer.alloc(damage === "truncated" ? bytes.length - 1 : bytes.length));
+
+  const store = await HubStore.open(source);
+  try {
+    const attachments = new HubAttachments(store, source);
+    if (damage === "same-size") {
+      await expect(attachments.complete("owner", pendingId)).rejects.toMatchObject({ code: "upload_incomplete", status: 409 });
+    }
+    expect(await attachments.status("owner", pendingId)).toMatchObject({ complete: false, chunks: [] });
+    await expect(attachments.putChunk("owner", pendingId, 0, Buffer.alloc(bytes.length, 42)))
+      .rejects.toMatchObject({ code: "chunk_conflict", status: 409 });
+    await attachments.putChunk("owner", pendingId, 0, bytes);
+    expect(await attachments.status("owner", pendingId)).toMatchObject({ chunks: [0] });
+    await attachments.complete("owner", pendingId);
+    await expect(readFile((await attachments.download({ userId: "owner" }, pendingId)).path)).resolves.toEqual(bytes);
+    expect(await readdir(path.join(source, "attachments"))).not.toContain(`${pendingId}.blob.tmp`);
+    await expect(attachments.putChunk("owner", pendingId, 0, bytes)).resolves.toBeUndefined();
+    expect(await attachments.status("owner", pendingId)).toMatchObject({ complete: true, chunks: [0] });
+  } finally { await store.db.close(); }
+
+  const backup = await backupHubState(source, bundle);
+  expect(backup.entries.some(entry => entry.path === `attachments/${pendingId}.blob`)).toBe(true);
+});
+
+it("repairs a damaged existing chunk on direct replay without requiring a prior completion attempt", async () => {
+  const pending = path.join(source, "attachments", `${pendingId}.0.chunk`);
+  await writeFile(pending, Buffer.alloc(bytes.length));
+  const store = await HubStore.open(source);
+  try {
+    const attachments = new HubAttachments(store, source);
+    await attachments.putChunk("owner", pendingId, 0, bytes);
+    await expect(readFile(pending)).resolves.toEqual(bytes);
+    await attachments.complete("owner", pendingId);
+  } finally { await store.db.close(); }
+});
+
 it("restores identity, trusted devices, Bot credentials/session, workspace, receipts and unfinished uploads", async () => {
   await mkdir(path.join(source, "backups")); await writeFile(path.join(source, "backups", "old.sqlite"), "excluded snapshot");
   await mkdir(path.join(source, "media-transcripts")); await writeFile(path.join(source, "media-transcripts", "cached.json"), "private transient transcript");

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { chmod, copyFile, link, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { CHUNK_BYTES, MAX_FILE_BYTES, fileSizeSchema, uploadSchema, type Upload, type ClientFrame } from "../client-protocol/index.js";
 import { HubError, HubStore, newId, type AttachmentRow } from "./store.js";
@@ -8,6 +8,26 @@ import { withFileMutex } from "../state/file-mutex.js";
 
 /** Attachment ID of a blob, upload chunk or temporary file in the store. */
 export function attachmentFileId(file: string): string | undefined { return /^(att_[A-Za-z0-9_-]+)\.(?:blob|[0-9]+\.chunk)(?:\.tmp)?$/.exec(file)?.[1]; }
+
+async function storedChunkSize(file: string): Promise<number | undefined> {
+  const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  return info?.isFile() ? info.size : undefined;
+}
+
+async function storedChunkMatches(file: string, size: number, sha256: string): Promise<boolean> {
+  if (await storedChunkSize(file) !== size) return false;
+  const hash = createHash("sha256");
+  try {
+    for await (const bytes of createReadStream(file)) hash.update(bytes as Buffer);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  return hash.digest("hex") === sha256;
+}
 
 export class HubAttachments {
   private tails = new Map<string, Promise<unknown>>();
@@ -50,8 +70,12 @@ export class HubAttachments {
   }
   async status(userId: string, id: string): Promise<{ complete: boolean; chunks: number[]; size: number; sha256: string }> {
     const row = await this.owned(userId, id);
-    const chunks = await this.store.db.serial(() => this.store.db.all<{ chunk_index: number }>("SELECT chunk_index FROM upload_chunks WHERE attachment_id=? ORDER BY chunk_index", [id]));
-    return { complete: !!row.complete, chunks: chunks.map((c) => c.chunk_index), size: row.size, sha256: row.sha256 };
+    const recorded = await this.store.db.serial(() => this.store.db.all<{ chunk_index: number; size: number }>("SELECT chunk_index,size FROM upload_chunks WHERE attachment_id=? ORDER BY chunk_index", [id]));
+    const chunks: number[] = [];
+    for (const chunk of recorded) {
+      if (row.complete || await storedChunkSize(path.join(this.directory, `${id}.${chunk.chunk_index}.chunk`)) === chunk.size) chunks.push(chunk.chunk_index);
+    }
+    return { complete: !!row.complete, chunks, size: row.size, sha256: row.sha256 };
   }
   async putChunk(userId: string, id: string, index: number, data: Buffer, validate?: () => Promise<void>): Promise<void> {
     await this.serial(id, async () => {
@@ -63,9 +87,12 @@ export class HubAttachments {
       if (data.length !== expected) throw new HubError("chunk_size_mismatch");
       const hash = createHash("sha256").update(data).digest("hex");
       const previous = await this.store.db.serial(() => this.store.db.get<{ sha256: string }>("SELECT sha256 FROM upload_chunks WHERE attachment_id=? AND chunk_index=?", [id, index]));
-      if (previous) { if (previous.sha256 !== hash) throw new HubError("chunk_conflict", 409); return; }
-      if (row.complete) throw new HubError("upload_complete", 409);
       const file = path.join(this.directory, `${id}.${index}.chunk`);
+      if (previous) {
+        if (previous.sha256 !== hash) throw new HubError("chunk_conflict", 409);
+        if (row.complete || await storedChunkMatches(file, expected, hash)) return;
+      }
+      if (row.complete) throw new HubError("upload_complete", 409);
       const temporary = `${file}.tmp`;
       const handle = await open(temporary, "w", 0o600);
       try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
@@ -73,7 +100,7 @@ export class HubAttachments {
         await this.store.db.transaction(async () => {
           if (!await this.store.db.get("SELECT 1 FROM attachments a WHERE id=? AND complete=0 AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)", [id])) throw new HubError("upload_not_found", 404);
           await rename(temporary, file);
-          await this.store.db.run("INSERT INTO upload_chunks VALUES(?,?,?,?)", [id, index, hash, data.length]);
+          if (!previous) await this.store.db.run("INSERT INTO upload_chunks VALUES(?,?,?,?)", [id, index, hash, data.length]);
         });
       } finally { await rm(temporary, { force: true }); }
     });
@@ -84,27 +111,43 @@ export class HubAttachments {
       const row = await this.owned(userId, id);
       if (row.complete) return row;
       this.checkSize(row.size);
-      const chunks = await this.store.db.serial(() => this.store.db.all<{ chunk_index: number; size: number }>("SELECT chunk_index,size FROM upload_chunks WHERE attachment_id=? ORDER BY chunk_index", [id]));
+      const chunks = await this.store.db.serial(() => this.store.db.all<{ chunk_index: number; size: number; sha256: string }>("SELECT chunk_index,size,sha256 FROM upload_chunks WHERE attachment_id=? ORDER BY chunk_index", [id]));
       if (chunks.length !== Math.ceil(row.size / CHUNK_BYTES) || chunks.reduce((sum, c) => sum + c.size, 0) !== row.size) throw new HubError("upload_incomplete", 409);
       const target = path.join(this.directory, row.stored_name);
-      const handle = await open(`${target}.tmp`, "w", 0o600);
-      const hash = createHash("sha256");
+      const temporary = `${target}.tmp`;
       try {
-        for (const chunk of chunks) {
-          for await (const data of createReadStream(path.join(this.directory, `${id}.${chunk.chunk_index}.chunk`))) {
-            const buffer = data as Buffer; hash.update(buffer); await handle.writeFile(buffer);
+        const handle = await open(temporary, "w", 0o600);
+        const hash = createHash("sha256");
+        try {
+          for (const chunk of chunks) {
+            for await (const data of createReadStream(path.join(this.directory, `${id}.${chunk.chunk_index}.chunk`))) {
+              const buffer = data as Buffer; hash.update(buffer); await handle.writeFile(buffer);
+            }
           }
+          await handle.sync();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new HubError("upload_incomplete", 409);
+          throw error;
+        } finally { await handle.close(); }
+        if (hash.digest("hex") !== row.sha256) {
+          let damaged = false;
+          // Healthy uploads only hash each byte once. Diagnose individual
+          // parts on failure so the next resume can request just those parts.
+          for (const chunk of chunks) {
+            const file = path.join(this.directory, `${id}.${chunk.chunk_index}.chunk`);
+            if (await storedChunkMatches(file, chunk.size, chunk.sha256)) continue;
+            await rm(file, { force: true });
+            damaged = true;
+          }
+          if (damaged) throw new HubError("upload_incomplete", 409);
+          throw new HubError("sha256_mismatch", 422);
         }
-        await handle.sync();
-      } finally { await handle.close(); }
-      if (hash.digest("hex") !== row.sha256) { await rm(`${target}.tmp`, { force: true }); throw new HubError("sha256_mismatch", 422); }
-      try {
         await this.store.db.transaction(async () => {
           if (!await this.store.db.get("SELECT 1 FROM attachments a WHERE id=? AND complete=0 AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)", [id])) throw new HubError("upload_not_found", 404);
-          await rename(`${target}.tmp`, target);
+          await rename(temporary, target);
           await this.store.db.run("UPDATE attachments SET complete=1 WHERE id=?", [id]);
         });
-      } finally { await rm(`${target}.tmp`, { force: true }); }
+      } finally { await rm(temporary, { force: true }); }
       // Keep tiny chunk receipts for retry idempotency, remove redundant bytes.
       for (const chunk of chunks) await rm(path.join(this.directory, `${id}.${chunk.chunk_index}.chunk`), { force: true });
       return { ...row, complete: 1 };
