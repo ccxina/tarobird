@@ -24,8 +24,27 @@ const PACE_SAMPLES = 8;
 /** Unacknowledged bytes allowed beyond three frames: half of what the Hub lets
  * wait unsent for a viewer (1 MiB) before it ends the session as congested. */
 export const FLIGHT_BYTES = 512 * 1024;
+/** Observed delivery latencies (sent -> ACK) where TCP queueing starts pushing
+ * frame age toward SCREEN_FRAME_FRESH_MS (2000 ms). Shrinking the flight window
+ * below CAPTURE_CREDITS eliminates self-inflicted bufferbloat on constrained links
+ * without reducing throughput on healthy or high-BDP paths. */
+const CONGESTION_FLIGHT_TWO_MS = 650, CONGESTION_FLIGHT_ONE_MS = 1650;
+const INFLIGHT_STALL_TWO_MS = 550, INFLIGHT_STALL_ONE_MS = 1550;
 const flightWindow = session => Number.isFinite(session.rtt) && session.paced >= PACE_SAMPLES
   ? Math.min(session.flight, Math.max(CAPTURE_CREDITS, 2 + Math.floor(session.rtt / Math.max(session.interval, session.cadence) + 0.25))) : CAPTURE_CREDITS;
+const effectiveFlightWindow = (session, at) => {
+  let oldest = 0;
+  for (const entry of session.outstanding.values()) {
+    if (entry.sent && entry.sentAt !== undefined) oldest = Math.max(oldest, at - entry.sentAt);
+  }
+  const delivery = session.deliveryMs ?? 0;
+  // Step down 3 -> 2 first so constrained links keep 2-frame pipelining without
+  // TCP bufferbloat; only drop to stop-and-wait (1) when even 2-in-flight approaches
+  // SCREEN_FRAME_FRESH_MS (2000 ms).
+  if (delivery >= CONGESTION_FLIGHT_ONE_MS || oldest >= INFLIGHT_STALL_ONE_MS) return 1;
+  if (delivery >= CONGESTION_FLIGHT_TWO_MS || oldest >= INFLIGHT_STALL_TWO_MS) return 2;
+  return flightWindow(session);
+};
 /** A raw frame that waited this long for a credit is dropped, never encoded:
  * the Host refuses frames older than 2 s, and a stale delta cannot be skipped. */
 export const CAPTURE_HELD_MAX_MS = 1500;
@@ -134,7 +153,7 @@ export function createCaptureCore(env) {
       geometryRevision, streamGeneration: 0, paused: false, needKey: true, qp: settings.qpBase, crowded: 0, encoded: 0, calm: 0, held: undefined, dueAt: -Infinity, epoch: 0,
       // The viewer's capacity, the shortest network round trip its receipts have shown and the pace they come back at
       // (session-wide: the path and the viewer do not change with a generation).
-      flight: Math.round(bounded(flight, CAPTURE_CREDITS, SCREEN_FLIGHT_MAX, CAPTURE_CREDITS)), rtt: Infinity, cadence: undefined, paced: 0, creditAt: undefined, owed: false,
+      flight: Math.round(bounded(flight, CAPTURE_CREDITS, SCREEN_FLIGHT_MAX, CAPTURE_CREDITS)), rtt: Infinity, deliveryMs: undefined, cadence: undefined, paced: 0, creditAt: undefined, owed: false,
       // Session-wide, across generations: bytes sent count against the Hub budget whatever their chain.
       bucket: PACE_BURST_BYTES, bucketAt: perf(), lastKeyBytes: 0, lastDeltaBytes: 0, starved: 0, outbox: [], outputTimer: undefined };
     sessions.set(sessionId, session);
@@ -253,7 +272,30 @@ export function createCaptureCore(env) {
     const encoder = session.encoder;
     if (!session.held || !encoder || session.paused || encoder.state !== 'configured') return;
     if (session.held.epoch !== session.epoch || now() - session.held.captureMs > CAPTURE_HELD_MAX_MS) { session.held.frame.close(); session.held = undefined; return; }
-    if (session.outstanding.size >= flightWindow(session) || encoder.encodeQueueSize > 0) { session.held.blocked = true; return; }
+    const atNow = perf();
+    const flightCap = effectiveFlightWindow(session, atNow);
+    if (session.outstanding.size >= flightCap || encoder.encodeQueueSize > 0) { session.held.blocked = true; return; }
+    // When congested (flight < CAPTURE_CREDITS), capture the next frame just-in-time
+    // right before the current in-flight frame finishes the wire instead of immediately
+    // 16-66 ms later so the new frame does not age out sitting in the TCP send buffer.
+    let jitWait = 0;
+    if (flightCap < CAPTURE_CREDITS && session.outstanding.size > 0) {
+      let lastSentAt = -Infinity, keySentAt = -Infinity;
+      for (const entry of session.outstanding.values()) {
+        if (entry.sent && entry.sentAt !== undefined) {
+          if (entry.sentAt > lastSentAt) lastSentAt = entry.sentAt;
+          if (entry.key && entry.sentAt > keySentAt) keySentAt = entry.sentAt;
+        }
+      }
+      if (lastSentAt > -Infinity && session.cadence !== undefined) {
+        const targetGap = Math.max(session.interval, Math.min(750, session.cadence * 0.8));
+        jitWait = Math.max(jitWait, lastSentAt + targetGap - atNow);
+      }
+      if (keySentAt > -Infinity && session.deliveryMs !== undefined) {
+        const keyGap = Math.min(700, Math.max(session.interval, session.deliveryMs * 0.5));
+        jitWait = Math.max(jitWait, keySentAt + keyGap - atNow);
+      }
+    }
     // Bytes: packets waiting to leave, encodes still in flight and the next
     // frame are each expected to cost what the last one of their kind did.
     refill(session);
@@ -270,7 +312,7 @@ export function createCaptureCore(env) {
     // the previous encode: a late timer or a late frame delays that one frame
     // only, instead of pushing every later frame back by the same amount.
     const at = perf(), early = session.dueAt - at;
-    const wait = Math.max(early > session.interval * EARLY_FRACTION ? early : 0, session.bucket < need ? (need - session.bucket) / session.profile.pace : 0);
+    const wait = Math.max(early > session.interval * EARLY_FRACTION ? early : 0, jitWait, session.bucket < need ? (need - session.bucket) / session.profile.pace : 0);
     if (session.bucket < need) session.starved++;
     if (wait > 1) { timers.clearTimeout(session.pacing); session.pacing = timers.setTimeout(() => pump(session), wait); return; }
     const { frame, captureMs } = session.held; session.held = undefined;
@@ -342,7 +384,11 @@ export function createCaptureCore(env) {
         return;
       }
       session.outbox.shift(); session.bucket -= size;
-      const credit = session.outstanding.get(head.meta.sequence); if (credit) { credit.sent = true; credit.sentAt = perf(); credit.bytes = size; }
+      let behindKey = false;
+      for (const [seq, other] of session.outstanding) {
+        if (seq !== head.meta.sequence && other.sent && other.key) { behindKey = true; break; }
+      }
+      const credit = session.outstanding.get(head.meta.sequence); if (credit) { credit.sent = true; credit.sentAt = perf(); credit.bytes = size; credit.key = head.key; credit.behindKey = behindKey; }
       // Copied, never transferred: Electron 45.1.0 main hangs on ArrayBuffer transfer.
       send({ type: 'frame', sessionId: session.sessionId, bytes: head.bytes, sequence: head.meta.sequence, streamGeneration: head.generation, captureMs: head.meta.captureMs,
         geometryRevision: head.meta.geometryRevision, key: head.key });
@@ -356,6 +402,16 @@ export function createCaptureCore(env) {
     const entry = session.outstanding.get(frameSequence);
     if (streamGeneration !== session.streamGeneration || !entry) return;
     const at = perf();
+    if (entry.sentAt !== undefined) {
+      const sample = Math.max(0, at - entry.sentAt);
+      // Keyframes (and deltas queued directly behind an in-flight keyframe) are
+      // much larger/slower than steady-state deltas; let them trigger step-down
+      // to 2 (JIT pipelining), but do not let one keyframe burst force stop-and-wait (1).
+      const effectiveSample = (entry.key || entry.behindKey) ? Math.min(sample, CONGESTION_FLIGHT_ONE_MS - 100) : sample;
+      session.deliveryMs = session.deliveryMs === undefined
+        ? effectiveSample
+        : session.deliveryMs + (effectiveSample - session.deliveryMs) * (effectiveSample > session.deliveryMs ? 0.5 : 0.25);
+    }
     // The network's share of this frame's round trip: the time since it left, less what the viewer says it held it.
     // A figure that would make it negative is the viewer's mistake and is left out, not kept as a round trip of zero.
     if (Number.isFinite(heldMs) && heldMs >= 0) { const sample = at - entry.sentAt - heldMs; if (sample >= 0) session.rtt = Math.min(session.rtt, sample); }

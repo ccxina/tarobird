@@ -1,5 +1,5 @@
 import { SCREEN_FLIGHT_MAX, SCREEN_FLIGHT_MIN, SCREEN_HELD_MAX_MS, screenH264Codec, screenQualityProfile, type ScreenQuality } from "../../src/client-protocol/screen-quality.js";
-import { screenStreamSchema, screenViewerEventSchema, type ScreenInputEvent, type ScreenJoin, type ScreenStream } from "../../src/client-protocol/remote-screen.js";
+import { SCREEN_FRAME_FRESH_MS, screenStreamSchema, screenViewerEventSchema, type ScreenInputEvent, type ScreenJoin, type ScreenStream } from "../../src/client-protocol/remote-screen.js";
 import { readScreenFrame, SCREEN_HEADER_BYTES } from "../../src/client-protocol/screen-wire.js";
 import { ScreenMetricsTracker, type ScreenPerformanceSnapshot, type ScreenRouteKind } from "../../src/client-protocol/screen-metrics.js";
 import { electronScreenViewerTransport, type ScreenViewerChannel, type ScreenViewerPort, type ScreenViewerTransport } from "./screen-viewer-transport.js";
@@ -31,6 +31,11 @@ export type RemoteScreenViewerOptions = {
   serverTimeOffsetMs?: number;
   rtcSignaling?: ScreenRtcSignaling;
 };
+const STALE_CONTROL_RELEASE_GRACE_MS = 400;
+const RENEW_INTERVAL_MS = 1000;
+const RENEW_CHALLENGE_LEAD_MS = 1200;
+const RENEW_MIN_FRAME_REMAINING_MS = 550;
+const RTC_INACTIVE_MS = 2500;
 /** One controller object per explicit viewing session; never reconnects/replays. */
 export class RemoteScreenViewer {
   state: ViewerState = { state: "connecting", controlling: false, pending: false, fresh: false };
@@ -46,9 +51,12 @@ export class RemoteScreenViewer {
   private tcpRoute: ScreenRouteKind;
   private udpRequested: boolean;
   private readonly serverTimeOffsetMs: number;
+  private readonly serverClockEpochMs: number;
+  private readonly serverClockMonoMs: number;
   private lastMetricsAt: number;
-  private picture?: { sequence: number; expiresAt: number; at: number };
-  private lease?: { id: string; challenge: string }; private usedChallenge = ""; private sequence = 0;
+  private picture?: { sequence: number; expiresAt: number; at: number; localExpiresAt: number };
+  private lease?: { id: string; challenge: string; challengeExpiresAt?: number }; private usedChallenge = ""; private lastRenewAt = -Infinity; private sequence = 0;
+  private pausedReason?: string;
   private disposed = false; private visible = true; private requestedVisible = true; private nativeVisible = true; private timer: ReturnType<typeof setInterval>;
   private wheelTimer?: ReturnType<typeof setTimeout>; private pendingWheel?: { event: Extract<ScreenInputEvent, { kind: "wheel" }>; leaseId: string };
   private lastMoveAt = -Infinity;
@@ -72,25 +80,49 @@ export class RemoteScreenViewer {
     this.serverTimeOffsetMs = options.serverTimeOffsetMs !== undefined && Number.isFinite(options.serverTimeOffsetMs)
       ? options.serverTimeOffsetMs
       : join.serverTime - Date.now();
-    this.lastMetricsAt = performance.now();
+    this.serverClockMonoMs = performance.now();
+    this.serverClockEpochMs = Date.now() + this.serverTimeOffsetMs;
+    this.lastMetricsAt = this.serverClockMonoMs;
     this.metricsTracker.setRoute(options.routeHint ?? "tcp_default", {
       udpRequested: options.udpRequested ?? false,
       udpConnected: options.udpConnected ?? false,
     });
     this.timer = setInterval(() => {
       const now = performance.now();
-      const fresh = !!this.picture && now - this.picture.at < 1500;
-      if (!fresh && this.state.fresh) { this.release(); this.update({ fresh: false }); }
-      if (this.rtcActive && now - (this.picture?.at ?? this.rtcStartedAt) > 2200) this.rtc?.stop("media");
-      if (fresh && this.lease && this.visible && this.focused() && this.usedChallenge !== this.lease.challenge) {
-        this.usedChallenge = this.lease.challenge;
-        this.send({ type: "renew", leaseId: this.lease.id, challenge: this.lease.challenge, frameSequence: this.picture!.sequence });
+      const fresh = this.pictureFresh(now);
+      if (!fresh && this.state.fresh) {
+        this.clearMove(); this.clearWheel();
+        this.update({ fresh: false });
       }
+      if (!fresh && this.picture && (this.state.controlling || this.lease) && now >= this.picture.localExpiresAt + STALE_CONTROL_RELEASE_GRACE_MS) {
+        this.pauseControl("screen_frame_stale");
+      }
+      if (this.rtcActive && now - (this.picture?.at ?? this.rtcStartedAt) > RTC_INACTIVE_MS) this.rtc?.stop("media");
+      if (fresh) this.maybeRenew(now);
       if (!this.disposed && this.port && this.visible && this.state.state !== "closed" && now - this.lastMetricsAt >= 500) {
         this.lastMetricsAt = now;
         this.update({ metrics: this.metricsTracker.snapshot(now) });
       }
-    }, 500);
+    }, 250);
+  }
+  private estServerNow(monoNow: number) { return this.serverClockEpochMs + (monoNow - this.serverClockMonoMs); }
+  private pictureFresh(now: number) { return !!this.picture && now < this.picture.localExpiresAt; }
+  private maybeRenew(now: number) {
+    if (!this.lease || !this.picture || !this.visible || !this.focused() || this.usedChallenge === this.lease.challenge) return;
+    const remaining = this.picture.localExpiresAt - now;
+    if (remaining <= 0) return;
+    const challengeSoon = this.lease.challengeExpiresAt !== undefined && this.estServerNow(now) >= this.lease.challengeExpiresAt - RENEW_CHALLENGE_LEAD_MS;
+    if (!challengeSoon && (now - this.lastRenewAt < RENEW_INTERVAL_MS || remaining < RENEW_MIN_FRAME_REMAINING_MS)) return;
+    this.usedChallenge = this.lease.challenge;
+    this.lastRenewAt = now;
+    this.send({ type: "renew", leaseId: this.lease.id, challenge: this.lease.challenge, frameSequence: this.picture.sequence });
+  }
+  private pauseControl(reason: string) {
+    this.clearMove(); this.clearWheel();
+    const hadControl = this.state.controlling || this.state.pending || this.controlRequested || !!this.lease;
+    this.controlRequested = false; this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity;
+    if (hadControl) { this.pausedReason = reason; this.send({ type: "release" }); }
+    this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), fresh: false, controlling: false, pending: false, ...(hadControl ? { reason } : {}) });
   }
   setRoute(route: ScreenRouteKind, options: { udpRequested?: boolean; udpConnected?: boolean } = {}) {
     this.tcpRoute = route;
@@ -140,7 +172,7 @@ export class RemoteScreenViewer {
     if(Math.max(value.width,value.height)>limit.longEdge||value.width*value.height>limit.area||limit.h264Only&&value.codec!=="h264")throw new Error("screen_stream_invalid");
   }
   private startRtc() {
-    if (this.rtc || !this.rtcAllowed || !this.rtcSignaling || !this.visible || this.disposed || !this.stream) return;
+    if (this.rtc || !this.rtcAllowed || !this.rtcSignaling || !this.visible || this.disposed || !this.stream || this.controlRequested || this.state.controlling || this.state.pending) return;
     const rtc = this.rtc = new ScreenRtcReceiver(this.join, this.rtcSignaling, picture => this.drawRtc(picture),
       stamp => this.ackRtc(stamp), stats => this.updateRtcStats(stats), () => this.fallbackRtc(),
       failure => { if (!this.disposed && this.visible) this.update({ rtcProgress: failure }); });
@@ -152,6 +184,9 @@ export class RemoteScreenViewer {
   private drawRtc({ picture, width, height, route, stamp }: RtcDraw) {
     if (!this.visible || this.disposed) return;
     if (!this.rtcActive) {
+      if (this.controlRequested || this.state.controlling || this.state.pending) {
+        this.rtc?.stop(); this.rtc = undefined; return;
+      }
       if (!stamp || stamp.streamGeneration !== this.minimumGeneration) return;
       this.rtcActive = true; this.rtcStartedAt = performance.now();
       this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch;
@@ -181,11 +216,13 @@ export class RemoteScreenViewer {
       bytes: before ? Math.max(0, stats.bytes - before.bytes) : 0, dropped: before ? Math.max(0, stats.dropped - before.dropped) : 0 });
   }
   private fallbackRtc() {
+    const hadControl = this.state.controlling || this.state.pending || this.controlRequested || !!this.lease;
     this.rtcActive = false; this.rtcStats = undefined; this.picture = undefined; this.clearMove(); this.clearWheel();
-    this.lease = undefined; this.controlRequested = false;
+    this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.controlRequested = false;
+    if (hadControl) this.pausedReason = "screen_transport_fallback";
     this.metricsTracker.resetStream(this.minimumGeneration);
     this.metricsTracker.setRoute(this.tcpRoute, { udpRequested: this.udpRequested, udpConnected: false });
-    if (!this.disposed) this.update({ fresh: false, controlling: false, pending: false, metrics: this.metricsTracker.snapshot(performance.now()) });
+    if (!this.disposed) this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), fresh: false, controlling: false, pending: false, ...(hadControl ? { reason: "screen_transport_fallback" } : {}), metrics: this.metricsTracker.snapshot(performance.now()) });
   }
   private async message(value: unknown) {
     if (this.disposed) return;
@@ -264,8 +301,11 @@ export class RemoteScreenViewer {
     } else if (event.type === "frame-ready") {
       const rtc = event.frameSequence >= SCREEN_RTC_SEQUENCE_START;
       if (!this.visible || rtc !== this.rtcActive || event.streamGeneration !== (rtc ? this.minimumGeneration : this.stream?.streamGeneration) || this.picture && event.frameSequence < this.picture.sequence) return;
-      this.picture = { sequence: event.frameSequence, expiresAt: event.expiresAt, at: performance.now() };
-      this.update({ fresh: true });
+      const now = performance.now();
+      const remaining = Math.max(0, Math.min(SCREEN_FRAME_FRESH_MS, event.expiresAt - this.estServerNow(now)));
+      this.picture = { sequence: event.frameSequence, expiresAt: event.expiresAt, at: now, localExpiresAt: now + remaining };
+      this.update({ fresh: remaining > 0 });
+      if (remaining > 0) this.maybeRenew(now);
     } else if (event.type === "state") {
       if (event.session.generation !== this.join.session.generation || event.session.id !== this.join.session.id) throw new Error("screen_session_changed");
       if (event.streamGeneration && this.stream && event.streamGeneration > this.stream.streamGeneration) { this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch; this.metricsTracker.resetStream(event.streamGeneration); }
@@ -275,20 +315,27 @@ export class RemoteScreenViewer {
       if (!event.session.controlAllowed || event.session.reason && !event.lease && !event.controlPending) this.controlRequested = false;
       const permitted = this.controlRequested && this.visible && (event.streamGeneration ?? 0) >= this.controlGeneration;
       const lease = permitted ? event.lease : undefined;
-      if (lease?.id !== this.lease?.id) { this.clearMove(); this.sequence = 0; }
+      if (lease?.id !== this.lease?.id) { this.clearMove(); this.sequence = 0; this.lastRenewAt = -Infinity; }
       this.lease = lease;
       const controlling = !!lease && event.session.state === "controlling";
-      this.update({ state: event.session.state === "controlling" && !controlling ? "viewing" : event.session.state, reason: event.session.reason, controlAllowed: event.session.controlAllowed, controlling,
+      if (controlling || event.session.reason || event.session.state === "closed" || !event.session.controlAllowed) this.pausedReason = undefined;
+      const reason = event.session.reason ?? (controlling ? undefined : this.pausedReason);
+      this.update({ state: event.session.state === "controlling" && !controlling ? "viewing" : event.session.state, reason, controlAllowed: event.session.controlAllowed, controlling,
         pending: this.controlRequested && (!!event.controlPending || !permitted), ...(!this.picture ? { fresh: false } : {}) });
       if (event.session.state === "closed") { this.update({ fresh: false, controlling: false, pending: false }); this.dispose(); }
     }
   }
   control() {
-    if (!this.state.controlAllowed || !this.picture || !this.state.fresh || !this.visible || this.state.pending) return;
-    this.canvas.focus(); this.controlRequested = true; this.controlGeneration = this.minimumGeneration + 1; this.lease = undefined;
+    if (!this.state.controlAllowed || !this.picture || !this.state.fresh || !this.pictureFresh(performance.now()) || !this.visible || this.state.pending) return;
+    if (!this.rtcActive && this.rtc) {
+      // Never let a background speculative UDP probe finish mid-control and drop the TCP lease.
+      this.rtc.stop(); this.rtc = undefined;
+      this.update({ rtcProgress: "waiting" });
+    }
+    this.canvas.focus(); this.pausedReason = undefined; this.controlRequested = true; this.controlGeneration = this.minimumGeneration + 1; this.lease = undefined; this.lastRenewAt = -Infinity;
     this.update({ controlling: false, pending: true, reason: undefined }); this.send({ type: "control", frameSequence: this.picture.sequence });
   }
-  release() { this.clearMove(); this.clearWheel(); this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.usedChallenge = ""; this.update({ controlling: false, pending: false }); }
+  release() { this.clearMove(); this.clearWheel(); this.pausedReason = undefined; this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), controlling: false, pending: false, reason: undefined }); }
   visibility(visible: boolean) { this.requestedVisible = visible; this.applyVisibility(); }
   private applyVisibility() {
     const visible = this.requestedVisible && this.nativeVisible;
@@ -301,7 +348,7 @@ export class RemoteScreenViewer {
     this.update({ fresh: false, rtcProgress: this.rtcAllowed ? "waiting" : "not_negotiated", rtcHdDecoderUnavailable: false });
   }
   wheel(event: Extract<ScreenInputEvent, { kind: "wheel" }>) {
-    if (!this.lease || !this.state.controlling || !this.state.fresh || !this.visible || !this.focused()) return;
+    if (!this.canInput() || !this.lease) return;
     const previous = this.pendingWheel?.leaseId === this.lease.id ? this.pendingWheel.event : undefined;
     this.pendingWheel = { leaseId: this.lease.id, event: { ...event,
       dx: Math.max(-2000, Math.min(2000, (previous?.dx ?? 0) + event.dx)),
@@ -327,7 +374,11 @@ export class RemoteScreenViewer {
     }
     if (this.sendInput(event)) this.lastMoveAt = performance.now();
   }
-  private canInput() { return !this.disposed && !!this.lease && !!this.picture && this.visible && this.state.controlling && this.state.fresh && this.focused(); }
+  private canInput() { return !this.disposed && !!this.lease && this.pictureFresh(performance.now()) && this.visible && this.state.controlling && this.state.fresh && this.focused(); }
+  private canReleaseInput(event: ScreenInputEvent) {
+    return (event.kind === "key" || event.kind === "button") && !event.down
+      && !this.disposed && !!this.lease && !!this.picture && this.visible && this.state.controlling && this.focused();
+  }
   pointerMove(position: { clientX: number; clientY: number }) { return this.queueMove({ clientX: position.clientX, clientY: position.clientY }); }
   private queueMove(event: NonNullable<RemoteScreenViewer["pendingMove"]>["event"]) {
     if (!this.canInput()) return false;
@@ -340,15 +391,19 @@ export class RemoteScreenViewer {
     return true;
   }
   input(event: ScreenInputEvent) {
+    if (this.canReleaseInput(event)) {
+      if (this.canInput()) this.flushMove();
+      return this.sendInput(event);
+    }
     if (!this.canInput()) return false;
     if (event.kind === "move") return this.queueMove(event);
     this.flushMove();
     return this.sendInput(event);
   }
   private sendInput(event: ScreenInputEvent) {
-    if (this.disposed || !this.lease || !this.picture || !this.visible || !this.state.controlling || !this.state.fresh || !this.focused()) return false;
+    if (!this.canReleaseInput(event) && !this.canInput()) return false;
     this.send({ type: "input", desktopId: this.join.session.desktopId, displayId: this.join.session.display.id, displayRevision: this.join.session.display.revision,
-      leaseId: this.lease.id, sequence: ++this.sequence, frameSequence: this.picture.sequence, expiresAt: this.picture.expiresAt, event }); return true;
+      leaseId: this.lease!.id, sequence: ++this.sequence, frameSequence: this.picture!.sequence, expiresAt: this.picture!.expiresAt, event }); return true;
   }
   private closeDecoder() {
     const decoder = this.decoder; this.decoder = undefined;

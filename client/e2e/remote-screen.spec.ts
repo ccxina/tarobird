@@ -737,3 +737,24 @@ test(changeQuality ? "changing quality cancels a pending HD decoder retry" : "ex
   expect(await page.evaluate(() => (window as any).screenFixture.hdProbes.length)).toBe(2);
 });
 }
+
+test("pausing control on a brief frame stall explains why, preserves viewing, never auto-resumes, and resumes in one click", async ({ page }) => {
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+
+  // Pause incoming frames past freshness + grace -> control pauses with an explicit reason, viewing stays open.
+  await page.evaluate(() => { (window as any).screenFixture.active = false; });
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeDisabled({ timeout: 4500 });
+  await expect(page.getByRole("status")).toContainText("画面暂未更新，控制已停止，请等待新画面。");
+
+  // Resume frames -> viewing stays connected, status explains recovery without auto-resuming control, Start control re-enables.
+  await page.evaluate(() => { (window as any).screenFixture.active = true; });
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled({ timeout: 4500 });
+  await expect(page.getByRole("status")).toContainText("画面曾短暂中断，控制已暂停。新画面已恢复，点击开始控制即可继续。");
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toHaveCount(0);
+
+  // One click resumes control cleanly without closing or reopening the panel.
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible({ timeout: 4500 });
+  await expect(page.getByRole("status")).toContainText("正在控制");
+});

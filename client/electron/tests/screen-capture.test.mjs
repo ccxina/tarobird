@@ -382,6 +382,30 @@ test('core: a raw frame that waited too long for a credit is dropped, never enco
   assert.equal(b.frames[3].closed, true);
 });
 
+test('core: shrinks flight window under high delivery latency to prevent TCP bufferbloat and recovers on fast ACKs', async () => {
+  const b = browser(); await start(b, { fps: 30 }); await tick();
+  // Frame 1 (key) sent at t=0, ACKed after 800 ms -> deliveryMs enters congested zone (cap = 2).
+  b.push(b.frame()); await tick();
+  b.encoders[0].emit('key');
+  b.advance(800);
+  await b.core.handle({ type: 'credit', sessionId: 's1', frameSequence: 1, streamGeneration: 1 });
+  // Feed 3 rapid frames: congested flight cap (2) holds the 3rd instead of queuing 3 deep.
+  for (let i = 0; i < 3; i++) { b.advance(40); b.push(b.frame()); await tick(); if (b.encoders[0].encodes.length > i + 1) b.encoders[0].emit('delta'); }
+  assert.ok(b.core.sessions.get('s1').outstanding.size <= 2, 'flight shrinks to at most 2 under 800 ms delivery');
+  // Recover with fast 30 ms ACKs -> flight returns to normal 3-frame window.
+  for (let seq = 2; seq <= 12; seq++) {
+    b.advance(30);
+    const s = b.core.sessions.get('s1');
+    for (const k of [...s.outstanding.keys()]) await b.core.handle({ type: 'credit', sessionId: 's1', frameSequence: k, streamGeneration: 1 });
+    b.advance(40); b.push(b.frame()); await tick();
+    if (b.encoders[0].encodes.length > b.sent.filter(m => m.type === 'frame').length) b.encoders[0].emit('delta');
+  }
+  const s = b.core.sessions.get('s1');
+  for (const k of [...s.outstanding.keys()]) await b.core.handle({ type: 'credit', sessionId: 's1', frameSequence: k, streamGeneration: 1 });
+  for (let i = 0; i < 3; i++) { b.advance(40); b.push(b.frame()); await tick(); }
+  assert.equal(b.core.sessions.get('s1').outstanding.size, 3, 'healthy delivery restores the 3-frame flight window');
+});
+
 test('host: stop or close while the renderer is still opening leaves no window, and never tears down a newer one', async () => {
   for (const step of ['protocol', 'load']) {
     for (const how of ['stop', 'close']) {

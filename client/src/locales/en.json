@@ -7400,5 +7400,8 @@
   "要换用另一种登录方式，请在当前账号内关联 Apple 或 Google。": "To use another sign-in method, link Apple or Google while signed in to this account.",
   "已经订阅？请先使用购买时登录的 Apple 或 Google 身份，取回已有会员。": "Already subscribed? Sign in with the Apple or Google identity you used when you purchased.",
   "App Store 正在等待付款或审批，请在 App Store 检查进度。": "Payment or approval is pending in the App Store. Check its status there.",
-  "Google Play 正在等待付款，请在 Google Play 检查进度。": "Payment is pending in Google Play. Check its status there."
+  "Google Play 正在等待付款，请在 Google Play 检查进度。": "Payment is pending in Google Play. Check its status there.",
+  "UDP 画面中断，已切回 TCP 查看并暂停控制，请等待新画面后重新开始控制。": "UDP video interrupted. Switched back to TCP viewing and paused control; wait for a fresh frame, then start control again.",
+  "UDP 画面中断，已切回 TCP 查看，控制已暂停。新画面已恢复，点击开始控制即可继续。": "UDP video interrupted. Switched back to TCP viewing and paused control. Fresh frames are back — click Start control to resume.",
+  "画面曾短暂中断，控制已暂停。新画面已恢复，点击开始控制即可继续。": "Video briefly interrupted, so control paused. Fresh frames are back — click Start control to resume."
 }
