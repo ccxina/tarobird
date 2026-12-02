@@ -33,7 +33,13 @@ const journalSchema = z.object({ requests: z.array(requestSchema) });
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const READY_TIMEOUT_MS = 15_000;
 const HEARTBEAT_MS = 30_000;
+const MAX_JOURNAL_BATCH = 64;
 type Request = z.infer<typeof requestSchema>;
+type JournalUpdate = {
+  apply: (requests: Request[]) => Request[];
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
 const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.ready"), capabilities: z.array(z.string()).optional(), quotaProofKey: z.string().regex(QUOTA_ACCOUNT_KEY_HEX).optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.queue"), conversationId: idSchema }),
@@ -49,12 +55,16 @@ export class GatewayTransport {
   capabilities: readonly string[] = [];
   quotaProofKey?: Uint8Array;
   private readonly replayed = new WeakMap<WebSocket, Set<string>>();
+  private readonly retiringUnsupported = new Set<string>();
   private replay: Promise<void> = Promise.resolve();
   private boot?: Promise<void>;
   private bootStarted = false;
   private reconnect?: ReturnType<typeof setTimeout>; private heartbeat?: ReturnType<typeof setInterval>;
   private readyTimeout?: ReturnType<typeof setTimeout>;
-  private journal: Request[] = []; private diskTail: Promise<unknown> = Promise.resolve();
+  private journal: Request[] = [];
+  private readonly journalUpdates: JournalUpdate[] = [];
+  private diskWriting = false;
+  private diskTail: Promise<void> = Promise.resolve();
   private readonly state: JsonStore<z.infer<typeof journalSchema>>;
   private status: z.infer<typeof botRuntimeStatusSchema>;
   private statusTail: Promise<void> = Promise.resolve();
@@ -179,11 +189,16 @@ export class GatewayTransport {
       this.ready = true; this.readyAt = Date.now(); this.fragments = frame.capabilities?.includes(FRAGMENT_CAPABILITY) ?? false;
       if (ws) this.replayed.set(ws, new Set());
       this.replay = (async () => { if (ws) for (const request of [...this.journal]) {
+        // A superseding socket can continue with other committed requests
+        // while the old replay's unsupported entry is being retired.
+        if (this.retiringUnsupported.has(request.id)) continue;
         // A Hub rollback may leave optional scope batches in the durable
         // outbox. Old strict method schemas would close the whole connection;
         // retire only this unsupported evidence, preserving replies/root logs.
         if (request.method === "input.progress" && !this.capabilities.includes(NATIVE_INPUT_CAPABILITY) || request.method === "run.scope.write" && !this.capabilities.includes(RUN_SCOPES_CAPABILITY) || request.method === "steer.outcome" && !this.capabilities.includes(STEERING_OUTCOME_CAPABILITY)) {
-          await this.persist(() => { this.journal = this.journal.filter(value => value.id !== request.id); });
+          this.retiringUnsupported.add(request.id);
+          try { await this.persist(entries => entries.filter(value => value.id !== request.id)); }
+          finally { this.retiringUnsupported.delete(request.id); }
           this.pending.get(request.id)?.reject(new Error(request.method === "input.progress" ? "native_input_unsupported" : request.method === "steer.outcome" ? "steering_outcome_unsupported" : "run_scopes_unsupported")); this.pending.delete(request.id);
           continue;
         }
@@ -214,7 +229,7 @@ export class GatewayTransport {
         if (frame.error) pending?.reject(new Error(frame.error)); else pending?.resolve(frame.result ?? null);
         return;
       }
-      try { await this.persist(() => { this.journal = this.journal.filter((r) => r.id !== frame.id); }); }
+      try { await this.persist(entries => entries.filter(request => request.id !== frame.id)); }
       catch (error) { this.reconnectAfterDeliveryFailure(); throw error; }
       this.pending.delete(frame.id);
       if (frame.error) pending?.reject(new Error(frame.error)); else pending?.resolve(frame.result ?? null); return;
@@ -233,13 +248,37 @@ export class GatewayTransport {
       finally { await this.refreshStatus(); }
     }
   }
-  private persist(update: () => void): Promise<void> {
-    const result = this.diskTail.then(async () => {
-      const previous = [...this.journal];
-      try { update(); await this.state.write({ requests: this.journal }); }
-      catch (error) { this.journal = previous; throw error; }
-    });
-    this.diskTail = result.catch(() => undefined); return result;
+  private persist(apply: JournalUpdate["apply"]): Promise<void> {
+    const accepted = new Promise<void>((resolve, reject) => this.journalUpdates.push({ apply, resolve, reject }));
+    if (!this.diskWriting) {
+      this.diskWriting = true;
+      this.diskTail = this.diskTail.then(() => this.writeJournalBatches());
+    }
+    return accepted;
+  }
+
+  private async writeJournalBatches(): Promise<void> {
+    try {
+      while (this.journalUpdates.length) {
+        const batch = this.journalUpdates.splice(0, MAX_JOURNAL_BATCH);
+        const applied: JournalUpdate[] = [];
+        let requests = [...this.journal];
+        for (const update of batch) {
+          try { requests = update.apply(requests); applied.push(update); }
+          catch (error) { update.reject(error); }
+        }
+        if (!applied.length) continue;
+        try {
+          // Replay sees the last successful snapshot only. Complete callers in
+          // call order and only after the shared atomic write finishes.
+          await this.state.write({ requests });
+          this.journal = requests;
+          for (const update of applied) update.resolve();
+        } catch (error) {
+          for (const update of applied) update.reject(error);
+        }
+      }
+    } finally { this.diskWriting = false; }
   }
   /** Workbench calls address ephemeral App windows: never persist or replay. */
   async requestLive(method: string, params: unknown, signal?: AbortSignal): Promise<Json> {
@@ -303,7 +342,7 @@ export class GatewayTransport {
     // Register a handler immediately; a disconnect during fsync cannot produce
     // an unhandled rejection before the caller begins awaiting the response.
     void response.catch(() => undefined);
-    const persisted = this.persist(() => { checkSize(); this.journal.push(request); });
+    const persisted = this.persist(entries => { checkSize(); entries.push(request); return entries; });
     const sent = persisted.then(async () => {
       // Replay can be replaced while an old disk write is pending. Wait for
       // the current generation before sending, preserving its order/dedup set.
