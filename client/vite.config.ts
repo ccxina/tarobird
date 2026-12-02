@@ -7,8 +7,9 @@ import { widgetRuntime } from "./widget-runtime.js";
 import { pdfAssets } from "./pdf-assets.js";
 import { excalidrawAssets } from "./excalidraw-assets.js";
 import { vditorAssets } from "./vditor-assets.js";
+import { uiCatalogAssets } from "./ui-catalog-assets.js";
 
-export default defineConfig({ plugins: [react(), designAssets(), pdfAssets(), excalidrawAssets(), vditorAssets(), widgetRuntime(), {
+export default defineConfig({ plugins: [react(), uiCatalogAssets(), designAssets(), pdfAssets(), excalidrawAssets(), vditorAssets(), widgetRuntime(), {
   name: "tarocub-offline-shell",
   // Vite removes CSS-only JavaScript chunks after normal user plugins. Capture
   // the final output, or one missing file makes Cache.addAll reject installation.
