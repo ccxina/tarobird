@@ -163,6 +163,8 @@ export interface BridgeAuthorizedMessageInput {
   onTurnLockAcquired?: (event: { waitedMs: number }) => void | Promise<void>;
   turnPoolWaitNotifyAfterMs?: number;
   onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
+  /** Runs synchronously immediately before the initial engine adapter call starts. */
+  assertBeforeEngineStart?: () => void;
 }
 
 export interface BridgeGroupJoinInput {
@@ -699,6 +701,9 @@ export class Bridge {
           signal?.throwIfAborted();
           if (receipt) await this.options.beforeRetry?.(input.locale ?? "en");
           signal?.throwIfAborted();
+          if (!receipt && !continuation) {
+            input.assertBeforeEngineStart?.();
+          }
           nativeStartedAt ??= performance.now();
           const botGuidance = this.options.botInstructionsPath ? botInstructionsGuidance(this.options.botInstructionsPath) : undefined;
           const anchorAttempt = ++historyAttempt; historyObserverOpen = true;
@@ -798,11 +803,13 @@ export class Bridge {
       });
       return response;
     } catch (error) {
-      await this.recordTurnErrorTelemetry(error, turnStartedAt, {
-        outcome: "error",
-        phase: "turn",
-        chatType: input.chatType,
-      });
+      if ((error as { name?: string })?.name !== "ReceiptDeferredError") {
+        await this.recordTurnErrorTelemetry(error, turnStartedAt, {
+          outcome: "error",
+          phase: "turn",
+          chatType: input.chatType,
+        });
+      }
       throw error;
     }
   }

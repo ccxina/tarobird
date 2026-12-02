@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inspectEngineCli } from "../src/runtime/engine-cli-fingerprint.js";
 import { EngineCliWatcher } from "../src/runtime/engine-cli-watcher.js";
+import { withBridgeTurnLock } from "../src/runtime/turn-lock.js";
 import { GatewayChannel } from "../src/gateway/channel.js";
 import { GatewayReceipts } from "../src/gateway/receipts.js";
 import type { GatewayTransport } from "../src/gateway/transport.js";
@@ -1855,7 +1857,7 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       stateDir: hostDir,
       managedBots: {
         entrypoint,
-        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
         cliWatch: { pollIntervalMs: 80, settleMs: 120 },
       },
     });
@@ -1957,7 +1959,7 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       stateDir: hostDir,
       managedBots: {
         entrypoint,
-        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
         cliWatch: { pollIntervalMs: 80, settleMs: 120 },
       },
     });
@@ -2037,7 +2039,7 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       stateDir: hostDir,
       managedBots: {
         entrypoint,
-        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
         cliWatch: { pollIntervalMs: 80, settleMs: 120 },
       },
     });
@@ -2225,7 +2227,7 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       stateDir: hostDir,
       managedBots: {
         entrypoint,
-        env: { PATH: process.env.PATH, HOME: home, TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
         cliWatch: { pollIntervalMs: 80, settleMs: 120 },
       },
     });
@@ -2319,5 +2321,247 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     expect(m2Replies).toHaveLength(1);
     expect(m2Replies[0]).toContain("CODEX_REPLY[pull-v3|");
     expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
+
+  it("defers back to CLI-install wait if CLI disappears while the replacement worker is downloading turn attachments before engine start", async () => {
+    const root = await makeTempDir("cli-update-attachment-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "att-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "att-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-att-gap", name: "Attachment Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "att_gap_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Attachment Gap Conv", "conv-att-gap");
+
+    // Upload a verified attachment for Turn 2.
+    const attBytes = Buffer.from("attachment-payload-r8", "utf8");
+    const attCreated = await hub.attachments.create("owner", {
+      conversationId: conv.id,
+      name: "note.txt",
+      size: attBytes.length,
+      mime: "text/plain",
+      sha256: createHash("sha256").update(attBytes).digest("hex"),
+    });
+    await hub.attachments.putChunk("owner", attCreated.id, 0, attBytes);
+    await hub.attachments.complete("owner", attCreated.id);
+
+    // Hold Turn 1 on att-v1, queue Turn 2 with the verified attachment, confirm att-v2.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "ag-1", text: "HOLD_TURN_ATT_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_ATT_1")), 15_000, "att_gap_t1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "ag-2", text: "SURVIVES_ATTACHMENT_GAP", attachments: [attCreated.id] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    await writeSyntheticCodexCli(codexBin, { gen: "att-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "att_gap_v2_confirmed");
+
+    // Suspend the replacement worker's FIRST attachment download on Hub.
+    let downloadPaused!: () => void;
+    const downloadPausedPromise = new Promise<void>(resolve => { downloadPaused = resolve; });
+    let releaseDownload!: () => void;
+    const releaseDownloadPromise = new Promise<void>(resolve => { releaseDownload = resolve; });
+    let interceptOnce = true;
+    const originalDownload = hub.attachments.download.bind(hub.attachments);
+    const spy = vi.spyOn(hub.attachments, "download").mockImplementation(async (actor, id) => {
+      const file = await originalDownload(actor, id);
+      if (interceptOnce && id === attCreated.id) {
+        interceptOnce = false;
+        downloadPaused();
+        await releaseDownloadPromise;
+      }
+      return file;
+    });
+    cleanups.push(async () => { releaseDownload(); spy.mockRestore(); });
+
+    await unlink(gateFile);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("HOLD_TURN_ATT_1")), 15_000, "att_gap_t1_done");
+    await downloadPausedPromise;
+
+    const pid2 = mgr.childPids().get(bot.id);
+    expect(pid2).toBeDefined();
+    expect(pid2).not.toBe(pid1);
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_ATTACHMENT_GAP"))).toBe(false);
+
+    // Delete CLI while attachment download is in flight, then release download!
+    await unlink(codexBin);
+    releaseDownload();
+
+    // pid2 MUST defer after download before creating a run card / starting engine, roll back receipt,
+    // keep Turn 2 pending, post zero error replies, and return BotManager to CLI-install wait!
+    await until(() => mgr.childPids().get(bot.id) === undefined && mgr.serviceStatus(bot.id).text.includes("等待引擎 CLI 安装完成"), 15_000, "att_gap_returned_to_wait");
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap?.status).toBe("pending");
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_ATTACHMENT_GAP"))).toBe(false);
+
+    // Restore CLI as att-v3 -> fresh pid3 spawns, downloads attachment, and executes Turn 2 strictly once on att-v3!
+    await writeSyntheticCodexCli(codexBin, { gen: "att-v3", logFile, gateFile, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1 && pid !== pid2;
+    }, 15_000, "att_gap_respawned_on_v3");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_ATTACHMENT_GAP")), 20_000, "att_gap_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_ATT_1"))).toContain("CODEX_REPLY[att-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_ATTACHMENT_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[att-v3|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 60_000);
+
+  it("defers back to CLI-install wait if CLI disappears while the replacement worker is waiting on the Bridge session lock before engine start", async () => {
+    const root = await makeTempDir("cli-update-bridge-lock-gap-");
+    const hostDir = path.join(root, "host");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    const home = path.join(root, "home");
+    await Promise.all([hostDir, cliDir, workspace, home].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const gateFile = path.join(root, "lock-hold.gate");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "lock-v1", logFile, gateFile });
+
+    const hub = await HubServer.start({
+      stateDir: hostDir,
+      managedBots: {
+        entrypoint,
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: os.tmpdir(), TAROBOT_MODEL_DISCOVERY: "0", CODEX_EXECUTABLE: codexBin },
+        cliWatch: { pollIntervalMs: 80, settleMs: 120 },
+      },
+    });
+    cleanups.push(() => hub.close());
+    const mgr = hub.dispatch.workers as BotManager;
+
+    const bot = await mgr.create("owner", { requestId: "req-lock-gap", name: "Bridge Lock Gap", engine: "codex", model: "", effort: "", workspace });
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === bot.id && b.online === 1), 20_000, "lock_gap_bot_online");
+    const conv = await hub.store.createConversation("owner", [bot.id], "Bridge Lock Conv", "conv-lock-gap");
+
+    // Warmup turn so session.json persists the real sessionId to lock externally.
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "lg-0", text: "LOCK_GAP_WARMUP", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("LOCK_GAP_WARMUP")), 20_000, "lock_gap_warmup_done");
+
+    const sessionId = await readPrimarySessionId(path.join(hostDir, "bots", bot.id, "session.json"));
+    expect(sessionId).toMatch(/^thr_fixture_/);
+
+    // Hold Turn 1 on lock-v1, queue Turn 2, confirm lock-v2.
+    await writeFile(gateFile, "hold", "utf8");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "lg-1", text: "HOLD_TURN_LOCK_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    await until(async () => (await readEventLog(logFile)).some(e => e.event === "turn.held" && String(e.prompt).includes("HOLD_TURN_LOCK_1")), 15_000, "lock_gap_t1_held");
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "lg-2", text: "SURVIVES_BRIDGE_LOCK_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(bot.id);
+    const pid1 = mgr.childPids().get(bot.id)!;
+
+    await writeSyntheticCodexCli(codexBin, { gen: "lock-v2", logFile, gateFile, atomicReplace: true });
+    await until(async () => {
+      const audits = await hub.store.db.all<{ id: number }>("SELECT id FROM audit_log WHERE kind='bot.cli_update_restart_scheduled'");
+      return audits.length >= 1 && mgr.isRestartPending(bot.id);
+    }, 10_000, "lock_gap_v2_confirmed");
+
+    // Release Turn 1, wait until old worker exits 75, and acquire the cross-process Bridge session lock
+    // BEFORE replacement worker pid2 starts Turn 2 on the engine!
+    await unlink(gateFile);
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("HOLD_TURN_LOCK_1")), 15_000, "lock_gap_t1_done");
+    await until(() => mgr.childPids().get(bot.id) === undefined, 15_000, "lock_gap_old_exited");
+
+    let lockAcquired!: () => void;
+    const lockAcquiredPromise = new Promise<void>(resolve => { lockAcquired = resolve; });
+    let releaseLock!: () => void;
+    const releaseLockPromise = new Promise<void>(resolve => { releaseLock = resolve; });
+    const lockTask = withBridgeTurnLock(sessionId!, async () => {
+      lockAcquired();
+      await releaseLockPromise;
+    });
+    cleanups.push(async () => { releaseLock(); await lockTask.catch(() => undefined); });
+    await lockAcquiredPromise;
+
+    // Wait for replacement pid2 to reach the Bridge session lock and log engine.lock.waiting!
+    const timelinePath = path.join(hostDir, "bots", bot.id, "timeline.log.jsonl");
+    await until(async () => {
+      try {
+        const raw = await readFile(timelinePath, "utf8");
+        return raw.includes("engine.lock.waiting") && raw.includes(msg2.id);
+      } catch {
+        return false;
+      }
+    }, 25_000, "lock_gap_turn2_waiting_on_bridge_lock");
+
+    const pid2 = mgr.childPids().get(bot.id);
+    expect(pid2).toBeDefined();
+    expect(pid2).not.toBe(pid1);
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_BRIDGE_LOCK_GAP"))).toBe(false);
+
+    // Delete CLI while pid2 is blocked on the Bridge session lock, then release the lock!
+    await unlink(codexBin);
+    releaseLock();
+    await lockTask;
+
+    // pid2 MUST detect missing CLI at assertBeforeEngineStart() synchronously before sendUserMessage(),
+    // discard its placeholder run card, roll back its receipt, exit 75 cleanly, and return BotManager to wait!
+    await until(() => mgr.childPids().get(bot.id) === undefined && mgr.serviceStatus(bot.id).text.includes("等待引擎 CLI 安装完成"), 15_000, "lock_gap_returned_to_wait");
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+
+    expect(mgr.childPids().get(bot.id)).toBeUndefined();
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    const deliveryDuringGap = await hub.store.db.get<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id=? AND message_id=?",
+      [bot.id, msg2.id],
+    );
+    expect(deliveryDuringGap?.status).toBe("pending");
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_BRIDGE_LOCK_GAP"))).toBe(false);
+
+    // Restore CLI as lock-v3 -> fresh pid3 spawns after settle, replays Turn 2, and runs it strictly once on lock-v3!
+    await writeSyntheticCodexCli(codexBin, { gen: "lock-v3", logFile, gateFile, atomicReplace: true });
+    await until(() => {
+      const pid = mgr.childPids().get(bot.id);
+      return pid !== undefined && pid !== pid1 && pid !== pid2;
+    }, 15_000, "lock_gap_respawned_on_v3");
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_BRIDGE_LOCK_GAP")), 20_000, "lock_gap_t2_done");
+
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.find(t => t.includes("HOLD_TURN_LOCK_1"))).toContain("CODEX_REPLY[lock-v1|");
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_BRIDGE_LOCK_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[lock-v3|");
+    expect(m2Replies[0]).toContain(`thread=${sessionId}`);
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+
+    const timelineFinal = await readFile(timelinePath, "utf8");
+    const interruptedForM2 = timelineFinal.split("\n").filter(Boolean).some(line => line.includes(msg2.id) && line.includes('"outcome":"interrupted"'));
+    expect(interruptedForM2).toBe(false);
   }, 60_000);
 });

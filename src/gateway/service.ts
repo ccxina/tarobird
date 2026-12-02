@@ -61,7 +61,7 @@ import { boundedReportText, groupDiscussionInstructions, groupDiscussionReferenc
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
-export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; onEngineTurnStart?: () => void }
+export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; confirmCliReadyForEngineStart?: () => boolean }
 /** A surface adapter, not another engine/runtime. All maps, the queue, session
  * store, usage ledger, cron runtime and native session lock stay shared. */
 const SWARM_PROBE_NEGATIVE_TTL_MS = 60_000;
@@ -283,11 +283,21 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
           onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
       try {
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
-        options.onEngineTurnStart?.();
+        const assertBeforeEngineStart = input.skipPreEngineDefer
+          ? undefined
+          : () => {
+            if (options.confirmCliReadyForEngineStart && !options.confirmCliReadyForEngineStart()) {
+              throw new ReceiptDeferredError();
+            }
+            if (channel.shouldDeferNewInput?.()) {
+              throw new ReceiptDeferredError();
+            }
+          };
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
         let response = await target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+          ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
           onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
             ? async evidence => {
               const record = historyAnchorEvidenceSchema.parse({ ...evidence, conversationId });

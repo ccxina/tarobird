@@ -2208,6 +2208,10 @@ async function runNormalizedCoreMessage(
       return true;
     }
 
+    if (input.channel.shouldDeferNewInput?.()) {
+      await deferCoreQueuedTurn(input, normalized);
+    }
+
     // Enforce the spend budget before running the engine — parity with the
     // Telegram and bus entry points, which both gate here. Without this the
     // Lark channel only recorded usage after the fact and silently ignored the
@@ -2804,6 +2808,7 @@ async function runNormalizedCoreMessage(
           runCard?.beginAnswerAttempt();
           const repaired = await runBridgeTurn({
             ...bridgeTurnInput,
+            skipPreEngineDefer: true,
             reviewAdmission: undefined, nativeInput: undefined,
             text: coreDeliveryFollowupRepairPrompt(),
             replyContext: undefined,
@@ -2865,6 +2870,7 @@ async function runNormalizedCoreMessage(
           runCard?.beginAnswerAttempt();
           const repaired = await runBridgeTurn({
             ...bridgeTurnInput,
+            skipPreEngineDefer: true,
             text: coreDeliveryPreflightRepairPrompt(initialDeliveryDirectivePreflight),
             reviewAdmission: undefined, nativeInput: undefined,
             replyContext: undefined,
@@ -3173,6 +3179,10 @@ async function runNormalizedCoreMessage(
         return true;
       });
     } catch (error) {
+      if (error instanceof ReceiptDeferredError) {
+        if (runCard?.discard) await runCard.discard("not_admitted").catch(() => undefined);
+        await deferCoreQueuedTurn(input, normalized);
+      }
       if (error instanceof EngineNativeInputUnsentError) {
         if (runCard?.discard) await runCard.discard(error.reason);
         await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "interrupted", detail: `native_input_${error.reason}` });
@@ -3965,7 +3975,7 @@ async function runAuthorizedCoreTurnWithReactions<T>(
     channel: input.channel,
     messageId: normalized.messageId,
     settings: input.reactionSettings,
-    isFailure: (error) => classifyCoreTurnTermination(error, stopSignal).kind === "error",
+    isFailure: (error) => !(error instanceof ReceiptDeferredError) && classifyCoreTurnTermination(error, stopSignal).kind === "error",
     run: protectedRun,
   });
 }

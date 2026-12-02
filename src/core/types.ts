@@ -189,6 +189,10 @@ export interface CoreBridgeLike {
     onTurnLockAcquired?: (event: { waitedMs: number }) => void | Promise<void>;
     turnPoolWaitNotifyAfterMs?: number;
     onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
+    /** Runs synchronously right before the initial engine adapter turn starts. */
+    assertBeforeEngineStart?: () => void;
+    /** Marks a post-attempt repair call within an already-started user turn. */
+    skipPreEngineDefer?: boolean;
   }): Promise<{ text: string; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
   validateCodexThread?(
     threadId: string,
