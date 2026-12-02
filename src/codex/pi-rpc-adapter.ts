@@ -446,8 +446,9 @@ export class PiRpcAdapter implements CodexAdapter {
   private async dropUnconfirmedQueue(turn: Turn): Promise<void> {
     const worker = turn.worker, loc = turn.input.locale ?? "en";
     turn.queueUnconfirmed = true;
-    await this.emit(turn, { type: "assistant_text", sessionId: worker.sessionId, text: hostT(loc, "[Pi] Pi 没有确认它是否还留有本轮的补充。为避免带入下一轮，已结束这个 Pi 进程（会话记录保留）。请核对本轮回复，确认补充是否已被采纳。") });
+    const notice = this.emit(turn, { type: "assistant_text", sessionId: worker.sessionId, text: hostT(loc, "[Pi] Pi 没有确认它是否还留有本轮的补充。为避免带入下一轮，已结束这个 Pi 进程（会话记录保留）。请核对本轮回复，确认补充是否已被采纳。") });
     await this.closeWorker(worker, { terminate: true });
+    if (!turn.stopRequested) await this.unlessStopped(turn, notice);
   }
 
   /**
@@ -471,7 +472,10 @@ export class PiRpcAdapter implements CodexAdapter {
     worker.ui.editorText = { text: texts.join("\n\n"), revision: ++worker.editorRevision };
     this.publish(worker.sessionId, { type: "editor_text", text: texts.join("\n\n") });
     // Taken-back input is shown, never acted on, should the Host take this block as the answer.
-    await this.emit(turn, { type: "assistant_text", text: this.shownNotExecuted(`${head}\n${shown}`, turn.input.locale), sessionId: worker.sessionId });
+    const notice = this.emit(turn, { type: "assistant_text", text: this.shownNotExecuted(`${head}\n${shown}`, turn.input.locale), sessionId: worker.sessionId });
+    // The native queue is already cleared and the editor text is published.
+    // A blocked stream observer must not delay the following native abort.
+    if (reason === "late") await this.unlessStopped(turn, notice);
   }
 
   async validateExternalSession(sessionId: string, input: { workspaceOverride?: string } = {}): Promise<ExternalSessionInfo> {
@@ -764,10 +768,11 @@ export class PiRpcAdapter implements CodexAdapter {
         if (handled.handled) {
           this.throwIfStopped(turn);
           const current = handled.sessionId ?? turn.worker.sessionId;
-          if (current !== sessionId) await this.emit(turn, { type: "session", sessionId: current });
+          if (current !== sessionId) await this.unlessStopped(turn, this.emit(turn, { type: "session", sessionId: current }));
           const text = this.withExtensionErrorNotice(turn, [defaultsNotice, this.shownNotExecuted(handled.text, input.locale)].filter(Boolean).join("\n\n"));
-          await this.emit(turn, { type: "result", text, sessionId: current });
-          await turn.emitChain;
+          await this.unlessStopped(turn, this.emit(turn, { type: "result", text, sessionId: current }));
+          await this.unlessStopped(turn, turn.emitChain);
+          this.throwIfStopped(turn);
           return { text, sessionId: current };
         }
       }
@@ -1011,7 +1016,7 @@ export class PiRpcAdapter implements CodexAdapter {
     // rather than delivered into the next one.
     await this.unlessStopped(turn, this.drainLiveWork(turn));
     await this.unlessStopped(turn, this.handBackParked(turn));
-    await turn.emitChain;
+    await this.unlessStopped(turn, turn.emitChain);
     if (turn.stopRequested || turn.mapper.settled?.aborted) throw abortError();
 
     const last = turn.mapper.lastAssistant;
@@ -1022,7 +1027,7 @@ export class PiRpcAdapter implements CodexAdapter {
       throw new PiRpcCommandError("prompt", sanitizePiErrorText(raw) || "Pi model request failed", classifyPiError(raw), piProviderFailure(raw));
     }
     const current = await this.reconcileSession(worker).catch(() => worker.sessionId);
-    if (current !== sessionId) await this.emit(turn, { type: "session", sessionId: current });
+    if (current !== sessionId) await this.unlessStopped(turn, this.emit(turn, { type: "session", sessionId: current }));
     // Extension notices are external/tool text, not an assistant instruction to send files or run Host commands.
     let finalText = turn.mapper.finalText || (turn.notices.length
       ? hostT(locale, "Pi 扩展发出了提示，详情见本轮运行过程。")
@@ -1036,8 +1041,9 @@ export class PiRpcAdapter implements CodexAdapter {
     const note = this.handBackNote(turn, locale);
     if (note) finalText = finalText.trim() ? `${finalText}\n\n${note}` : note;
     finalText = this.withExtensionErrorNotice(turn, finalText);
-    await this.emit(turn, { type: "result", text: finalText, sessionId: current });
-    await turn.emitChain;
+    await this.unlessStopped(turn, this.emit(turn, { type: "result", text: finalText, sessionId: current }));
+    await this.unlessStopped(turn, turn.emitChain);
+    this.throwIfStopped(turn);
     return { text: finalText, sessionId: current, ...(turn.mapper.usage ? { usage: turn.mapper.usage } : {}) };
   }
 
