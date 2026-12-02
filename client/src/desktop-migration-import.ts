@@ -108,7 +108,17 @@ export async function importDesktopData(source: ImportSource, target: ImportTarg
     for (const line of text.slice(0, -1).split("\n")) {
       const record = parseRecordLine(line);
       if (record.d !== LOCAL_STORAGE && !expected.get(record.d)?.has(record.s)) fail("migration_manifest_mismatch");
-      const key = await decodeValue(record.k, getBlob), value = await decodeValue(record.v, getBlob);
+      // This is a budget for accumulated host records. The input line has
+      // inline content, and references can expand to much larger values.
+      let bytes = line.length * 2;
+      if (pending && (pending.d !== record.d || pending.s !== record.s
+        || pending.records.length >= BATCH_RECORDS || pending.bytes + bytes > BATCH_BYTES)) await flush();
+      const readBlob = async (sha: string, size: number) => {
+        bytes += size;
+        if (pending && pending.bytes + bytes > BATCH_BYTES) await flush();
+        return getBlob(sha);
+      };
+      const key = await decodeValue(record.k, readBlob), value = await decodeValue(record.v, readBlob);
       count(record.d, record.s); records++;
       if (record.d === LOCAL_STORAGE) {
         if (typeof key !== "string" || typeof value !== "string" || !/^(tarocub|tarobot|tarobird)/.test(key)) fail("migration_record_invalid");
@@ -119,9 +129,10 @@ export async function importDesktopData(source: ImportSource, target: ImportTarg
         registryRecords[record.s as typeof REGISTRY_STORES[number]].push({ key, value }); continue;
       }
       if (record.s === "settings" && key === MIGRATION_DATABASE_MARKER) fail("migration_record_invalid");
-      if (pending && (pending.d !== record.d || pending.s !== record.s || pending.records.length >= BATCH_RECORDS || pending.bytes >= BATCH_BYTES)) await flush();
       pending ??= { d: record.d, s: record.s, records: [], bytes: 0 };
-      pending.records.push({ key, value }); pending.bytes += line.length;
+      pending.records.push({ key, value }); pending.bytes += bytes;
+      // A single large supported record still imports as one transaction.
+      if (pending.bytes >= BATCH_BYTES) await flush();
     }
   }
   await flush();

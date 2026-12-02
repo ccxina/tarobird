@@ -361,3 +361,35 @@ describe("desktop migration target safety and contracts", () => {
     ]);
   });
 });
+
+it("flushes decoded attachment batches before admitting more blob bytes", async () => {
+  const sizes = [3, 3, 3, 9, 1].map(size => size * 1024 * 1024);
+  const source = sampleSource(stores => stores.set("attachmentData", sizes.map((size, index) =>
+    [`sample-${index}`, new File([new Uint8Array(size).fill(index + 1)], `file-${index}.bin`)])));
+  const sink = new MemorySink();
+  await exportDesktopData(source, sink, { appVersion: "1.7.0" });
+  const input = sink.source(), backingSource = input.blob;
+  const target = new MemoryTarget(), persist = target.put.bind(target);
+  let buffered = 0, peak = 0;
+  const writes: number[] = [];
+  input.blob = async sha => {
+    const bytes = await backingSource(sha);
+    buffered += bytes.length;
+    peak = Math.max(peak, buffered);
+    return bytes;
+  };
+  target.put = async (database, store, batch) => {
+    if (store === "attachmentData") {
+      const weight = batch.reduce((total, { value }) => total + (value as File).size, 0);
+      writes.push(weight);
+      buffered -= weight;
+    }
+    return persist(database, store, batch);
+  };
+  const outcome = await importDesktopData(input, target);
+  expect(outcome.state).toBe("imported");
+  expect(writes).toEqual([6, 3, 9, 1].map(mib => mib * 1024 * 1024));
+  expect(peak).toBe(9 * 1024 * 1024);
+  expect(buffered).toBe(0);
+  expect(target.store(HOST_DB, "attachmentData").size).toBe(5);
+});
