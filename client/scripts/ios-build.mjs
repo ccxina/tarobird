@@ -8,8 +8,9 @@ import { access, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { iosReleasePlan, validateIOSBundleMetadata, validateIOSEntitlements } from './ios-release-plan.mjs';
+import { iosReleasePlan, validateIOSBundleMetadata, validateIOSEntitlements, validateWatchBundleMetadata, validateWatchEntitlements } from './ios-release-plan.mjs';
 import { MOBILE_CSP } from './mobile-csp.mjs';
+import { cloudAccountOrigin } from '../electron/cloud-account.mjs';
 
 const client = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { values } = parseArgs({ options: {
@@ -27,6 +28,7 @@ TestFlight mode requires existing signing profiles/certificates. It exports and 
 }
 
 let env = { ...process.env };
+let accountOrigin;
 function run(command, args, capture = false) {
   const result = spawnSync(command, args, { cwd: client, env, encoding: 'utf8',
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit', maxBuffer: 16 * 1024 * 1024 });
@@ -52,13 +54,19 @@ async function checkBundle(app, plan) {
   const extensions = (await readdir(path.join(app, 'PlugIns'))).filter((name) => name.endsWith('.appex'));
   if (extensions.length !== 1) throw new Error('Expected exactly one embedded share extension.');
   const share = path.join(app, 'PlugIns', extensions[0]);
-  validateIOSBundleMetadata(plist(path.join(app, 'Info.plist')), plist(path.join(share, 'Info.plist')), plan);
+  const appInfo = plist(path.join(app, 'Info.plist'));
+  validateIOSBundleMetadata(appInfo, plist(path.join(share, 'Info.plist')), plan);
+  if ((appInfo.TaroBirdCloudOrigin || undefined) !== accountOrigin) throw new Error('Cloud account origin differs from the build setting.');
   const config = JSON.parse(await readFile(path.join(app, 'capacitor.config.json'), 'utf8'));
   if (config.server?.url) throw new Error('A development server URL must not ship.');
   const html = await readFile(path.join(app, 'public/index.html'), 'utf8');
   if (!html.includes(`content="${MOBILE_CSP}"`)) throw new Error('Bundled mobile CSP is missing or incorrect.');
   await access(path.join(app, 'PrivacyInfo.xcprivacy'));
   await access(path.join(share, 'PrivacyInfo.xcprivacy'));
+  const watch = path.join(app, 'Watch/TaroBirdWatch.app'), widgets = path.join(watch, 'PlugIns/TaroBirdWatchWidgets.appex');
+  validateWatchBundleMetadata(plist(path.join(watch, 'Info.plist')), plist(path.join(widgets, 'Info.plist')), plan);
+  await access(path.join(watch, 'PrivacyInfo.xcprivacy'));
+  await access(path.join(widgets, 'PrivacyInfo.xcprivacy'));
   return share;
 }
 async function rights(bundle, output, name) {
@@ -71,6 +79,7 @@ async function rights(bundle, output, name) {
 try {
   // Validate before running any tools or building assets.
   const version = JSON.parse(await readFile(path.join(client, 'package.json'), 'utf8')).version;
+  accountOrigin = cloudAccountOrigin(env.TAROBIRD_CLOUD_ORIGIN);
   if (!['simulator', 'testflight'].includes(values.mode)) throw new Error('mode must be simulator or testflight');
   const outputRoot = noIndexDirectory(values.output ?? path.join(client, 'ios/build.noindex'));
   if (values.mode === 'testflight' && !values['build-number'] && !values.doctor) throw new Error('TestFlight requires an explicit --build-number (increase for every upload).');
@@ -88,7 +97,7 @@ try {
     console.log(`Build output: ${output}`);
     run('npm', ['run', 'build']);
     run(process.execPath, ['node_modules/@capacitor/cli/bin/capacitor', 'sync', 'ios']);
-    run(xcode, plan.buildArgs);
+    run(xcode, [...plan.buildArgs, `TAROBIRD_CLOUD_ORIGIN=${accountOrigin ?? ''}`]);
     const app = plan.mode === 'simulator'
       ? path.join(plan.derivedData, 'Build/Products/Release-iphonesimulator/App.app')
       : path.join(plan.archive, 'Products/Applications/App.app');
@@ -111,6 +120,9 @@ try {
       const finalShare = await checkBundle(finalApp, plan);
       for (const bundle of [finalApp, finalShare]) run('codesign', ['--verify', '--deep', '--strict', bundle]);
       validateIOSEntitlements(await rights(finalApp, output, 'app'), await rights(finalShare, output, 'share'), plan.teamId);
+      const finalWatch = path.join(finalApp, 'Watch/TaroBirdWatch.app'), finalWidgets = path.join(finalWatch, 'PlugIns/TaroBirdWatchWidgets.appex');
+      for (const bundle of [finalWatch, finalWidgets]) run('codesign', ['--verify', '--deep', '--strict', bundle]);
+      validateWatchEntitlements(await rights(finalWatch, output, 'watch'), await rights(finalWidgets, output, 'watch-widgets'), plan.teamId);
       const digest = createHash('sha256');
       for await (const chunk of createReadStream(ipa)) digest.update(chunk);
       receipt.ipa = path.relative(output, ipa);
