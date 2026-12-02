@@ -1071,7 +1071,12 @@ export class CodexAppServerAdapter implements CodexAdapter {
   async sendUserMessage(sessionId: string, input: CodexUserMessageInput): Promise<CodexAdapterResponse> {
     const runtimeOptions = await this.loadRuntimeOptions();
     const turnSettings = codexTurnSettings(runtimeOptions, input.engineOverride);
-    await this.ensureInitialized(runtimeOptions);
+    try {
+      await this.ensureInitialized(runtimeOptions, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
+    } catch (error) {
+      input.onPreInputStartupFailure?.(error);
+      throw error;
+    }
 
     const personaInstructions = this.instructionsPath ? await this.loadInstructions() : null;
     const instructions = combineInstructions(
@@ -1127,6 +1132,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         const prompt = input.appPlatformTools
           ? this.buildPrompt({ ...input, turnInstructions: undefined }, null)
           : this.buildPrompt(input, instructions);
+        input.onEngineInputCommitted?.();
         const turn = await this.startTurn(
           threadId,
           prompt,
@@ -1830,7 +1836,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
     return parts.join("\n");
   }
 
-  private async ensureInitialized(runtimeOptions: Awaited<ReturnType<CodexAppServerAdapter["loadRuntimeOptions"]>>): Promise<void> {
+  private async ensureInitialized(
+    runtimeOptions: Awaited<ReturnType<CodexAppServerAdapter["loadRuntimeOptions"]>>,
+    hooks?: { assertBeforeChildSpawn?: () => void },
+  ): Promise<void> {
     let deferredConfigChange = false;
     if (this.initializeKey !== null && this.initializeKey !== runtimeOptions.initializeKey) {
       if (!this.isIdle() && this.initializePromise) {
@@ -1872,6 +1881,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
 
     if (!this.initializePromise) {
+      hooks?.assertBeforeChildSpawn?.();
       this.currentApprovalMode = runtimeOptions.approvalMode;
       this.currentModelSettings = { model: runtimeOptions.model, effort: runtimeOptions.effort };
       this.initializeKey = runtimeOptions.initializeKey;

@@ -165,6 +165,12 @@ export interface BridgeAuthorizedMessageInput {
   onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
   /** Runs synchronously immediately before the initial engine adapter call starts. */
   assertBeforeEngineStart?: () => void;
+  /** Runs synchronously right before an adapter spawns a fresh native CLI child process. */
+  assertBeforeChildSpawn?: () => void;
+  /** Called if launching/initializing the native CLI fails provably before any user input is submitted. */
+  onPreInputStartupFailure?: (error: unknown) => void;
+  /** Called once user input is being committed to an initialized native engine process. */
+  onEngineInputCommitted?: () => void;
 }
 
 export interface BridgeGroupJoinInput {
@@ -723,7 +729,10 @@ export class Bridge {
             ...(input.appPlatformTools ? { appPlatformTools: botGuidance ? withBotFileGuidance(input.appPlatformTools, botGuidance) : input.appPlatformTools } : {}),
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
-            onEngineEvent: event => handleEngineEvent(event, anchorAttempt),
+            onEngineEvent: event => {
+              if (event.type !== "engine_retry") input.onEngineInputCommitted?.();
+              return handleEngineEvent(event, anchorAttempt);
+            },
             onNativeGoal: input.onNativeGoal,
             requestOutputDir: input.requestOutputDir,
             workspaceOverride: input.workspaceOverride,
@@ -731,11 +740,15 @@ export class Bridge {
             abortSignal: signal,
             disableRuntimeTimeout: disableRuntimeTimeout || undefined,
             ...(continuation ? { engineRecoveryContinuation: true } : {}),
+            ...(!receipt && !continuation && input.assertBeforeChildSpawn ? { assertBeforeChildSpawn: input.assertBeforeChildSpawn } : {}),
+            ...(!receipt && !continuation && input.onPreInputStartupFailure ? { onPreInputStartupFailure: input.onPreInputStartupFailure } : {}),
+            ...(input.onEngineInputCommitted ? { onEngineInputCommitted: input.onEngineInputCommitted } : {}),
             ...(input.engineOverride ? { engineOverride: input.engineOverride } : {}),
           }).finally(async () => {
             if (anchorAttempt === historyAttempt) historyObserverOpen = false;
             await Promise.all(historyPublications.values());
           });
+          input.onEngineInputCommitted?.();
 
           if (
             !input.sessionIdOverride &&

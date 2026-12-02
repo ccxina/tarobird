@@ -1558,7 +1558,13 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         this.advanceTaskNotificationQueue(existingWorker);
       }
     }
-    let worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools);
+    let worker: ClaudeWorker;
+    try {
+      worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
+    } catch (error) {
+      input.onPreInputStartupFailure?.(error);
+      throw error;
+    }
     // Tool configuration can be deferred while background work owns a worker.
     // Use only the contract actually installed on this worker. Claude may keep
     // a system-prompt snapshot on resume, so refresh the short App contract in
@@ -1574,6 +1580,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const goalEvidence: ClaudeGoalTurnEvidence[] = [];
     const sendOwnTurn = (target: ClaudeWorker, turn: CodexUserMessageInput): Promise<CodexAdapterResponse> => {
       goalEvidence.push(goalTurnEvidence(false, goalCommand?.kind, input.onNativeGoal));
+      input.onEngineInputCommitted?.();
       return this.sendTurn(target, this.buildTurnContent(turn, goalCommand), turn, { goalEvidence: goalEvidence.at(-1) });
     };
 
@@ -1898,7 +1905,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     return { ...base, ...rejection, state: "unverified", ...named, ...(turn.lastReason ? { lastReason: turn.lastReason } : {}), ...(turn.capped ? { capped: true } : {}), verifiedBy };
   }
 
-  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean }, appTools?: AppPlatformTools): Promise<ClaudeWorker> {
+  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean }, appTools?: AppPlatformTools, hooks?: { assertBeforeChildSpawn?: () => void }): Promise<ClaudeWorker> {
     if (this.destroyPromise) {
       throw new Error("Adapter destroyed");
     }
@@ -2029,6 +2036,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const quotaCredentialAtSpawn = this.quotaCache.capture("spawn").credentialRevision;
     let child: ClaudeChildProcess;
     try {
+      hooks?.assertBeforeChildSpawn?.();
       child = this.spawnClaude(invocation.command, invocation.args, {
         stdio: ["pipe", "pipe", "pipe"],
         shell: invocation.shell,

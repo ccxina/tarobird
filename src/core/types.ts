@@ -48,7 +48,10 @@ export type CardUpdateOptions = { runPlanRefresh?: true };
  * defers an unstarted input so its receipt rolls back cleanly and the
  * replacement worker can replay it once. */
 export class ReceiptDeferredError extends Error {
-  constructor(message = "receipt_deferred") { super(message); }
+  constructor(message = "receipt_deferred") {
+    super(message);
+    this.name = "ReceiptDeferredError";
+  }
 }
 
 export interface CoreChannelLike {
@@ -191,8 +194,14 @@ export interface CoreBridgeLike {
     onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
     /** Runs synchronously right before the initial engine adapter turn starts. */
     assertBeforeEngineStart?: () => void;
-    /** Marks a post-attempt repair call within an already-started user turn. */
-    skipPreEngineDefer?: boolean;
+    /** Runs synchronously right before an adapter spawns a fresh native CLI child process. */
+    assertBeforeChildSpawn?: () => void;
+    /** Called if native CLI startup fails provably before any user input is submitted. */
+    onPreInputStartupFailure?: (error: unknown) => void;
+    /** Called once user input is being committed to an initialized native engine process. */
+    onEngineInputCommitted?: () => void;
+    /** Opt-in: only Hub user message turns with rollbackable receipts may defer pre-engine. */
+    allowPreEngineDefer?: boolean;
   }): Promise<{ text: string; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
   validateCodexThread?(
     threadId: string,

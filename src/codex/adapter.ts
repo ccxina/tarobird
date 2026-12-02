@@ -559,6 +559,12 @@ export interface CodexUserMessageInput {
   /** The host's automatic continuation after a confirmed transient failure
    * (`ENGINE_RECOVERY_CONTINUATION`), not a new user message. */
   engineRecoveryContinuation?: boolean;
+  /** Runs synchronously right before spawning a fresh native CLI child process (before any user input is submitted). */
+  assertBeforeChildSpawn?: () => void;
+  /** Called if launching/initializing the native CLI fails provably before any user input is submitted. */
+  onPreInputStartupFailure?: (error: unknown) => void;
+  /** Called once the adapter is committing user input to an initialized native engine process. */
+  onEngineInputCommitted?: () => void;
   /** Hub-owned model/effort for this session only (a dispatcher ticket), in
    * place of config.json. An effort the engine rejects fails the turn. */
   engineOverride?: EngineOverride;

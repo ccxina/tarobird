@@ -176,8 +176,7 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           sendWorkerCliSnapshot(cliSnapshot, cliLaunchEnv);
         }
         let cliAdmissionReadyConfirmed = !requireCliReady;
-        const ensureCliReadyAtAdmission = (): boolean => {
-          if (cliAdmissionReadyConfirmed) return true;
+        const checkCliReadyLive = (): boolean => {
           const latest = inspectEngineCli(config.engine, cliLaunchEnv);
           if (!latest.fingerprint) {
             if (!restartRequested) {
@@ -197,14 +196,16 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           }
           return true;
         };
-        const confirmCliReadyForEngineStart = (): boolean => {
+        const ensureCliReadyAtAdmission = (): boolean => {
+          if (cliAdmissionReadyConfirmed) return true;
+          return checkCliReadyLive();
+        };
+        const assertCliReadyForChildSpawn = (): boolean => {
           if (draining || restartRequested) return false;
-          if (!ensureCliReadyAtAdmission()) return false;
-          cliAdmissionReadyConfirmed = true;
-          return true;
+          return requireCliReady ? checkCliReadyLive() : true;
         };
         // Gateway warnings are static codes, never transport payloads or secrets.
-        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested || !ensureCliReadyAtAdmission(), confirmCliReadyForEngineStart, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
+        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested || !ensureCliReadyAtAdmission(), assertCliReadyForChildSpawn, confirmEngineInputCommitted: () => { cliAdmissionReadyConfirmed = true; }, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
         if (stopRequested || cliNotReadyNotice) break startup;
         const store = new CronStore(stateDir, { defaultTimezone: config.timezone });
         scheduler = new CronScheduler({ store, stateDir, instanceName: botId, executorManagesAdmission: true, executor: (job, signal, lifecycle) => channel!.runCron!(job, signal, lifecycle), onJobFailure: async (job, detail) => { await channel!.inConversation(job.larkChatId ?? "", () => sendCoreCronFailureNotification(channel!, job, detail)); } });

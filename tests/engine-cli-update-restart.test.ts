@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -9,10 +9,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { inspectEngineCli } from "../src/runtime/engine-cli-fingerprint.js";
 import { EngineCliWatcher } from "../src/runtime/engine-cli-watcher.js";
 import { withBridgeTurnLock } from "../src/runtime/turn-lock.js";
+import { Bridge } from "../src/runtime/bridge.js";
+import { SessionManager } from "../src/runtime/session-manager.js";
+import { SessionStore } from "../src/state/session-store.js";
+import { CronStore } from "../src/state/cron-store.js";
+import { CronScheduler } from "../src/runtime/cron-scheduler.js";
+import { CodexAppServerAdapter } from "../src/codex/app-server-adapter.js";
+import type { CodexAdapter } from "../src/codex/adapter.js";
+import { ReceiptDeferredError } from "../src/core/types.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { attachGateway } from "../src/gateway/service.js";
 import { GatewayChannel } from "../src/gateway/channel.js";
 import { GatewayReceipts } from "../src/gateway/receipts.js";
 import type { GatewayTransport } from "../src/gateway/transport.js";
 import { JsonStore } from "../src/state/json-store.js";
+import { hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
 import { BotManager } from "../src/hub/bot-manager.js";
 
@@ -2564,4 +2575,299 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
     const interruptedForM2 = timelineFinal.split("\n").filter(Boolean).some(line => line.includes(msg2.id) && line.includes('"outcome":"interrupted"'));
     expect(interruptedForM2).toBe(false);
   }, 60_000);
+
+  it("defers without consuming the queued turn when CodexAppServerAdapter rebuilds for changed effort while the CLI is absent (and on pre-input spawn ENOENT)", async () => {
+    const root = await makeTempDir("cli-update-adapter-rebuild-gap-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    const cliDir = path.join(root, "cli");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, botDir, cliDir, workspace].map(d => mkdir(d, { recursive: true })));
+
+    const logFile = path.join(root, "codex.jsonl");
+    const codexBin = path.join(cliDir, "codex");
+    await writeSyntheticCodexCli(codexBin, { gen: "adapter-v1", logFile });
+    const configPath = path.join(botDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "codex", workspacePath: workspace, locale: "en", effort: "low" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_adapter_gap";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Adapter Gap", hashSecret(secret)]);
+    const conv = await hub.store.createConversation("owner", [botId], "Adapter Gap Conv", "conv-adapter-gap");
+
+    const adapter1 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await adapter1.destroy?.(); });
+    const sessionManager1 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter1);
+    const allowAllAccess = {
+      load: async () => ({ multiChat: true, policy: "allowlist" as const, allowlist: [] as number[], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    };
+    const bridge1 = new Bridge(allowAllAccess, sessionManager1, adapter1);
+    vi.spyOn(bridge1, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const runtime1 = createCoreServiceRuntime();
+    let cliNotReadyCount = 0;
+    let committed = false;
+    const checkCliLive = () => {
+      const snap = inspectEngineCli("codex", { PATH: process.env.PATH, CODEX_EXECUTABLE: codexBin });
+      if (!snap.fingerprint) { cliNotReadyCount++; return false; }
+      return true;
+    };
+    const channel1 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge1,
+      runtime: runtime1,
+      engine: "codex",
+      isQueueAdmissionPaused: () => (!committed && !checkCliLive()) || cliNotReadyCount > 0,
+      assertCliReadyForChildSpawn: () => cliNotReadyCount === 0 && checkCliLive(),
+      confirmEngineInputCommitted: () => { committed = true; },
+    });
+    cleanups.push(() => channel1.disconnect());
+
+    // Turn 1 runs cleanly on adapter-v1 (child initialized and committed === true).
+    await until(async () => (await hub.store.bots("owner")).some(b => b.id === botId && b.online === 1), 10_000, "adapter_bot_online");
+    await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "ad-1", text: "ADAPTER_WARMUP_1", attachments: [] });
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await until(
+      async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("ADAPTER_WARMUP_1")),
+      15_000,
+      "adapter_t1_done",
+      async () => JSON.stringify({
+        committed,
+        cliNotReadyCount,
+        events: await readEventLog(logFile),
+        messages: await hub.store.db.all("SELECT id, author_type, status, blocks_json FROM messages WHERE conversation_id=?", [conv.id]),
+        deliveries: await hub.store.db.all("SELECT message_id, status, dispatched FROM deliveries WHERE bot_id=?", [botId]),
+      }, null, 2),
+    );
+    expect(committed).toBe(true);
+
+    // Pause CodexAppServerAdapter.loadRuntimeOptions on Turn 2, change effort to force child rebuild, and unlink CLI!
+    let loadPaused!: () => void;
+    const loadPausedPromise = new Promise<void>(resolve => { loadPaused = resolve; });
+    let releaseLoad!: () => void;
+    const releaseLoadPromise = new Promise<void>(resolve => { releaseLoad = resolve; });
+    const origLoadRuntimeOptions = (adapter1 as unknown as { loadRuntimeOptions: () => Promise<unknown> }).loadRuntimeOptions.bind(adapter1);
+    let interceptOnce = true;
+    const loadSpy = vi.spyOn(adapter1 as unknown as { loadRuntimeOptions: () => Promise<unknown> }, "loadRuntimeOptions").mockImplementation(async () => {
+      if (interceptOnce) {
+        interceptOnce = false;
+        loadPaused();
+        await releaseLoadPromise;
+      }
+      return await origLoadRuntimeOptions();
+    });
+    cleanups.push(async () => { releaseLoad(); loadSpy.mockRestore(); });
+
+    const msg2 = (await hub.store.sendMessage("owner", { conversationId: conv.id, clientMsgId: "ad-2", text: "SURVIVES_ADAPTER_REBUILD_GAP", attachments: [] })).message;
+    (hub as unknown as { scheduleDispatch: (id: string) => void }).scheduleDispatch(botId);
+    await loadPausedPromise;
+
+    // Save a new effort (forcing app-server rebuild!) and remove the CLI binary before releasing loadRuntimeOptions.
+    await writeFile(configPath, JSON.stringify({ engine: "codex", workspacePath: workspace, locale: "en", effort: "high" }), "utf8");
+    await unlink(codexBin);
+    releaseLoad();
+
+    await until(() => cliNotReadyCount >= 1 && !channel1.isBusy(), 15_000, "adapter_deferred_on_rebuild_gap");
+    await channel1.disconnect();
+    await adapter1.destroy?.();
+
+    // Verify zero error replies, zero engine executions of msg2, receipt rolled back to null, and delivery still pending!
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+    expect((await readEventLog(logFile)).some(e => String(e.prompt ?? "").includes("SURVIVES_ADAPTER_REBUILD_GAP"))).toBe(false);
+    expect(await hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", [botId, msg2.id])).toEqual({ status: "pending" });
+    const receiptPath = path.join(botDir, "gateway-receipts", `${createHash("sha256").update(`message:${msg2.id}`).digest("hex")}.json`);
+    const receiptAfterDefer = await new JsonStore<unknown>(receiptPath, (value) => value).read(null);
+    expect(receiptAfterDefer).toBeNull();
+
+    // Also verify pre-input ENOENT fallback directly when spawnCodex fails before initialize while CLI is absent.
+    const enoentAdapter = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await enoentAdapter.destroy?.(); });
+    let preInputFailureCaught = false;
+    await expect(enoentAdapter.sendUserMessage("thr_enoent", {
+      text: "ENOENT_PRE_INPUT",
+      files: [],
+      onPreInputStartupFailure: () => {
+        preInputFailureCaught = true;
+        throw new ReceiptDeferredError();
+      },
+    })).rejects.toBeInstanceOf(ReceiptDeferredError);
+    expect(preInputFailureCaught).toBe(true);
+
+    // Restore CLI as adapter-v2 and attach replacement gateway -> Turn 2 replays and executes strictly once on adapter-v2!
+    await writeSyntheticCodexCli(codexBin, { gen: "adapter-v2", logFile, atomicReplace: true });
+    const adapter2 = new CodexAppServerAdapter(codexBin, workspace, { ...process.env }, undefined, undefined, undefined, configPath);
+    cleanups.push(async () => { await adapter2.destroy?.(); });
+    const sessionManager2 = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter2);
+    const bridge2 = new Bridge(allowAllAccess, sessionManager2, adapter2);
+    vi.spyOn(bridge2, "checkAccess").mockResolvedValue({ kind: "allow" });
+    const channel2 = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge: bridge2,
+      runtime: createCoreServiceRuntime(),
+      engine: "codex",
+      assertCliReadyForChildSpawn: () => Boolean(inspectEngineCli("codex", { PATH: process.env.PATH, CODEX_EXECUTABLE: codexBin }).fingerprint),
+    });
+    cleanups.push(() => channel2.disconnect());
+
+    await until(async () => (await botRepliesInConversation(hub, conv.id)).some(t => t.includes("SURVIVES_ADAPTER_REBUILD_GAP")), 15_000, "adapter_t2_done_on_v2");
+    const replies = await botRepliesInConversation(hub, conv.id);
+    const m2Replies = replies.filter(t => t.includes("SURVIVES_ADAPTER_REBUILD_GAP"));
+    expect(m2Replies).toHaveLength(1);
+    expect(m2Replies[0]).toContain("CODEX_REPLY[adapter-v2|");
+    expect(await hub.store.db.all("SELECT id FROM messages WHERE conversation_id=? AND status='error'", [conv.id])).toHaveLength(0);
+  }, 45_000);
+
+  it("lets an already-claimed one-shot cron job complete normally when queue admission pauses for idle restart", async () => {
+    const root = await makeTempDir("cli-update-cron-claimed-");
+    const hubDir = path.join(root, "hub");
+    const botDir = path.join(root, "bot");
+    await Promise.all([hubDir, botDir].map(d => mkdir(d, { recursive: true })));
+    await writeFile(path.join(botDir, "config.json"), JSON.stringify({ engine: "codex", locale: "en", timezone: "UTC" }), "utf8");
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    cleanups.push(() => hub.close());
+    const botId = "bot_cron_claim";
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, "Cron Bot", hashSecret(secret)]);
+    const conv = await hub.store.createConversation("owner", [botId], "Cron Conv", "conv-cron-claim");
+
+    let engineCalls = 0;
+    const adapter: CodexAdapter = {
+      createSession: async (chatId) => ({ sessionId: `cron-sess-${chatId}` }),
+      sendUserMessage: async () => {
+        engineCalls++;
+        return { text: "CRON_CLAIMED_OK" };
+      },
+    };
+    const sessionManager = new SessionManager(new SessionStore(path.join(botDir, "session.json")), adapter);
+    let sessionPaused!: () => void;
+    const sessionPausedPromise = new Promise<void>(resolve => { sessionPaused = resolve; });
+    let releaseSession!: () => void;
+    const releaseSessionPromise = new Promise<void>(resolve => { releaseSession = resolve; });
+    const origGetOrCreate = sessionManager.getOrCreateSession.bind(sessionManager);
+    const sessionSpy = vi.spyOn(sessionManager, "getOrCreateSession").mockImplementation(async (scope) => {
+      sessionPaused();
+      await releaseSessionPromise;
+      return await origGetOrCreate(scope);
+    });
+    cleanups.push(async () => { releaseSession(); sessionSpy.mockRestore(); });
+
+    const bridge = new Bridge({
+      load: async () => ({ multiChat: true, policy: "allowlist", allowlist: [2], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    }, sessionManager, adapter);
+    const runtime = createCoreServiceRuntime();
+    let admissionPaused = false;
+    const channel = await attachGateway({
+      stateDir: botDir,
+      botId,
+      secret,
+      url: hub.instanceUrl.replace(/^http/, "ws") + "/instance",
+      bridge,
+      runtime,
+      engine: "codex",
+      isQueueAdmissionPaused: () => admissionPaused,
+      assertCliReadyForChildSpawn: () => !admissionPaused,
+    });
+    cleanups.push(() => channel.disconnect());
+
+    const cronStore = new CronStore(botDir, { defaultTimezone: "UTC" });
+    const scheduler = new CronScheduler({
+      store: cronStore,
+      stateDir: botDir,
+      instanceName: botId,
+      executorManagesAdmission: true,
+      executor: (job, signal, lifecycle) => channel.runCron!(job, signal, lifecycle),
+    });
+    await scheduler.start();
+    runtime.cronRuntime = { store: cronStore, scheduler };
+    cleanups.push(() => scheduler.stop());
+
+    const job = await cronStore.add({
+      channel: "lark",
+      chatId: 1,
+      userId: 2,
+      larkChatId: conv.id,
+      conversationKey: `lark:${conv.id}`,
+      cronExpr: "0 9 * * *",
+      targetAt: new Date(Date.now() + 86_400_000).toISOString(),
+      runOnce: true,
+      deliveryMode: "agent",
+      sessionMode: "reuse",
+      description: "One-shot claim",
+      prompt: "Run one-shot report",
+    });
+
+    const triggerPromise = scheduler.runJobNow(job.id);
+    await sessionPausedPromise;
+
+    // Confirm durable one-shot execution claim is already persisted as "started" on disk,
+    // then pause queue admission (simulating idle restart requested mid-cron).
+    const claimed = await cronStore.get(job.id);
+    expect(claimed?.runOnceExecution?.status).toBe("started");
+    admissionPaused = true;
+    channel.pauseQueueAdmission?.();
+    scheduler.pauseAdmission();
+    releaseSession();
+
+    await triggerPromise;
+    expect(engineCalls).toBe(1);
+    const settled = await cronStore.get(job.id);
+    expect(settled?.failureCount).toBe(0);
+    expect(settled?.lastError).toBeUndefined();
+    expect(settled?.lastRunAt).toBeTruthy();
+    expect(settled?.runOnceExecution).toBeUndefined();
+    const replies = await botRepliesInConversation(hub, conv.id);
+    expect(replies.some(t => t.includes("CRON_CLAIMED_OK"))).toBe(true);
+    expect(replies.some(t => t.includes("失败"))).toBe(false);
+  }, 30_000);
+
+  it("sets ReceiptDeferredError.name and records zero failure telemetry when Bridge defers before engine start", async () => {
+    const root = await makeTempDir("cli-update-bridge-telemetry-");
+    let sendCalls = 0;
+    const adapter: CodexAdapter = {
+      createSession: async (chatId) => ({ sessionId: `tel-sess-${chatId}` }),
+      sendUserMessage: async () => { sendCalls++; return { text: "unused" }; },
+    };
+    const metrics: Array<{ name: string; value: number }> = [];
+    const errors: unknown[] = [];
+    const sessionManager = new SessionManager(new SessionStore(path.join(root, "session.json")), adapter);
+    const bridge = new Bridge({
+      load: async () => ({ multiChat: true, policy: "allowlist", allowlist: [1], pendingPairs: [], pairedUsers: [] }),
+      issuePairingCode: async () => ({ code: "0" }),
+    }, sessionManager, adapter, {
+      telemetry: {
+        recordMetric: async (name, value) => { metrics.push({ name, value }); },
+        recordError: async (error) => { errors.push(error); },
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await bridge.handleAuthorizedMessage({
+        chatId: 1,
+        userId: 2,
+        chatType: "private",
+        text: "DEFERRED_TELEMETRY_CHECK",
+        files: [],
+        assertBeforeEngineStart: () => { throw new ReceiptDeferredError(); },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ReceiptDeferredError);
+    expect((caught as Error).name).toBe("ReceiptDeferredError");
+    expect(sendCalls).toBe(0);
+    expect(metrics.some(m => m.name === "command_fail")).toBe(false);
+    expect(errors).toHaveLength(0);
+  });
 });

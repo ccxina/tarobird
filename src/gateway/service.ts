@@ -61,7 +61,7 @@ import { boundedReportText, groupDiscussionInstructions, groupDiscussionReferenc
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
-export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; confirmCliReadyForEngineStart?: () => boolean }
+export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; assertCliReadyForChildSpawn?: () => boolean; confirmEngineInputCommitted?: () => void }
 /** A surface adapter, not another engine/runtime. All maps, the queue, session
  * store, usage ledger, cron runtime and native session lock stay shared. */
 const SWARM_PROBE_NEGATIVE_TTL_MS = 60_000;
@@ -283,21 +283,39 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
           onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
       try {
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
-        const assertBeforeEngineStart = input.skipPreEngineDefer
-          ? undefined
-          : () => {
-            if (options.confirmCliReadyForEngineStart && !options.confirmCliReadyForEngineStart()) {
-              throw new ReceiptDeferredError();
-            }
+        // Only primary Hub message turns with rollbackable receipts opt into
+        // pre-engine deferral; already-claimed cron jobs, card actions, and
+        // post-attempt repair turns never defer via ReceiptDeferredError.
+        const canDeferBeforeEngine = input.allowPreEngineDefer === true && Boolean(channel.currentMessageId());
+        const assertBeforeEngineStart = canDeferBeforeEngine
+          ? () => {
             if (channel.shouldDeferNewInput?.()) {
               throw new ReceiptDeferredError();
             }
-          };
+          }
+          : undefined;
+        const assertBeforeChildSpawn = canDeferBeforeEngine
+          ? () => {
+            if (channel.shouldDeferNewInput?.() || (options.assertCliReadyForChildSpawn && !options.assertCliReadyForChildSpawn())) {
+              throw new ReceiptDeferredError();
+            }
+          }
+          : undefined;
+        const onPreInputStartupFailure = canDeferBeforeEngine
+          ? () => {
+            if (channel.shouldDeferNewInput?.() || (options.assertCliReadyForChildSpawn && !options.assertCliReadyForChildSpawn())) {
+              throw new ReceiptDeferredError();
+            }
+          }
+          : undefined;
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
         let response = await target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
           ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
+          ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
+          ...(onPreInputStartupFailure ? { onPreInputStartupFailure } : {}),
+          ...(options.confirmEngineInputCommitted ? { onEngineInputCommitted: options.confirmEngineInputCommitted } : {}),
           onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
             ? async evidence => {
               const record = historyAnchorEvidenceSchema.parse({ ...evidence, conversationId });
@@ -345,7 +363,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       ? channel.currentGroupSession() : undefined;
     const targetId = groupSession?.sessionId ?? conversationId;
     const conversation = conversationSchema.parse(await channel.transport.request("conversation", { conversationId: targetId }));
-    if (channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+    if (channel.currentMessageId() && channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
     await prepareGatewaySessionBinding(options.stateDir, conversation);
     if (groupSession) return {
       boundConversationId: targetId,

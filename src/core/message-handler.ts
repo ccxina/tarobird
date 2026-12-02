@@ -2652,6 +2652,7 @@ async function runNormalizedCoreMessage(
           files,
           requestOutputDir,
           workspaceOverride,
+          allowPreEngineDefer: true,
           ...(normalized.engineOverride ? { engineOverride: normalized.engineOverride } : {}),
           // One native batch message can contain several distinct file versions.
           ...(channelProfile() === "gateway" ? { onAppDelivery: (receipt: AppDeliveryReceipt) => { appDeliveries.set(JSON.stringify([receipt.messageId, receipt.path, receipt.sha256]), receipt); } } : {}),
@@ -2808,7 +2809,7 @@ async function runNormalizedCoreMessage(
           runCard?.beginAnswerAttempt();
           const repaired = await runBridgeTurn({
             ...bridgeTurnInput,
-            skipPreEngineDefer: true,
+            allowPreEngineDefer: false,
             reviewAdmission: undefined, nativeInput: undefined,
             text: coreDeliveryFollowupRepairPrompt(),
             replyContext: undefined,
@@ -2870,7 +2871,7 @@ async function runNormalizedCoreMessage(
           runCard?.beginAnswerAttempt();
           const repaired = await runBridgeTurn({
             ...bridgeTurnInput,
-            skipPreEngineDefer: true,
+            allowPreEngineDefer: false,
             text: coreDeliveryPreflightRepairPrompt(initialDeliveryDirectivePreflight),
             reviewAdmission: undefined, nativeInput: undefined,
             replyContext: undefined,
