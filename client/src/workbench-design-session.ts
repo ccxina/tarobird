@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { DESIGN_DOCUMENT_BYTES, DESIGN_FILE_BYTES, designPath, designPublishSchema, designReadSchema } from "../../src/client-protocol/workbench-design.js";
 import { DESIGN_SHARE_LIMITS, designShareCommitEntrySchema } from "../../src/client-protocol/workbench-design-sharing.js";
-import { applyDesignFiles, decodeDesignFile, designListing, designTextFile, encodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
+import { applyDesignFiles, decodeDesignFile, designFilePage, designListing, designTextFile, encodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
 import { DesignCommentsError, agentViews, applyDesignComment, botDraft, commentsSnapshot, commentsViewer, designCommentsReadSchema, designCommentsReplySchema, designCommentsResolveSchema, designCommentsSchema, emptyDesignComments, locateComment,
   type DesignActor, type DesignBotDraft, type DesignCommentMutation, type DesignCommentsDoc, type DesignRole } from "./workbench-design-comments.js";
-import { DesignHistoryError, designAtVersion, designHistoryDiff, designHistoryDiffSchema, designHistoryListSchema, designHistoryRows, designHistorySchema, designRestoreSchema, planDesignHistory, planDesignRestore,
+import { DesignHistoryError, designAtVersion, designHistoryDiff, designHistoryDiffSchema, designHistoryListSchema, designHistoryRows, designHistorySchema, designRestoreSchema, pageDesignHistoryReceipt, planDesignHistory, planDesignRestore,
   type DesignHistoryAuthor, type DesignHistoryBudget, type DesignHistoryIndex, type DesignHistoryPlan } from "./workbench-design-history.js";
 import { DesignDbError, canonicalJson, designDbChanges, designDbList, designDbPath, designDbRead, planDesignDbWrite, type DesignDbViewer } from "./workbench-design-db.js";
 
@@ -390,10 +390,17 @@ export class DesignSession {
 
   // ---- history --------------------------------------------------------------
   private readObject = async (sha: string) => this.options.history?.object(sha);
-  async historyList(input: unknown = {}) {
-    if (this.options.forward) return await this.options.forward("history.list", input ?? {}) as { revision: number; result: ReturnType<typeof designHistoryRows> };
-    const payload = designHistoryListSchema.parse(input ?? {}); await this.flush();
-    return { revision: this.document.revision, result: designHistoryRows(await this.serial(() => this.historyIndex()), payload) };
+  async historyList(input: unknown = {}, forReceipt = false) {
+    const payload = designHistoryListSchema.parse(input ?? {});
+    if (this.options.forward) {
+      const value = await this.options.forward("history.list", payload) as { revision: number; result: ReturnType<typeof designHistoryRows> };
+      return forReceipt ? { ...value, result: pageDesignHistoryReceipt(value.result) } : value;
+    }
+    await this.flush();
+    try {
+      const result = designHistoryRows(await this.serial(() => this.historyIndex()), payload);
+      return { revision: this.document.revision, result: forReceipt ? pageDesignHistoryReceipt(result) : result };
+    } catch (error) { if (error instanceof DesignHistoryError) throw new Error(error.code); throw error; }
   }
   async historyDiff(input: unknown) {
     if (this.options.forward) return await this.options.forward("history.diff", input) as { revision: number; result: Awaited<ReturnType<typeof designHistoryDiff>> };
@@ -537,7 +544,7 @@ export class DesignSession {
 
   async read(payload: unknown) {
     await this.flush(); const input = designReadSchema.parse(payload), document = await this.refresh();
-    if (!input.path) return { revision: document.revision, result: designListing(document) };
+    if (!input.path) return { revision: document.revision, result: designFilePage(document, input) };
     const file = document.files[input.path]; if (!file) throw new Error("design_file_not_found");
     if (!/^(text\/|application\/json|image\/svg\+xml)/.test(file.contentType)) throw new Error("design_binary_file");
     const content = new TextDecoder("utf-8", { fatal: true }).decode(decodeDesignFile(file));

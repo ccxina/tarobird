@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { designPath } from "../../src/client-protocol/workbench-design.js";
-import { decodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
+import { designHistoryListSchema, designPath } from "../../src/client-protocol/workbench-design.js";
+import { DESIGN_READ_PAGE_BYTES, decodeDesignFile, designReadResultBytes, type DesignDocument, type DesignFile } from "./workbench-design.js";
 
 // Bounded version history for one Baoyu document. Semantics follow the
 // upstream baoyu-design local history (MIT, Jim Liu): a base plus per-version
@@ -36,7 +36,7 @@ export type DesignHistoryAuthor = { by: "human" | "agent" | "system"; user: { id
 export type DesignHistoryPlan = { expected: number; next: DesignHistoryIndex; put: Record<string, DesignFile>; drop: string[] };
 export class DesignHistoryError extends Error { constructor(readonly code: string, readonly status = 409) { super(code); } }
 export const designRestoreSchema = z.object({ version: z.number().int().positive().safe(), paths: z.array(designPath).min(1).max(512).optional() }).strict();
-export const designHistoryListSchema = z.object({ limit: z.number().int().min(1).max(50).optional(), before: z.number().int().positive().optional() }).strict();
+export { designHistoryListSchema };
 export const designHistoryDiffSchema = z.object({ version: z.number().int().positive().safe(), path: designPath }).strict();
 
 const manifest = (document: DesignDocument) => new Map(Object.entries(document.files).filter(([path]) => tracked(path)).map(([path, file]) => [path, file.sha256]));
@@ -149,19 +149,64 @@ export async function designAtVersion(index: DesignHistoryIndex | undefined, n: 
   return { ...current, files, receipts: [] };
 }
 export type DesignHistoryRowView = { n: number; first: string; at: string; by: DesignHistoryVersion["by"]; name: string; userId: string; revision: number; files: { path: string; op: "added" | "edited" | "deleted" }[];
-  requestId?: string; restoredFrom?: number; restoredPart?: boolean; gap?: boolean; objectsOmitted?: boolean; initial?: boolean; current?: boolean };
+  requestId?: string; restoredFrom?: number; restoredPart?: boolean; gap?: boolean; objectsOmitted?: boolean; initial?: boolean; current?: boolean;
+  nextFiles?: { version: number; afterPath: string; revision: number };
+};
+export type DesignHistoryRows = { rows: DesignHistoryRowView[]; more: boolean; nextBefore?: number };
 /** Newest first, with each version's files as added/edited/deleted. */
-export function designHistoryRows(index: DesignHistoryIndex | undefined, input: z.infer<typeof designHistoryListSchema> = {}): { rows: DesignHistoryRowView[]; more: boolean } {
-  if (!index) return { rows: [], more: false };
+export function designHistoryRows(index: DesignHistoryIndex | undefined, input: z.infer<typeof designHistoryListSchema> = {}): DesignHistoryRows {
+  if (!index) {
+    if (input.version !== undefined) throw new DesignHistoryError("design_history_version_not_found", 404);
+    return { rows: [], more: false };
+  }
   const state = new Map(Object.entries(index.base)), all = index.versions.map((version): DesignHistoryRowView => {
     const files = Object.entries(version.changes).map(([path, value]) => { const op = value === null ? "deleted" as const : state.has(path) ? "edited" as const : "added" as const; value === null ? state.delete(path) : state.set(path, value); return { path, op }; });
     return { n: version.n, first: version.first, at: version.at, by: version.by, name: version.user.name, userId: version.user.id, revision: version.revision, files,
       ...(version.requestId ? { requestId: version.requestId } : {}), ...(version.restoredFrom !== undefined ? { restoredFrom: version.restoredFrom } : {}),
       ...(version.restoredPart ? { restoredPart: true } : {}), ...(version.gap ? { gap: true } : {}), ...(version.objectsOmitted ? { objectsOmitted: true } : {}), ...(version.initial ? { initial: true } : {}) };
   }).reverse();
+  if (input.version !== undefined) {
+    const row = all.find(candidate => candidate.n === input.version);
+    if (!row) throw new DesignHistoryError("design_history_version_not_found", 404);
+    if (input.revision !== undefined && input.revision !== row.revision) throw new DesignHistoryError("design_revision_conflict");
+    const files = sortedHistoryFiles(row.files).filter(file => input.afterPath === undefined || file.path > input.afterPath);
+    return { rows: [{ ...row, files, ...(row.n === all[0]?.n ? { current: true } : {}) }], more: false };
+  }
   const newest = all[0]?.n, from = input.before === undefined ? all : all.filter(row => row.n < input.before!), limit = input.limit ?? 50;
   return { rows: from.slice(0, limit).map(row => row.n === newest ? { ...row, current: true } : row), more: from.length > limit };
 }
+function sortedHistoryFiles(files: DesignHistoryRowView["files"]) {
+  return [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+export function pageDesignHistoryReceipt(result: DesignHistoryRows): DesignHistoryRows {
+  const rows: DesignHistoryRows["rows"] = [];
+  let bytes = designReadResultBytes({ rows, more: true });
+  for (const row of result.rows) {
+    const length = designReadResultBytes(row) + 1;
+    if (bytes + length <= DESIGN_READ_PAGE_BYTES) {
+      rows.push(row);
+      bytes += length;
+      continue;
+    }
+    if (!rows.length) {
+      const files: DesignHistoryRowView["files"] = [];
+      bytes += designReadResultBytes({ ...row, files });
+      for (const file of sortedHistoryFiles(row.files)) {
+        const size = designReadResultBytes(file) + 1;
+        if (files.length && bytes + size > DESIGN_READ_PAGE_BYTES) break;
+        files.push(file);
+        bytes += size;
+      }
+      rows.push({ ...row, files, nextFiles: { version: row.n, afterPath: files.at(-1)!.path, revision: row.revision } });
+    }
+    break;
+  }
+  const more = result.more || rows.length < result.rows.length;
+  const last = rows.at(-1);
+  return { rows, more, ...(more && last ? { nextBefore: last.n } : {}) };
+}
+
 export async function designHistoryDiff(index: DesignHistoryIndex | undefined, input: z.infer<typeof designHistoryDiffSchema>, current: DesignDocument, read: ReadObject) {
   const version = index?.versions.find(item => item.n === input.version);
   if (!index || !version || !(input.path in version.changes)) throw new DesignHistoryError("design_history_version_not_found", 404);

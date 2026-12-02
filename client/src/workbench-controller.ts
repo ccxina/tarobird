@@ -850,7 +850,7 @@ export class WorkbenchController {
         if (session.document.format !== "slides") throw new Error("design_canvas_removed");
         if (request.operation === "design.read") { const value = await session.read(payload); check(); return workbenchReceiptSchema.parse({ ...base, status: "success", ...value }); }
         if (["design.comments.read","design.history.list","design.history.diff"].includes(request.operation)) {
-          const value = request.operation === "design.comments.read" ? await session.commentsRead(payload) : request.operation === "design.history.list" ? await session.historyList(payload) : await session.historyDiff(payload); check();
+          const value = request.operation === "design.comments.read" ? await session.commentsRead(payload) : request.operation === "design.history.list" ? await session.historyList(payload, true) : await session.historyDiff(payload); check();
           return workbenchReceiptSchema.parse({...base,status:"success",...value});
         }
         if (["design.comments.reply","design.comments.resolve"].includes(request.operation)) {
