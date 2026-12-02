@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { createCaptureCore, CAPTURE_CREDITS } from '../screen-capture-core.mjs';
 import { ScreenRtcSender } from '../screen-rtc-sender.mjs';
 import { SCREEN_RTC_HD_PROBE_MS } from '../../../src/client-protocol/screen-rtc-browser.ts';
@@ -207,7 +208,7 @@ test('host answers each getDisplayMedia with its own bound source: a second star
 
 test('capture session blocks network and serves only the two capture files with CSP', async () => {
   const fake = electronFake();
-  const host = new ScreenCaptureHost({ electron: fake.electron, root: new URL('.', import.meta.url).pathname, preload: '/p.cjs', onMessage() {}, onGone() {}, resolveSource: async () => ({}) });
+  const host = new ScreenCaptureHost({ electron: fake.electron, root: fileURLToPath(new URL('.', import.meta.url)), preload: '/p.cjs', onMessage() {}, onGone() {}, resolveSource: async () => ({}) });
   const run = host.start({ sessionId: 'a', display: { id: 'A', revision: 1 }, streamGeneration: 1, codecs: ['h264'], encode: { width: 2, height: 2 } });
   await new Promise(r => setTimeout(r, 20));
   const verdict = url => new Promise(resolve => fake.handlers.request({ url }, resolve));
@@ -219,7 +220,7 @@ test('capture session blocks network and serves only the two capture files with 
   assert.equal(fake.handlers.check(fake.windows[0].webContents, 'media', '', { requestingUrl: 'tarobot-screen://capture/capture.html', mediaTypes: ['audio'] }), false);
   assert.equal(fake.handlers.check(fake.windows[0].webContents, 'notifications', '', { requestingUrl: 'tarobot-screen://capture/capture.html' }), false);
   assert.equal(fake.handlers.check({}, 'media', '', { requestingUrl: 'tarobot-screen://capture/capture.html' }), false);
-  const serve = captureAsset(new URL('.', import.meta.url).pathname);
+  const serve = captureAsset(fileURLToPath(new URL('.', import.meta.url)));
   assert.equal((await serve({ url: 'tarobot-screen://capture/../package.json' })).status, 404);
   assert.equal((await serve({ url: 'tarobot-screen://capture/other.js' })).status, 404);
   assert.equal((await serve({ url: 'tarobot-screen://evil/capture.html' })).status, 404);
