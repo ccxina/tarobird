@@ -123,17 +123,31 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
     } catch (cause) {
       if (!mounted.current || activeHubKey.current !== targetHubKey) return;
       const message = cause instanceof Error ? cause.message : "";
+      const definitePreCommitCodes = new Set([
+        "network_identity_mismatch",
+        "network_noncanonical",
+        "device_action_invalid",
+        "device_action_expired",
+        "device_action_replayed",
+        "device_action_mismatch",
+        "invalid_json",
+        "invalid_request",
+      ]);
+      const definitePreCommitRejection = !submitted
+        || (cause instanceof HubHttpError && definitePreCommitCodes.has(cause.code));
       if (message.includes("managed_direct_route_unavailable")) {
         setSwitchError(t("本机连接地址已变化或尚未就绪，已刷新最新状态，请核对后再切换。"));
         setAttempt(value => value + 1);
       } else if (message.includes("network_routes_changed")) {
         setSwitchError(t("网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。"));
         setAttempt(value => value + 1);
-      } else if (!submitted || (cause instanceof HubHttpError && cause.status >= 400 && cause.status < 500 && cause.status !== 408 && cause.code !== "device_action_cancelled")) {
+      } else if (definitePreCommitRejection) {
         setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
       } else {
-        // The signed share-direct command was already sent and its acknowledgement
-        // was lost or indeterminate. Reconcile from the host before claiming any outcome.
+        // The signed share-direct command was already submitted and the outcome is
+        // indeterminate (e.g. lost ack, 502 with delayed forwarding, or post-commit
+        // 401/403 recheck). Reconcile before reporting, and never assert the old
+        // route stayed unchanged on an indeterminate read.
         const reconciled = await connection.refreshNetwork().catch(() => undefined);
         if (!mounted.current || activeHubKey.current !== targetHubKey) return;
         if (reconciled && reconciled.host.publicKey === targetHubKey) {
@@ -145,11 +159,11 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
           if (applied) {
             announceSwitched(reconciled.sync);
           } else {
-            setSwitchError(t("未能切换向网络共享的直连线路，请重试；原线路保持不变。"));
+            setSwitchError(t("未收到完整确认，当前读到的共享直连线路尚未切换（延迟送达的请求仍可能生效）。请稍后点击「刷新状态」再次核对，勿盲目重复提交。"));
           }
           setAttempt(value => value + 1);
         } else {
-          setSwitchError(t("连接中断，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。"));
+          setSwitchError(t("未收到完整确认，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。"));
         }
       }
     } finally {

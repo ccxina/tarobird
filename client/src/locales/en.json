@@ -7376,5 +7376,6 @@
   "本机连接地址已变化或尚未就绪，已刷新最新状态，请核对后再切换。": "This host’s address changed or is not ready yet. The latest status was refreshed; verify it before switching.",
   "网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。": "Network routes were updated on another device. The latest status was refreshed; verify it before switching.",
   "如需将全网共享的直连线路切换为此线路，请先更新本机主机，或在「同步主机地址」中核对后确认。": "To switch the direct route shared with the network to this route, update this host first or review and confirm it in Sync host addresses.",
-  "连接中断，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。": "Connection dropped before confirmation, so it is unclear whether the shared direct route switched. Click Refresh status to check the latest routes before retrying."
+  "未收到完整确认，当前读到的共享直连线路尚未切换（延迟送达的请求仍可能生效）。请稍后点击「刷新状态」再次核对，勿盲目重复提交。": "No final confirmation was received, and the shared direct route read right now has not switched yet (a delayed request may still take effect). Click Refresh status shortly to check again before retrying.",
+  "未收到完整确认，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。": "No final confirmation was received, so it is unclear whether the shared direct route switched. Click Refresh status to check the latest routes before retrying."
 }

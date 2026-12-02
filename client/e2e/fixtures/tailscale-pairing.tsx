@@ -5,6 +5,7 @@ import { decodeQrImage } from "../../src/qr-image.js";
 import type { HubConnection } from "../../src/connection.js";
 import type { Route } from "../../src/storage.js";
 import { LocalConnectionSettings } from "../../src/LocalConnectionSettings.js";
+import { HubHttpError } from "../../src/http-error.js";
 import { DesktopHostInvite } from "../../src/DesktopHostInvite.js";
 import { DeviceInviteCode } from "../../src/DeviceInviteCode.js";
 import { CreationDialog as FlowDialog } from "../../src/CreationDialog.js";
@@ -26,7 +27,7 @@ const invites = inviteApiFixture();
 const inviteConnection = { identity: { deviceId: "tailscale-fixture", hubPublicKey: key },
   state: { status: "online", user: { role: "owner" }, pairingInvitesAvailable: true, networkAvailable: false },
   subscribe: () => () => {}, http: invites.http } as unknown as HubConnection;
-const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, replacementPending: false, switchFailCode: "", dropAckAfterCommit: false, failRefreshAfterDrop: false, syncStatus: "current" as "standalone" | "current" | "waiting", selectionAvailable: true, sharedDirectAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
+const state = { calls: [] as string[], networkSettingsCalls: 0, networkSettingsFail: false, lanAddresses: ["192.168.10.20"], selectedLanUrl: "https://192.168.10.20:8788", candidates: undefined as undefined | Record<string, unknown>[], windowsFirewall: undefined as undefined | Record<string, unknown>, unavailableRouteCount: 0, networkStatus: "online" as "online" | "connecting", fail: false, unpublished: false, wrongHost: false, statusFail: false, statusWrongHost: false, legacy: false, reads: 0, lanSelectionRequired: false, replacementPending: false, switchFailCode: "", switchHttpError: undefined as undefined | { status: number; code: string; afterCommit?: boolean }, dropAckAfterCommit: false, failRefreshAfterDrop: false, syncStatus: "current" as "standalone" | "current" | "waiting", selectionAvailable: true, sharedDirectAvailable: true, local: { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } }, certificateAuthority: "", hold: undefined as undefined | (() => void) };
 mockIPC(async (command, args) => {
   if (command === "desktop_network_settings") {
     state.networkSettingsCalls++;
@@ -147,6 +148,12 @@ const settingsConnection = {
     networkCalls.push(command);
     if (holdRoutes) await new Promise<void>(resolve => { routeRelease = resolve; });
     if (state.switchFailCode) throw Error(state.switchFailCode);
+    if (state.switchHttpError && !state.switchHttpError.afterCommit) {
+      const err = state.switchHttpError;
+      state.switchHttpError = undefined;
+      if (state.failRefreshAfterDrop) { state.failRefreshAfterDrop = false; failNextRefresh = true; }
+      throw new HubHttpError(err.status, err.code);
+    }
     if (command.operation === "share-direct" && command.route) {
       const relays = shared.filter(r => r.name === "VPS" || r.name === "Cloudflare");
       shared.splice(0, shared.length, command.route, ...relays);
@@ -154,6 +161,12 @@ const settingsConnection = {
     } else if (command.routes) {
       shared.splice(0, shared.length, ...command.routes);
       if (command.routes.some(route => route.name === "Direct")) state.lanSelectionRequired = false;
+    }
+    if (state.switchHttpError?.afterCommit) {
+      const err = state.switchHttpError;
+      state.switchHttpError = undefined;
+      if (state.failRefreshAfterDrop) { state.failRefreshAfterDrop = false; failNextRefresh = true; }
+      throw new HubHttpError(err.status, err.code);
     }
     if (state.dropAckAfterCommit) {
       state.dropAckAfterCommit = false;

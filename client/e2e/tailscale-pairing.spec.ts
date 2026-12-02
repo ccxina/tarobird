@@ -771,10 +771,43 @@ test("Issue #369 R3: older Host without share-direct hides switch button with up
     f.state.failRefreshAfterDrop = true;
   });
   await page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("连接中断，暂无法确认共享直连线路是否已切换");
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，暂无法确认共享直连线路是否已切换");
   await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "刷新状态", exact: true })).toBeVisible();
-  await page.evaluate(() => { (window.tailscaleFixture.state as any).failRefreshAfterDrop = false; });
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true })).toHaveCount(0);
+
+  // 4. Post-commit 401 device_revoked (session invalidated between commit and reply) -> reconciles / stays uncertain, NEVER claims "原线路保持不变".
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.switchHttpError = { status: 401, code: "device_revoked", afterCommit: true };
+    f.state.failRefreshAfterDrop = true;
+  });
+  await page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，暂无法确认共享直连线路是否已切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true })).toHaveCount(0);
+
+  // 5. Proxy returns 502 early before delayed forwarded commit -> first reconciliation still sees old route;
+  //    MUST NOT assert "原线路保持不变", and a later refresh sees the delayed commit cleanly.
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.switchHttpError = { status: 502, code: "bad_gateway", afterCommit: false };
+  });
+  await page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，当前读到的共享直连线路尚未切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  // Delayed forwarded POST commits on Hub afterwards:
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+  }, certificateAuthority);
   await page.getByRole("button", { name: "刷新状态", exact: true }).click();
   await expect(page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true })).toHaveCount(0);
 });

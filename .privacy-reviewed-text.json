@@ -295,6 +295,18 @@
     },
     {
       "path": "client/e2e/fixtures/tailscale-pairing.tsx",
+      "sha256": "d568a2b8215e3289f48c45295021b75e8a73037488c688b7cae1c322ee79ffe2",
+      "reviewer": "neo",
+      "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
+      "findings": [
+        {
+          "kind": "non-example-public-ip",
+          "fingerprint": "d2a4c7100116c273732bd68f5fc6f61ba55591215158ab88b06927b0c899d454"
+        }
+      ]
+    },
+    {
+      "path": "client/e2e/fixtures/tailscale-pairing.tsx",
       "sha256": "f1bb3e148700e2c934fc4b260cf1728b3fb9b973a85ccca60726b5e659bde601",
       "reviewer": "neo",
       "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
@@ -492,6 +504,18 @@
     {
       "path": "client/e2e/tailscale-pairing.spec.ts",
       "sha256": "3f7b163fc265f77e06d59807c9bbb550a0b7583491c64ffbed906ae5a61f3977",
+      "reviewer": "neo",
+      "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
+      "findings": [
+        {
+          "kind": "non-example-public-ip",
+          "fingerprint": "d2a4c7100116c273732bd68f5fc6f61ba55591215158ab88b06927b0c899d454"
+        }
+      ]
+    },
+    {
+      "path": "client/e2e/tailscale-pairing.spec.ts",
+      "sha256": "45ffa0c9981bb21f5e848da8d03dfe6622ae73542200b7f26fbaab615f0ab0f0",
       "reviewer": "neo",
       "note": "Reviewed synthetic CGNAT addresses in isolated Tailscale route fixtures and negative cases; no owner deployment addresses or credentials.",
       "findings": [
