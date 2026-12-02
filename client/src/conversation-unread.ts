@@ -1,6 +1,7 @@
 import type { Conversation } from '../../src/client-protocol/index.js';
 import type { ConversationActivity, SidebarLayout } from './storage.js';
 import { agentSignal } from './agent-state.js';
+import { buildConversationRows, navigationItems, type InboxHost } from './conversation-inbox.js';
 import { overviewGroup } from './conversation-overview-groups.js';
 import { listedConversations } from './dispatcher.js';
 
@@ -15,12 +16,12 @@ export type UnreadHostMatch = {
   groupIds: Set<string>;
 };
 
-/** The desktop sidebar's filters beside 全部: unread messages, questions waiting for the owner, or working turns. */
+/** The desktop sidebar's filters beside 全部: unread messages, pending questions/approvals, or working turns. */
 export type InboxFilter = 'unread' | 'pending' | 'working';
 
-/** Questions (AskUserQuestion forms) waiting for the owner's answer in one conversation. Command approvals are not counted. */
-export function pendingQuestionsFor(activity: ConversationActivity | undefined): number {
-  return Object.values(activity?.attention ?? {}).filter(item => item.kind === 'question').length;
+/** Open questions and command approvals waiting for the owner in one conversation. */
+export function pendingAttentionFor(activity: ConversationActivity | undefined): number {
+  return Object.keys(activity?.attention ?? {}).length;
 }
 
 /** Whether a single conversation is classified as Working by Conversation Overview
@@ -30,7 +31,7 @@ export function isWorkingConversation(activity: ConversationActivity | undefined
 }
 
 function filterCount(filter: InboxFilter, activity: ConversationActivity | undefined): number {
-  if (filter === 'pending') return pendingQuestionsFor(activity);
+  if (filter === 'pending') return pendingAttentionFor(activity);
   if (filter === 'working') return isWorkingConversation(activity) ? 1 : 0;
   return Object.keys(activity?.unread ?? {}).length;
 }
@@ -54,12 +55,23 @@ export function conversationUnreadTotal(all: readonly Conversation[], activity: 
   return count;
 }
 
-/** The 待处理 badge: questions waiting for the owner across live conversations,
+/** The 待处理 badge: questions and approvals waiting for the owner across live conversations,
  * with the same live/archived and topic rules as `conversationUnreadTotal`. */
 export function conversationPendingQuestionTotal(all: readonly Conversation[], activity: Readonly<Record<string, ConversationActivity>>): number {
   let count = 0;
-  for (const chat of liveUnreadConversations(all, activity)) count += pendingQuestionsFor(activity[chat.id]);
+  for (const chat of liveUnreadConversations(all, activity)) count += pendingAttentionFor(activity[chat.id]);
   return count;
+}
+
+/** The 工作中 badge for one Host: counts the exact visible sidebar Working entries,
+ * preserving globally pinned topics as distinct rows while applying the same
+ * per-conversation working classification and disconnected-Bot visibility as Conversation Overview. */
+export function sidebarWorkingTotal(host: InboxHost, showDisconnectedBots: boolean): number {
+  const match = filterUnreadHostItems(host.conversations, host.activity, host.globalPins, undefined, 'working');
+  const listed = navigationItems({ ...host, conversations: match.conversations }, showDisconnectedBots);
+  return buildConversationRows([{ ...host, conversations: listed.conversations }]).filter(
+    row => match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id),
+  ).length;
 }
 
 /** Determine which conversations, Bots, and groups remain visible under the

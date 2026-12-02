@@ -18,8 +18,7 @@ import type { WorkbenchContext, WorkbenchSource } from "../../src/client-protoco
 import type { BoardAnnotation } from "./workbench-board.js";
 import { ConnectionNotice } from "./ConnectionNotice.js";
 import { routeDiagnosisMessage } from "./route-diagnostics.js";
-import { conversationPendingQuestionTotal, conversationUnreadTotal, isUnreadSelectionTarget, type InboxFilter } from './conversation-unread.js';
-import { overviewGroups } from './conversation-overview-groups.js';
+import { conversationPendingQuestionTotal, conversationUnreadTotal, isUnreadSelectionTarget, sidebarWorkingTotal, type InboxFilter } from './conversation-unread.js';
 import { WidgetComposeProvider, widgetComposeText, appendWidgetDraft } from "./widget-compose.js";
 import { useWidgetStateSelection } from "./use-widget-state-selection.js";
 import { useClaudeSendChoice } from "./use-claude-send-choice.js";
@@ -1017,10 +1016,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => { if (shell || pane) return; document.title = localUnreadCount ? `(${localUnreadCount}) TaroBird` : "TaroBird"; void updateBadge(localUnreadCount).catch(() => undefined); }, [localUnreadCount, shell, pane]);
   const localPendingCount = useMemo(() => shell || pane ? 0 : conversationPendingQuestionTotal(conversations, activity), [activity, conversations, shell, pane, showTickets]);
   const localWorkingCount = useMemo(
-    () => shell || pane ? 0 : overviewGroups(
+    () => shell || pane ? 0 : sidebarWorkingTotal(
       { id: "local", name: hostName, connection, conversations, activity, pins, globalPins, bots: navigationBots },
       preferences.showDisconnectedBots,
-    ).working.length,
+    ),
     [shell, pane, hostName, connection, conversations, activity, pins, globalPins, navigationBots, preferences.showDisconnectedBots, showTickets, state.status, state.navigationGraceUntil],
   );
   const changeLocalInboxFilter = (next: InboxFilter | undefined) => {

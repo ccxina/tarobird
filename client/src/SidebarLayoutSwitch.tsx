@@ -26,13 +26,13 @@ export const CurrentHostFilterContext = createContext<{ on: boolean; hostName: s
 /** Empty-list message shared across combined, per-host, and standalone sidebars. */
 export function emptyInboxFilterMessage(filter: InboxFilter): string {
   return filter === "pending"
-    ? t("没有等你回答的问题")
+    ? t("暂无待处理请求")
     : filter === "working"
       ? t("没有工作中的对话")
       : t("没有未读会话");
 }
 
-/** 全部 / 未读 / 待处理 / 工作中. 待处理 lists conversations where a Bot waits for the owner to answer a question;
+/** 全部 / 未读 / 待处理 / 工作中. 待处理 lists conversations where a Bot waits for the owner's answer or approval;
  * 工作中 matches Conversation Overview's working classification (active turns, including those waiting for an answer or approval).
  * With several Hosts, 本主机 is an additional choice: every chat of the current Host. */
 export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, workingCount = 0, change }: { filter?: InboxFilter; unreadCount: number; pendingCount: number; workingCount?: number; change: (filter: InboxFilter | undefined) => void }) {
@@ -48,11 +48,11 @@ export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, working
         <span className="screen-reader-only">{t("{0} 条未读", unreadCount)}</span>
       </>}
     </button>
-    <button type="button" className="sidebar-filter-chip" aria-pressed={filter === "pending"} title={t("等你回答问题的对话")} onClick={() => change("pending")}>
+    <button type="button" className="sidebar-filter-chip" aria-pressed={filter === "pending"} title={t("等你回答或审批的对话")} onClick={() => change("pending")}>
       <span>{t("待处理")}</span>
       {pendingCount > 0 && <>
         <span className="sidebar-pending-total" aria-hidden="true">{pendingCount}</span>
-        <span className="screen-reader-only">{t("{0} 个问题等你回答", pendingCount)}</span>
+        <span className="screen-reader-only">{t("{0} 项待处理", pendingCount)}</span>
       </>}
     </button>
     <button type="button" className="sidebar-filter-chip" aria-pressed={filter === "working"} title={t("正在运行或等待回答、审批的对话")} onClick={() => change("working")}>

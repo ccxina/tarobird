@@ -3,7 +3,7 @@ import { WorkbenchLibraryContext, type WorkbenchFileRequest, type WorkbenchFileT
 import { workbenchScope } from "./workbench-model.js";
 import { GlobalPinSection } from "./GlobalPinSection.js";
 import { buildConversationRows, navigationItems } from "./conversation-inbox.js";
-import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, isUnreadSelectionTarget, type InboxFilter } from './conversation-unread.js';
+import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, isUnreadSelectionTarget, sidebarWorkingTotal, type InboxFilter } from './conversation-unread.js';
 import { flushWidgetStateWithin } from "./widget-state-lifecycle.js";
 import { ConversationBulkProvider, ConversationBulkToolbar } from './ConversationBulkSelection.js';
 import { localControllerMessage, localHostStartFailureMessage } from "./local-controller-message.js";
@@ -18,7 +18,6 @@ import { adhdBoardSupported, adhdSupported, type AdhdPaneRef } from "./adhd-boar
 import { timeoutSignal } from "./abort-signals.js";
 import { CurrentHostFilterContext, DisconnectedBotsSwitch, HostGroupingSwitch, SidebarLayoutSwitch, SidebarOverviewContext, emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { OverviewBoard, OverviewSidebar, OverviewSummary, type OverviewHost } from "./ConversationOverview.js";
-import { overviewGroups } from "./conversation-overview-groups.js";
 import { Sidebar } from "./Sidebar.js";
 import { BrandName } from "./BrandScenes.js";
 import { defaultNetworkName } from "./network-name.js";
@@ -593,10 +592,10 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   const workingCount = state.hosts.filter(entry => !networkHostBlocked(entry, localHostKey)).reduce((sum, entry) => {
       const value = directories[entry.host.id];
       if (!entry.connection || value?.registration !== entry.host.registrationId) return sum;
-      return sum + overviewGroups(
+      return sum + sidebarWorkingTotal(
         { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...value },
         preferences.showDisconnectedBots,
-      ).working.length;
+      );
     }, 0);
   const activeConversationId = activeId ? selected[activeId] ?? "" : "";
   const pendingSelectId = activeId && commands[activeId]?.kind === "select" ? commands[activeId]?.conversationId : undefined;

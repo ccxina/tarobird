@@ -369,7 +369,7 @@ test("本主机 is a fourth filter choice: every chat of the current Host, follo
   }
 });
 
-test("desktop 待处理 filter lists chats where a Bot waits for an answer to a question, not command approvals", async ({ page }) => {
+test("desktop 待处理 filter lists chats where a Bot waits for an answer or command approval", async ({ page }) => {
   test.setTimeout(90_000);
   const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-pending-filter-"));
   const hub = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
@@ -387,17 +387,19 @@ test("desktop 待处理 filter lists chats where a Bot waits for an answer to a 
     const allChip = filterGroup.getByRole("button", { name: "全部", exact: true });
     const unreadChip = filterGroup.getByRole("button", { name: /^未读/ });
     const pendingChip = filterGroup.getByRole("button", { name: /^待处理/ });
-    // Nothing to answer yet: no count, and the filter has its own empty state.
+    const workingChip = filterGroup.getByRole("button", { name: /^工作中/ });
+    // Nothing waiting yet: no count, and the filter has its own empty state.
     await expect(pendingChip.locator(".sidebar-pending-total")).toHaveCount(0);
     await pendingChip.click();
-    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("没有等你回答的问题");
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("暂无待处理请求");
     await allChip.click();
 
     await hub.store.publishBotMessage("alpha", { conversationId: asking.id, blocks: [{ type: "card", title: "需要选择", elements: [{ type: "button", text: "提交", actionId: "askq_submit", value: { cctb_lark: "ask_user_question", action: "form_submit", requestId: "question" } }] }] });
-    await hub.store.publishBotMessage("beta", { conversationId: approving.id, blocks: [{ type: "card", title: "需要批准", elements: [{ type: "button", text: "允许此次", actionId: "approve", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }] }] });
+    const approvalMsg = await hub.store.publishBotMessage("beta", { conversationId: approving.id, blocks: [{ type: "card", title: "需要批准", elements: [{ type: "button", text: "允许此次", actionId: "approve", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }] }] });
 
-    // One question waits; the approval is not counted.
-    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("1", { timeout: 20_000 });
+    // Both the question and command approval count in 待处理 and remain visible in 工作中 too.
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("2", { timeout: 20_000 });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("2");
     await expect(pendingChip).toHaveAttribute("aria-pressed", "false");
 
     await pendingChip.click();
@@ -405,16 +407,23 @@ test("desktop 待处理 filter lists chats where a Bot waits for an answer to a 
     await expect(allChip).toHaveAttribute("aria-pressed", "false");
     await expect(unreadChip).toHaveAttribute("aria-pressed", "false");
     await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toBeVisible();
-    await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toHaveCount(0);
+    await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toBeVisible();
     await expect(sidebar(page).locator(`[data-conversation-id="${quiet.id}"]`)).toHaveCount(0);
 
     // The By chat layout filters the same way.
     await sidebar(page).getByRole("button", { name: "按对话", exact: true }).click();
     await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toBeVisible();
-    await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toHaveCount(0);
+    await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toBeVisible();
     await sidebar(page).getByRole("button", { name: "按 Bot", exact: true }).click();
 
-    // 未读 still lists unread chats, including the approval; 全部 shows everything again.
+    // Resolving the approval removes it from 待处理 and 工作中 while keeping the unanswered question.
+    await hub.store.publishBotMessage("beta", { id: approvalMsg.id, conversationId: approving.id, blocks: [{ type: "card", title: "已批准", elements: [{ type: "markdown", text: "已处理" }] }] });
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("1", { timeout: 20_000 });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1");
+    await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toBeVisible();
+    await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toHaveCount(0);
+
+    // 未读 still lists unread chats, including the resolved approval chat; 全部 shows everything again.
     await unreadChip.click();
     await expect(unreadChip).toHaveAttribute("aria-pressed", "true");
     await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toBeVisible();
@@ -441,6 +450,9 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     const alphaIdle = await a.store.createConversation("owner", ["alpha"], "Alpha Idle", "w_alpha_idle");
     const betaApprove = await a.store.createConversation("owner", ["beta"], "Beta Approval", "w_beta_approve");
     const offlineChat = await a.store.createConversation("owner", ["offline_bot"], "Offline Stale", "w_offline");
+    const workGroup = await a.store.createConversation("owner", ["alpha"], "Work Group", "w_group", { type: "group" });
+    const topicOne = await a.store.createConversation("owner", ["alpha"], "Topic One", "w_topic_1", { type: "group", parentId: workGroup.id });
+    const topicTwo = await a.store.createConversation("owner", ["alpha"], "Topic Two", "w_topic_2", { type: "group", parentId: workGroup.id });
     const gammaRemote = await b.store.createConversation("owner", ["gamma"], "Gamma Remote", "w_gamma_remote");
     const gammaIdle = await b.store.createConversation("owner", ["gamma"], "Gamma Idle", "w_gamma_idle");
 
@@ -465,6 +477,13 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     // Open Alpha Active while idle so we prove a currently-open chat enters and exits 工作中 live without refreshing.
     await row(alphaActive.id).click();
     await expect(workspace(page).getByRole("heading", { name: "Alpha Active", exact: true })).toBeVisible();
+
+    // Globally pin both topics of Work Group while in 全部 so we can verify dual pinned working topics match the badge count.
+    for (const topicId of [topicOne.id, topicTwo.id]) {
+      await row(topicId).click({ button: "right" });
+      await page.getByRole("menu", { name: "对话操作", exact: true }).getByRole("menuitem", { name: "全局置顶", exact: true }).click();
+    }
+    await expect(sidebar(page).locator(".global-pin-section .conversation-row")).toHaveCount(2);
 
     // 1. Zero-working state matches Conversation Overview (offline bot excluded by default).
     await expect(workingChip.locator(".sidebar-working-total")).toHaveCount(0);
@@ -598,11 +617,24 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await row(alphaActive.id).click();
     await expect(workspace(page).getByRole("heading", { name: "Alpha Active", exact: true })).toBeVisible();
 
-    // 6. Complete all turns -> all 3 exit 工作中 automatically (including the currently open Alpha Active!), returning to zero-working state.
+    // 6. Dual globally pinned working topics of the same group render 2 top-level pinned rows and add 2 to the 工作中 badge.
+    const topicRunOne = await a.store.publishBotMessage("alpha", { conversationId: topicOne.id, blocks: [{ type: "text", text: "Topic 1 running…" }], status: "streaming" });
+    const topicRunTwo = await a.store.publishBotMessage("alpha", { conversationId: topicTwo.id, blocks: [{ type: "text", text: "Topic 2 running…" }], status: "streaming" });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("5", { timeout: 20_000 });
+    await expect(sidebar(page).locator(".global-pin-section .conversation-row")).toHaveCount(2);
+    await expect(row(topicOne.id)).toBeVisible();
+    await expect(row(topicTwo.id)).toBeVisible();
+    await views.getByRole("button", { name: "按对话", exact: true }).click();
+    await expect(sidebar(page).locator(".conversation-row")).toHaveCount(5);
+    await views.getByRole("button", { name: "按 Bot", exact: true }).click();
+
+    // 7. Complete all turns -> all 5 exit 工作中 automatically (including the currently open Alpha Active!), returning to zero-working state.
     await a.store.publishBotMessage("alpha", { id: alphaRun.id, conversationId: alphaActive.id, blocks: [{ type: "text", text: "All done." }] });
-    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("2", { timeout: 20_000 });
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("4", { timeout: 20_000 });
     await expect(row(alphaActive.id)).toHaveCount(0);
 
+    await a.store.publishBotMessage("alpha", { id: topicRunOne.id, conversationId: topicOne.id, blocks: [{ type: "text", text: "Topic 1 done." }] });
+    await a.store.publishBotMessage("alpha", { id: topicRunTwo.id, conversationId: topicTwo.id, blocks: [{ type: "text", text: "Topic 2 done." }] });
     await a.store.publishBotMessage("beta", { id: approvalMsg.id, conversationId: betaApprove.id, blocks: [{ type: "card", title: "已批准", elements: [{ type: "markdown", text: "已完成" }] }] });
     await b.store.publishBotMessage("gamma", { id: gammaRun.id, conversationId: gammaRemote.id, blocks: [{ type: "text", text: "Remote complete." }] });
     await expect(workingChip.locator(".sidebar-working-total")).toHaveCount(0, { timeout: 20_000 });
