@@ -1,13 +1,14 @@
 import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ManagedManifestCache, runManagedControl } from "../src/relay/managed-control.js";
 import { readManagedManifest } from "../src/relay/managed-manifest.js";
 import type { ManagedTenant } from "../src/relay/managed-server.js";
 import { ManagedUsage } from "../src/relay/managed-usage.js";
 import type { ManagedUsageEntry } from "../src/relay/managed-usage.js";
+import { JsonStore } from "../src/state/json-store.js";
 
 function encode(value: unknown) {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -94,6 +95,68 @@ it("resumes a checkpoint, seals a minute once, and retries byte-identical usage"
       [{ hostId: id, bytesUp: "15", bytesDown: "45", minute: "2026-01-01T00:00:00Z" }],
     ]);
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("keeps stable usage checkpoints in place and persists new counts and rollovers", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "managed-usage-checkpoint-"));
+  try {
+    let now = Date.UTC(2026, 0, 1);
+    const usage = new ManagedUsage(directory, () => now);
+    const file = path.join(directory, "current.json");
+    const inode = async () => (await stat(file)).ino;
+    const hostId = randomUUID();
+    await usage.restore();
+    await usage.checkpointAndSeal();
+    const idle = await inode();
+    await usage.checkpointAndSeal();
+    expect(await inode()).toBe(idle);
+    usage.count(hostId, 11, 17);
+    await usage.checkpointAndSeal();
+    const active = await inode();
+    expect(active).not.toBe(idle);
+    await usage.checkpointAndSeal();
+    expect(await inode()).toBe(active);
+    now += 60_000;
+    await usage.checkpointAndSeal();
+    expect(await inode()).not.toBe(active);
+    const sent: ManagedUsageEntry[] = [];
+    await usage.report(async rows => { sent.push(...rows); });
+    expect(sent).toEqual([{ hostId, bytesUp: "11", bytesDown: "17", minute: "2026-01-01T00:00:00Z" }]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("checkpoints counts received during a write on the following tick", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "managed-usage-overlap-"));
+  const write = JsonStore.prototype.write;
+  let started!: () => void;
+  let allowWrite!: () => void;
+  const admitted = new Promise<void>(resolve => { started = resolve; });
+  const resume = new Promise<void>(resolve => { allowWrite = resolve; });
+  const spy = vi.spyOn(JsonStore.prototype, "write").mockImplementationOnce(async function (this: JsonStore<unknown>, value) {
+    started();
+    await resume;
+    await write.call(this, value);
+  });
+  try {
+    const usage = new ManagedUsage(directory, () => Date.UTC(2026, 0, 1));
+    const hostId = randomUUID();
+    await usage.restore();
+    usage.count(hostId, 1, 2);
+    const first = usage.checkpointAndSeal();
+    await admitted;
+    usage.count(hostId, 4, 8);
+    allowWrite();
+    await first;
+    await usage.checkpointAndSeal();
+    const checkpoint = JSON.parse(await readFile(path.join(directory, "current.json"), "utf8"));
+    expect(checkpoint.minutes[0].rows).toEqual([{ hostId, bytesUp: "5", bytesDown: "10" }]);
+  } finally {
+    allowWrite();
+    spy.mockRestore();
     await rm(directory, { recursive: true, force: true });
   }
 });
