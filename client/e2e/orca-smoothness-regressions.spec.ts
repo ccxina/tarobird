@@ -139,3 +139,46 @@ test("mixed global wheel listeners preserve native passive behavior and listener
     });
   } finally { await server.close(); }
 });
+
+for (const timing of ["synchronous", "microtask"] as const) {
+  test(`trusted global wheel keeps later groups with ${timing} removal`, async ({ page }) => {
+    const server = await createServer({ server: { port: 0, host: "127.0.0.1" } });
+    await server.listen();
+    try {
+      await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/stream.html");
+      const calls = await page.evaluateHandle(async timing => {
+        const modulePath = "/src/global-event-hub.ts";
+        const { addGlobalListener } = await import(/* @vite-ignore */ modulePath) as typeof import("../src/global-event-hub.js");
+        const calls: string[] = [];
+        const offFirst = addGlobalListener(window, "wheel", event => {
+          event.preventDefault();
+          calls.push(`first:${event.isTrusted}:${event.defaultPrevented}`);
+          if (timing === "synchronous") offFirst();
+          queueMicrotask(() => {
+            if (timing === "microtask") offFirst();
+            offRemoved();
+            addGlobalListener(window, "wheel", next => {
+              calls.push(`new:${next.isTrusted}:${next.defaultPrevented}`);
+              next.preventDefault();
+              next.stopImmediatePropagation();
+            }, { capture: true, first: true });
+          });
+        }, { capture: true, passive: true });
+        const offRemoved = addGlobalListener(window, "wheel", () => { calls.push("removed"); }, { capture: true });
+        addGlobalListener(window, "wheel", event => {
+          event.preventDefault();
+          calls.push(`active:${event.isTrusted}:${event.defaultPrevented}`);
+        }, { capture: true });
+        addGlobalListener(window, "wheel", event => {
+          calls.push(`last:${event.isTrusted}:${event.defaultPrevented}`);
+        }, { capture: true, passive: true });
+        return calls;
+      }, timing);
+      await page.mouse.move(100, 100);
+      await page.mouse.wheel(0, 70);
+      await expect.poll(() => calls.jsonValue()).toEqual(["first:true:false", "active:true:true", "last:true:true"]);
+      await page.mouse.wheel(0, 70);
+      await expect.poll(() => calls.jsonValue()).toEqual(["first:true:false", "active:true:true", "last:true:true", "new:true:false"]);
+    } finally { await server.close(); }
+  });
+}

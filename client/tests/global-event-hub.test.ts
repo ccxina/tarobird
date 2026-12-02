@@ -34,6 +34,7 @@ describe("global-event-hub", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("pools multiple subscribers into one native listener and detaches when empty", () => {
@@ -112,7 +113,7 @@ describe("global-event-hub", () => {
 
     fake.dispatch("touchstart", false, new Event("touchstart"));
     expect(calls).toEqual(["first", "second"]);
-    // A new bucket can be installed before the old group's deferred refresh.
+    // An immediate teardown and re-registration still use the latest bucket.
     offSecond();
     const offNew = addGlobalListener(target, "touchstart", () => { calls.push("new"); });
     await Promise.resolve();
@@ -120,6 +121,28 @@ describe("global-event-hub", () => {
     fake.dispatch("touchstart", false, new Event("touchstart"));
     expect(calls).toEqual(["first", "second", "new"]);
     offNew();
+  });
+
+  it("reconciles after a native listener stops dispatch before the last pooled group", () => {
+    vi.useFakeTimers();
+    const native = new EventTarget();
+    const target = native as unknown as Document;
+    const calls: string[] = [];
+    const offFirst = addGlobalListener(target, "wheel", () => {
+      calls.push("first");
+      offFirst();
+    }, { passive: true });
+    native.addEventListener("wheel", event => event.stopImmediatePropagation(), { once: true });
+    const offLast = addGlobalListener(target, "wheel", () => { calls.push("last"); });
+
+    native.dispatchEvent(new Event("wheel"));
+    expect(calls).toEqual(["first"]);
+    vi.runOnlyPendingTimers();
+    expect(getGlobalListenerStats(target).nativeCount).toBe(1);
+    native.dispatchEvent(new Event("wheel"));
+    expect(calls).toEqual(["first", "last"]);
+    offLast();
+    expect(getGlobalListenerStats(target).nativeCount).toBe(0);
   });
 
   it("shares one MediaQueryList listener per query across subscribers", () => {

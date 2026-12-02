@@ -23,7 +23,8 @@ type Bucket = {
   groups: ListenerGroup[];
   capture: boolean;
   dispatchDepth: number;
-  refreshQueued: boolean;
+  pendingEvents: WeakRef<Event>[];
+  pendingRefresh?: { run: () => void; timer: ReturnType<typeof setTimeout> };
 };
 
 const targetBuckets = new WeakMap<GlobalTarget, Map<string, Bucket>>();
@@ -33,8 +34,19 @@ function bucketKey(type: string, capture: boolean): string {
   return `${type}:${capture ? "1" : "0"}`;
 }
 
+function isDispatching(bucket: Bucket): boolean {
+  return bucket.dispatchDepth > 0 || bucket.pendingEvents.some(ref => ref.deref()?.eventPhase);
+}
+
 function dispatchGroup(bucket: Bucket, group: ListenerGroup, event: Event): void {
   const snapshot = group.registrations;
+  const lastGroup = bucket.groups.at(-1) === group;
+  if (!lastGroup && bucket.pendingEvents.at(-1)?.deref() !== event) {
+    // Trusted events can run microtasks between native callbacks. Track the
+    // event until the last group, including across reentrant dispatches.
+    bucket.pendingEvents = bucket.pendingEvents.filter(ref => ref.deref()?.eventPhase);
+    bucket.pendingEvents.push(new WeakRef(event));
+  }
   bucket.dispatchDepth++;
   let stoppedImmediately = false;
   const originalStop = event.stopImmediatePropagation;
@@ -55,21 +67,28 @@ function dispatchGroup(bucket: Bucket, group: ListenerGroup, event: Event): void
   } finally {
     event.stopImmediatePropagation = originalStop;
     bucket.dispatchDepth--;
+    if (lastGroup || stoppedImmediately) {
+      const index = bucket.pendingEvents.findIndex(ref => ref.deref() === event);
+      if (index !== -1) bucket.pendingEvents.splice(index, 1);
+      if (bucket.pendingRefresh && !isDispatching(bucket)) bucket.pendingRefresh.run();
+    }
   }
 }
 
 function refreshGroups(target: GlobalTarget, type: string, bucket: Bucket, buckets: Map<string, Bucket>, key: string): void {
-  if (bucket.dispatchDepth) {
+  if (isDispatching(bucket)) {
     // Keep existing DOM callbacks attached through this event. Removed
-    // registrations are already inactive; added ones join the next dispatch.
-    if (!bucket.refreshQueued) {
-      bucket.refreshQueued = true;
-      queueMicrotask(() => {
-        bucket.refreshQueued = false;
-        refreshGroups(target, type, bucket, buckets, key);
-      });
+    // registrations are already inactive. If a native listener outside the
+    // hub stops propagation before our last group, refresh in a later task.
+    if (!bucket.pendingRefresh) {
+      const run = () => refreshGroups(target, type, bucket, buckets, key);
+      bucket.pendingRefresh = { run, timer: setTimeout(run, 0) };
     }
     return;
+  }
+  if (bucket.pendingRefresh) {
+    clearTimeout(bucket.pendingRefresh.timer);
+    bucket.pendingRefresh = undefined;
   }
 
   const runs: Registration[][] = [];
@@ -139,7 +158,7 @@ export function addGlobalListener(
   const key = bucketKey(type, capture);
   let bucket = buckets.get(key);
   if (!bucket) {
-    bucket = { registrations: [], groups: [], capture, dispatchDepth: 0, refreshQueued: false };
+    bucket = { registrations: [], groups: [], capture, dispatchDepth: 0, pendingEvents: [] };
     buckets.set(key, bucket);
   }
 
