@@ -86,6 +86,7 @@ interface PendingSteer {
   onOutcome?: (outcome: SteeringApplication) => void;
   confirmed: boolean;
   settled: boolean;
+  appliedFromStream?: boolean;
 }
 
 interface OmpHistoryInput {
@@ -353,13 +354,19 @@ function isUserMessageEntry(entry: OmpSessionEntry): boolean {
   return entry.type === "message" && entry.message?.role === "user";
 }
 
-function matchHistoryInput(history: OmpHistoryInput | undefined, branch: OmpSessionEntry[]): string | undefined {
-  if (!history?.userEvent) return undefined;
-  const { previousLeaf, previousIds, userEvent } = history;
+function appendedHistoryEntries(history: OmpHistoryInput, branch: OmpSessionEntry[]): OmpSessionEntry[] | undefined {
+  const { previousLeaf, previousIds } = history;
   const start = branch.findIndex(entry => entry.id === previousLeaf);
   if (previousLeaf !== null && start < 0) return undefined;
   const appended = branch.slice(start + 1);
-  if (appended.some(entry => previousIds.has(entry.id))) return undefined;
+  return appended.some(entry => previousIds.has(entry.id)) ? undefined : appended;
+}
+
+function matchHistoryInput(history: OmpHistoryInput | undefined, branch: OmpSessionEntry[]): string | undefined {
+  if (!history?.userEvent) return undefined;
+  const appended = appendedHistoryEntries(history, branch);
+  if (!appended) return undefined;
+  const { userEvent } = history;
   const [main, ...laterUsers] = appended.filter(isUserMessageEntry);
   // Confirm the first new user input and rule out a second entry that the
   // same native event could describe.
@@ -1165,6 +1172,36 @@ export class OmpRpcAdapter implements CodexAdapter {
       } else {
         steer.onOutcome?.({ status: "dropped", reason: reason ?? "stopped" });
       }
+    }
+  }
+
+  private reconcileSteersFromHistory(turn: ActiveOmpTurn, branch: OmpSessionEntry[]): void {
+    const history = turn.historyInput;
+    if (!history || !turn.pendingSteers.some(steer => steer.confirmed && !steer.settled)) return;
+    const appended = appendedHistoryEntries(history, branch);
+    if (!appended) return;
+    const [prompt, ...laterInputs] = appended.filter(isUserMessageEntry);
+    if (!prompt || extractMessageText(prompt.message).trim() !== history.promptText.trim()) return;
+
+    const available = new Map<string, number>();
+    for (const entry of laterInputs) {
+      const text = extractMessageText(entry.message).trim();
+      if (text) available.set(text, (available.get(text) ?? 0) + 1);
+    }
+    const consume = (text: string): boolean => {
+      const count = available.get(text) ?? 0;
+      if (!count) return false;
+      available.set(text, count - 1);
+      return true;
+    };
+    // A streamed adoption and its durable entry are the same evidence.
+    for (const steer of turn.pendingSteers) {
+      if (steer.appliedFromStream) consume(steer.text.trim());
+    }
+    for (const steer of turn.pendingSteers) {
+      if (steer.settled || !steer.confirmed || !consume(steer.text.trim())) continue;
+      steer.settled = true;
+      steer.onOutcome?.({ status: "applied", via: "fold" });
     }
   }
 
@@ -2156,6 +2193,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       if (delivered.trim()) {
         const match = turn.pendingSteers.find(s => !s.settled && s.text.trim() === delivered.trim());
         if (match) {
+          match.appliedFromStream = true;
           match.settled = true;
           match.onOutcome?.({ status: "applied", via: "fold" });
         }
@@ -2347,14 +2385,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           }
           if (entriesRes?.leafId) {
             const branch = activeEntryBranch(entriesRes.entries, entriesRes.leafId);
-            // Reconcile any steers whose adoption wasn't seen via message_start against the real transcript.
-            for (const steer of turn.pendingSteers) {
-              if (steer.settled) continue;
-              const adopted = branch.some(entry => isUserMessageEntry(entry) && extractMessageText(entry.message).trim() === steer.text.trim());
-              if (!adopted && !steer.confirmed) continue;
-              steer.settled = true;
-              steer.onOutcome?.(adopted ? { status: "applied", via: "fold" } : { status: "dropped", reason: "not_started" });
-            }
+            this.reconcileSteersFromHistory(turn, branch);
             const inputId = matchHistoryInput(turn.historyInput, branch);
             const inputIndex = branch.findIndex(entry => entry.id === inputId && isUserMessageEntry(entry));
             if (inputId && inputIndex >= 0) {
