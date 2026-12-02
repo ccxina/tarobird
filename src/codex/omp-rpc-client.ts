@@ -3,7 +3,7 @@ import { spawnEngine } from "../runtime/engine-process.js";
 import { resolveOmpLaunchCommand } from "../runtime/omp-executable.js";
 import { killProcessTree } from "./process-tree.js";
 import {
-  OmpFrameDecoder, OmpProtocolVersionError, encodeOmpRecord, selectOmpProtocolVersion,
+  OmpFrameDecoder, OmpProtocolVersionError, encodeOmpRecord, ompExtensionUiNeedsResponse, selectOmpProtocolVersion,
   type OmpAvailableCommandsUpdateFrame, type OmpBtwDeltaFrame, type OmpBtwRecord, type OmpBtwRecordFrame,
   type OmpCommand, type OmpExtensionUiRequest, type OmpExtensionUiResponse, type OmpGoalModeState, type OmpGoalRecord,
   type OmpGoalUpdatedFrame, type OmpHostToolCallFrame, type OmpHostToolCancelFrame, type OmpHostToolDefinition,
@@ -528,7 +528,14 @@ export class OmpRpcClient {
       return;
     }
     if (frame.type === "extension_ui_request") {
-      for (const listener of this.uiListeners) listener(frame as OmpExtensionUiRequest);
+      const request = frame as OmpExtensionUiRequest;
+      // State and session setup may wait for an answer before a turn can own
+      // the dialog. Settle it explicitly so startup can finish on this pipe.
+      if (this.uiListeners.size === 0 && typeof request.id === "string" && request.id
+        && typeof request.method === "string" && ompExtensionUiNeedsResponse(request.method)) {
+        this.sendExtensionUiResponse({ type: "extension_ui_response", id: request.id, cancelled: true });
+      }
+      for (const listener of this.uiListeners) listener(request);
       return;
     }
     if (frame.type === "available_commands_update") {

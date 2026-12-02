@@ -196,6 +196,11 @@ export interface OmpExtensionUiRequest {
   [key: string]: unknown;
 }
 
+/** Presentation and cancellation notifications have no response frame. */
+export function ompExtensionUiNeedsResponse(method: string): boolean {
+  return !["cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"].includes(method);
+}
+
 export type OmpExtensionUiResponse =
   | { type: "extension_ui_response"; id: string; value: string }
   | { type: "extension_ui_response"; id: string; confirmed: boolean }
