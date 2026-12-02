@@ -201,62 +201,6 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     });
   }
 
-  it("settles unowned startup dialogs and still routes live dialogs to their turn", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-startup-dialog-"));
-    dirs.push(dir);
-    const replies: Record<string, unknown>[] = [];
-    const blocked = new Map<string, () => void>();
-    const seen = new Set<string>();
-    const fallbackTimers: ReturnType<typeof setTimeout>[] = [];
-    const approve = vi.fn(async () => ({ behavior: "allow" as const }));
-    const adapter = launchScriptedOmp(dir, (cmd, proc) => {
-      const reply = (data: object) => proc.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
-      if ((cmd.type === "get_state" || cmd.type === "open_session") && !seen.has(cmd.type)) {
-        const id = cmd.type;
-        seen.add(id);
-        const release = () => {
-          if (blocked.delete(id)) reply(id === "get_state" ? defaultState() : { cancelled: false });
-        };
-        blocked.set(id, release);
-        // Let the baseline finish and assert the missing reply without waiting
-        // for a production command timeout.
-        fallbackTimers.push(setTimeout(release, 75));
-        proc.send({ type: "extension_ui_request", method: "notify", id: `status-${id}` });
-        proc.send({ type: "extension_ui_request", method: "cancel", id: `cancel-${id}`, targetId: "unknown" });
-        proc.send({ type: "extension_ui_request", method: "confirm", id, title: "Confirm startup action?" });
-        return true;
-      }
-      if (cmd.type === "prompt") {
-        reply({});
-        blocked.set("live", () => {
-          proc.send({ type: "command_output", text: "Ready" });
-          proc.send({ type: "prompt_result", id: cmd.id, agentInvoked: false, status: "completed", sessionSettled: true });
-        });
-        proc.send({ type: "extension_ui_request", method: "confirm", id: "live", title: "Confirm turn action?" });
-        return true;
-      }
-      if (cmd.type === "extension_ui_response") {
-        replies.push(cmd);
-        blocked.get(String(cmd.id))?.();
-        return true;
-      }
-      return false;
-    });
-    try {
-      await expect(adapter.sendUserMessage("startup-dialog", { text: "Start", files: [], onApprovalRequest: approve }))
-        .resolves.toMatchObject({ text: "Ready" });
-      expect(replies).toEqual([
-        { type: "extension_ui_response", id: "get_state", cancelled: true },
-        { type: "extension_ui_response", id: "open_session", cancelled: true },
-        { type: "extension_ui_response", id: "live", confirmed: true },
-      ]);
-      expect(approve).toHaveBeenCalledTimes(1);
-    } finally {
-      for (const timer of fallbackTimers) clearTimeout(timer);
-      await adapter.destroy();
-    }
-  });
-
   it("finishes a native compact no-op without reporting a failed or completed compaction", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-compact-noop-"));
     dirs.push(dir);
@@ -315,6 +259,62 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       await expect(invoke("/fast on")).resolves.toMatchObject({ text: expect.stringContaining("not available") });
       expect(prompts).toEqual(["Ready", "/fast ultra", "/fast unknown", "/fast status", "/fast on"]);
     } finally { await adapter.destroy(); }
+  });
+
+  it("settles unowned startup dialogs and still routes live dialogs to their turn", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-startup-dialog-"));
+    dirs.push(dir);
+    const replies: Record<string, unknown>[] = [];
+    const blocked = new Map<string, () => void>();
+    const seen = new Set<string>();
+    const fallbackTimers: ReturnType<typeof setTimeout>[] = [];
+    const approve = vi.fn(async () => ({ behavior: "allow" as const }));
+    const adapter = launchScriptedOmp(dir, (cmd, proc) => {
+      const reply = (data: object) => proc.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
+      if ((cmd.type === "get_state" || cmd.type === "open_session") && !seen.has(cmd.type)) {
+        const id = cmd.type;
+        seen.add(id);
+        const release = () => {
+          if (blocked.delete(id)) reply(id === "get_state" ? defaultState() : { cancelled: false });
+        };
+        blocked.set(id, release);
+        // Let the baseline finish and assert the missing reply without waiting
+        // for a production command timeout.
+        fallbackTimers.push(setTimeout(release, 75));
+        proc.send({ type: "extension_ui_request", method: "notify", id: `status-${id}` });
+        proc.send({ type: "extension_ui_request", method: "cancel", id: `cancel-${id}`, targetId: "unknown" });
+        proc.send({ type: "extension_ui_request", method: "confirm", id, title: "Confirm startup action?" });
+        return true;
+      }
+      if (cmd.type === "prompt") {
+        reply({});
+        blocked.set("live", () => {
+          proc.send({ type: "command_output", text: "Ready" });
+          proc.send({ type: "prompt_result", id: cmd.id, agentInvoked: false, status: "completed", sessionSettled: true });
+        });
+        proc.send({ type: "extension_ui_request", method: "confirm", id: "live", title: "Confirm turn action?" });
+        return true;
+      }
+      if (cmd.type === "extension_ui_response") {
+        replies.push(cmd);
+        blocked.get(String(cmd.id))?.();
+        return true;
+      }
+      return false;
+    });
+    try {
+      await expect(adapter.sendUserMessage("startup-dialog", { text: "Start", files: [], onApprovalRequest: approve }))
+        .resolves.toMatchObject({ text: "Ready" });
+      expect(replies).toEqual([
+        { type: "extension_ui_response", id: "get_state", cancelled: true },
+        { type: "extension_ui_response", id: "open_session", cancelled: true },
+        { type: "extension_ui_response", id: "live", confirmed: true },
+      ]);
+      expect(approve).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const timer of fallbackTimers) clearTimeout(timer);
+      await adapter.destroy();
+    }
   });
 
   it("projects only confirmed native todo results as replaceable, run-scoped plans", async () => {
