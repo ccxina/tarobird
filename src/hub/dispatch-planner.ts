@@ -1,12 +1,14 @@
-import type {
-  DispatchEngine,
-  DispatchNodeTarget,
-  DispatchSplitBatch,
-  DispatchSplitPlanInput,
-  DispatchSplitPlanResponse,
-  DispatchTicket,
-  DispatcherSettings,
+import {
+  dispatchSplitBatchSchema,
+  type DispatchEngine,
+  type DispatchNodeTarget,
+  type DispatchSplitBatch,
+  type DispatchSplitPlanInput,
+  type DispatchSplitPlanResponse,
+  type DispatchTicket,
+  type DispatcherSettings,
 } from "../client-protocol/dispatch.js";
+import { HubError } from "./errors.js";
 
 export interface ParsedSplitTask {
   totalItems?: number;
@@ -182,6 +184,14 @@ export function pickEngineForNodes(
   return bestEngine;
 }
 
+function batchRequest(request: string, assignment: string): string {
+  const text = `${request}\n\n${assignment}`;
+  if (!dispatchSplitBatchSchema.shape.request.safeParse(text).success) {
+    throw new HubError("dispatch_batch_request_too_long", 422);
+  }
+  return text;
+}
+
 /** Plans parallel batches across eligible nodes for a multi-item or multi-part task. */
 export function planSplitBatches(
   input: DispatchSplitPlanInput,
@@ -267,7 +277,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (${start}-${end}/${items.length})`.slice(0, 200),
-        request: `${input.request}\n\n[Batch ${i + 1}/${chunkSizes.length} — Host: ${picked.node.hostName} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`.slice(0, 20_000),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} — Host: ${picked.node.hostName} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -299,7 +309,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (#${start}-#${end})`.slice(0, 200),
-        request: `${input.request}\n\n[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). Write output files into the ticket workspace and summarize what you produced.]`.slice(0, 20_000),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). Write output files into the ticket workspace and summarize what you produced.]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -324,7 +334,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (#${start}-#${end})`.slice(0, 200) : baseTitle.slice(0, 200),
-        request: `${input.request}\n\n[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). Write output files into the ticket workspace and summarize what you produced.]`.slice(0, 20_000),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). Write output files into the ticket workspace and summarize what you produced.]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -346,7 +356,7 @@ export function planSplitBatches(
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (${i + 1}/${count})`.slice(0, 200) : baseTitle.slice(0, 200),
         request: count > 1
-          ? `${input.request}\n\n[Subtask ${i + 1}/${count} assigned to node ${picked.node.hostName}]`.slice(0, 20_000)
+          ? batchRequest(input.request, `[Subtask ${i + 1}/${count} assigned to node ${picked.node.hostName}]`)
           : input.request,
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,

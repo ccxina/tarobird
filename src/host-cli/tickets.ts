@@ -33,9 +33,14 @@ function contextError(missing: boolean, status?: number): HostCliError {
   error.message += " 这不是工单接口未启用。不要猜测消息 ID、改用主人身份或移除 Bot 环境变量；不要直接启动引擎 CLI 绕过工单。已有操作编号须保留，结果不确定时先读取工单核对。";
   return error;
 }
-function explainRemoteWorkerError(error: unknown): never {
-  if (error instanceof HostCliError && error.code === "dispatch_worker_permissions_unsafe" && error.status === 409) {
-    error.message += ": 接收主机上的旧执行 Bot 权限过宽。请接收方主人先结束或停止正在进行的工作，再在接收主机运行 tarobot logs，按日志指引清理这个旧 Bot，然后重新派发。";
+function explainTicketError(error: unknown): never {
+  if (error instanceof HostCliError) {
+    if (error.code === "dispatch_worker_permissions_unsafe" && error.status === 409) {
+      error.message += ": 接收主机上的旧执行 Bot 权限过宽。请接收方主人先结束或停止正在进行的工作，再在接收主机运行 tarobot logs，按日志指引清理这个旧 Bot，然后重新派发。";
+    }
+    if (error.code === "dispatch_batch_request_too_long") {
+      error.message += ": 工单正文和分工合计超出单个工单长度上限。请缩短共同说明或将任务分成更小的批次。";
+    }
   }
   throw error;
 }
@@ -69,7 +74,7 @@ export async function runTicketsCommand(directory: string, sub: string | undefin
       try { return await endpoint.post("/api/instance/tickets", { operation, ...(contextMessage ? { contextMessage } : {}), data }); }
       catch (error) {
         if (error instanceof HostCliError && error.code === "dispatch_context_not_active" && error.status === 403) throw contextError(false, error.status);
-        explainRemoteWorkerError(error);
+        explainTicketError(error);
       }
     };
     if (sub === "list") {
@@ -93,7 +98,7 @@ export async function runTicketsCommand(directory: string, sub: string | undefin
       throw new HostCliError("dispatch_host_update_required");
     }
     const request = <T = unknown>(route: string, method?: string, body?: unknown) =>
-      client.request<T>(dispatchWireRoute(route, crossHostSupported), method, body).catch(explainRemoteWorkerError);
+      client.request<T>(dispatchWireRoute(route, crossHostSupported), method, body).catch(explainTicketError);
     if (sub === "load") return request("/api/dispatch/load");
     if (sub === "remote-grants") return request("/api/dispatch/cross-host-grants");
     if (sub === "allow-remote" || sub === "revoke-remote") {

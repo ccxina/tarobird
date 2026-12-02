@@ -289,6 +289,59 @@ it.each([
   }
 });
 
+it("preserves complete dispatch items exactly once at the batch request limit", () => {
+  const items = ["First item\nWith a continuation", "Second item", "Third item"];
+  const nodes = [makeNode(macId, "first"), makeNode(studioId, "second")];
+  const suffixes = [
+    "\n\n[Batch 1/2 — Host: first — Items 1..2]:\n1. First item\nWith a continuation\n2. Second item",
+    "\n\n[Batch 2/2 — Host: second — Items 3..3]:\n3. Third item",
+  ];
+  const request = "x".repeat(20_000 - suffixes[0]!.length);
+  const plan = planSplitBatches({ requestId: "long-items", request, engine: "codex", items, perNode: 2 },
+    nodes, defaultDispatcherSettings(), "batch_limit");
+
+  expect(plan.totalItems).toBe(items.length);
+  expect(plan.batches.map(batch => batch.request)).toEqual(suffixes.map(suffix => request + suffix));
+  expect(plan.batches.map(({ itemStart, itemEnd, itemCount }) => [itemStart, itemEnd, itemCount])).toEqual([[1, 2, 2], [3, 3, 1]]);
+  expect(plan.batches[0]!.request).toHaveLength(20_000);
+});
+
+it.each([
+  { items: ["First item", "Second item"] },
+  { totalItems: 2 },
+  { perNode: 2 },
+  {},
+])("rejects an overflowing assignment instead of cutting it off (%o)", fields => {
+  const nodes = [makeNode(macId, "first"), makeNode(studioId, "second")];
+  const request = "x".repeat(20_000);
+  expect(() => planSplitBatches({ requestId: "overflow", request, engine: "codex", ...fields },
+    nodes, defaultDispatcherSettings(), "batch_overflow")).toThrowError("dispatch_batch_request_too_long");
+});
+
+it("rejects a late oversized batch without writing a ticket or a plan receipt", async () => {
+  const requestId = "overflow-later-batch";
+  const request = "x".repeat(19_900);
+  const input = { requestId, request, engine: "codex", perNode: 1, items: ["First item", "y".repeat(200)] };
+  const current = await a.store.db.get<{ tickets: number; receipts: number }>(
+    "SELECT (SELECT COUNT(*) FROM dispatch_tickets) tickets, (SELECT COUNT(*) FROM dispatch_requests) receipts",
+  );
+  for (const flags of [{}, { create: true }, { dispatch: true }]) {
+    await expect(a.dispatch.plan(owner, "d", { ...input, ...flags })).rejects.toMatchObject({
+      code: "dispatch_batch_request_too_long", status: 422,
+    });
+  }
+  expect(await a.store.db.get(
+    "SELECT (SELECT COUNT(*) FROM dispatch_tickets) tickets, (SELECT COUNT(*) FROM dispatch_requests) receipts",
+  )).toEqual(current);
+
+  const corrected = await a.dispatch.plan(owner, "d", { ...input, request: "Prepare example output", create: true });
+  expect(corrected.tickets?.map(ticket => ticket.request)).toEqual(corrected.batches.map(batch => batch.request));
+  expect(corrected.tickets).toHaveLength(2);
+  const retried = await a.dispatch.plan(owner, "d", { ...input, request: "Prepare example output", create: true });
+  expect(retried.tickets?.map(ticket => ticket.id)).toEqual(corrected.tickets?.map(ticket => ticket.id));
+  expect(retried.batches.map(batch => batch.request)).toEqual(corrected.batches.map(batch => batch.request));
+});
+
 it("enforces remote authorization, dispatches across 2 real TLS Hubs in parallel, collects artifacts, and publishes one consolidated summary", async () => {
   // 1. Before authorization: studio-b is online but unauthorized.
   const preNodes = dispatchNodesResponseSchema.parse(await a.dispatch.nodes(owner, "d"));
@@ -646,6 +699,8 @@ it("guards ask-mode split plans, supports remote stop over TLS, and exposes CLI 
     const cliPlan = await runTicketsCommand(aDir, "plan", undefined, { text: "Write 6 scripts, 3 per machine", engine: "codex", force: true, host: `${macId},${studioId}` }, () => {}) as { batches: unknown[]; mode: string };
     expect(cliPlan.mode).toBe("ask");
     expect(cliPlan.batches).toHaveLength(2);
+    await expect(runTicketsCommand(aDir, "plan", undefined, { text: "x".repeat(20_000), engine: "codex", total: "2" }, () => {}))
+      .rejects.toMatchObject({ code: "dispatch_batch_request_too_long", status: 422, message: expect.stringContaining("缩短共同说明") });
 
     // Per-node settings via CLI `tickets settings --host`.
     const updatedNodeSettings = await runTicketsCommand(aDir, "settings", undefined, { host: studioId, allow: "claude", allowed: "off", "max-concurrent": "1" }, () => {}) as { settings: { nodes?: Array<{ hostId: string; enabled: boolean; allowedEngines?: string[]; maxConcurrent: number }> } };
