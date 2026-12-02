@@ -465,9 +465,14 @@ export class DesignSession {
       const { sha256, offset } = z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), offset: z.number().int().nonnegative() }).strict().parse(input.payload);
       const document = await this.refresh(), file = this.visibleTo(document, input.from.userId).map(([, file]) => file).find(file => file.sha256 === sha256);
       if (!file || offset > file.size) throw new Error("design_share_blob_unavailable");
-      const bytes = decodeDesignFile(file).subarray(offset, offset + DESIGN_SHARE_LIMITS.chunkBytes);
-      let binary = ""; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-      return { sha256, size: file.size, offset, base64: btoa(binary), contentType: file.contentType, eof: offset + bytes.length >= file.size };
+      // Four base64 characters correspond to three bytes. Decode just the
+      // aligned range that contains this chunk and strip any boundary bytes.
+      const end = Math.min(file.size, offset + DESIGN_SHARE_LIMITS.chunkBytes);
+      const aligned = offset - offset % 3;
+      const packed = file.base64.slice(aligned / 3 * 4, Math.ceil(end / 3) * 4);
+      const binary = atob(packed).slice(offset - aligned, end - aligned);
+      if (binary.length !== end - offset) throw new Error("design_share_blob_corrupt");
+      return { sha256, size: file.size, offset, base64: btoa(binary), contentType: file.contentType, eof: end === file.size };
     }
     if (input.kind === "commit") return this.commitForShare(ctx, input.payload, input.pull, input.from.requestId);
     const { call, payload } = z.object({ call: z.string(), payload: z.unknown() }).strict().parse(input.payload);
