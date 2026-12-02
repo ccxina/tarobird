@@ -362,7 +362,6 @@ export function ConversationWorkspace({
     return () => clearTimeout(timer);
   }, [messages.length]);
 
-  useEffect(() => { setCommPage(0); }, [commFilter]);
   useEffect(() => { setFilePage(0); }, [fileFilter]);
   useEffect(() => { setOpenHelp(undefined); }, [tab]);
 
@@ -716,34 +715,70 @@ export function ConversationWorkspace({
 
   const body = useRef<HTMLDivElement>(null);
   const commSection = useRef<HTMLElement>(null);
+  const lastBodyHeight = useRef<number | null>(null);
+  const lastCommScope = useRef(`${connection.identity.hubPublicKey}:${conversation.id}`);
   const [commPageSize, setCommPageSize] = useState(COMMS_PAGE_MIN);
   useLayoutEffect(() => {
     const node = body.current;
     if (!node) return;
-    const fit = () => setCommPageSize(commsPageSize(node.clientHeight));
-    fit();
-    const observer = new ResizeObserver(fit);
+    const syncHeight = () => {
+      const height = node.clientHeight;
+      // Only recompute page capacity when vertical height changes: ignoring width-only resizes
+      // prevents a classic scrollbar appearing/disappearing from resetting commPageSize in a loop.
+      if (height <= 0 || height === lastBodyHeight.current) return;
+      lastBodyHeight.current = height;
+      setCommPageSize(commsPageSize(height));
+    };
+    syncHeight();
+    const observer = new ResizeObserver(syncHeight);
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
-    const node = body.current;
-    const section = commSection.current;
-    if (!node || !section || tab !== "comms" || expandedComms.size > 0) return;
-    // Permissions and receipts load inside this section, independently of a viewport resize.
-    const fitContent = () => {
-      if (node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1) {
-        setCommPageSize(size => Math.max(1, size - 1));
-      }
-    };
-    const observer = new ResizeObserver(fitContent);
-    observer.observe(section);
-    return () => observer.disconnect();
-  }, [tab, expandedComms.size]);
+    const scope = `${connection.identity.hubPublicKey}:${conversation.id}`;
+    if (lastCommScope.current === scope) return;
+    lastCommScope.current = scope;
+    const height = body.current?.clientHeight ?? 0;
+    if (height > 0) {
+      lastBodyHeight.current = height;
+      setCommPageSize(commsPageSize(height));
+    }
+  }, [conversation.id, connection.identity.hubPublicKey]);
   const commTotalPages = Math.max(1, Math.ceil(filteredComms.length / commPageSize));
   useEffect(() => { if (commPage > commTotalPages - 1) setCommPage(commTotalPages - 1); }, [commPage, commTotalPages]);
   const shownCommPage = Math.min(commPage, commTotalPages - 1);
   const pagedComms = filteredComms.slice(shownCommPage * commPageSize, (shownCommPage + 1) * commPageSize);
+  const fitCommSection = useCallback(() => {
+    const node = body.current;
+    const section = commSection.current;
+    if (!node || !section || tab !== "comms" || expandedComms.size > 0) return;
+    if (node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1) {
+      const shownCards = section.querySelectorAll(".workspace-comm-card").length;
+      if (shownCards <= 1) return;
+      setCommPageSize(size => {
+        const cap = Math.min(size, shownCards);
+        return cap > 1 ? cap - 1 : size;
+      });
+    }
+  }, [tab, expandedComms.size]);
+  useLayoutEffect(() => {
+    fitCommSection();
+  }, [fitCommSection, commFilter, shownCommPage, commPageSize, comms, approvalLookups, locale]);
+  useLayoutEffect(() => {
+    const section = commSection.current;
+    if (!section || tab !== "comms" || expandedComms.size > 0) return;
+    // Catch asynchronous height changes inside this section (fonts, width reflow, child content).
+    const observer = new ResizeObserver(fitCommSection);
+    observer.observe(section);
+    return () => observer.disconnect();
+  }, [tab, expandedComms.size, fitCommSection]);
+  const selectCommFilter = (next: "all" | "active" | "cross_host") => {
+    if (commFilter === next) return;
+    setCommFilter(next);
+    setCommPage(0);
+    const height = body.current?.clientHeight ?? 0;
+    if (expandedComms.size === 0 && height > 0) setCommPageSize(commsPageSize(height));
+  };
 
   const fileArtifacts = useMemo(() => [
     ...workbenchItems.map(entry => ({
@@ -1388,15 +1423,17 @@ export function ConversationWorkspace({
 
         {tab === "comms" && (
           <section ref={commSection} className="workspace-section workspace-comms-section" aria-label={t("Bot 间通信")}>
-            {connState.user?.role === "owner" && online && !connection.isReadOnly && <AllLocalBotsMessaging connection={connection} active={tab === "comms"} refreshKey={refreshTick} />}
+            {connState.user?.role === "owner" && online && !connection.isReadOnly && (
+              <AllLocalBotsMessaging connection={connection} active={tab === "comms"} refreshKey={refreshTick} onLayoutChange={fitCommSection} />
+            )}
             <div className="workspace-filter-bar">
-              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "all"} onClick={() => setCommFilter("all")}>
+              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "all"} onClick={() => selectCommFilter("all")}>
                 {t("全部")} ({commItems.length})
               </button>
-              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "active"} onClick={() => setCommFilter("active")}>
+              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "active"} onClick={() => selectCommFilter("active")}>
                 {t("进行中 / 等你同意")} ({comms?.summary.active ?? 0})
               </button>
-              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "cross_host"} onClick={() => setCommFilter("cross_host")}>
+              <button type="button" className="workspace-filter-pill" aria-pressed={commFilter === "cross_host"} onClick={() => selectCommFilter("cross_host")}>
                 {t("跨电脑")} ({commItems.filter(i => i.crossHost).length})
               </button>
             </div>

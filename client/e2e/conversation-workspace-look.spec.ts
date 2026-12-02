@@ -1,6 +1,6 @@
 // What a person saw wrong in the workspace rail on 2026-11-22, one test per thing. The states the real Host
 // cannot be driven into quickly are given as a replaced /bot-comms, /tasks or /queue answer.
-import { test, expect, type Page } from "@playwright/test";
+import { chromium, test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { closeHub, comms, item, LONG_BOT, LONG_TITLE_ZH, makeHub, mockComms, newPage, openConv, pair, setTheme, tr, type Fixture, type Locale } from "./fixtures/workspace-rail.js";
 import { waitForClientOnline } from "./fixtures/mobile.js";
@@ -944,4 +944,224 @@ test("the Bot communication pager still fits after a delayed local grants card a
     await expect(panel.locator(".workspace-mesh")).toBeVisible();
     await expect.poll(room).toBeGreaterThanOrEqual(0);
   } finally { release(); await done(); }
+});
+
+test("Bot communications All stays flicker-free with layout-reserving scrollbars across filter switches, repeated clicks, and live updates", async () => {
+  const f = await makeHub("zh"), L = tr("zh");
+  // Launch without Playwright's default --hide-scrollbars so a layout-reserving vertical scrollbar shrinks
+  // .workspace-body's clientWidth whenever content overflows (matching Windows/Linux and macOS with a mouse).
+  const classicBrowser = await chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
+  const { context, page, errors } = await newPage(classicBrowser, "zh", { width: 1440, height: 860 });
+
+  let liveItems = [
+    item(1, {
+      status: "needs_approval",
+      canJumpToTarget: true,
+      targetConversationId: f.ids.revConv,
+      pendingApproval: { messageId: "msg_p1", title: "请求执行命令审批", detail: "npm run test:regression -- --reporter=verbose" },
+    }),
+    item(2, {
+      status: "running",
+      delivery: "queued",
+      crossHost: true,
+      targetHostName: "远端主机 A",
+      replyExcerpt: "正在执行回归验证并汇总日志摘要，包含多行输出与跨主机诊断信息，完成后立刻回报。",
+    }),
+    ...Array.from({ length: 8 }, (_, idx) => item(idx + 3, {
+      status: "replied",
+      crossHost: true,
+      targetHostName: `远端主机 ${idx + 2}`,
+      replyExcerpt: `跨主机校验 #${idx + 1} 已完成，全部合成检查通过，详情请查看构建报告。`,
+    })),
+    ...Array.from({ length: 50 }, (_, idx) => item(idx + 11, {
+      status: idx % 5 === 0 ? "failed" : "replied",
+      replyExcerpt: `第 ${idx + 11} 条合成通信摘要：核对任务状态、收集构建与测试结果并回传到当前工作区。`,
+    })),
+  ];
+
+  await page.route(`**/api/conversations/${f.ids.main}/bot-comms`, route =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(comms(f.ids.main, liveItems)) }),
+  );
+
+  type FrameSample = {
+    cards: number;
+    pager: string | null;
+    filter: string | null;
+    bodyW: number;
+    bodyH: number;
+    scrollH: number;
+  };
+
+  const sampleFrames = async (ms: number, action?: () => Promise<void>) => {
+    const collecting = page.evaluate(duration => new Promise<FrameSample[]>(resolve => {
+      const frames: FrameSample[] = [];
+      const t0 = performance.now();
+      const step = () => {
+        const body = document.querySelector<HTMLElement>(".workspace-body");
+        const filter = document.querySelector('.workspace-filter-pill[aria-pressed="true"]')?.textContent?.trim() ?? null;
+        if (body && filter) {
+          frames.push({
+            cards: document.querySelectorAll(".workspace-comm-card").length,
+            pager: document.querySelector(".workspace-pager")?.textContent?.trim() ?? null,
+            filter,
+            bodyW: Math.round(body.clientWidth),
+            bodyH: Math.round(body.clientHeight),
+            scrollH: Math.round(body.scrollHeight),
+          });
+        }
+        if (performance.now() - t0 < duration) requestAnimationFrame(step);
+        else resolve(frames);
+      };
+      requestAnimationFrame(step);
+    }), ms);
+    if (action) {
+      await page.waitForTimeout(30);
+      await action();
+    }
+    const frames = await collecting;
+    const states: FrameSample[] = [];
+    for (const frame of frames) {
+      const prev = states.at(-1);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(frame)) states.push(frame);
+    }
+    return { frames, states };
+  };
+
+  try {
+    await pair(page, f, "zh");
+    // Emulate classic non-overlay vertical scrollbar width inside .workspace-body.
+    await page.addStyleTag({
+      content: `.workspace-body { scrollbar-width: auto !important; scrollbar-color: auto !important; }
+                .workspace-body::-webkit-scrollbar { width: 10px; background: #eee; }
+                .workspace-body::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.45); }`,
+    });
+    await openConv(page, f.mainTitle);
+    const trigger = page.getByRole("button", { name: L("会话工作区"), exact: true });
+    if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click();
+    const panel = rail(page);
+    await expect(panel).toBeVisible();
+
+    const fits = () => panel.locator(".workspace-body").evaluate(node => {
+      const edge = node.getBoundingClientRect().bottom;
+      const cards = [...node.querySelectorAll(".workspace-comm-card")];
+      const last = cards.at(-1)?.getBoundingClientRect().bottom ?? 0;
+      const pager = node.querySelector(".workspace-pager")?.getBoundingClientRect().bottom ?? 0;
+      return {
+        cut: last > edge,
+        pager: pager > 0 && pager <= edge,
+        scrolls: node.scrollHeight > node.clientHeight + 1,
+      };
+    });
+
+    // 1. Opening Bot comms with 60 records + AllLocalBotsMessaging settles without overflow or oscillation.
+    const openRun = await sampleFrames(700, async () => {
+      await panel.getByRole("tab", { name: new RegExp(L("Bot 通信")) }).click();
+    });
+    await expect(panel.locator(".workspace-mesh")).toBeVisible();
+    expect(openRun.frames.length).toBeGreaterThan(0);
+    expect(openRun.frames.every(fr => fr.scrollH <= fr.bodyH + 1)).toBe(true);
+    expect(new Set(openRun.frames.map(fr => fr.bodyW)).size).toBe(1);
+    expect(openRun.states.length).toBeLessThanOrEqual(2);
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(4);
+    await expect(panel.locator(".workspace-pager")).toContainText("1 / 15");
+    expect(await fits()).toEqual({ cut: false, pager: true, scrolls: false });
+
+    const allBtn = panel.locator(".workspace-filter-pill", { hasText: L("全部") });
+    const activeBtn = panel.locator(".workspace-filter-pill", { hasText: L("进行中 / 等你同意") });
+    const crossBtn = panel.locator(".workspace-filter-pill", { hasText: L("跨电脑") });
+    await expect(allBtn).toContainText("(60)");
+    await expect(activeBtn).toContainText("(2)");
+    await expect(crossBtn).toContainText("(9)");
+
+    // 2. Switching Active -> All transitions in one clean step with no overflow frame or scrollbar jitter.
+    await activeBtn.click();
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(2);
+    const activeToAll = await sampleFrames(700, async () => {
+      await allBtn.click();
+    });
+    expect(activeToAll.states).toHaveLength(2);
+    expect(activeToAll.frames.every(fr => fr.scrollH <= fr.bodyH + 1)).toBe(true);
+    expect(new Set(activeToAll.frames.map(fr => fr.bodyW)).size).toBe(1);
+    expect(activeToAll.states[1]).toMatchObject({ cards: 4, pager: "上一页1 / 15下一页", filter: "全部 (60)" });
+
+    // 3. Clicking All repeatedly while already selected produces zero visual transitions.
+    const reclickAll = await sampleFrames(500, async () => {
+      await allBtn.click();
+      await page.waitForTimeout(80);
+      await allBtn.click();
+    });
+    expect(reclickAll.states).toHaveLength(1);
+    expect(reclickAll.states[0]).toMatchObject({ cards: 4, pager: "上一页1 / 15下一页", filter: "全部 (60)" });
+
+    // 4. Pager remains stable/clickable, and switching Cross-host (Page 2) -> All never flashes Page 2 of All.
+    await panel.getByRole("button", { name: "下一页" }).click();
+    await expect(panel.locator(".workspace-pager")).toContainText("2 / 15");
+    await crossBtn.click();
+    await expect(panel.locator(".workspace-pager")).toContainText("1 / 3");
+    await panel.getByRole("button", { name: "下一页" }).click();
+    await expect(panel.locator(".workspace-pager")).toContainText("2 / 3");
+    const crossP2ToAll = await sampleFrames(600, async () => {
+      await allBtn.click();
+    });
+    expect(crossP2ToAll.states).toHaveLength(2);
+    expect(crossP2ToAll.frames.some(fr => fr.filter === "全部 (60)" && fr.pager?.includes("2 /"))).toBe(false);
+    expect(crossP2ToAll.frames.every(fr => fr.scrollH <= fr.bodyH + 1)).toBe(true);
+    expect(crossP2ToAll.states[1]).toMatchObject({ cards: 4, pager: "上一页1 / 15下一页", filter: "全部 (60)" });
+
+    // 5. Expanding and collapsing a card lets the scrollbar appear/disappear without resetting commPageSize.
+    await panel.locator(".workspace-comm-card").first().getByRole("button", { name: "展开详情" }).click();
+    await expect(panel.locator(".workspace-comm-expanded")).toHaveCount(1);
+    await panel.locator(".workspace-comm-card").first().getByRole("button", { name: "收起" }).click();
+    await expect(panel.locator(".workspace-comm-expanded")).toHaveCount(0);
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(4);
+    expect(await fits()).toEqual({ cut: false, pager: true, scrolls: false });
+
+    // 6. Knife-edge live status update on All (running -> needs_approval adds alert box and pushes 4 cards over height):
+    // shrinks cleanly to 3 cards before paint with zero overflow frame or oscillation.
+    const currentRoom = await panel.locator(".workspace-body").evaluate(node =>
+      node.clientHeight - (node.querySelector(".workspace-comms-section")!.getBoundingClientRect().height + 26),
+    );
+    await page.setViewportSize({ width: 1440, height: Math.max(700, Math.round(860 - currentRoom + 4)) });
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(4);
+    expect(await fits()).toEqual({ cut: false, pager: true, scrolls: false });
+
+    liveItems = liveItems.map((entry, idx) => idx === 1 ? {
+      ...entry,
+      status: "needs_approval" as const,
+      canJumpToTarget: true,
+      targetConversationId: f.ids.revConv,
+      pendingApproval: { messageId: "msg_p2", title: "请求读取远端诊断日志", detail: "cat /var/log/service.log | tail -n 50" },
+    } : entry);
+    const liveUpdate = await sampleFrames(700, async () => {
+      await panel.getByRole("button", { name: L("刷新工作区") }).click();
+    });
+    expect(liveUpdate.frames.every(fr => fr.scrollH <= fr.bodyH + 1)).toBe(true);
+    expect(new Set(liveUpdate.frames.map(fr => fr.bodyW)).size).toBe(1);
+    expect(liveUpdate.states.length).toBeLessThanOrEqual(2);
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(3);
+    await expect(panel.locator(".workspace-pager")).toContainText("1 / 20");
+    await expect(panel.locator(".workspace-comm-card").nth(1).locator(".workspace-comm-status")).toContainText("等你同意");
+    expect(await fits()).toEqual({ cut: false, pager: true, scrolls: false });
+
+    // 7. Shorter viewport Active -> All settles straight to 3 cards, and growing viewport recovers to 5 whole cards.
+    await page.setViewportSize({ width: 1440, height: 745 });
+    await activeBtn.click();
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(2);
+    const shortActiveToAll = await sampleFrames(600, async () => {
+      await allBtn.click();
+    });
+    expect(shortActiveToAll.states).toHaveLength(2);
+    expect(shortActiveToAll.frames.every(fr => fr.scrollH <= fr.bodyH + 1)).toBe(true);
+    expect(shortActiveToAll.states[1]).toMatchObject({ cards: 3, pager: "上一页1 / 20下一页", filter: "全部 (60)" });
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await expect(panel.locator(".workspace-comm-card")).toHaveCount(5);
+    await expect(panel.locator(".workspace-pager")).toContainText("1 / 12");
+    expect(await fits()).toEqual({ cut: false, pager: true, scrolls: false });
+  } finally {
+    expect(errors).toEqual([]);
+    await context.close();
+    await classicBrowser.close();
+    await closeHub(f);
+  }
 });
