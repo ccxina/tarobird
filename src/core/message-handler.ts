@@ -3478,11 +3478,40 @@ export async function createCoreRunCardController(input: {
     const text = collectCardText(card.body);
     return segments.every((segment) => text.includes(segment));
   };
-  const recordPublishedFromCard = (card: Record<string, unknown>, segmentsAtRender: readonly string[]): void => {
-    const text = collectCardText(card.body);
-    const confirmed = segmentsAtRender.filter((segment) => text.includes(segment));
-    lastPublishedSegments = confirmed;
-    lastPublishedProgress = confirmed.join("\n\n");
+  const stripRollingPreviewBanner = (content: string): string =>
+    content.replace(/^_…[^_\n]*…_\n\n/, "").trim();
+  const extractRenderedProgressSegments = (
+    card: Record<string, unknown>,
+    segmentsAtRender: readonly string[],
+    errorTextAtRender: string,
+  ): string[] => {
+    if (segmentsAtRender.length === 0) return [];
+    const body = card.body as { elements?: Array<Record<string, unknown>> } | undefined;
+    const elements = body?.elements ?? [];
+    const skippedIds = new Set(["run_goal_banner", "run_background_note", "run_stop_notice", "run_legacy_footer"]);
+    const trimmedError = errorTextAtRender.trim();
+    const errorNeedle = trimmedError ? trimmedError.slice(0, 80) : "";
+    const rendered: string[] = [];
+    for (let index = 1; index < elements.length; index++) {
+      const el = elements[index];
+      if (!el || el.tag !== "markdown" || typeof el.content !== "string") continue;
+      if (typeof el.element_id === "string" && skippedIds.has(el.element_id)) continue;
+      const content = el.content.trim();
+      if (!content) continue;
+      if (errorNeedle && content.startsWith("⚠️ ") && content.includes(errorNeedle)) continue;
+      const cleaned = stripRollingPreviewBanner(content);
+      if (cleaned) rendered.push(cleaned);
+    }
+    return rendered;
+  };
+  const recordPublishedFromCard = (
+    card: Record<string, unknown>,
+    segmentsAtRender: readonly string[],
+    errorTextAtRender: string,
+  ): void => {
+    const rendered = extractRenderedProgressSegments(card, segmentsAtRender, errorTextAtRender);
+    lastPublishedSegments = rendered;
+    lastPublishedProgress = rendered.join("\n\n");
   };
   const unpublishedProgressDelta = (full: string, published: string): string => {
     if (!full) return "";
@@ -3507,6 +3536,7 @@ export async function createCoreRunCardController(input: {
   };
   const update = async (): Promise<boolean> => {
     const segmentsAtRender = visibleProgressSegments();
+    const errorTextAtRender = state.errorText;
     if (!degraded) {
       // Snapshot the live element from the SAME synchronous state the card was
       // rendered from, BEFORE the network await — deltas keep arriving during
@@ -3517,7 +3547,7 @@ export async function createCoreRunCardController(input: {
       const liveAtRender = elementStreamEnabled ? liveRunCardStreamElement(state, input.locale) : null;
       if (await tryUpdate(card)) {
         consecutiveFullUpdateFailures = 0;
-        recordPublishedFromCard(card, segmentsAtRender);
+        recordPublishedFromCard(card, segmentsAtRender, errorTextAtRender);
         // Native App patches do not use CardKit element addresses. Avoid
         // serializing the complete process journal just to compare that path.
         if (elementStreamEnabled) {
@@ -3541,7 +3571,7 @@ export async function createCoreRunCardController(input: {
     }
     const compactCard = renderCoreRunCardCompact(state, input.locale);
     if (await tryUpdate(compactCard)) {
-      recordPublishedFromCard(compactCard, segmentsAtRender);
+      recordPublishedFromCard(compactCard, segmentsAtRender, errorTextAtRender);
       return true;
     }
     return false;
@@ -3642,12 +3672,22 @@ export async function createCoreRunCardController(input: {
       if (live.rolling ? trimmed === lastElementContentSent : trimmed.length <= lastElementContentSent.length) {
         return;
       }
+      const elementMatch = /^md_(\d+)$/.exec(live.elementId);
+      const elementIndex = elementMatch ? Number(elementMatch[1]) : -1;
+      const publishedSegmentAtSend = stripRollingPreviewBanner(trimmed);
       if (await updateManagedCardElement(input.channel, handle, live.elementId, trimmed)) {
         elementStreamRetryAt = 0;
         lastElementContentSent = trimmed;
-        const segments = visibleProgressSegments();
-        lastPublishedSegments = segments;
-        lastPublishedProgress = segments.join("\n\n");
+        if (publishedSegmentAtSend) {
+          const nextPublished = [...lastPublishedSegments];
+          if (elementIndex >= 0 && elementIndex < nextPublished.length) {
+            nextPublished[elementIndex] = publishedSegmentAtSend;
+          } else {
+            nextPublished.push(publishedSegmentAtSend);
+          }
+          lastPublishedSegments = nextPublished;
+          lastPublishedProgress = nextPublished.join("\n\n");
+        }
       } else {
         // Retry element streaming after a short cooldown. A single transient
         // failure must not disable native streaming for the rest of a long turn.
@@ -3761,8 +3801,9 @@ export async function createCoreRunCardController(input: {
     const isTerminalStopOrError = ["runtime_limit", "idle_timeout", "interrupted", "error", "partial"].includes(state.status);
     const preserveProgress = options?.preserveProgress !== false;
     const mustGuardPublished = isTerminalStopOrError && preserveProgress && lastPublishedSegments.length > 0;
+    const errorTextAtFinalize = state.errorText;
     const evaluateLandedCard = (card: Record<string, unknown>, reason: CoreRunFinishReason): CoreRunFinishResult => {
-      recordPublishedFromCard(card, partialSegments);
+      recordPublishedFromCard(card, partialSegments, errorTextAtFinalize);
       if (!isTerminalStopOrError || !preserveProgress) {
         return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
       }
