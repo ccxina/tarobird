@@ -758,3 +758,39 @@ test("pausing control on a brief frame stall explains why, preserves viewing, ne
   await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible({ timeout: 4500 });
   await expect(page.getByRole("status")).toContainText("正在控制");
 });
+
+test("Stop control stays enabled during the stale grace window, releases once, keeps viewing open, and never auto-resumes", async ({ page }) => {
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  const stopBtn = page.getByRole("button", { name: "停止控制", exact: true });
+  await expect(stopBtn).toBeVisible();
+
+  const releasesBefore = await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "release").length);
+  // Pause frames and wait until the canvas enters the stale grace window (fresh === false while still controlling).
+  await page.evaluate(() => { (window as any).screenFixture.active = false; });
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const canvas = document.querySelector("canvas");
+    if (!canvas) { reject(new Error("canvas missing")); return; }
+    if (canvas.classList.contains("screen-stale")) { resolve(); return; }
+    const timer = setTimeout(() => { observer.disconnect(); reject(new Error("stale timeout")); }, 3500);
+    const observer = new MutationObserver(() => {
+      if (canvas.classList.contains("screen-stale")) {
+        clearTimeout(timer);
+        observer.disconnect();
+        resolve();
+      }
+    });
+    observer.observe(canvas, { attributes: true, attributeFilter: ["class"] });
+  }));
+  // Click inside the stale grace window before auto-pause fires (click enforces visible + enabled).
+  await stopBtn.click({ timeout: 2000 });
+
+  await expect.poll(() => page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "release").length)).toBe(releasesBefore + 1);
+  await expect(stopBtn).toHaveCount(0);
+  // Resume frames: same viewing session recovers cleanly to ordinary viewing (explicit stop, not auto-pause), Start control re-enables, and control never auto-resumes.
+  await page.evaluate(() => { (window as any).screenFixture.active = true; });
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled({ timeout: 4500 });
+  await expect(page.getByRole("status")).toContainText("查看中 · 点击开始控制后操作");
+  await page.waitForTimeout(400);
+  await expect(stopBtn).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "release").length)).toBe(releasesBefore + 1);
+});

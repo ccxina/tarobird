@@ -428,20 +428,21 @@ it("poor-link Hub safeguards: delta confirms pending control, stale move/renew t
   const lease = out.messages.findLast(v => v.type === "state" && v.lease).lease;
 
   // 2. When frame 4 confirms fresh and frame 3 ages past 2000 ms, an in-flight
-  //    ephemeral move on frame 3 is dropped silently (never posted to target)
-  //    and an in-flight renew on frame 3 renews against frame 4.
+  //    ephemeral move or unheld key-up on frame 3 is dropped silently (never
+  //    posted to target) and an in-flight renew on frame 3 renews against frame 4.
   clock += 500;
   liveFrame(epoch, j, 4, 2, false);
   clock += 400; // frame 3 is now 2200 ms old; frame 4 is 400 ms old
   const inputsBefore = sink.messages.filter(v => v.type === "input").length;
   screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 1), frameSequence: 3, expiresAt: deltaCapture + 2000, event: { kind: "move", x: 0.4, y: 0.4 } });
+  screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 2), frameSequence: 3, expiresAt: deltaCapture + 2000, event: { kind: "key", code: "KeyX", down: false } });
   expect(sink.messages.filter(v => v.type === "input")).toHaveLength(inputsBefore);
   expect((await screen.status(remote.session)).sessions[0]?.state).toBe("controlling");
   screen.viewerCommand(j.session.id, { type: "renew", sessionId: j.session.id, generation: j.session.generation, leaseId: lease.id, challenge: lease.challenge, frameSequence: 3 });
   expect(sink.messages.at(-1)).toMatchObject({ type: "lease", leaseId: lease.id, frameSequence: 4 });
 
   // 3. Stale key/button input STILL strictly rejects and releases the lease.
-  expect(() => screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 2), frameSequence: 3, expiresAt: deltaCapture + 2000 })).toThrow("screen_frame_stale");
+  expect(() => screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 3), frameSequence: 3, expiresAt: deltaCapture + 2000 })).toThrow("screen_frame_stale");
   expect(sink.messages.at(-1)).toMatchObject({ type: "release", reason: "screen_frame_stale" });
 
   // 4. Re-acquire control: idle lease tolerates a brief 250 ms inter-frame gap

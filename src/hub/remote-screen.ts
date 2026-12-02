@@ -508,19 +508,22 @@ export class HubRemoteScreen {
         return;
       }
     }
-    // Ephemeral pointer moves and wheel events can cross SCREEN_FRAME_FRESH_MS
+    // Ephemeral pointer moves, wheel events, and unmatched key/button releases
+    // (whose press was never sent under this lease) can cross SCREEN_FRAME_FRESH_MS
     // while in flight on a high-RTT link even though a newer frame is already
     // confirmed fresh or arriving within the brief idle inter-frame grace. Drop
-    // the stale move/wheel silently (never post it to the target) instead of
-    // tearing down an otherwise healthy control lease.
-    if (input.type === "input" && (input.event.kind === "move" || input.event.kind === "wheel")
+    // them silently (never post to target) instead of tearing down a healthy lease.
+    const isStaleNoopRelease = input.type === "input" && (input.event.kind === "key" || input.event.kind === "button") && !input.event.down
+      && !(input.event.kind === "key" ? live.lease?.heldKeys.has(input.event.code) : live.lease?.heldButtons.has(input.event.button));
+    if (input.type === "input" && (input.event.kind === "move" || input.event.kind === "wheel" || isStaleNoopRelease)
       && live.visible && !this.fresh(live, input.frameSequence)) {
       const lease = live.lease, latestFresh = this.latestFreshFrameSequence(live);
       const refFrame = live.frames.get(input.frameSequence);
+      const validExpiry = !isStaleNoopRelease || (!!refFrame && input.expiresAt === refFrame.captureMs + SCREEN_FRAME_FRESH_MS);
       const inIdleGrace = !!lease && lease.heldKeys.size === 0 && lease.heldButtons.size === 0
         && !!refFrame?.confirmed && refFrame.streamGeneration === live.streamGeneration
         && this.now() - refFrame.captureMs <= SCREEN_FRAME_FRESH_MS + SCREEN_IDLE_FRAME_GRACE_MS;
-      if (lease?.ready && lease.id === input.leaseId && lease.expiresAt > this.now()
+      if (lease?.ready && lease.id === input.leaseId && lease.expiresAt > this.now() && validExpiry
         && input.desktopId === live.value.desktopId && input.displayId === live.value.display.id
         && input.displayRevision === live.value.display.revision && input.sequence > lease.sequence
         && ((input.frameSequence <= live.lastConfirmedFrame && latestFresh !== undefined) || inIdleGrace)) {

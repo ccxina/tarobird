@@ -56,6 +56,7 @@ export class RemoteScreenViewer {
   private lastMetricsAt: number;
   private picture?: { sequence: number; expiresAt: number; at: number; localExpiresAt: number };
   private lease?: { id: string; challenge: string; challengeExpiresAt?: number }; private usedChallenge = ""; private lastRenewAt = -Infinity; private sequence = 0;
+  private heldKeys = new Set<string>(); private heldButtons = new Set<number>();
   private pausedReason?: string;
   private disposed = false; private visible = true; private requestedVisible = true; private nativeVisible = true; private timer: ReturnType<typeof setInterval>;
   private wheelTimer?: ReturnType<typeof setTimeout>; private pendingWheel?: { event: Extract<ScreenInputEvent, { kind: "wheel" }>; leaseId: string };
@@ -118,7 +119,7 @@ export class RemoteScreenViewer {
     this.send({ type: "renew", leaseId: this.lease.id, challenge: this.lease.challenge, frameSequence: this.picture.sequence });
   }
   private pauseControl(reason: string) {
-    this.clearMove(); this.clearWheel();
+    this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear();
     const hadControl = this.state.controlling || this.state.pending || this.controlRequested || !!this.lease;
     this.controlRequested = false; this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity;
     if (hadControl) { this.pausedReason = reason; this.send({ type: "release" }); }
@@ -217,7 +218,7 @@ export class RemoteScreenViewer {
   }
   private fallbackRtc() {
     const hadControl = this.state.controlling || this.state.pending || this.controlRequested || !!this.lease;
-    this.rtcActive = false; this.rtcStats = undefined; this.picture = undefined; this.clearMove(); this.clearWheel();
+    this.rtcActive = false; this.rtcStats = undefined; this.picture = undefined; this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear();
     this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.controlRequested = false;
     if (hadControl) this.pausedReason = "screen_transport_fallback";
     this.metricsTracker.resetStream(this.minimumGeneration);
@@ -315,7 +316,7 @@ export class RemoteScreenViewer {
       if (!event.session.controlAllowed || event.session.reason && !event.lease && !event.controlPending) this.controlRequested = false;
       const permitted = this.controlRequested && this.visible && (event.streamGeneration ?? 0) >= this.controlGeneration;
       const lease = permitted ? event.lease : undefined;
-      if (lease?.id !== this.lease?.id) { this.clearMove(); this.sequence = 0; this.lastRenewAt = -Infinity; }
+      if (lease?.id !== this.lease?.id) { this.clearMove(); this.heldKeys.clear(); this.heldButtons.clear(); this.sequence = 0; this.lastRenewAt = -Infinity; }
       this.lease = lease;
       const controlling = !!lease && event.session.state === "controlling";
       if (controlling || event.session.reason || event.session.state === "closed" || !event.session.controlAllowed) this.pausedReason = undefined;
@@ -332,10 +333,10 @@ export class RemoteScreenViewer {
       this.rtc.stop(); this.rtc = undefined;
       this.update({ rtcProgress: "waiting" });
     }
-    this.canvas.focus(); this.pausedReason = undefined; this.controlRequested = true; this.controlGeneration = this.minimumGeneration + 1; this.lease = undefined; this.lastRenewAt = -Infinity;
+    this.canvas.focus(); this.pausedReason = undefined; this.controlRequested = true; this.controlGeneration = this.minimumGeneration + 1; this.lease = undefined; this.heldKeys.clear(); this.heldButtons.clear(); this.lastRenewAt = -Infinity;
     this.update({ controlling: false, pending: true, reason: undefined }); this.send({ type: "control", frameSequence: this.picture.sequence });
   }
-  release() { this.clearMove(); this.clearWheel(); this.pausedReason = undefined; this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), controlling: false, pending: false, reason: undefined }); }
+  release() { this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear(); this.pausedReason = undefined; this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), controlling: false, pending: false, reason: undefined }); }
   visibility(visible: boolean) { this.requestedVisible = visible; this.applyVisibility(); }
   private applyVisibility() {
     const visible = this.requestedVisible && this.nativeVisible;
@@ -376,8 +377,9 @@ export class RemoteScreenViewer {
   }
   private canInput() { return !this.disposed && !!this.lease && this.pictureFresh(performance.now()) && this.visible && this.state.controlling && this.state.fresh && this.focused(); }
   private canReleaseInput(event: ScreenInputEvent) {
-    return (event.kind === "key" || event.kind === "button") && !event.down
-      && !this.disposed && !!this.lease && !!this.picture && this.visible && this.state.controlling && this.focused();
+    if ((event.kind !== "key" && event.kind !== "button") || event.down) return false;
+    const held = event.kind === "key" ? this.heldKeys.has(event.code) : this.heldButtons.has(event.button);
+    return held && !this.disposed && !!this.lease && !!this.picture && this.visible && this.state.controlling && this.focused();
   }
   pointerMove(position: { clientX: number; clientY: number }) { return this.queueMove({ clientX: position.clientX, clientY: position.clientY }); }
   private queueMove(event: NonNullable<RemoteScreenViewer["pendingMove"]>["event"]) {
@@ -402,6 +404,8 @@ export class RemoteScreenViewer {
   }
   private sendInput(event: ScreenInputEvent) {
     if (!this.canReleaseInput(event) && !this.canInput()) return false;
+    if (event.kind === "key") { if (event.down) this.heldKeys.add(event.code); else this.heldKeys.delete(event.code); }
+    else if (event.kind === "button") { if (event.down) this.heldButtons.add(event.button); else this.heldButtons.delete(event.button); }
     this.send({ type: "input", desktopId: this.join.session.desktopId, displayId: this.join.session.display.id, displayRevision: this.join.session.display.revision,
       leaseId: this.lease!.id, sequence: ++this.sequence, frameSequence: this.picture!.sequence, expiresAt: this.picture!.expiresAt, event }); return true;
   }
@@ -412,7 +416,7 @@ export class RemoteScreenViewer {
   private fail(reason: string) { if (this.disposed) return; this.update({ state: "closed", reason, controlling: false, pending: false, fresh: false }); this.dispose(); }
   dispose() {
     if (this.disposed) return; this.send({ type: "disconnect" }); this.disposed = true; this.rtc?.stop();
-    this.clearMove(); this.clearWheel(); clearInterval(this.timer); this.closeDecoder(); this.frames.clear(); this.port?.close();
+    this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear(); clearInterval(this.timer); this.closeDecoder(); this.frames.clear(); this.port?.close();
     this.channel.close();
   }
 }

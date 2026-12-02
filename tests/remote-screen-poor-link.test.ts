@@ -213,7 +213,7 @@ async function setupTcpRig(opts: { keyBytes: number; deltaBytes: number; fps: nu
     shell: { openExternal: async () => {} },
   };
 
-  let captureCore: any, frameTimer: ReturnType<typeof setInterval> | undefined;
+  let captureCore: any, frameTimer: ReturnType<typeof setInterval> | undefined, capturePaused = false;
   const service = new ScreenService({
     electron, addon, stateDir: path.join(dir, "app"), platform: "darwin",
     hostControl: { ticket: (id: string) => screenServiceTicket(dir, id) },
@@ -223,7 +223,7 @@ async function setupTcpRig(opts: { keyBytes: number; deltaBytes: number; fps: nu
         send: (msg: any) => hooks.onMessage(msg), writeScreenFrame,
         getDisplayMedia: async () => {
           const track = { contentHint: "", getSettings: () => ({ cursor: "always", width: 1920, height: 1080 }), addEventListener: () => {}, stop: () => { if (frameTimer) clearInterval(frameTimer); } };
-          frameTimer = setInterval(() => { const r = frameResolvers.shift(); if (r) r({ done: false, value: { timestamp: ++frameTs * 1000, displayWidth: 1920, displayHeight: 1080, close() {} } }); }, Math.round(1000 / opts.fps));
+          frameTimer = setInterval(() => { if (capturePaused) return; const r = frameResolvers.shift(); if (r) r({ done: false, value: { timestamp: ++frameTs * 1000, displayWidth: 1920, displayHeight: 1080, close() {} } }); }, Math.round(1000 / opts.fps));
           return { getVideoTracks: () => [track], getTracks: () => [track] };
         },
         MediaStreamTrackProcessor: class { readable = { getReader: () => ({ read: () => new Promise(r => frameResolvers.push(r)), cancel: () => { if (frameTimer) clearInterval(frameTimer); } }) }; },
@@ -267,7 +267,7 @@ async function setupTcpRig(opts: { keyBytes: number; deltaBytes: number; fps: nu
   cleanups.push(() => viewer.dispose());
   await viewer.open({ url: `http://127.0.0.1:${proxy.port}`, publicKey: hub.auth.publicKey });
   await wait(() => viewer.state.fresh, 8000);
-  return { hub, service, viewer, states, posted, imp, proxy, configurePermission, get renderedFrames() { return renderedFrames; } };
+  return { hub, service, viewer, states, posted, imp, proxy, configurePermission, setCapturePaused: (v: boolean) => { capturePaused = v; }, get renderedFrames() { return renderedFrames; } };
 }
 
 it("sustains remote control across a constrained jittery TCP link (800 kbps, 240 ms RTT) without dropping", async () => {
@@ -296,7 +296,7 @@ it("sustains remote control across a constrained jittery TCP link (800 kbps, 240
   expect(rig.posted.filter(p => p.kind === "mouse").length).toBeGreaterThanOrEqual(8);
 }, 20_000);
 
-it("survives a brief 1.5 s TCP stall without dropping control", async () => {
+it("survives a brief 1.5 s TCP stall without dropping control, blocks unmatched stale key-ups, and still lifts remotely held keys", async () => {
   const rig = await setupTcpRig({
     keyBytes: 120_000, deltaBytes: 25_000, fps: 15,
     impairment: { bytesPerSec: 500_000, oneWayMs: 40, jitterMs: 10, blackhole: false },
@@ -305,18 +305,46 @@ it("survives a brief 1.5 s TCP stall without dropping control", async () => {
   await wait(() => rig.viewer.state.controlling);
   await new Promise(r => setTimeout(r, 400));
 
+  // 1. Brief 1.5 s stall (still inside freshness): survives intact.
   rig.imp.blackhole = true;
   await new Promise(r => setTimeout(r, 1500));
   rig.imp.blackhole = false;
   await new Promise(r => setTimeout(r, 500));
-
   expect(rig.viewer.state.controlling).toBe(true);
   expect(rig.viewer.state.fresh).toBe(true);
   expect(rig.posted.filter(p => p.kind === "releaseAll")).toHaveLength(0);
-  expect(rig.viewer.input({ kind: "key", code: "KeyC", down: true })).toBe(true);
-  expect(rig.viewer.input({ kind: "key", code: "KeyC", down: false })).toBe(true);
-  await wait(() => rig.posted.filter(p => p.kind === "key").length >= 2);
-}, 20_000);
+
+  // 2. Enter the !fresh grace window with capture paused: a newly tapped unheld
+  //    key/button has BOTH down and up blocked locally so unmatched up never
+  //    terminates the lease early; when frames resume inside grace, the same lease survives.
+  rig.setCapturePaused(true);
+  await wait(() => !rig.viewer.state.fresh, 3000);
+  expect(rig.viewer.state.controlling).toBe(true);
+  expect(rig.viewer.input({ kind: "key", code: "KeyX", down: true })).toBe(false);
+  expect(rig.viewer.input({ kind: "key", code: "KeyX", down: false })).toBe(false);
+  expect(rig.viewer.input({ kind: "button", x: 0.5, y: 0.5, button: 0, down: true, clicks: 1 })).toBe(false);
+  expect(rig.viewer.input({ kind: "button", x: 0.5, y: 0.5, button: 0, down: false, clicks: 1 })).toBe(false);
+  rig.setCapturePaused(false);
+  await wait(() => rig.viewer.state.fresh, 2000);
+  await new Promise(r => setTimeout(r, 300));
+  expect(rig.viewer.state.controlling).toBe(true);
+  expect(rig.posted.filter(p => p.kind === "key")).toHaveLength(0);
+  expect(rig.posted.filter(p => p.kind === "mouse")).toHaveLength(0);
+  expect(rig.posted.filter(p => p.kind === "releaseAll")).toHaveLength(0);
+
+  // 3. Contrast: a key actually pressed while fresh STILL allows its safety key-up
+  //    to pass during !fresh so held inputs are never trapped.
+  expect(rig.viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
+  await wait(() => rig.posted.filter(p => p.kind === "key").length === 1);
+  rig.setCapturePaused(true);
+  await wait(() => !rig.viewer.state.fresh, 3000);
+  // Whether the user lifts ShiftLeft during !fresh (returns true) or Hub's strict
+  // 2 s held-input timer already lifted it, Target receives ShiftLeft down + up and zero KeyX.
+  rig.viewer.input({ kind: "key", code: "ShiftLeft", down: false });
+  rig.setCapturePaused(false);
+  await wait(() => rig.posted.filter(p => p.kind === "key").length >= 2, 3000);
+  expect(rig.posted.filter(p => p.kind === "key").slice(0, 2).map(p => [p.args[0], p.args[1]])).toEqual([[0x38, true], [0x38, false]]);
+}, 25_000);
 
 it("preserves viewing across a longer stall, releases held input, never replays stale inputs or auto-resumes, and resumes in one click", async () => {
   const rig = await setupTcpRig({
