@@ -7,6 +7,41 @@ import { expect, it, vi } from "vitest";
 import { HubStore } from "../src/hub/store.js";
 import { RouteMonitor, routeMonitorSchema, type RouteAlert } from "../src/hub/route-monitor.js";
 import { desktopTls } from "../src/hub/desktop-tls.js";
+
+it("persists route changes and delivery receipts without rewriting stable state", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "route-monitor-writes-"));
+  const store = await HubStore.open(root);
+  try {
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','Alpha','unused')");
+    const conversation = await store.createConversation("owner", ["alpha"], "Route alerts", "writes");
+    const config = routeMonitorSchema.parse({
+      routes: [{ name: "VPS", url: "https://relay.test" }], botId: "alpha", conversationId: conversation.id,
+    });
+    let now = 1000, online = true;
+    const run = vi.spyOn(store.db, "run");
+    const writes = () => run.mock.calls.filter(([, values]) => values?.[0] === "route_monitor").length;
+    const notify = vi.fn(async () => undefined);
+    const monitor = new RouteMonitor(store, config, "fixture", notify, async () => online, () => now);
+    await monitor.tick();
+    await monitor.tick();
+    expect(writes()).toBe(0);
+    online = false;
+    await monitor.tick();
+    await monitor.tick();
+    expect(writes()).toBe(1);
+    now += 300_000;
+    await monitor.tick();
+    await monitor.tick();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(writes()).toBe(3);
+    online = true;
+    await monitor.tick();
+    await monitor.tick();
+    expect(writes()).toBe(4);
+    await monitor.stop();
+  } finally { await store.db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 it("alerts after five minutes, retries the Feishu path independently, survives restart and resets after recovery", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "route-monitor-")); const store = await HubStore.open(root);
   try {
