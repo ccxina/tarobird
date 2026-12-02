@@ -573,10 +573,18 @@ export class HubStore {
   /** Caller holds db.transaction. One ordinary queued input addressed to one
    * Bot, authored by the discussion's initiator. Its meaning lives in the
    * caller's turn record, never in this message's text or fields. */
+  /** Keep conversation message timestamps strictly non-decreasing so same-millisecond
+   * inserts (e.g. a continuation reply right after a steer or ask card) preserve
+   * exact creation order under `created_at` sorting across SQLite and clients. */
+  private async nextMessageCreatedAtInTransaction(conversationId: string): Promise<number> {
+    const now = Date.now();
+    const row = await this.db.get<{ maxAt: number | null }>("SELECT MAX(created_at) AS maxAt FROM messages WHERE conversation_id=?", [conversationId]);
+    return row?.maxAt !== null && row?.maxAt !== undefined && now <= row.maxAt ? row.maxAt + 1 : now;
+  }
   async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
     const message: Message = { groupDiscussion: input.marker, id: newId("msg"), conversationId: input.conversationId, authorId: input.userId, authorType: "user", blocks: [{ type: "text", text: input.text }, ...input.resources ?? []], previewUrl: null,
-      status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: Date.now() };
+      status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
     await this.saveMessage(message);
     await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.botId, input.botId]);
     return { message, event: await this.append(input.conversationId, "message.created", message) };
@@ -802,7 +810,7 @@ export class HubStore {
     if (input.replyTo && !await this.db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND status!='deleted' AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?)", [input.replyTo, conv.id, userId])) throw new HubError("reply_not_found", 404);
     // Freeze the addressed recipients in the existing message contract. This
     // also makes default @-only workers and explicit retries use the same set.
-    const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: Date.now() };
+    const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
     await this.saveMessage(message);
     let workbenchContextOmitted: "history_limit" | undefined;
     if (context) {
@@ -851,7 +859,7 @@ export class HubStore {
       validatePublication?.();
       const conv = await this.conversationRow(conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
-      const message: Message = { id: newId("msg"), conversationId, authorId: userId, authorType: "user", blocks: [block], status: "complete", version: 1, clientMsgId: requestId, createdAt: Date.now() };
+      const message: Message = { id: newId("msg"), conversationId, authorId: userId, authorType: "user", blocks: [block], status: "complete", version: 1, clientMsgId: requestId, createdAt: await this.nextMessageCreatedAtInTransaction(conversationId) };
       await this.saveMessage(message);
       return { message, event: await this.append(conversationId, "message.created", message) };
     });
@@ -902,7 +910,7 @@ export class HubStore {
   async historyNoticeInTransaction(conversationId: string, operationId: string, text: string): Promise<HubEvent | undefined> {
     const id = `history_${operationId}`;
     if (await this.db.get("SELECT 1 FROM messages WHERE id=?", [id])) return;
-    const message: Message = { id, conversationId, authorId: "system", authorType: "system", blocks: [{ type: "text", text }], status: "complete", version: 1, createdAt: Date.now() };
+    const message: Message = { id, conversationId, authorId: "system", authorType: "system", blocks: [{ type: "text", text }], status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conversationId) };
     await this.saveMessage(message);
     return this.append(conversationId, "message.created", message, false);
   }
@@ -936,7 +944,7 @@ export class HubStore {
     const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.requestId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: Date.now(), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
       await this.saveMessage(message);
       if (context) {
         const key = `workbench-context:${message.id}`, value = JSON.stringify(context), stored = await reserveWorkbenchHistory(this.db, key, value);
@@ -964,7 +972,7 @@ export class HubStore {
       const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { botSource: input.botSource, id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.clientMsgId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: Date.now(), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
       await this.saveMessage(message);
       await created?.(message);
       return { message, created: true, event: await this.append(conv.id, "message.created", message) };
@@ -1237,7 +1245,7 @@ export class HubStore {
       const author = original.authorType === "bot" ? await this.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [original.authorId]) : await this.db.get<{ name: string }>("SELECT name FROM users WHERE id=?", [original.authorId]);
       const originalAuthor = original.botSource ? `${original.botSource.botName} · ${original.botSource.hostName}` : author?.name ?? original.authorId;
       const title = source.parentId ? `${(await this.conversationRow(source.parentId)).title} / ${source.title}` : source.title;
-      const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks: forwardedBlocks(original.blocks, remapped), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions.length ? { mentions } : {}), ...(conv.type === "group" ? { groupRecipientKeys: mentions.map(botId => `local:${botId}`) } : {}), createdAt: Date.now(), forwardedFrom: { messageId: original.id, conversationId: source.id, conversationTitle: title, authorName: originalAuthor.slice(0, 256), createdAt: original.createdAt } };
+      const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks: forwardedBlocks(original.blocks, remapped), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions.length ? { mentions } : {}), ...(conv.type === "group" ? { groupRecipientKeys: mentions.map(botId => `local:${botId}`) } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), forwardedFrom: { messageId: original.id, conversationId: source.id, conversationTitle: title, authorName: originalAuthor.slice(0, 256), createdAt: original.createdAt } };
       if (original.previewUrl !== undefined) message.previewUrl = original.previewUrl;
       if (original.previewStyle) message.previewStyle = original.previewStyle;
       if (original.linkPreview) message.linkPreview = { ...original.linkPreview, ...(original.linkPreview.imageAttachmentId ? { imageAttachmentId: remapped.get(original.linkPreview.imageAttachmentId)! } : {}) };
@@ -1313,7 +1321,7 @@ export class HubStore {
       const extra = { ...block.extra };
       delete extra[RUN_PLAN_ACTIVITY];
       return { ...block, extra };
-    })), status: input.status ?? "complete", version: input.version ?? ((old?.version ?? 0) + 1), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? Date.now() });
+    })), status: input.status ?? "complete", version: input.version ?? ((old?.version ?? 0) + 1), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? await this.nextMessageCreatedAtInTransaction(input.conversationId) });
     validatePublication?.(message.blocks, old?.blocks ?? []);
     await this.saveMessage(message);
     return { message, event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message) };
@@ -1356,7 +1364,7 @@ export class HubStore {
       clientMsgId: input.clientMsgId,
       ...(input.replyTo ? { replyTo: input.replyTo } : {}),
       botSource: input.botSource,
-      createdAt: Date.now(),
+      createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId),
     });
     await this.saveMessage(message);
     return { message, event: await this.append(input.conversationId, "message.created", message), duplicate: false };
@@ -1427,7 +1435,7 @@ export class HubStore {
       const stoppedBus = await this.db.get("SELECT 1 FROM agent_bus_runs WHERE message_id=? AND coordinator_id=? AND stop_requested=1", [messageId, botId]);
       const recoveryText = stoppedBus ? "协作已按停止请求结束，收到的结果已保留，不会自动重试。"
         : reason === "interrupted" ? "实例在处理此消息时重启。已保留收到的结果；为避免重复执行，已停止自动重试。请检查结果后重新发送。" : "此消息未处理完成，请检查已收到的结果和实例状态后重新发送。";
-      const message: Message = { id, conversationId: input.conversation_id, authorId: botId, authorType: "bot", replyTo: messageId, version: 1, status: "error", createdAt: Date.now(), blocks: [{ type: "text", text: recoveryText }] };
+      const message: Message = { id, conversationId: input.conversation_id, authorId: botId, authorType: "bot", replyTo: messageId, version: 1, status: "error", createdAt: await this.nextMessageCreatedAtInTransaction(input.conversation_id), blocks: [{ type: "text", text: recoveryText }] };
       await this.saveMessage(message); events.push(await this.append(message.conversationId, "message.created", message));
       await this.db.run("UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?", [messageId, botId]);
       await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), botId, "delivery.failed", JSON.stringify({ messageId, reason, settled: events.length - 1 })]);

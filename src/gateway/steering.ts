@@ -139,6 +139,7 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
           // Same journaled adoption receipt as an owner steer; the Hub record is keyed by its owner client ID.
           void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
         } } : {}) });
+      if (accepted && isCurrentTurn()) await run.splitRunCard?.();
       return accepted ? { outcome: "accepted", ...source } : { outcome: "rejected", reason: "not_ready" };
     } catch (error) {
       return error instanceof EngineSteeringRejectedError ? { outcome: "rejected", reason: error.reason } : { outcome: "unknown", reason: "uncertain", ...source };
@@ -223,15 +224,32 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
       if (p.mode && (!channel.transport?.capabilities.includes(NATIVE_INPUT_CAPABILITY) || !await bridge.nativeInputCapability?.({ chatId: stableCoreNumericId(conversationKey), conversationKey }))) return { outcome: "rejected", reason: "unsupported" };
       if (!isCurrentTurn()) return { outcome: "rejected", reason: "stale" };
       try {
+        let sawNativeProgress = false;
+        let splitDone = false;
+        const splitOnce = () => {
+          if (splitDone || !isCurrentTurn()) return;
+          splitDone = true;
+          return run.splitRunCard?.();
+        };
+        const reportProgress = p.mode ? progressReporter(p) : undefined;
         const accepted = await bridge.steerActiveTurn!({ chatId: stableCoreNumericId(conversationKey), conversationKey,
           text: p.text, isCurrentTurn, throwOnError: true,
-          ...(p.mode ? { nativeInput: { id: nativeId(p.userId, p.requestId), onProgress: progressReporter(p) } } : {}),
+          ...(p.mode ? { nativeInput: { id: nativeId(p.userId, p.requestId), onProgress: progress => {
+            sawNativeProgress = true;
+            reportProgress!(progress);
+            // Split only once the engine actually takes the queued native input in
+            // (dequeued/received), never while it is still queued and withdrawable.
+            if (progress.state === "dequeued" || progress.state === "received") {
+              void splitOnce();
+            }
+          } } } : {}),
           ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? { onOutcome: application => {
             // The transport journals this observation for reconnect. It changes
             // only the original input receipt and never delivers new work.
             void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
           } } : {}),
         });
+        if (accepted && (!p.mode || !sawNativeProgress)) await splitOnce();
         return accepted ? { outcome: "accepted", ...source } : { outcome: "rejected", reason: "not_ready" };
       } catch (error) {
         return error instanceof EngineSteeringRejectedError

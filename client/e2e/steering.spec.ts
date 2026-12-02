@@ -229,3 +229,106 @@ test("OMP composer discovers a ready native steer within the initial polling win
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("steered follow-up streams below the steer message live, after reload, and on mobile (#381)", async ({ browser }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "steering-order-381-"));
+  const stateDir = path.join(root, "omp");
+  await mkdir(stateDir);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('alpha','omp','omp',?)", [hashSecret(secret)]);
+  const desktopContext = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const desktop = await desktopContext.newPage(), phone = await phoneContext.newPage();
+  let finishTurn = () => {};
+  let emitPostSteer: (() => Promise<void>) | undefined;
+  let gateway: GatewayChannel | undefined;
+  try {
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      secret,
+      botId: "alpha",
+      engine: "omp",
+      runtime: createCoreServiceRuntime(),
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前期分析进行中", delta: true });
+          emitPostSteer = async () => {
+            await input.onEngineEvent?.({ type: "assistant_text", text: "已切换到轻量方案继续执行", delta: true });
+          };
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "前期分析进行中\n\n已切换到轻量方案继续执行" };
+        },
+      },
+    });
+    const chat = await hub.store.createConversation("owner", ["alpha"], "omp 排序验收", "order_381");
+    for (const page of [desktop, phone]) {
+      await pair(page, hub);
+      await select(page, chat.title);
+    }
+
+    const assertOrder = async (page: Page) => {
+      const texts = await page.locator("[data-message-id]").allInnerTexts();
+      const idxTask = texts.findIndex((t) => t.includes("先做完整分析"));
+      const idxPre = texts.findIndex((t) => t.includes("前期分析进行中"));
+      const idxSteer = texts.findIndex((t) => t.includes("改用轻量方案"));
+      const idxPost = texts.findIndex((t) => t.includes("已切换到轻量方案继续执行"));
+      expect(idxTask).toBeGreaterThanOrEqual(0);
+      expect(idxPre).toBeGreaterThan(idxTask);
+      expect(idxSteer).toBeGreaterThan(idxPre);
+      expect(idxPost).toBeGreaterThan(idxSteer);
+      expect(texts[idxPre]).not.toContain("已切换到轻量方案继续执行");
+      expect(texts[idxPost]).not.toContain("前期分析进行中");
+    };
+
+    await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("先做完整分析");
+    await desktop.getByRole("button", { name: "发送消息", exact: true }).click();
+    for (const page of [desktop, phone]) {
+      await expect(page.getByText("前期分析进行中", { exact: true })).toBeVisible();
+    }
+
+    await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("改用轻量方案");
+    const steerBtn = desktop.getByRole("button", { name: "引导当前任务", exact: true });
+    if (!await steerBtn.isVisible()) await desktop.getByRole("button", { name: "更多聊天操作", exact: true }).click();
+    await steerBtn.click();
+    for (const page of [desktop, phone]) {
+      await expect(page.getByText("CLI 已接收引导", { exact: true })).toBeVisible();
+    }
+
+    // Stream follow-up while the turn is STILL LIVE and verify live DOM order on desktop + mobile.
+    await emitPostSteer?.();
+    for (const page of [desktop, phone]) {
+      await expect(page.locator("[data-message-id]").getByText("已切换到轻量方案继续执行", { exact: true })).toBeVisible();
+      await assertOrder(page);
+    }
+
+    finishTurn();
+    for (const page of [desktop, phone]) {
+      await expect(page.getByRole("button", { name: "停止当前轮次", exact: true })).toHaveCount(0, { timeout: 10_000 });
+      await assertOrder(page);
+    }
+
+    // Reload both desktop and phone to verify persisted order matches live order.
+    for (const page of [desktop, phone]) {
+      await page.reload();
+      await expect((page.viewportSize()?.width ?? 1360) <= 760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+      await select(page, chat.title);
+      await expect(page.locator("[data-message-id]").getByText("已切换到轻量方案继续执行", { exact: true })).toBeVisible();
+      await assertOrder(page);
+    }
+  } finally {
+    finishTurn();
+    await desktopContext.close().catch(() => {});
+    await phoneContext.close().catch(() => {});
+    await gateway?.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

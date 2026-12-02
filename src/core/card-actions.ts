@@ -2623,7 +2623,10 @@ async function runCoreCardChoice(input: {
       replyTo: input.replyTo, replyInThread: input.replyInThread, locale,
       abortSignal: abortController.signal, elementStream: cfg.elementStream !== false });
     const active = input.runtime.activeRuns.get(input.conversationKey);
-    if (active?.abortController === abortController) active.hasRunCard = Boolean(runCard);
+    if (active?.abortController === abortController) {
+      active.hasRunCard = Boolean(runCard);
+      active.splitRunCard = runCard?.splitContinuation;
+    }
     const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: input.chatId,
       conversationKey: input.conversationKey, replyTo: input.replyTo, replyInThread: input.replyInThread, locale });
     const handleEngineEvent = async (event: EngineStreamEvent): Promise<void> => {
@@ -2642,9 +2645,14 @@ async function runCoreCardChoice(input: {
         await deliverCoreUserInputRequest({ channel: input.channel, runtime: input.runtime,
           chatId: input.chatId, toolInput: event.toolInput, requestId: event.requestId, sessionId: event.sessionId,
           abortSignal: abortController.signal, isCurrentTurn,
-          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string) => isCurrentTurn() && input.bridge.steerActiveTurn!({
-            chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true,
-          }) } : {}),
+          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string) => {
+            if (!isCurrentTurn()) return false;
+            const accepted = await input.bridge.steerActiveTurn!({
+              chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true,
+            });
+            if (accepted && isCurrentTurn()) await runCard?.splitContinuation?.();
+            return accepted;
+          } } : {}),
           conversationKey: input.conversationKey, bridgeChatType: input.bridgeChatType,
           replyTo: input.replyTo, replyInThread: input.replyInThread, locale });
         return;
@@ -2707,19 +2715,25 @@ async function runCoreCardChoice(input: {
       abortSignal: abortController.signal,
       onApprovalRequest: async (request) => {
         runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
-        try { return await requestCoreApproval({
-        channel: input.channel,
-        runtime: input.runtime,
-        chatId: input.chatId,
-        conversationKey: input.conversationKey,
-        bridgeChatType: input.bridgeChatType,
-        requesterUserId: input.userId,
-        replyTo: input.replyTo,
-        replyInThread: input.replyInThread,
-        locale,
-        request,
-        abortSignal: AbortSignal.any([abortController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
-        }); } finally { runCard?.setPhase?.("working"); }
+        try {
+          const decision = await requestCoreApproval({
+            channel: input.channel,
+            runtime: input.runtime,
+            chatId: input.chatId,
+            conversationKey: input.conversationKey,
+            bridgeChatType: input.bridgeChatType,
+            requesterUserId: input.userId,
+            replyTo: input.replyTo,
+            replyInThread: input.replyInThread,
+            locale,
+            request,
+            abortSignal: AbortSignal.any([abortController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
+          });
+          if (request.toolName === "AskUserQuestion" && !abortController.signal.aborted && !request.abortSignal?.aborted) {
+            await runCard?.splitContinuation?.();
+          }
+          return decision;
+        } finally { runCard?.setPhase?.("working"); }
       },
       instructions: larkAgentInstructions({
         engine: cfg.engine,

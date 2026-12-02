@@ -1,0 +1,671 @@
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket } from "ws";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { blocksText, type CardElement, type Message } from "../src/client-protocol/index.js";
+import type { NativeInputObserver } from "../src/client-protocol/native-input.js";
+import { isRunActive, nativeRun } from "../src/client-protocol/run.js";
+import { EngineSteeringRejectedError, type EngineStreamEvent } from "../src/codex/adapter.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import type { CoreBridgeLike } from "../src/core/types.js";
+import type { GatewayChannel } from "../src/gateway/channel.js";
+import { attachGateway } from "../src/gateway/service.js";
+import { deviceProof, hashSecret } from "../src/hub/auth.js";
+import { HubServer } from "../src/hub/server.js";
+import { bootstrapTrusted } from "./helpers/pairing-invite.js";
+
+function visibleMessages(messages: Message[]): Message[] {
+  return messages.filter((m) => m.status !== "deleted");
+}
+
+function buttons(message: Message): CardElement[] {
+  const walk = (elements: CardElement[]): CardElement[] => elements.flatMap((item) => [item, ...walk(item.children ?? [])]);
+  return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((el) => el.type === "button") : []);
+}
+
+function runPhaseOf(message: Message): string | undefined {
+  for (const block of message.blocks) {
+    if (block.type === "card") {
+      const run = nativeRun(block);
+      if (run) return run.phase;
+    }
+  }
+  return undefined;
+}
+
+describe("steering and ask-card continuation timeline ordering (#381)", () => {
+  let root: string;
+  let stateDir: string;
+  let hub: HubServer;
+  let gateway: GatewayChannel | undefined;
+  let secret: string;
+  const sockets: WebSocket[] = [];
+  const keys = generateKeyPairSync("ed25519");
+  const publicKey = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "steer-ask-timeline-"));
+    stateDir = path.join(root, "instance");
+    await mkdir(stateDir);
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    hub = await HubServer.start({ stateDir: path.join(root, "hub") });
+    secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('alpha','Alpha','omp',?)", [hashSecret(secret)]);
+  });
+
+  afterEach(async () => {
+    sockets.splice(0).forEach((s) => s.terminate());
+    await gateway?.disconnect();
+    gateway = undefined;
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const until = async (check: () => Promise<boolean> | boolean, timeoutMs = 10_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!await check()) {
+      if (Date.now() > deadline) throw new Error("timeline_test_timeout");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  async function ownerHeaders(): Promise<{ Authorization: string; "Content-Type": string }> {
+    const device = { deviceId: "owner_dev", name: "owner", platform: "web" as const, publicKey };
+    await bootstrapTrusted(hub.auth, device);
+    const ws = new WebSocket(hub.url.replace("http", "ws") + "/ws");
+    sockets.push(ws);
+    const frames: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => {
+      const f = JSON.parse(raw.toString()) as Record<string, unknown>;
+      frames.push(f);
+      if (f.type === "snapshot.message") ws.send(JSON.stringify({ v: 1, type: "snapshot.ack", id: f.id, count: Number(f.index) + 1 }));
+    });
+    await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+    const next = async (type: string) => {
+      await until(() => frames.some((f) => f.type === type));
+      const idx = frames.findIndex((f) => f.type === type);
+      return frames.splice(idx, 1)[0]!;
+    };
+    const nonce = randomBytes(32).toString("base64url");
+    ws.send(JSON.stringify({ v: 1, type: "hello", deviceId: "owner_dev", nonce, protocolVersions: [1], capabilities: ["cards.v1"], cursors: {} }));
+    const challenge = await next("challenge");
+    ws.send(JSON.stringify({ v: 1, type: "auth", signature: sign(null, deviceProof("owner_dev", String(challenge.nonce), nonce), keys.privateKey).toString("base64") }));
+    const ready = await next("ready");
+    await next("sync.complete");
+    return { Authorization: `Bearer ${String(ready.sessionToken)}`, "Content-Type": "application/json" };
+  }
+
+  async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) {
+    return gateway!.transport.onCall!("interaction", {
+      receiptId,
+      conversationId: message.conversationId,
+      messageId: message.id,
+      userId: "owner",
+      actionId: button.actionId!,
+      value: button.value ?? {},
+      values,
+    });
+  }
+
+  async function steerStatus(headers: Record<string, string>, conversationId: string): Promise<{ supported: boolean; targetId?: string }> {
+    const res = await fetch(`${hub.url}/api/conversations/${conversationId}/steer?botId=alpha`, { headers });
+    expect(res.status).toBe(200);
+    return await res.json() as { supported: boolean; targetId?: string };
+  }
+
+  it.each([
+    { engine: "omp" as const, accumulatedResult: false },
+    { engine: "codex" as const, accumulatedResult: true },
+    { engine: "deepseek" as const, accumulatedResult: true },
+  ])("splits the streaming reply below an accepted explicit steer ($engine, accumulated=$accumulatedResult)", async ({ engine, accumulatedResult }) => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine, locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Steer timeline", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+    let steered = false;
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine,
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => { steered = true; return true; },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "第一阶段：正在分析现有结构。", delta: true });
+          await new Promise<void>((resolve) => { finishTurn = resolve; });
+          await input.onEngineEvent?.({ type: "assistant_text", text: "第二阶段：已按引导切换方案 B。", delta: true });
+          return {
+            text: accumulatedResult
+              ? "第一阶段：正在分析现有结构。\n\n第二阶段：已按引导切换方案 B。"
+              : "第二阶段：已按引导切换方案 B。",
+          };
+        },
+      },
+    });
+
+    const { message: userMsg } = await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u1", text: "开始长任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => {
+      const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+      return msgs.some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("第一阶段"));
+    });
+
+    const status = await steerStatus(headers, chat.id);
+    expect(status.supported).toBe(true);
+    expect(status.targetId).toBeTruthy();
+
+    const steerRes = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "steer_1", targetId: status.targetId, text: "改用方案 B" }),
+    });
+    expect(steerRes.status).toBe(200);
+    expect(steered).toBe(true);
+
+    // While the turn is STILL LIVE, the pre-steer bubble is already sealed above M_steer and the live bubble sits below M_steer.
+    await until(async () => {
+      const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+      return msgs.length === 4 && msgs[1]?.status === "complete" && msgs[3]?.authorType === "bot" && msgs[3]?.status === "streaming";
+    });
+    expect(emitEvent).toBeDefined();
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(msgs[0]!.id).toBe(userMsg.id);
+    expect(msgs[1]!.authorType).toBe("bot");
+    expect(msgs[1]!.status).toBe("complete");
+    expect(runPhaseOf(msgs[1]!)).toBe("done");
+    expect(isRunActive(runPhaseOf(msgs[1]!) as never)).toBe(false);
+    expect(blocksText(msgs[1]!.blocks)).toContain("第一阶段：正在分析现有结构。");
+    expect(blocksText(msgs[1]!.blocks)).not.toContain("第二阶段");
+
+    expect(msgs[2]!.authorType).toBe("user");
+    expect(blocksText(msgs[2]!.blocks)).toContain("改用方案 B");
+
+    expect(msgs[3]!.authorType).toBe("bot");
+    expect(msgs[3]!.status).toBe("complete");
+    expect(runPhaseOf(msgs[3]!)).toBe("done");
+    expect(blocksText(msgs[3]!.blocks)).toContain("第二阶段：已按引导切换方案 B。");
+    expect(blocksText(msgs[3]!.blocks)).not.toContain("第一阶段");
+
+    // Both Bot bubbles keep replyTo linked to the turn's original input and have strictly increasing timestamps.
+    expect(msgs[1]!.replyTo).toBe(userMsg.id);
+    expect(msgs[3]!.replyTo).toBe(userMsg.id);
+    for (let i = 1; i < msgs.length; i++) {
+      expect(msgs[i]!.createdAt).toBeGreaterThan(msgs[i - 1]!.createdAt);
+    }
+  });
+
+  it("does not split when an explicit steer is rejected", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Rejected steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => { throw new EngineSteeringRejectedError("queued"); },
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "正在执行主任务", delta: true });
+          await new Promise<void>((resolve) => { finishTurn = resolve; });
+          return { text: "主任务已完成" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_rej", text: "执行任务", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("正在执行主任务")));
+
+    const status = await steerStatus(headers, chat.id);
+    const res = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "steer_rej", targetId: status.targetId, text: "不应拆分" }),
+    });
+    expect(res.status).toBe(200);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const botMsgs = msgs.filter((m) => m.authorType === "bot");
+    expect(botMsgs).toHaveLength(1);
+    expect(blocksText(botMsgs[0]!.blocks)).toContain("主任务已完成");
+  });
+
+  it("splits Claude native input only upon adoption (dequeued/received), never while queued or withdrawn", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Claude native input", "direct");
+    const runtime = createCoreServiceRuntime();
+    const observers: NativeInputObserver[] = [];
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "claude",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        nativeInputCapability: async () => ({ sendNow: true, cancel: true, modelReceipt: true }),
+        steerActiveTurn: async (input) => {
+          if (input.nativeInput) {
+            observers.push(input.nativeInput);
+            input.nativeInput.onProgress({ state: "queued" });
+          }
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "第一段输出", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "第一段输出\n\n采纳后的回复" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_cl", text: "启动", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("第一段输出")));
+
+    const status = await steerStatus(headers, chat.id);
+    // 1) First native input is queued then cancelled (withdrawn) — must NOT split.
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "ni_1", targetId: status.targetId, text: "先撤回这条", mode: "message" }),
+    });
+    expect(observers).toHaveLength(1);
+    observers[0]!.onProgress({ state: "cancelled" });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot")).toHaveLength(1);
+
+    // 2) Second native input is queued (still 1 Bot bubble), then dequeued -> splits once, then received -> no double split.
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "ni_2", targetId: status.targetId, text: "真正采纳的补充", mode: "message" }),
+    });
+    expect(observers).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot")).toHaveLength(1);
+
+    observers[1]!.onProgress({ state: "dequeued" });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot").length === 2);
+    observers[1]!.onProgress({ state: "received" });
+    await emitEvent?.({ type: "assistant_text", text: "采纳后的回复", delta: true });
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const botMsgs = msgs.filter((m) => m.authorType === "bot");
+    expect(botMsgs).toHaveLength(2);
+    const adoptedIdx = msgs.findIndex((m) => blocksText(m.blocks).includes("真正采纳的补充"));
+    const bot1Idx = msgs.findIndex((m) => m.id === botMsgs[0]!.id);
+    const bot2Idx = msgs.findIndex((m) => m.id === botMsgs[1]!.id);
+    expect(bot1Idx).toBeLessThan(adoptedIdx);
+    expect(adoptedIdx).toBeLessThan(bot2Idx);
+    expect(blocksText(botMsgs[0]!.blocks)).toContain("第一段输出");
+    expect(blocksText(botMsgs[1]!.blocks)).toContain("采纳后的回复");
+    expect(blocksText(botMsgs[1]!.blocks)).not.toContain("第一段输出");
+  });
+
+  it("splits across consecutive mid-turn steers in strict chronological order", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Multi steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "段落一", delta: true });
+          await new Promise<void>((resolve) => { finishTurn = resolve; });
+          return { text: "段落一\n\n段落二\n\n段落三" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_multi", text: "开始", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("段落一")));
+
+    const status = await steerStatus(headers, chat.id);
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "ms_1", targetId: status.targetId, text: "第一次引导" }),
+    });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot").length === 2);
+    await emitEvent?.({ type: "assistant_text", text: "段落二", delta: true });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("段落二")));
+
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "ms_2", targetId: status.targetId, text: "第二次引导" }),
+    });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot").length === 3);
+    await emitEvent?.({ type: "assistant_text", text: "段落三", delta: true });
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs.map((m) => blocksText(m.blocks))).toEqual([
+      expect.stringContaining("开始"),
+      expect.stringContaining("段落一"),
+      expect.stringContaining("第一次引导"),
+      expect.stringContaining("段落二"),
+      expect.stringContaining("第二次引导"),
+      expect.stringContaining("段落三"),
+    ]);
+    for (let i = 1; i < msgs.length; i++) {
+      expect(msgs[i]!.createdAt).toBeGreaterThan(msgs[i - 1]!.createdAt);
+    }
+  });
+
+  it("places post-answer output below a blocking AskUserQuestion card and recalls empty pre-ask placeholders", async () => {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Ask card order", "direct");
+    const runtime = createCoreServiceRuntime();
+    let mode: "with-preface" | "immediate-ask" = "with-preface";
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        handleAuthorizedMessage: async (input) => {
+          if (mode === "with-preface") {
+            await input.onEngineEvent?.({ type: "assistant_text", text: "先向你确认发布策略：", delta: true });
+          } else {
+            await input.onEngineEvent?.({ type: "tool_use", toolName: "AskUserQuestion", toolUseId: "ask_1", toolInput: {} });
+          }
+          await input.onApprovalRequest?.({
+            engine: "omp",
+            toolName: "AskUserQuestion",
+            toolInput: {
+              questions: [{
+                header: "策略",
+                question: "选择哪种策略？",
+                options: [{ label: "稳妥模式" }, { label: "激进模式" }],
+              }],
+            },
+          });
+          await input.onEngineEvent?.({ type: "assistant_text", text: mode === "with-preface" ? "已按稳妥模式完成。" : "已直接按选择执行。", delta: true });
+          return { text: mode === "with-preface" ? "先向你确认发布策略：\n\n已按稳妥模式完成。" : "已直接按选择执行。" };
+        },
+      },
+    });
+
+    // Case A: With pre-question text -> [M_user, M_bot1, M_ask, M_bot2]
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_ask_1", text: "帮我发布", attachments: [], mentions: ["alpha"] });
+    let askCard!: Message;
+    await until(async () => {
+      const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+      const found = msgs.find((m) => buttons(m).some((b) => b.name === "askq_submit"));
+      if (found) { askCard = found; return true; }
+      return false;
+    });
+    const submitBtn1 = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await tap(askCard, submitBtn1, "ans_1", { q0: "0" });
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const turn1 = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(turn1).toHaveLength(4);
+    expect(blocksText(turn1[0]!.blocks)).toContain("帮我发布");
+    expect(turn1[1]!.authorType).toBe("bot");
+    expect(runPhaseOf(turn1[1]!)).toBe("done");
+    expect(blocksText(turn1[1]!.blocks)).toContain("先向你确认发布策略：");
+    expect(blocksText(turn1[1]!.blocks)).not.toContain("已按稳妥模式完成");
+    expect(turn1[2]!.id).toBe(askCard.id);
+    expect(turn1[3]!.authorType).toBe("bot");
+    expect(runPhaseOf(turn1[3]!)).toBe("done");
+    expect(blocksText(turn1[3]!.blocks)).toContain("已按稳妥模式完成。");
+    expect(blocksText(turn1[3]!.blocks)).not.toContain("先向你确认发布策略");
+
+    // Case B: Immediate AskUserQuestion with no pre-question text -> empty M_bot1 is recalled -> [M_user, M_ask, M_bot2]
+    mode = "immediate-ask";
+    const beforeCount = turn1.length;
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_ask_2", text: "直接问我", attachments: [], mentions: ["alpha"] });
+    let askCard2!: Message;
+    await until(async () => {
+      const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).slice(beforeCount);
+      const found = msgs.find((m) => buttons(m).some((b) => b.name === "askq_submit"));
+      if (found) { askCard2 = found; return true; }
+      return false;
+    });
+    const submitBtn2 = buttons(askCard2).find((b) => b.name === "askq_submit")!;
+    await tap(askCard2, submitBtn2, "ans_2", { q0: "1" });
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const turn2 = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).slice(beforeCount);
+    expect(turn2).toHaveLength(3);
+    expect(blocksText(turn2[0]!.blocks)).toContain("直接问我");
+    expect(turn2[1]!.id).toBe(askCard2.id);
+    expect(turn2[2]!.authorType).toBe("bot");
+    expect(blocksText(turn2[2]!.blocks)).toContain("已直接按选择执行。");
+    expect(turn2[2]!.createdAt).toBeGreaterThan(turn2[1]!.createdAt);
+  });
+
+  it("splits below an async user_input_request card answered into an active turn", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Async ask timeline", "direct");
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "先整理现有条目，有两点需要确认：", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "async_req_1",
+            toolInput: { questions: [{ title: "输出格式？", options: ["表格", "清单"] }] },
+          });
+          await new Promise<void>((resolve) => { finishTurn = resolve; });
+          await input.onEngineEvent?.({ type: "assistant_text", text: "收到，已按表格格式输出完毕。", delta: true });
+          return { text: "先整理现有条目，有两点需要确认：\n\n收到，已按表格格式输出完毕。" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_async", text: "整理数据", attachments: [], mentions: ["alpha"] });
+    let askCard!: Message;
+    await until(async () => {
+      const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+      const found = msgs.find((m) => buttons(m).some((b) => b.name === "askq_submit"));
+      if (found) { askCard = found; return true; }
+      return false;
+    });
+
+    const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await tap(askCard, submitBtn, "async_ans_1", { q0: "0" });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).filter((m) => m.authorType === "bot").length === 3);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(blocksText(msgs[1]!.blocks)).toContain("先整理现有条目");
+    expect(msgs[2]!.id).toBe(askCard.id);
+    expect(blocksText(msgs[3]!.blocks)).toContain("收到，已按表格格式输出完毕。");
+    expect(blocksText(msgs[3]!.blocks)).not.toContain("先整理现有条目");
+    expect(msgs[3]!.createdAt).toBeGreaterThan(msgs[2]!.createdAt);
+  });
+
+  it("recalls an empty trailing continuation bubble when a steer lands right before turn completion", async () => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Tail steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "主体工作已完成。", delta: true });
+          await new Promise<void>((resolve) => { finishTurn = resolve; });
+          // Turn ends with no new post-steer text (only accumulated pre-steer text).
+          return { text: "主体工作已完成。" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_tail", text: "执行", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("主体工作已完成")));
+
+    const status = await steerStatus(headers, chat.id);
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ botId: "alpha", requestId: "tail_1", targetId: status.targetId, text: "收尾补充" }),
+    });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).length === 4);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(3);
+    expect(blocksText(msgs[1]!.blocks)).toContain("主体工作已完成。");
+    expect(blocksText(msgs[2]!.blocks)).toContain("收尾补充");
+  });
+
+  it("splits below a Bot-to-Bot steer and preserves deduplicated messages wait reply aggregation", async () => {
+    const betaSecret = randomBytes(32).toString("base64url");
+    await hub.profile.update({ name: "LocalHost", revision: 0 });
+    await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('beta','Beta','codex',?)", [hashSecret(betaSecret)]);
+    const guard = async () => undefined;
+    await hub.botMessages.grant({ sourceHost: "LocalHost", sourceBot: "beta", targetBot: "alpha" }, guard);
+    const runtime = createCoreServiceRuntime();
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "阶段一完成", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          await input.onEngineEvent?.({ type: "assistant_text", text: "阶段二日志已核对", delta: true });
+          return { text: "阶段一完成\n\n阶段二日志已核对" };
+        },
+      },
+    });
+
+    const resolved = await hub.botMessages.local({
+      operation: "resolve",
+      host: "LocalHost",
+      bot: "alpha",
+      requestId: "bot_resolve_1",
+      data: {},
+    }, "beta", guard, true) as { conversationId: string };
+
+    const sent = await hub.botMessages.local({
+      operation: "send",
+      host: "LocalHost",
+      bot: "alpha",
+      conversation: resolved.conversationId,
+      requestId: "bot_req_1",
+      data: { text: "请核对服务", attachments: [] },
+    }, "beta", guard, true) as { conversationId: string; messageId: string };
+
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("阶段一完成")));
+
+    const steered = await hub.botMessages.local({
+      operation: "send",
+      host: "LocalHost",
+      bot: "alpha",
+      conversation: sent.conversationId,
+      requestId: "bot_steer_1",
+      data: { text: "顺便检查错误日志", attachments: [], delivery: "steer" },
+    }, "beta", guard, true) as { delivery?: { actual: string } };
+    expect(steered.delivery?.actual).toBe("steered");
+
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages).filter((m) => m.authorType === "bot").length === 2);
+    finishTurn();
+    await until(async () => !runtime.activeRuns.has(`lark:${sent.conversationId}`) && (await hub.store.pendingForBot("alpha")).length === 0);
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(blocksText(msgs[1]!.blocks)).toContain("阶段一完成");
+    expect(blocksText(msgs[2]!.blocks)).toContain("顺便检查错误日志");
+    expect(blocksText(msgs[3]!.blocks)).toContain("阶段二日志已核对");
+    expect(blocksText(msgs[3]!.blocks)).not.toContain("阶段一完成");
+
+    const waited = await hub.botMessages.local({
+      operation: "wait",
+      host: "LocalHost",
+      bot: "alpha",
+      conversation: sent.conversationId,
+      requestId: "bot_wait_1",
+      data: { messageId: sent.messageId },
+    }, "beta", guard, true) as { status: string; text: string };
+    expect(waited.status).toBe("completed");
+    expect(waited.text).toContain("阶段一完成");
+    expect(waited.text).toContain("阶段二日志已核对");
+    expect(waited.text.match(/阶段一完成/g)).toHaveLength(1);
+  });
+});

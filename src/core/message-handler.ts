@@ -2192,6 +2192,7 @@ async function runNormalizedCoreMessage(
       const activeHandle = input.runtime.activeRuns.get(normalized.conversationKey);
       if (activeHandle?.abortController === runController) {
         activeHandle.hasRunCard = Boolean(runCard);
+        activeHandle.splitRunCard = runCard?.splitContinuation;
       }
       const workspaceOverride = await resolveEngineWorkspace();
       const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: normalized.chatId,
@@ -2226,9 +2227,14 @@ async function runNormalizedCoreMessage(
               abortSignal: runController.signal,
               isCurrentTurn,
               ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? {
-                answerActiveTurn: async (text: string) => isCurrentTurn() && input.bridge.steerActiveTurn!({
-                  chatId: stableCoreNumericId(normalized.conversationKey), conversationKey: normalized.conversationKey, text, isCurrentTurn, throwOnError: true,
-                }),
+                answerActiveTurn: async (text: string) => {
+                  if (!isCurrentTurn()) return false;
+                  const accepted = await input.bridge.steerActiveTurn!({
+                    chatId: stableCoreNumericId(normalized.conversationKey), conversationKey: normalized.conversationKey, text, isCurrentTurn, throwOnError: true,
+                  });
+                  if (accepted && isCurrentTurn()) await runCard?.splitContinuation?.();
+                  return accepted;
+                },
               } : {}),
               conversationKey: normalized.conversationKey,
               bridgeChatType: normalized.bridgeChatType,
@@ -2576,19 +2582,25 @@ async function runNormalizedCoreMessage(
           disableRuntimeTimeout: cfg.disableRuntimeTimeout === true,
           onApprovalRequest: async (request) => {
             runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
-            try { return await requestCoreApproval({
-            channel: input.channel,
-            runtime: input.runtime,
-            chatId: normalized.chatId,
-            conversationKey: normalized.conversationKey,
-            bridgeChatType: normalized.bridgeChatType,
-            requesterUserId: normalized.bridgeUserId,
-            replyTo: normalized.messageId,
-            replyInThread: Boolean(normalized.threadId),
-            locale,
-            request,
-            abortSignal: AbortSignal.any([runController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
-          }); } finally { runCard?.setPhase?.("working"); }
+            try {
+              const decision = await requestCoreApproval({
+                channel: input.channel,
+                runtime: input.runtime,
+                chatId: normalized.chatId,
+                conversationKey: normalized.conversationKey,
+                bridgeChatType: normalized.bridgeChatType,
+                requesterUserId: normalized.bridgeUserId,
+                replyTo: normalized.messageId,
+                replyInThread: Boolean(normalized.threadId),
+                locale,
+                request,
+                abortSignal: AbortSignal.any([runController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
+              });
+              if (request.toolName === "AskUserQuestion" && !runController.signal.aborted && !request.abortSignal?.aborted) {
+                await runCard?.splitContinuation?.();
+              }
+              return decision;
+            } finally { runCard?.setPhase?.("working"); }
           },
           onEngineEvent: handleInitialEngineEvent,
           onTurnLockWait: handleTurnLockWait,
@@ -3220,6 +3232,8 @@ export interface CoreRunCardController {
   /** The original controller, never a newer conversation run, owns this fence. */
   isFinished?(): boolean;
   setPhase?(phase: "waiting_approval" | "waiting_answer" | "working"): void;
+  /** Seal the current native streaming reply and open a continuation bubble below a mid-turn steer or answered ask card. */
+  splitContinuation?(): Promise<void>;
   /** Start a new engine attempt so repair-turn text cannot reuse an earlier attempt's narration. */
   beginAnswerAttempt(): void;
   /** Resolve a terminal result against user-visible assistant text from this attempt. */
@@ -3332,21 +3346,101 @@ export async function createCoreRunCardController(input: {
   let degraded = false;
   let consecutiveFullUpdateFailures = 0;
   const FULL_UPDATE_DEGRADE_THRESHOLD = 2;
-  const tryUpdate = async (card: Record<string, unknown>, options?: CardUpdateOptions): Promise<boolean> => {
-    if (handle) {
-      return await updateManagedCard(input.channel, handle, card, options);
+  let segmentId = 0;
+  let splitPending = false;
+  const publishedRawTexts: string[] = [];
+  const isAskToolName = (name: string): boolean => /^AskUserQuestion$|^request_user_input/i.test(name);
+  const hasVisibleSegmentContent = (runState: CoreRunState): boolean => (
+    runState.blocks.some((block) =>
+      block.kind === "text"
+        ? cleanCardText(block.content, input.locale, { sources: runState.webSources }).trim().length > 0
+        : !isAskToolName(block.tool.toolName))
+    || runState.reasoning.content.trim().length > 0
+    || runState.plan !== undefined
+    || (runState.nativeRun?.entries.some((entry) => {
+      if (entry.kind === "question") return false;
+      if (entry.kind === "tool") return !isAskToolName(entry.name ?? "");
+      if (entry.kind === "thinking") return (entry.text ?? "").trim().length > 0;
+      if (entry.kind === "text" && !entry.name) {
+        return cleanCardText(entry.text ?? "", input.locale, { sources: runState.webSources }).trim().length > 0;
+      }
+      return true;
+    }) ?? false)
+  );
+  const stripPublishedTextPrefix = (text: string, preserveDirectives = false): string => {
+    if (!publishedRawTexts.length || !text) return text;
+    const currentTextBlocks = state.blocks.filter(
+      (block): block is Extract<CoreRunState["blocks"][number], { kind: "text" }> => block.kind === "text",
+    );
+    const currentTrimmed = currentTextBlocks.map((block) => block.content).join("").trim();
+    const lastCurrentTrimmed = currentTextBlocks.at(-1)?.content.trim() ?? "";
+    if (currentTrimmed && text.trim() === currentTrimmed) return text;
+    let remaining = text;
+    let matched = false;
+    let newlineOrEndBoundary = false;
+    for (const seg of publishedRawTexts) {
+      const trimmedSeg = seg.trim();
+      if (!trimmedSeg) continue;
+      if (remaining.startsWith(seg)) {
+        const after = remaining.slice(seg.length);
+        newlineOrEndBoundary = after.length === 0 || /^\n/.test(after);
+        remaining = after;
+        matched = true;
+        continue;
+      }
+      const trimmedRem = remaining.trimStart();
+      if (trimmedRem.startsWith(trimmedSeg)) {
+        const after = trimmedRem.slice(trimmedSeg.length);
+        const afterTrimmed = after.trimStart();
+        const safeBoundary = after.length === 0
+          || /^\s/.test(after)
+          || (currentTrimmed.length > 0 && afterTrimmed === currentTrimmed)
+          || (lastCurrentTrimmed.length > 0 && afterTrimmed === lastCurrentTrimmed);
+        if (safeBoundary) {
+          newlineOrEndBoundary = after.length === 0 || /^\n/.test(after);
+          remaining = after;
+          matched = true;
+          continue;
+        }
+      }
+      if (!matched) return text;
+      break;
     }
-    if (!input.channel.updateCard) {
+    if (!matched) return text;
+    const strippedPrefix = text.slice(0, text.length - remaining.length);
+    if (preserveDirectives && (/\[send-(?:file|image):|```file:|<tool\b/u.test(strippedPrefix))) {
+      return text;
+    }
+    const candidate = remaining.replace(/^\s+/, "");
+    const matchesCurrent = !currentTrimmed
+      || candidate.trim() === currentTrimmed
+      || candidate.trim().startsWith(currentTrimmed)
+      || (lastCurrentTrimmed.length > 0 && candidate.trim() === lastCurrentTrimmed)
+      || newlineOrEndBoundary;
+    return matchesCurrent ? candidate : text;
+  };
+  const tryUpdateTarget = async (
+    targetMessageId: string,
+    targetHandle: ManagedCardHandle | undefined,
+    card: Record<string, unknown>,
+    options?: CardUpdateOptions,
+  ): Promise<boolean> => {
+    if (targetHandle) {
+      return await updateManagedCard(input.channel, targetHandle, card, options);
+    }
+    if (!input.channel.updateCard || !targetMessageId) {
       return false;
     }
     try {
-      if (options) await input.channel.updateCard(sent.messageId, card, options);
-      else await input.channel.updateCard(sent.messageId, card);
+      if (options) await input.channel.updateCard(targetMessageId, card, options);
+      else await input.channel.updateCard(targetMessageId, card);
       return true;
     } catch {
       return false;
     }
   };
+  const tryUpdate = async (card: Record<string, unknown>, options?: CardUpdateOptions): Promise<boolean> =>
+    await tryUpdateTarget(sent.messageId, handle, card, options);
   // Re-send a card as a NEW message (not an in-place patch). Used as the terminal
   // fallback when every in-place update is rejected — a fresh send dodges the
   // post-interaction patch-revert an inline run card can hit, keeping the finished
@@ -3464,11 +3558,11 @@ export async function createCoreRunCardController(input: {
   // of obsolete frames that delays completion or wastes bandwidth.
   let fullUpdateQueued = false;
   const enqueueLiveUpdate = (): void => {
-    if (terminal || fullUpdateQueued) return;
+    if (terminal || splitPending || !sent.messageId || fullUpdateQueued) return;
     fullUpdateQueued = true;
     void enqueuePatch(async () => {
       fullUpdateQueued = false;
-      if (terminal || (nativeApp && publishedRevision === liveRevision)) return;
+      if (terminal || splitPending || !sent.messageId || (nativeApp && publishedRevision === liveRevision)) return;
       // A waiting patch may have been queued before the in-flight write failed.
       // It must obey the same backoff as new events and automatic retries.
       if (nativeApp && performance.now() < nativeRetryAt) { scheduleNativeRetry(); return; }
@@ -3624,6 +3718,20 @@ export async function createCoreRunCardController(input: {
   // not (the card was truncated or fell back to the tiny terminal card), the
   // caller delivers the answer as a separate text message so nothing is lost.
   const finalize = async (text?: string): Promise<CoreRunFinishResult> => {
+    if (
+      nativeApp
+      && publishedRawTexts.length > 0
+      && state.status === "done"
+      && !hasVisibleSegmentContent(state)
+      && !(text && cleanCardText(text, input.locale, { sources: state.webSources }).trim())
+    ) {
+      if (sent.messageId && input.channel.recallMessage) {
+        await input.channel.recallMessage(sent.messageId).catch(() => undefined);
+      }
+      sent = { messageId: "", fallback: false };
+      handle = undefined;
+      return { shown: true, reason: "fit" };
+    }
     // Byte-aware, not just char-count: Feishu's element limit is in BYTES (CJK is
     // ~3 bytes/char), so a long Chinese answer can be byte-truncated in the card
     // while its char length is well under the cap. Checking chars alone reported
@@ -3633,6 +3741,29 @@ export async function createCoreRunCardController(input: {
     const answerFitsCard = nativeApp || !text
       || (text.length <= CORE_CARD_ANSWER_MAX && Buffer.byteLength(text, "utf8") <= ELEMENT_CONTENT_MAX_BYTES);
     const fitReason: CoreRunFinishReason = answerFitsCard ? "fit" : "too-big";
+    if (!sent.messageId) {
+      const card = renderCoreRunCard(state, input.locale);
+      const freshManaged = await sendManagedCard(input.channel, input.chatId, card, {
+        ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+        ...(input.replyInThread ? { replyInThread: true } : {}),
+      });
+      if (freshManaged) {
+        handle = freshManaged;
+        sent = { messageId: freshManaged.messageId, fallback: false };
+        degraded = false;
+        consecutiveFullUpdateFailures = 0;
+        return { shown: answerFitsCard, reason: fitReason };
+      }
+      const freshInline = await trySendFreshInlineCard(card);
+      if (freshInline) {
+        handle = undefined;
+        sent = { messageId: freshInline.messageId, fallback: false };
+        degraded = false;
+        consecutiveFullUpdateFailures = 0;
+        return { shown: answerFitsCard, reason: fitReason };
+      }
+      return { shown: false, reason: answerFitsCard ? "update-failed" : "too-big" };
+    }
     if ((nativeApp || !degraded) && await tryUpdate(renderCoreRunCard(state, input.locale))) {
       consecutiveFullUpdateFailures = 0;
       return { shown: answerFitsCard, reason: fitReason };
@@ -3698,9 +3829,112 @@ export async function createCoreRunCardController(input: {
   };
   if (input.abortSignal?.aborted) stopping();
   else input.abortSignal?.addEventListener("abort", stopping, { once: true });
+  const splitContinuation = nativeApp ? async (): Promise<void> => {
+    if (terminal) return;
+    if (updateTimer) {
+      clearTimeout(updateTimer);
+      updateTimer = undefined;
+      updateDueAt = 0;
+    }
+    const mySegment = ++segmentId;
+    const oldState = state;
+    const oldSent = sent;
+    const oldHandle = handle;
+    const keepOld = hasVisibleSegmentContent(oldState);
+    let frozenState: CoreRunState | undefined;
+    if (keepOld) {
+      for (const block of oldState.blocks) {
+        if (block.kind === "text" && block.content.trim()) {
+          publishedRawTexts.push(block.content);
+        }
+      }
+      frozenState = {
+        ...oldState,
+        blocks: oldState.blocks.map((block) => block.kind === "text" ? { ...block, streaming: false } : block),
+        reasoning: { ...oldState.reasoning, active: false },
+        status: "done",
+        footer: null,
+      };
+    }
+    const nextState = initialCoreRunState(input.conversationKey, input.bridgeChatType);
+    if (oldState.goalObjective) nextState.goalObjective = oldState.goalObjective;
+    if (oldState.webSources) nextState.webSources = { ...oldState.webSources };
+    nextState.nativeRun = createRunRecord(oldState.nativeRun?.model, oldState.nativeRun?.effort);
+    nextState.nativeRun.phase = input.abortSignal?.aborted ? "stopping" : "working";
+    state = nextState;
+    answerAttemptStartBlock = 0;
+    sent = { messageId: "", fallback: false };
+    handle = undefined;
+    splitPending = true;
+    liveRevision = 0;
+    publishedRevision = -1;
+    firstLiveUpdateDone = false;
+    nativeFailures = 0;
+    nativeRetryAt = 0;
+    lastNativeUpdateAt = -Infinity;
+
+    await enqueuePatch(async () => {
+      if (oldSent.messageId) {
+        if (keepOld && frozenState) {
+          const updated = await tryUpdateTarget(oldSent.messageId, oldHandle, renderCoreRunCard(frozenState, input.locale));
+          if (!updated) {
+            await tryUpdateTarget(oldSent.messageId, oldHandle, renderCoreRunCardCompact(frozenState, input.locale));
+          }
+        } else if (input.channel.recallMessage) {
+          await input.channel.recallMessage(oldSent.messageId).catch(() => undefined);
+        }
+      }
+      if (segmentId !== mySegment) {
+        return;
+      }
+      if (terminal) {
+        splitPending = false;
+        return;
+      }
+      const renderedRevision = liveRevision;
+      const card = renderCoreRunCard(state, input.locale);
+      let nextHandle: ManagedCardHandle | undefined;
+      let nextSent: { messageId: string; fallback: boolean } = { messageId: "", fallback: true };
+      const managed = await sendManagedCard(input.channel, input.chatId, card, {
+        replyTo: input.replyTo,
+        ...(input.replyInThread ? { replyInThread: true } : {}),
+      });
+      if (managed) {
+        nextHandle = managed;
+        nextSent = { messageId: managed.messageId, fallback: false };
+      } else {
+        nextSent = await sendCoreCardWithFallback({
+          channel: input.channel,
+          chatId: input.chatId,
+          card,
+          fallbackText: hostT(input.locale, "任务处理中，可发送 /stop 停止。"),
+          options: coreReplyOptions(input.replyTo, input.replyInThread),
+          locale: input.locale,
+        });
+      }
+      if (segmentId !== mySegment) {
+        if (nextSent.messageId && input.channel.recallMessage) {
+          await input.channel.recallMessage(nextSent.messageId).catch(() => undefined);
+        }
+        return;
+      }
+      if (!nextSent.fallback && nextSent.messageId) {
+        handle = nextHandle;
+        sent = nextSent;
+        publishedRevision = renderedRevision;
+        lastNativeUpdateAt = performance.now();
+        firstLiveUpdateDone = true;
+      }
+      splitPending = false;
+      if (!terminal && sent.messageId && liveRevision > publishedRevision) {
+        scheduleUpdate(true);
+      }
+    });
+  } : undefined;
   return {
     isFinished: () => terminal,
     setPhase: (phase) => { if (!terminal && state.nativeRun && state.nativeRun.phase !== "stopping") { state.nativeRun.phase = phase; state.nativeRun.revision++; state.nativeRun.updatedAt = Date.now(); scheduleUpdate(true); } },
+    ...(splitContinuation ? { splitContinuation } : {}),
     apply: async (event) => {
       if (event.type === "plan_update" && event.continuation) {
         await enqueuePatch(async () => {
@@ -3749,11 +3983,11 @@ export async function createCoreRunCardController(input: {
     // Recovery creates a new adapter turn; the card retains sources from all
     // attempts in this run. Resolve before callers clean or split the answer.
     resolveFinalText: (text) => renderCodexWebCitations(
-      resolveCoreFinalAnswerText(state, text, answerAttemptStartBlock), input.locale,
+      resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text, true), answerAttemptStartBlock), input.locale,
       { sources: state.webSources, preserveUnresolved: true },
     ),
     beginDelivery: async (text): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, text, answerAttemptStartBlock);
+      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = { ...state, status: "delivering" };
@@ -3761,7 +3995,7 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     finish: async (text, options): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, text, answerAttemptStartBlock);
+      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       // Reuse the reducer so non-streaming engines (which emit no incremental
       // assistant_text) still get the final answer seeded into the block stream.
@@ -3772,7 +4006,7 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     failDelivery: async (text, errorText): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, text, answerAttemptStartBlock);
+      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = {
@@ -3785,7 +4019,7 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     finishPartial: async (text, errorText): Promise<CoreRunFinishResult> => {
-      const finalText = resolveCoreFinalAnswerText(state, text, answerAttemptStartBlock);
+      const finalText = resolveCoreFinalAnswerText(state, stripPublishedTextPrefix(text), answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       state = applyCoreEngineEvent(state, { type: "result", text: finalText });
       state = {
