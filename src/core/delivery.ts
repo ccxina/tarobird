@@ -79,7 +79,7 @@ export async function deliverCoreUserInputRequest(input: {
   runtime: CoreServiceRuntime;
   chatId: string;
   toolInput: unknown;
-  answerActiveTurn?: (text: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
   conversationKey?: string;
   bridgeChatType?: "private" | "group";
   replyTo?: string;
@@ -99,7 +99,7 @@ export async function deliverCoreUserInputRequest(input: {
     await new Promise<void>((resolve, reject) => {
       void requestCoreApproval({ ...input, request: { engine: "codex", toolName: "AskUserQuestion", toolInput },
         asyncQuestion: { nativeRequestId: input.requestId, nativeSessionId: input.sessionId, isCurrentTurn: input.isCurrentTurn, answerActiveTurn: input.answerActiveTurn },
-        onPresented: resolve,
+        onPresented: () => resolve(),
       }).then(() => resolve(), reject);
     });
   })();
@@ -122,7 +122,7 @@ export async function sendTrackedCoreChoiceCard(input: {
   options?: CoreSendOptions;
   locale: Locale;
   preserveBody?: boolean;
-  answerActiveTurn?: (text: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchorMessageId?: string) => Promise<boolean>;
 }): Promise<void> {
   const managed = await sendManagedCard(input.channel, input.chatId, input.card, {
     ...(input.options?.replyTo ? { replyTo: input.options.replyTo } : {}),

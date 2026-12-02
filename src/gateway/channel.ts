@@ -23,7 +23,7 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import type { CardActionEvent, CommentEvent, NormalizedMessage, RejectEvent } from "../core/channel-events.js";
 import { z } from "zod";
-import { CHUNK_BYTES, blocksText, conversationSchema, messageSchema, type Block, type CardElement, type Conversation, type Json, type Message } from "../client-protocol/index.js";
+import { CHUNK_BYTES, blocksText, conversationSchema, idSchema, messageSchema, type Block, type CardElement, type Conversation, type Json, type Message } from "../client-protocol/index.js";
 import { newId } from "../hub/store.js";
 import { withChannelProfile } from "./platform-profile.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
@@ -422,7 +422,12 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const raw = z.record(z.string(), z.unknown()).parse(card);
     // Always consume producer-only grouping: translation would otherwise keep it
     // as an unknown property and bypass the Hub capability gate.
-    const { appRun, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    const { appRun, appRunSegment, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    const runSegment = z.object({
+      index: z.number().int().nonnegative(),
+      afterMessageId: idSchema.optional(),
+      afterClientMsg: z.object({ userId: idSchema, requestId: idSchema }).strict().optional(),
+    }).strict().safeParse(appRunSegment);
     let translated = translateCard(fallback, () => this.transport.options.onWarning?.("card_property_preserved"));
     const queue = queueNoticeSchema.safeParse(appQueue);
     if (queue.success) translated = { ...translated, extra: { ...translated.extra, appQueue: queue.data } };
@@ -490,7 +495,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // scoped summary. Each member keeps its own message, journal and status.
     const group = scopesSupported && bundle.background && background.success && background.data.origin === "bound" && this.transport.capabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY)
       ? backgroundTaskGroupSourceSchema.safeParse(appScopedGroup) : undefined;
-    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
+    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), ...(!bundle.background && runSegment.success ? { nativeRunSegment: runSegment.data } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {

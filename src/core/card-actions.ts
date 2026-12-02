@@ -133,7 +133,7 @@ export async function requestCoreApproval(input: {
   locale?: Locale;
   request: EngineApprovalRequest;
   asyncQuestion?: PendingCoreApproval["asyncQuestion"];
-  onPresented?: () => void;
+  onPresented?: (messageId?: string) => void;
   abortSignal?: AbortSignal;
 }): Promise<EngineApprovalDecision> {
   if (input.abortSignal?.aborted) {
@@ -220,7 +220,7 @@ export async function requestCoreApproval(input: {
         replyInThread: input.replyInThread,
         locale: input.locale,
       });
-      pending.presentation = (async () => {
+      pending.presentation = (async (): Promise<string | undefined> => {
         // Prefer a CardKit managed card: the form can then be turned read-only
         // IN PLACE after submit (CardKit updates survive post-interaction, where
         // im.message.patch reverts a just-submitted form). Track the handle on
@@ -236,10 +236,10 @@ export async function requestCoreApproval(input: {
             if (pending.closedCard) await updateManagedCard(input.channel, handle, pending.closedCard);
             else await input.channel.recallMessage?.(handle.messageId);
           }
-          return;
+          return handle.messageId;
         }
-        if (!input.runtime.pendingApprovals.has(requestId)) return;
-        await sendCoreCardWithFallback({
+        if (!input.runtime.pendingApprovals.has(requestId)) return undefined;
+        const sent = await sendCoreCardWithFallback({
           channel: input.channel,
           chatId: input.chatId,
           card: askCard,
@@ -253,7 +253,8 @@ export async function requestCoreApproval(input: {
           options: coreReplyOptions(input.replyTo, input.replyInThread),
           locale: input.locale ?? "zh",
         });
-      })().then(() => input.onPresented?.()).catch((error) => {
+        return sent.messageId || undefined;
+      })().then((messageId) => input.onPresented?.(messageId)).catch((error) => {
         cleanup();
         reject(error instanceof Error ? error : new Error(String(error)));
       });
@@ -2016,7 +2017,7 @@ export async function handleCoreCardAction(input: {
 
     // Native asynchronous questions can leave the originating turn waiting.
     // Deliver its answer into that same turn instead of deadlocking behind it.
-    if (await choiceCard.answerActiveTurn?.(text)) return true;
+    if (await choiceCard.answerActiveTurn?.(text, choiceCard.messageId || input.event.messageId)) return true;
 
     // Do not await the queued engine turn here. Lark keeps the tapped card
     // interaction-locked until this callback returns; waiting for a busy queue
@@ -2506,7 +2507,7 @@ async function submitAsyncQuestion(
   if (context.isCurrentTurn?.()) {
     if (!context.answerActiveTurn) return "retry";
     try {
-      if (await context.answerActiveTurn(text)) { onProgress?.("sent"); return "accepted"; }
+      if (await context.answerActiveTurn(text, pending.managedCard?.messageId ?? input.event.messageId)) { onProgress?.("sent"); return "accepted"; }
       // A false return is a definite rejection. Retry only if the origin is
       // still running; if it just finished, normal queue admission is safe.
       if (context.isCurrentTurn()) return "retry";
@@ -2646,13 +2647,14 @@ async function runCoreCardChoice(input: {
         await deliverCoreUserInputRequest({ channel: input.channel, runtime: input.runtime,
           chatId: input.chatId, toolInput: event.toolInput, requestId: event.requestId, sessionId: event.sessionId,
           abortSignal: abortController.signal, isCurrentTurn,
-          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string) => {
+          ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? { answerActiveTurn: async (text: string, anchorMessageId?: string) => {
             if (!isCurrentTurn()) return false;
             const split = createSteerSplitCoordinator({
               bridge: input.bridge,
               engine: cfg.engine,
               isCurrentTurn,
               splitRunCard: runCard?.splitContinuation,
+              ...(anchorMessageId ? { splitAnchor: { afterMessageId: anchorMessageId } } : {}),
             });
             const accepted = await input.bridge.steerActiveTurn!({
               chatId: bridgeChatId, conversationKey: input.conversationKey, text, isCurrentTurn, throwOnError: true, onOutcome: split.onOutcome,
@@ -2752,7 +2754,8 @@ async function runCoreCardChoice(input: {
       onEngineEvent: handleEngineEvent,
     });
     await recordBridgeTurnUsage(input.stateDir, result.usage, cfg.budgetUsd);
-    generatedText = runCard?.resolveFinalText(result.text) ?? result.text;
+    await runCard?.settlePendingSplits?.();
+    generatedText = runCard?.resolveFinalText(result.text, result.finalTextScope) ?? result.text;
     // Keep the run visibly delivering until files and other post-turn output
     // are confirmed. The same card owns the final text; do not post it twice.
     const cardText = cleanCardText(generatedText, locale);

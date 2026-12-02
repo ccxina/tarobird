@@ -2668,6 +2668,17 @@ export class OmpRpcAdapter implements CodexAdapter {
         ...(timedOut ? { timedOut: true } : {}),
       });
     };
+    const markAskSplitIfActive = () => {
+      // Core splits the native reply card after a blocking AskUserQuestion
+      // whenever the turn/request is not aborted. Track the post-ask segment
+      // boundary so subsequent assistant message_end replies keep
+      // finalTextScope: "segment" and never lose repeated headings.
+      if (turn && !turn.settled && !abortSignal.aborted) {
+        turn.hadLiveSplit = true;
+        turn.segmentTextChunks = [];
+        turn.segmentFinalText = "";
+      }
+    };
 
     try {
       if (req.method === "confirm") {
@@ -2716,6 +2727,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -2750,6 +2762,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -2809,6 +2822,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -2866,6 +2880,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;

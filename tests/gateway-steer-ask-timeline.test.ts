@@ -25,6 +25,10 @@ function buttons(message: Message): CardElement[] {
   return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((el) => el.type === "button") : []);
 }
 
+function hasStopButton(message: Message): boolean {
+  return buttons(message).some((b) => (b.value as Record<string, unknown> | undefined)?.cctb_lark === "stop");
+}
+
 function runPhaseOf(message: Message): string | undefined {
   for (const block of message.blocks) {
     if (block.type === "card") {
@@ -913,7 +917,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(msgs[1]!.status).toBe("complete");
     expect(runPhaseOf(msgs[1]!)).toBe("done");
     expect(blocksText(msgs[1]!.blocks)).toContain("旧卡已发布内容");
-    expect(buttons(msgs[1]!).some((b) => b.name === "stop_run")).toBe(false);
+    expect(hasStopButton(msgs[1]!)).toBe(false);
     expect(msgs[3]!.status).toBe("complete");
     expect(runPhaseOf(msgs[3]!)).toBe("done");
     expect(blocksText(msgs[3]!.blocks)).toContain("新卡续答完成");
@@ -993,14 +997,17 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
 
     const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
     const texts = msgs.map((m) => blocksText(m.blocks));
-    const idx1 = texts.findIndex((t) => t.includes("BEFORE-FIRST"));
-    const idxMid = texts.findIndex((t) => t.includes("BETWEEN-STEERS"));
-    const idx3 = texts.findIndex((t) => t.includes("AFTER-SECOND"));
-    expect(idx1).toBeGreaterThan(0);
-    expect(idxMid).toBeGreaterThan(idx1);
-    expect(idx3).toBeGreaterThan(idxMid);
-    expect(texts[idxMid]).not.toContain("BEFORE-FIRST");
-    expect(texts[idxMid]).not.toContain("AFTER-SECOND");
+    expect(texts).toHaveLength(6);
+    expect(texts[0]).toContain("开始多段");
+    expect(texts[1]).toContain("BEFORE-FIRST");
+    expect(texts[2]).toContain("STEER-ONE");
+    expect(texts[3]).toContain("BETWEEN-STEERS");
+    expect(texts[3]).not.toContain("BEFORE-FIRST");
+    expect(texts[3]).not.toContain("AFTER-SECOND");
+    expect(texts[4]).toContain("STEER-TWO");
+    expect(texts[5]).toContain("AFTER-SECOND");
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse().map((m) => blocksText(m.blocks));
+    expect(listed.map((t) => t.trim())).toEqual(texts.map((t) => t.trim()));
   });
 
   it("preserves segment-scoped repeated headings on continuation card with 0 post-steer deltas (#381)", async () => {
@@ -1200,7 +1207,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(msgsDuringOutage[1]!.status).toBe("complete");
     expect(runPhaseOf(msgsDuringOutage[1]!)).toBe("done");
     expect(blocksText(msgsDuringOutage[1]!.blocks)).toContain("持久旧卡正文");
-    expect(buttons(msgsDuringOutage[1]!).some((b) => b.name === "stop_run")).toBe(false);
+    expect(hasStopButton(msgsDuringOutage[1]!)).toBe(false);
 
     const waited = await hub.botMessages.local({
       operation: "wait",
@@ -1220,6 +1227,229 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     const msgsAfterRecovery = visibleMessages((await hub.store.snapshot("owner", sent.conversationId)).messages);
     expect(msgsAfterRecovery[1]!.status).toBe("complete");
     expect(runPhaseOf(msgsAfterRecovery[1]!)).toBe("done");
-    expect(buttons(msgsAfterRecovery[1]!).some((b) => b.name === "stop_run")).toBe(false);
+    expect(hasStopButton(msgsAfterRecovery[1]!)).toBe(false);
+  });
+
+  it("awaits in-flight frozen segments before deduplicating a cumulative turn final answer (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Cumulative fast finish", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    const outcomes: Array<(o: { status: "applied"; via: "fold" }) => void> = [];
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          outcomes.push(steerInput.onOutcome as (o: { status: "applied"; via: "fold" }) => void);
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "BEFORE-FIRST", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "BEFORE-FIRST\n\nBETWEEN-STEERS\n\nAFTER-SECOND", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_fast_cum", text: "累计快速收尾", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("BEFORE-FIRST")));
+
+    const originalSend = gateway.send.bind(gateway);
+    let releaseMidPublish!: () => void;
+    let midPaused = false;
+    let sendCount = 0;
+    gateway.send = async (chatId, content, options) => {
+      sendCount++;
+      if (sendCount === 1) {
+        midPaused = true;
+        await new Promise<void>((resolve) => { releaseMidPublish = resolve; });
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    const status = await steerStatus(headers, chat.id);
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "fc_1", targetId: status.targetId, text: "FIRST-STEER" }),
+    });
+    await until(() => outcomes.length === 1);
+    outcomes[0]!({ status: "applied", via: "fold" });
+    await until(() => midPaused);
+
+    await emitEvent?.({ type: "assistant_text", text: "BETWEEN-STEERS", delta: true });
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "fc_2", targetId: status.targetId, text: "SECOND-STEER" }),
+    });
+    await until(() => outcomes.length === 2);
+    outcomes[1]!({ status: "applied", via: "fold" });
+
+    // End the turn FIRST (entering final-text resolution) BEFORE releasing the paused middle card publish.
+    finishTurn();
+    await new Promise((r) => setTimeout(r, 80));
+    releaseMidPublish();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const texts = msgs.map((m) => blocksText(m.blocks));
+    expect(texts).toHaveLength(6);
+    expect(texts[1]).toContain("BEFORE-FIRST");
+    expect(texts[2]).toContain("FIRST-STEER");
+    expect(texts[3]).toContain("BETWEEN-STEERS");
+    expect(texts[4]).toContain("SECOND-STEER");
+    expect(texts[5]).toContain("AFTER-SECOND");
+    expect(texts[5]).not.toContain("BEFORE-FIRST");
+    expect(texts[5]).not.toContain("BETWEEN-STEERS");
+  });
+
+  it("never lets a late 503-retried older segment auto-seal a newer still-streaming segment (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Late retry order", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    const outcomes: Array<(o: { status: "applied"; via: "fold" }) => void> = [];
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          outcomes.push(steerInput.onOutcome as (o: { status: "applied"; via: "fold" }) => void);
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "SEG-ZERO", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "SEG-TWO-LIVE\nSEG-TWO-DONE", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_retry_seal", text: "迟到补卡不封新卡", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("SEG-ZERO")));
+
+    // Fail creation of Segment 1 (index 1) with 503 until Segment 2 (index 2) is live and streaming.
+    const originalSend = gateway.send.bind(gateway);
+    let failSeg1 = true;
+    gateway.send = async (chatId, content, options) => {
+      const seg = (content as { card?: { appRunSegment?: { index?: number } } }).card?.appRunSegment?.index;
+      if (failSeg1 && seg === 1) {
+        throw new Error("fixture_seg1_503");
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    const status = await steerStatus(headers, chat.id);
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "rs_1", targetId: status.targetId, text: "STEER-A" }),
+    });
+    await until(() => outcomes.length === 1);
+    outcomes[0]!({ status: "applied", via: "fold" });
+    await emitEvent?.({ type: "assistant_text", text: "SEG-ONE-DELAYED", delta: true });
+
+    await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "rs_2", targetId: status.targetId, text: "STEER-B" }),
+    });
+    await until(() => outcomes.length === 2);
+    outcomes[1]!({ status: "applied", via: "fold" });
+    await emitEvent?.({ type: "assistant_text", text: "SEG-TWO-LIVE", delta: true });
+
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("SEG-TWO-LIVE")));
+
+    // Lift 503 while the turn is STILL running so Segment 1 retries and lands on Hub.
+    failSeg1 = false;
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("SEG-ONE-DELAYED")));
+
+    const liveMsgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const liveTexts = liveMsgs.map((m) => blocksText(m.blocks));
+    expect(liveTexts).toHaveLength(6);
+    expect(liveTexts[2]).toContain("STEER-A");
+    expect(liveTexts[3]).toContain("SEG-ONE-DELAYED");
+    expect(liveMsgs[3]!.status).toBe("complete");
+    expect(runPhaseOf(liveMsgs[3]!)).toBe("done");
+    expect(liveTexts[4]).toContain("STEER-B");
+    expect(liveTexts[5]).toContain("SEG-TWO-LIVE");
+    // Critical invariant: Segment 2 MUST remain actively streaming with its Stop button!
+    expect(liveMsgs[5]!.status).toBe("streaming");
+    expect(isRunActive(runPhaseOf(liveMsgs[5]!) as never)).toBe(true);
+    expect(hasStopButton(liveMsgs[5]!)).toBe(true);
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+    const finalMsgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(finalMsgs).toHaveLength(6);
+    expect(finalMsgs[5]!.status).toBe("complete");
+    expect(runPhaseOf(finalMsgs[5]!)).toBe("done");
+    expect(blocksText(finalMsgs[5]!.blocks)).toContain("SEG-TWO-DONE");
+  });
+
+  it("preserves repeated headings after a blocking AskUserQuestion split when finalTextScope is segment (#381)", async () => {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Blocking ask heading", "direct");
+    const runtime = createCoreServiceRuntime();
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        handleAuthorizedMessage: async (input) => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "Status", delta: true });
+          const decision = await input.onApprovalRequest?.({
+            engine: "omp",
+            toolName: "AskUserQuestion",
+            toolInput: {
+              questions: [{ header: "Confirm", question: "Proceed?", multiSelect: false, options: [{ label: "Ready" }, { label: "Wait" }] }],
+            },
+            cwd: stateDir,
+            sessionId: "omp-ask-e2e",
+            abortSignal: input.abortSignal,
+          });
+          expect(decision?.behavior).toBe("allow");
+          // 0 post-ask deltas: only final message_end text repeating "Status" heading.
+          return { text: "Status\nEverything is ready.", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_ask_head", text: "确认继续", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askMsg = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+    const submitBtn = buttons(askMsg).find((b) => b.name === "askq_submit")!;
+    await tap(askMsg, submitBtn, "ask_head_submit_1", { q0: "0" });
+
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+    const msgs = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    expect(msgs).toHaveLength(4);
+    expect(blocksText(msgs[1]!.blocks)).toContain("Status");
+    expect(blocksText(msgs[3]!.blocks)).toContain("Status");
+    expect(blocksText(msgs[3]!.blocks)).toContain("Everything is ready.");
   });
 });

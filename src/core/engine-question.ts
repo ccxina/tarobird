@@ -11,13 +11,14 @@ export async function deliverEngineQuestion(event: EngineStreamEvent, input:
   if (event.type !== "user_input_request") return false;
   await deliverCoreUserInputRequest({ ...input, toolInput: event.toolInput, requestId: event.requestId, sessionId: event.sessionId,
     ...(input.bridge.supportsSteering?.() && input.bridge.steerActiveTurn ? {
-      answerActiveTurn: async (text: string) => {
+      answerActiveTurn: async (text: string, anchorMessageId?: string) => {
         if (!input.isCurrentTurn()) return false;
         const split = createSteerSplitCoordinator({
           bridge: input.bridge,
           engine: input.engine,
           isCurrentTurn: input.isCurrentTurn,
           splitRunCard: input.runtime.activeRuns.get(input.conversationKey)?.splitRunCard,
+          ...(anchorMessageId ? { splitAnchor: { afterMessageId: anchorMessageId } } : {}),
         });
         const accepted = await input.bridge.steerActiveTurn!({
           chatId: stableCoreNumericId(input.conversationKey), conversationKey: input.conversationKey,

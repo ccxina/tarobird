@@ -1,5 +1,6 @@
 import type { NativeInputObserver } from "../client-protocol/native-input.js";
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
+import type { CoreContinuationAnchor } from "./runtime.js";
 import type { CoreBridgeLike } from "./types.js";
 
 /**
@@ -17,7 +18,8 @@ export function createSteerSplitCoordinator(input: {
   bridge: CoreBridgeLike;
   engine?: string;
   isCurrentTurn: () => boolean;
-  splitRunCard?: () => Promise<void>;
+  splitRunCard?: (anchor?: CoreContinuationAnchor) => Promise<void>;
+  splitAnchor?: CoreContinuationAnchor;
   mode?: "message";
   reportOutcome?: (application: SteeringApplication) => void;
   reportNativeProgress?: NativeInputObserver["onProgress"];
@@ -34,7 +36,7 @@ export function createSteerSplitCoordinator(input: {
   const splitOnce = (): Promise<void> | undefined => {
     if (splitDone || !input.isCurrentTurn()) return splitPromise;
     splitDone = true;
-    splitPromise = input.splitRunCard?.();
+    splitPromise = input.splitRunCard?.(input.splitAnchor);
     return splitPromise;
   };
   return {

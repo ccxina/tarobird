@@ -140,6 +140,7 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
         engine,
         isCurrentTurn,
         splitRunCard: run.splitRunCard,
+        splitAnchor: { afterClientMsg: { userId: p.userId, requestId: p.requestId } },
         ...(channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {
           reportOutcome: application => {
             // Same journaled adoption receipt as an owner steer; the Hub record is keyed by its owner client ID.
@@ -239,6 +240,7 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
           engine,
           isCurrentTurn,
           splitRunCard: run.splitRunCard,
+          splitAnchor: { ...(p.messageId ? { afterMessageId: p.messageId } : {}), afterClientMsg: { userId: p.userId, requestId: p.requestId } },
           mode: p.mode,
           ...(p.mode ? { reportNativeProgress: progressReporter(p) } : {}),
           ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {

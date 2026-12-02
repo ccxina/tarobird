@@ -576,10 +576,10 @@ export class HubStore {
   /** Keep conversation message timestamps strictly non-decreasing so same-millisecond
    * inserts (e.g. a continuation reply right after a steer or ask card) preserve
    * exact creation order under `created_at` sorting across SQLite and clients. */
-  private async nextMessageCreatedAtInTransaction(conversationId: string): Promise<number> {
+  private async nextMessageCreatedAtInTransaction(conversationId: string, minStep = 1): Promise<number> {
     const now = Date.now();
     const row = await this.db.get<{ maxAt: number | null }>("SELECT MAX(created_at) AS maxAt FROM messages WHERE conversation_id=?", [conversationId]);
-    return row?.maxAt !== null && row?.maxAt !== undefined && now <= row.maxAt ? row.maxAt + 1 : now;
+    return row?.maxAt !== null && row?.maxAt !== undefined && now < row.maxAt + minStep ? row.maxAt + minStep : now;
   }
   async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
@@ -944,7 +944,7 @@ export class HubStore {
     const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.requestId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id, 4), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
       await this.saveMessage(message);
       if (context) {
         const key = `workbench-context:${message.id}`, value = JSON.stringify(context), stored = await reserveWorkbenchHistory(this.db, key, value);
@@ -972,7 +972,7 @@ export class HubStore {
       const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { botSource: input.botSource, id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.clientMsgId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id, 4), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
       await this.saveMessage(message);
       await created?.(message);
       return { message, created: true, event: await this.append(conv.id, "message.created", message) };
@@ -1324,15 +1324,104 @@ export class HubStore {
       blocks,
     };
   }
+  private extractNativeRunSegment(blocks: Block[]): {
+    index: number;
+    afterMessageId?: string;
+    afterClientMsg?: { userId: string; requestId: string };
+  } | undefined {
+    for (const block of blocks) {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) continue;
+      const raw = block.extra?.nativeRunSegment;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      if (typeof rec.index !== "number" || !Number.isInteger(rec.index) || rec.index < 0) continue;
+      const afterMessageId = typeof rec.afterMessageId === "string" && rec.afterMessageId ? rec.afterMessageId : undefined;
+      const acm = rec.afterClientMsg && typeof rec.afterClientMsg === "object" && !Array.isArray(rec.afterClientMsg)
+        ? rec.afterClientMsg as Record<string, unknown>
+        : undefined;
+      const afterClientMsg = acm && typeof acm.userId === "string" && acm.userId && typeof acm.requestId === "string" && acm.requestId
+        ? { userId: acm.userId, requestId: acm.requestId }
+        : undefined;
+      return { index: rec.index, ...(afterMessageId ? { afterMessageId } : {}), ...(afterClientMsg ? { afterClientMsg } : {}) };
+    }
+    return undefined;
+  }
+  private extractNativeRunSegmentIndex(blocks: Block[]): number | undefined {
+    return this.extractNativeRunSegment(blocks)?.index;
+  }
+  /** Resolve createdAt for a newly created bot message. Continuation cards
+   * carrying an adoption anchor stay placed strictly after their anchor and
+   * before any later turn boundary (e.g. a subsequent steer or higher segment)
+   * even when their initial publish was delayed or retried. */
+  private async resolveBotMessageCreatedAtInTransaction(
+    botId: string,
+    conversationId: string,
+    replyTo: string | undefined,
+    segment: ReturnType<HubStore["extractNativeRunSegment"]>,
+  ): Promise<number> {
+    if (!segment || (!segment.afterMessageId && !segment.afterClientMsg)) {
+      return await this.nextMessageCreatedAtInTransaction(conversationId);
+    }
+    let anchorRow: { id: string; created_at: number } | undefined;
+    if (segment.afterMessageId) {
+      anchorRow = await this.db.get<{ id: string; created_at: number }>(
+        "SELECT id,created_at FROM messages WHERE id=? AND conversation_id=?",
+        [segment.afterMessageId, conversationId],
+      );
+    }
+    if (!anchorRow && segment.afterClientMsg) {
+      anchorRow = await this.db.get<{ id: string; created_at: number }>(
+        "SELECT id,created_at FROM messages WHERE conversation_id=? AND author_id=? AND client_msg_id=?",
+        [conversationId, segment.afterClientMsg.userId, segment.afterClientMsg.requestId],
+      );
+    }
+    if (!anchorRow) {
+      return await this.nextMessageCreatedAtInTransaction(conversationId);
+    }
+    const laterRows = await this.db.all<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id=? AND created_at>? AND status!='deleted' ORDER BY created_at,rowid",
+      [conversationId, anchorRow.created_at],
+    );
+    let nextBoundaryAt: number | undefined;
+    let floorAt = anchorRow.created_at;
+    for (const row of laterRows) {
+      const sameTurnBot = Boolean(replyTo && row.author_type === "bot" && row.author_id === botId && row.reply_to === replyTo);
+      if (sameTurnBot) {
+        const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
+        if (rowIndex !== undefined && rowIndex < segment.index) {
+          if (nextBoundaryAt === undefined) floorAt = Math.max(floorAt, row.created_at);
+          continue;
+        }
+        if (rowIndex !== undefined && rowIndex > segment.index) {
+          nextBoundaryAt = row.created_at;
+          break;
+        }
+        if (rowIndex === undefined) {
+          if (nextBoundaryAt === undefined) floorAt = Math.max(floorAt, row.created_at);
+          continue;
+        }
+      }
+      nextBoundaryAt = row.created_at;
+      break;
+    }
+    if (nextBoundaryAt === undefined) {
+      return await this.nextMessageCreatedAtInTransaction(conversationId);
+    }
+    return floorAt + 1 < nextBoundaryAt ? floorAt + 1 : floorAt;
+  }
   /** Atomically settle earlier foreground streaming run cards for the same turn
    * inside the caller's SQLite write transaction so a transient seal patch
-   * failure can never leave a superseded segment stuck in streaming/running. */
+   * failure can never leave a superseded segment stuck in streaming/running.
+   * Strictly predecessor-only: a late retry of an older segment never seals a
+   * newer still-streaming segment. */
   private readonly autoSealedRunMessageIds = new Set<string>();
   private async settleSupersededForegroundRunsInTransaction(
     botId: string,
     conversationId: string,
     replyTo: string,
-    excludeMessageId?: string,
+    excludeMessageId: string | undefined,
+    incomingIndex: number | undefined,
+    incomingCreatedAt: number,
   ): Promise<HubEvent[]> {
     const rows = await this.db.all<MessageRow>(
       "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,rowid",
@@ -1343,6 +1432,12 @@ export class HubStore {
     for (const row of rows) {
       if (excludeMessageId && row.id === excludeMessageId) continue;
       const prior = this.decodeMessage(row);
+      const priorIndex = this.extractNativeRunSegmentIndex(prior.blocks);
+      if (incomingIndex !== undefined) {
+        if (priorIndex !== undefined ? priorIndex >= incomingIndex : prior.createdAt >= incomingCreatedAt) continue;
+      } else {
+        if (priorIndex !== undefined || prior.createdAt > incomingCreatedAt) continue;
+      }
       const sealed = this.sealedForegroundRunMessage(prior, now);
       if (!sealed) continue;
       await this.saveMessage(sealed);
@@ -1400,15 +1495,22 @@ export class HubStore {
       if (old) return { message: old };
       throw new HubError("delivery_already_failed", 409);
     }
+    const incomingSegment = this.extractNativeRunSegment(input.blocks);
+    const createdAt = old?.createdAt ?? await this.resolveBotMessageCreatedAtInTransaction(botId, input.conversationId, replyTo, incomingSegment);
     const message = messageSchema.parse({ id: input.id ?? newId("msg"), conversationId: input.conversationId, authorId: botId, authorType: "bot", blocks: input.status === "deleted" ? [] : await this.antigravityGoalBlocks(botId, input.conversationId, replyTo, input.blocks.map(block => {
-      if (block.type !== "card" || block.extra?.[RUN_PLAN_ACTIVITY] === undefined) return block;
+      if (block.type !== "card") return block;
+      const hasPlanActivity = block.extra?.[RUN_PLAN_ACTIVITY] !== undefined;
+      const seg = block.extra?.nativeRunSegment;
+      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterClientMsg" in seg));
+      if (!hasPlanActivity && !hasSegAnchor) return block;
       const extra = { ...block.extra };
-      delete extra[RUN_PLAN_ACTIVITY];
+      if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];
+      if (hasSegAnchor && incomingSegment !== undefined) extra.nativeRunSegment = { index: incomingSegment.index };
       return { ...block, extra };
-    })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? await this.nextMessageCreatedAtInTransaction(input.conversationId) });
+    })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
     validatePublication?.(message.blocks, old?.blocks ?? []);
     const settledEvents = !old && replyTo && this.isForegroundNativeRunBlocks(message.blocks)
-      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id)
+      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id, incomingSegment?.index, message.createdAt)
       : undefined;
     await this.saveMessage(message);
     if (supersedeAutoSeal && old) this.autoSealedRunMessageIds.delete(old.id);
@@ -1516,6 +1618,12 @@ export class HubStore {
       );
       const foregroundCards = rows.map((row) => this.decodeMessage(row)).filter((m) => this.isForegroundNativeRunBlocks(m.blocks));
       if (foregroundCards.length < 2) return [];
+      foregroundCards.sort((a, b) => {
+        const ai = this.extractNativeRunSegmentIndex(a.blocks);
+        const bi = this.extractNativeRunSegmentIndex(b.blocks);
+        if (ai !== undefined && bi !== undefined && ai !== bi) return ai - bi;
+        return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      });
       const now = Date.now();
       const events: HubEvent[] = [];
       for (const prior of foregroundCards.slice(0, -1)) {
@@ -1761,11 +1869,13 @@ export class HubStore {
   listMessages(userId: string, conversationId: string, before?: string): Promise<{ messages: Message[]; nextBefore?: string }> {
     return this.db.serial(async () => {
       await this.requireMember(userId, conversationId);
-      const cursor = before ? await this.db.get<{ rowid: number }>("SELECT rowid FROM messages WHERE id=? AND conversation_id=?", [before, conversationId]) : undefined;
+      const cursor = before ? await this.db.get<{ rowid: number; created_at: number }>("SELECT rowid,created_at FROM messages WHERE id=? AND conversation_id=?", [before, conversationId]) : undefined;
       if (before && !cursor) throw new HubError("message_cursor_invalid");
       // Select lightweight keys first: a count-only page can otherwise load
       // dozens of logical 32 MiB messages before any byte limit is applied.
-      const rows = await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND rowid<? AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY rowid DESC LIMIT 51", [conversationId, cursor?.rowid ?? Number.MAX_SAFE_INTEGER, userId]);
+      const rows = cursor
+        ? await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND (created_at<? OR (created_at=? AND rowid<?)) AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY created_at DESC, rowid DESC LIMIT 51", [conversationId, cursor.created_at, cursor.created_at, cursor.rowid, userId])
+        : await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY created_at DESC, rowid DESC LIMIT 51", [conversationId, userId]);
       const messages: Message[] = []; let bytes = 1024;
       for (const { id } of rows.slice(0, 50)) {
         const message = this.decodeMessage((await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [id]))!);
