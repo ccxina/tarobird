@@ -2017,7 +2017,9 @@ export async function handleCoreCardAction(input: {
 
     // Native asynchronous questions can leave the originating turn waiting.
     // Deliver its answer into that same turn instead of deadlocking behind it.
-    if (await choiceCard.answerActiveTurn?.(text, choiceCard.messageId || input.event.messageId)) return true;
+    // Answer adoption occurs at submit time (not when the question card was
+    // originally presented), so never anchor backward to the question card.
+    if (await choiceCard.answerActiveTurn?.(text)) return true;
 
     // Do not await the queued engine turn here. Lark keeps the tapped card
     // interaction-locked until this callback returns; waiting for a busy queue
@@ -2507,7 +2509,10 @@ async function submitAsyncQuestion(
   if (context.isCurrentTurn?.()) {
     if (!context.answerActiveTurn) return "retry";
     try {
-      if (await context.answerActiveTurn(text, pending.managedCard?.messageId ?? input.event.messageId)) { onProgress?.("sent"); return "accepted"; }
+      // Answer adoption happens when submitted (potentially after intervening
+      // steers and middle segments), so never drag the continuation backward
+      // to the question card's initial presentation timestamp.
+      if (await context.answerActiveTurn(text)) { onProgress?.("sent"); return "accepted"; }
       // A false return is a definite rejection. Retry only if the origin is
       // still running; if it just finished, normal queue admission is safe.
       if (context.isCurrentTurn()) return "retry";

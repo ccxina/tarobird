@@ -576,10 +576,23 @@ export class HubStore {
   /** Keep conversation message timestamps strictly non-decreasing so same-millisecond
    * inserts (e.g. a continuation reply right after a steer or ask card) preserve
    * exact creation order under `created_at` sorting across SQLite and clients. */
-  private async nextMessageCreatedAtInTransaction(conversationId: string, minStep = 1): Promise<number> {
+  private async nextMessageCreatedAtInTransaction(
+    conversationId: string,
+    options?: { isAnchoredContinuation?: boolean },
+  ): Promise<number> {
     const now = Date.now();
-    const row = await this.db.get<{ maxAt: number | null }>("SELECT MAX(created_at) AS maxAt FROM messages WHERE conversation_id=?", [conversationId]);
-    return row?.maxAt !== null && row?.maxAt !== undefined && now < row.maxAt + minStep ? row.maxAt + minStep : now;
+    const latest = await this.db.get<{ created_at: number; blocks_json: string }>(
+      "SELECT created_at, blocks_json FROM messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      [conversationId],
+    );
+    if (!latest) return now;
+    // Reserve a small integer timestamp window immediately after a steering
+    // message so any non-continuation message (such as an ordinary queued input
+    // or a second steer) inserted in the same millisecond leaves strictly
+    // intermediate timestamps for the steer's delayed continuation card,
+    // keeping Hub snapshot/listMessages and Client compareMessages identical.
+    const minStep = !options?.isAnchoredContinuation && latest.blocks_json.includes('"type":"steering"') ? 16 : 1;
+    return now < latest.created_at + minStep ? latest.created_at + minStep : now;
   }
   async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
@@ -944,7 +957,7 @@ export class HubStore {
     const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.requestId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id, 4), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
       await this.saveMessage(message);
       if (context) {
         const key = `workbench-context:${message.id}`, value = JSON.stringify(context), stored = await reserveWorkbenchHistory(this.db, key, value);
@@ -972,7 +985,7 @@ export class HubStore {
       const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { botSource: input.botSource, id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.clientMsgId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id, 4), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
       await this.saveMessage(message);
       await created?.(message);
       return { message, created: true, event: await this.append(conv.id, "message.created", message) };
@@ -1360,7 +1373,7 @@ export class HubStore {
     segment: ReturnType<HubStore["extractNativeRunSegment"]>,
   ): Promise<number> {
     if (!segment || (!segment.afterMessageId && !segment.afterClientMsg)) {
-      return await this.nextMessageCreatedAtInTransaction(conversationId);
+      return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: Boolean(segment && segment.index > 0) });
     }
     let anchorRow: { id: string; created_at: number } | undefined;
     if (segment.afterMessageId) {
@@ -1376,14 +1389,29 @@ export class HubStore {
       );
     }
     if (!anchorRow) {
-      return await this.nextMessageCreatedAtInTransaction(conversationId);
+      return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
+    }
+    // A later segment must never be placed earlier than an already-published
+    // predecessor segment of the same turn.
+    let effectiveAnchorAt = anchorRow.created_at;
+    if (replyTo && segment.index > 0) {
+      const sameTurnRows = await this.db.all<MessageRow>(
+        "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,rowid",
+        [conversationId, replyTo, botId],
+      );
+      for (const row of sameTurnRows) {
+        const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
+        if (rowIndex !== undefined && rowIndex < segment.index) {
+          effectiveAnchorAt = Math.max(effectiveAnchorAt, row.created_at);
+        }
+      }
     }
     const laterRows = await this.db.all<MessageRow>(
       "SELECT * FROM messages WHERE conversation_id=? AND created_at>? AND status!='deleted' ORDER BY created_at,rowid",
-      [conversationId, anchorRow.created_at],
+      [conversationId, effectiveAnchorAt],
     );
     let nextBoundaryAt: number | undefined;
-    let floorAt = anchorRow.created_at;
+    let floorAt = effectiveAnchorAt;
     for (const row of laterRows) {
       const sameTurnBot = Boolean(replyTo && row.author_type === "bot" && row.author_id === botId && row.reply_to === replyTo);
       if (sameTurnBot) {
@@ -1405,9 +1433,15 @@ export class HubStore {
       break;
     }
     if (nextBoundaryAt === undefined) {
-      return await this.nextMessageCreatedAtInTransaction(conversationId);
+      return await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
     }
-    return floorAt + 1 < nextBoundaryAt ? floorAt + 1 : floorAt;
+    // Never emit a same-millisecond tie with the anchor (App's compareMessages
+    // breaks ties by random message ID, which can invert anchor vs reply). Use
+    // a strictly intermediate integer when space exists; otherwise append
+    // strictly after the latest message so Hub and App always agree.
+    return floorAt + 1 < nextBoundaryAt
+      ? floorAt + 1
+      : await this.nextMessageCreatedAtInTransaction(conversationId, { isAnchoredContinuation: true });
   }
   /** Atomically settle earlier foreground streaming run cards for the same turn
    * inside the caller's SQLite write transaction so a transient seal patch

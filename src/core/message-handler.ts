@@ -2593,7 +2593,6 @@ async function runNormalizedCoreMessage(
           disableRuntimeTimeout: cfg.disableRuntimeTimeout === true,
           onApprovalRequest: async (request) => {
             runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
-            let presentedMessageId: string | undefined;
             try {
               const decision = await requestCoreApproval({
                 channel: input.channel,
@@ -2606,11 +2605,10 @@ async function runNormalizedCoreMessage(
                 replyInThread: Boolean(normalized.threadId),
                 locale,
                 request,
-                onPresented: (messageId) => { if (messageId) presentedMessageId = messageId; },
                 abortSignal: AbortSignal.any([runController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
               });
               if (request.toolName === "AskUserQuestion" && !runController.signal.aborted && !request.abortSignal?.aborted) {
-                await runCard?.splitContinuation?.(presentedMessageId ? { afterMessageId: presentedMessageId } : undefined);
+                await runCard?.splitContinuation?.();
               }
               return decision;
             } finally { runCard?.setPhase?.("working"); }

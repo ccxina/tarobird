@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { compareMessages } from "../client/src/message-lru-cache.js";
 import { blocksText, type CardElement, type Message } from "../src/client-protocol/index.js";
 import type { NativeInputObserver } from "../src/client-protocol/native-input.js";
 import { isRunActive, nativeRun } from "../src/client-protocol/run.js";
@@ -1451,5 +1452,182 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(blocksText(msgs[1]!.blocks)).toContain("Status");
     expect(blocksText(msgs[3]!.blocks)).toContain("Status");
     expect(blocksText(msgs[3]!.blocks)).toContain("Everything is ready.");
+  });
+
+  it("places a late-submitted async question continuation after an intervening adopted steer while preserving original replyTo (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Late async ask after steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let finishTurn!: () => void;
+    let steerReceived = 0;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => {
+          steerReceived++;
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "前段内容", delta: true });
+          await input.onEngineEvent?.({
+            type: "user_input_request",
+            toolName: "request_user_input_async",
+            requestId: "async_late_1",
+            toolInput: { questions: [{ title: "输出格式？", options: ["表格", "清单"] }] },
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "前段内容\n\n引导后中段\n\n答后续答", finalTextScope: "turn" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_late_async", text: "原始问题", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => buttons(m).some((b) => b.name === "askq_submit")));
+    const askCard = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).find((m) => buttons(m).some((b) => b.name === "askq_submit"))!;
+
+    // 1. Send and adopt an ordinary steer BEFORE answering the async question card.
+    const status = await steerStatus(headers, chat.id);
+    const steerRes = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+      method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "late_async_steer_1", targetId: status.targetId, text: "先补一节概览" }),
+    });
+    expect(steerRes.status).toBe(200);
+    await until(() => steerReceived === 1);
+    await emitEvent?.({ type: "assistant_text", text: "引导后中段", delta: true });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("引导后中段")));
+
+    // 2. Now submit the async question card AFTER the steer and middle segment are visible.
+    const submitBtn = buttons(askCard).find((b) => b.name === "askq_submit")!;
+    await tap(askCard, submitBtn, "late_async_ans_1", { q0: "0" });
+    await until(() => steerReceived === 2);
+    await emitEvent?.({ type: "assistant_text", text: "答后续答", delta: true });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("答后续答")));
+
+    finishTurn();
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(snap).toHaveLength(6);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    for (let i = 1; i < snap.length; i++) {
+      expect(snap[i]!.createdAt).toBeGreaterThan(snap[i - 1]!.createdAt);
+    }
+    const texts = snap.map((m) => blocksText(m.blocks));
+    expect(texts[0]).toContain("原始问题");
+    expect(texts[1]).toContain("前段内容");
+    expect(snap[2]!.id).toBe(askCard.id);
+    expect(texts[3]).toContain("先补一节概览");
+    expect(texts[4]).toContain("引导后中段");
+    expect(texts[5]).toContain("答后续答");
+    expect(snap[5]!.replyTo).toBe(snap[0]!.id);
+  });
+
+  it("keeps strict createdAt ordering between a steer, its delayed continuation, and an immediate queued user message under a fixed clock across Hub and App compareMessages (#381)", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Fixed clock steer vs queued", "direct");
+    const runtime = createCoreServiceRuntime();
+    let emitEvent: ((e: EngineStreamEvent) => Promise<void>) | undefined;
+    let reportOutcome: ((o: { status: "applied"; via: "fold" }) => void) | undefined;
+    let finishTurn!: () => void;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async (steerInput) => {
+          reportOutcome = steerInput.onOutcome as typeof reportOutcome;
+          return true;
+        },
+        handleAuthorizedMessage: async (input) => {
+          if (input.text.includes("普通排队消息")) {
+            return { text: "排队回复" };
+          }
+          emitEvent = input.onEngineEvent;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "首段正文", delta: true });
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+            input.abortSignal?.addEventListener("abort", resolve, { once: true });
+          });
+          return { text: "引导续答正文", finalTextScope: "segment" };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_fixed_0", text: "原始问题", attachments: [], mentions: ["alpha"] });
+    await until(async () => visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => m.authorType === "bot" && blocksText(m.blocks).includes("首段正文")));
+
+    const originalSend = gateway.send.bind(gateway);
+    let releaseContinuation!: () => void;
+    let continuationPaused = false;
+    let sendCount = 0;
+    gateway.send = async (chatId, content, options) => {
+      sendCount++;
+      if (sendCount === 1) {
+        continuationPaused = true;
+        await new Promise<void>((resolve) => { releaseContinuation = resolve; });
+      }
+      return await originalSend(chatId, content, options);
+    };
+
+    const fixedNow = Date.now() + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const status = await steerStatus(headers, chat.id);
+      const steerRes = await fetch(`${hub.url}/api/conversations/${chat.id}/steer`, {
+        method: "POST", headers, body: JSON.stringify({ botId: "alpha", requestId: "fixed_steer_1", targetId: status.targetId, text: "同毫秒引导" }),
+      });
+      expect(steerRes.status).toBe(200);
+      await until(() => Boolean(reportOutcome));
+
+      // Immediately insert an ordinary queued user message under the exact same frozen clock ms.
+      await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "u_fixed_q", text: "普通排队消息", attachments: [], mentions: ["alpha"] });
+
+      // Now adopt the steer, emit continuation text, release continuation card publish, and finish turn 1.
+      reportOutcome!({ status: "applied", via: "fold" });
+      await until(() => continuationPaused);
+      await emitEvent?.({ type: "assistant_text", text: "引导续答正文", delta: true });
+      releaseContinuation();
+      finishTurn();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    await until(async () => !runtime.activeRuns.has(`lark:${chat.id}`) && (await hub.store.pendingForBot("alpha")).length === 0 && visibleMessages((await hub.store.snapshot("owner", chat.id)).messages).some((m) => blocksText(m.blocks).includes("排队回复")));
+
+    const snap = visibleMessages((await hub.store.snapshot("owner", chat.id)).messages);
+    const listed = (await hub.store.listMessages("owner", chat.id)).messages.reverse();
+    const appSorted = [...snap].sort(compareMessages);
+    expect(listed.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+    expect(appSorted.map((m) => m.id)).toEqual(snap.map((m) => m.id));
+
+    const steerMsg = snap.find((m) => blocksText(m.blocks).includes("同毫秒引导"))!;
+    const contMsg = snap.find((m) => blocksText(m.blocks).includes("引导续答正文"))!;
+    const queuedMsg = snap.find((m) => blocksText(m.blocks).includes("普通排队消息"))!;
+    expect(contMsg.createdAt).toBeGreaterThan(steerMsg.createdAt);
+    expect(queuedMsg.createdAt).toBeGreaterThan(contMsg.createdAt);
+    expect(appSorted.indexOf(steerMsg)).toBeLessThan(appSorted.indexOf(contMsg));
+    expect(appSorted.indexOf(contMsg)).toBeLessThan(appSorted.indexOf(queuedMsg));
   });
 });
