@@ -555,8 +555,12 @@ export async function prepareDeepSeekHarnessHome(
     await copyOptionalFile(path.join(sharedHome, name), path.join(home, name));
   }
   const credentials = ".credentials.yaml";
-  if (source === "web") await copyRequiredFile(path.join(sharedHome, credentials), path.join(home, credentials));
-  else await copyOptionalFile(path.join(sharedHome, credentials), path.join(home, credentials));
+  if (source === "web") {
+    // POSIX follows changes to the configured shared path. Windows refreshes its copy at startup.
+    await linkRequired(path.resolve(options.sharedHome, credentials), path.join(home, credentials), "file");
+  } else {
+    await copyOptionalFile(path.join(sharedHome, credentials), path.join(home, credentials));
+  }
 
   const agentsPath = path.join(home, "AGENTS.md");
   if (options.instructionsPath) {

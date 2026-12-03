@@ -133,10 +133,18 @@ Plugins that require Electron-only services or an incompatible DSH runtime
 need a compatible CLI or plugin configuration on the Host.
 
 TaroBird refreshes the selected profile one way at startup. It copies the
-home patch, legacy settings, environment file and credentials when present
-into the private home. Model choices and native credential changes stay private.
-Catalog reads also copy credentials and remove the copies when the read finishes.
-The Bot's App instructions and permission presets apply only in its private home.
+home patch, legacy settings and environment file when present into the private
+home. Bot model choices are written to the private profile. The Bot's App
+instructions and permission presets apply in its private home.
+
+Web retains its existing credential behavior. On macOS and Linux the Bot's
+`.credentials.yaml` is a symbolic link to the configured shared file.
+Replacing that shared file is visible on the Bot's next read. An in-place
+write through the link updates the shared file. If DSH replaces the Bot-side
+file, the next Bot start restores the link. On Windows, Web refreshes its
+private credential copy at each start. Desktop uses a private copy on every
+platform and never copies its changes back. Model catalog reads use temporary
+credential copies for both sources and remove them after the read finishes.
 
 Copied package modules resolve within the active profile. Links within the
 profile are rebased to that copy. A package deliberately linked from a
