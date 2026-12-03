@@ -12,7 +12,7 @@ import { PiModelCatalogNotice } from "./PiModelSelect.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekModelCatalog.js";
 
 type Picker = "model" | "effort";
-const CODEX_PICKER_REUSE_MS = 5_000;
+const CODEX_PICKER_REFRESH_MS = 5_000;
 type ModelChoice = Pick<ModelSettings, "model" | "effort">;
 
 /** Quick choices share the model API so the model and compatible effort are
@@ -46,7 +46,7 @@ export function ComposerModelControls({ connection, bot, online, owner }: {
     <button ref={effortTrigger} type="button" className="composer-effort-trigger" aria-label={t("思考强度：{0}", effortLabel)} aria-controls={picker === "effort" ? id : undefined} aria-expanded={picker === "effort"} title={title} disabled={!owner || !online || saving} onClick={() => open("effort")}><Zap size={13} aria-hidden="true"/><span>{effortLabel}</span><ChevronDown size={12} aria-hidden="true"/></button>
     <span className="screen-reader-only" role="status">{notice}</span>
     {owner && (picker || bot.engine === "codex" && openedAt !== undefined) &&
-      <ComposerModelMenu key={bot.engine === "codex" ? `codex:${bot.id}` : picker} id={id} picker={picker} openedAt={openedAt ?? 0} connection={connection} bot={bot} online={online} trigger={picker === "model" ? modelTrigger : effortTrigger} close={() => setPicker(undefined)} onSaving={setSaving} saved={data => { restoreFocus.current = (picker === "model" ? modelTrigger : effortTrigger).current; setNotice(t("已切换为 {0} · {1}", data.model || t("引擎默认模型"), botEffortLabel(data) || t("跟随默认"))); }}/>}
+      <ComposerModelMenu key={bot.engine === "codex" ? `codex:${connection.state.user?.id}:${bot.id}` : picker} id={id} picker={picker} openedAt={openedAt ?? 0} connection={connection} bot={bot} online={online} trigger={picker === "model" ? modelTrigger : effortTrigger} close={() => setPicker(undefined)} onSaving={setSaving} saved={data => { restoreFocus.current = (picker === "model" ? modelTrigger : effortTrigger).current; setNotice(t("已切换为 {0} · {1}", data.model || t("引擎默认模型"), botEffortLabel(data) || t("跟随默认"))); }}/>}
   </div>;
 }
 
@@ -55,12 +55,16 @@ function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trig
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (data: ModelSettings) => void;
 }) {
   const codex = bot.engine === "codex";
-  const request = useBotSettingsRequest(connection, bot.id, "model", modelSettingsSchema, false, { autoLoad: !codex });
+  const request = useBotSettingsRequest(connection, bot.id, "model", modelSettingsSchema, codex, { autoLoad: !codex });
   const { data, busy, saving, saved, load, receivedAt } = request;
   const route = connection.state.routeSelection;
-  const scope = useMemo(() => ({ connection, botId: bot.id, route }), [connection, bot.id, route]);
+  const scope = useMemo(() => ({ connection, botId: bot.id, workspace: bot.workspacePath, route }),
+    [connection, bot.id, bot.workspacePath, route]);
   const advertised = useMemo(() => ({ model: bot.model, effort: bot.effort }), [bot.model, bot.effort]);
-  const [checked, setChecked] = useState<{ scope: typeof scope; advertised: typeof advertised }>();
+  type Check = { scope: typeof scope; advertised: typeof advertised };
+  const [checked, setChecked] = useState<Check>();
+  const [snapshot, setSnapshot] = useState<Check & { data: ModelSettings; receivedAt: number }>();
+  const [lastReceipt, setLastReceipt] = useState<ModelSettings>();
   // The last choice submitted, so a refusal can name what was refused even after dismissal.
   const attempt = useRef<ModelChoice>(undefined);
   const announced = useRef<ModelSettings>(undefined);
@@ -69,12 +73,22 @@ function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trig
   useLayoutEffect(() => { if (!online) setChecked(undefined); }, [online]);
 
   const inScope = checked?.scope === scope;
-  // The GET can itself update Hub metadata. Accept its values if no newer
-  // differing model/effort was pushed while its HTTP response was in flight.
-  const currentSettings = checked?.advertised === advertised ||
-    (data?.model === advertised.model && data.effort === advertised.effort);
-  const fresh = inScope && currentSettings && receivedAt !== undefined && receivedAt >= openedAt - CODEX_PICKER_REUSE_MS;
   const error = !codex || inScope || request.failedSave ? request.error : undefined;
+  const matchesAdvertisement = (atCheck: typeof advertised, settings: ModelSettings) =>
+    atCheck === advertised || settings.model === advertised.model && settings.effort === advertised.effort;
+  const usable = online && error === undefined && snapshot?.scope === scope &&
+    matchesAdvertisement(snapshot.advertised, snapshot.data) ? snapshot : undefined;
+
+  // Keep the last accepted response separate from the in-flight read. A request
+  // can update the Bot advertisement before its HTTP receipt arrives.
+  if (codex && data && receivedAt !== undefined && data !== lastReceipt) {
+    setLastReceipt(data);
+    setSnapshot(online && data.engine === "codex" && checked?.scope === scope &&
+      matchesAdvertisement(checked.advertised, data) ? { scope, advertised, data, receivedAt } : undefined);
+  } else if (snapshot && !usable) {
+    setSnapshot(undefined);
+  }
+  const fresh = usable !== undefined && usable.receivedAt >= openedAt - CODEX_PICKER_REFRESH_MS;
   const confirmingSave = saved && announced.current !== data;
   const read = useCallback(() => {
     if (codex) setChecked({ scope, advertised });
@@ -92,8 +106,9 @@ function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trig
   }, [saved, data]);
 
   if (!picker) return null;
-  return <ComposerModelChoices key={picker} {...{ id, picker, bot, online, trigger, close, attempt, data, saving, error }}
-    busy={busy || codex && online && !fresh && error === undefined}
+  return <ComposerModelChoices key={picker} {...{ id, picker, bot, online, trigger, close, attempt, saving, error }}
+    data={!codex || error !== undefined ? data : usable?.data}
+    busy={codex ? saving || online && !usable && error === undefined : busy}
     load={read}
     save={(next) => {
       if (codex) setChecked({ scope, advertised });
@@ -109,10 +124,16 @@ function ComposerModelChoices({ id, picker, bot, online, trigger, close, data, b
   attempt: RefObject<ModelChoice | undefined>;
 }) {
   const [search, setSearch] = useState("");
+  const focused = useRef(false);
   useEffect(() => {
     if (!data || busy || error !== undefined) return;
     const panel = document.getElementById(id);
-    (panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
+    const active = document.activeElement;
+    if (focused.current && active?.matches("button:not(:disabled)") && panel?.contains(active)) return;
+    const choice = panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]:not(:disabled)')
+      ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    choice?.focus({ preventScroll: true });
+    focused.current = !!choice;
   }, [data, busy, error, id]);
   const options = modelOptions(data?.engine ?? bot.engine, data?.choices ?? []);
   const shownOptions = (data?.engine === "pi" || data?.engine === "omp") && search.trim()

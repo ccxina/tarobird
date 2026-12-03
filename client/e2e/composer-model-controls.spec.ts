@@ -224,9 +224,17 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
   } finally {await f.dispose();}
 });
 
-test("Codex composer shares a pending read and reuses recent choices across both pickers", async ({page}) => {
+async function ageComposerSnapshot(page: Page) {
+  // Age the browser snapshot by ten seconds while keeping the Host on real time.
+  await page.evaluate(() => {
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + 10_000;
+  });
+}
+
+test("Codex composer reuses choices while a background read updates the catalog", async ({page}) => {
   const f = await fixture(page);
-  const first = Promise.withResolvers<void>();
+  const first = Promise.withResolvers<void>(), refresh = Promise.withResolvers<void>(), failure = Promise.withResolvers<void>();
   let reads = 0;
   try {
     await selectConversation(page, f.direct.title);
@@ -234,9 +242,14 @@ test("Codex composer shares a pending read and reuses recent choices across both
       if (++reads === 1) await first.promise;
       else if (reads === 2) {
         const response = await route.fetch();
+        await refresh.promise;
         const settings = await response.json();
         settings.choices.push({ id: "fixture-added-model", efforts: ["", "high"] });
         await route.fulfill({ response, json: settings });
+        return;
+      } else if (reads === 3) {
+        await failure.promise;
+        await route.abort("failed");
         return;
       }
       await route.continue();
@@ -263,15 +276,37 @@ test("Codex composer shares a pending read and reuses recent choices across both
     expect(reads).toBe(1);
 
     await page.keyboard.press("Escape");
-    // Age the accepted snapshot while keeping the Hub and Gateway on real time.
-    const clock = await page.evaluateHandle(() => performance.now.bind(performance));
-    await page.evaluate(now => { performance.now = () => now() + 6_000; }, clock);
+    await ageComposerSnapshot(page);
     await model.click();
-    await expect(menu.getByRole("button", {name:/^fixture-added-model /})).toBeEnabled();
-    await page.evaluate(now => { performance.now = now; }, clock);
+    await expect.poll(() => reads).toBe(2);
+    const previous = menu.getByRole("button", {name:/^gpt-6\.1-sol /});
+    await expect(previous).toBeFocused();
+    await expect(previous).toBeEnabled();
+    await expect(menu.getByText("正在读取…")).toHaveCount(0);
+    await page.keyboard.press("End");
+    const focusedText = await menu.locator("button:focus").evaluate(button => button.textContent ?? "");
+    refresh.resolve();
+    const added = menu.getByRole("button", {name:/^fixture-added-model /});
+    await expect(added).toBeEnabled();
+    await expect(menu.locator("button:focus")).toHaveText(focusedText);
     expect(reads).toBe(2);
+
+    await page.keyboard.press("Escape");
+    await ageComposerSnapshot(page);
+    await model.click();
+    await expect.poll(() => reads).toBe(3);
+    await expect(added).toBeEnabled();
+    failure.resolve();
+    await expect(menu.getByRole("alert")).toBeVisible();
+    await expect(added).toBeDisabled();
+    await menu.getByRole("button", {name:"重新读取", exact:true}).click();
+    await expect(previous).toBeEnabled();
+    await expect(added).toHaveCount(0);
+    expect(reads).toBe(4);
   } finally {
     first.resolve();
+    refresh.resolve();
+    failure.resolve();
     await f.dispose();
   }
 });
@@ -285,22 +320,29 @@ test("Codex composer rejects a delayed snapshot after a Bot update and rereads a
     await page.route("**/api/bots/alpha/model", async route => {
       const response = await route.fetch();
       const read = ++reads;
-      if (read === 1) await first.promise;
-      if (read === 2) await second.promise;
+      if (read === 2) await first.promise;
+      if (read === 3) await second.promise;
       await route.fulfill({ response });
     });
     const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
     const menu = page.locator(".composer-settings-menu");
     await model.click();
-    await expect.poll(() => reads).toBe(1);
+    const previous = menu.getByRole("button", {name:/^gpt-6\.1-sol /});
+    await expect(previous).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await ageComposerSnapshot(page);
+    await model.click();
+    await expect.poll(() => reads).toBe(2);
+    await expect(previous).toBeEnabled();
     const external = { model: "gpt-6-sol", effort: "xhigh" };
     await writeFile(path.join(f.root, "alpha/config.json"), JSON.stringify({ ...await f.config("alpha"), ...external }));
     await f.hub.store.botStatus("alpha", external);
     await f.hub["broadcastBotStatus"]("alpha");
     await expect(model).toHaveText(external.model);
     await expect(effort).toHaveText(external.effort);
+    await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);
     first.resolve();
-    await expect.poll(() => reads).toBe(2);
+    await expect.poll(() => reads).toBe(3);
     await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);
     second.resolve();
     await expect(menu.getByRole("button", {name:/^gpt-6-sol /})).toHaveAttribute("aria-pressed", "true");
@@ -316,16 +358,57 @@ test("Codex composer rejects a delayed snapshot after a Bot update and rereads a
     await expect(model).toBeEnabled({timeout:15_000});
     await effort.click();
     await expect(menu.getByRole("button", {name:"xhigh", exact:true})).toHaveAttribute("aria-pressed", "true");
-    expect(reads).toBe(3);
+    expect(reads).toBe(4);
 
     await f.hub.store.db.run("UPDATE users SET role='member' WHERE id='owner'");
     await reconnect();
     await expect(menu).toHaveCount(0, {timeout:15_000});
     await expect(controls(page).locator("button:enabled")).toHaveCount(0);
-    expect(reads).toBe(3);
+    expect(reads).toBe(4);
   } finally {
     first.resolve();
     second.resolve();
+    await f.dispose();
+  }
+});
+
+test("Codex composer can save before a background read returns", async ({page}) => {
+  const f = await fixture(page);
+  const refresh = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
+  let reads = 0, writes = 0;
+  try {
+    await selectConversation(page, f.direct.title);
+    await page.route("**/api/bots/alpha/model", async route => {
+      if (route.request().method() === "PUT") {
+        writes++;
+        return route.continue();
+      }
+      const response = await route.fetch();
+      if (++reads !== 2) return route.fulfill({ response });
+      await refresh.promise;
+      // The client may already have cancelled this read to submit the write.
+      await route.fulfill({ response }).catch(() => undefined);
+      released.resolve();
+    });
+    const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
+    await model.click();
+    const luna = menu.getByRole("button", {name:/^gpt-6-luna /});
+    await expect(luna).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await ageComposerSnapshot(page);
+    await model.click();
+    await expect.poll(() => reads).toBe(2);
+    await luna.click();
+    await expect(menu).toHaveCount(0);
+    await expect(model).toHaveText("gpt-6-luna");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna", effort:"high"});
+    refresh.resolve();
+    await released.promise;
+    await model.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    expect({ reads, writes }).toEqual({reads:2, writes:1});
+  } finally {
+    refresh.resolve();
     await f.dispose();
   }
 });
