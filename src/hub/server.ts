@@ -5,7 +5,7 @@ import { hubEngineQuotas, type HubQuotaProofEntry } from "./engine-quota.js";
 import { ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_HUB_REFRESH_MS } from "../client-protocol/engine-quota.js";
 import { ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY, quotaAccountProofReplySchema } from "../runtime/engine-quota-scope.js";
 import { WorkbenchHostCopies } from "./workbench-host-copy.js";
-import { WORKBENCH_HOST_COPY_BODY_BYTES, workbenchHostCopyWriteSchema } from "../client-protocol/workbench-host-copy.js";
+import { WORKBENCH_HOST_COPY_BODY_BYTES, workbenchHostCopyDeleteSchema, workbenchHostCopyWriteSchema } from "../client-protocol/workbench-host-copy.js";
 import { DesignShareBroker, metaDesignShareRepository, type DesignSharePeer } from "./workbench-design-sharing.js";
 import { DESIGN_SHARE_CLIENT_CAPABILITY } from "../client-protocol/workbench-design-sharing.js";
 import { readCanvasArtifact } from "./canvas-artifact.js";
@@ -2182,6 +2182,11 @@ export class HubServer {
           await serial(() => this.store.requireMember(userId, hostCopy[1]!));
           const input = workbenchHostCopyWriteSchema.parse(await this.jsonBody(req, WORKBENCH_HOST_COPY_BODY_BYTES));
           await reply(200, await transaction(() => copies.write(id, input))); return;
+        }
+        if (req.method === "DELETE" && id) {
+          const { expectedRevision } = workbenchHostCopyDeleteSchema.parse(await this.jsonBody(req, 1024));
+          await transaction(() => copies.delete(id, expectedRevision));
+          await reply(200, { deleted: true }); return;
         }
         throw new HubError("method_not_allowed", 405);
       }

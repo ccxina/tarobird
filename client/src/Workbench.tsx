@@ -52,6 +52,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
   const hostCopyAvailable = useSyncExternalStore(subscribeConnection, () => !!connection.state.workbenchHostCopyAvailable);
   const hostCopyOnline = useSyncExternalStore(subscribeConnection, () => connection.state.status === "online" && !connection.isReadOnly);
   const [hostCopiesOpen, setHostCopiesOpen] = useState(false);
+  const [hostCopyLinkChange, setHostCopyLinkChange] = useState(0);
   const sharingAvailable = useSyncExternalStore(subscribeConnection, () => !!connection.state.workbenchDesignShareAvailable);
   const panel = useRef<HTMLElement>(null), grid = useRef<HTMLDivElement>(null), tabbar = useRef<HTMLDivElement>(null);
   const menuElement = useRef<HTMLDivElement>(null), menuTrigger = useRef<HTMLElement | null>(null), allTabsButton = useRef<HTMLButtonElement>(null), recentAllButton = useRef<HTMLButtonElement>(null);
@@ -299,7 +300,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
         </div>}
       </div>
     </div>
-    {visible && hostCopiesOpen && <WorkbenchHostCopies controller={controller} close={() => setHostCopiesOpen(false)} returnFocus={menuTrigger}/>}
+    {visible && hostCopiesOpen && <WorkbenchHostCopies controller={controller} close={() => setHostCopiesOpen(false)} onChanged={() => setHostCopyLinkChange(value => value + 1)} returnFocus={menuTrigger}/>}
     {sharedList && <div className="workbench-shared-list-host">
       <Suspense fallback={<p role="status">{t("正在读取共享设计…")}</p>}>
         <WorkbenchSharedDesigns controller={controller} onClose={() => { setSharedList(false); menuTrigger.current?.focus({preventScroll:true}); }}/>
@@ -319,7 +320,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
           {showPaneHeaders && <header className="workbench-pane-header"><span>{tab.title}</span><button aria-label={t("标签选项")} onClick={event => toggleMenu(tab.id, event.currentTarget)}><MoreHorizontal size={14}/></button>
             <button aria-label={t("放大当前区域")} onClick={() => action(() => controller.change({ type: "maximize", id: tab.id }))}><Maximize2 size={14}/></button>
             <button aria-label={t("移出分屏，保留标签")} onClick={() => action(() => controller.change({ type: "remove", id: tab.id }))}><X size={15}/></button></header>}
-          {active && hostCopyAvailable && (tab.kind === "whiteboard" || tab.kind === "markdown") && <WorkbenchHostCopySave controller={controller} tab={tab} revision={(tab.kind === "markdown" ? state.notes : state.boards).get(tab.id)?.revision} online={hostCopyOnline}/>}
+          {active && hostCopyAvailable && (tab.kind === "whiteboard" || tab.kind === "markdown") && <WorkbenchHostCopySave controller={controller} tab={tab} revision={(tab.kind === "markdown" ? state.notes : state.boards).get(tab.id)?.revision} online={hostCopyOnline} linkChange={hostCopyLinkChange}/>}
           <div className={`workbench-pane-content workbench-${tab.kind}`}>
             {tab.kind === "whiteboard" ? state.boards.has(tab.id) ? <Suspense fallback={<p role="status">{t("正在加载白板…")}</p>}><WorkbenchCanvas key={tab.id} scope={controller.scope} document={state.boards.get(tab.id)!} savedRevision={() => controller.boardSavedRevision(tab.id)} visible={active} lang={locale}
               persist={(revision, document) => controller.persistBoard(revision, document)} onDocument={controller.boardDocument} onController={value => controller.bindBoard(tab.id, value)} onAnnotate={onAnnotate} onImportBoard={content => controller.importBoard(content)}/></Suspense> : <p>{t("白板文件不可用。")}</p>

@@ -41,7 +41,7 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     };
     const open = async (page: Page, title: string) => {
       const dialog = await hostList(page);
-      await dialog.getByRole("button", { name: new RegExp(title) }).click();
+      await dialog.locator(".workbench-start-row").filter({ hasText: title }).click();
       await expect(dialog).toHaveCount(0);
     };
     const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6ioAAAAASUVORK5CYII=";
@@ -123,6 +123,20 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
       scene: { elements: expect.arrayContaining([expect.objectContaining({ id: "device-b-rectangle" })]) },
       files: { picture: { dataURL: png } },
     });
+    const copies = await hostList(a);
+    await copies.getByRole("button", { name: "从主机删除「Fixture board」", exact: true }).click();
+    await expect(copies.getByText(/本机内容会保留/)).toBeVisible();
+    const deletion = a.waitForResponse(value => value.request().method() === "DELETE" && value.url().includes("/workbench-copies/"));
+    await copies.getByRole("button", { name: "确认删除主机副本", exact: true }).click();
+    expect((await deletion).ok()).toBe(true);
+    await expect(copies.getByRole("button", { name: "从主机删除「Fixture board」", exact: true })).toHaveCount(0);
+    await copies.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(panel(a).getByRole("tabpanel", { name: "Fixture board", exact: true })).toBeVisible();
+    await expect(panel(a).getByText("仅保存在本机", { exact: true })).toBeVisible();
+    const republished = await put(a);
+    expect(republished.ok()).toBe(true);
+    expect(republished.url()).not.toBe(reloadedBoard.url());
+    expect(republished.request().postDataJSON().content.files.picture.dataURL).toBe(png);
   } finally {
     await a.close({ runBeforeUnload: false });
     await profileB.close();

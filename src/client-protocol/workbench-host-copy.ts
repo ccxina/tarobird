@@ -14,6 +14,7 @@ export const boardSceneSchema = z.object({
 export type BoardScene = z.infer<typeof boardSceneSchema>;
 
 const revision = z.number().int().nonnegative();
+export const workbenchHostCopyDeleteSchema = z.object({ expectedRevision: revision.min(1) }).strict();
 const markdown = z.string().refine(value => new TextEncoder().encode(value).length <= WORKBENCH_MARKDOWN_BYTES, "markdown_too_large");
 const content = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("markdown"), text: markdown }).strict(),
@@ -28,10 +29,16 @@ export const workbenchHostCopySummarySchema = z.object({
 }).strict();
 export const workbenchHostCopySchema = workbenchHostCopySummarySchema.extend({ content }).refine(value => value.kind === value.content.kind);
 export const workbenchHostCopyListSchema = z.array(workbenchHostCopySummarySchema).max(64);
-export const workbenchHostCopyLinkSchema = z.object({ id: workbenchHostCopyId, revision: revision.min(1), localRevision: revision, title: z.string().min(1).max(128) }).strict();
+export const workbenchHostCopyLinkSchema = z.object({ id: workbenchHostCopyId, revision, localRevision: revision, title: z.string().min(1).max(128) }).strict();
 export type WorkbenchHostCopySummary = z.infer<typeof workbenchHostCopySummarySchema>;
 export type WorkbenchHostCopyWrite = z.infer<typeof workbenchHostCopyWriteSchema>;
 export type WorkbenchHostCopyLink = z.infer<typeof workbenchHostCopyLinkSchema>;
+
+export function currentWhiteboardCopy(scene: BoardScene, files: z.infer<typeof boardFilesSchema>) {
+  const elements = scene.elements.filter(element => element.isDeleted !== true);
+  const fileIds = new Set(elements.filter(element => element.type === "image").map(element => element.fileId));
+  return { kind: "whiteboard" as const, scene: { ...scene, elements }, files: Object.fromEntries(Object.entries(files).filter(([id]) => fileIds.has(id))) };
+}
 
 export const boardRasterMime = /^(image\/(?:png|jpeg|webp|gif))$/;
 const validatedImages = new WeakSet<object>();

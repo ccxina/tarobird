@@ -24,9 +24,18 @@ Access requires a current paired session and conversation membership. A copy is
 scoped to the authenticated account on this Host and that conversation, including
 in group conversations. The Host stores the scene and assets in one transaction.
 The copy limit is 32 MiB per item, 64 copies and 64 MiB per account and
-conversation, and 256 MiB for the Host. Copies remain on the Host when their
-local tabs or files are removed. There is no dedicated Host-copy removal control
-in this version. Existing Host backups may include the copies.
+conversation, and 256 MiB for the Host. In **Open from Host**, choose
+**Delete from Host** and confirm the displayed version. If the copy changed
+in the meantime, reload the list and confirm the new version. Deleting
+from the Host frees its copy slot and stored content bytes. It leaves local
+files on every device available for editing and for explicitly saving a new
+copy. The Host retains the deleted identifier and revision to reject delayed
+writes. Existing Host backups may still include previously saved copies.
+
+Removing a local Workbench item removes its local copy link and save receipt
+in the same transaction. Removing a Host from the App clears that Host’s
+local cache, including copy links and titles. Copies on the Host are managed
+separately through the Host list.
 
 Older Hosts do not advertise this feature. Older Apps can still use their local
 Workbench and will not sync those files. Headless Host deployments use the same

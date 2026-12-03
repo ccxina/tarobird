@@ -164,6 +164,13 @@ function messageInvalidation(value: unknown): { conversationId?: string } | unde
   if (v !== 1 || (conversationId !== undefined && (typeof conversationId !== "string" || conversationId.length > 512))) return;
   return { conversationId };
 }
+const workbenchHostCopyPrefix = (scope: string) => "workbench-host-copy:[" + JSON.stringify(scope) + ",";
+const workbenchHostCopyKey = (scope: string, id: string) => workbenchHostCopyPrefix(scope) + JSON.stringify(id) + "]";
+function parseWorkbenchHostCopyLink(raw: unknown): WorkbenchHostCopyLink | undefined {
+  if (typeof raw !== "string") return undefined;
+  try { return workbenchHostCopyLinkSchema.safeParse(JSON.parse(raw)).data; } catch { return undefined; }
+}
+
 export class ClientCache {
   private draftListeners = new Set<() => void>();
   subscribeDrafts(listener: () => void): () => void { this.draftListeners.add(listener); return () => { this.draftListeners.delete(listener); }; }
@@ -407,18 +414,42 @@ export class ClientCache {
   }
 
   async readWorkbenchHostCopyLink(scope: string, id: string): Promise<WorkbenchHostCopyLink | undefined> {
-    const raw = await (await this.db).get("settings", "workbench-host-copy:" + JSON.stringify([scope, id]));
-    if (typeof raw !== "string") return undefined;
-    try { return workbenchHostCopyLinkSchema.parse(JSON.parse(raw)); } catch { return undefined; }
+    const db = await this.db;
+    return parseWorkbenchHostCopyLink(await db.get("settings", workbenchHostCopyKey(scope, id)));
   }
 
-  async writeWorkbenchHostCopyLink(scope: string, id: string, link: WorkbenchHostCopyLink): Promise<void> {
-    const key = "workbench-host-copy:" + JSON.stringify([scope, id]);
-    const tx = await this.write(["settings"]), settings = tx.objectStore("settings");
-    const raw = await settings.get(key);
-    let previous: WorkbenchHostCopyLink | undefined;
-    try { if (typeof raw === "string") previous = workbenchHostCopyLinkSchema.safeParse(JSON.parse(raw)).data; } catch { /* Replace an invalid receipt. */ }
+  async reserveWorkbenchHostCopyLink(scope: string, id: string, title: string): Promise<WorkbenchHostCopyLink> {
+    const tx = await this.write(["workbenchBoards", "workbenchMarkdown"]), settings = tx.objectStore("settings");
+    const key = workbenchHostCopyKey(scope, id);
+    const prior = parseWorkbenchHostCopyLink(await settings.get(key));
+    if (!await tx.objectStore("workbenchBoards").getKey([scope, id]) && !await tx.objectStore("workbenchMarkdown").getKey([scope, id])) {
+      await tx.done; throw new Error("workbench_tab_not_found");
+    }
+    // Reuse the reservation after an interrupted first save to recover its receipt.
+    const link = prior ?? { id: crypto.randomUUID(), revision: 0, localRevision: 0, title };
+    if (!prior) await settings.put(JSON.stringify(link), key);
+    await tx.done;
+    return link;
+  }
+
+  async writeWorkbenchHostCopyLink(scope: string, id: string, link: WorkbenchHostCopyLink, expectedId?: string): Promise<void> {
+    const tx = await this.write(["workbenchBoards", "workbenchMarkdown"]), settings = tx.objectStore("settings");
+    const key = workbenchHostCopyKey(scope, id);
+    if (!await tx.objectStore("workbenchBoards").getKey([scope, id]) && !await tx.objectStore("workbenchMarkdown").getKey([scope, id])) {
+      await tx.done; throw new Error("workbench_tab_not_found");
+    }
+    const previous = parseWorkbenchHostCopyLink(await settings.get(key));
+    if (expectedId && previous?.id !== expectedId) { await tx.done; throw new Error("workbench_host_copy_removed"); }
     if (!previous || previous.revision <= link.revision) await settings.put(JSON.stringify(link), key);
+    await tx.done;
+  }
+
+  async clearWorkbenchHostCopyLinks(scope: string, hostCopyId: string): Promise<void> {
+    const tx = await this.write(["settings"]), settings = tx.objectStore("settings");
+    const prefix = workbenchHostCopyPrefix(scope);
+    for (let cursor = await settings.openCursor(IDBKeyRange.bound(prefix, prefix + "\uffff")); cursor; cursor = await cursor.continue()) {
+      if (parseWorkbenchHostCopyLink(cursor.value)?.id === hostCopyId) await cursor.delete();
+    }
     await tx.done;
   }
 
@@ -476,7 +507,7 @@ export class ClientCache {
     if (((await store.get(key))?.revision ?? -1) !== expectedRevision) {
       tx.abort(); await tx.done.catch(() => undefined); throw new Error("whiteboard_revision_conflict");
     }
-    await store.delete(key); await tx.done;
+    await store.delete(key); await tx.objectStore("settings").delete(workbenchHostCopyKey(scope, id)); await tx.done;
   }
   /** Content and its tab references retire together, including on quota/reset/CAS failure. */
   async deleteWorkbenchBoardAndLayout(scope: string, id: string, expectedBoardRevision: number, expectedLayoutRevision: number, value: WorkbenchLayout): Promise<void> {
@@ -489,7 +520,7 @@ export class ClientCache {
     const error = !board || board.revision !== expectedBoardRevision ? "whiteboard_revision_conflict"
       : (layout?.revision ?? -1) !== expectedLayoutRevision ? "workbench_revision_conflict" : undefined;
     if (error) { tx.abort(); await tx.done.catch(() => undefined); throw new Error(error); }
-    await boards.delete(key); await layouts.put(next, scope); await tx.done;
+    await boards.delete(key); await tx.objectStore("settings").delete(workbenchHostCopyKey(scope, id)); await layouts.put(next, scope); await tx.done;
     // Other windows drop their copies (same path as a library deletion).
     this.workbenchItemsChanged(scope, [id]);
   }
@@ -514,7 +545,7 @@ export class ClientCache {
     if (((await store.get(key))?.revision ?? -1) !== expectedRevision) {
       tx.abort(); await tx.done.catch(() => undefined); throw new Error("markdown_revision_conflict");
     }
-    await store.delete(key); await tx.done;
+    await store.delete(key); await tx.objectStore("settings").delete(workbenchHostCopyKey(scope, id)); await tx.done;
   }
   /** Content and its tab references retire together, including on quota/reset/CAS failure. */
   async deleteWorkbenchMarkdownAndLayout(scope: string, id: string, expectedBoardRevision: number, expectedLayoutRevision: number, value: WorkbenchLayout): Promise<void> {
@@ -527,7 +558,7 @@ export class ClientCache {
     const error = !board || board.revision !== expectedBoardRevision ? "markdown_revision_conflict"
       : (layout?.revision ?? -1) !== expectedLayoutRevision ? "workbench_revision_conflict" : undefined;
     if (error) { tx.abort(); await tx.done.catch(() => undefined); throw new Error(error); }
-    await boards.delete(key); await layouts.put(next, scope); await tx.done;
+    await boards.delete(key); await tx.objectStore("settings").delete(workbenchHostCopyKey(scope, id)); await layouts.put(next, scope); await tx.done;
     // Other windows drop their copies (same path as a library deletion).
     this.workbenchItemsChanged(scope, [id]);
   }
@@ -743,6 +774,7 @@ export class ClientCache {
         const exists = await store.getKey(key) !== undefined;
         if (exists) await store.delete(key);
         if (kind === "design") await this.deleteDesignSidecars(tx,scope,id);
+        else await tx.objectStore("settings").delete(workbenchHostCopyKey(scope, id));
         if (tab && next) next = changeWorkbench(next, { type: "delete", id });
         results.push({ kind, id, status: exists ? "deleted" : "already_deleted" });
       }

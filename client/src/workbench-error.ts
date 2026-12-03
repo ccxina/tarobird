@@ -40,6 +40,7 @@ export function workbenchErrorText(code: string, _locale?: Locale): string {
     workbench_host_copy_update: t("此主机需要更新才能保存工作台副本。本机编辑仍可用。"),
     workbench_host_copy_conflict: t("主机版本已更新。请从主机打开最新版本，本机编辑仍保留。"),
     workbench_host_copy_invalid: t("主机无法保存此白板的元素或图片。本机内容仍保留。"),
+    workbench_host_copy_removed: t("这个主机副本已删除。本机内容仍保留，可以重新保存到主机。"),
     workbench_host_copy_missing: t("这个主机副本已无法打开。"),
     workbench_host_copy_limit: t("主机保存空间或文件大小已达上限，本机编辑仍保留。"),
     workbench_offline: t("主机暂时离线，远程操作尚未执行。"),

@@ -24,10 +24,10 @@ it("preserves private Workbench copies across devices and rejects conflicting or
       for (const device of [a, b, member]) tokens.set(device.deviceId, (await loginFor(hub.auth, device)).token);
     }
     await login();
-    const request = async (device: typeof a, id = "", input?: unknown, conversationId = chat.id) => {
+    const request = async (device: typeof a, id = "", input?: unknown, conversationId = chat.id, method = input ? "PUT" : "GET") => {
       const response = await fetch(hub.url + "/api/conversations/" + conversationId + "/workbench-copies" + (id ? "/" + id : ""), {
         headers: { authorization: "Bearer " + tokens.get(device.deviceId), "content-type": "application/json" },
-        ...(input ? { method: "PUT", body: JSON.stringify(input) } : {}),
+        method, ...(input ? { body: JSON.stringify(input) } : {}),
       });
       return { status: response.status, result: await response.json() };
     };
@@ -38,7 +38,14 @@ it("preserves private Workbench copies across devices and rejects conflicting or
       scene: { elements: [{ id: "picture", type: "image", fileId: file.id }], appState: {} }, files: { [file.id]: file },
     } };
     expect(await request(a, "note", note)).toMatchObject({ status: 200, result: { id: "note", revision: 1 } });
-    expect(await request(a, "board", board)).toMatchObject({ status: 200, result: { id: "board", revision: 1 } });
+    // Send a normal editor snapshot including undo-only and deleted image data.
+    const rawBoard = { ...board, content: { ...board.content,
+      scene: { ...board.content.scene, elements: [...board.content.scene.elements, { id: "removed", type: "image", fileId: "removedAsset", isDeleted: true }] },
+      files: { ...board.content.files, removedAsset: { ...file, id: "removedAsset" }, undoAsset: { ...file, id: "undoAsset" } },
+    } };
+    expect(await request(a, "board", rawBoard)).toMatchObject({ status: 200, result: { id: "board", revision: 1 } });
+    const stored = await hub.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key GLOB ?", ["workbench-host-copy:*:board"]);
+    expect(workbenchHostCopySchema.parse(JSON.parse(stored!.value)).content).toEqual(board.content);
     expect(await request(a, "board", { ...board, content: { ...board.content, files: {} } })).toMatchObject({ status: 422 });
     expect(await request(member)).toEqual({ status: 200, result: [] });
     expect(await request(member, "note")).toMatchObject({ status: 404 });
@@ -65,6 +72,22 @@ it("preserves private Workbench copies across devices and rejects conflicting or
     } };
     expect(await request(b, "board", nextBoard)).toMatchObject({ status: 200, result: { revision: 2 } });
     expect(workbenchHostCopySchema.parse((await request(a, "board")).result).content).toEqual(nextBoard.content);
+
+    const remove = (device: typeof a, revision: number, conversationId = chat.id) => request(device, "board", { expectedRevision: revision }, conversationId, "DELETE");
+    expect(await remove(a, 1)).toMatchObject({ status: 409, result: { error: "workbench_host_copy_conflict" } });
+    expect(await remove(member, 2)).toMatchObject({ status: 404 });
+    expect(await remove(member, 2, other.id)).toMatchObject({ status: 403 });
+    expect(await remove(b, 2, other.id)).toMatchObject({ status: 404 });
+    expect((await request(a, "board")).result.revision).toBe(2);
+    for (let i = 0; i < 62; i++) expect((await request(a, "extra_" + i, note)).status).toBe(200);
+    expect((await request(a, "overflow", note)).status).toBe(413);
+    expect(await remove(b, 2)).toEqual({ status: 200, result: { deleted: true } });
+    expect(await remove(b, 2)).toEqual({ status: 200, result: { deleted: true } });
+    expect((await request(a, "board")).status).toBe(404);
+    expect((await request(a, "board", rawBoard)).status).toBe(410);
+    expect(await hub.store.db.get("SELECT value FROM meta WHERE key GLOB ?", ["workbench-host-copy:*:board"])).toBeUndefined();
+    expect(await hub.store.db.get("SELECT value FROM meta WHERE key GLOB ?", ["workbench-host-copy-retired:*:board"])).toEqual({ value: "2" });
+    expect((await request(a, "overflow", note)).status).toBe(200);
   } finally {
     await hub.close();
     await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

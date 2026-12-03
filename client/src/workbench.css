@@ -118,3 +118,5 @@
 
 .workbench-host-copy-save { display: flex; justify-content: flex-end; align-items: center; gap: .65rem; padding: .3rem .6rem; flex: none; }
 .workbench-host-copy-save small { flex: 1; }
+
+.workbench-host-copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem; }

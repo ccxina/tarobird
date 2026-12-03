@@ -5,7 +5,7 @@ import { DesignSession } from "./workbench-design-session.js";
 import { existingDesignShareManager } from "./workbench-design-collaboration.js";
 import { emptyDesignDocument, validateDesignDocument, type DesignDocument } from "./workbench-design.js";
 import { importPptxToSlides } from "./workbench-slides-pptx-import.js";
-import { workbenchHostCopyId, workbenchHostCopyListSchema, workbenchHostCopySchema, workbenchHostCopySummarySchema, type WorkbenchHostCopyLink, type WorkbenchHostCopyWrite } from "../../src/client-protocol/workbench-host-copy.js";
+import { currentWhiteboardCopy, workbenchHostCopyId, workbenchHostCopyListSchema, workbenchHostCopySchema, workbenchHostCopySummarySchema, type WorkbenchHostCopyLink, type WorkbenchHostCopyWrite } from "../../src/client-protocol/workbench-host-copy.js";
 import { designCreateSchema, designFormatSchema, designFormatTitle, DESIGN_DOCUMENT_BYTES, type DesignFormat } from "../../src/client-protocol/workbench-design.js";
 import { readBrowserDevicePreview } from "./workbench-browser-tools.js";
 import { noteRecoveryKey, readNoteRecovery, rememberNoteRecovery } from "./workbench-note-recovery.js";
@@ -544,22 +544,35 @@ export class WorkbenchController {
         if (this.boardUnsaved(id)) throw new Error("whiteboard_save_failed");
         const board = await this.connection.cache.readWorkbenchBoard(this.scope, id);
         if (!board) throw new Error("whiteboard_not_found");
-        const elements = board.scene.elements.filter(element => element.isDeleted !== true);
-        const fileIds = new Set(elements.filter(element => element.type === "image").map(element => element.fileId));
-        const files = Object.fromEntries(Object.entries(board.files).filter(([key]) => fileIds.has(key)));
-        content = { kind: "whiteboard", scene: { ...board.scene, elements }, files };
+        content = currentWhiteboardCopy(board.scene, board.files);
         localRevision = board.revision;
       } else throw new Error("workbench_wrong_kind");
 
-      const prior = await this.hostCopyLink(id);
-      const input: WorkbenchHostCopyWrite = { expectedRevision: prior?.revision ?? 0, title: tab.title, content };
-      const saved = workbenchHostCopySummarySchema.parse(await this.connection.http(this.hostCopyPath(prior?.id ?? id), {
-        method: "PUT", body: JSON.stringify(input),
-      }));
+      this.check();
+      const prior = await this.connection.cache.reserveWorkbenchHostCopyLink(this.scope, id, tab.title);
+      const input: WorkbenchHostCopyWrite = { expectedRevision: prior.revision, title: tab.title, content };
+      let raw: unknown;
+      try { raw = await this.connection.http(this.hostCopyPath(prior.id), { method: "PUT", body: JSON.stringify(input) }); }
+      catch (error) {
+        if (errorCode(error) === "workbench_host_copy_removed") {
+          this.check(); await this.connection.cache.clearWorkbenchHostCopyLinks(this.scope, prior.id);
+        }
+        throw error;
+      }
+      const saved = workbenchHostCopySummarySchema.parse(raw);
       this.check();
       const link = { id: saved.id, revision: saved.revision, localRevision, title: saved.title };
-      await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, id, link);
+      await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, id, link, prior.id);
       return link;
+    });
+  }
+
+  async deleteHostCopy(id: string, expectedRevision: number): Promise<void> {
+    await this.serial(async () => {
+      const result = await this.connection.http<{ deleted: boolean }>(this.hostCopyPath(id), { method: "DELETE", body: JSON.stringify({ expectedRevision }) });
+      if (result.deleted !== true) throw new Error("workbench_failed");
+      this.check();
+      await this.connection.cache.clearWorkbenchHostCopyLinks(this.scope, id);
     });
   }
 
@@ -580,8 +593,6 @@ export class WorkbenchController {
 
     const requestId = "host-copy:" + id + ":" + copy.revision;
     const tabId = stableId(copy.kind === "markdown" ? "note" : "board", requestId);
-    await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, tabId, { id, revision: copy.revision, localRevision: 0, title: copy.title });
-    this.check();
     if (copy.content.kind === "markdown") await this.createMarkdown(copy.title, copy.content.text, requestId);
     else {
       const { scene, files } = copy.content;
@@ -593,6 +604,7 @@ export class WorkbenchController {
       });
     }
     this.check();
+    await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, tabId, { id, revision: copy.revision, localRevision: 0, title: copy.title });
     return tabId;
   }
 

@@ -7446,5 +7446,10 @@
   "主机版本已更新。请从主机打开最新版本，本机编辑仍保留。": "The Host version has changed. Open the latest version from the Host. Your local edits are kept.",
   "主机无法保存此白板的元素或图片。本机内容仍保留。": "The Host could not save this whiteboard’s elements or images. Your local content is kept.",
   "这个主机副本已无法打开。": "This Host copy is unavailable.",
-  "主机保存空间或文件大小已达上限，本机编辑仍保留。": "The file or Host storage is at its limit. Your local edits are kept."
+  "主机保存空间或文件大小已达上限，本机编辑仍保留。": "The file or Host storage is at its limit. Your local edits are kept.",
+  "从主机删除「{0}」的版本 {1}？各设备上的本机内容会保留。": "Delete version {1} of “{0}” from the Host? Local contents on each device will be kept.",
+  "确认删除主机副本": "Delete Host copy",
+  "从主机删除「{0}」": "Delete “{0}” from Host",
+  "从主机删除": "Delete from Host",
+  "这个主机副本已删除。本机内容仍保留，可以重新保存到主机。": "This Host copy was deleted. Your local content is kept and can be saved to the Host again."
 }
