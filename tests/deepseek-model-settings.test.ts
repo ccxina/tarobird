@@ -7,7 +7,7 @@ import { modelSettings } from "../src/runtime/model-settings.js";
 import { getEngineEffortValidationError } from "../src/state/instance-config.js";
 
 const directories: string[] = [];
-afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(directories.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(directories.splice(0).map(dir => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))); });
 
 it("uses exact DeepSeek model reasoning metadata, including explicit off and no reasoning", () => {
   const choices = [
@@ -44,18 +44,24 @@ it("keeps saved model and effort when catalog discovery fails, and refuses a rep
 
 it('persists exact identities/off/default atomically and rejects a changed catalog before every write', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-settings-native-')); directories.push(root);
-  const source = path.join(root, 'catalog.json'), file = path.join(root, 'config.json');
+  const source = path.join(root, 'catalog.json'), file = path.join(root, 'config.json'), trace = path.join(root, 'trace.jsonl');
   const raw = { default: { provider: 'a', model: 'org/model', reasoningEffort: 'medium' }, routableProviders: ['a', 'b'], failures: [] as unknown[], groups: [
     { id: 'a', models: [{ id: 'org/model', reasoning: { efforts: [{ id: 'off' }, { id: 'medium' }] } }] },
     { id: 'b', models: [{ id: 'org/model' }] },
   ] };
   await writeFile(source, JSON.stringify(raw));
-  for (const [name, value] of Object.entries({ TAROBOT_MODEL_DISCOVERY: '1', DSH_EXECUTABLE: path.resolve('tests/fixtures/deepseek-models.mjs'), DSH_HOME: path.join(root, 'shared'), DSH_FIXTURE_CATALOG: source })) vi.stubEnv(name, value);
+  for (const [name, value] of Object.entries({ TAROBOT_MODEL_DISCOVERY: '1', DSH_EXECUTABLE: path.resolve('tests/fixtures/deepseek-models.mjs'), DSH_HOME: path.join(root, 'shared'), DSH_FIXTURE_CATALOG: source, DSH_FIXTURE_TRACE: trace })) vi.stubEnv(name, value);
   await writeFile(file, JSON.stringify({ engine: 'deepseek', model: 'a/org/model', effort: 'medium', workspacePath: root, customField: 'keep' }));
   await writeFile(path.join(root, 'session.json'), 'keep session');
   const read = async () => { const result = await modelSettings(root, 'deepseek', 1); if (!result.ok) throw Error(result.error); return result.settings; };
   let before = await read();
   expect(before.catalogStatus).toBe('ready');
+  const launches = async () => (await readFile(trace, 'utf8')).split('\n').filter(line => line.includes('"kind":"start"')).length;
+  expect(await launches()).toBe(1);
+  expect(await modelSettings(root, 'deepseek', 1, { revision: before.revision, model: before.model, effort: before.effort })).toEqual({ ok: true, settings: before });
+  expect(await launches()).toBe(1);
+  expect(await modelSettings(root, 'deepseek', 1, undefined, true)).toEqual({ ok: true, settings: before });
+  expect(await launches()).toBe(2);
   expect(await modelSettings(root, 'deepseek', 1, { revision: before.revision, model: 'a/org/model', effort: 'off' })).toMatchObject({ ok: true, settings: { effort: 'off' } });
   before = await read(); let bytes = await readFile(file, 'utf8');
   expect(await modelSettings(root, 'deepseek', 1, { revision: before.revision, model: 'b/org/model', effort: 'off' })).toEqual({ ok: false, error: 'model_effort_incompatible' });

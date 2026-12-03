@@ -3275,7 +3275,8 @@ export class HubServer {
         await requireOwner();
         const botId = model[1]!;
         if (!(await this.store.bots(userId)).some(bot => bot.id === botId)) throw new HubError("bot_forbidden", 403);
-        const input = req.method === "PUT" ? modelPatchSchema.parse(await this.jsonBody(req)) : {};
+        const input = req.method === "PUT" ? modelPatchSchema.parse(await this.jsonBody(req))
+          : url.searchParams.get("refresh") === "1" ? { refresh: true } : {};
         // Share the queue with effort: model changes may also change effort.
         const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
           await this.auth.validateSession(session); await requireOwner();

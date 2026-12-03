@@ -400,8 +400,8 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       return z.json().parse(await chromeSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "chrome.set" ? raw : undefined));
     }
     if (method === "model.get" || method === "model.set") {
-      if (method === "model.get") z.object({}).strict().parse(raw);
-      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined));
+      const refresh = method === "model.get" ? z.object({ refresh: z.boolean().optional() }).strict().parse(raw).refresh : false;
+      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined, refresh));
     }
     if (method === "steer" || method === "steer.status" || method === "input.control" || method === "botMessage.steer" || method === "botMessage.steer.status" || method === "botMessage.steer.reconcile") return z.json().parse(await steering(method, raw));
     if (method === "agentBus.stop") {

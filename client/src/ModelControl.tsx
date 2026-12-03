@@ -115,9 +115,9 @@ function ModelDialog({ connection, bot, online, focusEffort, close, returnFocus 
         {data.activeTurns > 0 && <p className="dashboard-notice">{t("此 Bot 有 {0} 个执行中的任务。", data.activeTurns)}</p>}
         {saved && draft === data.model && effort === data.effort && <p role="status" className="dashboard-notice">{data.engine === "pi" ? t("已保存 Bot 默认模型，各对话将在下次任务应用。") : t("已保存为 {0}，此 Bot 的其他对话也会沿用。", focusEffort ? displayedEffort || t("跟随默认") : data.engine === "deepseek" && selectedModel ? modelOptionLabel(selectedModel, t("引擎默认模型")) : data.model || t("引擎默认模型"))}</p>}
         {busy && !saving && <p role="status" className="muted">{t("正在读取…")}</p>}
-        <div className="effort-actions"><button type="button" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button><button type="submit" className="primary" disabled={writeBlocked || !valid || draft === data.model && effort === data.effort}>{saving ? t("保存中…") : t("保存到此 Bot")}</button></div>
+        <div className="effort-actions"><button type="button" disabled={busy || !online} onClick={() => void load(bot.engine === "deepseek")}>{t("重新读取")}</button><button type="submit" className="primary" disabled={writeBlocked || !valid || draft === data.model && effort === data.effort}>{saving ? t("保存中…") : t("保存到此 Bot")}</button></div>
       </form>}
-      {!data && <button disabled={busy || !online} onClick={() => void load()}>{busy ? t("正在读取…") : t("重新读取")}</button>}
+      {!data && <button disabled={busy || !online} onClick={() => void load(bot.engine === "deepseek")}>{busy ? t("正在读取…") : t("重新读取")}</button>}
       {!online && <p role="status">{t("连接恢复后即可操作")}</p>}
       {error !== undefined && <p role="alert" className="error-text">{modelSettingsErrorText(error, data && attempt.current ? { engine: data.engine, ...attempt.current, choices: data.choices } : undefined)}</p>}
     </div>

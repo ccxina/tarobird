@@ -13,14 +13,15 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
     const previous = current.current; current.current = undefined;
     if (previous) { clearTimeout(previous.timer); previous.controller.abort(); }
   }, []);
-  const request = useCallback(async (method: "GET" | "PUT", body?: unknown) => {
+  const request = useCallback(async (method: "GET" | "PUT", body?: unknown, refresh = false) => {
     if (!botId || current.current?.method === "PUT") return;
     cancel();
     const controller = new AbortController(), operation = { controller, timer: setTimeout(() => controller.abort(), BOT_SETTINGS_REQUEST_TIMEOUT_MS), method };
     current.current = operation;
     setResult(previous => ({ connection, botId, ...((method === "PUT" || retainReadData) && previous.connection === connection && previous.botId === botId ? { data: previous.data } : {}), pending: method === "GET" ? "read" : "save" }));
     try {
-      const raw = await connection.http(`/api/bots/${botId}/${kind}`, { method, signal: controller.signal, ...(method === "PUT" ? { body: JSON.stringify(body) } : {}) });
+      const query = refresh && kind === "model" ? "?refresh=1" : "";
+      const raw = await connection.http(`/api/bots/${botId}/${kind}${query}`, { method, signal: controller.signal, ...(method === "PUT" ? { body: JSON.stringify(body) } : {}) });
       if (current.current !== operation) return;
       setResult({ connection, botId, data: schema.parse(raw), saved: method === "PUT" });
     } catch (error) {
@@ -32,5 +33,5 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
   }, [connection, botId, kind, schema, cancel, retainReadData]);
   useEffect(() => { void request("GET"); return cancel; }, [request, cancel]);
   const active = result.connection === connection && result.botId === botId ? result : undefined;
-  return { data: active?.data, error: active?.error, saved: !!active?.saved, busy: !active || !!active.pending, saving: active?.pending === "save", load: () => request("GET"), save: (body: unknown) => request("PUT", body) };
+  return { data: active?.data, error: active?.error, saved: !!active?.saved, busy: !active || !!active.pending, saving: active?.pending === "save", load: (refresh = false) => request("GET", undefined, refresh), save: (body: unknown) => request("PUT", body) };
 }
