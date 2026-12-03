@@ -13,7 +13,10 @@ const simulated = (() => { try { return readFileSync(path.join(home, "probe-mode
 const respond = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
 for await (const line of createInterface({input:process.stdin})) {
   const request = JSON.parse(line);
-  if (request.method === "initialize") respond(request.id, {});
+  if (request.method === "initialize") respond(request.id, {userAgent: "tarocub/0.173.0 fixture"});
+  if (request.method === "config/read") {
+    respond(request.id, JSON.parse(readFileSync(path.join(home, "probe-config-read.json"), "utf8")));
+  }
   if (request.method !== "model/list") continue;
   appendFileSync(path.join(home, "probe-count"), "list\n");
   if (simulated !== "fallback") {

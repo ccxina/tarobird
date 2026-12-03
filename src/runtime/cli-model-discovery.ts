@@ -128,27 +128,38 @@ function discoverClaude(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
     });
 }
 
-export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string): Promise<DiscoveredModels> {
+export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string, inspectConfig = false): Promise<DiscoveredModels & { configRead?: unknown; userAgent?: string }> {
   const rows: unknown[] = [];
+  let configRead: unknown, userAgent: string | undefined;
+  const list = (write: (message: unknown) => void, id: number, cursor?: string) =>
+    write({ jsonrpc: "2.0", id, method: "model/list", params: cursor === undefined ? {} : { cursor } });
   return exchange(executable("codex", env), ["app-server"], env,
     write => write({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "tarocub", title: "TaroCub", version: "0.1.0" }, capabilities: { experimentalApi: true } } }),
     (message, write) => {
       if (typeof message.id !== "number") return undefined;
       if (message.error) throw new Error("model_list_failed");
       if (message.id === 1) {
+        const agent = (message.result as { userAgent?: unknown } | undefined)?.userAgent;
+        if (inspectConfig && typeof agent === "string") userAgent = agent;
         write({ jsonrpc: "2.0", method: "initialized" });
-        write({ jsonrpc: "2.0", id: 2, method: "model/list", params: {} });
+        if (inspectConfig) write({ jsonrpc: "2.0", id: 2, method: "config/read", params: { cwd, includeLayers: false } });
+        else list(write, 2);
+        return undefined;
+      }
+      if (inspectConfig && message.id === 2) {
+        configRead = message.result;
+        list(write, 3);
         return undefined;
       }
       const result = message.result as { data?: unknown; nextCursor?: unknown } | undefined;
       if (!Array.isArray(result?.data)) throw new Error("model_list_failed");
       rows.push(...result.data);
       if (typeof result.nextCursor === "string" && result.nextCursor) {
-        if (message.id >= 12) throw new Error("model_list_incomplete");
-        write({ jsonrpc: "2.0", id: message.id + 1, method: "model/list", params: { cursor: result.nextCursor } });
+        if (message.id >= (inspectConfig ? 13 : 12)) throw new Error("model_list_incomplete");
+        list(write, message.id + 1, result.nextCursor);
         return undefined;
       }
-      return parseCodexModels(rows);
+      return { ...parseCodexModels(rows), ...(inspectConfig ? { configRead, userAgent } : {}) };
     }, cwd);
 }
 
