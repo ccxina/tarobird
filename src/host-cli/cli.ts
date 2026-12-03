@@ -107,6 +107,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     取消置顶恢复普通分组位置；旧置顶未保存原位置时回到普通分组末尾
   conversations list --host HOST --bot BOT [--source-bot LOCAL_BOT_ID]
   conversations create [--host auto] (--engine ENGINE | --bot BOT) [--model M] [--title T] [--workspace DIR] [--request-id ID]
+    省略 --title 时，主机用 App 首条可用的用户消息起名。
   conversations local                 当前本地主机的全部可见对话（含已归档）
   conversations pins                  读取当前用户的置顶对话和 revision
   conversations pin ID [--global] --enabled on|off --revision N

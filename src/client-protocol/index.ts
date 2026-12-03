@@ -121,7 +121,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   z.object({ ...envelope, type: z.literal("turn.stop"), conversationId: idSchema, botId: idSchema.optional() }),
   z.object({ ...envelope, type: z.literal("read.mark"), conversationId: idSchema, seq: z.number().int().nonnegative() }),
   z.object({ ...envelope, type: z.literal("typing"), conversationId: idSchema }),
-  z.object({ ...envelope, type: z.literal("conversation.create"), clientActionId: idSchema, botIds: z.array(idSchema).min(1).max(32), title: z.string().min(1).max(256), conversationType: z.enum(["direct", "group"]).optional(), workspacePath: z.string().trim().min(1).max(4096).optional() }),
+  z.object({ ...envelope, type: z.literal("conversation.create"), clientActionId: idSchema, botIds: z.array(idSchema).min(1).max(32), title: z.string().min(1).max(256), titleFromFirstPrompt: z.literal(true).optional(), conversationType: z.enum(["direct", "group"]).optional(), workspacePath: z.string().trim().min(1).max(4096).optional() }),
   z.object({ ...envelope, type: z.literal("topic.create"), clientActionId: idSchema, groupId: idSchema, title: z.string().trim().min(1).max(256) }),
   z.object({ ...envelope, type: z.literal("conversation.rename"), conversationId: idSchema, title: z.string().min(1).max(256) }),
   z.object({ ...envelope, type: z.literal("conversation.archive"), conversationId: idSchema, archived: z.boolean() }),

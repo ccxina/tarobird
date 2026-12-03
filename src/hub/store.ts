@@ -38,12 +38,14 @@ import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGr
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
 
 import { HubError } from "./errors.js";
+import { firstPromptTitle } from "./first-prompt-title.js";
 export { HubError } from "./errors.js";
 export type User = { id: string; name: string; role: "owner" | "member" };
 export type Device = { id: string; user_id: string; name: string; platform: string; public_key: string; revoked: number; created_at: number; last_seen: number };
 export type DeviceSummary = Omit<Device, "public_key"> & { nameSource?: "host" };
 export type Bot = { id: string; name: string; engine: string; model: string; effort: string; online: number; managed?: number; deletedAt?: number; defaultAvatar?: string; role?: BotRole; workspacePath?: string };
-type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; title_pending: number; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+type ConversationCreateOptions = { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string; titleFromFirstPrompt?: true };
 type MessageRow = { group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
@@ -333,9 +335,16 @@ export class HubStore {
     }
     return [...members.values()];
   }
-  private async conversationRow(id: string, includeWorkspace = true): Promise<Conversation> {
+  private async requireConversationRow(id: string): Promise<ConversationRow> {
     const row = await this.db.get<ConversationRow>("SELECT * FROM conversations WHERE id=?", [id]);
     if (!row) throw new HubError("conversation_not_found", 404);
+    return row;
+  }
+  private async conversationRow(id: string, includeWorkspace = true): Promise<Conversation> {
+    return this.projectConversation(await this.requireConversationRow(id), includeWorkspace);
+  }
+  private async projectConversation(row: ConversationRow, includeWorkspace = true): Promise<Conversation> {
+    const { id } = row;
     const bots = await this.db.all<{ member_id: string }>("SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_type='bot' ORDER BY member_id", [id]);
     const remoteAvatarMembers = row.type === "group" && !row.parent_id && bots.length < GROUP_AVATAR_LIMIT
       ? await this.remoteGroupAvatarMembers(id, GROUP_AVATAR_LIMIT - bots.length) : undefined;
@@ -381,14 +390,14 @@ export class HubStore {
     });
   }
   conversationForBot(botId: string, conversationId: string): Promise<Conversation> { return this.db.serial(async () => { await this.requireBot(botId, conversationId); return this.conversationRow(conversationId); }); }
-  async createConversation(userId: string, botIds: string[], title: string, clientActionId: string, options: { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string } = {}, validate?: TransactionGuard): Promise<Conversation> {
+  async createConversation(userId: string, botIds: string[], title: string, clientActionId: string, options: ConversationCreateOptions = {}, validate?: TransactionGuard): Promise<Conversation> {
     return this.db.transaction(async () => {
       await validate?.();
       return this.createConversationInTransaction(userId, botIds, title, clientActionId, options);
     });
   }
   /** Caller holds db.transaction; Agent Bus creates its dedicated chats atomically with the workspace. */
-  async createConversationInTransaction(userId: string, botIds: string[], title: string, clientActionId: string, options: { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string } = {}): Promise<Conversation> {
+  async createConversationInTransaction(userId: string, botIds: string[], title: string, clientActionId: string, options: ConversationCreateOptions = {}): Promise<Conversation> {
     const existing = await this.db.get<{ id: string }>("SELECT id FROM conversations WHERE owner_id=? AND client_action_id=?", [userId, clientActionId]);
     if (existing) {
       const conversation = await this.conversationRow(existing.id);
@@ -418,7 +427,8 @@ export class HubStore {
     const type = parent ? "group" : options.type ?? (ids.length === 1 ? "direct" : "group");
     if (type === "direct" && ids.length !== 1) throw new HubError("direct_requires_one_bot");
     const workspacePath = options.workspacePath?.trim() || parent?.workspacePath || null;
-    await this.db.run("INSERT INTO conversations(id,type,title,owner_id,created_at,client_action_id,parent_id,workspace_path) VALUES(?,?,?,?,?,?,?,?)", [id, type, title, userId, Date.now(), clientActionId, parent?.id ?? null, workspacePath]);
+    const titlePending = type === "direct" && options.titleFromFirstPrompt === true && !options.dispatchWorker;
+    await this.db.run("INSERT INTO conversations(id,type,title,owner_id,created_at,client_action_id,parent_id,workspace_path,title_pending) VALUES(?,?,?,?,?,?,?,?,?)", [id, type, title, userId, Date.now(), clientActionId, parent?.id ?? null, workspacePath, Number(titlePending)]);
     if (parent) await this.db.run("INSERT INTO conversation_members SELECT ?,'user',member_id,0 FROM conversation_members WHERE conversation_id=? AND member_type='user'", [id, parent.id]);
     else await this.db.run("INSERT INTO conversation_members VALUES(?,'user',?,0)", [id, userId]);
     for (const bot of ids) await this.db.run("INSERT INTO conversation_members VALUES(?,'bot',?,0)", [id, bot]);
@@ -437,7 +447,7 @@ export class HubStore {
       if (changes.sessionId !== undefined) await this.requireOwner(userId);
       if (changes.sessionId === null && changes.expectedBindingId === undefined) throw new HubError("binding_revision_required", 409);
       if (changes.expectedBindingId !== undefined && changes.expectedBindingId !== (current.bindingId ?? null)) throw new HubError("binding_conflict", 409);
-      await this.db.run("UPDATE conversations SET title=?,archived=?,session_id=? WHERE id=?", [changes.title ?? current.title, Number(changes.archived ?? current.archived), changes.sessionId === undefined ? current.sessionId ?? null : changes.sessionId, id]);
+    await this.db.run("UPDATE conversations SET title=?,title_pending=CASE WHEN ? THEN 0 ELSE title_pending END,archived=?,session_id=? WHERE id=?", [changes.title ?? current.title, Number(changes.title !== undefined), Number(changes.archived ?? current.archived), changes.sessionId === undefined ? current.sessionId ?? null : changes.sessionId, id]);
       if (changes.sessionId !== undefined) await this.db.run("UPDATE conversations SET binding_id=? WHERE id=?", [changes.sessionId === null ? null : newId("bind"), id]);
       return this.conversationRow(id);
   }
@@ -632,14 +642,15 @@ export class HubStore {
   private decodeMessage(row: MessageRow): Message {
     return messageSchema.parse({ ...(row.group_recipient_keys_json ? { groupRecipientKeys: JSON.parse(row.group_recipient_keys_json) } : {}), ...(row.history_json ? { historyContext: JSON.parse(row.history_json) } : {}), ...(row.discussion_json ? { groupDiscussion: JSON.parse(row.discussion_json) } : {}), ...(row.bot_source_json ? { botSource: JSON.parse(row.bot_source_json) } : {}), ...(row.preview_style != null ? { previewStyle: row.preview_style } : {}), ...(row.preview_url !== null && row.preview_url !== undefined ? { previewUrl: row.preview_url || null } : {}), ...(row.link_preview_json ? { linkPreview: JSON.parse(row.link_preview_json) } : {}), id: row.id, conversationId: row.conversation_id, authorId: row.author_id, authorType: row.author_type, blocks: JSON.parse(row.blocks_json), status: row.status, version: row.version, ...(row.client_msg_id ? { clientMsgId: row.client_msg_id } : {}), ...(row.reply_to ? { replyTo: row.reply_to } : {}), createdAt: row.created_at, ...(row.forwarded_json ? { forwardedFrom: JSON.parse(row.forwarded_json) } : {}), ...(JSON.parse(row.mentions_json ?? "[]").length ? { mentions: JSON.parse(row.mentions_json) } : {}) });
   }
-  async sendMessage(userId: string, input: SendMessageInput, validate?: TransactionGuard): Promise<{ message: Message; duplicate: boolean; workbenchContextOmitted?: "history_limit" }> {
+  async sendMessage(userId: string, input: SendMessageInput, validate?: TransactionGuard): Promise<{ message: Message; duplicate: boolean; workbenchContextOmitted?: "history_limit"; titledConversation?: Conversation }> {
     const result = await this.db.transaction(async () => {
       await validate?.();
-      return this.sendMessageInTransaction(userId, input);
+      return this.sendMessageInTransaction(userId, input, { titleFromFirstPrompt: true });
     });
     if (result.event) this.emit(result.event);
     if (result.remoteDispatch) this.emitRemoteDispatch(result.remoteDispatch);
-    return { message: result.message, duplicate: result.duplicate, ...(result.workbenchContextOmitted ? { workbenchContextOmitted: result.workbenchContextOmitted } : {}) };
+    const { message, duplicate, workbenchContextOmitted, titledConversation } = result;
+    return { message, duplicate, ...(workbenchContextOmitted ? { workbenchContextOmitted } : {}), ...(titledConversation ? { titledConversation } : {}) };
   }
   private async groupRetryRecipientsInTransaction(userId: string, conversationId: string, sourceId: string, selection: string[] | undefined): Promise<string[]> {
     const row = await this.db.get<MessageRow>(`SELECT * FROM messages WHERE id=? AND conversation_id=?
@@ -673,7 +684,7 @@ export class HubStore {
     return keys;
   }
   /** Caller holds db.transaction and passes the returned event to emitCommitted after commit. */
-  async sendMessageInTransaction(userId: string, input: SendMessageInput): Promise<{ message: Message; duplicate: boolean; event?: HubEvent; remoteDispatch?: RemoteGroupDispatch; workbenchContextOmitted?: "history_limit" }> {
+  async sendMessageInTransaction(userId: string, input: SendMessageInput, options: { titleFromFirstPrompt?: true } = {}): Promise<{ message: Message; duplicate: boolean; event?: HubEvent; remoteDispatch?: RemoteGroupDispatch; workbenchContextOmitted?: "history_limit"; titledConversation?: Conversation }> {
     await this.requireMember(userId, input.conversationId);
     const context = input.workbench ? workbenchContextSchema.parse(input.workbench) : undefined;
     if (context && (input.botSource || input.groupDiscussion)) throw new HubError("workbench_context_forbidden", 403);
@@ -689,7 +700,8 @@ export class HubStore {
       return { message: this.decodeMessage(old), duplicate: true, ...(receipt?.omitted ? { workbenchContextOmitted: receipt.omitted } : {}) };
     }
     await this.requireHistoryUnfencedInTransaction(input.conversationId);
-    const conv = await this.conversationRow(input.conversationId);
+    const row = await this.requireConversationRow(input.conversationId);
+    const conv = await this.projectConversation(row);
     if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
     const rootGroup = conv.type === "group" ? (conv.parentId ? await this.conversationRow(conv.parentId) : conv) : undefined;
     const ordinaryHumanGroup = conv.type === "group" && !input.botSource && !input.groupDiscussion && !input.clientMsgId.startsWith("gdnote_");
@@ -829,10 +841,15 @@ export class HubStore {
         questionIds.push(qid);
       }
     }
+    const title = options.titleFromFirstPrompt && row.title_pending && !input.botSource && !input.groupDiscussion
+      ? firstPromptTitle(input.text)
+      : undefined;
+    if (title) await this.db.run("UPDATE conversations SET title=?,title_pending=0 WHERE id=?", [title, conv.id]);
     return {
       message,
       duplicate: false,
       event: await this.append(conv.id, "message.created", message),
+      ...(title && title !== conv.title ? { titledConversation: { ...conv, title } } : {}),
       ...(questionIds.length && rootGroup ? { remoteDispatch: { userId, groupId: rootGroup.id, conversationId: conv.id, message, questionIds } } : {}),
       ...(workbenchContextOmitted ? { workbenchContextOmitted } : {}),
     };

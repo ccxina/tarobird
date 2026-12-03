@@ -136,6 +136,7 @@ export class HubDatabase {
         if (!conversationColumns.some((c) => c.name === "hidden")) await result.exec("ALTER TABLE conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
         if (!conversationColumns.some((c) => c.name === "ticket_json")) await result.exec("ALTER TABLE conversations ADD COLUMN ticket_json TEXT");
         if (!conversationColumns.some((c) => c.name === "workspace_path")) await result.exec("ALTER TABLE conversations ADD COLUMN workspace_path TEXT");
+        if (!conversationColumns.some((c) => c.name === "title_pending")) await result.exec("ALTER TABLE conversations ADD COLUMN title_pending INTEGER NOT NULL DEFAULT 0");
         const ticketColumns = await result.all<{ name: string }>("PRAGMA table_info(dispatch_tickets)");
         if (!ticketColumns.some((c) => c.name === "batch_id")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN batch_id TEXT");
         if (!ticketColumns.some((c) => c.name === "batch_index")) await result.exec("ALTER TABLE dispatch_tickets ADD COLUMN batch_index INTEGER");
