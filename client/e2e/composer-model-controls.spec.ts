@@ -8,6 +8,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
+import { clickAppAction } from "./fixtures/desktop-actions.js";
 import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
 import type { InstanceEngine } from "../../src/state/instance-config.js";
 import { DEFAULT_PALETTE } from "../src/palettes.js";
@@ -221,6 +222,203 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
     await model.click();await selectConversation(page,f.other.title);await expect(menu).toHaveCount(0);
     await expect(model).toHaveText("opus");expect(f.calls()).toBe(0);
   } finally {await f.dispose();}
+});
+
+test("Codex composer shares a pending read and reuses recent choices across both pickers", async ({page}) => {
+  const f = await fixture(page);
+  const first = Promise.withResolvers<void>();
+  let reads = 0;
+  try {
+    await selectConversation(page, f.direct.title);
+    await page.route("**/api/bots/alpha/model", async route => {
+      if (++reads === 1) await first.promise;
+      else if (reads === 2) {
+        const response = await route.fetch();
+        const settings = await response.json();
+        settings.choices.push({ id: "fixture-added-model", efforts: ["", "high"] });
+        await route.fulfill({ response, json: settings });
+        return;
+      }
+      await route.continue();
+    });
+    const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
+    const menu = page.locator(".composer-settings-menu");
+    expect(reads).toBe(0);
+    await model.click();
+    await expect.poll(() => reads).toBe(1);
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await model.click();
+    await effort.click();
+    await expect(menu.getByRole("status")).toHaveText("正在读取…");
+    expect(reads).toBe(1);
+
+    first.resolve();
+    await expect(menu.getByRole("button", {name:"high", exact:true})).toBeFocused();
+    await page.keyboard.press("Escape");
+    await model.click();
+    await expect(menu.getByRole("button", {name:/^gpt-6\.1-sol /})).toBeFocused();
+    await effort.click();
+    await expect(menu.getByRole("button", {name:"high", exact:true})).toBeEnabled();
+    expect(reads).toBe(1);
+
+    await page.keyboard.press("Escape");
+    // Age the accepted snapshot while keeping the Hub and Gateway on real time.
+    const clock = await page.evaluateHandle(() => performance.now.bind(performance));
+    await page.evaluate(now => { performance.now = () => now() + 6_000; }, clock);
+    await model.click();
+    await expect(menu.getByRole("button", {name:/^fixture-added-model /})).toBeEnabled();
+    await page.evaluate(now => { performance.now = now; }, clock);
+    expect(reads).toBe(2);
+  } finally {
+    first.resolve();
+    await f.dispose();
+  }
+});
+
+test("Codex composer rejects a delayed snapshot after a Bot update and rereads after reconnect", async ({page}) => {
+  const f = await fixture(page);
+  const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+  let reads = 0;
+  try {
+    await selectConversation(page, f.direct.title);
+    await page.route("**/api/bots/alpha/model", async route => {
+      const response = await route.fetch();
+      const read = ++reads;
+      if (read === 1) await first.promise;
+      if (read === 2) await second.promise;
+      await route.fulfill({ response });
+    });
+    const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
+    const menu = page.locator(".composer-settings-menu");
+    await model.click();
+    await expect.poll(() => reads).toBe(1);
+    const external = { model: "gpt-6-sol", effort: "xhigh" };
+    await writeFile(path.join(f.root, "alpha/config.json"), JSON.stringify({ ...await f.config("alpha"), ...external }));
+    await f.hub.store.botStatus("alpha", external);
+    await f.hub["broadcastBotStatus"]("alpha");
+    await expect(model).toHaveText(external.model);
+    await expect(effort).toHaveText(external.effort);
+    first.resolve();
+    await expect.poll(() => reads).toBe(2);
+    await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);
+    second.resolve();
+    await expect(menu.getByRole("button", {name:/^gpt-6-sol /})).toHaveAttribute("aria-pressed", "true");
+
+    const reconnect = async () => {
+      const connecting = page.waitForEvent("websocket", {predicate: socket => socket.url().endsWith("/ws"), timeout:15_000});
+      for (const client of f.hub["clients"]) client.ws.close(1012);
+      await connecting;
+      await waitForClientOnline(page);
+    };
+    await page.keyboard.press("Escape");
+    await reconnect();
+    await expect(model).toBeEnabled({timeout:15_000});
+    await effort.click();
+    await expect(menu.getByRole("button", {name:"xhigh", exact:true})).toHaveAttribute("aria-pressed", "true");
+    expect(reads).toBe(3);
+
+    await f.hub.store.db.run("UPDATE users SET role='member' WHERE id='owner'");
+    await reconnect();
+    await expect(menu).toHaveCount(0, {timeout:15_000});
+    await expect(controls(page).locator("button:enabled")).toHaveCount(0);
+    expect(reads).toBe(3);
+  } finally {
+    first.resolve();
+    second.resolve();
+    await f.dispose();
+  }
+});
+
+test("Codex composer keeps an unconfirmed save blocked until explicit readback", async ({page}) => {
+  const f = await fixture(page);
+  const hold = Promise.withResolvers<void>();
+  let writes = 0;
+  try {
+    await selectConversation(page, f.direct.title);
+    await page.route("**/api/bots/alpha/model", async route => {
+      if (route.request().method() !== "PUT") return route.continue();
+      writes++;
+      const response = await route.fetch();
+      await hold.promise;
+      await route.fulfill({ response }).catch(() => undefined);
+    });
+    const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
+    const menu = page.locator(".composer-settings-menu");
+    await model.click();
+    await menu.getByRole("button", {name:/^gpt-6-luna /}).click();
+    await expect(menu.getByRole("status")).toHaveText("保存中…");
+    await expect.poll(() => f.config("alpha")).toMatchObject({model:"gpt-6-luna"});
+    await expect(menu.getByRole("alert")).toContainText("未能确认设置结果", {timeout:25_000});
+    await page.keyboard.press("Escape");
+    await effort.click();
+    await expect(menu.getByRole("alert")).toContainText("未能确认设置结果");
+    await expect(menu.getByRole("button", {name:"high", exact:true})).toBeDisabled();
+    await menu.getByRole("button", {name:"重新读取", exact:true}).click();
+    await expect(menu.getByRole("button", {name:"high", exact:true})).toBeEnabled();
+    await expect(model).toHaveText("gpt-6-luna");
+    expect(writes).toBe(1);
+  } finally {
+    hold.resolve();
+    await f.dispose();
+  }
+});
+
+test("Codex composer scopes warm choices to the selected Bot and paired Host", async ({page}) => {
+  const f = await fixture(page);
+  const remote = await HubServer.start({ stateDir: path.join(f.root, "remote"), origins: [f.hub.url] });
+  let gateway: Awaited<ReturnType<typeof attachGateway>> | undefined;
+  const hold = Promise.withResolvers<void>();
+  try {
+    const stateDir = path.join(f.root, "remote-bot"), secret = randomBytes(32).toString("base64url");
+    const defaults = { engine: "codex", model: "gpt-6-luna", effort: "medium" } as const;
+    await remote.profile.update({ name: "另一台测试主机", revision: (await remote.profile.read()).revision });
+    await mkdir(stateDir);
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify(defaults));
+    await remote.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','远端 Bot',?)", [hashSecret(secret)]);
+    await remote.store.createConversation("owner", ["alpha"], "远端模型", "direct");
+    gateway = await attachGateway({ ...defaults, stateDir, url: remote.instanceUrl.replace("http", "ws") + "/instance",
+      secret, botId: "alpha", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async () => ({text:"unused"}) } });
+    const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
+    await selectConversation(page, f.direct.title);
+    await model.click();
+    await expect(menu.getByRole("button", {name:/^gpt-6\.1-sol /})).toHaveAttribute("aria-pressed", "true");
+    await selectConversation(page, f.other.title);
+    await expect(menu).toHaveCount(0);
+    await model.click();
+    await expect(menu.locator(".desktop-menu-heading")).toContainText("claude");
+    await page.keyboard.press("Escape");
+
+    const add = page.locator(".host-workspace:not([hidden])").getByRole("button", {name:"连接另一台主机", exact:true});
+    await clickAppAction(page, "连接另一台主机", add);
+    await page.getByLabel("主机名称", {exact:true}).fill("另一台测试主机");
+    await page.getByLabel("Hub 地址", {exact:true}).fill(remote.url);
+    await preparePairing(page, remote);
+    await page.getByRole("button", { name:"配对此设备", exact:true }).click();
+    await remote.auth.approve(await page.getByLabel("配对码", {exact:true}).innerText(), "local-owner");
+    await page.getByLabel("配对码", {exact:true}).waitFor({state:"hidden"});
+    await waitForClientOnline(page);
+
+    let reads = 0;
+    await page.route(`${remote.url}/api/bots/alpha/model`, async route => {
+      reads++;
+      await hold.promise;
+      await route.continue();
+    });
+    await expect(page.getByRole("heading", {name:"远端模型", exact:true, level:1})).toBeVisible();
+    await expect(model).toHaveText(defaults.model);
+    await model.click();
+    await expect(menu.getByRole("status")).toHaveText("正在读取…");
+    await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);
+    hold.resolve();
+    await expect(menu.getByRole("button", {name:/^gpt-6-luna /})).toHaveAttribute("aria-pressed", "true");
+    expect(reads).toBe(1);
+  } finally {
+    hold.resolve();
+    await gateway?.disconnect();
+    await remote.close();
+    await f.dispose();
+  }
 });
 
 for (const spec of [
