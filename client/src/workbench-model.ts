@@ -1,5 +1,7 @@
 import { designFormatSchema } from "../../src/client-protocol/workbench-design.js";
 import { z } from "zod";
+import { boardFilesSchema, boardSceneSchema, WORKBENCH_BOARD_BYTES, WORKBENCH_SCENE_BYTES, type BoardScene } from "../../src/client-protocol/workbench-host-copy.js";
+export { boardSceneSchema, WORKBENCH_BOARD_BYTES, WORKBENCH_SCENE_BYTES, type BoardScene };
 import { workbenchSourceSchema, type WorkbenchSource } from "../../src/client-protocol/workbench.js";
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
@@ -123,16 +125,9 @@ export function changeWorkbench(old: WorkbenchLayout, action: LayoutAction): Wor
   return workbenchLayoutSchema.parse(next);
 }
 
-export const WORKBENCH_BOARD_BYTES = 32 * 1024 * 1024;
-export const WORKBENCH_SCENE_BYTES = 2 * 1024 * 1024;
-const jsonObject = z.record(z.string(), z.json());
-export const boardSceneSchema = z.object({
-  elements: z.array(jsonObject).max(2000), appState: jsonObject,
-}).strict().refine(value => new TextEncoder().encode(JSON.stringify(value)).length <= WORKBENCH_SCENE_BYTES, "whiteboard_scene_too_large");
-export type BoardScene = z.infer<typeof boardSceneSchema>;
 export const boardDocumentSchema = z.object({
   schema: z.literal(1), id, revision: z.number().int().nonnegative(), scene: boardSceneSchema,
-  files: z.record(z.string(), jsonObject), undo: z.array(boardSceneSchema).max(12), redo: z.array(boardSceneSchema).max(12),
+  files: boardFilesSchema, undo: z.array(boardSceneSchema).max(12), redo: z.array(boardSceneSchema).max(12),
   receipts: z.array(z.object({ id, fingerprint: z.string().max(128), revision: z.number().int().nonnegative() }).strict()).max(128),
 }).strict().refine(value => new TextEncoder().encode(JSON.stringify(value)).length <= WORKBENCH_BOARD_BYTES, "whiteboard_storage_limit");
 export type BoardDocument = z.infer<typeof boardDocumentSchema>;
@@ -141,7 +136,6 @@ export type BoardDocument = z.infer<typeof boardDocumentSchema>;
  * files and the document byte budget, without re-walking each element through
  * zod. Failures are ZodErrors like the full schema's. The storage boundary still
  * applies the full schema before anything is written. */
-const boardFilesSchema = z.record(z.string(), jsonObject);
 const flushFailure = (message: string): never => { z.custom(() => false, { message }).parse(undefined); throw new Error(message); };
 export function checkBoardFlush(document: BoardDocument): void {
   const plain = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);

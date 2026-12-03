@@ -1,3 +1,4 @@
+import { workbenchHostCopyLinkSchema, type WorkbenchHostCopyLink } from "../../src/client-protocol/workbench-host-copy.js";
 import { createDesignBackup, type DesignBackupContent } from "./workbench-design-backup.js";
 import { WATCH_MAX_RECEIPTS, WATCH_RETENTION, parseWatchDelivery, watchCommandSchema, watchDeliveryKey, watchDeliveryID, watchIdentityOwner, type WatchDelivery, type WatchEnqueue } from "./apple-watch-contract.js";
 import { isRecordedVoiceFile, markRecordedVoiceFile } from "./voice-recording-marker.js";
@@ -403,6 +404,22 @@ export class ClientCache {
     const value: unknown = JSON.parse(raw as string);
     if (!value || typeof value !== "object" || ("keyRef" in value && typeof value.keyRef !== "string")) throw new Error("invalid_local_reset");
     return value as LocalReset;
+  }
+
+  async readWorkbenchHostCopyLink(scope: string, id: string): Promise<WorkbenchHostCopyLink | undefined> {
+    const raw = await (await this.db).get("settings", "workbench-host-copy:" + JSON.stringify([scope, id]));
+    if (typeof raw !== "string") return undefined;
+    try { return workbenchHostCopyLinkSchema.parse(JSON.parse(raw)); } catch { return undefined; }
+  }
+
+  async writeWorkbenchHostCopyLink(scope: string, id: string, link: WorkbenchHostCopyLink): Promise<void> {
+    const key = "workbench-host-copy:" + JSON.stringify([scope, id]);
+    const tx = await this.write(["settings"]), settings = tx.objectStore("settings");
+    const raw = await settings.get(key);
+    let previous: WorkbenchHostCopyLink | undefined;
+    try { if (typeof raw === "string") previous = workbenchHostCopyLinkSchema.safeParse(JSON.parse(raw)).data; } catch { /* Replace an invalid receipt. */ }
+    if (!previous || previous.revision <= link.revision) await settings.put(JSON.stringify(link), key);
+    await tx.done;
   }
 
   async readWorkbench(scope: string): Promise<WorkbenchLayout | undefined> {

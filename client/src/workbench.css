@@ -115,3 +115,6 @@
 .workbench-start-row small{flex:none;font-size:11.5px;color:var(--muted,#77716b);white-space:nowrap}
 .workbench .workbench-start-install{flex:none;min-height:26px;padding:0 10px;border:1px solid var(--border,#dedbd6);border-radius:7px;background:var(--bg,#fff);font-size:12px}
 :root[data-palette=cli] .workbench-start-card,:root[data-palette=cli] .workbench-start-list,:root[data-palette=cli] .workbench-kind-icon,:root[data-palette=cli] .workbench .workbench-start-install{border-radius:0}
+
+.workbench-host-copy-save { display: flex; justify-content: flex-end; align-items: center; gap: .65rem; padding: .3rem .6rem; flex: none; }
+.workbench-host-copy-save small { flex: 1; }

@@ -5,6 +5,7 @@ import { DesignSession } from "./workbench-design-session.js";
 import { existingDesignShareManager } from "./workbench-design-collaboration.js";
 import { emptyDesignDocument, validateDesignDocument, type DesignDocument } from "./workbench-design.js";
 import { importPptxToSlides } from "./workbench-slides-pptx-import.js";
+import { workbenchHostCopyId, workbenchHostCopyListSchema, workbenchHostCopySchema, workbenchHostCopySummarySchema, type WorkbenchHostCopyLink, type WorkbenchHostCopyWrite } from "../../src/client-protocol/workbench-host-copy.js";
 import { designCreateSchema, designFormatSchema, designFormatTitle, DESIGN_DOCUMENT_BYTES, type DesignFormat } from "../../src/client-protocol/workbench-design.js";
 import { readBrowserDevicePreview } from "./workbench-browser-tools.js";
 import { noteRecoveryKey, readNoteRecovery, rememberNoteRecovery } from "./workbench-note-recovery.js";
@@ -508,6 +509,93 @@ export class WorkbenchController {
       if (!deleted) throw new Error("design_in_use");
     });
   }
+  private hostCopyPath(id?: string): string {
+    this.check();
+    if (this.connection.state.status !== "online") throw new Error("workbench_offline");
+    if (!this.connection.state.workbenchHostCopyAvailable) throw new Error("workbench_host_copy_update");
+    const route = "/api/conversations/" + encodeURIComponent(this.conversationId) + "/workbench-copies";
+    return id ? route + "/" + workbenchHostCopyId.parse(id) : route;
+  }
+
+  async listHostCopies() {
+    return workbenchHostCopyListSchema.parse(await this.connection.http(this.hostCopyPath()));
+  }
+
+  async hostCopyLink(id: string) {
+    this.check();
+    return this.connection.cache.readWorkbenchHostCopyLink(this.scope, id);
+  }
+
+  async saveHostCopy(id: string): Promise<WorkbenchHostCopyLink> {
+    return this.serial(async () => {
+      this.hostCopyPath();
+      const tab = this.tab(id);
+      let content: WorkbenchHostCopyWrite["content"], localRevision: number;
+      if (tab.kind === "markdown") {
+        const session = await this.ensureMarkdown(id);
+        await session.flush();
+        if (session.dirty()) throw new Error("markdown_context_not_saved");
+        const note = await this.connection.cache.readWorkbenchMarkdown(this.scope, id);
+        if (!note) throw new Error("markdown_not_found");
+        content = { kind: "markdown", text: note.content };
+        localRevision = note.revision;
+      } else if (tab.kind === "whiteboard") {
+        await this.boardControllers.get(id)?.flush();
+        if (this.boardUnsaved(id)) throw new Error("whiteboard_save_failed");
+        const board = await this.connection.cache.readWorkbenchBoard(this.scope, id);
+        if (!board) throw new Error("whiteboard_not_found");
+        const elements = board.scene.elements.filter(element => element.isDeleted !== true);
+        const fileIds = new Set(elements.filter(element => element.type === "image").map(element => element.fileId));
+        const files = Object.fromEntries(Object.entries(board.files).filter(([key]) => fileIds.has(key)));
+        content = { kind: "whiteboard", scene: { ...board.scene, elements }, files };
+        localRevision = board.revision;
+      } else throw new Error("workbench_wrong_kind");
+
+      const prior = await this.hostCopyLink(id);
+      const input: WorkbenchHostCopyWrite = { expectedRevision: prior?.revision ?? 0, title: tab.title, content };
+      const saved = workbenchHostCopySummarySchema.parse(await this.connection.http(this.hostCopyPath(prior?.id ?? id), {
+        method: "PUT", body: JSON.stringify(input),
+      }));
+      this.check();
+      const link = { id: saved.id, revision: saved.revision, localRevision, title: saved.title };
+      await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, id, link);
+      return link;
+    });
+  }
+
+  async openHostCopy(id: string): Promise<string> {
+    await this.initialize();
+    const copy = workbenchHostCopySchema.parse(await this.connection.http(this.hostCopyPath(id)));
+    this.check();
+    // A newer Host copy opens in a new local tab, leaving any old draft and
+    // its undo history available. Reopening the same Host revision reuses it.
+    const tabs = [...this.snapshot.layout.tabs, ...this.snapshot.layout.closed].filter(tab => tab.kind === copy.kind);
+    const links = await Promise.all(tabs.map(tab => this.hostCopyLink(tab.id)));
+    const matching = tabs.find((_, index) => links[index]?.id === id && links[index]?.revision === copy.revision);
+    if (matching) {
+      if (this.snapshot.layout.tabs.some(tab => tab.id === matching.id)) await this.change({ type: "select", id: matching.id });
+      else await this.reopen(matching.id);
+      return matching.id;
+    }
+
+    const requestId = "host-copy:" + id + ":" + copy.revision;
+    const tabId = stableId(copy.kind === "markdown" ? "note" : "board", requestId);
+    await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, tabId, { id, revision: copy.revision, localRevision: 0, title: copy.title });
+    this.check();
+    if (copy.content.kind === "markdown") await this.createMarkdown(copy.title, copy.content.text, requestId);
+    else {
+      const { scene, files } = copy.content;
+      await this.serial(async () => {
+        this.check();
+        const prior = await this.connection.cache.readWorkbenchBoard(this.scope, tabId);
+        if (prior) { this.adoptStoredBoard(prior); await this.changeNow({ type: "open", tab: { id: tabId, kind: "whiteboard", title: copy.title } }); }
+        else await this.openNewBoard(boardDocumentSchema.parse({ ...emptyBoard(tabId), scene, files }), copy.title);
+      });
+    }
+    this.check();
+    return tabId;
+  }
+
   async createBoard(title = "白板", requestId?: string, assertActive?: () => void): Promise<string> {
     assertActive?.(); await this.initialize(); this.check(); assertActive?.(); const id = stableId("board", requestId);
     await this.serial(async () => {

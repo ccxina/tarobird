@@ -7431,5 +7431,20 @@
   "此设备不支持 Apple Watch 同步，请使用已配对的 iPhone。": "This device does not support Apple Watch sync. Use the paired iPhone.",
   "刚刚已与手表通信": "Recently communicated with the watch",
   "部分已选对话已归档或无法访问，不会同步到手表。": "Some selected conversations are archived or unavailable and will not sync to Watch.",
-  "移除不可用对话": "Remove unavailable conversations"
+  "移除不可用对话": "Remove unavailable conversations",
+  "已保存到主机 · 版本 {0}": "Saved to Host · Version {0}",
+  "主机版本 {0} · 有本机更改": "Host version {0} · Local changes",
+  "仅保存在本机": "Saved on this device",
+  "同一账户的已配对设备可在此对话打开主机副本。": "Devices paired with this account can open the Host copy in this conversation.",
+  "正在保存到主机…": "Saving to Host…",
+  "保存到主机": "Save to Host",
+  "从主机打开": "Open from Host",
+  "打开主机上的最新版本。本机已有的编辑会保留。": "Open the latest version from the Host. Existing local edits are kept.",
+  "此对话没有已保存到主机的笔记或白板。": "This conversation has no notes or whiteboards saved to the Host.",
+  "主机版本 {0}": "Host version {0}",
+  "此主机需要更新才能保存工作台副本。本机编辑仍可用。": "Update this Host to save Workbench copies. Local editing is still available.",
+  "主机版本已更新。请从主机打开最新版本，本机编辑仍保留。": "The Host version has changed. Open the latest version from the Host. Your local edits are kept.",
+  "主机无法保存此白板的元素或图片。本机内容仍保留。": "The Host could not save this whiteboard’s elements or images. Your local content is kept.",
+  "这个主机副本已无法打开。": "This Host copy is unavailable.",
+  "主机保存空间或文件大小已达上限，本机编辑仍保留。": "The file or Host storage is at its limit. Your local edits are kept."
 }

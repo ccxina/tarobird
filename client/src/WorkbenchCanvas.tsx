@@ -1,3 +1,4 @@
+import { boardRasterMime as raster, validateBoardCopyScene as validateScene } from "../../src/client-protocol/workbench-host-copy.js";
 import { decodeBase64 } from "../../src/client-protocol/base64.js";
 import { normalizeLocale, t, useLocale, type Locale } from "./i18n.js";
 import { useEffect, useRef, useState } from "react";
@@ -25,32 +26,8 @@ export type WorkbenchCanvasProps = {
   onAnnotate?(annotation: BoardAnnotation): Promise<void> | void;
   onImportBoard?(content: BoardImport): Promise<void>;
 };
-const raster = /^(image\/(?:png|jpeg|webp|gif))$/;
-const validatedImages = new WeakSet<object>();
-const editableTypes = new Set(["rectangle", "ellipse", "diamond", "text", "line", "arrow", "freedraw", "image", "frame"]);
 const jsonCopy = <T,>(value: unknown): T => JSON.parse(JSON.stringify(value)) as T;
 function message(error: unknown): string { return error instanceof Error ? error.message : "whiteboard_operation_failed"; }
-function validateScene(scene: BoardScene, files: BoardDocument["files"]) {
-  boardSceneSchema.parse(scene);
-  const ids = new Set<string>();
-  for (const element of scene.elements) {
-    if (typeof element.id !== "string" || !element.id || ids.has(element.id) || !editableTypes.has(String(element.type))) throw new Error("whiteboard_unsupported_element");
-    ids.add(element.id);
-    if (element.link && (typeof element.link !== "string" || !/^(https?:|mailto:)/i.test(element.link))) throw new Error("whiteboard_unsafe_link");
-    if (element.type === "image" && (typeof element.fileId !== "string" || !files[element.fileId])) throw new Error("whiteboard_image_missing");
-  }
-  const referenced = new Set(scene.elements.filter(element => element.type === "image").map(element => String(element.fileId)));
-  for (const id of referenced) {
-    const file = files[id];
-    if (validatedImages.has(file)) continue;
-    if (file.id !== id || typeof file.mimeType !== "string" || !raster.test(file.mimeType) || typeof file.dataURL !== "string" || !file.dataURL.startsWith(`data:${file.mimeType};base64,`)) throw new Error("whiteboard_unsupported_image");
-    const payload = file.dataURL.slice(file.dataURL.indexOf(",") + 1);
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 !== 0) throw new Error("whiteboard_invalid_image");
-    const header = atob(payload.slice(0, 32));
-    if (file.mimeType === "image/png" && !header.startsWith("\x89PNG\r\n\x1a\n") || file.mimeType === "image/jpeg" && !header.startsWith("\xff\xd8\xff") || file.mimeType === "image/gif" && !/^GIF8[79]a/.test(header) || file.mimeType === "image/webp" && !(header.startsWith("RIFF") && header.slice(8, 12) === "WEBP")) throw new Error("whiteboard_invalid_image");
-    validatedImages.add(file);
-  }
-}
 async function imageBytes(file: File): Promise<{ dataURL: string; width: number; height: number }> {
   if (!raster.test(file.type) || !file.size || file.size > 16 * 1024 * 1024) throw new Error("whiteboard_image_limit");
   const dataURL = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); });
