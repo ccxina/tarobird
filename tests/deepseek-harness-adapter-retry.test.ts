@@ -150,6 +150,25 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     await adapter.destroy();
   });
 
+  it("uses a durable completion even if an unscoped agent error arrives during presentation settlement", async () => {
+    const { adapter, gateway, start, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    try {
+      const turn = start(sessionId);
+      await prompted(1);
+      await gateway.admit(sessionId, 1, 1);
+      await gateway.emit2(sessionId, "assistant/chunk", { turn: 1, step: 1, chunk: { type: "text-delta", index: 0, text: "done" } }, 2);
+      vi.useFakeTimers();
+      await gateway.emit2(sessionId, "turn/end", { turn: 1, reason: { kind: "completed" } }, 3);
+      await gateway.handlers?.onHostFrame({
+        type: "server-request", rpcId: "host-1", method: "host/agent-error",
+        payload: { type: "host/agent-error", sessionId, message: "late native agent error" },
+      });
+      await vi.advanceTimersByTimeAsync(2);
+      expect((await turn.result).response?.text).toBe("done");
+    } finally { vi.useRealTimers(); await adapter.destroy(); }
+  });
+
   it("reports the agent error as unconfirmed when a native turn end never arrives", async () => {
     const { adapter, gateway, start, prompted } = boot();
     const { sessionId } = await adapter.createSession(42);

@@ -3114,7 +3114,9 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       ? new DeepSeekHarnessRunFailure(detail, "reply-stream", payload.status === "ended" ? "ended" : "error", { code: payload.code })
       : new DeepSeekHarnessRunFailure(detail, "agent-error", "unconfirmed");
     const pending = this.pendingTurns.get(sessionId);
-    if (pending && !pending.settling) {
+    // A session-level notice cannot overwrite a durable end already observed for this turn.
+    const completedTurn = pending && pending.settleTimer !== undefined && pending.activeTurns.size === 0;
+    if (pending && !pending.settling && !(completedTurn && failure.origin === "agent-error")) {
       if (failure.origin === "agent-error" && pending.inputSeen && pending.activeTurns.size > 0) {
         // rc.5 broadcasts the agent error before appending the durable turn end.
         // Let the already admitted turn supply its actual code before falling back.
@@ -3360,14 +3362,14 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
     };
     void this.offerHistoryAnchor(pending)
       .then(() => this.emit(pending, { type: "result", text, sessionId: pending.sessionId }))
+      .catch((error: unknown) => {
+        throw new DeepSeekHarnessRunFailure("Native result delivery failed", "result-delivery", "completed", { cause: error });
+      })
       .then(() => {
         this.cleanupPending(pending);
         pending.resolve(response);
       })
-      .catch((error) => {
-        this.cleanupPending(pending);
-        pending.reject(new DeepSeekHarnessRunFailure("Native result delivery failed", "result-delivery", "completed", { cause: error }));
-      });
+      .catch((error) => this.settleFailure(pending, error));
   }
 
   /**
