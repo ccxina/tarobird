@@ -155,7 +155,7 @@ export class DeepSeekHarnessRpcError extends Error {
   readonly code: string;
   readonly details: unknown;
 
-  constructor(input: { code: string; message: string; details?: unknown }) {
+  constructor(input: { code: string; message: string; details?: unknown }, readonly method?: string) {
     super(input.message);
     this.name = "DeepSeekHarnessRpcError";
     this.code = input.code;
@@ -247,7 +247,7 @@ export class DeepSeekHarnessProtocolClient {
       throw new Error(`DeepSeek Harness rpcId mismatch for ${method}: sent ${rpcId}, got ${parsed.rpcId}`);
     }
     if (!parsed.result.ok) {
-      throw new DeepSeekHarnessRpcError(parsed.result.error);
+      throw new DeepSeekHarnessRpcError(parsed.result.error, method);
     }
     return parsed.result.value;
   }
@@ -831,8 +831,10 @@ export class DeepSeekHarnessProtocolClient {
       }
       throw new Error(`DeepSeek Harness returned an unknown remote stream id: ${frame.streamId}`);
     }
-    if (frame.type === "error") {
-      const error = new DeepSeekHarnessRpcError(frame.error);
+    if (frame.type !== "item") {
+      const error = frame.type === "error"
+        ? new DeepSeekHarnessRpcError(frame.error)
+        : new Error(`DeepSeek Harness ${registration.kind} stream ended`);
       if (registration.kind === "follow" && registration.sessionId) {
         const isSubagent = generation.follows.get(registration.sessionId)?.address.kind === "subagent";
         this.dropRemoteFollow(generation, registration.sessionId, error);
@@ -841,23 +843,9 @@ export class DeepSeekHarnessProtocolClient {
             type: "host/agent-error",
             sessionId: registration.sessionId,
             message: error.message,
-          });
-        }
-      } else {
-        failed(error);
-      }
-      return;
-    }
-    if (frame.type === "end") {
-      const error = new Error(`DeepSeek Harness ${registration.kind} stream ended`);
-      if (registration.kind === "follow" && registration.sessionId) {
-        const isSubagent = generation.follows.get(registration.sessionId)?.address.kind === "subagent";
-        this.dropRemoteFollow(generation, registration.sessionId, error);
-        if (!isSubagent) {
-          this.deliverSyntheticFrame(generation, "host", randomUUID(), {
-            type: "host/agent-error",
-            sessionId: registration.sessionId,
-            message: error.message,
+            source: "reply-stream",
+            status: frame.type === "end" ? "ended" : "error",
+            ...(frame.type === "error" ? { code: frame.error.code } : {}),
           });
         }
       } else {
@@ -1036,7 +1024,15 @@ export class DeepSeekHarnessProtocolClient {
     if (type === "projection") {
       const sessionId = requiredString(item?.sessionId, "control projection sessionId");
       const seq = finiteNumber(item?.seq, "control projection sequence");
-      const changes = recordValue(item?.changes);
+      const rawChanges = item?.changes;
+      // rc.5 publishes an ordered list of replacements, including nulls.
+      // Retain the object map and single-key formats from earlier versions.
+      const changes = Array.isArray(rawChanges) ? Object.fromEntries(rawChanges.map(change => {
+        const entry = recordValue(change);
+        const key = requiredString(entry?.key, "control projection key");
+        if (!entry || !Object.hasOwn(entry, "val")) throw new Error("DeepSeek Harness control projection value is missing");
+        return [key, entry.val];
+      })) : recordValue(rawChanges);
       if (changes) {
         const prior = this.remoteProjections.get(sessionId);
         if (!prior || seq >= prior.asOfSeq) {

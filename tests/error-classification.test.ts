@@ -8,6 +8,8 @@ import {
 } from "../src/runtime/error-classification.js";
 import { renderCoreUserFacingError, renderedEngineFailure } from "../src/core/errors.js";
 import { CodexThreadMissingError } from "../src/codex/app-server-adapter.js";
+import { DeepSeekHarnessRunFailure } from "../src/codex/deepseek-harness-failure.js";
+import { DeepSeekHarnessRpcError } from "../src/codex/deepseek-harness-protocol.js";
 
 it.each(["en", "zh"] as const)("explains a missing native Codex history without exposing its diagnostics (%s)", locale => {
   const error = new CodexThreadMissingError("private-native-id", "no rollout found: private-debug-path");
@@ -21,6 +23,29 @@ import { PiRpcCommandError, PiStartupError } from "../src/codex/pi-rpc-client.js
 import { claudeError } from "../src/codex/claude-errors.js";
 import { renderCategorizedErrorMessage } from "../src/runtime/message-renderer.js";
 import { EngineCancellationUnconfirmedError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineStopTooLateError } from "../src/codex/adapter.js";
+
+it.each(["zh", "en", "ja"] as const)("distinguishes DeepSeek native errors from interrupted reply streams (%s)", locale => {
+  const native = renderCoreUserFacingError(new DeepSeekHarnessRunFailure("private-debug-message", "turn-end", "error", { code: "STREAM_CLOSED", httpStatus: 503 }), "engine", locale);
+  const stream = renderCoreUserFacingError(new DeepSeekHarnessRunFailure("private-debug-message", "reply-stream", "ended", { code: "private-code" }), "engine", locale);
+  const agent = renderCoreUserFacingError(new DeepSeekHarnessRunFailure("private-debug-message", "agent-error", "unconfirmed"), "engine", locale);
+  expect(native).toContain("error · STREAM_CLOSED · HTTP 503");
+  expect(stream).toContain("ended");
+  expect(stream).not.toMatch(/STREAM_CLOSED|private-code/);
+  expect([native, stream, agent].join(" ")).not.toMatch(/private-debug-message|重启实例|Restart the instance|再起動/);
+  expect(agent).not.toBe(native);
+  expect(agent).not.toBe(stream);
+  expect(renderedEngineFailure(native)).toBeUndefined();
+  expect(renderedEngineFailure(stream)).toBeUndefined();
+  expect(renderedEngineFailure(agent)).toBeUndefined();
+  const runtime = new DeepSeekHarnessRunFailure("DeepSeek process crashed", "agent-error", "unconfirmed");
+  expect(renderedEngineFailure(renderCoreUserFacingError(runtime, "engine", locale))?.category).toBe("engine-cli");
+  const rejected = renderCoreUserFacingError(new DeepSeekHarnessRpcError({ code: "gateway/internal", message: "private-debug-message" }, "session/prompt"), "engine", locale);
+  expect(rejected).toContain("rejected · gateway/internal");
+  expect(rejected).not.toContain("private-debug-message");
+  const delivery = new DeepSeekHarnessRunFailure("Native result delivery failed", "result-delivery", "completed", { cause: new Error("private-debug-message") });
+  expect(renderCoreUserFacingError(delivery, "engine", locale)).not.toContain("private-debug-message");
+  expect(renderedEngineFailure(renderCoreUserFacingError(delivery, "engine", locale))).toBeUndefined();
+});
 
 describe("Pi native error guidance", () => {
   it("keeps missing models non-retryable and directs users to Pi provider setup", () => {

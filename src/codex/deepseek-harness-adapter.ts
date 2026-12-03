@@ -48,10 +48,12 @@ import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode } from "../state/approval-
 import { readValidatedConfigFile, resolveEngineOverride, type EngineOverride } from "../state/instance-config.js";
 import { detectImageMediaTypeFromFile, normalizeImageFileName } from "../runtime/image-media.js";
 import { renderPrivateTurnInstructions } from "./turn-instructions.js";
+import { DeepSeekHarnessRunFailure } from "./deepseek-harness-failure.js";
 import type { DeepSeekAppToolBinding } from "./deepseek-app-tools.js";
 
 export const DEEPSEEK_HARNESS_TURN_TIMEOUT_MS = 6 * 60 * 60_000;
 export const DEEPSEEK_HARNESS_INACTIVITY_TIMEOUT_MS = ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS;
+const DEEPSEEK_AGENT_ERROR_GRACE_MS = 1_000;
 export const DEEPSEEK_GOAL_FINAL_TURN_TIMEOUT_MS = 60_000;
 export const DEEPSEEK_SESSION_APPROVAL_GRANT_LIMIT = 128;
 export const DEEPSEEK_SUBAGENT_REMOVAL_FALLBACK_MS = 1_000;
@@ -233,6 +235,7 @@ type PendingTurn = {
   promptAdmission?: Promise<unknown>;
   cancellation?: Promise<void>;
   settleTimer?: ReturnType<typeof setTimeout>;
+  agentErrorTimer?: ReturnType<typeof setTimeout>;
   backgroundTimer?: ReturnType<typeof setTimeout>;
   abortController: AbortController;
   abortListener?: () => void;
@@ -1971,6 +1974,10 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       pending.activeTurns.delete(turn);
       pending.turnsEnded.add(turn);
     }
+    if (pending.activeTurns.size === 0) {
+      clearTimeout(pending.agentErrorTimer);
+      pending.agentErrorTimer = undefined;
+    }
     const reason = asRecord(data.reason);
     const kind = stringValue(reason?.kind) ?? "error";
     if (kind !== "completed") {
@@ -1979,7 +1986,9 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       } else {
         const failure = kind === "error" ? asRecord(reason?.error) : undefined;
         const detail = stringValue(failure?.message);
-        const error = new Error(detail ?? `DeepSeek Harness turn ended with ${kind}`);
+        const error = new DeepSeekHarnessRunFailure(detail ?? `DeepSeek Harness turn ended with ${kind}`, "turn-end", kind, {
+          code: failure?.code, httpStatus: failure?.status,
+        });
         this.settleFailure(pending, failure ? this.withTurnEndRetryReceipt(pending, failure, error) : error);
       }
       return;
@@ -3100,10 +3109,28 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
     if (!sessionId || !message) {
       return;
     }
-    const failure = new Error(`DeepSeek Harness agent failed: ${message}`);
+    const detail = `DeepSeek Harness agent failed: ${message}`;
+    const failure = payload.source === "reply-stream"
+      ? new DeepSeekHarnessRunFailure(detail, "reply-stream", payload.status === "ended" ? "ended" : "error", { code: payload.code })
+      : new DeepSeekHarnessRunFailure(detail, "agent-error", "unconfirmed");
     const pending = this.pendingTurns.get(sessionId);
-    if (pending) {
-      this.settleFailure(pending, failure);
+    if (pending && !pending.settling) {
+      if (failure.origin === "agent-error" && pending.inputSeen && pending.activeTurns.size > 0) {
+        // rc.5 broadcasts the agent error before appending the durable turn end.
+        // Let the already admitted turn supply its actual code before falling back.
+        if (!pending.agentErrorTimer) {
+          const timer = setTimeout(() => {
+            const queued = this.eventChains.get(sessionId) ?? Promise.resolve();
+            void queued.then(() => {
+              if (pending.agentErrorTimer === timer && !pending.cancellation) this.settleFailure(pending, failure);
+            });
+          }, DEEPSEEK_AGENT_ERROR_GRACE_MS);
+          pending.agentErrorTimer = timer;
+          timer.unref?.();
+        }
+      } else {
+        this.settleFailure(pending, failure);
+      }
     }
     const watcher = this.goalWatchers.get(sessionId);
     if (watcher) {
@@ -3339,7 +3366,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       })
       .catch((error) => {
         this.cleanupPending(pending);
-        pending.reject(error);
+        pending.reject(new DeepSeekHarnessRunFailure("Native result delivery failed", "result-delivery", "completed", { cause: error }));
       });
   }
 
@@ -3389,6 +3416,8 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       return;
     }
     pending.settled = true;
+    clearTimeout(pending.agentErrorTimer);
+    pending.agentErrorTimer = undefined;
     for (const timer of pending.officeToolTimers.values()) clearTimeout(timer);
     pending.officeToolTimers.clear();
     pending.officeApprovalWaits.clear();

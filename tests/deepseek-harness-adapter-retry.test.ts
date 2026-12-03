@@ -4,6 +4,7 @@ import type { EngineStreamEvent } from "../src/codex/adapter.js";
 import { DeepSeekHarnessAdapter, deepseekTransientRetryReason, type DeepSeekHarnessGateway } from "../src/codex/deepseek-harness-adapter.js";
 import type { DeepSeekHarnessProtocolHandlers, DeepSeekHarnessServerRequest } from "../src/codex/deepseek-harness-protocol.js";
 import { EngineRetryableError } from "../src/codex/turn-retry.js";
+import { DeepSeekHarnessRunFailure } from "../src/codex/deepseek-harness-failure.js";
 
 /** Minimal Harness gateway: the same request and mux surface as the main suite. */
 class FakeGateway extends EventEmitter implements DeepSeekHarnessGateway {
@@ -111,6 +112,75 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     const { error } = await turn.result;
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(EngineRetryableError);
+    expect(error).toBeInstanceOf(DeepSeekHarnessRunFailure);
+    expect(error).toMatchObject({ origin: "turn-end", status: "error", code: failure.code });
+    await adapter.destroy();
+  });
+
+  it("keeps a lost reply stream separate from the turn's native outcome", async () => {
+    const { adapter, gateway, start, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    const turn = start(sessionId);
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    await gateway.handlers?.onHostFrame({
+      type: "server-request", rpcId: "host-1", method: "host/agent-error",
+      payload: { type: "host/agent-error", sessionId, message: "follow lost", source: "reply-stream", status: "error", code: "internal" },
+    });
+    expect((await turn.result).error).toMatchObject({ origin: "reply-stream", status: "error", code: "internal" });
+    expect(gateway.calls.filter(call => call.method === "session.prompt")).toHaveLength(1);
+    await adapter.destroy();
+  });
+
+  it("uses the native turn end when the agent error notification arrives first", async () => {
+    const { adapter, gateway, start, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    const turn = start(sessionId);
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    await gateway.handlers?.onHostFrame({
+      type: "server-request", rpcId: "host-1", method: "host/agent-error",
+      payload: { type: "host/agent-error", sessionId, message: "native agent error" },
+    });
+    await gateway.emit2(sessionId, "turn/end", { turn: 1, reason: { kind: "error", error: serverBusy } }, 3);
+    expect((await turn.result).error).toMatchObject({
+      retry: { mode: "continue", reason: "capacity" },
+      cause: { origin: "turn-end", status: "error", code: "SERVER", httpStatus: 503 },
+    });
+    await adapter.destroy();
+  });
+
+  it("reports the agent error as unconfirmed when a native turn end never arrives", async () => {
+    const { adapter, gateway, start, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    const turn = start(sessionId);
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    vi.useFakeTimers();
+    try {
+      await gateway.handlers?.onHostFrame({
+        type: "server-request", rpcId: "host-1", method: "host/agent-error",
+        payload: { type: "host/agent-error", sessionId, message: "native agent error" },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await turn.result).error).toMatchObject({ origin: "agent-error", status: "unconfirmed" });
+      expect(gateway.calls.filter(call => call.method === "session.prompt")).toHaveLength(1);
+    } finally { vi.useRealTimers(); await adapter.destroy(); }
+  });
+
+  it("preserves native completion when the result consumer fails", async () => {
+    const { adapter, gateway, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    const deliveryFailure = new Error("fixture delivery failed");
+    const turn = adapter.sendUserMessage(sessionId, { text: "fixture", files: [], onEngineEvent: event => {
+      if (event.type === "result") throw deliveryFailure;
+    } }).catch((error: unknown) => error);
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    await gateway.emit2(sessionId, "assistant/chunk", { turn: 1, step: 1, chunk: { type: "text-delta", index: 0, text: "done" } }, 2);
+    await gateway.emit2(sessionId, "turn/end", { turn: 1, reason: { kind: "completed" } }, 3);
+    expect(await turn).toMatchObject({ origin: "result-delivery", status: "completed", cause: deliveryFailure });
+    expect(gateway.calls.filter(call => call.method === "session.prompt")).toHaveLength(1);
     await adapter.destroy();
   });
 

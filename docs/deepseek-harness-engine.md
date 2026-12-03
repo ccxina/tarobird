@@ -165,6 +165,21 @@ unseen ordered history, merges projections by `asOfSeq`, re-arms active Goals
 after a process restart, and fails active work closed when recovery is
 incomplete or malformed.
 
+### Diagnosing a failed DeepSeek turn
+
+Check the failed run in the conversation. A native turn end shows the Harness
+termination status, a recognized upstream error code and HTTP status when
+available. A prompt rejection identifies the submission response. A reply
+stream interruption or standalone agent error can leave the native outcome
+unconfirmed. If the native turn completed and delivery then failed, the run
+reports that completion. Check the run before repeating a request that could
+have side effects.
+
+For a report about an older build that only shows a generic runtime error, use
+the failed run's timestamp when checking the Bot's service details on the Host.
+A model catalog warning or an ignored control projection does not by itself
+identify the outcome of that turn.
+
 ## Capability Matrix
 
 | Capability | DeepSeek Harness behavior in TaroCub |
