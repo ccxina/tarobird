@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { effortValueSchema } from "./effort.js";
 
+export const MODEL_REFRESH_CAPABILITY = "bot.model-refresh.v1";
+
 // Provider IDs may contain '/', ':' or '[1m]', but never whitespace or controls.
 export const modelValueSchema = z.string().trim().max(512).refine(value => !/[\s\p{Cc}]/u.test(value));
 export const modelChoiceSchema = z.object({ id: z.string(), label: z.string().optional(),
