@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CodexPickerCatalog } from "../src/runtime/codex-picker-catalog.js";
+import { CodexPickerCatalog, type CodexPickerCatalogRead } from "../src/runtime/codex-picker-catalog.js";
 import { modelSettings } from "../src/runtime/model-settings.js";
 
 let root: string, home: string, bot: string, env: NodeJS.ProcessEnv;
@@ -108,4 +108,17 @@ it("can read and save with an opaque account, using a fresh CLI check and a view
   catalog.dispose();
   catalog = newCatalog();
   expect(await catalog.get("owner", { view })).toBeUndefined();
+});
+
+it("keeps the supported Codex efforts when following the default model", async () => {
+  const source: CodexPickerCatalogRead = {
+    choices: [{ id: "", efforts: [""] }, { id: accountRow, efforts: ["", "high"] }],
+    revision: "catalog-fixture", needsRefresh: false, current: async () => true,
+  };
+  const settings = await modelSettings(bot, "codex", 0, undefined, source);
+  if (!settings.ok) throw new Error(settings.error);
+  expect(settings.settings.choices.find(choice => choice.id === "")?.efforts).toEqual(settings.settings.customEfforts);
+  expect(await modelSettings(bot, "codex", 0, {
+    revision: settings.settings.revision, model: "", effort: "high",
+  }, source)).toMatchObject({ ok: true, settings: { model: "", effort: "high" } });
 });

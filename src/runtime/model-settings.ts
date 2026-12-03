@@ -29,7 +29,15 @@ export async function modelSettings(stateDir: string, engine: InstanceEngine, ac
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
-    const catalog = verifiedCatalog ? { choices: verifiedCatalog.choices, status: "ready" as const }
+    const catalog = verifiedCatalog
+      ? {
+        // The empty ID follows the configured model. Keep its Bot-wide effort policy
+        // even when a saved catalog only carries a placeholder for this choice.
+        choices: verifiedCatalog.choices.map(choice => choice.id === ""
+          ? { ...choice, efforts: modelEffortChoices("codex", "") }
+          : choice),
+        status: "ready" as const,
+      }
       : await readModelCatalog(engine, process.env, workspace, patch !== undefined);
     const choices = catalog.choices;
     const settings = await withFileMutex(file, async () => {
