@@ -201,11 +201,35 @@ function codexCredentialConfig(text: string): { entries: unknown; opaque: boolea
   }
 }
 
+/** Additional effective config layers for a reusable model catalog. An opaque
+ * credential source can be used by the CLI but cannot justify reuse here. */
+export function codexCatalogCredentialLayers(files: readonly string[], env: NodeJS.ProcessEnv): unknown[] {
+  const material: unknown[] = [];
+  const visit = (table: Record<string, unknown>) => {
+    for (const [key, value] of Object.entries(table)) {
+      if (["auth_command", "credential_helper", "include", "gateway_oauth", "credential_file",
+        "env_http_headers", "aws", "auth", "model_catalog_json"].includes(key) ||
+        key === "cli_auth_credentials_store" && value !== "file") throw new Error("scope_unverifiable");
+      if (key === "env_key" && typeof value === "string") {
+        const credential = readPlatformEnv(env, value);
+        if (!credential) throw new Error("scope_unverifiable");
+        material.push([value, credential]);
+      }
+      if (value && typeof value === "object" && !Array.isArray(value)) visit(value as Record<string, unknown>);
+    }
+  };
+  for (const file of files) {
+    const source = readBounded(file);
+    visit(parseToml(source));
+    material.push(source);
+  }
+  return material;
+}
+
 /** Private in-memory scope guard. No credential values, hashes or file paths are emitted to logs/public DTOs. */
 export class AdapterQuotaCache {
-  readonly proofKey = randomBytes(32);
   private cached?: { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof; proofKeyHex?: string };
-  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform) {}
+  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform, readonly proofKey: Buffer = randomBytes(32)) {}
 
   capture(workerGeneration: string): AdapterQuotaScope {
     const digest = (value: unknown) => createHmac("sha256", this.proofKey).update(JSON.stringify(value)).digest("hex");

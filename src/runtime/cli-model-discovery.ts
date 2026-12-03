@@ -80,9 +80,9 @@ export function parseCodexModels(rows: unknown[]): DiscoveredModels {
  * child is killed as soon as the answer (or a failure) arrives. */
 function exchange<T>(executable: string, args: string[], env: NodeJS.ProcessEnv,
   start: (write: (message: unknown) => void) => void,
-  receive: (message: Record<string, unknown>, write: (message: unknown) => void) => T | undefined): Promise<T> {
+  receive: (message: Record<string, unknown>, write: (message: unknown) => void) => T | undefined, cwd = os.tmpdir()): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const child = spawnEngine(executable, args, { env, cwd: os.tmpdir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const child = spawnEngine(executable, args, { env, cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     let buffer = "", length = 0, settled = false;
     const finish = (error: Error | undefined, value?: T) => {
       if (settled) return;
@@ -128,7 +128,7 @@ function discoverClaude(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
     });
 }
 
-function discoverCodex(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
+export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string): Promise<DiscoveredModels> {
   const rows: unknown[] = [];
   return exchange(executable("codex", env), ["app-server"], env,
     write => write({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "tarocub", title: "TaroCub", version: "0.1.0" }, capabilities: { experimentalApi: true } } }),
@@ -141,13 +141,15 @@ function discoverCodex(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
         return undefined;
       }
       const result = message.result as { data?: unknown; nextCursor?: unknown } | undefined;
-      if (Array.isArray(result?.data)) rows.push(...result.data);
-      if (typeof result?.nextCursor === "string" && result.nextCursor && message.id < 12) {
+      if (!Array.isArray(result?.data)) throw new Error("model_list_failed");
+      rows.push(...result.data);
+      if (typeof result.nextCursor === "string" && result.nextCursor) {
+        if (message.id >= 12) throw new Error("model_list_incomplete");
         write({ jsonrpc: "2.0", id: message.id + 1, method: "model/list", params: { cursor: result.nextCursor } });
         return undefined;
       }
       return parseCodexModels(rows);
-    });
+    }, cwd);
 }
 
 function executable(engine: DiscoveryEngine, env: NodeJS.ProcessEnv): string {

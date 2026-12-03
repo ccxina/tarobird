@@ -71,7 +71,7 @@ function normalizeExecutablePath(value: string): string {
   return trimmed;
 }
 
-function resolveDefaultCodexExecutable(env: EnvSource): string {
+export function resolveDefaultCodexExecutable(env: EnvSource): string {
   if (env.CODEX_EXECUTABLE) {
     return normalizeExecutablePath(env.CODEX_EXECUTABLE);
   }
