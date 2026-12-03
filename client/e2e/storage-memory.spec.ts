@@ -451,3 +451,95 @@ test("cross-tab early returns in apply() and acceptSnapshot() invalidate stale m
     idsAfterSnapEarlyReturn: ["s2"],
   });
 });
+
+test("legacy conversation ranks appear before bounded history backfill", async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const cache = (window as unknown as { streamCache: ClientCache }).streamCache;
+    const raw = indexedDB.open(cache.databaseName);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { raw.onsuccess = () => resolve(raw.result); raw.onerror = () => reject(raw.error); });
+    const chat = "rank-upgrade";
+    const seed = db.transaction(["messages", "activity"], "readwrite");
+    seed.objectStore("activity").put({ at: 9000, preview: "old", unread: {}, lastContentSeq: 400, attention: {}, replies: {}, workingReplies: {} }, chat);
+    for (let i = 1; i <= 400; i++) {
+      seed.objectStore("messages").put({ id: "m" + String(i).padStart(4, "0"), conversationId: chat, authorType: "bot", authorId: "bot", createdAt: i, version: 1, status: i === 400 ? "deleted" : "complete", blocks: [{type: "text", text: "sample"}] });
+    }
+    await new Promise<void>((resolve, reject) => { seed.oncomplete = () => resolve(); seed.onabort = () => reject(seed.error); });
+    const cursorValue = Object.getOwnPropertyDescriptor(IDBCursorWithValue.prototype, "value")!;
+    const batches = new Map<IDBTransaction, number>();
+    let firstReadDone = false, transientAborts = 0;
+    Object.defineProperty(IDBCursorWithValue.prototype, "value", { ...cursorValue, get(this: IDBCursorWithValue) {
+      const index = this.source;
+      if (index instanceof IDBIndex && index.objectStore.name === "messages" && index.name === "conversation") {
+        const tx = index.objectStore.transaction;
+        batches.set(tx, (batches.get(tx) ?? 0) + 1);
+        if (firstReadDone && transientAborts === 0) { transientAborts++; tx.abort(); }
+      }
+      return cursorValue.get!.call(this);
+    } });
+    try {
+      const first = (await cache.activity())[chat]!;
+      const foreground = [...batches.values()].reduce((a, b) => a + b, 0);
+      firstReadDone = true;
+      let rank = first.lastMessageAt;
+      // Read only the durable summary while the scheduled work runs.
+      for (let attempt = 0; rank !== 399 && attempt < 200; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const read = db.transaction("activity").objectStore("activity").get(chat);
+        const row = await new Promise<{ lastMessageAt?: number }>((resolve, reject) => { read.onsuccess = () => resolve(read.result); read.onerror = () => reject(read.error); });
+        rank = row.lastMessageAt;
+      }
+      return { foreground, transientAborts, firstRank: first.lastMessageAt ?? first.at, rank, batches: batches.size, maxBatch: Math.max(0, ...batches.values()) };
+    } finally { Object.defineProperty(IDBCursorWithValue.prototype, "value", cursorValue); db.close(); }
+  });
+  expect(result.foreground).toBe(0);
+  expect(result.firstRank).toBe(9000);
+  expect(result.transientAborts).toBe(1);
+  expect(result.rank).toBe(399);
+  expect(result.batches).toBeGreaterThan(1);
+  expect(result.maxBatch).toBeLessThanOrEqual(64);
+});
+
+test("resuming a rank backfill includes intervening inserts and forgets deleted maxima", async ({ page }) => {
+  const ranks = await page.evaluate(async () => {
+    const cache = (window as unknown as { streamCache: ClientCache }).streamCache;
+    const raw = indexedDB.open(cache.databaseName);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { raw.onsuccess = () => resolve(raw.result); raw.onerror = () => reject(raw.error); });
+    const message = (conversationId: string, id: string, createdAt: number): Message => ({
+      id, conversationId, authorId: "bot", authorType: "bot", blocks: [{type: "text", text: id}], status: "complete", version: 1, createdAt,
+    });
+    const inserted = "rank-insert", deleted = "rank-delete", olderTab = "rank-legacy-tab", beforePage = "rank-before-page";
+    try {
+      const seed = db.transaction(["messages", "activity", "cursors"], "readwrite");
+      for (const chat of [inserted, deleted, olderTab]) {
+        for (const [key, time] of [["b", 10], ["c", 2], ["d", 7]] as const) {
+          seed.objectStore("messages").put({ ...message(chat, chat + key, time), activitySeq: time });
+        }
+        // A previous handle committed through c. b was the maximum seen so far.
+        seed.objectStore("activity").put({ at: 80, lastMessageAt: 80, sortTimeBackfill: { after: chat + "c", maxAt: 10, seq: 0 },
+          preview: "prior", lastContentSeq: 20, unread: {}, workingReplies: {}, attention: {}, replies: {} }, chat);
+      }
+      // A tab running the previous client wrote a message behind the saved key
+      // and advanced its sync cursor without maintaining the migration fields.
+      seed.objectStore("messages").put(message(olderTab, olderTab + "a", 60));
+      seed.objectStore("cursors").put(1, olderTab);
+      // An old writer deleted the provisional maximum before the first page.
+      seed.objectStore("activity").put({ at: 80, lastMessageAt: 80, sortTimeBackfill: { maxAt: 80, seq: 1 },
+        preview: "prior", lastContentSeq: 2, unread: {}, workingReplies: {}, attention: {}, replies: {} }, beforePage);
+      seed.objectStore("messages").put(message(beforePage, beforePage + "a", 7));
+      seed.objectStore("cursors").put(2, beforePage);
+      await new Promise<void>((resolve, reject) => { seed.oncomplete = () => resolve(); seed.onabort = () => reject(seed.error); });
+      const payload = message(inserted, inserted + "a", 30);
+      await cache.apply({ v: 1, type: "event", conversationId: inserted, seq: 1, kind: "message.created", at: 90, payload });
+      await cache.apply({ v: 1, type: "event", conversationId: deleted, seq: 1, kind: "message.updated", at: 90,
+        payload: { ...message(deleted, deleted + "b", 10), status: "deleted", version: 2 } });
+      const ready = new Promise<void>(resolve => {
+        const unsubscribe = cache.subscribeSortTimeBackfill(() => { unsubscribe(); resolve(); });
+      });
+      const first = await cache.activity();
+      await ready;
+      const final = await cache.activity();
+      return [first[inserted]!.lastMessageAt, first[deleted]!.lastMessageAt, final[inserted]!.lastMessageAt, final[deleted]!.lastMessageAt, final[olderTab]!.lastMessageAt, final[beforePage]!.lastMessageAt];
+    } finally { db.close(); }
+  });
+  expect(ranks).toEqual([80, 80, 30, 7, 60, 7]);
+});

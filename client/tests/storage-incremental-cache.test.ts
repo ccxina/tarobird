@@ -334,6 +334,11 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
       expect((await cache.activity()).c1).toMatchObject({ at: 130, lastMessageAt: 110 });
       // A cache from before the sort projection only recorded content activity.
       delete mockEnv.databases.get(dbName)!.get("activity")!.get("c1")!.lastMessageAt;
+      const backfilled = new Promise<void>(resolve => {
+        const unsubscribe = cache.subscribeSortTimeBackfill(() => { unsubscribe(); resolve(); });
+      });
+      expect((await cache.activity()).c1!.lastMessageAt).toBeUndefined();
+      await backfilled;
       expect((await cache.activity()).c1).toMatchObject({ at: 130, lastMessageAt: 110 });
       // Non-message event advances cursor cleanly without invalidating cache.
       await cache.apply({

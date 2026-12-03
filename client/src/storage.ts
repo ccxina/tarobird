@@ -47,7 +47,27 @@ export type { Route } from "../../src/client-protocol/routes.js";
 export type PendingPairing = { code: string; expiresAt: number; serverTimeOffset?: number; request?: { invite?: string; requestId: string } };
 export type Identity = { deviceId: string; name: string; privateKey?: CryptoKey; keyRef?: string; platform?: "web" | "macos" | "windows" | "ios" | "android"; publicKey: string; hubPublicKey?: string; deployment?: Deployment; routes: Route[]; pendingPairing?: PendingPairing };
 export type LocalReset = { keyRef?: string };
-export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; unread: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+type SortTimeBackfill = { after?: string; maxAt: number; seq?: number; lineage?: string };
+export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; sortTimeBackfill?: SortTimeBackfill; unread: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+// While upgrading, lastMessageAt holds the stable display rank. A live insert
+// can sort before the saved IDB cursor, so include it in the exact maximum too.
+function includeMessageTime(activity: ConversationActivity, createdAt: number) {
+  activity.lastMessageAt = Math.max(activity.lastMessageAt ?? 0, createdAt);
+  if (activity.sortTimeBackfill) activity.sortTimeBackfill.maxAt = Math.max(activity.sortTimeBackfill.maxAt, createdAt);
+}
+// Older tabs share this database and can advance sync without updating a
+// checkpoint. Restart that partial scan before accepting its historical maximum.
+function advanceSortTimeCheckpoint(progress: SortTimeBackfill | undefined, previous: number, next: number, lineage?: string) {
+  if (!progress) return;
+  if (progress.seq !== previous || progress.lineage !== lineage) {
+    delete progress.after;
+    progress.maxAt = 0;
+  }
+  progress.seq = next;
+  progress.lineage = lineage;
+}
+const SORT_TIME_BATCH = 64;
+
 export type SidebarLayout = "bots" | "conversations";
 import { defaultLoadBalancingPreferences, type LoadBalancingPreferences } from "../../src/client-protocol/host-balancer.js";
 export type Preferences = { sidebarLayout: SidebarLayout; /** 全览 in the Host sidebar; the layout above is kept for when it closes. */ sidebarOverview?: boolean; sidebarGroupByHost: boolean; showDisconnectedBots: boolean; showTicketConversations: boolean; layoutDensity: LayoutDensity; theme: "system" | "light" | "dark"; palette: ColorPalette; monoAccent?: MonoAccent; locale: LocalePreference; fontSize: number; quietStart: string; quietEnd: string; showModelIcons: boolean; animatedAvatars: boolean; animations: boolean; linkPreviewStyle: LinkPreviewStyle; loadBalancing?: LoadBalancingPreferences; /** Legacy device-wide defaults for scopes where the user has not made an explicit choice. */ pinnedPlugins?: string[]; /** Header pins keyed by the plugin installation scope. */ pinnedPluginsByScope?: Record<string, string[]> };
@@ -1595,10 +1615,82 @@ export class ClientCache {
   }
   async cursors(): Promise<Record<string, number>> { const db = await this.db; const tx = db.transaction("cursors"); const keys = await tx.store.getAllKeys(); const values = await tx.store.getAll(); return Object.fromEntries(keys.map((key, i) => [key, values[i]!])); }
   async cursor(conversationId: string): Promise<number> { return (await (await this.db).get("cursors", conversationId)) ?? 0; }
+  private readonly sortTimeQueue = new Set<string>();
+  private readonly sortTimeListeners = new Set<() => void>();
+  private sortTimeBackfillRunning = false;
+
+  subscribeSortTimeBackfill(listener: () => void): () => void {
+    this.sortTimeListeners.add(listener);
+    return () => { this.sortTimeListeners.delete(listener); };
+  }
+
+  private async backfillSortTimes(): Promise<void> {
+    this.sortTimeBackfillRunning = true;
+    const retried = new Set<string>();
+    let finished = false;
+    try {
+      while (this.sortTimeQueue.size) {
+        // Release the event loop and the IDB write lock between bounded pages.
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (this.closed) return;
+        const id = this.sortTimeQueue.values().next().value!;
+        this.sortTimeQueue.delete(id);
+        try {
+          if (await this.backfillSortTimePage(id)) this.sortTimeQueue.add(id);
+          else finished = true;
+        } catch {
+          // Retry one interrupted transaction after the other chats. A later
+          // directory read can resume a persistent failure from its last commit.
+          if (!retried.has(id)) { retried.add(id); this.sortTimeQueue.add(id); }
+        }
+      }
+    } finally {
+      this.sortTimeBackfillRunning = false;
+    }
+    if (finished) for (const listener of this.sortTimeListeners) listener();
+  }
+
+  private async backfillSortTimePage(id: string): Promise<boolean> {
+    const tx = await this.write(["activity", "messages", "cursors"]);
+    const summaries = tx.objectStore("activity");
+    const row = await summaries.get(id);
+    if (!row || (row.lastMessageAt !== undefined && !row.sortTimeBackfill)) {
+      await tx.done;
+      return false;
+    }
+    const progress = row.sortTimeBackfill ?? { maxAt: 0 };
+    const seq = await tx.objectStore("cursors").get(id) ?? 0;
+    const lineage = await tx.objectStore("settings").get(`syncLineage:${id}`);
+    advanceSortTimeCheckpoint(progress, seq, seq, typeof lineage === "string" ? lineage : undefined);
+    let cursor = await tx.objectStore("messages").index("conversation").openCursor(id);
+    if (progress.after !== undefined && cursor) {
+      if (cursor.primaryKey < progress.after) cursor = await cursor.continuePrimaryKey(id, progress.after);
+      if (cursor?.primaryKey === progress.after) cursor = await cursor.continue();
+    }
+    let count = 0;
+    while (cursor && count < SORT_TIME_BATCH) {
+      const message = cursor.value;
+      if (message.status !== "deleted") progress.maxAt = Math.max(progress.maxAt, message.createdAt);
+      progress.after = cursor.primaryKey;
+      count++;
+      cursor = await cursor.continue();
+    }
+    if (cursor) {
+      row.lastMessageAt ??= row.at;
+      row.sortTimeBackfill = progress;
+    } else {
+      row.lastMessageAt = progress.maxAt;
+      delete row.sortTimeBackfill;
+    }
+    await summaries.put(row, id);
+    await tx.done;
+    return !!cursor;
+  }
+
   async activity(): Promise<Record<string, ConversationActivity>> {
     const tx = (await this.db).transaction("activity"), keys = await tx.store.getAllKeys(), values = await tx.store.getAll();
     const result = Object.fromEntries(keys.map((key, i) => [key, values[i]!]));
-    const legacy = keys.filter((key) => result[key]!.lastMessageAt === undefined || result[key]!.attention === undefined || result[key]!.replies === undefined || result[key]!.workingReplies === undefined || result[key]!.previewStatus === undefined && !!systemRunPreview(result[key]!.preview));
+    const legacy = keys.filter((key) => result[key]!.attention === undefined || result[key]!.replies === undefined || result[key]!.workingReplies === undefined || result[key]!.previewStatus === undefined && !!systemRunPreview(result[key]!.preview));
     if (legacy.length) {
       // One-time projection for an existing cache. Reread inside the write
       // transaction so sync in another tab cannot be overwritten by backfill.
@@ -1613,12 +1705,18 @@ export class ClientCache {
       for (const key of legacy) { result[key] = await this.projectedActivity(update, key, working.get(key) ?? []); await update.objectStore("activity").put(result[key]!, key); }
       await update.done;
     }
+    for (const id of keys) {
+      if (result[id]!.lastMessageAt === undefined || result[id]!.sortTimeBackfill) this.sortTimeQueue.add(id);
+    }
+    if (this.sortTimeQueue.size && !this.sortTimeBackfillRunning) {
+      void this.backfillSortTimes();
+    }
     return result;
   }
   private async projectedActivity(tx: IDBPTransaction<Cache, StoreNames<Cache>[], "readwrite">, conversationId: string, working?: Cache["messages"]["value"][]): Promise<ConversationActivity> {
     const activity = await tx.objectStore("activity").get(conversationId) ?? { preview: "", at: 0, unread: {}, lastContentSeq: 0 };
     const needsMessageTime = activity.lastMessageAt === undefined;
-    if (needsMessageTime || activity.attention === undefined || activity.replies === undefined) {
+    if (activity.attention === undefined || activity.replies === undefined) {
       const attention: Record<string, MessageAttention> | undefined = activity.attention === undefined ? activity.attention = {} : undefined;
       const replies = activity.replies === undefined ? activity.replies = {} : undefined;
       if (replies) activity.workingReplies ??= {};
@@ -1632,6 +1730,10 @@ export class ClientCache {
         if (replies) projectReply(activity, message, message.activityAt ?? message.createdAt);
       }
       if (needsMessageTime) activity.lastMessageAt = lastMessageAt;
+    } else if (needsMessageTime) {
+      // Freeze the legacy rank before a stream advances the visible timestamp.
+      activity.lastMessageAt = activity.at;
+      activity.sortTimeBackfill = { maxAt: 0 };
     }
     if (activity.workingReplies === undefined) {
       activity.workingReplies = {};
@@ -1724,6 +1826,7 @@ export class ClientCache {
             while (old) { if (activeQuestionDrafts(old.value).size) oldQuestions.add(old.value.id); await old.delete(); old = await old.continue(); }
           }
           const activity: ConversationActivity = state.mode === "merge" ? await this.projectedActivity(tx, conversationId) : { preview: "", at: 0, lastMessageAt: 0, unread: {}, lastContentSeq: 0, attention: {}, replies: {}, workingReplies: {} };
+          advanceSortTimeCheckpoint(activity.sortTimeBackfill, cursor, state.seq, state.lineage);
           activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > state.readSeq));
           let reprojectPreview = false;
           let staged = await tx.objectStore("syncMessages").index("owner").openCursor(this.snapshotOwner);
@@ -1745,14 +1848,14 @@ export class ClientCache {
             oldQuestions.delete(message.id);
             if (message.status !== "deleted") {
               activity.at = Math.max(activity.at, contentAt ?? message.createdAt, message.createdAt);
-              activity.lastMessageAt = Math.max(activity.lastMessageAt ?? 0, message.createdAt);
+              includeMessageTime(activity, message.createdAt);
               if (contentSeq >= activity.lastContentSeq) { Object.assign(activity, projectConversationPreview(message, contentSeq)); activity.lastContentSeq = contentSeq; }
               if (unreadSeq > state.readSeq) activity.unread[message.id] = unreadSeq;
             }
             staged = await staged.continue();
           }
           if (reprojectPreview) {
-            activity.preview = ""; activity.previewStatus = null; activity.at = 0; activity.lastMessageAt = 0; activity.lastContentSeq = 0;
+            activity.preview = ""; activity.previewStatus = null; activity.at = 0; activity.lastMessageAt = 0; delete activity.sortTimeBackfill; activity.lastContentSeq = 0;
             for (let item = await tx.objectStore("messages").index("conversation").openCursor(conversationId); item; item = await item.continue()) {
               const message = item.value;
               if (message.status === "deleted") continue;
@@ -1809,6 +1912,7 @@ export class ClientCache {
           const questions = activeQuestionDrafts(message);
           if (questions.size || activeQuestionDrafts(previous).size) await this.pruneQuestionDrafts(tx, message.id, questions);
           const activity = await this.projectedActivity(tx, event.conversationId);
+          advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage);
           this.projectAttention(activity, message);
           projectReply(activity, message, Math.max(event.at, message.createdAt));
           Object.assign(activity, projectConversationPreview(message, event.seq)); activity.at = Math.max(activity.at, event.at, message.createdAt); activity.lastContentSeq = event.seq;
@@ -1832,9 +1936,10 @@ export class ClientCache {
           if (questions.size || old && activeQuestionDrafts(old).size) await this.pruneQuestionDrafts(tx, message.id, questions);
           applied = message;
           const activity = await this.projectedActivity(tx, event.conversationId);
+          advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage);
           this.projectAttention(activity, message);
           projectReply(activity, message, planActivity?.contentAt ?? contentAt);
-          if (message.status !== "deleted") activity.lastMessageAt = Math.max(activity.lastMessageAt ?? 0, message.createdAt);
+          if (message.status !== "deleted") includeMessageTime(activity, message.createdAt);
           if (message.status !== "deleted" && (contentChanged || planActivity && planActivity.contentSeq > (activity.lastContentSeq ?? 0))) {
             const seq = planActivity?.contentSeq ?? event.seq;
             Object.assign(activity, projectConversationPreview(message, seq));
@@ -1854,10 +1959,13 @@ export class ClientCache {
             // clear, avoid cloning the whole conversation for every tombstone.
             // Unknown legacy metadata still takes the safe full projection.
             const reprojectPreview = !(typeof activity.lastContentSeq === "number" && old?.activitySeq !== undefined && old.activitySeq < activity.lastContentSeq);
-            const reprojectMessageTime = old !== undefined && old.createdAt === activity.lastMessageAt;
+            const reprojectMessageTime = !activity.sortTimeBackfill && old !== undefined && old.createdAt === activity.lastMessageAt;
             if (reprojectPreview || reprojectMessageTime) {
               const remaining = (await tx.objectStore("messages").index("conversation").getAll(event.conversationId)).filter(item => item.status !== "deleted");
-              if (reprojectMessageTime) activity.lastMessageAt = remaining.reduce((at, item) => Math.max(at, item.createdAt), 0);
+              if (reprojectMessageTime || activity.sortTimeBackfill) {
+                activity.lastMessageAt = remaining.reduce((at, item) => Math.max(at, item.createdAt), 0);
+                delete activity.sortTimeBackfill;
+              }
               if (reprojectPreview) {
                 remaining.sort((a, b) => (b.activityAt ?? b.createdAt) - (a.activityAt ?? a.createdAt) || (b.activitySeq ?? 0) - (a.activitySeq ?? 0));
                 const last = remaining[0];
@@ -1865,6 +1973,8 @@ export class ClientCache {
                 activity.at = last?.activityAt ?? last?.createdAt ?? 0;
                 activity.lastContentSeq = last?.activitySeq ?? 0;
               }
+            } else if (activity.sortTimeBackfill && old?.createdAt === activity.sortTimeBackfill.maxAt) {
+              activity.sortTimeBackfill = { maxAt: 0 };
             }
           }
           await tx.objectStore("activity").put(activity, event.conversationId);
@@ -1872,7 +1982,7 @@ export class ClientCache {
       }
       if (event.kind === "read" && typeof event.payload === "object" && event.payload && !Array.isArray(event.payload) && event.payload.userId === userId && typeof event.payload.seq === "number") {
         const activity = await tx.objectStore("activity").get(event.conversationId);
-        if (activity) { const readSeq = event.payload.seq; activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > readSeq)); await tx.objectStore("activity").put(activity, event.conversationId); }
+        if (activity) { advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage); const readSeq = event.payload.seq; activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > readSeq)); await tx.objectStore("activity").put(activity, event.conversationId); }
       }
       await tx.objectStore("cursors").put(event.seq, event.conversationId); await complete;
       const cached = this.messageCache.inspect(event.conversationId);
