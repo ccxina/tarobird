@@ -74,6 +74,11 @@ repositories {
 }
 
 dependencies {
+    constraints {
+        implementation('com.google.android.material:material:1.14.0') {
+            because 'the biometric plugin brings in Material, whose older sheets call legacy bar-color APIs on API 35+'
+        }
+    }
     implementation "com.squareup.okhttp3:okhttp:5.5.1"
     implementation "org.java-websocket:Java-WebSocket:1.6.0"
     implementation "org.slf4j:slf4j-api:2.0.20"
