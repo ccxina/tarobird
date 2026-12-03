@@ -3299,12 +3299,14 @@ export class HubServer {
         const connection = this.bots.get(botId);
         if (!connection?.ready) throw new HubError("bot_offline", 503);
         if (!connection.codexPicker || bot.engine !== "codex") throw new HubError("codex_catalog_unsupported", 409);
+        const view = url.searchParams.get("view");
+        const catalogView = view && token ? hashSecret(JSON.stringify([token, z.uuid().parse(view)])) : undefined;
         if (req.method === "GET") {
           for (const client of this.clients) if (client.session?.deviceId === session.deviceId && client.session.userId === userId) {
             (client.codexCatalogBots ??= new Set()).add(botId);
           }
           const result = codexPickerResultSchema.parse(await this.callBot(botId, "model.codexCatalog.get",
-            { owner: userId, refresh: url.searchParams.get("refresh") === "1" }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            { owner: userId, view: catalogView, refresh: url.searchParams.get("refresh") === "1" }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (this.bots.get(botId) !== connection) throw new HubError("bot_offline", 503);
           if (!result.ok) throw new HubError(result.error, 409);
           await reply(200, result.settings); return;
@@ -3314,7 +3316,7 @@ export class HubServer {
           await validate();
           if (this.bots.get(botId) !== connection) throw new HubError("bot_offline", 503);
           const result = codexPickerResultSchema.parse(await this.callBot(botId, "model.codexCatalog.set",
-            { owner: userId, patch }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            { owner: userId, view: catalogView, patch }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
           if (!result.settings) throw new HubError("model_conflict", 409);
           const { engine, model: value, effort } = result.settings;

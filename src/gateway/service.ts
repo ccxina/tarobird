@@ -409,10 +409,10 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     }
     if (method === "model.codexCatalog.get" || method === "model.codexCatalog.set") {
       if (!codexCatalog) return { ok: false, error: "model_engine_changed" };
-      const input = z.object({ owner: idSchema, refresh: z.boolean().optional(), patch: modelPatchSchema.optional() }).strict().parse(raw);
+      const input = z.object({ owner: idSchema, view: z.string().regex(/^[a-f0-9]{64}$/).optional(), refresh: z.boolean().optional(), patch: modelPatchSchema.optional() }).strict().parse(raw);
       const write = method === "model.codexCatalog.set";
       if (write && !input.patch) return { ok: false, error: "model_conflict" };
-      const catalog = await codexCatalog.get(input.owner, !write && input.refresh);
+      const catalog = await codexCatalog.get(input.owner, { write, view: input.view, refresh: !write && input.refresh });
       if (!catalog) return write ? { ok: false, error: "model_conflict" }
         : input.refresh ? { ok: false, error: "model_catalog_unavailable" } : { ok: true, settings: null };
       return z.json().parse(await modelSettings(options.stateDir, "codex", activeWorkCount, write ? input.patch : undefined, catalog));

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { effortValueSchema } from "./effort.js";
 
-export const CODEX_PICKER_CATALOG_CAPABILITY = "codex.picker-catalog.v1";
+export const CODEX_PICKER_CATALOG_CAPABILITY = "codex.picker-catalog.v2";
 
 // Provider IDs may contain '/', ':' or '[1m]', but never whitespace or controls.
 export const modelValueSchema = z.string().trim().max(512).refine(value => !/[\s\p{Cc}]/u.test(value));

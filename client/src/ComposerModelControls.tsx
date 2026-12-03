@@ -57,8 +57,9 @@ function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trig
 }) {
   const codex = bot.engine === "codex";
   const supported = !codex || !!connection.state.codexPickerAvailable;
+  const [catalogView] = useState(() => codex ? crypto.randomUUID() : undefined);
   const request = useBotSettingsRequest(connection, bot.id, codex ? "codex-model" : "model",
-    codex ? codexPickerSettingsSchema : modelSettingsSchema, codex, { autoLoad: !codex });
+    codex ? codexPickerSettingsSchema : modelSettingsSchema, codex, { autoLoad: !codex, catalogView });
   const { data, busy, saving, saved, load, save, receivedAt } = request;
   const { route, epoch, version } = useConnectionSelection(connection, value => ({
     route: value.state.routeSelection, epoch: value.sessionEpoch, version: codex ? value.codexCatalogVersion(bot.id) : 0,
@@ -174,8 +175,8 @@ function ComposerModelChoices({ id, picker, bot, online, trigger, close, data, b
       {data && picker === "model" && !shownOptions.length && <p className="desktop-menu-note" role="status">{t("没有匹配的模型")}</p>}
       {data && picker === "effort" && (defaultOnly ? <p className="desktop-menu-note" role="status">{t("由模型决定")}</p> : levels.map(level => <button key={level} type="button" data-menu-keep="" aria-pressed={effort === level} disabled={disabled || defaultUnavailable && selected?.id === ""} onClick={() => choose(level === effort ? { model: data.model, effort: data.effort } : selectModelEffort(selected, data.model, level))}><span className="quick-setting-check">{effort === level && <Check size={14}/>}</span><span className="desktop-menu-label">{data.engine === "deepseek" && level === "off" ? t("关闭推理（off）") : level || t("跟随默认")}</span></button>))}
       {busy && <p className="desktop-menu-note" role="status">{(saving || bot.engine !== "codex") && <LoaderCircle size={14} className="spin"/>}{saving ? t("保存中…") : t("正在读取…")}</p>}
-      {error !== undefined && <><p className="quick-setting-error" role="alert">{error instanceof Error && error.message === "codex_catalog_unsupported" ? t("此主机或 Bot 尚不支持已确认的 Codex 模型目录。") :
-        bot.engine === "codex" && error instanceof Error && error.message === "model_catalog_unavailable" ? t("暂未取得已确认的 Codex 模型目录。请检查主机上的 Codex 登录后重新读取。") :
+      {error !== undefined && <><p className="quick-setting-error" role="alert">{error instanceof Error && error.message === "codex_catalog_unsupported" ? t("此主机或 Bot 尚不支持读取 Codex CLI 模型目录。") :
+        bot.engine === "codex" && error instanceof Error && error.message === "model_catalog_unavailable" ? t("未能完整读取主机的 Codex CLI 模型目录。请检查 Codex 配置后重试。") :
         modelSettingsErrorText(error, data && attempt.current ? { engine: data.engine, ...attempt.current, choices: data.choices } : undefined)}</p><button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button></>}
       {error === undefined && (data?.engine === "pi" || data?.engine === "omp" || data?.engine === "deepseek") && data.catalogStatus !== "ready" && <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>}
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}

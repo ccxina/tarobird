@@ -139,9 +139,11 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
     await model.click();
     const menu=page.getByRole("group",{name:"快捷选择模型",exact:true});
     await expect(menu.getByRole("button",{name:/^gpt-6-astra /})).toBeFocused();
-    const bounds=await menu.boundingBox();
-    expect(bounds!.x).toBeGreaterThanOrEqual(8);expect(bounds!.y).toBeGreaterThanOrEqual(8);
-    expect(bounds!.x+bounds!.width).toBeLessThanOrEqual(892);expect(bounds!.y+bounds!.height).toBeLessThanOrEqual(492);
+    // ResizeObserver positions the populated menu after its layout changes.
+    await expect.poll(async () => {
+      const bounds = await menu.boundingBox();
+      return !!bounds && bounds.x >= 8 && bounds.y >= 8 && bounds.x + bounds.width <= 892 && bounds.y + bounds.height <= 492;
+    }).toBe(true);
     await page.keyboard.press("Escape");await expect(menu).toHaveCount(0);await expect(model).toBeFocused();
     await model.click();
     await menu.getByRole("button",{name:/^gpt-6-luna /}).click();
@@ -175,7 +177,7 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
     const menu=page.getByRole("group",{name:"快捷选择模型",exact:true});
     let writes=0, release: (()=>void)|undefined;
     const held=new Promise<void>(resolve=>{release=resolve;});
-    await page.route("**/api/bots/alpha/codex-model",async route=>{
+    await page.route("**/api/bots/alpha/codex-model*",async route=>{
       if(route.request().method()==="PUT") {writes++;await held;await route.abort("failed");} else await route.continue();
     });
     await model.click();await menu.getByRole("button",{name:/^gpt-6-luna /}).click();
@@ -183,7 +185,7 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
     await page.keyboard.press("Escape");await expect(menu).toBeVisible();
     release!();await expect(menu.getByRole("alert")).toContainText("未能确认设置结果");expect(writes).toBe(1);
     await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);await expect(model).toHaveText("gpt-6.1-sol");
-    await page.unroute("**/api/bots/alpha/codex-model");
+    await page.unroute("**/api/bots/alpha/codex-model*");
     await menu.getByRole("button",{name:"重新读取",exact:true}).click();await expect(menu.getByRole("button",{name:/^gpt-6-sol /})).toBeEnabled();
     await writeFile(path.join(f.root,"alpha/config.json"),JSON.stringify({...await f.config("alpha"),effort:"low"}));
     await menu.getByRole("button",{name:/^gpt-6-luna /}).click();await expect(menu.getByRole("alert")).toContainText("其他设备或本机已修改设置");

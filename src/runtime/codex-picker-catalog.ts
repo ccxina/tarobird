@@ -1,6 +1,6 @@
-import { createHash, createHmac, randomUUID } from "node:crypto";
-import { constants, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
-import { open, unlink } from "node:fs/promises";
+import { createHmac, randomUUID } from "node:crypto";
+import { realpathSync, statSync, watch, type FSWatcher } from "node:fs";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { AdapterQuotaCache, codexCatalogCredentialLayers, readPlatformEnv, resolvePlatformHome } from "../codex/adapter-account-quota.js";
@@ -16,11 +16,10 @@ import { modelEffortChoices } from "./model-catalog.js";
 const FRESH_MS = 5 * 60_000;
 const MAX_AGE_MS = 24 * 60 * 60_000;
 const RETRY_MS = 15_000;
-const MAX_CATALOG_BYTES = 8 * 1024 * 1024;
+const SESSION_FRESH_MS = 5_000;
 const savedSchema = z.object({
   scope: z.string().regex(/^[a-f0-9]{64}$/),
   revision: z.uuid(),
-  providerScope: z.string().regex(/^[a-f0-9]{64}$/),
   readAt: z.number().int().nonnegative(),
   choices: z.array(modelChoiceSchema).min(2).max(513),
 });
@@ -37,78 +36,6 @@ function fileVersion(file: string): string {
   }
 }
 
-const catalogFileSchema = z.object({ models: z.array(z.object({
-  slug: z.string(), visibility: z.string(),
-  supported_reasoning_levels: z.array(z.object({ effort: z.string() })),
-})).max(512) });
-const nativeSchema = catalogFileSchema.extend({
-  identity: z.string().regex(/^[a-f0-9]{64}$/),
-  client_version: z.string().min(1),
-  fetched_at: z.string(),
-});
-const effectiveConfigSchema = z.object({
-  config: z.object({
-    model_catalog_json: z.string().nullish(),
-    model_provider: z.string().nullish(),
-    model_providers: z.record(z.string(), z.object({ model_catalog_url: z.string().nullish() })).nullish(),
-  }),
-  origins: z.record(z.string(), z.object({ name: z.object({
-    type: z.string(), file: z.string().optional(), profile: z.string().nullish(),
-  }) })),
-});
-
-function visibleRows(rows: z.infer<typeof catalogFileSchema>["models"]) {
-  return new Map(rows.filter(model => model.visibility === "list")
-    .map(model => [model.slug, model.supported_reasoning_levels.map(level => level.effort)]));
-}
-
-async function readCatalogFile(file: string) {
-  try {
-    const handle = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    try {
-      const before = await handle.stat({ bigint: true });
-      if (!before.isFile() || before.size > MAX_CATALOG_BYTES) return;
-      const data = Buffer.alloc(Number(before.size) + 1);
-      let length = 0;
-      while (length < data.length) {
-        const { bytesRead } = await handle.read(data, length, data.length - length, null);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      const after = await handle.stat({ bigint: true });
-      if (BigInt(length) !== before.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) return;
-      return { raw: JSON.parse(data.toString("utf8", 0, length)) as unknown, digest: createHash("sha256").update(data.subarray(0, length)).digest("hex") };
-    } finally { await handle.close(); }
-  } catch { return; }
-}
-
-async function readNative(file: string) {
-  const contents = await readCatalogFile(file), parsed = nativeSchema.safeParse(contents?.raw);
-  if (!contents || !parsed.success) return;
-  const value = parsed.data;
-  return {
-    digest: contents.digest, fetchedAt: Date.parse(value.fetched_at), version: value.client_version,
-    // Codex marks a provider-denied entry with Chrono's minimum UTC date.
-    identity: value.identity, rejected: value.models.length === 0 && value.fetched_at.startsWith("-262"),
-    models: visibleRows(value.models),
-  };
-}
-
-async function readExplicit(file: string) {
-  const contents = await readCatalogFile(file), parsed = catalogFileSchema.safeParse(contents?.raw);
-  if (contents && parsed.success) return { digest: contents.digest, models: visibleRows(parsed.data.models) };
-}
-
-function matchesHostConfig(file: string, origin: z.infer<typeof effectiveConfigSchema>["origins"][string] | undefined) {
-  try {
-    return origin?.name.type === "user" && !origin.name.profile && !!origin.name.file && realpathSync(origin.name.file) === realpathSync(file);
-  } catch { return false; }
-}
-
-function nativeVersion(userAgent: string | undefined) {
-  return /^tarocub\/(0\.(\d+)\.\d+)\b/.exec(userAgent ?? "");
-}
-
 function watchTarget(file: string): { directory: string; name: string } | undefined {
   for (let directory = path.dirname(file); directory !== file; directory = path.dirname(file)) {
     try { if (statSync(directory).isDirectory()) return { directory, name: path.basename(file) }; }
@@ -117,33 +44,32 @@ function watchTarget(file: string): { directory: string; name: string } | undefi
   }
 }
 
-type FileSnapshot<T> = { file: string; version: string; promise: Promise<T> };
-function readVersioned<T>(file: string, cached: FileSnapshot<T> | undefined, read: (file: string) => Promise<T>) {
-  const version = fileVersion(file);
-  return cached?.file === file && cached.version === version ? cached : { file, version, promise: read(file) };
-}
+type CatalogContext = {
+  scope: string; cwd: string; files: string[]; env: NodeJS.ProcessEnv;
+  reusable: boolean; maxAge: number; fresh: number;
+};
+type CatalogRequest = { refresh?: boolean; write?: boolean; view?: string };
 
 export class CodexPickerCatalog {
   private readonly file: string;
   private readonly store: JsonStore<SavedCatalog | null>;
   private readonly key: Buffer;
-  private pending?: { scope: string; result: Promise<SavedCatalog | null | undefined> };
+  private readonly pending = new Map<string, Promise<SavedCatalog | undefined>>();
+  private readonly sessionCatalogs = new Map<string, SavedCatalog>();
   private failed?: { scope: string; until: number };
-  private watched?: { owner: string; catalog: SavedCatalog };
+  private watched?: { owner: string; view: string | undefined; catalog: SavedCatalog };
   private watchers: FSWatcher[] = [];
   private expiry?: ReturnType<typeof setTimeout>;
   private check?: ReturnType<typeof setTimeout>;
-  private local?: FileSnapshot<Awaited<ReturnType<typeof readExplicit>>>;
-  private native?: FileSnapshot<Awaited<ReturnType<typeof readNative>>>;
   private stopped = false;
 
   constructor(private readonly stateDir: string, secret: string, private readonly env: () => NodeJS.ProcessEnv, private readonly invalidate: () => void) {
     this.file = path.join(stateDir, "codex-picker-catalog.json");
     this.store = new JsonStore(this.file, value => savedSchema.parse(value));
-    this.key = createHmac("sha256", secret).update("codex-picker-catalog.v1").digest();
+    this.key = createHmac("sha256", secret).update("codex-picker-catalog.v2").digest();
   }
 
-  private async context(owner: string) {
+  private async context(owner: string, view: string | undefined): Promise<CatalogContext | undefined> {
     if (this.stopped) return;
     try {
       const botConfig = path.join(this.stateDir, "config.json");
@@ -160,43 +86,29 @@ export class CodexPickerCatalog {
         layers.push(path.join(dir, ".codex", "config.toml"));
         if (dir === path.dirname(dir)) break;
       }
-      const { material, explicit, endpoint, providerCredential } = codexCatalogCredentialLayers(layers, env);
-      if (!authority.verifiable && !explicit && !(endpoint && providerCredential)) return;
-      const nativeFile = path.join(home, "models_cache.json");
-      const explicitFile = explicit ? path.resolve(home, explicit) : undefined;
-      const files = [botConfig, path.join(home, "auth.json"), executable, ...layers, explicitFile ?? nativeFile];
-      let local: Awaited<ReturnType<typeof readExplicit>>;
-      if (explicitFile) {
-        this.local = readVersioned(explicitFile, this.local, readExplicit);
-        local = await this.local.promise;
-        if (!local) return;
-      }
+      const { material, catalogs, reusable: knownConfig } = codexCatalogCredentialLayers(layers, env);
+      const reusable = authority.verifiable && knownConfig;
+      if (!reusable && !view) return;
+      const files = [botConfig, path.join(home, "auth.json"), executable, ...layers, ...catalogs];
       const scope = createHmac("sha256", this.key).update(JSON.stringify([
-        owner, cwd, home, authority.credentialRevision, executable, fileVersion(executable), material, ...(local ? [local.digest] : []),
+        owner, cwd, home, authority.credentialRevision, executable, fileVersion(executable), material,
+        catalogs.map(file => {
+          try { return [file, fileVersion(file)]; } catch { return [file, "unreadable"]; }
+        }),
+        ...(reusable ? [] : [view]),
       ])).digest("hex");
-      return { scope, cwd, files, userConfig, nativeFile, explicitFile, local, endpoint, env: { ...env, CODEX_EXECUTABLE: executable } };
+      return {
+        scope, cwd, files, reusable, maxAge: reusable ? MAX_AGE_MS : FRESH_MS, fresh: reusable ? FRESH_MS : SESSION_FRESH_MS,
+        env: { ...env, CODEX_EXECUTABLE: executable },
+      };
     } catch { return; }
   }
 
-  private async nativeSnapshot(file: string) {
-    this.native = readVersioned(file, this.native, readNative);
-    return this.native.promise;
-  }
-
-  private providerScope(identity: string): string {
-    return createHmac("sha256", this.key).update("provider:").update(identity).digest("hex");
-  }
-
-  private async rejected(file: string, catalog: SavedCatalog) {
-    const native = await this.nativeSnapshot(file);
-    return !!native?.rejected && this.providerScope(native.identity) === catalog.providerScope;
-  }
-
-  private watchScope(owner: string, catalog: SavedCatalog, files: string[]) {
-    if (owner === this.watched?.owner && catalog.revision === this.watched.catalog.revision &&
+  private watchScope(owner: string, view: string | undefined, catalog: SavedCatalog, scope: CatalogContext) {
+    if (owner === this.watched?.owner && view === this.watched.view && catalog.revision === this.watched.catalog.revision &&
       catalog.readAt === this.watched.catalog.readAt) return;
     this.clearWatch();
-    const observed = { owner, catalog };
+    const observed = { owner, view, catalog };
     this.watched = observed;
     let rebind = false;
     const queueCheck = (renamed = false) => {
@@ -208,15 +120,12 @@ export class CodexPickerCatalog {
         const updateWatch = rebind;
         rebind = false;
         void (async () => {
-          const context = await this.context(owner);
-          const rejected = context && !context.local && await this.rejected(context.nativeFile, catalog).catch(() => true);
+          const context = await this.context(owner, view);
           if (this.watched !== observed) return;
-          if (context?.scope === catalog.scope && !rejected && Date.now() - catalog.readAt < MAX_AGE_MS) {
-            if (updateWatch) { this.clearWatch(); this.watchScope(owner, catalog, context.files); }
+          if (context?.scope === catalog.scope && Date.now() - catalog.readAt < scope.maxAge) {
+            if (updateWatch) { this.clearWatch(); this.watchScope(owner, view, catalog, context); }
             return;
           }
-          if (rejected) await this.remove(catalog);
-          if (this.watched !== observed) return;
           this.clearWatch();
           this.invalidate();
         })().catch(() => undefined);
@@ -231,7 +140,7 @@ export class CodexPickerCatalog {
       names.add(target.name);
       targets.set(target.directory, names);
     };
-    for (const file of files) {
+    for (const file of scope.files) {
       add(file);
       try { const target = realpathSync(file); if (target !== file) add(target); } catch { /* The parent watches initial creation. */ }
     }
@@ -242,7 +151,7 @@ export class CodexPickerCatalog {
         this.watchers.push(watcher);
       } catch { /* Requests and writes still recheck their authority. */ }
     }
-    this.expiry = setTimeout(queueCheck, Math.max(0, catalog.readAt + MAX_AGE_MS - Date.now()));
+    this.expiry = setTimeout(queueCheck, Math.max(0, catalog.readAt + scope.maxAge - Date.now()));
     this.expiry.unref();
     // Changes between the verified read and watch registration must still be seen.
     queueCheck();
@@ -258,109 +167,89 @@ export class CodexPickerCatalog {
     this.watched = undefined;
   }
 
-  dispose() { this.stopped = true; this.clearWatch(); }
+  dispose() { this.stopped = true; this.clearWatch(); this.sessionCatalogs.clear(); }
 
-  private async remove(catalog: SavedCatalog) {
+  private async read(context: CatalogContext) {
+    const result = context.reusable ? await this.store.read(null).catch(() => null) : this.sessionCatalogs.get(context.scope);
+    return result?.scope === context.scope && Date.now() - result.readAt < context.maxAge ? result : undefined;
+  }
+
+  private async remove(context: CatalogContext, catalog: SavedCatalog) {
+    if (!context.reusable) {
+      if (this.sessionCatalogs.get(context.scope) === catalog) this.sessionCatalogs.delete(context.scope);
+      return;
+    }
     await withFileMutex(this.file, async () => {
       const stored = await this.store.read(null).catch(() => null);
       if (stored?.revision === catalog.revision && stored.readAt === catalog.readAt) await unlink(this.file);
     }).catch(() => undefined);
   }
 
-  async get(owner: string, refresh = false): Promise<CodexPickerCatalogRead | undefined> {
-    const context = await this.context(owner);
+  async get(owner: string, { refresh, write, view }: CatalogRequest = {}): Promise<CodexPickerCatalogRead | undefined> {
+    const context = await this.context(owner, view);
     if (!context) return;
-    const stored = await this.store.read(null).catch(() => null);
-    let catalog = stored?.scope === context.scope && Date.now() - stored.readAt < MAX_AGE_MS ? stored : null;
-    const sameAccount = async () => (await this.context(owner))?.scope === context.scope;
-    if (catalog && !context.local && await this.rejected(context.nativeFile, catalog).catch(() => true)) {
-      await this.remove(catalog);
-      catalog = null;
+    const sameScope = async () => (await this.context(owner, view))?.scope === context.scope;
+    let catalog = await this.read(context);
+    // A session-local receipt can never authorize a write by a different view.
+    // Recheck opaque credentials natively before using a receipt to save.
+    if (write && !catalog) return;
+    if ((write && !context.reusable) || (refresh && (!catalog || Date.now() - catalog.readAt >= context.fresh))) {
+      catalog = await this.refresh(context, sameScope, catalog);
     }
-    if (refresh && (!catalog || Date.now() - catalog.readAt >= FRESH_MS)) {
-      const fresh = await this.refresh(owner, context, catalog);
-      if (fresh === undefined) return;
-      catalog = fresh;
-    }
-    if (!catalog || !await sameAccount()) return;
+    if (!catalog || !await sameScope()) return;
     const { choices, revision, readAt } = catalog;
-    const current = async () => {
-      const latest = await this.store.read(null).catch(() => null);
-      return latest?.scope === context.scope && latest.revision === revision && Date.now() - latest.readAt < MAX_AGE_MS &&
-        (context.local !== undefined || !await this.rejected(context.nativeFile, latest).catch(() => true)) && await sameAccount();
-    };
-    this.watchScope(owner, catalog, context.files);
-    return { choices, revision, needsRefresh: Date.now() - readAt >= FRESH_MS, current };
+    const current = async () => (await this.read(context))?.revision === revision && await sameScope();
+    this.watchScope(owner, context.reusable ? undefined : view, catalog, context);
+    return { choices, revision, needsRefresh: Date.now() - readAt >= context.fresh, current };
   }
 
-  private refresh(owner: string, context: NonNullable<Awaited<ReturnType<CodexPickerCatalog["context"]>>>, previous: SavedCatalog | null) {
-    if (this.pending?.scope === context.scope) return this.pending.result;
-    if (this.failed?.scope === context.scope && Date.now() < this.failed.until) return Promise.resolve(undefined);
-    const pending = { scope: context.scope, result: Promise.resolve<SavedCatalog | null | undefined>(undefined) };
-    pending.result = (async () => {
+  private refresh(context: CatalogContext, sameScope: () => Promise<boolean>, previous: SavedCatalog | undefined) {
+    const { scope } = context;
+    const pending = this.pending.get(scope);
+    if (pending) return pending;
+    if (this.failed?.scope === scope && Date.now() < this.failed.until) return Promise.resolve(undefined);
+    // Listing and persistence have separate trust boundaries. A complete
+    // model/list response is what the current CLI reports, even in a scope
+    // where a cross-session credential identity cannot be established.
+    const result = (async () => {
       if (!modelDiscoveryEnabled(context.env)) return;
-      const before = context.local ? undefined : await this.nativeSnapshot(context.nativeFile);
-      const started = Date.now();
-      const discovered = await discoverCodex(context.env, context.cwd, !!(context.local || context.endpoint));
-      const effective = effectiveConfigSchema.safeParse(discovered.configRead);
-      let source: { models: Map<string, string[]>; scope: string; readAt: number };
-      if (context.local && context.explicitFile) {
-        if (!effective.success || !effective.data.config.model_catalog_json ||
-          !matchesHostConfig(context.userConfig, effective.data.origins.model_catalog_json) ||
-          realpathSync(effective.data.config.model_catalog_json) !== realpathSync(context.explicitFile)) return;
-        source = { models: context.local.models, scope: this.providerScope(context.local.digest), readAt: Date.now() };
-      } else {
-        const after = await this.nativeSnapshot(context.nativeFile);
-        if (!after || after.rejected || !(after.fetchedAt <= Date.now() && Date.now() - after.fetchedAt < FRESH_MS)) return;
-        const providerScope = this.providerScope(after.identity);
-        const newlyConfirmed = before?.digest !== after.digest && after.fetchedAt >= started;
-        const endpoint = context.endpoint, version = nativeVersion(discovered.userAgent);
-        // Codex validates cache identity for explicit endpoints. In this
-        // app-server generation an explicit endpoint has no bundled fallback.
-        const nativeEndpoint = endpoint && effective.success && version && Number(version[2]) >= 173 &&
-          version[1] === after.version && !effective.data.config.model_catalog_json &&
-          effective.data.config.model_provider === endpoint.provider &&
-          effective.data.config.model_providers?.[endpoint.provider]?.model_catalog_url === endpoint.url &&
-          matchesHostConfig(context.userConfig, effective.data.origins.model_provider) &&
-          matchesHostConfig(context.userConfig, effective.data.origins[["model_providers", endpoint.provider, "model_catalog_url"].join(".")]);
-        if (!newlyConfirmed && previous?.providerScope !== providerScope && !nativeEndpoint) return;
-        source = { models: after.models, scope: providerScope, readAt: after.fetchedAt };
-      }
-      if ((await this.context(owner))?.scope !== context.scope || this.pending !== pending) return;
-      const choices = discovered.models.flatMap(model => {
-        const verified = source.models.get(model.id);
-        if (!verified) return [];
-        return [{ ...model, efforts: modelEffortChoices("codex", model.id)
-          .filter(effort => effort === "" || verified.includes(effort) && model.efforts.includes(effort)) }];
-      });
-      if (choices.length === 0) {
-        // A verified empty catalog must stop the old list.
+      const discovered = await discoverCodex(context.env, context.cwd);
+      if (!await sameScope()) return;
+      if (!discovered.models.length) {
         if (previous) {
-          await this.remove(previous);
-          if (this.watched?.catalog.revision === previous.revision) this.clearWatch();
+          await this.remove(context, previous);
           this.invalidate();
         }
-        return null;
+        return;
       }
-      const nextChoices: ModelSettings["choices"] = [{ id: "", efforts: [""] }, ...choices];
-      const { scope: providerScope, readAt } = source;
-      const revision = previous?.providerScope === providerScope && JSON.stringify(previous.choices) === JSON.stringify(nextChoices)
-        ? previous.revision : randomUUID();
-      const next = savedSchema.parse({ scope: context.scope, providerScope, revision, choices: nextChoices, readAt });
-      return withFileMutex(this.file, async () => {
-        if (this.pending !== pending || (await this.context(owner))?.scope !== context.scope) return;
-        await this.store.write(next);
-        if (previous && previous.revision !== revision) this.invalidate();
-        return next;
-      });
-    })().catch(() => undefined).then(result => {
-      if (this.pending === pending) {
-        this.pending = undefined;
-        this.failed = result ? undefined : { scope: context.scope, until: Date.now() + RETRY_MS };
+      const choices: ModelSettings["choices"] = [
+        { id: "", efforts: [""] },
+        ...discovered.models.map(model => ({
+          ...model, efforts: modelEffortChoices("codex", model.id).filter(effort => model.efforts.includes(effort)),
+        })),
+      ];
+      const revision = previous && JSON.stringify(previous.choices) === JSON.stringify(choices) ? previous.revision : randomUUID();
+      const next = savedSchema.parse({ scope, revision, choices, readAt: Date.now() });
+      if (context.reusable) {
+        const saved = await withFileMutex(this.file, async () => {
+          if (!await sameScope()) return false;
+          await this.store.write(next);
+          return true;
+        });
+        if (!saved) return;
+      } else {
+        this.sessionCatalogs.delete(scope);
+        this.sessionCatalogs.set(scope, next);
+        if (this.sessionCatalogs.size > 8) this.sessionCatalogs.delete(this.sessionCatalogs.keys().next().value!);
       }
-      return result;
+      if (previous && previous.revision !== revision) this.invalidate();
+      return next;
+    })().catch(() => undefined).then(snapshot => {
+      this.pending.delete(scope);
+      this.failed = snapshot ? undefined : { scope, until: Date.now() + RETRY_MS };
+      return snapshot;
     });
-    this.pending = pending;
-    return pending.result;
+    this.pending.set(scope, result);
+    return result;
   }
 }

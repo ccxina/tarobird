@@ -14,13 +14,23 @@ const respond = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "
 for await (const line of createInterface({input:process.stdin})) {
   const request = JSON.parse(line);
   if (request.method === "initialize") respond(request.id, {userAgent: "tarocub/0.173.0 fixture"});
-  if (request.method === "config/read") {
-    respond(request.id, JSON.parse(readFileSync(path.join(home, "probe-config-read.json"), "utf8")));
-  }
   if (request.method !== "model/list") continue;
   appendFileSync(path.join(home, "probe-count"), "list\n");
-  if (simulated !== "fallback") {
-    const remote = simulated === "empty" ? [] : simulated === "limited" ? models.filter(model => model.model !== `fixture-${account}-model`) : models;
+  if (simulated === "error" || (simulated === "partial" && request.params?.cursor)) {
+    process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: request.id, error: {code: -32001, message: "Fixture listing failed"}}) + "\n");
+    continue;
+  }
+  if (simulated === "partial") {
+    respond(request.id, {data: [models[0]], nextCursor: "unavailable-page"});
+    continue;
+  }
+  if (simulated === "explicit") {
+    const local = JSON.parse(readFileSync(path.join(home, "owner-models.json"), "utf8"));
+    respond(request.id, {data:local.models.map(row => ({model:row.slug, hidden:row.visibility === "hide", supportedReasoningEfforts:row.efforts})), nextCursor:null});
+    continue;
+  }
+  const remote = simulated === "empty" ? [] : simulated === "limited" ? models.filter(model => model.model !== "fixture-" + account + "-model") : models;
+  if (simulated !== "cached") {
     writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
       client_version: "fixture", fetched_at: new Date().toISOString(),
       identity: createHash("sha256").update(account).digest("hex"),
@@ -30,7 +40,5 @@ for await (const line of createInterface({input:process.stdin})) {
       })),
     }), {mode:0o600});
   }
-  // Even a fallback returns plausible rows. No matching provider write means
-  // the picker must never persist or use those rows on a cold read.
-  respond(request.id, {data:models, nextCursor:null});
+  respond(request.id, {data:remote, nextCursor:null});
 }

@@ -84,6 +84,41 @@ test("a saved provider catalog is usable in a new chat and after reloading with 
   } finally { await f.dispose(); release.resolve(); }
 });
 
+test("an opaque account gets a fresh catalog in each composer and can still save", async ({page}) => {
+  const f = await composerModelFixture(page);
+  const release = Promise.withResolvers<void>();
+  try {
+    await writeFile(path.join(f.codexHome, "config.toml"), 'cli_auth_credentials_store = "keyring"\n');
+    await page.reload();
+    await waitForClientOnline(page);
+    await selectConversation(page, f.direct.title);
+    await trigger(page).click();
+    await expect(choice(page, "fixture-alpha-model")).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await selectConversation(page, f.other.title);
+
+    const chat = await f.hub.store.createConversation("owner", ["alpha"], "新的隔离目录对话", "opaque_view");
+    let waiting = 0;
+    await page.route(routePattern, async route => {
+      if (route.request().url().includes("?refresh=1")) { waiting++; await release.promise; }
+      await route.continue().catch(() => undefined);
+    });
+    await page.reload();
+    await waitForClientOnline(page);
+    await selectConversation(page, chat.title);
+    await expect.poll(() => waiting).toBe(1);
+    await trigger(page).click();
+    await expect(menu(page)).toBeVisible();
+    await expect(alternatives(page)).toHaveCount(0);
+
+    release.resolve();
+    await expect(choice(page, "fixture-alpha-model")).toBeEnabled();
+    await choice(page, "fixture-alpha-model").click();
+    await expect(menu(page)).toHaveCount(0);
+    expect(await f.config("alpha")).toMatchObject({model:"fixture-alpha-model"});
+  } finally { release.resolve(); await f.dispose(); }
+});
+
 test("an account change revokes visible choices and a failed new probe cannot supply fallback rows", async ({page}) => {
   const release = Promise.withResolvers<void>();
   const f = await composerModelFixture(page);
@@ -97,12 +132,12 @@ test("an account change revokes visible choices and a failed new probe cannot su
       if (route.request().url().includes("?refresh=1")) await release.promise;
       await route.continue();
     });
-    await writeFile(path.join(f.codexHome, "probe-mode"), "fallback");
+    await writeFile(path.join(f.codexHome, "probe-mode"), "error");
     await f.setAccount("beta");
     await expect(choice(page, "fixture-alpha-model")).toHaveCount(0);
     await expect(alternatives(page)).toHaveCount(0);
     release.resolve();
-    await expect(menu(page).getByRole("alert")).toContainText("暂未取得已确认的 Codex 模型目录");
+    await expect(menu(page).getByRole("alert")).toContainText("未能完整读取主机的 Codex CLI 模型目录");
     expect(writes).toBe(0);
     expect(await f.probes()).toBe(2);
 
@@ -123,9 +158,10 @@ test("an account change revokes visible choices and a failed new probe cannot su
   } finally { release.resolve(); await f.dispose(); }
 });
 
-test("native provider revocation clears a saved list and rejects an already submitted revision", async ({page}) => {
+test("a newly empty native list clears a saved list and rejects an already submitted revision", async ({page, context}) => {
   const release = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
   const f = await composerModelFixture(page);
+  const peer = await context.newPage();
   let status: number | undefined;
   try {
     await selectConversation(page, f.direct.title);
@@ -141,16 +177,20 @@ test("native provider revocation clears a saved list and rejects an already subm
     });
     await choice(page, "gpt-6-luna").click();
     await started.promise;
-    const file = path.join(f.codexHome, "models_cache.json");
-    const native = JSON.parse(await readFile(file, "utf8"));
-    await writeFile(path.join(f.codexHome, "probe-mode"), "fallback");
-    await writeFile(file, JSON.stringify({ ...native, fetched_at: "-262143-01-01T00:00:00Z", models: [] }));
+    const file = path.join(f.root, "alpha", "codex-picker-catalog.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(path.join(f.codexHome, "probe-mode"), "empty");
+    await writeFile(file, JSON.stringify({ ...saved, readAt: Date.now() - 6 * 60_000 }));
+    await peer.goto(f.hub.url);
+    await waitForClientOnline(peer);
+    await selectConversation(peer, f.direct.title);
+    await expect.poll(f.probes).toBeGreaterThanOrEqual(2);
     await expect(choice(page, "fixture-alpha-model")).toHaveCount(0);
     release.resolve();
     await expect(menu(page).getByRole("alert")).toBeVisible();
     expect(status).toBe(409);
     expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol", effort:"high"});
-  } finally { release.resolve(); await f.dispose(); }
+  } finally { release.resolve(); await peer.close(); await f.dispose(); }
 });
 
 test("a confirmed catalog change removes the old option from another open menu", async ({page, context}) => {
@@ -194,7 +234,7 @@ test("a Bot workspace change stops reuse and a legacy Gateway never supplies fal
     expect(await f.probes()).toBe(1);
     f.hub["bots"].get("alpha")!.codexPicker = false;
     release.resolve();
-    await expect(menu(page).getByRole("alert")).toContainText("尚不支持已确认的 Codex 模型目录");
+    await expect(menu(page).getByRole("alert")).toContainText("尚不支持读取 Codex CLI 模型目录");
     await expect(alternatives(page)).toHaveCount(0);
     expect(await f.probes()).toBe(1);
   } finally { release.resolve(); await f.dispose(); }

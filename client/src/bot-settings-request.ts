@@ -6,7 +6,7 @@ type Result<T> = { connection: HubConnection; botId: string; data?: T; receivedA
 /** Settings reads can be abandoned; saves retain an explicit, bounded receipt.
  * A response belongs to one connection and Bot even if membership changes while
  * its request is in flight. Aborting a save does not imply it was rolled back. */
-export function useBotSettingsRequest<T>(connection: HubConnection, botId: string, kind: "permissions" | "effort" | "persona" | "model" | "codex-model" | "chrome" | "dispatcher" | "workspace", schema: { parse: (raw: unknown) => T }, retainReadData = false, { autoLoad = true } = {}) {
+export function useBotSettingsRequest<T>(connection: HubConnection, botId: string, kind: "permissions" | "effort" | "persona" | "model" | "codex-model" | "chrome" | "dispatcher" | "workspace", schema: { parse: (raw: unknown) => T }, retainReadData = false, { autoLoad = true, catalogView }: { autoLoad?: boolean; catalogView?: string } = {}) {
   const [result, setResult] = useState<Result<T>>({ connection, botId });
   const current = useRef<{ controller: AbortController; timer: ReturnType<typeof setTimeout>; method: "GET" | "PUT" } | undefined>(undefined);
   const cancel = useCallback(() => {
@@ -20,7 +20,12 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
     current.current = operation;
     setResult(previous => ({ connection, botId, ...((method === "PUT" || retainReadData) && previous.connection === connection && previous.botId === botId ? { data: previous.data } : {}), pending: method === "GET" ? "read" : "save" }));
     try {
-      const query = refresh && kind === "codex-model" ? "?refresh=1" : "";
+      const params = new URLSearchParams();
+      if (kind === "codex-model") {
+        if (refresh) params.set("refresh", "1");
+        if (catalogView) params.set("view", catalogView);
+      }
+      const query = params.size ? "?" + params.toString() : "";
       const raw = await connection.http(`/api/bots/${botId}/${kind}${query}`, { method, signal: controller.signal, ...(kind === "codex-model" ? { cache: "no-store" as const } : {}), ...(method === "PUT" ? { body: JSON.stringify(body) } : {}) });
       if (current.current !== operation) return;
       setResult({ connection, botId, data: schema.parse(raw), receivedAt: performance.now(), saved: method === "PUT" });
@@ -30,7 +35,7 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
       clearTimeout(operation.timer);
       if (current.current === operation) current.current = undefined;
     }
-  }, [connection, botId, kind, schema, cancel, retainReadData]);
+  }, [connection, botId, kind, schema, cancel, retainReadData, catalogView]);
   useEffect(() => {
     if (autoLoad) void request("GET");
     return cancel;

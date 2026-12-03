@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { spawnEngine } from "./engine-process.js";
 import { EFFORT_LEVELS } from "../state/config-file-schema.js";
 
@@ -83,6 +84,7 @@ function exchange<T>(executable: string, args: string[], env: NodeJS.ProcessEnv,
   receive: (message: Record<string, unknown>, write: (message: unknown) => void) => T | undefined, cwd = os.tmpdir()): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const child = spawnEngine(executable, args, { env, cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const decoder = new StringDecoder("utf8");
     let buffer = "", length = 0, settled = false;
     const finish = (error: Error | undefined, value?: T) => {
       if (settled) return;
@@ -98,7 +100,7 @@ function exchange<T>(executable: string, args: string[], env: NodeJS.ProcessEnv,
     child.stdout?.on("data", (chunk: Buffer) => {
       length += chunk.length;
       if (length > OUTPUT_LIMIT) { finish(new Error("model_output_limit")); return; }
-      buffer += chunk.toString("utf8");
+      buffer += decoder.write(chunk);
       for (let index = buffer.indexOf("\n"); index >= 0 && !settled; index = buffer.indexOf("\n")) {
         const line = buffer.slice(0, index).trim(); buffer = buffer.slice(index + 1);
         if (!line.startsWith("{")) continue;
@@ -128,38 +130,33 @@ function discoverClaude(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
     });
 }
 
-export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string, inspectConfig = false): Promise<DiscoveredModels & { configRead?: unknown; userAgent?: string }> {
-  const rows: unknown[] = [];
-  let configRead: unknown, userAgent: string | undefined;
-  const list = (write: (message: unknown) => void, id: number, cursor?: string) =>
-    write({ jsonrpc: "2.0", id, method: "model/list", params: cursor === undefined ? {} : { cursor } });
+export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string): Promise<DiscoveredModels> {
+  const rows: unknown[] = [], cursors = new Set<string>();
+  let expected = 1;
+  const list = (write: (message: unknown) => void, cursor?: string) =>
+    write({ jsonrpc: "2.0", id: ++expected, method: "model/list", params: cursor === undefined ? {} : { cursor } });
   return exchange(executable("codex", env), ["app-server"], env,
     write => write({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "tarocub", title: "TaroCub", version: "0.1.0" }, capabilities: { experimentalApi: true } } }),
     (message, write) => {
-      if (typeof message.id !== "number") return undefined;
-      if (message.error) throw new Error("model_list_failed");
-      if (message.id === 1) {
-        const agent = (message.result as { userAgent?: unknown } | undefined)?.userAgent;
-        if (inspectConfig && typeof agent === "string") userAgent = agent;
+      if (message.id !== expected) return undefined;
+      if (message.error || !message.result || typeof message.result !== "object") throw new Error("model_list_failed");
+      if (expected === 1) {
         write({ jsonrpc: "2.0", method: "initialized" });
-        if (inspectConfig) write({ jsonrpc: "2.0", id: 2, method: "config/read", params: { cwd, includeLayers: false } });
-        else list(write, 2);
+        list(write);
         return undefined;
       }
-      if (inspectConfig && message.id === 2) {
-        configRead = message.result;
-        list(write, 3);
+      const { data, nextCursor } = message.result as { data?: unknown; nextCursor?: unknown };
+      if (!Array.isArray(data) || data.some(row => !row || typeof row !== "object" || !validId(row.model ?? row.id)) ||
+        (nextCursor != null && (typeof nextCursor !== "string" || !nextCursor))) throw new Error("model_list_failed");
+      if (rows.length + data.length > 512) throw new Error("model_list_incomplete");
+      rows.push(...data);
+      if (typeof nextCursor === "string") {
+        if (expected >= 12 || cursors.has(nextCursor)) throw new Error("model_list_incomplete");
+        cursors.add(nextCursor);
+        list(write, nextCursor);
         return undefined;
       }
-      const result = message.result as { data?: unknown; nextCursor?: unknown } | undefined;
-      if (!Array.isArray(result?.data)) throw new Error("model_list_failed");
-      rows.push(...result.data);
-      if (typeof result.nextCursor === "string" && result.nextCursor) {
-        if (message.id >= (inspectConfig ? 13 : 12)) throw new Error("model_list_incomplete");
-        list(write, message.id + 1, result.nextCursor);
-        return undefined;
-      }
-      return { ...parseCodexModels(rows), ...(inspectConfig ? { configRead, userAgent } : {}) };
+      return parseCodexModels(rows);
     }, cwd);
 }
 

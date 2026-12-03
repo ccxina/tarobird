@@ -201,41 +201,35 @@ function codexCredentialConfig(text: string): { entries: unknown; opaque: boolea
   }
 }
 
-/** Additional effective config layers for a reusable model catalog. An opaque
- * credential source can be used by the CLI but cannot justify reuse here. */
+/** Scope saved picker results to configuration and observable credentials.
+ * Opaque credential sources still allow a fresh session-local CLI read. */
 export function codexCatalogCredentialLayers(files: readonly string[], env: NodeJS.ProcessEnv) {
-  const material: unknown[] = [];
-  let explicit: string | undefined, endpoint: { provider: string; url: string } | undefined;
-  let providerCredential = false;
-  const visit = (table: Record<string, unknown>, rootUser = false) => {
+  const material: unknown[] = [], catalogs: string[] = [];
+  let reusable = true;
+  const visit = (table: Record<string, unknown>, file: string) => {
     for (const [key, value] of Object.entries(table)) {
       if (["auth_command", "credential_helper", "include", "gateway_oauth", "credential_file",
-        "env_http_headers", "aws", "auth"].includes(key) ||
-        key === "cli_auth_credentials_store" && value !== "file") throw new Error("scope_unverifiable");
-      if (key === "model_catalog_json") {
-        if (!rootUser || typeof value !== "string" || !value.trim()) throw new Error("scope_unverifiable");
-        explicit = value;
-      }
+        "env_http_headers", "aws", "auth", "profile"].includes(key) ||
+        key === "cli_auth_credentials_store" && value !== "file") reusable = false;
       if (key === "env_key" && typeof value === "string") {
         const credential = readPlatformEnv(env, value);
-        if (!credential) throw new Error("scope_unverifiable");
+        reusable &&= !!credential;
         material.push([value, credential]);
       }
-      if (value && typeof value === "object" && !Array.isArray(value)) visit(value as Record<string, unknown>);
+      if (key === "model_catalog_json" && typeof value === "string" && value) {
+        catalogs.push(path.resolve(path.dirname(file), value));
+      }
+      if (value && typeof value === "object" && !Array.isArray(value)) visit(value as Record<string, unknown>, file);
     }
   };
-  for (const [index, file] of files.entries()) {
-    const source = readBounded(file), config = parseToml(source);
-    visit(config, index === 0);
-    material.push(source);
-    if (index !== 0 || typeof config.model_provider !== "string") continue;
-    const providers = config.model_providers as Record<string, Record<string, unknown>> | undefined;
-    const provider = providers?.[config.model_provider];
-    providerCredential = typeof provider?.env_key === "string" && !!readPlatformEnv(env, provider.env_key)
-      || typeof provider?.experimental_bearer_token === "string" && !!provider.experimental_bearer_token;
-    if (typeof provider?.model_catalog_url === "string") endpoint = { provider: config.model_provider, url: provider.model_catalog_url };
+  for (const file of files) {
+    try {
+      const source = readBounded(file);
+      material.push(source);
+      visit(parseToml(source), file);
+    } catch { reusable = false; }
   }
-  return { material, explicit, endpoint, providerCredential };
+  return { material, catalogs, reusable };
 }
 
 /** Private in-memory scope guard. No credential values, hashes or file paths are emitted to logs/public DTOs. */
