@@ -8,7 +8,13 @@ const all = ["low", "medium", "high", "xhigh", "max", "ultra"].map(reasoningEffo
 const row = (model, displayName, efforts, extra = {}) => ({ id: model, model, displayName, description: "", hidden: false, isDefault: false, defaultReasoningEffort: "medium", supportedReasoningEfforts: efforts, ...extra });
 const pages = {
   "": { data: [row("gpt-6.1-sol", "GPT-6.1-Sol", all, { isDefault: true }), row("gpt-6.2-sol", "GPT-6.2-Sol", all)], nextCursor: "page-2" },
-  "page-2": { data: [row("gpt-6-luna", "GPT-6-Luna", all.slice(0, 5)), row("gpt-internal", "Internal", all, { hidden: true })], nextCursor: null },
+  "page-2": { data: [
+    row("gpt-6.2-astra", "GPT-6.2-Astra", all),
+    row("gpt-6.1-terra", "GPT-6.1-Terra", all),
+    row("gpt-6-luna", "GPT-6-Luna", all.slice(0, 5)),
+    row("gpt-6.2-fixture-sol", "Unverified Sol", all),
+    row("gpt-internal", "Internal", all, { hidden: true }),
+  ], nextCursor: null },
 };
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
 readline.createInterface({ input: process.stdin }).on("line", line => {

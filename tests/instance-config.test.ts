@@ -25,6 +25,8 @@ describe("getEngineEffortValidationError", () => {
     ["kimi", "medium", undefined, "Kimi effort"],
     ["antigravity", "ultra", undefined, "Antigravity effort"],
     ["codex", "ultra", "gpt-5.6-luna", "selected Codex model"],
+    ["codex", "max", "gpt-6.2-fixture-sol", "selected Codex model"],
+    ["codex", "ultra", "gpt-6.2-fixture-sol", "selected Codex model"],
   ] as const)("rejects %s effort %s when unsupported", (engine, effort, model, message) => {
     expect(getEngineEffortValidationError(engine, effort, model)).toContain(message);
   });
@@ -42,6 +44,11 @@ describe("getEngineEffortValidationError", () => {
     ["codex", "ultra", "gpt-6-astra"],
   ] as const)("accepts %s effort %s when supported", (engine, effort, model) => {
     expect(getEngineEffortValidationError(engine, effort, model)).toBeUndefined();
+  });
+
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"])("accepts max and ultra for %s", model => {
+    expect.soft(getEngineEffortValidationError("codex", "max", model)).toBeUndefined();
+    expect.soft(getEngineEffortValidationError("codex", "ultra", model)).toBeUndefined();
   });
 });
 

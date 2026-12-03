@@ -27,11 +27,15 @@ describe("client-created TaroCub instances", () => {
       expect((await loadInstanceConfig(path.join(root, "bots", bot.id))).effort).toBe(effort || undefined);
     }
   });
-  it.each([["gpt-6.1-sol", "ultra"], ["gpt-6-sol", "ultra"], ["gpt-6-luna", "max"]] as const)("advertises and creates %s with its supported effort, retaining saved settings on restore", async (model, effort) => {
+  it.each([
+    ["gpt-6.1-sol", "ultra"], ["gpt-6-sol", "ultra"], ["gpt-6-luna", "max"],
+    ["gpt-6.2-sol", "max"], ["gpt-6.2-astra", "ultra"], ["gpt-6.1-terra", "ultra"],
+  ] as const)("advertises and creates %s with its supported effort, retaining saved settings on restore", async (model, effort) => {
     const codex = (await manager.catalog()).engines.find(engine => engine.id === "codex")!;
     expect(codex.defaultModel).toBe("gpt-6-astra"); // Adding presets must not change the creation default.
-    expect(codex.models.find(choice => choice.id === model)?.efforts).toContain(effort);
+    expect.soft(codex.models.find(choice => choice.id === model)?.efforts).toEqual(expect.arrayContaining([effort]));
     await expect(manager.create("owner", { ...spec, model: "gpt-6-luna", effort: "ultra" })).rejects.toThrow("bot_effort_incompatible");
+    await expect(manager.create("owner", { ...spec, model: "gpt-6.2-fixture-sol", effort })).rejects.toThrow("bot_effort_incompatible");
     expect(await hub.store.bots("owner")).toHaveLength(0);
     const bot = await manager.create("owner", { ...spec, model, effort });
     await until(async () => (await hub.store.bots("owner"))[0]?.online === 1);
