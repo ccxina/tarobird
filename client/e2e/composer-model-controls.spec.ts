@@ -14,12 +14,14 @@ import type { InstanceEngine } from "../../src/state/instance-config.js";
 import { DEFAULT_PALETTE } from "../src/palettes.js";
 
 test.use({ serviceWorkers: "block" });
-async function fixture(page: Page, alpha: { engine: InstanceEngine; model: string; effort: string } = { engine: "codex", model: "gpt-6.1-sol", effort: "high" }) {
+type FixtureBot = { engine: InstanceEngine; model: string; effort: string };
+async function fixture(page: Page, alpha: FixtureBot = { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
+  beta: FixtureBot = { engine: "claude", model: "opus", effort: "high" }) {
   const root=await mkdtemp(path.join(os.tmpdir(),"composer-model-"));
   const hub=await HubServer.start({stateDir:path.join(root,"hub"),clientDir:path.resolve("dist")});
   await hub.profile.update({name:"测试主机",revision:(await hub.profile.read()).revision});
   const gateways=[];let calls=0;
-  for(const [id,engine,model,effort] of [["alpha",alpha.engine,alpha.model,alpha.effort],["beta","claude","opus","high"]] as const) {
+  for(const [id,engine,model,effort] of [["alpha",alpha.engine,alpha.model,alpha.effort],["beta",beta.engine,beta.model,beta.effort]] as const) {
     const stateDir=path.join(root,id),secret=randomBytes(32).toString("base64url");await mkdir(stateDir);
     await writeFile(path.join(stateDir,"config.json"),JSON.stringify({engine,model,...(effort ? {effort} : {}),locale:"zh"}));
     await writeFile(path.join(stateDir,"session.json"),"preserved-session");
@@ -224,6 +226,91 @@ test("quick settings hold saves, block uncertain retries, and reread revision co
   } finally {await f.dispose();}
 });
 
+test("Codex composer accepts a built-in model on the first frame while the first GET is held", async ({page}) => {
+  const held = Promise.withResolvers<void>();
+  let reads = 0, inactiveReads = 0, revision: string | undefined;
+  const writes: { revision: string; model: string; effort: string }[] = [];
+  await page.route("**/api/bots/alpha/model", async route => {
+    if (route.request().method() === "PUT") {
+      writes.push(route.request().postDataJSON());
+      return route.continue();
+    }
+    reads++;
+    await held.promise;
+    const response = await route.fetch();
+    revision = (await response.json()).revision;
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/bots/beta/model", async route => { inactiveReads++; await route.continue(); });
+  const f = await fixture(page, undefined, { engine: "codex", model: "gpt-6-sol", effort: "high" });
+  try {
+    await selectConversation(page, f.direct.title);
+    await expect.poll(() => reads).toBe(1);
+    const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
+    const receipt = controls(page).getByRole("status");
+    const alternative = await model.evaluateHandle(node => ({
+      onFirstFrame: new Promise<boolean>(resolve => node.addEventListener("click", () => {
+        requestAnimationFrame(() => resolve([...document.querySelectorAll<HTMLButtonElement>(
+          ".composer-settings-menu button:not(:disabled)"
+        )].some(button => button.textContent?.trim() === "gpt-6-luna" && button.getClientRects().length > 0)));
+      }, {once:true})),
+    }));
+    await model.click();
+    expect(await alternative.evaluate(state => state.onFirstFrame)).toBe(true);
+    await menu.getByRole("button", {name:"gpt-6-luna", exact:true}).click();
+    await expect(menu.getByRole("status")).toHaveText("正在向主机核对 gpt-6-luna…");
+    await expect(receipt).toHaveText("");
+    expect(writes).toHaveLength(0);
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol", effort:"high"});
+
+    // A change before the held read reaches the Host is preserved by resolving
+    // the intended model against the fresh revision and effort.
+    await writeFile(path.join(f.root, "alpha/config.json"), JSON.stringify({ ...await f.config("alpha"), effort:"xhigh" }));
+    held.resolve();
+    await expect(receipt).toContainText("已切换为 gpt-6-luna · xhigh");
+    await expect(menu).toHaveCount(0);
+    await expect(model).toHaveText("gpt-6-luna");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna", effort:"xhigh"});
+    expect(writes).toEqual([{revision, model:"gpt-6-luna", effort:"xhigh"}]);
+    expect({reads, inactiveReads}).toEqual({reads:1, inactiveReads:0});
+  } finally {
+    held.resolve();
+    await f.dispose();
+  }
+});
+
+test("Codex composer surfaces a held choice missing from the Host catalog", async ({page}) => {
+  const held = Promise.withResolvers<void>();
+  let writes = 0;
+  await page.route("**/api/bots/alpha/model", async route => {
+    if (route.request().method() === "PUT") { writes++; return route.continue(); }
+    await held.promise;
+    const response = await route.fetch();
+    const settings = await response.json();
+    settings.choices = settings.choices.filter((option: {id: string}) => option.id !== "gpt-6-luna");
+    await route.fulfill({ response, json: settings });
+  });
+  const f = await fixture(page);
+  try {
+    await selectConversation(page, f.direct.title);
+    const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
+    await model.click();
+    await menu.getByRole("button", {name:"gpt-6-luna", exact:true}).click();
+    await expect(menu.getByRole("status")).toHaveText("正在向主机核对 gpt-6-luna…");
+    held.resolve();
+    await expect(menu.getByRole("alert")).toContainText("主机目录未提供 gpt-6-luna");
+    await expect(model).toHaveText("gpt-6.1-sol");
+    expect(writes).toBe(0);
+    await menu.getByRole("button", {name:"重新读取", exact:true}).click();
+    await expect(menu.getByRole("button", {name:/^gpt-6-sol /})).toBeEnabled();
+    await expect(menu.getByRole("button", {name:/^gpt-6-luna(?: |$)/})).toHaveCount(0);
+    expect(writes).toBe(0);
+  } finally {
+    held.resolve();
+    await f.dispose();
+  }
+});
+
 async function ageComposerSnapshot(page: Page) {
   // Age the browser snapshot by ten seconds while keeping the Host on real time.
   await page.evaluate(() => {
@@ -233,32 +320,33 @@ async function ageComposerSnapshot(page: Page) {
 }
 
 test("Codex composer reuses choices while a background read updates the catalog", async ({page}) => {
-  const f = await fixture(page);
   const first = Promise.withResolvers<void>(), refresh = Promise.withResolvers<void>(), failure = Promise.withResolvers<void>();
   let reads = 0;
+  await page.route("**/api/bots/alpha/model", async route => {
+    if (++reads === 1) await first.promise;
+    else if (reads === 2) {
+      const response = await route.fetch();
+      await refresh.promise;
+      const settings = await response.json();
+      settings.choices.push({ id: "fixture-added-model", efforts: ["", "high"] });
+      await route.fulfill({ response, json: settings });
+      return;
+    } else if (reads === 3) {
+      await failure.promise;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  const f = await fixture(page);
   try {
     await selectConversation(page, f.direct.title);
-    await page.route("**/api/bots/alpha/model", async route => {
-      if (++reads === 1) await first.promise;
-      else if (reads === 2) {
-        const response = await route.fetch();
-        await refresh.promise;
-        const settings = await response.json();
-        settings.choices.push({ id: "fixture-added-model", efforts: ["", "high"] });
-        await route.fulfill({ response, json: settings });
-        return;
-      } else if (reads === 3) {
-        await failure.promise;
-        await route.abort("failed");
-        return;
-      }
-      await route.continue();
-    });
     const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
     const menu = page.locator(".composer-settings-menu");
-    expect(reads).toBe(0);
-    await model.click();
     await expect.poll(() => reads).toBe(1);
+    await expect(menu).toHaveCount(0);
+    await model.click();
+    await expect(menu.getByRole("button", {name:"gpt-6-luna", exact:true})).toBeEnabled();
     await page.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);
     await model.click();
@@ -312,18 +400,18 @@ test("Codex composer reuses choices while a background read updates the catalog"
 });
 
 test("Codex composer rejects a delayed snapshot after a Bot update and rereads after reconnect", async ({page}) => {
-  const f = await fixture(page);
   const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
   let reads = 0;
+  await page.route("**/api/bots/alpha/model", async route => {
+    const response = await route.fetch();
+    const read = ++reads;
+    if (read === 2) await first.promise;
+    if (read === 3) await second.promise;
+    await route.fulfill({ response });
+  });
+  const f = await fixture(page);
   try {
     await selectConversation(page, f.direct.title);
-    await page.route("**/api/bots/alpha/model", async route => {
-      const response = await route.fetch();
-      const read = ++reads;
-      if (read === 2) await first.promise;
-      if (read === 3) await second.promise;
-      await route.fulfill({ response });
-    });
     const model = controls(page).locator(".composer-model-trigger"), effort = controls(page).locator(".composer-effort-trigger");
     const menu = page.locator(".composer-settings-menu");
     await model.click();
@@ -373,23 +461,23 @@ test("Codex composer rejects a delayed snapshot after a Bot update and rereads a
 });
 
 test("Codex composer can save before a background read returns", async ({page}) => {
-  const f = await fixture(page);
   const refresh = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
   let reads = 0, writes = 0;
+  await page.route("**/api/bots/alpha/model", async route => {
+    if (route.request().method() === "PUT") {
+      writes++;
+      return route.continue();
+    }
+    const response = await route.fetch();
+    if (++reads !== 2) return route.fulfill({ response });
+    await refresh.promise;
+    // The client may already have cancelled this read to submit the write.
+    await route.fulfill({ response }).catch(() => undefined);
+    released.resolve();
+  });
+  const f = await fixture(page);
   try {
     await selectConversation(page, f.direct.title);
-    await page.route("**/api/bots/alpha/model", async route => {
-      if (route.request().method() === "PUT") {
-        writes++;
-        return route.continue();
-      }
-      const response = await route.fetch();
-      if (++reads !== 2) return route.fulfill({ response });
-      await refresh.promise;
-      // The client may already have cancelled this read to submit the write.
-      await route.fulfill({ response }).catch(() => undefined);
-      released.resolve();
-    });
     const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
     await model.click();
     const luna = menu.getByRole("button", {name:/^gpt-6-luna /});
@@ -463,15 +551,28 @@ test("Codex composer scopes warm choices to the selected Bot and paired Host", a
     gateway = await attachGateway({ ...defaults, stateDir, url: remote.instanceUrl.replace("http", "ws") + "/instance",
       secret, botId: "alpha", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async () => ({text:"unused"}) } });
     const model = controls(page).locator(".composer-model-trigger"), menu = page.locator(".composer-settings-menu");
+    await page.route(`${f.hub.url}/api/bots/alpha/model`, async route => {
+      const response = await route.fetch();
+      const settings = await response.json();
+      settings.choices.push({id:"fixture-account-only", efforts:["", "high"]});
+      await route.fulfill({response, json:settings});
+    });
     await selectConversation(page, f.direct.title);
     await model.click();
     await expect(menu.getByRole("button", {name:/^gpt-6\.1-sol /})).toHaveAttribute("aria-pressed", "true");
+    await expect(menu.getByRole("button", {name:/^fixture-account-only /})).toBeEnabled();
     await selectConversation(page, f.other.title);
     await expect(menu).toHaveCount(0);
     await model.click();
     await expect(menu.locator(".desktop-menu-heading")).toContainText("claude");
     await page.keyboard.press("Escape");
 
+    let reads = 0;
+    await page.route(`${remote.url}/api/bots/alpha/model`, async route => {
+      reads++;
+      await hold.promise;
+      await route.continue();
+    });
     const add = page.locator(".host-workspace:not([hidden])").getByRole("button", {name:"连接另一台主机", exact:true});
     await clickAppAction(page, "连接另一台主机", add);
     await page.getByLabel("主机名称", {exact:true}).fill("另一台测试主机");
@@ -482,17 +583,12 @@ test("Codex composer scopes warm choices to the selected Bot and paired Host", a
     await page.getByLabel("配对码", {exact:true}).waitFor({state:"hidden"});
     await waitForClientOnline(page);
 
-    let reads = 0;
-    await page.route(`${remote.url}/api/bots/alpha/model`, async route => {
-      reads++;
-      await hold.promise;
-      await route.continue();
-    });
     await expect(page.getByRole("heading", {name:"远端模型", exact:true, level:1})).toBeVisible();
     await expect(model).toHaveText(defaults.model);
     await model.click();
-    await expect(menu.getByRole("status")).toHaveText("正在读取…");
-    await expect(menu.locator("button[aria-pressed]:enabled")).toHaveCount(0);
+    await expect(menu.getByRole("button", {name:"gpt-6-sol", exact:true})).toBeEnabled();
+    await expect(menu.getByRole("button", {name:"gpt-6-luna", exact:true})).toHaveAttribute("aria-pressed", "true");
+    await expect(menu.getByRole("button", {name:/^fixture-account-only /})).toHaveCount(0);
     hold.resolve();
     await expect(menu.getByRole("button", {name:/^gpt-6-luna /})).toHaveAttribute("aria-pressed", "true");
     expect(reads).toBe(1);

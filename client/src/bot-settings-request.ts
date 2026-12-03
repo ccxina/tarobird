@@ -35,6 +35,7 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
     return cancel;
   }, [request, cancel, autoLoad]);
   const load = useCallback(() => request("GET"), [request]);
+  const save = useCallback((body: unknown) => request("PUT", body), [request]);
   const active = result.connection === connection && result.botId === botId ? result : undefined;
-  return { data: active?.data, receivedAt: active?.receivedAt, error: active?.error, failedSave: !!active?.failedSave, saved: !!active?.saved, busy: !active || !!active.pending, saving: active?.pending === "save", load, save: (body: unknown) => request("PUT", body) };
+  return { data: active?.data, receivedAt: active?.receivedAt, error: active?.error, failedSave: !!active?.failedSave, saved: !!active?.saved, busy: !active || !!active.pending, saving: active?.pending === "save", load, save };
 }
