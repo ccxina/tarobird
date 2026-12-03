@@ -18,12 +18,15 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { DeepSeekDesktopSourceError } from "../runtime/deepseek-config-source.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 
-/** The DSH profile every Bot boots (`dsh web`, `dsh --profile web --dump-config`). */
+/** The private RPC transport profile. Native Desktop reserves its own profile name. */
 export const DEEPSEEK_HARNESS_PROFILE = "web";
 
 export interface PrepareDeepSeekHarnessPrivateProfileOptions {
   sharedHome: string;
+  source?: DeepSeekConfigSource;
   privateHome: string;
   onDiagnostic?: (message: string) => void;
 }
@@ -36,7 +39,7 @@ export interface PreparedDeepSeekHarnessPrivateProfile {
 // dsh rewrites the profile root on every boot and keeps its write locks and
 // atomic-write temp files beside their targets. They belong to the process
 // using this directory, so they are neither mirrored nor removed.
-const DSH_OWNED_ENTRY = /^cordis\.yml$|\.lock(?:\.takeover-[0-9a-f]+)?$|\.tmp$/;
+const DSH_OWNED_ENTRY = /^cordis\.yml$|\.lock(?:\.takeover-[0-9a-f]+)?$|\.tmp$|^lock$/;
 // The dsh 0.1.5 link backend's projection, which current dsh deletes on start.
 const LEGACY_LINK_PROJECTION_DIR = ".dsh-module-fallback";
 const PACKAGE_DIRECTORY = "node_modules";
@@ -122,12 +125,12 @@ export async function prepareDeepSeekHarnessPrivateProfile(
  * queue as a full preparation.
  */
 export async function syncDeepSeekHarnessProfileRootFiles(
-  options: Pick<PrepareDeepSeekHarnessPrivateProfileOptions, "sharedHome" | "privateHome">,
+  options: Pick<PrepareDeepSeekHarnessPrivateProfileOptions, "sharedHome" | "privateHome" | "source">,
 ): Promise<void> {
   const key = path.resolve(options.privateHome);
   const earlier = preparing.get(key);
   const current = (earlier ? earlier.then(() => {}, () => {}) : Promise.resolve()).then(async () => {
-    const sharedProfile = path.join(path.resolve(options.sharedHome), "profiles", DEEPSEEK_HARNESS_PROFILE);
+    const sharedProfile = path.join(path.resolve(options.sharedHome), "profiles", options.source ?? DEEPSEEK_HARNESS_PROFILE);
     const privateProfiles = path.join(key, "profiles");
     const profileDir = path.join(privateProfiles, DEEPSEEK_HARNESS_PROFILE);
     await ensurePrivateDirectory(privateProfiles);
@@ -180,10 +183,11 @@ async function mirrorSharedProfile(
   const tree = new PrivateProfileTree(profileDir);
   await tree.clearStaging();
 
-  const sharedProfile = path.join(sharedProfiles, DEEPSEEK_HARNESS_PROFILE);
+  const sharedProfile = path.join(sharedProfiles, options.source ?? DEEPSEEK_HARNESS_PROFILE);
   // A shared home without this profile leaves the private one for dsh to
   // initialize; the next start adopts the shared profile once it exists.
   const sharedProfileExists = (await stat(sharedProfile).catch(() => undefined))?.isDirectory() === true;
+  if (options.source === "desktop" && !sharedProfileExists) throw new DeepSeekDesktopSourceError();
   const plan = sharedProfileExists ? await planProfileMirror(sharedProfile, profileDir) : [];
   const planned = new Set(plan.map((item) => item.rel));
   const manifestPath = path.join(profileDir, MIRROR_MANIFEST);

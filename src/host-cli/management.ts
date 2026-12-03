@@ -3,7 +3,8 @@ import { chromeSettingsSchema, chromePatchSchema, type ChromePatch } from "../cl
 import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { idSchema } from "../client-protocol/index.js";
-import { createBotSchema, deleteBotSchema, renameBotSchema, type BotCatalog, type CreateBotInput, type DeleteBotInput, type RenameBotInput } from "../client-protocol/bots.js";
+import { createBotSchema, deepseekSourcePatchSchema, deepseekSourceSettingsSchema, deleteBotSchema, renameBotSchema, type BotCatalog, type CreateBotInput, type DeleteBotInput, type RenameBotInput } from "../client-protocol/bots.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { hostProfileSchema } from "../client-protocol/host-profile.js";
 import { modelSettingsSchema, modelPatchSchema, type ModelPatch } from "../client-protocol/model.js";
 import { personaSettingsSchema, personaPatchSchema } from "../client-protocol/persona.js";
@@ -14,7 +15,18 @@ import { HostCliError, LocalHostClient } from "./client.js";
 export class HostManagement {
   constructor(readonly client: LocalHostClient) {}
   bots(): Bot[] { return this.client.bots; }
-  catalog(workspace?: string): Promise<BotCatalog> { return this.client.request(`/api/bots/catalog?includePi=1&includeOmp=1${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ""}`); }
+  async catalog(workspace?: string, source?: DeepSeekConfigSource): Promise<BotCatalog> {
+    const params = new URLSearchParams({ includePi: "1", includeOmp: "1" });
+    if (workspace) params.set("workspace", workspace);
+    if (source) params.set("deepseekConfigSource", source);
+    const catalog = await this.client.request<BotCatalog>(`/api/bots/catalog?${params}`);
+    if (source === "desktop" && catalog.deepseekConfigSource !== source) throw new HostCliError("deepseek_source_unsupported");
+    return catalog;
+  }
+  async deepseekSource(id: string, patch?: z.input<typeof deepseekSourcePatchSchema>) {
+    return deepseekSourceSettingsSchema.parse(await this.client.request(`/api/bots/${idSchema.parse(id)}/deepseek-source`,
+      patch ? "PUT" : "GET", patch ? deepseekSourcePatchSchema.parse(patch) : undefined));
+  }
   createBot(input: CreateBotInput): Promise<Bot> { return this.client.request("/api/bots", "POST", createBotSchema.parse(input)); }
   deleteBot(id: string, input: DeleteBotInput) { return this.client.request(`/api/bots/${idSchema.parse(id)}`, "DELETE", deleteBotSchema.parse(input)); }
   renameBot(id: string, input: RenameBotInput) { return this.client.request(`/api/bots/${idSchema.parse(id)}/name`, "PUT", renameBotSchema.parse(input)); }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { deepseekConfigSourceSchema } from "./deepseek-config-source.js";
 import { LocaleSchema } from "../runtime/locale.js";
 
 export const EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
@@ -53,6 +54,7 @@ export const ConfigFileSchema = z.object({
   verbosity: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
   budgetUsd: z.number().positive().optional(),
   effort: z.enum(EFFORT_LEVELS).optional(),
+  deepseekConfigSource: deepseekConfigSourceSchema.optional(),
   model: z.string().optional(),
   claudeChrome: z.boolean().optional(),
   _clientChromeRevision: z.string().uuid().optional(),

@@ -148,6 +148,7 @@ export interface ResumeState {
 }
 
 export interface InstanceConfig {
+  deepseekConfigSource?: ConfigFile["deepseekConfigSource"];
   engine: InstanceEngine;
   /** A dispatcher Bot receives the host-owned dispatcher contract each turn. */
   role?: "dispatcher";
@@ -508,7 +509,7 @@ export async function readValidatedConfigFile(configPath: string, options: { for
     // invalid approval value by dropping it and thereby selecting Bypass/YOLO.
     const record = parsed as Record<string, unknown>;
     if ((record.engine === "pi" || record.engine === "omp") && record.role === "dispatcher") throw new EngineConfigError();
-    for (const key of ["engine", "approvalMode", "claudePermissionMode", "kimiAutoNeverAskAcknowledged", "codexRuntime", "antigravityRuntime", "antigravityAcpLegacyTurnApproval"] as const) {
+    for (const key of ["engine", "approvalMode", "claudePermissionMode", "kimiAutoNeverAskAcknowledged", "codexRuntime", "antigravityRuntime", "antigravityAcpLegacyTurnApproval", "deepseekConfigSource"] as const) {
       if (!ConfigFileSchema.shape[key].safeParse(record[key]).success) throw new EngineConfigError();
     }
   }
@@ -564,6 +565,7 @@ export async function loadInstanceConfig(stateDir: string): Promise<InstanceConf
     ...(config.engine === "antigravity" && config.antigravityRuntime === "acp"
       && config.approvalMode === "normal" && config.antigravityAcpLegacyTurnApproval === true
       ? { antigravityLegacyNormal: true as const } : {}),
+    ...(config.deepseekConfigSource ? { deepseekConfigSource: config.deepseekConfigSource } : {}),
     locale: normalizeLocale(config.locale, "en"),
     verbosity: config.verbosity === 0 ? 0 : config.verbosity === 2 ? 2 : 1,
     budgetUsd: typeof config.budgetUsd === "number" && config.budgetUsd > 0 ? config.budgetUsd : undefined,

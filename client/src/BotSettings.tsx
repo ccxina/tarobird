@@ -13,6 +13,7 @@ import type { Bot, HubConnection } from "./connection.js";
 import { AvatarEditor } from "./Avatar.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { ModelControl } from "./ModelControl.js";
+import { DeepSeekSourceControl } from "./DeepSeekSourceControl.js";
 import { BotWorkspaceControl } from "./BotWorkspaceControl.js";
 import { t, useLocale } from "./i18n.js";
 
@@ -36,6 +37,7 @@ export function BotSettings({ connection, bot: initialBot, name: initialName, ch
     <dl className="dashboard-config">
       <div><dt>{t("引擎")}</dt><dd>{bot.engine || t("未记录")}</dd></div>
     </dl>
+    {bot.engine === "deepseek" && (bot.managed || online) && state.user?.role === "owner" && <DeepSeekSourceControl key={`deepseek-source-${bot.id}`} connection={connection} botId={bot.id} online={state.status === "online"}/>}
     <div className="details-effort"><span>{t("模型")}</span><ModelControl key={`model-${bot.id}`} connection={connection} bot={bot} online={online} owner={state.user?.role === "owner"}/></div>
     <div className="details-effort"><span>{t("思考强度")}</span><ModelControl key={`effort-${bot.id}`} connection={connection} bot={bot} online={online} owner={state.user?.role === "owner"} focusEffort/></div>
     {state.savedWorkspacesAvailable && <div className="details-effort"><span>{t("默认工作区")}</span><BotWorkspaceControl key={`workspace-${bot.id}`} connection={connection} bot={bot} online={state.status === "online" && (online || !!bot.managed)} owner={state.user?.role === "owner"}/></div>}

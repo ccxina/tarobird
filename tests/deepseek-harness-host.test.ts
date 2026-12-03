@@ -151,7 +151,7 @@ describe("prepareDeepSeekHarnessHome", () => {
     } finally { Object.defineProperty(process, "platform", platform); }
   });
 
-  it("isolates mutable settings and the profile while linking shared credentials", async () => {
+  it("isolates mutable settings, profile and credentials", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "deepseek-harness-home-"));
     roots.push(root);
     const sharedHome = path.join(root, "shared");
@@ -173,21 +173,19 @@ describe("prepareDeepSeekHarnessHome", () => {
     expect(prepared.home).toBe(path.join(stateDir, "dsh-home"));
     expect(await readFile(prepared.patchPath, "utf8")).toContain('name: "/Applications/Taro Cub/deepseek-app-plugin.js"');
     await expect(lstat(path.join(sharedHome, "cordis.patch.yml"))).rejects.toMatchObject({ code: "ENOENT" });
-    for (const name of [".credentials.yaml", "AGENTS.md"]) {
-      expect((await lstat(path.join(prepared.home, name))).isSymbolicLink()).toBe(true);
-    }
+    expect((await lstat(path.join(prepared.home, "AGENTS.md"))).isSymbolicLink()).toBe(true);
+    expect((await lstat(path.join(prepared.home, ".credentials.yaml"))).isSymbolicLink()).toBe(false);
     expect((await lstat(path.join(prepared.home, "settings.yaml"))).isSymbolicLink()).toBe(false);
     expect(await readFile(path.join(prepared.home, "settings.yaml"), "utf8")).toBe("theme: dark\n");
     expect((await lstat(path.join(prepared.home, "profiles", "web"))).isDirectory()).toBe(true);
     expect((await lstat(path.join(prepared.home, "profiles", "web", "package.json"))).isFile()).toBe(true);
-    expect(await readlink(path.join(prepared.home, ".credentials.yaml"))).toBe(
-      path.join(sharedHome, ".credentials.yaml"),
-    );
     expect(await readlink(path.join(prepared.home, "AGENTS.md"))).toBe(instructionsPath);
     expect(await readFile(path.join(prepared.home, ".credentials.yaml"), "utf8")).toBe(
       "secret: never-copy-me\n",
     );
 
+    await writeFile(path.join(prepared.home, ".credentials.yaml"), "secret: bot-only\n", "utf8");
+    expect(await readFile(path.join(sharedHome, ".credentials.yaml"), "utf8")).toBe("secret: never-copy-me\n");
     await writeFile(path.join(prepared.home, "settings.yaml"), "model: bot-only\n", "utf8");
     await writeFile(path.join(sharedHome, "settings.yaml"), "theme: light\n", "utf8");
     await prepareDeepSeekHarnessHome({ sharedHome, stateDir, instructionsPath });
@@ -196,7 +194,47 @@ describe("prepareDeepSeekHarnessHome", () => {
     expect(await readFile(path.join(sharedHome, "settings.yaml"), "utf8")).toBe("theme: light\n");
   });
 
-  it("starts without a shared settings.yaml and still links credentials (current dsh never writes it)", async () => {
+  it("switches configuration homes while retaining only the Bot's sessions and attachments", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-private-sources-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const web = path.join(root, "web"), desktop = path.join(root, "desktop");
+    for (const [sharedHome, source] of [[web, "web"], [desktop, "desktop"]]) {
+      const profile = path.join(sharedHome!, "profiles", source!);
+      const plugin = path.join(profile, "node_modules", `${source}-plugin`);
+      await mkdir(plugin, { recursive: true });
+      await writeFile(path.join(plugin, "index.js"), `// ${source} plugin`);
+      await writeFile(path.join(profile, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["@deepseek-ai/dsh-web-app"] } } }));
+      await writeFile(path.join(profile, "cordis.patch.yml"), `# ${source} provider\n[]\n`);
+      await writeFile(path.join(sharedHome!, ".credentials.yaml"), `${source} credentials`);
+      await mkdir(path.join(sharedHome!, "sessions"));
+      await writeFile(path.join(sharedHome!, "sessions", "native-only"), source!);
+    }
+    const legacy = await prepareDeepSeekHarnessHome({ sharedHome: web, stateDir });
+    for (const name of ["sessions", "attachments", "storages"]) await mkdir(path.join(legacy.home, name), { recursive: true });
+    await writeFile(path.join(legacy.home, "sessions", "existing"), "bot history");
+    await writeFile(path.join(legacy.home, "attachments", "existing"), "bot attachment");
+    await writeFile(path.join(legacy.home, "storages", "provider-cache"), "web cache");
+    const switched = await prepareDeepSeekHarnessHome({ sharedHome: desktop, stateDir, source: "desktop" });
+    expect(await readFile(path.join(switched.home, "sessions", "existing"), "utf8")).toBe("bot history");
+    expect(await readFile(path.join(switched.home, "attachments", "existing"), "utf8")).toBe("bot attachment");
+    await expect(lstat(path.join(switched.home, "sessions", "native-only"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(path.join(switched.home, "storages", "provider-cache"))).rejects.toMatchObject({ code: "ENOENT" });
+    const runtimeProfile = path.join(switched.home, "profiles", "web");
+    expect(await readFile(path.join(runtimeProfile, "cordis.patch.yml"), "utf8")).toContain("desktop provider");
+    expect(await readFile(path.join(runtimeProfile, "node_modules", "desktop-plugin", "index.js"), "utf8")).toBe("// desktop plugin");
+    await expect(lstat(path.join(runtimeProfile, "node_modules", "web-plugin"))).rejects.toMatchObject({ code: "ENOENT" });
+    await writeFile(path.join(switched.home, "sessions", "new"), "desktop turn");
+    await writeFile(path.join(switched.home, ".credentials.yaml"), "private change");
+    expect(await readFile(path.join(desktop, ".credentials.yaml"), "utf8")).toBe("desktop credentials");
+    expect(await readFile(path.join(legacy.home, "sessions", "new"), "utf8")).toBe("desktop turn");
+    const restarted = await prepareDeepSeekHarnessHome({ sharedHome: desktop, stateDir, source: "desktop" });
+    expect(restarted.home).toBe(switched.home);
+    expect(await readFile(path.join(restarted.home, ".credentials.yaml"), "utf8")).toBe("desktop credentials");
+    const second = await prepareDeepSeekHarnessHome({ sharedHome: desktop, stateDir: path.join(root, "other-bot"), source: "desktop" });
+    await expect(lstat(path.join(second.home, "sessions", "new"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("starts without a shared settings.yaml and still copies credentials", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "deepseek-harness-no-settings-"));
     roots.push(root);
     const sharedHome = path.join(root, "shared");
@@ -208,7 +246,7 @@ describe("prepareDeepSeekHarnessHome", () => {
     const prepared = await prepareDeepSeekHarnessHome({ sharedHome, stateDir });
 
     expect((await lstat(path.join(prepared.home, "profiles", "web"))).isDirectory()).toBe(true);
-    expect(await readlink(path.join(prepared.home, ".credentials.yaml"))).toBe(path.join(sharedHome, ".credentials.yaml"));
+    expect(await readFile(path.join(prepared.home, ".credentials.yaml"), "utf8")).toBe("secret: fixture\n");
     await expect(lstat(path.join(prepared.home, "settings.yaml"))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(lstat(path.join(sharedHome, "settings.yaml"))).rejects.toMatchObject({ code: "ENOENT" });
 

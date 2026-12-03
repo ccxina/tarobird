@@ -1,7 +1,7 @@
 import { EFFORT_LEVELS, type EffortLevel } from "../state/config-file-schema.js";
 
 export type DeepSeekModelChoice = { id: string; label: string; provider: string; modelId: string; efforts: ("" | EffortLevel)[] };
-export type DeepSeekModelCatalog = { status: "ready" | "no-models" | "unavailable"; models: DeepSeekModelChoice[]; defaultModel?: string; defaultEffort?: string };
+export type DeepSeekModelCatalog = { status: "ready" | "no-models" | "unavailable"; models: DeepSeekModelChoice[]; sourceUnavailable?: true; defaultModel?: string; defaultEffort?: string };
 const PREFIX = "dsh-model:";
 const identity = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\p{Cc}\uD800-\uDFFF]/u.test(value);
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;

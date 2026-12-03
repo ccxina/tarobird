@@ -14,8 +14,13 @@ export function DeepSeekModelCatalogNotice({ status, defaultUnavailable = false 
       ? t("暂未完整读取 DeepSeek 模型目录。请检查主机上的提供商配置与授权，然后重新读取；已保存的选择和当前填写内容会保留。")
       : t("此主机未提供 DeepSeek 模型目录。可继续使用已有选项或手工填写，更新主机后可读取完整目录。")}</p>;
 }
+export function deepSeekDesktopSourceUnavailableText() {
+  return t("主机上找不到可用的 DeepSeek Desktop 配置。请先打开原生 Desktop 完成初始化。若 Desktop 使用独立目录，请在主机设置 TAROBOT_DSH_DESKTOP_HOME。");
+}
 export function deepSeekSettingsErrorText(error: unknown): string | undefined {
   switch (error instanceof Error ? error.message : "") {
+    case "deepseek_desktop_source_unavailable":
+      return deepSeekDesktopSourceUnavailableText();
     case "model_catalog_unavailable": case "effort_catalog_unavailable":
       return t("暂未完整读取 DeepSeek 模型目录。请检查主机上的提供商配置与授权，然后重新读取；已保存的选择和当前填写内容会保留。");
     case "model_unavailable": case "effort_model_unavailable":

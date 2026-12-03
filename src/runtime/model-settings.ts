@@ -28,9 +28,11 @@ export async function modelSettings(stateDir: string, engine: InstanceEngine, ac
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
-    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), choices = catalog.choices;
+    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined, { deepseekConfigSource: initial?.deepseekConfigSource }), choices = catalog.choices;
     const settings = await withFileMutex(file, async () => {
-      const config = await readConfig(file), before = snapshot(config, engine, activeCount(), choices);
+      const config = await readConfig(file);
+      if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("model_conflict");
+      const before = snapshot(config, engine, activeCount(), choices);
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
       if (patch === undefined) return before;

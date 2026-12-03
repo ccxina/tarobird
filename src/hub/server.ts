@@ -116,7 +116,8 @@ import { HubHostTerminal, type TerminalProcessHandle } from "./host-terminal.js"
 import { HOST_RESOURCES_PATH, HOST_RESOURCES_STOP_PATH, hostResourceStopRequestSchema } from "../client-protocol/host-resources.js";
 import { HubHostResources, type OsProcessSample } from "./host-resources.js";
 import { BotManager, createBotSchema, type BotManagerOptions } from "./bot-manager.js";
-import { deleteBotSchema, renameBotSchema } from "../client-protocol/bots.js";
+import { deepseekConfigSourceSchema } from "../state/deepseek-config-source.js";
+import { deepseekSourcePatchSchema, deepseekSourceResultSchema, deleteBotSchema, renameBotSchema } from "../client-protocol/bots.js";
 import { type RouteAlert } from "./route-monitor.js";
 import { createHash, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -2894,7 +2895,8 @@ export class HubServer {
           // window that keeps an unanswered read from starting the CLI on every look.
           const refresh = createBotSchema.shape.engine.optional().parse(url.searchParams.get("refresh") ?? undefined);
           const redetect = url.searchParams.get("redetect") === "1";
-          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect });
+          const deepseekConfigSource = deepseekConfigSourceSchema.optional().parse(url.searchParams.get("deepseekConfigSource") ?? undefined);
+          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, deepseekConfigSource });
           // Existing clients validate closed engine enums (five pre-Pi, six in v1.6.0).
           // Gate Pi on includePi=1 and omp on includeOmp=1 independently.
           const includePi = url.searchParams.get("includePi") === "1";
@@ -2919,6 +2921,22 @@ export class HubServer {
         await this.agentBuses.settleCoordinator(botId).catch(() => this.options.onWarning?.("agent_bus_settle_failed"));
         for (const conversation of conversations) await this.broadcastConversation(conversation, client => client.conversationIds.has(conversation.id));
         await reply(200, { bot: (await this.store.bots(userId, true)).find(bot => bot.id === botId), conversations });
+        return;
+      }
+      const deepseekSourceRoute = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/deepseek-source$/);
+      if (deepseekSourceRoute && (req.method === "GET" || req.method === "PUT")) {
+        await requireOwner();
+        const botId = deepseekSourceRoute[1]!;
+        if (!(await this.store.bots(userId)).some(bot => bot.id === botId)) throw new HubError("bot_forbidden", 403);
+        const patch = req.method === "PUT" ? deepseekSourcePatchSchema.parse(await this.jsonBody(req)) : undefined;
+        if (this.botManager && await this.botManager.owns(botId)) {
+          await reply(200, await this.botManager.deepseekSource(userId, botId, patch, validateInQueue));
+          return;
+        }
+        await validate();
+        const result = deepseekSourceResultSchema.parse(await this.callBot(botId, patch ? "deepseekSource.set" : "deepseekSource.get", patch ?? {}));
+        if (!result.ok) throw new HubError(result.error, 409);
+        await reply(200, result.settings);
         return;
       }
       const botNameRoute = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/name$/);
