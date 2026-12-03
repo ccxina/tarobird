@@ -564,10 +564,14 @@ export interface CodexUserMessageInput {
   engineOverride?: EngineOverride;
 }
 
-export interface EngineSessionRestartResult { outcome: "closed" | "not_running" | "exit_unconfirmed" }
+export interface EngineSessionRestartResult { outcome: "closed" | "not_running" | "exit_unconfirmed" | "busy" }
 /** `beforeStop`: stops the session's running work (the Host's /stop path) after the
  * adapter captured the old process and before it signals that process. */
-export interface EngineSessionRestartOptions { beforeStop?: () => unknown }
+export interface EngineSessionRestartOptions {
+  beforeStop?: () => unknown;
+  /** Background work the owner approved before the adapter captures the process. */
+  confirmedTaskIds?: ReadonlySet<string>;
+}
 
 export interface CodexAdapter {
   /** Account quota only: never starts a model turn. Private proof must not enter public replies. */

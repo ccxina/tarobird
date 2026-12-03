@@ -900,8 +900,10 @@ describe("KimiAcpAdapter", () => {
       }
       expect(terminalPid).toEqual(expect.any(Number));
 
+      expect(await adapter.listRestartTasks("kimi-session-1")).toEqual([]);
       server.respondPrompt();
       await expect(turn).resolves.toMatchObject({ text: "Kimi completed the request." });
+      expect(await adapter.listRestartTasks("kimi-session-1")).toEqual([expect.objectContaining({ label: "Kimi terminal" })]);
       await adapter.destroy();
       expect(harness.killedPids).toContain(terminalPid);
       expect(await waitForProcessExit(terminalPid!)).toBe(true);
@@ -8435,6 +8437,65 @@ describe("KimiAcpAdapter", () => {
     adapter.destroy();
   });
 
+  it("restarts only the selected worker and reloads its native session on the next prompt", async () => {
+    const harness = createHarness();
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    const controller = new AbortController();
+    try {
+      expect(await adapter.restartSession("absent")).toEqual({ outcome: "not_running" });
+      expect(harness.children).toHaveLength(0);
+      const first = adapter.sendUserMessage("tarobot-first", { text: "first", files: [], abortSignal: controller.signal });
+      const interrupted = expect(first).rejects.toThrow("stopped");
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const other = adapter.sendUserMessage("tarobot-other", { text: "other", files: [] });
+      await waitFor(() => harness.children[1]?.server.prompts.length === 1);
+      const [old, sibling] = harness.children;
+      const closing = adapter.restartSession("kimi-session-1", { beforeStop: () => controller.abort() });
+      await interrupted;
+      await waitFor(() => harness.killedPids.length > 0);
+      expect(harness.killedPids).toEqual([old.pid]);
+      expect(adapter.sessionRestartPending("kimi-session-1")).toBeDefined();
+      expect(adapter.sessionRestartPending("kimi-session-2")).toBeUndefined();
+      sibling.server.respondPrompt();
+      await other;
+      old.close(0);
+      await expect(closing).resolves.toEqual({ outcome: "closed" });
+      const resumed = adapter.sendUserMessage("kimi-session-1", { text: "continue", files: [] });
+      await waitFor(() => harness.children[2]?.server.prompts.length === 1);
+      expect(harness.children[2].server.requests("session/load")[0]?.params?.sessionId).toBe("kimi-session-1");
+      expect(harness.children[2].server.requests("session/new")).toHaveLength(0);
+      harness.children[2].server.respondPrompt();
+      await resumed;
+    } finally { await adapter.destroy(); }
+  });
+
+  it("fences an unconfirmed exit and retries the same Kimi process", async () => {
+    const harness = createHarness();
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    const id = "durable-session";
+    try {
+      const turn = adapter.sendUserMessage(id, { text: "prepare", files: [] });
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const child = harness.children[0];
+      child.server.respondPrompt();
+      await turn;
+      vi.useFakeTimers();
+      const first = adapter.restartSession(id);
+      await vi.advanceTimersByTimeAsync(8_001);
+      expect(await first).toEqual({ outcome: "exit_unconfirmed" });
+      expect(adapter.sessionRestartPending(id)).toBeDefined();
+      expect(await adapter.getHistoryState(id)).toMatchObject({ blocked: "busy" });
+      await expect(adapter.openSideSession({ sourceSessionId: id })).rejects.toThrow("busy");
+      const retry = adapter.restartSession(id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(harness.killedPids).toEqual([child.pid, child.pid]);
+      child.close(0);
+      expect(await retry).toEqual({ outcome: "closed" });
+      expect(adapter.sessionRestartPending(id)).toBeUndefined();
+      expect(harness.children).toHaveLength(1);
+    } finally { vi.useRealTimers(); await adapter.destroy(); }
+  });
+
   it("soft-cancels through ACP and reuses the same worker for the next turn", async () => {
     const harness = createHarness();
     const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
@@ -8714,6 +8775,35 @@ describe("Kimi background tasks in the App task list", () => {
     for (let attempt = 0; attempt < 300; attempt++) { if (await check()) return; await realDelay(10); }
     throw new Error("condition not reached");
   };
+  it("keeps newly discovered Kimi work alive until its restart impact is approved", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "kimi-restart-work-"));
+    const harness = createHarness();
+    const adapter = new KimiAcpAdapter("kimi", { ...adapterOptions(harness), engineHomePath: root, hookRelayEnabled: true });
+    const id = "kimi-session-1";
+    try {
+      const turn = adapter.sendUserMessage("tarobot-restart", { text: "start work", files: [], onEngineEvent: () => undefined });
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const start = (task_id: string) => postKimiHook(harness, { hook_event_name: "TaskStarted", task_id, kind: "process", description: task_id, detached: true });
+      await start("first job");
+      const before = await adapter.listRestartTasks(id);
+      expect(before.map(t => t.label)).toEqual(["first job"]);
+      await start("second job");
+      const after = await adapter.listRestartTasks(id);
+      expect(after.map(t => t.label)).toEqual(["first job", "second job"]);
+      const beforeStop = vi.fn();
+      expect(await adapter.restartSession(id, { confirmedTaskIds: new Set(before.map(t => t.id)), beforeStop })).toEqual({ outcome: "busy" });
+      expect(beforeStop).not.toHaveBeenCalled();
+      expect(harness.killedPids).toEqual([]);
+      harness.children[0].server.respondPrompt();
+      await turn;
+      const closed = adapter.restartSession(id, { confirmedTaskIds: new Set(after.map(t => t.id)), beforeStop });
+      await waitFor(() => harness.killedPids.length > 0);
+      harness.children[0].close(0);
+      expect(await closed).toEqual({ outcome: "closed" });
+      expect(beforeStop).toHaveBeenCalledOnce();
+    } finally { await adapter.destroy(); await rm(root, { recursive: true, force: true }); }
+  });
+
   it("lists detached Kimi tasks of the live worker without native ids, paths or stop controls", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "kimi-acp-task-list-"));
     const harness = createHarness();

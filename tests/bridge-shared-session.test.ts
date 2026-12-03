@@ -95,6 +95,20 @@ describe("Bridge native turn ownership for a shared session", () => {
     expect(onStopping).not.toHaveBeenCalled();
   });
 
+  it("rechecks the bound session after reading the native restart impact", async () => {
+    const fixture = await sharedSession({ [A]: "original" });
+    const stop = vi.spyOn(fixture.adapter, "restartSession");
+    vi.spyOn(fixture.adapter, "listRestartTasks").mockImplementation(async () => {
+      await fixture.bind(A, "changed-during-impact-read");
+      return [];
+    });
+    await expect(fixture.bridge.restartConversationSession({
+      ...scope(A), signal: new AbortController().signal, isCurrentBinding: async () => true,
+      confirm: async () => true, onStopping: vi.fn(),
+    })).resolves.toBe("binding_changed");
+    expect(stop).not.toHaveBeenCalled();
+  });
+
   it("asks about an active swarm before a restart and stops nothing when cancelled", async () => {
     const session = `restart-${randomUUID()}`;
     const fixture = await sharedSession({ [A]: session });

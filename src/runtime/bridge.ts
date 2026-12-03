@@ -404,15 +404,17 @@ export class Bridge {
           for (const task of tasks) confirmed.add(task.id);
           continue;
         }
+        // Reading native tasks can yield while the App changes its binding.
+        if (!await input.isCurrentBinding() || (await this.sessionManager.getExistingSession!(scope))?.sessionId !== sessionId) return "binding_changed";
+        if (await this.sessionManager.isSessionShared?.(input.conversationKey, sessionId) || ownedByAnotherChat()) return "shared_session";
         if (input.signal.aborted) return "cancelled";
-        if (ownedByAnotherChat()) return "shared_session";
         if (inUse()) return "busy";
         // The adapter captures the exact old worker synchronously, before the
         // turn's abort handler can remove that worker from its lookup table.
         // It then runs onStopping (the /stop path, swarms included) to completion
         // while that worker can still answer, and only then signals the process.
         const retryingExit = this.adapter.sessionRestartPending?.(sessionId);
-        const closing = this.adapter.restartSession!(sessionId, retryingExit ? undefined : { beforeStop: () => input.onStopping() });
+        const closing = this.adapter.restartSession!(sessionId, retryingExit ? undefined : { beforeStop: () => input.onStopping(), confirmedTaskIds: confirmed });
         return (await closing).outcome;
       }
     } finally {
