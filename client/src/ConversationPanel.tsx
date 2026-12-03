@@ -89,7 +89,7 @@ export function ConversationPanel({ connection, conversation, group, pinned, glo
   const saveName = () => void act(async () => {
     const value = title.trim(), revision = editRevision.current;
     if (!value) return;
-    await change({ v: 1, type: "conversation.rename", conversationId: conversation.id, title: value }, c => c.title === value);
+    await change({ v: 1, type: "conversation.rename", conversationId: conversation.id, title: value }, c => c.title === value && !c.titleFromFirstPrompt);
     if (!alive.current) return;
     setBaseline(value);
     if (revision === editRevision.current) { editing.current = false; setTitle(value); }
@@ -127,7 +127,7 @@ export function ConversationPanel({ connection, conversation, group, pinned, glo
   return <CreationDialog mobilePage title={t("对话设置")} className="settings-panel conversation-settings" returnFocus={returnFocus} closeLabel={t("关闭对话设置")} busy={busy} close={requestClose}>
     {group && <><AvatarEditor kind="group" id={group.id} name={group.title} label={t("群头像")} ownerId={group.ownerId}/>{conversation.parentId && <p className="muted">{t("话题沿用所属群的头像。")}</p>}</>}
     {!group && !conversation.parentId && <AvatarEditor kind="group" id={conversation.id} name={conversation.title} label={t("对话头像")} ownerId={conversation.ownerId} conversation={conversation}/>}
-    <form className="conversation-name-form" onSubmit={e => { e.preventDefault(); saveName(); }}><label>{t("对话名称")}<input ref={titleInput} value={title} minLength={1} maxLength={256} required onChange={e => { editRevision.current++; editing.current = true; setTitle(e.target.value); }}/></label><button className="primary" type="submit" disabled={busy || !title.trim() || !dirty}>{t("保存名称")}</button></form>
+    <form className="conversation-name-form" onSubmit={e => { e.preventDefault(); saveName(); }}><label>{t("对话名称")}<input ref={titleInput} value={title} minLength={1} maxLength={256} required onChange={e => { editRevision.current++; editing.current = true; setTitle(e.target.value); }}/></label><button className="primary" type="submit" disabled={busy || !title.trim() || (!dirty && !conversation.titleFromFirstPrompt)}>{t("保存名称")}</button></form>
     {globalPin && <label className="settings-row"><span>{t("全局置顶")}</span><input type="checkbox" checked={globallyPinned} disabled={busy} onChange={e => { const value = e.target.checked; void act(() => globalPin(value)); }}/></label>}
     <label className="settings-row"><span>{t("分组置顶")}</span><input type="checkbox" checked={pinned} disabled={busy} onChange={e => { const value = e.target.checked; void act(() => pin(value)); }}/></label>
     <label className="settings-row"><span>{t("此对话免打扰")}</span><input type="checkbox" checked={muted} disabled={busy || !state.notifications || state.status !== "online"} onChange={e => setMute(e.target.checked)}/></label>

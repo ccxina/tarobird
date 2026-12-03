@@ -69,6 +69,26 @@ it("preserves explicit, pre-send manual, legacy and group titles", async () => {
   }
 });
 
+it("a manual rename wins in either order against the first prompt", async () => {
+  for (const renameFirst of [true, false]) {
+    const chat = await create(`race_${renameFirst}`, { titleFromFirstPrompt: true });
+    const rename = () => hub.store.updateConversation("owner", chat.id, { title: "Chosen name" });
+    const prompt = () => send(chat.id, `prompt_${renameFirst}`, "Suggested title");
+    await Promise.all(renameFirst ? [rename(), prompt()] : [prompt(), rename()]);
+    expect(await title(chat.id)).toBe("Chosen name");
+  }
+});
+
+it("clears the pending flag on the published update even if the suggested title matches", async () => {
+  const chat = await create("matching", { titleFromFirstPrompt: true });
+  expect(chat).toHaveProperty("titleFromFirstPrompt", true);
+  const first = await send(chat.id, "matching_message", placeholder);
+  expect(first.titledConversation).toMatchObject({ id: chat.id, title: placeholder });
+  expect(first.titledConversation).not.toHaveProperty("titleFromFirstPrompt");
+  await send(chat.id, "next_message", "Another suggestion");
+  expect(await title(chat.id)).toBe(placeholder);
+});
+
 it("waits for usable human text and never seeds from Bot-authored inputs", async () => {
   const chat = await create("unnamed", { titleFromFirstPrompt: true });
   await hub.store.publishBotMessage("bot", { conversationId: chat.id, blocks: [{ type: "text", text: "Bot hello" }] });

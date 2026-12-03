@@ -113,3 +113,37 @@ test("syncs first-prompt titles across two paired clients and preserves explicit
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const entry of ["rename", "settings"] as const) {
+  test(`saving the displayed name from ${entry} keeps it after the first prompt`, async ({ page }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "saved-chat-title-"));
+    await initializeHost(root, "Title Fixture");
+    const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+    try {
+      await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','Sol','fixture')");
+      await pair(page, hub);
+      await createDirect(page);
+      if (entry === "rename") {
+        await desktopRow(page, placeholder).press("F2");
+        const dialog = page.getByRole("dialog", { name: "重命名对话", exact: true });
+        await dialog.getByRole("button", { name: "保存", exact: true }).click();
+        await expect(dialog).toBeHidden();
+      } else {
+        await clickAppAction(page, "对话设置", page.getByRole("button", { name: "对话设置", exact: true }));
+        const save = page.getByRole("button", { name: "保存名称", exact: true });
+        await expect(save).toBeEnabled();
+        await save.click();
+        await expect(page.getByText("对话名称已保存", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "关闭对话设置", exact: true }).click();
+      }
+      await send(page, "Keep my chosen title");
+      expect((await hub.store.conversations("owner")).find(chat => chat.botIds.includes("bot"))?.title).toBe(placeholder);
+      await page.reload();
+      await waitForClientOnline(page);
+      await expect(desktopRow(page, placeholder)).toBeVisible();
+    } finally {
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

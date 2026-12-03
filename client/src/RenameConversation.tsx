@@ -15,7 +15,7 @@ export function RenameConversation({ connection, conversation, close, returnFocu
   const save = async () => {
     const value = title.trim();
     if (saving.current || !value || !online) return;
-    if (value === conversation.title) { close(); return; }
+    if (value === conversation.title && !conversation.titleFromFirstPrompt) { close(); return; }
     saving.current = true; setBusy(true); setError("");
     try {
       await connection.send({ v: 1, type: "conversation.rename", conversationId: conversation.id, title: value });
@@ -25,7 +25,7 @@ export function RenameConversation({ connection, conversation, close, returnFocu
       while (alive.current) {
         const saved = (await connection.cache.conversations()).find(item => item.id === conversation.id);
         if (!alive.current) return;
-        if (saved?.title === value) { close(); return; }
+        if (saved?.title === value && !saved.titleFromFirstPrompt) { close(); return; }
         if (connection.state.status !== "online") throw new Error(t("连接恢复后即可操作"));
         if (Date.now() >= deadline) break;
         await new Promise(resolve => setTimeout(resolve, 100));

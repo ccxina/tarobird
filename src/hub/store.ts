@@ -348,7 +348,7 @@ export class HubStore {
     const bots = await this.db.all<{ member_id: string }>("SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_type='bot' ORDER BY member_id", [id]);
     const remoteAvatarMembers = row.type === "group" && !row.parent_id && bots.length < GROUP_AVATAR_LIMIT
       ? await this.remoteGroupAvatarMembers(id, GROUP_AVATAR_LIMIT - bots.length) : undefined;
-    return conversationSchema.parse({ ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), createdAt: row.created_at,
+    return conversationSchema.parse({ ...(row.title_pending ? { titleFromFirstPrompt: true } : {}), ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), createdAt: row.created_at,
       ...(row.hidden ? { hidden: true } : {}), ...(row.ticket_json ? { ticket: conversationTicketSchema.parse(JSON.parse(row.ticket_json)) } : {}) });
   }
   conversationWorkspacePath(conversationId: string): Promise<string | undefined> {
@@ -844,12 +844,16 @@ export class HubStore {
     const title = options.titleFromFirstPrompt && row.title_pending && !input.botSource && !input.groupDiscussion
       ? firstPromptTitle(input.text)
       : undefined;
-    if (title) await this.db.run("UPDATE conversations SET title=?,title_pending=0 WHERE id=?", [title, conv.id]);
+    if (title) {
+      await this.db.run("UPDATE conversations SET title=?,title_pending=0 WHERE id=?", [title, conv.id]);
+      conv.title = title;
+      delete conv.titleFromFirstPrompt;
+    }
     return {
       message,
       duplicate: false,
       event: await this.append(conv.id, "message.created", message),
-      ...(title && title !== conv.title ? { titledConversation: { ...conv, title } } : {}),
+      ...(title ? { titledConversation: conv } : {}),
       ...(questionIds.length && rootGroup ? { remoteDispatch: { userId, groupId: rootGroup.id, conversationId: conv.id, message, questionIds } } : {}),
       ...(workbenchContextOmitted ? { workbenchContextOmitted } : {}),
     };

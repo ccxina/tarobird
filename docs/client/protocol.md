@@ -192,8 +192,10 @@ New direct chats can send `titleFromFirstPrompt: true` on
 `conversation.create` alongside the display placeholder in `title`. The Hub
 persists the one-time choice and updates the title with the first usable
 ordinary user prompt in the same transaction that accepts the message.
-The existing `conversation.updated` frame carries the saved title. An explicit
-rename consumes the choice, even if the submitted title equals the placeholder.
+Conversation metadata includes `titleFromFirstPrompt: true` while the choice is
+pending. The existing `conversation.updated` frame carries the saved title and
+omits the flag once it is settled. Explicitly saving the displayed placeholder
+also settles it, so a client waits for the cleared flag before confirming a save.
 Legacy create requests without the flag keep their supplied title. Older Hubs
 ignore the optional flag and continue to display the supplied placeholder.
 
