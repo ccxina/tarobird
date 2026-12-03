@@ -331,6 +331,10 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
         payload: { messageId: "m2", baseVersion: 1, version: 2, ops: [{ op: "appendText", block: 0, text: " there" }] },
       });
       await cache.apply(messageEvent("c1", 4, "message.updated", botMessage("m2", "c1", 110, "hi there!", "complete", 3), 130));
+      expect((await cache.activity()).c1).toMatchObject({ at: 130, lastMessageAt: 110 });
+      // A cache from before the sort projection only recorded content activity.
+      delete mockEnv.databases.get(dbName)!.get("activity")!.get("c1")!.lastMessageAt;
+      expect((await cache.activity()).c1).toMatchObject({ at: 130, lastMessageAt: 110 });
       // Non-message event advances cursor cleanly without invalidating cache.
       await cache.apply({
         v: 1, type: "event", conversationId: "c1", seq: 5, at: 135, kind: "read",
@@ -355,6 +359,10 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
         ["m2b", "complete"],
         ["m3", "complete"],
       ]);
+      expect((await cache.activity()).c1).toMatchObject({ at: 140, lastMessageAt: 140 });
+      await cache.apply(messageEvent("c1", 9, "message.updated", { ...userMessage("m3", "c1", 140, "", 2), status: "deleted" }, 160));
+      await cache.apply(messageEvent("c1", 10, "message.updated", { ...userMessage("m2b", "c1", 140, "", 2), status: "deleted" }, 170));
+      expect((await cache.activity()).c1).toMatchObject({ at: 130, lastMessageAt: 110 });
     } finally {
       cache.close();
       reader.close();
@@ -388,12 +396,13 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
       const conv = { id: "c1", type: "direct" as const, title: "Chat", ownerId: "owner", botIds: ["bot_1"], archived: false, createdAt: 1 };
       await cache.acceptSnapshot({ v: 1, type: "snapshot.begin", id: "snap_1", conversation: conv, after: 2, seq: 10, readSeq: 10 });
       await cache.acceptSnapshot({
-        v: 1, type: "snapshot.message", id: "snap_1", index: 0, contentSeq: 10, unreadSeq: 0,
+        v: 1, type: "snapshot.message", id: "snap_1", index: 0, contentSeq: 10, contentAt: 900, unreadSeq: 0,
         message: userMessage("m_snap", "c1", 300, "rebuilt"),
       });
       await cache.acceptSnapshot({ v: 1, type: "snapshot.end", id: "snap_1", count: 1 });
       expect(cache.peekMessages("c1")).toBeUndefined();
       expect((await cache.messages("c1")).map((m) => m.id)).toEqual(["m_snap"]);
+      expect((await cache.activity()).c1).toMatchObject({ at: 900, lastMessageAt: 300 });
       expect(mockEnv.readCounts.messagesAll).toBe(4);
 
       // 4) Explicit invalidateMessages (deleteMessages / history clear / rewind / outbox reconcile).

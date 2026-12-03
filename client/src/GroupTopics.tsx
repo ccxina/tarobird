@@ -5,6 +5,7 @@ import type { ConversationActivity } from "./storage.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { t, useLocale } from "./i18n.js";
 import { conversationPreview, conversationActivityPreview } from "./conversation-preview.js";
+import { conversationSortAt } from "./conversation-inbox.js";
 
 import type { HubConnection } from "./connection.js";
 import { TopicActions } from "./TopicActions.js";
@@ -16,7 +17,7 @@ export function GroupTopics({ connection, group, current, conversations, activit
   const [directory, setDirectory] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
   const directoryTrigger = useRef<HTMLButtonElement>(null);
-  const topics = conversations.filter((c) => c.parentId === group.id).sort((a, b) => (activity[b.id]?.at ?? b.createdAt) - (activity[a.id]?.at ?? a.createdAt));
+  const topics = conversations.filter((c) => c.parentId === group.id).sort((a, b) => conversationSortAt(activity[b.id], b.createdAt) - conversationSortAt(activity[a.id], a.createdAt));
   const active = topics.filter((c) => !c.archived).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   useEffect(() => { activeTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [current.id, active.length]);
   const open = (id: string) => { setDirectory(false); select(id); };
@@ -36,7 +37,7 @@ export function TopicSwitcher({ connection, group, current, conversations, activ
   useLocale();
   const [directory, setDirectory] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const topics = conversations.filter((c) => c.parentId === group.id).sort((a, b) => (activity[b.id]?.at ?? b.createdAt) - (activity[a.id]?.at ?? a.createdAt));
+  const topics = conversations.filter((c) => c.parentId === group.id).sort((a, b) => conversationSortAt(activity[b.id], b.createdAt) - conversationSortAt(activity[a.id], a.createdAt));
   const active = topics.filter((c) => !c.archived);
   const unreadElsewhere = [group, ...active].some((c) => c.id !== current.id && Object.keys(activity[c.id]?.unread ?? {}).length > 0);
   const open = (id: string) => { setDirectory(false); select(id); };

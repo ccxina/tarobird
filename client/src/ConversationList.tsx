@@ -6,7 +6,7 @@ import { useBotConversationFolds, useGroupTopicFolds } from "./bot-conversation-
 import "./bot-conversation-folds.css";
 import { DraftPreviewText, listDraftPreview, useDraftPreviews } from "./DraftPreview.js";
 import { FolderSections, MoveToFolder, type CrossHostFolderActionsContext } from "./ConversationFolders.js";
-import { botAgentSignal, buildBotRows, buildConversationRows, isTicketConversation, navigationItems, formatRowTime, type InboxRow } from "./conversation-inbox.js";
+import { botAgentSignal, buildBotRows, buildConversationRows, conversationSortAt, isTicketConversation, navigationItems, formatRowTime, type InboxRow } from "./conversation-inbox.js";
 import { filterUnreadHostItems, type InboxFilter } from "./conversation-unread.js";
 import { useLocalDay } from "./local-day.js";
 import { agentSignal } from "./agent-state.js";
@@ -155,7 +155,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
   const hiddenConversations = listedConversations(conversations, activity).some(chat => !chat.archived && !chat.parentId && !listedIds.has(chat.id));
   const { active, ordinary, childrenByParent, directByBot } = useMemo(() => {
     const available = listed.conversations.filter((c) => !c.archived && (!c.parentId || !conversationsById.get(c.parentId)?.archived));
-    const updated = new Map(available.map((c) => [c.id, activity[c.id]?.at ?? c.createdAt]));
+    const updated = new Map(available.map((c) => [c.id, conversationSortAt(activity[c.id], c.createdAt)]));
     for (const c of available) if (c.parentId) updated.set(c.parentId, Math.max(updated.get(c.parentId) ?? 0, updated.get(c.id) ?? 0));
     const active = available.sort((a, b) => (updated.get(b.id) ?? 0) - (updated.get(a.id) ?? 0));
     const ordinary = active.filter(c => !globalPinSet.has(c.id)).sort((a, b) => Number(pinSet.has(b.id)) - Number(pinSet.has(a.id)));

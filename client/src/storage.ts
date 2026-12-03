@@ -47,7 +47,7 @@ export type { Route } from "../../src/client-protocol/routes.js";
 export type PendingPairing = { code: string; expiresAt: number; serverTimeOffset?: number; request?: { invite?: string; requestId: string } };
 export type Identity = { deviceId: string; name: string; privateKey?: CryptoKey; keyRef?: string; platform?: "web" | "macos" | "windows" | "ios" | "android"; publicKey: string; hubPublicKey?: string; deployment?: Deployment; routes: Route[]; pendingPairing?: PendingPairing };
 export type LocalReset = { keyRef?: string };
-export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; unread: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; unread: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
 export type SidebarLayout = "bots" | "conversations";
 import { defaultLoadBalancingPreferences, type LoadBalancingPreferences } from "../../src/client-protocol/host-balancer.js";
 export type Preferences = { sidebarLayout: SidebarLayout; /** 全览 in the Host sidebar; the layout above is kept for when it closes. */ sidebarOverview?: boolean; sidebarGroupByHost: boolean; showDisconnectedBots: boolean; showTicketConversations: boolean; layoutDensity: LayoutDensity; theme: "system" | "light" | "dark"; palette: ColorPalette; monoAccent?: MonoAccent; locale: LocalePreference; fontSize: number; quietStart: string; quietEnd: string; showModelIcons: boolean; animatedAvatars: boolean; animations: boolean; linkPreviewStyle: LinkPreviewStyle; loadBalancing?: LoadBalancingPreferences; /** Legacy device-wide defaults for scopes where the user has not made an explicit choice. */ pinnedPlugins?: string[]; /** Header pins keyed by the plugin installation scope. */ pinnedPluginsByScope?: Record<string, string[]> };
@@ -1598,7 +1598,7 @@ export class ClientCache {
   async activity(): Promise<Record<string, ConversationActivity>> {
     const tx = (await this.db).transaction("activity"), keys = await tx.store.getAllKeys(), values = await tx.store.getAll();
     const result = Object.fromEntries(keys.map((key, i) => [key, values[i]!]));
-    const legacy = keys.filter((key) => result[key]!.attention === undefined || result[key]!.replies === undefined || result[key]!.workingReplies === undefined || result[key]!.previewStatus === undefined && !!systemRunPreview(result[key]!.preview));
+    const legacy = keys.filter((key) => result[key]!.lastMessageAt === undefined || result[key]!.attention === undefined || result[key]!.replies === undefined || result[key]!.workingReplies === undefined || result[key]!.previewStatus === undefined && !!systemRunPreview(result[key]!.preview));
     if (legacy.length) {
       // One-time projection for an existing cache. Reread inside the write
       // transaction so sync in another tab cannot be overwritten by backfill.
@@ -1617,15 +1617,21 @@ export class ClientCache {
   }
   private async projectedActivity(tx: IDBPTransaction<Cache, StoreNames<Cache>[], "readwrite">, conversationId: string, working?: Cache["messages"]["value"][]): Promise<ConversationActivity> {
     const activity = await tx.objectStore("activity").get(conversationId) ?? { preview: "", at: 0, unread: {}, lastContentSeq: 0 };
-    if (activity.attention === undefined || activity.replies === undefined) {
+    const needsMessageTime = activity.lastMessageAt === undefined;
+    if (needsMessageTime || activity.attention === undefined || activity.replies === undefined) {
       const attention: Record<string, MessageAttention> | undefined = activity.attention === undefined ? activity.attention = {} : undefined;
       const replies = activity.replies === undefined ? activity.replies = {} : undefined;
       if (replies) activity.workingReplies ??= {};
+      // Existing caches only recorded the latest content update, which can be a stream fragment.
+      let lastMessageAt = 0;
       for (let cursor = await tx.objectStore("messages").index("conversation").openCursor(conversationId); cursor; cursor = await cursor.continue()) {
-        const request = attention && messageAttention(cursor.value);
-        if (request) attention[cursor.value.id] = request;
-        if (replies) projectReply(activity, cursor.value, cursor.value.activityAt ?? cursor.value.createdAt);
+        const message = cursor.value;
+        if (needsMessageTime && message.status !== "deleted") lastMessageAt = Math.max(lastMessageAt, message.createdAt);
+        const request = attention && messageAttention(message);
+        if (request) attention[message.id] = request;
+        if (replies) projectReply(activity, message, message.activityAt ?? message.createdAt);
       }
+      if (needsMessageTime) activity.lastMessageAt = lastMessageAt;
     }
     if (activity.workingReplies === undefined) {
       activity.workingReplies = {};
@@ -1717,7 +1723,7 @@ export class ClientCache {
             let old = await tx.objectStore("messages").index("conversation").openCursor(conversationId);
             while (old) { if (activeQuestionDrafts(old.value).size) oldQuestions.add(old.value.id); await old.delete(); old = await old.continue(); }
           }
-          const activity: ConversationActivity = state.mode === "merge" ? await this.projectedActivity(tx, conversationId) : { preview: "", at: 0, unread: {}, lastContentSeq: 0, attention: {}, replies: {}, workingReplies: {} };
+          const activity: ConversationActivity = state.mode === "merge" ? await this.projectedActivity(tx, conversationId) : { preview: "", at: 0, lastMessageAt: 0, unread: {}, lastContentSeq: 0, attention: {}, replies: {}, workingReplies: {} };
           activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > state.readSeq));
           let reprojectPreview = false;
           let staged = await tx.objectStore("syncMessages").index("owner").openCursor(this.snapshotOwner);
@@ -1739,17 +1745,19 @@ export class ClientCache {
             oldQuestions.delete(message.id);
             if (message.status !== "deleted") {
               activity.at = Math.max(activity.at, contentAt ?? message.createdAt, message.createdAt);
+              activity.lastMessageAt = Math.max(activity.lastMessageAt ?? 0, message.createdAt);
               if (contentSeq >= activity.lastContentSeq) { Object.assign(activity, projectConversationPreview(message, contentSeq)); activity.lastContentSeq = contentSeq; }
               if (unreadSeq > state.readSeq) activity.unread[message.id] = unreadSeq;
             }
             staged = await staged.continue();
           }
           if (reprojectPreview) {
-            activity.preview = ""; activity.previewStatus = null; activity.at = 0; activity.lastContentSeq = 0;
+            activity.preview = ""; activity.previewStatus = null; activity.at = 0; activity.lastMessageAt = 0; activity.lastContentSeq = 0;
             for (let item = await tx.objectStore("messages").index("conversation").openCursor(conversationId); item; item = await item.continue()) {
               const message = item.value;
               if (message.status === "deleted") continue;
               activity.at = Math.max(activity.at, message.activityAt ?? message.createdAt, message.createdAt);
+              activity.lastMessageAt = Math.max(activity.lastMessageAt, message.createdAt);
               if ((message.activitySeq ?? 0) >= activity.lastContentSeq) { Object.assign(activity, projectConversationPreview(message, message.activitySeq ?? 0)); activity.lastContentSeq = message.activitySeq ?? 0; }
             }
           }
@@ -1826,6 +1834,7 @@ export class ClientCache {
           const activity = await this.projectedActivity(tx, event.conversationId);
           this.projectAttention(activity, message);
           projectReply(activity, message, planActivity?.contentAt ?? contentAt);
+          if (message.status !== "deleted") activity.lastMessageAt = Math.max(activity.lastMessageAt ?? 0, message.createdAt);
           if (message.status !== "deleted" && (contentChanged || planActivity && planActivity.contentSeq > (activity.lastContentSeq ?? 0))) {
             const seq = planActivity?.contentSeq ?? event.seq;
             Object.assign(activity, projectConversationPreview(message, seq));
@@ -1844,13 +1853,18 @@ export class ClientCache {
             // Older content cannot supply the current preview. During a bulk
             // clear, avoid cloning the whole conversation for every tombstone.
             // Unknown legacy metadata still takes the safe full projection.
-            if (!(typeof activity.lastContentSeq === "number" && old?.activitySeq !== undefined && old.activitySeq < activity.lastContentSeq)) {
+            const reprojectPreview = !(typeof activity.lastContentSeq === "number" && old?.activitySeq !== undefined && old.activitySeq < activity.lastContentSeq);
+            const reprojectMessageTime = old !== undefined && old.createdAt === activity.lastMessageAt;
+            if (reprojectPreview || reprojectMessageTime) {
               const remaining = (await tx.objectStore("messages").index("conversation").getAll(event.conversationId)).filter(item => item.status !== "deleted");
-              remaining.sort((a, b) => (b.activityAt ?? b.createdAt) - (a.activityAt ?? a.createdAt) || (b.activitySeq ?? 0) - (a.activitySeq ?? 0));
-              const last = remaining[0];
-              Object.assign(activity, projectConversationPreview(last, last?.activitySeq ?? 0));
-              activity.at = last?.activityAt ?? last?.createdAt ?? 0;
-              activity.lastContentSeq = last?.activitySeq ?? 0;
+              if (reprojectMessageTime) activity.lastMessageAt = remaining.reduce((at, item) => Math.max(at, item.createdAt), 0);
+              if (reprojectPreview) {
+                remaining.sort((a, b) => (b.activityAt ?? b.createdAt) - (a.activityAt ?? a.createdAt) || (b.activitySeq ?? 0) - (a.activitySeq ?? 0));
+                const last = remaining[0];
+                Object.assign(activity, projectConversationPreview(last, last?.activitySeq ?? 0));
+                activity.at = last?.activityAt ?? last?.createdAt ?? 0;
+                activity.lastContentSeq = last?.activitySeq ?? 0;
+              }
             }
           }
           await tx.objectStore("activity").put(activity, event.conversationId);

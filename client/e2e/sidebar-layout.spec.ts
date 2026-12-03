@@ -383,7 +383,78 @@ for (const width of [390, 1360]) test(`mixed folder and folder-free hosts use on
   } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('recent activity promotes an older Bot reply in combined and host-grouped views, including snapshots', async ({ page }, info) => {
+test('conversation lists stay ordered while two replies from one Bot stream', async ({ page }, info) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sidebar-stream-order-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Fixture Bot','fixture',1)");
+    const a = await hub.store.createConversation('owner', ['alpha'], 'Session A', 'session-a');
+    const b = await hub.store.createConversation('owner', ['alpha'], 'Session B', 'session-b');
+    await new ConversationFolders(hub.store.db).change('owner', { type: 'create', id: 'work', name: 'Work', conversationId: a.id, revision: 0 });
+    await new ConversationFolders(hub.store.db).change('owner', { type: 'move', folderId: 'work', conversationId: b.id, revision: 1 });
+    await pair(page, hub, 'Fixture Host');
+    const publish = (conversationId: string, text: string, status: 'streaming' | 'complete', id?: string) =>
+      hub.store.publishBotMessage('alpha', { conversationId, id, status, blocks: [{ type: 'text', text }] });
+
+    await mode(page, '打开 ADHD 模式').click();
+    const picker = page.locator('.adhd-shell .sidebar');
+    const rows = picker.locator('.conversation-row');
+    const row = (chat: typeof a) => picker.locator(`[data-conversation-id="${chat.id}"]`);
+    const pane = (chat: typeof a) => page.locator(`.adhd-card[data-pane-conversation="${chat.id}"]`);
+    for (const chat of [a, b]) {
+      await picker.getByRole('checkbox', { name: `加入面板：Fixture Host · ${chat.title}`, exact: true }).check();
+    }
+    await expect(picker.locator('.conversation-folder[data-folder-id="work"] .conversation-row')).toHaveCount(2);
+    const text = new Map([[a.id, 'Synthetic A '.repeat(35)], [b.id, 'Synthetic B '.repeat(35)]]);
+    const first = await publish(a.id, text.get(a.id)!, 'streaming');
+    await expect(pane(a).locator('.message .markdown').last()).toContainText('Synthetic A');
+    const second = await publish(b.id, text.get(b.id)!, 'streaming');
+    await expect(pane(b).locator('.message .markdown').last()).toContainText('Synthetic B');
+    const readOrder = () => rows.locator('strong').allTextContents();
+    await expect.poll(readOrder).toEqual(['Session B', 'Session A']);
+    await expect(rows.locator('[data-agent-state="working"]')).toHaveCount(2);
+    const initial = await readOrder();
+    const observed: { step: string; order: string[] }[] = [{ step: 'Both replies started', order: initial }];
+    for (const [index, [chat, message]] of ([[a, first], [b, second], [a, first], [b, second], [a, first], [b, second]] as const).entries()) {
+      const step = `Fragment ${index + 1} in ${chat.title}`;
+      const next = text.get(chat.id)! + `\n\n${step}`;
+      text.set(chat.id, next);
+      const time = row(chat).locator('time');
+      const before = await time.getAttribute('datetime');
+      await publish(chat.id, next, index > 3 ? 'complete' : 'streaming', message.id);
+      await expect(pane(chat).locator('.message .markdown').last()).toContainText(step);
+      await expect(time).not.toHaveAttribute('datetime', before!);
+      await expect(rows.locator('[data-agent-state="working"]')).toHaveCount(Math.min(2, 5 - index));
+      observed.push({ step, order: await readOrder() });
+    }
+    await publish(a.id, 'A new independent message', 'complete');
+    await expect(row(a)).toContainText('A new independent message');
+    await expect.poll(readOrder).toEqual(['Session A', 'Session B']);
+    observed.push({ step: 'New message in Session A', order: await readOrder() });
+
+    await picker.getByRole('button', { name: '按对话', exact: true }).click();
+    const flat = sidebar(page).locator('.conversation-row strong');
+    await sidebar(page).locator(`[data-conversation-id="${b.id}"]`).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '分组置顶', exact: true }).click();
+    await expect(sidebar(page).locator('.conversation-row').first().getByLabel('已分组置顶')).toBeVisible();
+    await publish(a.id, 'A new message while B is pinned', 'complete');
+    await expect(sidebar(page).getByText('A new message while B is pinned', { exact: false })).toBeVisible();
+    await expect(flat).toHaveText(['Session B', 'Session A']);
+    observed.push({ step: 'New message in A with B pinned', order: await flat.allTextContents() });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openMobileHome(page);
+    const phone = workspace(page).locator('.mh-row .mh-row-title');
+    await expect(phone).toHaveText(['Session B', 'Session A']);
+    observed.push({ step: 'Phone inbox with B pinned', order: await phone.allTextContents() });
+    await info.attach('session-order.json', {
+      body: JSON.stringify({ browser: page.context().browser()?.version(), observed }, null, 2),
+      contentType: 'application/json',
+    });
+    expect(observed.slice(1, 7).map(entry => entry.order)).toEqual(Array.from({ length: 6 }, () => initial));
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('new messages rank Bots across combined, host-grouped and snapshot views', async ({ page }, info) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'sidebar-bot-recency-'));
   const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
   const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
@@ -400,32 +471,37 @@ test('recent activity promotes an older Bot reply in combined and host-grouped v
     await sidebar(page).locator(`[data-conversation-id="${aa.id}"]`).click();
     const composer = () => workspace(page).getByRole('textbox', { name: '消息', exact: true });
     await composer().fill('排序时保留草稿');
-    const progress = async (suffix: string) => a.store.publishBotMessage('gg1', { id: running.id, conversationId: gg.id, blocks: [{ type: 'text', text: '正在检查。'.repeat(100) + suffix }], status: 'streaming' });
+    const progress = async (suffix: string) => a.store.publishBotMessage('gg1', { id: running.id, conversationId: gg.id, blocks: [{ type: 'text', text: suffix }], status: 'streaming' });
     await progress('第一轮进展');
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await expect(sidebar(page).getByText('第一轮进展', { exact: true })).toBeVisible();
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await expect(sidebar(page).locator(`[data-conversation-id="${aa.id}"]`)).toHaveAttribute('aria-current', 'page');
     await expect(composer()).toHaveValue('排序时保留草稿');
     await setListOption(page, '按主机分组', true);
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await a.store.publishBotMessage('aa1', { conversationId: aa.id, blocks: [{ type: 'text', text: 'AA1 这次确实有新消息' }] });
     await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
-    await progress('第一轮进展，第二轮进展');
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await progress('第二轮进展');
+    await expect(sidebar(page).getByText('第二轮进展', { exact: true })).toBeVisible();
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await setListOption(page, '按主机分组', false);
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await page.reload();
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await expect(composer()).toHaveValue('排序时保留草稿');
     await page.goto('about:blank');
     // Force the real offline snapshot path rather than replaying a few events.
     for (let i = 0; i < 1001; i++) await a.store.appendBotEvent('gg1', gg.id, 'turn.state', { phase: 'thinking', i });
-    await progress('第一轮进展，第二轮进展，离线期间的新进展');
+    await progress('离线期间的新进展');
     const snapshots: unknown[] = [];
     page.on('websocket', socket => socket.on('framereceived', ({ payload }) => { const frame = JSON.parse(String(payload)); if (frame.type === 'snapshot.message') snapshots.push(frame); }));
     await page.goto(a.url);
     await expect.poll(() => snapshots.length).toBeGreaterThan(0);
-    await expect(firstBot()).toHaveAttribute('data-bot-id', 'gg1');
+    await expect(sidebar(page).getByText('离线期间的新进展', { exact: true })).toBeVisible();
+    await expect(firstBot()).toHaveAttribute('data-bot-id', 'aa1');
     await mode(page, '按对话').click();
+    await expect(sidebar(page).locator('.conversation-row').first()).toHaveAttribute('data-conversation-id', aa.id);
+    await a.store.publishBotMessage('gg1', { conversationId: gg.id, blocks: [{ type: 'text', text: 'GG1 的独立新消息' }] });
     await expect(sidebar(page).locator('.conversation-row').first()).toHaveAttribute('data-conversation-id', gg.id);
     await mode(page, '按 Bot').click();
     await page.screenshot({ path: info.outputPath('bot-recent-activity.png') });
