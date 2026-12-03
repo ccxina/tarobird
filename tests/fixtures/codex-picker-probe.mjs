@@ -17,7 +17,7 @@ for await (const line of createInterface({input:process.stdin})) {
   if (request.method !== "model/list") continue;
   appendFileSync(path.join(home, "probe-count"), "list\n");
   if (simulated !== "fallback") {
-    const remote = simulated === "empty" ? [] : models;
+    const remote = simulated === "empty" ? [] : simulated === "limited" ? models.filter(model => model.model !== `fixture-${account}-model`) : models;
     writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
       client_version: "fixture", fetched_at: new Date().toISOString(),
       identity: createHash("sha256").update(account).digest("hex"),

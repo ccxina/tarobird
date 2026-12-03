@@ -223,6 +223,7 @@ export class CodexPickerCatalog {
       return withFileMutex(this.file, async () => {
         if (this.pending !== pending || (await this.context(owner))?.scope !== context.scope) return;
         await this.store.write(next);
+        if (previous && previous.revision !== revision) this.invalidate();
         return next;
       });
     })().catch(() => undefined).then(result => {

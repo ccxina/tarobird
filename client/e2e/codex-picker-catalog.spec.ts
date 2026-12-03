@@ -153,6 +153,28 @@ test("native provider revocation clears a saved list and rejects an already subm
   } finally { release.resolve(); await f.dispose(); }
 });
 
+test("a confirmed catalog change removes the old option from another open menu", async ({page, context}) => {
+  const f = await composerModelFixture(page);
+  const peer = await context.newPage();
+  try {
+    await selectConversation(page, f.direct.title);
+    await trigger(page).click();
+    await expect(choice(page, "fixture-alpha-model")).toBeEnabled();
+    await peer.goto(f.hub.url);
+    await waitForClientOnline(peer);
+    await expect(peer.getByRole("heading", {name:f.direct.title, exact:true, level:1})).toBeVisible();
+    const file = path.join(f.root, "alpha", "codex-picker-catalog.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(path.join(f.codexHome, "probe-mode"), "limited");
+    await writeFile(file, JSON.stringify({ ...saved, readAt: Date.now() - 6 * 60_000 }));
+    await peer.reload();
+    await waitForClientOnline(peer);
+    await expect.poll(f.probes).toBe(2);
+    await expect(choice(page, "fixture-alpha-model")).toHaveCount(0);
+    await expect(choice(page, "gpt-6-luna")).toBeEnabled();
+  } finally { await peer.close(); await f.dispose(); }
+});
+
 test("a Bot workspace change stops reuse and a legacy Gateway never supplies fallback choices", async ({page}) => {
   const f = await composerModelFixture(page);
   const release = Promise.withResolvers<void>();
