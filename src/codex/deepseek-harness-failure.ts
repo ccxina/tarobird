@@ -9,11 +9,12 @@ const turnCodes = new Set([
   "INVALID_REPLAY_STATE", "INVALID_REQUEST", "INVALID_RESPONSE", "MALFORMED_RESPONSE", "MISSING_CREDENTIAL",
   "MODEL_SWITCH_COMPACTION_FAILED", "MODEL_UNSUPPORTED", "NO_ADAPTER", "NO_CREDENTIAL_STORE", "NO_DISCOVERY",
   "PI_AI_ERROR", "QUOTA", "RATE_LIMIT", "REGISTRATION_DISPOSED", "REQUEST_EXTENSION", "REQUEST_HEADERS",
-  "SERVER", "STREAM_CLOSED", "TIMEOUT", "TRANSPORT", "UNKNOWN", "UNKNOWN_MODEL", "UNSTORABLE_PROVIDER_ID",
+  "SERVER", "STREAM_CLOSED", "TIMEOUT", "TOOL_ACTIVATION_FAILED", "TRANSPORT", "UNKNOWN", "UNKNOWN_MODEL", "UNSTORABLE_PROVIDER_ID",
   "UNSUPPORTED_CONTENT", "UNSUPPORTED_OPTION", "UNSUPPORTED_REASONING_EFFORT",
 ]);
 
 const rpcCodes = new Set(["internal", "not_found", "bad_request", "gateway/internal", "session/agent-busy", "session/writer-held", "transport/timeout"]);
+const terminalStatuses = new Set(["error", "max-tokens", "refusal", "blocked", "interrupted", "forked"]);
 
 export class DeepSeekHarnessRunFailure extends Error {
   readonly status: string;
@@ -30,7 +31,7 @@ export class DeepSeekHarnessRunFailure extends Error {
     this.name = "DeepSeekHarnessRunFailure";
     const { code, httpStatus } = evidence;
     if (origin === "turn-end") {
-      this.status = status === "error" || status === "max-tokens" || status === "refusal" ? status : "unknown";
+      this.status = terminalStatuses.has(status) ? status : "unknown";
       this.code = typeof code === "string" && (turnCodes.has(code) || /^HTTP_[45]\d{2}$/.test(code)) ? code : undefined;
       this.httpStatus = typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
         ? httpStatus : undefined;

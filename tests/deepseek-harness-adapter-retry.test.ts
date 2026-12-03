@@ -101,6 +101,7 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     ["credential", { message: "Invalid API key", code: "INVALID_CREDENTIAL" }],
     ["context", { message: "Context window exceeded", code: "CONTEXT_WINDOW_EXCEEDED" }],
     ["empty response", { message: "Empty response", code: "EMPTY_RESPONSE" }],
+    ["tool activation", { message: "Tool could not be activated", code: "TOOL_ACTIVATION_FAILED" }],
     ["unknown", { message: "503 Service Unavailable, server overloaded", code: "UNKNOWN" }],
   ])("keeps %s failures fatal", async (_label, failure) => {
     const { adapter, gateway, start, prompted } = boot();
@@ -185,6 +186,44 @@ describe("DeepSeek Harness native transient retry receipts", () => {
       expect((await turn.result).error).toMatchObject({ origin: "agent-error", status: "unconfirmed" });
       expect(gateway.calls.filter(call => call.method === "session.prompt")).toHaveLength(1);
     } finally { vi.useRealTimers(); await adapter.destroy(); }
+  });
+
+  it("reaches the agent-error deadline with a stalled receive callback", async () => {
+    const { adapter, gateway, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    let outcome: unknown;
+    const turn = adapter.sendUserMessage(sessionId, { text: "fixture", files: [], onEngineEvent: event => {
+      if (event.type === "assistant_text") { entered(); return held; }
+    } }).catch((error: unknown) => { outcome = error; });
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    vi.useFakeTimers();
+    try {
+      await gateway.handlers?.onHostFrame({
+        type: "server-request", rpcId: "host-1", method: "host/agent-error",
+        payload: { type: "host/agent-error", sessionId, message: "native agent error" },
+      });
+      void gateway.emit2(sessionId, "assistant/chunk", { turn: 1, step: 1, chunk: { type: "text-delta", index: 0, text: "held" } }, 2);
+      await began;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(outcome).toMatchObject({ origin: "agent-error", status: "unconfirmed" });
+    } finally { release(); vi.useRealTimers(); await adapter.destroy(); await turn; }
+  });
+
+  it.each(["blocked", "interrupted", "forked"])("retains the native %s ending without a retry receipt", async kind => {
+    const { adapter, gateway, start, prompted } = boot();
+    const { sessionId } = await adapter.createSession(42);
+    const turn = start(sessionId);
+    await prompted(1);
+    await gateway.admit(sessionId, 1, 1);
+    await gateway.emit2(sessionId, "turn/end", { turn: 1, reason: { kind } }, 2);
+    const { error } = await turn.result;
+    expect(error).toMatchObject({ origin: "turn-end", status: kind });
+    expect(error).not.toBeInstanceOf(EngineRetryableError);
+    await adapter.destroy();
   });
 
   it("preserves native completion when the result consumer fails", async () => {

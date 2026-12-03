@@ -3122,10 +3122,11 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
         // Let the already admitted turn supply its actual code before falling back.
         if (!pending.agentErrorTimer) {
           const timer = setTimeout(() => {
-            const queued = this.eventChains.get(sessionId) ?? Promise.resolve();
-            void queued.then(() => {
-              if (pending.agentErrorTimer === timer && !pending.cancellation) this.settleFailure(pending, failure);
-            });
+            // Delivery callbacks can stall the session frame chain. If a
+            // durable end was not processed by the deadline, keep it unconfirmed.
+            if (pending.agentErrorTimer === timer && !pending.cancellation && !pending.settling) {
+              this.settleFailure(pending, failure);
+            }
           }, DEEPSEEK_AGENT_ERROR_GRACE_MS);
           pending.agentErrorTimer = timer;
           timer.unref?.();
