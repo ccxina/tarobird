@@ -17,7 +17,8 @@ import { readReport, readWidget } from "../../src/client-protocol/widget.js";
 import type { Message, Json } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { changeWorkbench, emptyWorkbench, emptyBoard, boardDocumentSchema, workbenchLayoutSchema, workbenchScope, type WorkbenchLayout, type WorkbenchTab, type LayoutAction, type BoardDocument } from "./workbench-model.js";
-import type { BoardController, BoardResult, BoardImport } from "./workbench-board.js";
+import type { WorkbenchLocalCopyRevision } from "./storage.js";
+import { canonicalBoardJson, type BoardController, type BoardResult, type BoardImport } from "./workbench-board.js";
 import { designEditorLocks, exportStoredDesign, workbenchEditorLock, type WorkbenchLibraryTarget } from "./workbench-library.js";
 import { WorkbenchBrowserClient, BrowserDispatchRejected, browserAddress, browserPayload, scheduleBrowserLayout, type BrowserEvent, type BrowserTabState, type PreparedBrowserAction } from "./workbench-browser.js";
 
@@ -332,13 +333,18 @@ export class WorkbenchController {
       await this.designSessions.get(id)?.flush(); this.check(); assertActive?.();
     }
   }
-  private async changeNow(action: LayoutAction, assertActive?: () => void): Promise<void> {
+  private async changeNow(action: LayoutAction, assertActive?: () => void, copyToReuse?: WorkbenchLocalCopyRevision): Promise<void> {
     this.check(); assertActive?.(); const old = this.snapshot.layout, next = changeWorkbench(old, action);
     await this.flushLeavingEditors(next, assertActive);
     for (const id of next.visible) if (next.tabs.find(tab => tab.id === id)?.kind === "whiteboard") { await this.ensureBoard(id); assertActive?.(); }
     for (const id of next.visible) if (next.tabs.find(tab => tab.id === id)?.kind === "markdown") { await this.ensureMarkdown(id); assertActive?.(); }
     for (const id of next.visible) { const tab = next.tabs.find(item => item.id === id); if (tab?.kind === "design" && tab.designFormat === "slides") { await this.ensureDesign(id); assertActive?.(); } }
-    assertActive?.(); await this.connection.cache.saveWorkbench(this.scope, old.revision, next); this.check(); this.publish({ layout: next, error: undefined }); assertActive?.();
+    assertActive?.();
+    if (copyToReuse) {
+      if (this.hasPendingHostCopyEdits(copyToReuse.id, copyToReuse.kind, copyToReuse.revision)) throw new Error("workbench_host_copy_local_changed");
+      await this.connection.cache.saveWorkbench(this.scope, old.revision, next, copyToReuse);
+    } else await this.connection.cache.saveWorkbench(this.scope, old.revision, next);
+    this.check(); this.publish({ layout: next, error: undefined }); assertActive?.();
     this.pruneBoards(); this.pruneMarkdown();
   }
   async closeTab(id: string): Promise<void> {
@@ -576,36 +582,59 @@ export class WorkbenchController {
     });
   }
 
+  private hasPendingHostCopyEdits(id: string, kind: WorkbenchLocalCopyRevision["kind"], revision: number): boolean {
+    if (kind === "markdown") {
+      const session = this.noteSessions.get(id);
+      return session ? session.hasPendingEdits() || session.document.revision !== revision
+        : !!readNoteRecovery(noteRecoveryKey(this.connection.identity.deviceId, this.scope, id));
+    }
+    const board = this.snapshot.boards.get(id);
+    return !!this.boardControllers.get(id)?.dirty() || this.boardUnsaved(id) || !!board && board.revision !== revision;
+  }
+
   async openHostCopy(id: string): Promise<string> {
     await this.initialize();
     const copy = workbenchHostCopySchema.parse(await this.connection.http(this.hostCopyPath(id)));
-    this.check();
-    // A newer Host copy opens in a new local tab, leaving any old draft and
-    // its undo history available. Reopening the same Host revision reuses it.
-    const tabs = [...this.snapshot.layout.tabs, ...this.snapshot.layout.closed].filter(tab => tab.kind === copy.kind);
-    const links = await Promise.all(tabs.map(tab => this.hostCopyLink(tab.id)));
-    const matching = tabs.find((_, index) => links[index]?.id === id && links[index]?.revision === copy.revision);
-    if (matching) {
-      if (this.snapshot.layout.tabs.some(tab => tab.id === matching.id)) await this.change({ type: "select", id: matching.id });
-      else await this.reopen(matching.id);
-      return matching.id;
-    }
+    return this.serial(async () => {
+      this.check();
+      const { layout } = this.snapshot;
+      const tabs = [...layout.tabs, ...layout.closed].filter(tab => tab.kind === copy.content.kind && tab.title === copy.title);
+      const links = await Promise.all(tabs.map(tab => this.hostCopyLink(tab.id)));
+      for (const [index, tab] of tabs.entries()) {
+        const link = links[index];
+        if (link?.id !== id || link.revision !== copy.revision) continue;
+        const kind = copy.content.kind, localId = tab.id, revision = link.localRevision;
+        if (this.hasPendingHostCopyEdits(localId, kind, revision)) continue;
+        if (copy.content.kind === "markdown") {
+          const note = await this.connection.cache.readWorkbenchMarkdown(this.scope, localId);
+          if (note?.revision !== revision || note.content !== copy.content.text) continue;
+        } else {
+          const board = await this.connection.cache.readWorkbenchBoard(this.scope, localId);
+          if (board?.revision !== revision || canonicalBoardJson(currentWhiteboardCopy(board.scene, board.files)) !== canonicalBoardJson(copy.content)) continue;
+        }
+        try {
+          const type = layout.tabs.some(item => item.id === localId) ? "select" : "reopen";
+          await this.changeNow({ type, id: localId }, undefined, { kind, id: localId, revision });
+          return localId;
+        } catch (error) {
+          if (errorCode(error) !== "workbench_host_copy_local_changed") throw error;
+        }
+      }
 
-    const requestId = "host-copy:" + id + ":" + copy.revision;
-    const tabId = stableId(copy.kind === "markdown" ? "note" : "board", requestId);
-    if (copy.content.kind === "markdown") await this.createMarkdown(copy.title, copy.content.text, requestId);
-    else {
+      // A receipt identifies the last Host save, not the editor's current draft.
+      // Give each fresh snapshot its own ID and leave the old local tab intact.
+      const link = { id, revision: copy.revision, localRevision: 0, title: copy.title };
+      if (copy.content.kind === "markdown") {
+        const note = emptyMarkdown(stableId("note"), copy.content.text);
+        await this.openMarkdownDocument(note, copy.title, { hostLink: link });
+        await this.ensureMarkdown(note.id);
+        return note.id;
+      }
       const { scene, files } = copy.content;
-      await this.serial(async () => {
-        this.check();
-        const prior = await this.connection.cache.readWorkbenchBoard(this.scope, tabId);
-        if (prior) { this.adoptStoredBoard(prior); await this.changeNow({ type: "open", tab: { id: tabId, kind: "whiteboard", title: copy.title } }); }
-        else await this.openNewBoard(boardDocumentSchema.parse({ ...emptyBoard(tabId), scene, files }), copy.title);
-      });
-    }
-    this.check();
-    await this.connection.cache.writeWorkbenchHostCopyLink(this.scope, tabId, { id, revision: copy.revision, localRevision: 0, title: copy.title });
-    return tabId;
+      const board = boardDocumentSchema.parse({ ...emptyBoard(stableId("board")), scene, files });
+      await this.openNewBoard(board, copy.title, undefined, link);
+      return board.id;
+    });
   }
 
   async createBoard(title = "白板", requestId?: string, assertActive?: () => void): Promise<string> {
@@ -626,26 +655,34 @@ export class WorkbenchController {
     await this.serial(() => this.openNewBoard(document, content.title));
   }
   /** Board bytes and the open Tab commit in one transaction (never an orphan board). */
-  private async openNewBoard(document: BoardDocument, title: string, assertActive?: () => void): Promise<void> {
+  private async openNewBoard(document: BoardDocument, title: string, assertActive?: () => void, hostLink?: WorkbenchHostCopyLink): Promise<void> {
     this.check(); assertActive?.(); const old = this.snapshot.layout, layout = changeWorkbench(old, { type: "open", tab: { id: document.id, kind: "whiteboard", title } });
     await this.flushLeavingEditors(layout, assertActive);
-    await this.connection.cache.createWorkbenchBoardAndLayout(this.scope, document, old.revision, layout);
+    if (hostLink) await this.connection.cache.createWorkbenchBoardAndLayout(this.scope, document, old.revision, layout, hostLink);
+    else await this.connection.cache.createWorkbenchBoardAndLayout(this.scope, document, old.revision, layout);
     this.check(); this.savedBoards.set(document.id, document.revision); this.boardDocument(document); this.publish({ layout, error: undefined }); assertActive?.();
     this.pruneBoards(); this.pruneMarkdown();
+  }
+  private async openMarkdownDocument(document: MarkdownDocument, title: string, { existing, assertActive, hostLink }: {
+    existing?: boolean; assertActive?: () => void; hostLink?: WorkbenchHostCopyLink;
+  } = {}): Promise<void> {
+    this.check(); assertActive?.();
+    const old = this.snapshot.layout, layout = changeWorkbench(old, { type: "open", tab: { id: document.id, kind: "markdown", title } });
+    await this.flushLeavingEditors(layout, assertActive);
+    if (existing) await this.connection.cache.saveWorkbench(this.scope, old.revision, layout);
+    else if (hostLink) await this.connection.cache.createWorkbenchMarkdownAndLayout(this.scope, document, old.revision, layout, hostLink);
+    else await this.connection.cache.createWorkbenchMarkdownAndLayout(this.scope, document, old.revision, layout);
+    this.check(); this.markdownDocument(document); this.publish({ layout }); assertActive?.(); this.pruneBoards();
   }
   async createMarkdown(title = "笔记.md", content = "", requestId?: string, assertActive?: () => void): Promise<string> {
     await this.initialize(); assertActive?.(); this.check();
     const input = markdownCreateSchema.parse({ title, content }), id = stableId("note", requestId), origin = fingerprint(input);
     await this.serial(async () => {
-      this.check(); assertActive?.(); const old = this.snapshot.layout;
-      const existing = await this.connection.cache.readWorkbenchMarkdown(this.scope, id); assertActive?.();
+      this.check(); assertActive?.();
+      const existing = await this.connection.cache.readWorkbenchMarkdown(this.scope, id);
       if (existing && existing.origin !== origin) throw new Error("markdown_request_conflict");
       const document = existing ?? emptyMarkdown(id, input.content ?? "", origin);
-      const layout = changeWorkbench(old, { type: "open", tab: { id, kind: "markdown", title: input.title ?? "笔记.md" } });
-      await this.flushLeavingEditors(layout, assertActive);
-      if (existing) await this.connection.cache.saveWorkbench(this.scope, old.revision, layout);
-      else await this.connection.cache.createWorkbenchMarkdownAndLayout(this.scope, document, old.revision, layout);
-      this.check(); this.markdownDocument(document); this.publish({ layout }); assertActive?.(); this.pruneBoards();
+      await this.openMarkdownDocument(document, input.title ?? "笔记.md", { existing: !!existing, assertActive });
     });
     await this.ensureMarkdown(id); this.pruneMarkdown(); return id;
   }

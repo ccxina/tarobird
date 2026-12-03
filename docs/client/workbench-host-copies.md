@@ -10,9 +10,10 @@ with the same account. Select the item in that conversation.
 The Host copy contains the note text or the current whiteboard scene and its
 referenced image files. Open tabs, undo history, pending drafts and previously
 deleted board elements remain device-local. The App never uploads an existing
-document automatically. Opening a newer Host revision creates a local editor
-copy and leaves any earlier local draft available. Host copies are independent
-of the local Workbench file library.
+document automatically. Open from Host reuses a local tab when its title and
+content match the saved Host version and it has no pending edits. Otherwise it
+opens the saved Host snapshot in a new local tab and keeps the existing draft.
+Host copies are independent of the local Workbench file library.
 
 Each save compares the revision the local copy came from. A mismatched version
 refuses a different write and retains the local content. Open the Host version

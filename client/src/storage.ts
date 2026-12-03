@@ -144,6 +144,7 @@ export interface Cache extends DBSchema {
 }
 export type OutboxEntry = Cache["outbox"]["value"];
 export type AcknowledgeResult = { entry?: OutboxEntry; alreadyDeleted: boolean };
+export type WorkbenchLocalCopyRevision = { kind: "markdown" | "whiteboard"; id: string; revision: number };
 const workbenchItemStores = { whiteboard: "workbenchBoards", markdown: "workbenchMarkdown", design: "workbenchDesign" } as const;
 const workbenchItemId = /^[A-Za-z0-9_-]{1,128}$/;
 function workbenchChange(value: unknown): { scope: string; ids: string[] } | undefined {
@@ -477,12 +478,16 @@ export class ClientCache {
     const message = await (await this.db).get("messages", id);
     return message?.status === "deleted" ? undefined : message;
   }
-  async saveWorkbench(scope: string, expectedRevision: number, value: WorkbenchLayout): Promise<void> {
+  async saveWorkbench(scope: string, expectedRevision: number, value: WorkbenchLayout, copyToReuse?: WorkbenchLocalCopyRevision): Promise<void> {
     const next = workbenchLayoutSchema.parse(value);
     if (next.revision !== expectedRevision + 1) throw new Error("workbench_revision_conflict");
-    const tx = await this.write(["workbenchLayouts"]), store = tx.objectStore("workbenchLayouts");
+    const contentStore = copyToReuse && workbenchItemStores[copyToReuse.kind];
+    const tx = await this.write(contentStore ? ["workbenchLayouts", contentStore] : ["workbenchLayouts"]), store = tx.objectStore("workbenchLayouts");
     if (((await store.get(scope))?.revision ?? -1) !== expectedRevision) {
       tx.abort(); await tx.done.catch(() => undefined); throw new Error("workbench_revision_conflict");
+    }
+    if (copyToReuse && contentStore && (await tx.objectStore(contentStore).get([scope, copyToReuse.id]))?.revision !== copyToReuse.revision) {
+      tx.abort(); await tx.done.catch(() => undefined); throw new Error("workbench_host_copy_local_changed");
     }
     await store.put(next, scope); await tx.done;
   }
@@ -564,18 +569,20 @@ export class ClientCache {
   }
   /** A new board and its open Tab commit together: a refused or conflicting
    * layout never leaves board bytes without an open or closed reference. */
-  async createWorkbenchBoardAndLayout(scope: string, document: BoardDocument, expectedLayoutRevision: number, value: WorkbenchLayout): Promise<void> {
+  async createWorkbenchBoardAndLayout(scope: string, document: BoardDocument, expectedLayoutRevision: number, value: WorkbenchLayout, hostLink?: WorkbenchHostCopyLink): Promise<void> {
     const board = boardDocumentSchema.parse(document), next = workbenchLayoutSchema.parse(value);
     if (board.revision !== 0 || next.revision !== expectedLayoutRevision + 1 || !next.tabs.some(tab => tab.id === board.id && tab.kind === "whiteboard")) throw new Error("workbench_revision_conflict");
     const tx = await this.write(["workbenchBoards", "workbenchLayouts"]), boards = tx.objectStore("workbenchBoards"), layouts = tx.objectStore("workbenchLayouts"), key: [string, string] = [scope, board.id];
     if (await boards.get(key) || ((await layouts.get(scope))?.revision ?? -1) !== expectedLayoutRevision) { tx.abort(); await tx.done.catch(() => undefined); throw new Error("workbench_revision_conflict"); }
+    if (hostLink) await tx.objectStore("settings").put(JSON.stringify(hostLink), workbenchHostCopyKey(scope, board.id));
     await boards.put(board, key); await layouts.put(next, scope); await tx.done;
   }
-  async createWorkbenchMarkdownAndLayout(scope: string, document: MarkdownDocument, expectedLayoutRevision: number, value: WorkbenchLayout): Promise<void> {
+  async createWorkbenchMarkdownAndLayout(scope: string, document: MarkdownDocument, expectedLayoutRevision: number, value: WorkbenchLayout, hostLink?: WorkbenchHostCopyLink): Promise<void> {
     const note = markdownDocumentSchema.parse(document), next = workbenchLayoutSchema.parse(value);
     if (note.revision !== 0 || next.revision !== expectedLayoutRevision + 1 || !next.tabs.some(tab => tab.id === note.id && tab.kind === "markdown")) throw new Error("workbench_revision_conflict");
     const tx = await this.write(["workbenchMarkdown", "workbenchLayouts"]), notes = tx.objectStore("workbenchMarkdown"), layouts = tx.objectStore("workbenchLayouts"), key: [string, string] = [scope, note.id];
     if (await notes.get(key) || ((await layouts.get(scope))?.revision ?? -1) !== expectedLayoutRevision) { tx.abort(); await tx.done.catch(() => undefined); throw new Error("workbench_revision_conflict"); }
+    if (hostLink) await tx.objectStore("settings").put(JSON.stringify(hostLink), workbenchHostCopyKey(scope, note.id));
     await notes.put(note, key); await layouts.put(next, scope); await tx.done;
   }
   async readWorkbenchDesign(scope: string, id: string): Promise<DesignDocument | undefined> {

@@ -135,7 +135,7 @@ function BoardEditor(props: WorkbenchCanvasProps & { restart?(): void }) {
     } catch (error) { return result({ status: "not_executed", revision: session.document.revision, saved: !session.dirty(), error: message(error) }); }
   };
   const controller = controllerRef.current ??= {
-    read: () => session.read(), selection: () => session.selection(), flush, ownsEditor: () => !session.readOnly && session.active,
+    read: () => session.read(), selection: () => session.selection(), flush, dirty: () => session.dirty(), ownsEditor: () => !session.readOnly && session.active,
     apply: async request => result(await session.apply(request)), undo: async request => result(await session.undo(request)), redo: async request => result(await session.redo(request)), insertImage,
   };
   useEffect(() => {

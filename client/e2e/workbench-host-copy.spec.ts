@@ -65,6 +65,18 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     await empty.getByRole("button", { name: "关闭", exact: true }).click();
     expect((await put(a)).ok()).toBe(true);
     await expect(panel(a).getByText("已保存到主机 · 版本 1", { exact: true })).toBeVisible();
+    const noteTabs = (page: Page) => panel(page).getByRole("tab", { name: "Fixture.md", exact: true });
+    await open(a, "Fixture.md");
+    await expect(noteTabs(a)).toHaveCount(1);
+    await note(a).fill("# Private newer draft\n");
+    await expect(panel(a).getByText("主机版本 1 · 有本机更改", { exact: true })).toBeVisible();
+    await open(a, "Fixture.md");
+    await expect(note(a)).toHaveValue("# On device A\n");
+    await expect(noteTabs(a)).toHaveCount(2);
+    await open(a, "Fixture.md");
+    await expect(noteTabs(a)).toHaveCount(2);
+    await noteTabs(a).first().click();
+    await expect(note(a)).toHaveValue("# Private newer draft\n");
 
     await panel(a).getByRole("button", { name: "新建内容", exact: true }).click();
     await panel(a).getByRole("button", { name: "新建白板", exact: true }).click();
@@ -79,7 +91,27 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     await pair(b);
     await open(b, "Fixture.md");
     await expect(note(b)).toHaveValue("# On device A\n");
+    await open(b, "Fixture.md");
+    await expect(noteTabs(b)).toHaveCount(1);
     await note(b).fill("# Edited on device B\n");
+    await expect(panel(b).getByText("主机版本 1 · 有本机更改", { exact: true })).toBeVisible();
+    await open(b, "Fixture.md");
+    await expect(note(b)).toHaveValue("# On device A\n");
+    await expect(noteTabs(b)).toHaveCount(2);
+    await open(b, "Fixture.md");
+    await expect(noteTabs(b)).toHaveCount(2);
+    await noteTabs(b).last().click({ button: "right" });
+    await b.getByRole("menu", { name: "标签选项", exact: true }).getByRole("button", { name: "重命名", exact: true }).click();
+    await panel(b).getByLabel("重命名标签", { exact: true }).fill("Local title only.md");
+    await panel(b).getByRole("dialog").getByRole("button", { name: "保存", exact: true }).click();
+    await expect(panel(b).getByRole("tab", { name: "Local title only.md", exact: true })).toHaveCount(1);
+    await open(b, "Fixture.md");
+    await expect(note(b)).toHaveValue("# On device A\n");
+    await expect(noteTabs(b)).toHaveCount(2);
+    await open(b, "Fixture.md");
+    await expect(noteTabs(b)).toHaveCount(2);
+    await noteTabs(b).first().click();
+    await expect(note(b)).toHaveValue("# Edited on device B\n");
     const interrupted = "**/workbench-copies/*";
     await b.route(interrupted, route => route.request().method() === "PUT" ? route.abort("internetdisconnected") : route.continue());
     await save(b).click();
@@ -99,6 +131,17 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     expect(await broker.request(actor, { target, requestId: "edit-fixture-board", operation: "whiteboard.patch", expectedRevision: tab.revision,
       payload: { ops: [{ op: "add", id: "device-b-rectangle", type: "rectangle", x: 160, y: 20, width: 100, height: 60 }] },
     })).toMatchObject({ status: "applied", saved: true });
+    const boardTabs = panel(b).getByRole("tab", { name: "Fixture board", exact: true });
+    await open(b, "Fixture board");
+    await expect(boardTabs).toHaveCount(2);
+    await open(b, "Fixture board");
+    await expect(boardTabs).toHaveCount(2);
+    const activeTab = async () => (await workbenchContentTargets(broker, actor)).find(value => value.deviceId === window.deviceId && value.windowId === window.windowId)?.activeTabId;
+    await expect.poll(activeTab).not.toBe(tab.id);
+    const cleanBoard = await broker.request(actor, { target: { ...target, tabId: (await activeTab())! }, requestId: "read-saved-fixture-board", operation: "whiteboard.read", payload: {} });
+    expect(cleanBoard).toMatchObject({ status: "success", result: { scene: { elements: [expect.objectContaining({ id: "fixture-picture" })] } } });
+    await boardTabs.first().click();
+    await expect.poll(activeTab).toBe(tab.id);
     const nextBoard = await put(b);
     expect(nextBoard.ok()).toBe(true);
     expect(nextBoard.request().postDataJSON().content).toMatchObject({
@@ -108,14 +151,14 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     await expect(panel(b).getByText("已保存到主机 · 版本 2", { exact: true })).toBeVisible();
 
     await a.goto(hub.url); await enter(a);
-    await panel(a).getByRole("tab", { name: "Fixture.md", exact: true }).click();
-    await expect(note(a)).toHaveValue("# On device A\n");
+    await noteTabs(a).first().click();
+    await expect(note(a)).toHaveValue("# Private newer draft\n");
     await note(a).fill("# Keep this concurrent local draft\n");
     expect((await put(a)).status()).toBe(409);
     await expect(note(a)).toHaveValue("# Keep this concurrent local draft\n");
     await open(a, "Fixture.md");
     await expect(note(a)).toHaveValue("# Edited on device B\n");
-    await expect(panel(a).getByRole("tab", { name: "Fixture.md", exact: true })).toHaveCount(2);
+    await expect(noteTabs(a)).toHaveCount(3);
     await open(a, "Fixture board");
     const reloadedBoard = await put(a);
     expect(reloadedBoard.ok()).toBe(true);
