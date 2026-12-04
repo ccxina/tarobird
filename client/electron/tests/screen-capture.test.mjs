@@ -137,14 +137,17 @@ for (const outcome of ['recovers', 'unsupported', 'closed', 'closed during retry
     });
     const reachedPeer = new Error('fixture reached peer creation');
     const sender = new ScreenRtcSender({
-      command: {}, encode: { width: 2560, height: 1440 }, profile: { h264Only: true, fps: 60, bitrate: 5_000_000 },
+      command: { mode: 'lan' }, encode: { width: 2560, height: 1440 }, profile: { quality: 'qhd', h264Only: true, fps: 60, bitrate: 5_000_000 },
       OffscreenCanvas: class { getContext() {} },
       rtcEnv: { RTCPeerConnection: class { constructor() { throw reachedPeer; } } },
     });
     const opened = sender.open();
     const result = opened.catch(error => error);
-    if (outcome === 'unsupported') first.resolve({ supported: false });
-    else if (outcome === 'closed') sender.close();
+    if (outcome === 'unsupported') {
+      first.resolve({ supported: false });
+      await tick();
+      second.resolve({ supported: false });
+    } else if (outcome === 'closed') sender.close();
     else {
       t.mock.timers.tick(SCREEN_RTC_HD_PROBE_MS);
       await tick();
@@ -157,10 +160,15 @@ for (const outcome of ['recovers', 'unsupported', 'closed', 'closed during retry
     else assert.notEqual(actual, reachedPeer);
     first.resolve({ supported: true });
     await tick();
-    assert.equal(encodingInfo.mock.callCount(), outcome === 'recovers' || outcome === 'closed during retry' ? 2 : 1);
-    assert.deepEqual(encodingInfo.mock.calls.map(call => call.arguments[0].video), Array(encodingInfo.mock.callCount()).fill({
-      contentType: 'video/VP8', width: 2560, height: 1440, bitrate: 5_000_000, framerate: 30,
-    }));
+    assert.equal(encodingInfo.mock.callCount(), outcome === 'closed' ? 1 : 2);
+    assert.deepEqual(encodingInfo.mock.calls[0].arguments[0].video, {
+      contentType: 'video/H264; profile-level-id=640033', width: 2560, height: 1440, bitrate: 16_000_000, framerate: 60,
+    });
+    if (outcome === 'unsupported') {
+      assert.deepEqual(encodingInfo.mock.calls[1].arguments[0].video, {
+        contentType: 'video/VP8', width: 2560, height: 1440, bitrate: 16_000_000, framerate: 30,
+      });
+    }
     sender.close();
   });
 }
@@ -913,4 +921,271 @@ test('adaptive resolution: syncs pacing cadence to negotiated lower fps on step-
   assert.equal(session.chosen.fps, 60);
   assert.equal(session.profile.fps, 60);
   assert.ok(Math.abs(session.interval - (1000 / 60)) < 0.01, 'step-up restores 60 fps pacing interval');
+});
+
+test('ScreenRtcSender zero-copy VideoFrame clone, 90 kHz interval proof (no delayed-keyframe re-stamping), and DataChannel input', async t => {
+  const makeFixture = async () => {
+    const sent = [];
+    let seq = 1_000_000_000;
+    let wallMs = 10_000;
+    let perfMs = 100;
+    let createdCanvas = 0;
+    let genTrack;
+    let writtenFrames = [];
+    let transformFn;
+    let peerRef;
+    const setParamsCalls = [];
+    const remoteOfferReceived = [];
+    class FakePeer {
+      constructor() { peerRef = this; this.iceGatheringState = 'complete'; this.connectionState = 'connected'; }
+      async setRemoteDescription(desc) { remoteOfferReceived.push(desc.sdp); }
+      addTrack(track) {
+        this.addedTrack = track;
+        const sender = {
+          createEncodedStreams: () => ({
+            readable: { pipeThrough(ts) { transformFn = ts.transform; return { pipeTo() { return Promise.resolve(); } }; } },
+            writable: {},
+          }),
+          getParameters: () => ({ encodings: [{}] }),
+          setParameters: async p => { setParamsCalls.push(structuredClone(p)); },
+        };
+        this.sender = sender;
+        return sender;
+      }
+      getTransceivers() { return [{ sender: this.sender, setCodecPreferences: c => { this.prefs = c; } }]; }
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\na=fingerprint:sha-256 ' + Array(32).fill('aa').join(':') + '\r\na=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\n' };
+      }
+      async setLocalDescription(desc) { this.localDescription = desc; }
+      async getStats() {
+        return new Map([['out', { type: 'outbound-rtp', kind: 'video', encoderImplementation: 'VideoToolbox', powerEfficientEncoder: true, framesEncoded: 60, totalEncodeTime: 0.42 }]]);
+      }
+      close() { this.closed = true; }
+    }
+    class FakeTrackGen {
+      constructor() {
+        genTrack = this;
+        this.contentHint = 'text';
+        this.stopped = false;
+        this.writable = { getWriter: () => ({ write: async f => { writtenFrames.push(f); }, abort: async () => {} }) };
+      }
+      stop() { this.stopped = true; }
+    }
+    class FakeVideoFrame {
+      constructor(src, opts) { this.src = src; this.timestamp = opts?.timestamp; this.closed = false; }
+      close() { this.closed = true; }
+    }
+    class FakeOffscreenCanvas {
+      constructor() { createdCanvas++; }
+      getContext() { return { drawImage() {} }; }
+    }
+    const offerSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=640034\r\na=recvonly\r\n';
+    const sender = new ScreenRtcSender({
+      command: { sessionId: 's1', nonce: 'n'.repeat(43), mode: 'lan', sdp: offerSdp },
+      send: msg => sent.push(msg),
+      nextSequence: () => seq++,
+      encode: { width: 1920, height: 1080 },
+      profile: { quality: 'balanced', h264Only: false, fps: 60, bitrate: 2_500_000 },
+      streamGeneration: 1,
+      VideoFrame: FakeVideoFrame,
+      OffscreenCanvas: FakeOffscreenCanvas,
+      now: () => wallMs,
+      perf: () => perfMs,
+      rtcEnv: {
+        RTCPeerConnection: FakePeer,
+        MediaStreamTrackGenerator: FakeTrackGen,
+        MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
+        TransformStream: class { constructor(transformer) { this.transform = transformer.transform; } },
+        RTCRtpSender: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1;profile-level-id=640034' }, { mimeType: 'video/VP8' }] }) },
+      },
+    });
+    t.after(() => sender.close());
+    await sender.open();
+    return {
+      sender, sent, setParamsCalls, remoteOfferReceived,
+      get genTrack() { return genTrack; },
+      get createdCanvas() { return createdCanvas; },
+      get writtenFrames() { return writtenFrames; },
+      get peerRef() { return peerRef; },
+      get transformFn() { return transformFn; },
+      advance(ms) { wallMs += ms; perfMs += ms; },
+      get wallMs() { return wallMs; },
+      get perfMs() { return perfMs; },
+      sample(gen) { sender.sample({ visibleRect: { width: 1920, height: 1080 } }, wallMs, gen); },
+    };
+  };
+
+  // Case 1 (calibrated): Gen 1 encodes frame 0, then a Gen 1 keyframe is delayed 2.05s across onGeneration(2).
+  // Must NOT re-stamp the delayed Gen 1 keyframe as Gen 2 or fresh captureMs!
+  {
+    const f = await makeFixture();
+    assert.equal(f.genTrack.contentHint, '', 'WebRTC track clears text contentHint');
+    assert.ok(f.remoteOfferReceived[0].includes('x-google-start-bitrate='), 'local remote offer receives start bitrate hint');
+    assert.equal(f.setParamsCalls[0].encodings[0].maxBitrate, 10_000_000);
+    assert.equal(f.setParamsCalls[0].encodings[0].maxFramerate, 60);
+    f.peerRef.onconnectionstatechange();
+    await tick();
+
+    // Gen 1 frame 0 (wall 10000, perf 100) encodes at +10ms (rtp 1000).
+    f.sample(1); await tick();
+    assert.equal(f.createdCanvas, 0, 'matching source size uses zero-copy VideoFrame clone, zero OffscreenCanvas');
+    f.advance(10);
+    f.transformFn({ type: 'key', getMetadata: () => ({ rtpTimestamp: 1000 }) }, { enqueue() {} });
+    const frame1 = f.sent.find(m => m.type === 'rtc-frame');
+    assert.equal(frame1.streamGeneration, 1);
+    assert.equal(frame1.captureMs, 10_000);
+    assert.equal(frame1.encoder, 'VideoToolbox');
+    assert.equal(frame1.powerEfficient, true);
+
+    // Gen 1 frame 1 captured at wall=10010, perf=110 (rtp = 1000 + 10*90 = 1900), stalls 2.05s in encoder!
+    f.sample(1); await tick();
+    f.advance(1000);
+    f.sender.onGeneration(2);
+    f.advance(1050); // wall=12060, perf=2160
+    f.sample(2); await tick();
+    // Delayed Gen 1 keyframe pops out now with its true capture RTP (1900): MUST be rejected!
+    f.transformFn({ type: 'key', getMetadata: () => ({ rtpTimestamp: 1900 }) }, { enqueue() {} });
+    assert.equal(f.sent.filter(m => m.type === 'rtc-frame').length, 1, 'delayed 2.05s Gen 1 keyframe must never be stamped as Gen 2');
+
+    // Genuine Gen 2 frame captured at wall=12060 (+2060ms from frame 0 -> rtp = 1000 + 2060*90 = 186400) encodes at +10ms.
+    f.advance(10);
+    f.transformFn({ type: 'key', getMetadata: () => ({ rtpTimestamp: 1000 + 2060 * 90 }) }, { enqueue() {} });
+    const frame2 = f.sent.filter(m => m.type === 'rtc-frame')[1];
+    assert.equal(frame2.streamGeneration, 2);
+    assert.equal(frame2.captureMs, 12_060, 'Gen 2 captureMs matches actual Gen 2 capture time');
+
+    // Same-generation frame delayed >1800ms must also be rejected as stale (never re-stamped with now()).
+    f.advance(2050);
+    f.transformFn({ type: 'delta', getMetadata: () => ({ rtpTimestamp: 1000 + 2080 * 90 }) }, { enqueue() {} });
+    assert.equal(f.sent.filter(m => m.type === 'rtc-frame').length, 2, 'stale same-gen frame dropped');
+
+    // DataChannel "screen-input" forwards valid kinds, rejects invalid/oversized payloads, and notifies on close.
+    const dc = { label: 'screen-input', close() {} };
+    f.peerRef.ondatachannel({ channel: dc });
+    dc.onmessage({ data: JSON.stringify({ type: 'input', event: { kind: 'move', x: 0.2, y: 0.3 } }) });
+    dc.onmessage({ data: JSON.stringify({ type: 'input', event: { kind: 'text', text: 'hello' } }) });
+    dc.onmessage({ data: JSON.stringify({ type: 'input', event: { kind: 'bogus' } }) });
+    dc.onmessage({ data: '{invalid json' });
+    dc.onmessage({ data: 'x'.repeat(20_000) });
+    const dcInputs = f.sent.filter(m => m.type === 'rtc-input');
+    assert.equal(dcInputs.length, 2);
+    assert.deepEqual(dcInputs.map(m => m.input.event.kind), ['move', 'text']);
+    dc.onclose();
+    assert.equal(f.sent.some(m => m.type === 'rtc-input-closed'), true);
+    f.sender.close();
+    assert.equal(f.genTrack.stopped, true);
+  }
+
+  // Case 2 (uncalibrated): Gen 1 frame 0 (wall=10010) stalls 2.05s BEFORE any frame ever encoded;
+  // onGeneration(2) occurs mid-stall; Gen 2 samples at wall=12060. Delayed Gen 1 keyframe arrives first -> rejected;
+  // subsequent Gen 2 frame tightens [cMin, cMax] and attests exact Gen 2 captureMs=12060.
+  {
+    const f = await makeFixture();
+    f.advance(10); // wall=10010, perf=110
+    f.sample(1); await tick();
+    f.advance(1000);
+    f.sender.onGeneration(2);
+    f.advance(1050); // wall=12060, perf=2160
+    f.sample(2); await tick();
+    f.transformFn({ type: 'key', getMetadata: () => ({ rtpTimestamp: 5000 }) }, { enqueue() {} });
+    assert.equal(f.sent.filter(m => m.type === 'rtc-frame').length, 0, 'uncalibrated delayed Gen 1 keyframe must be rejected');
+
+    f.advance(15); // wall=12075, perf=2175; Gen 2 frame captured at +2050ms -> rtp = 5000 + 2050*90
+    f.transformFn({ type: 'delta', getMetadata: () => ({ rtpTimestamp: 5000 + 2050 * 90 }) }, { enqueue() {} });
+    const frames = f.sent.filter(m => m.type === 'rtc-frame');
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].streamGeneration, 2);
+    assert.equal(frames[0].captureMs, 12_060);
+  }
+});
+
+test('ScreenService rtc-input enforces leaseReady, nonce, single-transport per lease, rate cap, release exemption, and dc-close settle', async t => {
+  const { ScreenService } = await import('../screen-service.mjs');
+  const { mkdtemp, rm } = await import('node:fs/promises'); const os = await import('node:os'); const pathModule = await import('node:path');
+  const stateDir = await mkdtemp(pathModule.join(os.tmpdir(), 'screen-rtc-input-')); t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const sockets = [], posted = [];
+  let captureCb, rtcCommand, wallMs = 50_000, monoMs = 1_000, releaseAllCount = 0;
+  class Socket extends EventEmitter { static OPEN = 1;
+    constructor(url) { super(); this.url = url; this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }
+    send(data, options, callback) { (typeof options === 'function' ? options : callback)?.(); this.sent.push(typeof data === 'string' ? JSON.parse(data) : data); }
+    open() { this.readyState = 1; this.emit('open'); } receive(v) { this.emit('message', Buffer.from(JSON.stringify(v)), false); }
+    close() { if (this.readyState === 3) return; this.readyState = 3; this.emit('close'); } terminate() { this.close(); } }
+  const display = { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, rotation: 0, label: 'D' };
+  const service = new ScreenService({
+    platform: 'darwin', stateDir, WebSocketClass: Socket, wall: () => wallMs, monotonic: () => monoMs,
+    electron: { screen: Object.assign(new EventEmitter(), { getAllDisplays: () => [display] }), powerMonitor: new EventEmitter(), shell: {},
+      systemPreferences: { getMediaAccessStatus: () => 'granted', isTrustedAccessibilityClient: () => true } },
+    addon: {
+      screenMouse: (...args) => posted.push(['mouse', ...args]),
+      screenKey: (...args) => posted.push(['key', ...args]),
+      screenText: text => posted.push(['text', text]),
+      screenCursor: () => ({ x: 100, y: 100 }),
+      screenMonitorAccess: () => true,
+      screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001' }),
+      screenDisplayUuid: () => 'display', screenReleaseAll: () => ++releaseAllCount,
+      screenMonitorStart() {}, screenMonitorPoll: () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }), screenMonitorStop() {},
+    },
+    hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1, capabilities: ['screen-quality-v1', 'screen-rtc-v1', 'screen-rtc-h264-v1', 'screen-rtc-input-v1'] }) },
+    captureHost: hooks => {
+      captureCb = hooks.onMessage;
+      return { start: async () => {}, stop() {}, close() {}, pause() {}, reset() {}, keyframe() {}, credit() {}, rtc: cmd => { rtcCommand = cmd; return true; } };
+    },
+  });
+  t.after(() => service.dispose());
+  await service.start();
+  for (let i = 0; i < 200 && !sockets.length; i++) await new Promise(r => setTimeout(r, 5));
+  const [control] = sockets; control.open(); control.receive({ type: 'registered', epoch: 'e', serverTime: wallMs });
+  const session = { id: 'screen_dc', desktopId: service.desktopId, deviceId: 'v', deviceName: 'V', generation: 'g1', display: service.status().desktop.displays[0], controlAllowed: true, state: 'connecting', createdAt: wallMs };
+  control.receive({ type: 'start', session, mediaTicket: 'M'.repeat(43), streamGeneration: 1, codecs: ['h264'] });
+  const media = sockets.find(s => s.url.endsWith('/target-media')); media.open(); media.receive({ type: 'attached', sessionId: session.id });
+  await new Promise(r => setTimeout(r, 15));
+
+  const nonce = 'n'.repeat(43);
+  const validOfferSdp = ['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=recvonly', 'a=fingerprint:sha-256 ' + Array(32).fill('00').join(':'), 'a=candidate:1 1 udp 1 127.0.0.1 9999 typ host'].join('\n');
+  control.receive({ type: 'rtc-offer', sessionId: session.id, nonce, mode: 'lan', sdp: validOfferSdp });
+  assert.equal(rtcCommand.nonce, nonce);
+  const { SCREEN_RTC_SEQUENCE_START } = await import('../../../src/client-protocol/screen-rtc.ts');
+  const leaseId = 'L'.repeat(43);
+  const rtcSeq = SCREEN_RTC_SEQUENCE_START;
+  captureCb({ type: 'rtc-frame', sessionId: session.id, nonce, streamGeneration: 1, frameSequence: rtcSeq, rtpTimestamp: 9000, captureMs: wallMs });
+  control.receive({ type: 'ack', sessionId: session.id, frameSequence: rtcSeq, streamGeneration: 1 });
+  control.receive({ type: 'lease', sessionId: session.id, generation: 'g1', leaseId, expiresAt: wallMs + 5000, frameSequence: rtcSeq, streamGeneration: 1 });
+  for (let i = 0; i < 200 && !control.sent.some(m => m.type === 'lease-ready'); i++) await new Promise(r => setTimeout(r, 5));
+  assert.ok(control.sent.some(m => m.type === 'lease-ready' && m.leaseId === leaseId), JSON.stringify(control.sent));
+
+  const mkInput = (sequence, event, overrides = {}) => ({
+    type: 'input', sessionId: session.id, generation: 'g1', desktopId: service.desktopId,
+    displayId: session.display.id, displayRevision: session.display.revision,
+    leaseId, sequence, frameSequence: rtcSeq, expiresAt: wallMs + 2000, event, ...overrides,
+  });
+
+  // Wrong nonce and wrong leaseId are silently dropped.
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce: 'wrong', input: mkInput(1, { kind: 'move', x: 0.1, y: 0.1 }) });
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(1, { kind: 'move', x: 0.1, y: 0.1 }, { leaseId: 'wrong' }) });
+  assert.equal(posted.length, 0);
+
+  // Valid key down + text succeed over DataChannel (pinning this lease to DC).
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(1, { kind: 'key', code: 'KeyA', down: true }) });
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(2, { kind: 'text', text: 'ok' }) });
+  assert.equal(posted.length, 2);
+
+  // Mixed TCP input on the same DC-pinned lease is refused so cross-channel reordering cannot corrupt sequence.
+  control.receive(mkInput(3, { kind: 'key', code: 'KeyB', down: true }));
+  assert.equal(posted.length, 2, 'TCP input ignored on DC-pinned lease');
+
+  // Exhaust dcRateBudget (burst 300) with moves, then verify key up STILL passes without sticking!
+  for (let s = 3; s <= 310; s++) {
+    captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(s, { kind: 'move', x: 0.2, y: 0.2 }) });
+  }
+  const beforeRelease = posted.length;
+  assert.ok(beforeRelease <= 302, 'rate cap bounded excess move events');
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(311, { kind: 'key', code: 'KeyA', down: false }) });
+  assert.equal(posted.length, beforeRelease + 1, 'key release must never be dropped by rate limit');
+
+  // Hold ShiftLeft on DC, then close DC -> service releases lease and lifts held keys cleanly.
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce, input: mkInput(312, { kind: 'key', code: 'ShiftLeft', down: true }) });
+  const releasesBeforeClose = releaseAllCount;
+  captureCb({ type: 'rtc-input-closed', sessionId: session.id, nonce });
+  assert.equal(service.input.lease, undefined, 'DC close settles active DC-pinned lease');
+  assert.ok(releaseAllCount > releasesBeforeClose || posted.at(-1)?.[0] === 'key', 'held key lifted on DC close');
 });

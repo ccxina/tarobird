@@ -2717,6 +2717,8 @@ export class HubServer {
       // `includeUdpStatus=1`: this client can read `udpStatus` and `policy.udpBoost`. Older ones parse the reply strictly.
       const screenViewer = {
         rtcHd: url.searchParams.get("screenRtcHd") === "1",
+        rtcH264: url.searchParams.get("screenRtcH264") === "1",
+        rtcInput: url.searchParams.get("screenRtcInput") === "1",
         windows: url.searchParams.get("includeWindows") === "1",
         udpStatus: url.searchParams.get("includeUdpStatus") === "1",
         udpRelaySelection: url.searchParams.get("includeScreenUdpRoute") === "1",

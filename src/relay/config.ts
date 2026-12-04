@@ -13,6 +13,8 @@ export const relayScreenUdpSchema = z.object({
   address: z.ipv4().refine(value => value !== "0.0.0.0"),
   /** Limit the pilot to selected mTLS hosts; absent means all configured hosts. */
   hosts: z.array(fingerprint256).min(1).max(RELAY_MAX_HOSTS).optional(),
+  /** Per-Host UDP relay bandwidth ceiling in Mbps (default 10 Mbps, range 1–200). */
+  maxHostBitrateMbps: z.number().min(1).max(200).optional(),
 }).strict();
 /** `publicPort` and `clientFingerprint256` are the first computer, as they
  * always were. `additionalHosts` adds more computers to the same process: all

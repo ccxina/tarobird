@@ -125,6 +125,7 @@ export type ScreenStatus = z.infer<typeof screenStatusSchema>;
  * target accepted it; it is that session's fixed quality. */
 export const screenJoinSchema = z.object({ session: screenSessionSchema, controlTicket: token, mediaTicket: token, expiresAt: integer, serverTime: integer, quality: screenQualitySchema.optional(), rtc: z.literal(true).optional(),
   rtcRelayFirst: z.literal(true).optional(),
+  rtcInput: z.literal(true).optional(),
 }).strict();
 export type ScreenJoin = z.infer<typeof screenJoinSchema>;
 

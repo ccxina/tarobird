@@ -568,7 +568,7 @@ test('service: the start quality selects the real capture profile; omitted = leg
     const start = f.starts.at(-1), profile = screenQualityProfile(quality);
     assert.equal(start.sessionId, opened.session.id);
     assert.deepEqual(start.encode, encodeSize({ width: 1440, height: 900, scale: 2 }, profile), String(quality));
-    assert.deepEqual([start.fps, start.profile], [profile.fps, { qpBase: profile.qpBase, qpMax: profile.qpMax, bitrate: profile.bitrate, h264Only: profile.h264Only }]);
+    assert.deepEqual([start.fps, start.profile], [profile.fps, { quality: quality ?? 'balanced', qpBase: profile.qpBase, qpMax: profile.qpMax, bitrate: profile.bitrate, h264Only: profile.h264Only }]);
     f.service.stop(opened.session.id);
     assert.ok(f.stops.includes(opened.session.id), 'switching quality leaves no capture behind');
   }

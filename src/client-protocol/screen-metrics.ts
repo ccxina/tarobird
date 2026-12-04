@@ -77,6 +77,14 @@ export interface ScreenPerformanceSnapshot {
   width: number;
   height: number;
   codec: "h264" | "vp8" | "";
+  /** Target-reported WebRTC encoderImplementation (e.g. VideoToolbox, OpenH264, libvpx), when available. */
+  encoderImplementation?: string;
+  powerEfficientEncoder?: boolean;
+  /** Viewer-reported WebRTC decoderImplementation (omitted when browser privacy-gates the field). */
+  decoderImplementation?: string;
+  powerEfficientDecoder?: boolean;
+  /** Active input delivery path ("udp_datachannel" when DataChannel is open, else "tcp"). */
+  inputTransport?: "tcp" | "udp_datachannel";
   droppedFrames: number;
   skippedFrames: number;
   route: ScreenRouteKind;
@@ -119,11 +127,34 @@ export class ScreenMetricsTracker {
   private route: ScreenRouteKind = "tcp_default";
   private udpRequested = false;
   private udpConnected = false;
+  private encoderImplementation?: string;
+  private powerEfficientEncoder?: boolean;
+  private decoderImplementation?: string;
+  private powerEfficientDecoder?: boolean;
+  private inputTransport: "tcp" | "udp_datachannel" = "tcp";
 
   setRoute(route: ScreenRouteKind, options: { udpRequested?: boolean; udpConnected?: boolean } = {}): void {
     this.route = route;
     if (options.udpRequested !== undefined) this.udpRequested = options.udpRequested;
-    if (options.udpConnected !== undefined) this.udpConnected = options.udpConnected;
+    if (options.udpConnected !== undefined) {
+      this.udpConnected = options.udpConnected;
+      if (!options.udpConnected) {
+        this.encoderImplementation = undefined;
+        this.powerEfficientEncoder = undefined;
+        this.decoderImplementation = undefined;
+        this.powerEfficientDecoder = undefined;
+        this.inputTransport = "tcp";
+      }
+    }
+  }
+
+  setInputTransport(transport: "tcp" | "udp_datachannel"): void {
+    this.inputTransport = transport;
+  }
+
+  setEncoderImplementation(impl?: string, powerEfficient?: boolean): void {
+    if (impl) this.encoderImplementation = impl;
+    if (powerEfficient !== undefined) this.powerEfficientEncoder = powerEfficient;
   }
 
   setResolution(width: number, height: number, codec?: "h264" | "vp8"): void {
@@ -170,10 +201,21 @@ export class ScreenMetricsTracker {
 
   /** Stats from the selected WebRTC inbound video, using byte deltas so TCP
    * frames never contribute to the active UDP window. */
-  recordRtcStats(input: { nowMs: number; bytes: number; dropped: number; width: number; height: number; codec: "h264" | "vp8" | "" }): void {
+  recordRtcStats(input: {
+    nowMs: number;
+    bytes: number;
+    dropped: number;
+    width: number;
+    height: number;
+    codec: "h264" | "vp8" | "";
+    decoderImplementation?: string;
+    powerEfficientDecoder?: boolean;
+  }): void {
     this.width = input.width;
     this.height = input.height;
     this.codec = input.codec;
+    if (input.decoderImplementation) this.decoderImplementation = input.decoderImplementation;
+    if (input.powerEfficientDecoder !== undefined) this.powerEfficientDecoder = input.powerEfficientDecoder;
     this.droppedFrames += input.dropped;
     this.receivedSamples.push({ at: input.nowMs, bytes: input.bytes });
     this.prune(input.nowMs);
@@ -235,6 +277,11 @@ export class ScreenMetricsTracker {
       width: this.width,
       height: this.height,
       codec: this.codec,
+      ...(this.encoderImplementation ? { encoderImplementation: this.encoderImplementation } : {}),
+      ...(this.powerEfficientEncoder !== undefined ? { powerEfficientEncoder: this.powerEfficientEncoder } : {}),
+      ...(this.decoderImplementation ? { decoderImplementation: this.decoderImplementation } : {}),
+      ...(this.powerEfficientDecoder !== undefined ? { powerEfficientDecoder: this.powerEfficientDecoder } : {}),
+      ...(this.udpConnected ? { inputTransport: this.inputTransport } : {}),
       droppedFrames: this.droppedFrames,
       skippedFrames: this.skippedFrames,
       route: this.route,

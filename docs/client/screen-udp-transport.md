@@ -24,34 +24,56 @@ The viewer switches after painting a video frame matched to the target's RTP
 timestamp, with UDP confirmed by the selected ICE pair. A receipt for that
 frame goes through the existing control connection. The target confirms its
 original capture time and geometry before a control lease can use the frame.
-The interactive picture stays in the same canvas during a transport change.
+On viewers with a hardware-composited `<video>` overlay, WebRTC renders directly
+without per-frame 2D `<canvas>` copies and captures a single snapshot onto the
+`<canvas>` right before retiring UDP so fallback produces zero black frames.
 If UDP stalls after a frame stamp was forwarded, the Hub requests a fresh TCP
 keyframe even if the UDP frame was never confirmed. Control then requires a
 fresh confirmed frame of the new generation. The HUD classifies the selected
-ICE pair when the browser exposes sufficient evidence. The Hub can confirm UDP
-playback without observing the exact path. Older peers and unavailable WebRTC
-runtimes use TCP.
+ICE pair when the browser exposes sufficient evidence and shows the target's
+reported WebRTC `encoderImplementation` and active input channel (`UDP DataChannel`
+or `TCP`) when negotiated. The Hub can confirm UDP playback without observing the
+exact path. Older peers and unavailable WebRTC runtimes use TCP.
 
-720p and 1080p can use the original VP8/WebRTC capability. 2K and Up to 3K
-keep H.264/WebCodecs as their TCP codec and independently negotiate VP8 over
-WebRTC. The Hub, capture App and viewer must all support HD UDP, and the
-opt-in applies to both paths. Old peers and runtimes without the required
-VP8 encoding or decoding capability keep the H.264 TCP stream. The initial
-visible picture is always TCP. Only an opted-in HD session probes the viewer's
-VP8 decoder, after that first picture and at its exact dimensions and orientation.
-The capture App checks its VP8 encoder for each HD UDP offer. Each decoder or
-encoder check waits up to one second per query, with at most two queries. Only
-a timeout triggers a retry. An explicit unsupported result ends the check
-immediately. TCP carries the picture throughout both queries. Retiring the
-viewer or capture attempt cancels the wait and discards late results.
-The viewer switches to HD UDP only when a verified frame matches that session's
-TCP dimensions. The capture App requests a 30 fps ceiling for HD UDP (or the
-lower accepted capture rate) and prioritizes retaining resolution under load.
-If Chromium scales the picture below the agreed dimensions, the viewer uses
-the TCP stream at the same quality. A smaller source may have smaller dimensions at either
-quality, since capture uses the display's available physical pixels.
-VP8 preserves the input capture timestamp needed for the encoded RTP frame
-proof. The current Electron H.264 RTP path does not provide that same proof.
+With [Issue #360](https://github.com/cloveric/tarobird/issues/360) (`screen.rtc-h264-v1`
+and `screen.rtc-input-v1`), all qualities (720p, 1080p, 2K, and Up to 3K) prefer
+hardware-backed H.264 (`packetization-mode=1`, High/Main/Baseline profiles ahead
+of software `42e0` / OpenH264) over WebRTC with automatic VP8 fallback. The
+capture App feeds zero-copy GPU `VideoFrame` handle clones into a
+`MediaStreamTrackGenerator` (clearing `contentHint` so interactive motion stays
+smooth, without per-frame `OffscreenCanvas` copies unless explicit downscaling
+is required), applies route-aware bitrate budgets and local start-bitrate hints
+without altering the signed wire SDP, and attests encoded frame timestamps via
+exact `meta.timestamp` (VP8) or a sound 90 kHz RTP clock interval proof
+`[cMin, cMax]` (hardware H.264) so delayed pre-reset or stale frames can never
+pass freshness or generation checks. The viewer sets `playoutDelayHint = 0` and
+`jitterBufferTarget = 0` when supported, and optionally opens a
+DTLS-authenticated `"screen-input"` ordered DataChannel (strictly gated by
+`screenRtcInput=1`, pinned to one single input transport per control lease so
+key/button releases never reorder across UDP and TCP, settling held keys via
+explicit release if the channel closes mid-lease, and verified by the target
+against the Hub-issued control lease, local takeover priority, and fresh
+confirmed frames).
+
+The Hub, capture App and viewer must all support HD UDP for 2K and Up to 3K, and
+the opt-in applies to both paths. Old peers and runtimes without the required
+encoding or decoding capability keep the H.264 TCP stream. The initial visible
+picture is always TCP. Only an opted-in HD session probes the viewer's decoder
+(H.264 first, falling back to VP8 only on explicit unsupported) after that first
+picture and at its exact dimensions and orientation. The capture App checks its
+encoder for each HD UDP offer. Each decoder or encoder check waits up to one
+second per query, with at most two queries on timeout. TCP carries the picture
+throughout. Retiring the viewer or capture attempt cancels the wait and discards
+late results. The viewer admits HD UDP only when a verified frame matches that
+session's TCP dimensions. The capture App requests up to 60 fps for HD H.264 (30
+fps for VP8 fallback) with `balanced` degradation; once playing on UDP, the
+viewer tolerates transient aspect-preserving downscaling within profile bounds
+instead of permanently retiring the session to TCP. A smaller source may have
+smaller dimensions at either quality, since capture uses the display's available
+physical pixels.
+
+See [Remote Screen UDP Latency Diagnosis, Fixes, and Benchmark](remote-screen-udp-latency-benchmark.md)
+for the same-config before/after measurements and verification boundaries.
 
 ## Relay and operations
 
@@ -144,10 +166,13 @@ Use `--udp-disabled` to verify TCP with the default-off Host policy,
 reachable, and `--deny-all-udp` to exercise all four rejected UDP routes while TCP continues.
 Add `--retry-hd-probes` to either HD Chromium command to stall the first
 decoder and encoder queries. The smoke run checks for TCP first, then a
-full-size moving VP8 picture on UDP after the retries and full-size H.264
-on the same session after relay interruption. Use `--stall-hd-decoder` to
-exhaust both decoder queries and keep the same TCP session with no UDP
-prepare requests. With `--udp-disabled` the decoder must never be queried.
+full-size moving H.264 (or VP8 fallback) picture on UDP after the retries and
+full-size H.264 on the same session after relay interruption. Pass
+`--direct-video` to verify visible `<video>` overlay playback and the single
+pre-retire canvas snapshot with zero black frames on UDP→TCP fallback. Use
+`--stall-hd-decoder` to exhaust both decoder queries and keep the same TCP
+session with no UDP prepare requests. With `--udp-disabled` the decoder must
+never be queried.
 Add `--sustain-seconds 20` to either HD media run or the default-off control
 run to sample full-size, progressing pictures and isolated Electron CPU.
 CPU readings cover the synthetic capture renderer and target process group.

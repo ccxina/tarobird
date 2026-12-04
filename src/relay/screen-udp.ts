@@ -6,11 +6,18 @@ import { decodeStun, decodeStunAddress, encodeStun, encodeStunAddress, STUN, stu
 const REALM = Buffer.from("tarobird-screen");
 const GRANT_MS = 90_000;
 const ALLOCATION_MS = 90_000;
-const BYTES_PER_MS = 1250;
-const BURST_BYTES = BYTES_PER_MS * 500;
+const DEFAULT_BYTES_PER_MS = 1250;
+const MIN_BYTES_PER_MS = 125;
+const MAX_BYTES_PER_MS = 25_000;
+const HEADER_POOL_SIZE = 256;
 const MAX_HOST_PAIRS = 4;
 const MAX_PAIRS = 128;
 const MAX_PACKET = 1600;
+
+export type ScreenUdpRelayOptions = {
+  /** Per-Host UDP forwarding ceiling in bytes/ms (default 1250 = 10 Mbps; range 125–25000). */
+  maxHostBytesPerMs?: number;
+};
 
 export type ScreenRelayPeer = { username: string; credential: string };
 export type ScreenRelayGrant = { id: string; sender: ScreenRelayPeer; viewer: ScreenRelayPeer };
@@ -35,30 +42,43 @@ export class ScreenUdpRelay {
   private readonly quotas = new Map<string, HostQuota>();
   private readonly nonceKey = randomBytes(32);
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly bytesPerMs: number;
+  private readonly burstBytes: number;
+  private readonly headerPool: Buffer[] = [];
   private responseBudget = 400;
   private responseAt = Date.now();
 
-  private constructor(private readonly socket: Socket, private readonly address: string) {
+  private constructor(private readonly socket: Socket, private readonly address: string, options?: ScreenUdpRelayOptions) {
+    const rawRate = options?.maxHostBytesPerMs;
+    this.bytesPerMs = rawRate !== undefined && Number.isFinite(rawRate)
+      ? Math.min(MAX_BYTES_PER_MS, Math.max(MIN_BYTES_PER_MS, Math.round(rawRate)))
+      : DEFAULT_BYTES_PER_MS;
+    this.burstBytes = this.bytesPerMs * 500;
+    // Pre-allocate a single slab of 4-byte TURN ChannelData headers so the hot
+    // forwarding path sends scatter-gather [header, payload] with zero Buffer.concat().
+    const slab = Buffer.allocUnsafe(HEADER_POOL_SIZE * 4);
+    for (let i = 0; i < HEADER_POOL_SIZE; i++) this.headerPool.push(slab.subarray(i * 4, i * 4 + 4));
     socket.on("message", (packet, remote) => this.receive(packet, remote));
     this.timer = setInterval(() => this.sweep(), 1000);
     this.timer.unref();
   }
 
-  static async listen(bind: string, port: number, advertised: string, warning?: () => void): Promise<ScreenUdpRelay> {
+  static async listen(bind: string, port: number, advertised: string, warning?: () => void, options?: ScreenUdpRelayOptions): Promise<ScreenUdpRelay> {
     if (!isIPv4(advertised) || advertised === "0.0.0.0") throw new Error("screen_udp_advertised_ipv4_required");
     const socket = createSocket("udp4");
     await new Promise<void>((resolve, reject) => {
       socket.once("error", reject);
       socket.bind(port, bind, () => { socket.off("error", reject); socket.on("error", () => warning?.()); resolve(); });
     }).catch(error => { socket.close(); throw error; });
-    return new ScreenUdpRelay(socket, advertised);
+    return new ScreenUdpRelay(socket, advertised, options);
   }
 
   get port(): number { return this.socket.address().port; }
+  get maxHostBytesPerMs(): number { return this.bytesPerMs; }
 
   authorize(host: string, grant: ScreenRelayGrant): ScreenRelayGrant {
     this.sweep();
-    const quota = this.quotas.get(host) ?? { bytesForwarded: 0, droppedPackets: 0, budget: BURST_BYTES, at: Date.now(), pairs: 0 };
+    const quota = this.quotas.get(host) ?? { bytesForwarded: 0, droppedPackets: 0, budget: this.burstBytes, at: Date.now(), pairs: 0 };
     if (this.pairs.size >= MAX_PAIRS || quota.pairs >= MAX_HOST_PAIRS || this.pairs.has(grant.id)
       || grant.sender.username === grant.viewer.username || this.users.has(grant.sender.username) || this.users.has(grant.viewer.username)) throw new Error("screen_udp_grant_limit");
     const makeEnd = (user: ScreenRelayPeer): End => ({
@@ -127,7 +147,17 @@ export class ScreenUdpRelay {
   }
 
   private send(packet: Buffer, remote: RemoteInfo): void {
-    if (this.socket.getSendQueueSize() < BURST_BYTES) this.socket.send(packet, remote.port, remote.address, () => {});
+    if (this.socket.getSendQueueSize() < this.burstBytes) this.socket.send(packet, remote.port, remote.address, () => {});
+  }
+
+  private sendChannelData(channel: number, bytes: Buffer, remote: RemoteInfo): void {
+    if (this.socket.getSendQueueSize() >= this.burstBytes) return;
+    const header = this.headerPool.pop() ?? Buffer.allocUnsafe(4);
+    header.writeUInt16BE(channel, 0);
+    header.writeUInt16BE(bytes.length, 2);
+    this.socket.send([header, bytes], remote.port, remote.address, () => {
+      if (this.headerPool.length < HEADER_POOL_SIZE) this.headerPool.push(header);
+    });
   }
 
   private limitedReply(): boolean {
@@ -226,19 +256,16 @@ export class ScreenUdpRelay {
     const now = Date.now(), { pair, opposite: to } = from.allocation!;
     if (!to.remote || pair.until <= now || to.until <= now || from.until <= now || from.permissionUntil <= now || to.permissionUntil <= now) return;
     const quota = this.quotas.get(pair.host)!;
-    quota.budget = Math.min(BURST_BYTES, quota.budget + Math.max(0, now - quota.at) * BYTES_PER_MS);
+    quota.budget = Math.min(this.burstBytes, quota.budget + Math.max(0, now - quota.at) * this.bytesPerMs);
     quota.at = now;
     if (quota.budget < bytes.length) { quota.droppedPackets++; return; }
-    let wire: Buffer;
-    if (to.channel) {
-      const header = Buffer.alloc(4);
-      header.writeUInt16BE(to.channel); header.writeUInt16BE(bytes.length, 2);
-      wire = Buffer.concat([header, bytes]);
-    } else {
-      wire = encodeStun(STUN.dataIndication, randomBytes(12), [[STUN.peer, encodeStunAddress({ address: this.address, port: this.port })], [STUN.data, bytes]]);
-    }
     quota.budget -= bytes.length;
     quota.bytesForwarded += bytes.length;
-    this.send(wire, to.remote);
+    if (to.channel) {
+      this.sendChannelData(to.channel, bytes, to.remote);
+    } else {
+      const wire = encodeStun(STUN.dataIndication, randomBytes(12), [[STUN.peer, encodeStunAddress({ address: this.address, port: this.port })], [STUN.data, bytes]]);
+      this.send(wire, to.remote);
+    }
   }
 }

@@ -59,7 +59,7 @@ const bounded = (value, min, max, fallback) => Number.isFinite(value) ? Math.min
 /** Main's quality profile, clamped to what this renderer will ever encode. */
 function encoderProfile(fps, profile) {
   const qpBase = Math.round(bounded(profile?.qpBase, 10, 51, QP_BASE));
-  return { fps: bounded(fps, 1, FPS_MAX, FPS_LEGACY), qpBase, qpMax: Math.round(bounded(profile?.qpMax, qpBase, 51, Math.max(qpBase, QP_MAX))),
+  return { quality: typeof profile?.quality === 'string' ? profile.quality : undefined, fps: bounded(fps, 1, FPS_MAX, FPS_LEGACY), qpBase, qpMax: Math.round(bounded(profile?.qpMax, qpBase, 51, Math.max(qpBase, QP_MAX))),
     bitrate: Math.round(bounded(profile?.bitrate, 250_000, 4_000_000, BITRATE)), h264Only: profile?.h264Only === true,
     // Bytes per millisecond this session may send: main names it when the Host granted more than the default budget.
     pace: bounded(profile?.bytesPerMs, PACE_BYTES_PER_MS, PACE_BYTES_PER_MS_MAX, PACE_BYTES_PER_MS) };
@@ -107,7 +107,8 @@ export function createCaptureCore(env) {
         if (!session || session.paused || !rtcEnv) { send({ type: 'rtc-failed', sessionId: message.sessionId, nonce: message.nonce }); return; }
         session.rtc?.close();
         const rtc = new ScreenRtcSender({ command: message, send, nextSequence: () => session.nextRtcSequence++,
-          encode: session.baseEncode ?? session.encode, profile: { ...session.profile, fps: session.baseFps ?? session.profile.fps }, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
+          encode: session.baseEncode ?? session.encode, profile: { ...session.profile, fps: session.baseFps ?? session.profile.fps },
+          streamGeneration: session.streamGeneration, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
         session.rtc = rtc;
         // Gathering must not delay pause, reset or local takeover.
         void rtc.open().catch(() => rtc.fail());
@@ -283,6 +284,7 @@ export function createCaptureCore(env) {
     retire(session);
     const epoch = session.epoch;
     session.streamGeneration = streamGeneration; session.geometryRevision = geometryRevision; session.needKey = true; session.chainStarted = false;
+    session.rtc?.onGeneration?.(streamGeneration);
     if (session.rtcOnly) return;
     const chosen = session.chosen ?? await config(session);
     // A stop, pause or newer reset that ran while we awaited wins.

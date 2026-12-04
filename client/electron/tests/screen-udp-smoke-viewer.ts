@@ -7,13 +7,16 @@ import type { ScreenJoin } from '../../../src/client-protocol/remote-screen.js';
 const state = { value: undefined as ViewerState | undefined, tcpAcks: 0, udpAcks: 0, closed: 0, lastTcpAt: 0, lastUdpAt: 0, ready: false, rtcFrames: 0, closeCode: "", attached: 0,
   udpReady: 0, tcpGeneration: 0, controlRequests: 0, lastInputFrame: 0, firstTcpAt: 0, firstUdpAt: 0, fallbackAt: 0, lossAt: 0 };
 const canvas = document.querySelector('canvas')!;
+const video = document.querySelector('video')!;
 const post = async (path: string, body?: unknown) => {
   const response = await fetch(path, body === undefined ? undefined : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!response.ok) throw new Error(`fixture HTTP ${response.status}`);
   return response.json();
 };
 const { join, url } = await post('/fixture') as { join: ScreenJoin; url: string };
-const mode = new URLSearchParams(location.search).get('mode');
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode');
+const directVideo = params.get('directVideo') === '1';
 const signaling: ScreenRtcSignaling = {
   request: (request) => {
     // The fixture selects a route while keeping real UDP sockets and signaling.
@@ -78,10 +81,23 @@ const transport: ScreenViewerTransport = session => {
     close: () => { closed = true; control.close(); media.close(); },
   };
 };
-const viewer = new RemoteScreenViewer(join, canvas, value => { state.value = value; }, {
+const viewer = new RemoteScreenViewer(join, canvas, value => {
+  state.value = value;
+  if (directVideo) video.style.display = value.rtcVideoActive ? 'block' : 'none';
+}, {
   transport, inputActive: () => true, rtcSignaling: signaling, udpRequested: true, serverTimeOffsetMs: 0,
+  ...(directVideo ? { videoElement: video } : {}),
 });
+const sampleCanvas = document.createElement('canvas');
+sampleCanvas.width = 210; sampleCanvas.height = 31;
 Object.assign(window, { receipt: state, viewer,
-  fixturePixels: () => Array.from(canvas.getContext('2d')!.getImageData(30, 176, 210, 31).data).filter((_value, i) => i % 4 !== 3) });
+  fixturePixels: () => {
+    if (directVideo && state.value?.rtcVideoActive && video.readyState >= 2) {
+      const ctx = sampleCanvas.getContext('2d')!;
+      ctx.drawImage(video, 30, 176, 210, 31, 0, 0, 210, 31);
+      return Array.from(ctx.getImageData(0, 0, 210, 31).data).filter((_value, i) => i % 4 !== 3);
+    }
+    return Array.from(canvas.getContext('2d')!.getImageData(30, 176, 210, 31).data).filter((_value, i) => i % 4 !== 3);
+  } });
 await viewer.open(undefined);
 state.ready = true;
