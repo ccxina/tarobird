@@ -481,3 +481,63 @@ it("gates DataChannel SDP on rtcInput, strips encoder telemetry for legacy viewe
   const modernForwarded = modernControl.messages.findLast(m => m.type === "rtc-frame");
   expect(modernForwarded).toMatchObject({ encoder: "VideoToolbox", powerEfficient: true });
 });
+
+it("poor-link Hub safeguards: delta confirms pending control, stale move/renew tolerate fresh successor, and held input releases strictly at 2 s", async () => {
+  await configure(); const { epoch, sink } = service(); const { join: j, control: out } = await join();
+  liveFrame(epoch, j, 1);
+  // 1. Control reset: initial keyframe (seq 2) misses the 2 s confirmation window,
+  //    but delta seq 3 of the same generation confirms cleanly -> grants lease.
+  screen.viewerCommand(j.session.id, { type: "control", sessionId: j.session.id, generation: j.session.generation, frameSequence: 1 });
+  expect(screen.stream(epoch, j.session.id, j.session.generation, stream(2))).toBe(true);
+  const keyCapture = clock;
+  expect(screen.frame(epoch, j.session.id, j.session.generation, header(2, 2, true), new Uint8Array([1]))).toBe(true);
+  clock += 800;
+  const deltaCapture = clock;
+  expect(screen.frame(epoch, j.session.id, j.session.generation, header(3, 2, false), new Uint8Array([1]))).toBe(true);
+  clock += 1300; // keyCapture is now 2100 ms old (> 2000 ms); deltaCapture is 1300 ms old (fresh)
+  screen.viewerCommand(j.session.id, { type: "ack", sessionId: j.session.id, generation: j.session.generation, frameSequence: 2 });
+  screen.serviceFrameConfirmed(epoch, j.session.id, 2, keyCapture, 2);
+  expect(sink.messages.some(v => v.type === "lease")).toBe(false);
+  screen.viewerCommand(j.session.id, { type: "ack", sessionId: j.session.id, generation: j.session.generation, frameSequence: 3 });
+  screen.serviceFrameConfirmed(epoch, j.session.id, 3, deltaCapture, 2);
+  const leaseMsg = sink.messages.findLast(v => v.type === "lease");
+  expect(leaseMsg).toMatchObject({ type: "lease", frameSequence: 3, streamGeneration: 2 });
+  screen.serviceLeaseReady(epoch, j.session.id, leaseMsg.leaseId);
+  const lease = out.messages.findLast(v => v.type === "state" && v.lease).lease;
+
+  // 2. When frame 4 confirms fresh and frame 3 ages past 2000 ms, an in-flight
+  //    ephemeral move or unheld key-up on frame 3 is dropped silently (never
+  //    posted to target) and an in-flight renew on frame 3 renews against frame 4.
+  clock += 500;
+  liveFrame(epoch, j, 4, 2, false);
+  clock += 400; // frame 3 is now 2200 ms old; frame 4 is 400 ms old
+  const inputsBefore = sink.messages.filter(v => v.type === "input").length;
+  screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 1), frameSequence: 3, expiresAt: deltaCapture + 2000, event: { kind: "move", x: 0.4, y: 0.4 } });
+  screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 2), frameSequence: 3, expiresAt: deltaCapture + 2000, event: { kind: "key", code: "KeyX", down: false } });
+  expect(sink.messages.filter(v => v.type === "input")).toHaveLength(inputsBefore);
+  expect((await screen.status(remote.session)).sessions[0]?.state).toBe("controlling");
+  screen.viewerCommand(j.session.id, { type: "renew", sessionId: j.session.id, generation: j.session.generation, leaseId: lease.id, challenge: lease.challenge, frameSequence: 3 });
+  expect(sink.messages.at(-1)).toMatchObject({ type: "lease", leaseId: lease.id, frameSequence: 4 });
+
+  // 3. Stale key/button input STILL strictly rejects and releases the lease.
+  expect(() => screen.viewerCommand(j.session.id, { ...key(j, { leaseId: lease.id }, 3), frameSequence: 3, expiresAt: deltaCapture + 2000 })).toThrow("screen_frame_stale");
+  expect(sink.messages.at(-1)).toMatchObject({ type: "release", reason: "screen_frame_stale" });
+
+  // 4. Re-acquire control: idle lease tolerates a brief 250 ms inter-frame gap
+  //    (still blocking stale inputs), while a held key releases strictly at 2000 ms.
+  liveFrame(epoch, j, 5, 2, false);
+  screen.viewerCommand(j.session.id, { type: "control", sessionId: j.session.id, generation: j.session.generation, frameSequence: 5 });
+  liveFrame(epoch, j, 6, 3);
+  const lease2 = sink.messages.findLast(v => v.type === "lease");
+  screen.serviceLeaseReady(epoch, j.session.id, lease2.leaseId);
+  clock += 2250; // 250 ms past 2 s with nothing held -> idle grace keeps lease alive
+  screen.serviceStatus(epoch, desktop);
+  screen.tick();
+  expect((await screen.status(remote.session)).sessions[0]?.state).toBe("controlling");
+  liveFrame(epoch, j, 7, 3, false);
+  screen.viewerCommand(j.session.id, { ...key(j, lease2, 1), frameSequence: 7, expiresAt: clock + 2000, event: { kind: "key", code: "ShiftLeft", down: true } });
+  clock += 2050; // with ShiftLeft held -> zero grace, released immediately on tick
+  screen.serviceStatus(epoch, desktop);
+  screen.tick();
+  expect(sink.messages.at(-1)).toMatchObject({ type: "release", reason: "screen_frame_or_lease_expired" });
+});

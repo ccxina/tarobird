@@ -673,3 +673,37 @@ it("retires a failed DataChannel on send() error or onerror even if readyState s
     vi.useRealTimers();
   }
 });
+
+it("during a stale picture only releases of keys or buttons actually pressed under the current lease bypass freshness", async () => {
+  let now = 10_000;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const f = fakeTransport(), states: ViewerState[] = [];
+  const serverNow = Date.now();
+  const timedJoin: ScreenJoin = { ...join, serverTime: serverNow };
+  const viewer = new RemoteScreenViewer(timedJoin, canvas(), state => states.push(state), { transport: f.transport, inputActive: () => true });
+  await viewer.open(network); f.attach();
+  f.deliver({ ...viewing, serverTime: serverNow });
+  f.deliver(stream(1));
+  f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 1, frameSequence: 1, expiresAt: serverNow + 2000 });
+  viewer.control();
+  f.deliver(stream(2));
+  f.deliver({ type: "frame-ready", ...stamp, streamGeneration: 2, frameSequence: 2, expiresAt: serverNow + 2000 });
+  f.deliver({ type: "state", session: { ...session, state: "controlling" }, serverTime: serverNow, streamGeneration: 2, lease });
+
+  // Press ShiftLeft while fresh -> recorded as held under this lease.
+  expect(viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
+  // Advance past picture freshness (2050 ms > 2000 ms) while still inside the 400 ms pause grace.
+  now += 2050;
+  const sentBefore = f.posted.length;
+  // Unheld key/button down+up are both blocked locally (never send an unmatched stale up).
+  expect(viewer.input({ kind: "key", code: "KeyX", down: true })).toBe(false);
+  expect(viewer.input({ kind: "key", code: "KeyX", down: false })).toBe(false);
+  expect(viewer.input({ kind: "button", x: 0.5, y: 0.5, button: 0, down: true, clicks: 1 })).toBe(false);
+  expect(viewer.input({ kind: "button", x: 0.5, y: 0.5, button: 0, down: false, clicks: 1 })).toBe(false);
+  expect(f.posted).toHaveLength(sentBefore);
+  // Previously held ShiftLeft release still passes once, then a duplicate up is blocked.
+  expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(true);
+  expect(f.posted.at(-1)).toMatchObject({ type: "input", event: { kind: "key", code: "ShiftLeft", down: false } });
+  expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(false);
+  viewer.dispose();
+});

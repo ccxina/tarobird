@@ -86,6 +86,7 @@ export const SCREEN_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.fr
   screen_control_timeout: "目标 Mac 未确认控制，请检查权限后重试。",
   screen_frame_or_lease_expired: "控制已暂停，请等待新画面后重新开始控制。",
   screen_frame_stale: "画面暂未更新，控制已停止，请等待新画面。",
+  screen_transport_fallback: "UDP 画面中断，已切回 TCP 查看并暂停控制，请等待新画面后重新开始控制。",
   // Terminal reasons the Host, a native mobile session or the viewer can end a
   // connection with. Mobile now keeps the Host's validated close reason, so
   // each needs its own sentence instead of the generic text with a code.

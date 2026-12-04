@@ -134,6 +134,52 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
   const visibleNow=useRef(visible);visibleNow.current=visible;
   const panel=useRef<HTMLElement>(null),canvas=useRef<HTMLCanvasElement>(null),video=useRef<HTMLVideoElement>(null),keyboardButton=useRef<HTMLButtonElement>(null),tray=useRef<HTMLDivElement>(null),viewer=useRef<RemoteScreenViewer>(undefined),attempt=useRef(0);
   const [status,setStatus]=useState<ScreenStatus>(),[display,setDisplay]=useState(""),[error,setError]=useState(""),[statusError,setStatusError]=useState(""),[notice,setNotice]=useState(""),[state,setState]=useState<ViewerState>({state:"closed",controlling:false,pending:false,fresh:false});
+  // Require pointer/touch clicks on "Start control" to originate on that same
+  // mounted Start button: a touch/pointer press begun on "Stop control" before
+  // a state swap (lease end + fresh frames) must not activate the newly mounted
+  // Start button on release, while keyboard and assistive activation still work.
+  const controlPointerOrigin=useRef<{target:"start"|"other";button:HTMLButtonElement|null}|null>(null);
+  const syntheticStartMouseDown=useRef(false);
+  const clearControlPointerOrigin=()=>{controlPointerOrigin.current=null;syntheticStartMouseDown.current=false;};
+  const recordControlPointerStart=(target:EventTarget|null)=>{
+    const element=target instanceof Element?target:target instanceof Node?target.parentElement:null;
+    const startButton=element?.closest<HTMLButtonElement>('button[data-screen-control="start"]')??null;
+    syntheticStartMouseDown.current=false;
+    controlPointerOrigin.current=startButton&&!startButton.disabled&&panel.current?.contains(startButton)
+      ?{target:"start",button:startButton}
+      :{target:"other",button:null};
+  };
+  useEffect(()=>{
+    const onStart=(e:Event)=>recordControlPointerStart(e.target);
+    const onCancel=()=>clearControlPointerOrigin();
+    window.addEventListener("pointerdown",onStart,true);
+    window.addEventListener("touchstart",onStart,true);
+    window.addEventListener("pointercancel",onCancel,true);
+    window.addEventListener("touchcancel",onCancel,true);
+    return()=>{
+      window.removeEventListener("pointerdown",onStart,true);
+      window.removeEventListener("touchstart",onStart,true);
+      window.removeEventListener("pointercancel",onCancel,true);
+      window.removeEventListener("touchcancel",onCancel,true);
+    };
+  },[]);
+  useLayoutEffect(()=>{clearControlPointerOrigin();},[connection,state.state,state.controlling,state.pending,state.fresh,landscape]);
+  const onControlStartMouseDown=(e:React.MouseEvent<HTMLButtonElement>)=>{
+    e.preventDefault();
+    if(controlPointerOrigin.current?.target!=="start"||controlPointerOrigin.current.button!==e.currentTarget){
+      syntheticStartMouseDown.current=true;
+    }
+  };
+  const activateControlStart=(e:React.MouseEvent<HTMLButtonElement>,after?:()=>void)=>{
+    const native=e.nativeEvent;
+    const pointerType="pointerType" in native?(native as PointerEvent).pointerType:"";
+    const pointerDriven=e.detail>0||pointerType!==""||syntheticStartMouseDown.current;
+    const origin=controlPointerOrigin.current;
+    clearControlPointerOrigin();
+    if(pointerDriven&&(!origin||origin.target!=="start"||origin.button!==e.currentTarget))return;
+    viewer.current?.control();
+    after?.();
+  };
   const [wide,setWide]=useState(false),[scale,setScale]=useState("fit"),[text,setText]=useState(""),[showText,setShowText]=useState(false),[bounds,setBounds]=useState<{left:number;top:number;width:number;height:number}>();
   const viewport=useRef<HTMLDivElement>(null),touch=useRef<ScreenTouch>(undefined),touchFrame=useRef(0),holdTimer=useRef<ReturnType<typeof setTimeout>>(undefined),composing=useRef(false);
   const [imeComposing,setImeComposing]=useState(false);
@@ -267,7 +313,14 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
   // A status read that failed in transport (no reason code) must not hide the
   // localized reason that ended the session.
   const endedBy=state.reason||(state.state==="closed"&&!blocked?notice:""),statusShown=statusError&&!(endedBy&&!isScreenReasonCode(statusError));
-  const stateText=error?screenError(error,errorTarget):statusShown?screenError(statusError,errorTarget):state.reason?screenError(state.reason,errorTarget):state.controlling?mobile?t("正在控制 · 可随时停止控制"):t("正在控制 · Ctrl+Alt+Shift+Esc 退出控制"):state.state==="connecting"?t("正在连接屏幕…"):state.state==="closed"?(blocked?screenError(blocked,errorTarget):notice?screenError(notice,errorTarget):t("尚未连接")):!state.fresh?t("画面暂未更新，控制已停止，请等待新画面。"):state.controlAllowed?t("查看中 · 点击开始控制后操作"):t("查看中 · 仅查看");
+  const recoveredPauseText = !error && !statusShown && state.fresh && !state.controlling && !state.pending
+    ? state.reason === "screen_transport_fallback"
+      ? t("UDP 画面中断，已切回 TCP 查看，控制已暂停。新画面已恢复，点击开始控制即可继续。")
+      : (state.reason === "screen_frame_stale" || state.reason === "screen_frame_or_lease_expired")
+        ? t("画面曾短暂中断，控制已暂停。新画面已恢复，点击开始控制即可继续。")
+        : ""
+    : "";
+  const stateText=error?screenError(error,errorTarget):statusShown?screenError(statusError,errorTarget):recoveredPauseText?recoveredPauseText:state.reason?screenError(state.reason,errorTarget):state.controlling?mobile?t("正在控制 · 可随时停止控制"):t("正在控制 · Ctrl+Alt+Shift+Esc 退出控制"):state.state==="connecting"?t("正在连接屏幕…"):state.state==="closed"?(blocked?screenError(blocked,errorTarget):notice?screenError(notice,errorTarget):t("尚未连接")):!state.fresh?t("画面暂未更新，控制已停止，请等待新画面。"):state.controlAllowed?t("查看中 · 点击开始控制后操作"):t("查看中 · 仅查看");
   const actualResolution=!error&&!statusError&&state.state!=="closed"&&state.fresh&&state.width&&state.height?`${state.width}×${state.height}`:"";
   const qualityHint=sharpSupported?t("720p 节省带宽，最高 3K 保留更多文字细节"):t("此设备不支持最高 3K 解码，请选择较低的可用清晰度。");
   const qualityTitle=!connection.state.screenQualityAvailable?t("更新主机后可选择清晰度"):legacyQuality?t("目标电脑的 App 暂不支持画质选择，请更新后重试，或以默认画质连接。"):actualResolution?t("当前 {0} · {1}",actualResolution,qualityHint):qualityHint;
@@ -312,7 +365,11 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
         {!mobile&&qualitySelect}
         {!mobile&&<select aria-label={t("画面缩放")} value={scale} onChange={e=>setScale(e.target.value)}><option value="fit">{t("适应窗口")}</option><option value="1">100%</option><option value="1.5">150%</option><option value="2">200%</option></select>}
         {state.state==="closed"?<button onClick={()=>void connect()} disabled={isClosing||!display||!!blocked||mobile&&!mobileForeground}>{t("连接屏幕")}</button>:<button className="screen-disconnect" aria-label={t("断开")} title={t("断开")} onClick={disconnect}><Unplug size={15}/></button>}
-        {(state.state==="closed"?status?.permission==="control":state.controlAllowed)&&<button disabled={!state.fresh||state.pending} onMouseDown={e=>e.preventDefault()} onClick={()=>{state.controlling?viewer.current?.release():viewer.current?.control();hideLater();}}>{state.pending?t("等待新画面…"):state.controlling?t("停止控制"):t("开始控制")}</button>}
+        {(state.state==="closed"?status?.permission==="control":state.controlAllowed)&&(state.pending
+          ?<button key="control-pending" disabled onMouseDown={e=>e.preventDefault()}>{t("等待新画面…")}</button>
+          :state.controlling
+            ?<button key="control-stop" onMouseDown={e=>e.preventDefault()} onClick={()=>{if(viewer.current?.state.controlling)viewer.current.release();hideLater();}}>{t("停止控制")}</button>
+            :<button key="control-start" data-screen-control="start" disabled={!state.fresh} onMouseDown={onControlStartMouseDown} onKeyDown={()=>{syntheticStartMouseDown.current=false;}} onClick={e=>activateControlStart(e,hideLater)}>{t("开始控制")}</button>)}
       </div>
       <div className="screen-window-actions">
         {mobile&&<button ref={keyboardButton} className="icon-button" aria-label={t("键盘与快捷键")} aria-expanded={showText} onMouseDown={e=>e.preventDefault()} onClick={toggleKeyboard}><Keyboard size={19}/></button>}
@@ -333,7 +390,11 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
         {state.state==="closed"
           ?<button className="screen-rail-labeled" aria-label={t("连接屏幕")} onClick={()=>{wakeLabel();void connect();}} disabled={isClosing||!display||!!blocked||mobile&&!mobileForeground}><span className="screen-rail-icon"><Plug size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.connect}</span></button>
           :<button className="screen-rail-labeled" aria-label={t("断开")} title={t("断开")} onClick={()=>{wakeLabel();disconnect();}}><span className="screen-rail-icon"><Unplug size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.disconnect}</span></button>}
-        {(state.state==="closed"?status?.permission==="control":state.controlAllowed)&&<button className="screen-rail-labeled screen-rail-control" data-active={state.controlling?"":undefined} aria-label={state.pending?t("等待新画面…"):state.controlling?t("停止控制"):t("开始控制")} disabled={!state.fresh||state.pending} onMouseDown={e=>e.preventDefault()} onClick={()=>{wakeLabel();state.controlling?viewer.current?.release():viewer.current?.control();}}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{state.pending?rail.wait:state.controlling?rail.stop:rail.control}</span></button>}
+        {(state.state==="closed"?status?.permission==="control":state.controlAllowed)&&(state.pending
+          ?<button key="control-pending" className="screen-rail-labeled screen-rail-control" aria-label={t("等待新画面…")} disabled onMouseDown={e=>e.preventDefault()}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.wait}</span></button>
+          :state.controlling
+            ?<button key="control-stop" className="screen-rail-labeled screen-rail-control" data-active="" aria-label={t("停止控制")} onMouseDown={e=>e.preventDefault()} onClick={()=>{wakeLabel();if(viewer.current?.state.controlling)viewer.current.release();}}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.stop}</span></button>
+            :<button key="control-start" data-screen-control="start" className="screen-rail-labeled screen-rail-control" aria-label={t("开始控制")} disabled={!state.fresh} onMouseDown={onControlStartMouseDown} onKeyDown={()=>{syntheticStartMouseDown.current=false;}} onClick={e=>activateControlStart(e,wakeLabel)}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.control}</span></button>)}
       </div>
     </div>}
     <p className={landscape?"screen-state screen-status-label":"screen-state"} role="status" data-faded={landscape&&calm&&!labelAwake?"":undefined} data-alert={landscape&&attention?"":undefined}>{landscape?statusLabel:<>{fullscreen.error??stateText}{!error&&!statusError&&!state.reason&&state.fresh&&state.width&&<span className="screen-resolution"> · {state.width} × {state.height}</span>}{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}</>}</p>
