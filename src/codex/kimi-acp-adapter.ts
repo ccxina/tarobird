@@ -6,6 +6,7 @@ import { KimiHistoryError, KimiHistoryReplay, kimiHistoryRejection } from "./kim
 import { isLogicalSessionId as isHostLogicalSessionId } from "../runtime/logical-session.js";
 import { withFileMutex } from "../state/file-mutex.js";
 import { raceAbort } from "../runtime/abort-race.js";
+import { createAcpReadable } from "./acp-jsonl-stream.js";
 import { hostT } from "../locales/index.js";
 import { spawnEngine } from "../runtime/engine-process.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -2079,77 +2080,11 @@ function createBoundedAcpStream(
   stdin: KimiWritable,
   onActivity: () => void,
 ): Stream {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let buffer = "";
-  let settled = false;
-
-  const readable = new ReadableStream<unknown>({
-    start(controller) {
-      const fail = (error: Error) => {
-        if (!settled) {
-          settled = true;
-          controller.error(error);
-        }
-      };
-      const enqueueLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return;
-        }
-        if (Buffer.byteLength(trimmed, "utf8") > MAX_ACP_LINE_BYTES) {
-          fail(new Error("Kimi ACP structured output exceeded maximum buffer size"));
-          return;
-        }
-        try {
-          controller.enqueue(JSON.parse(trimmed) as unknown);
-        } catch {
-          const preview = trimmed.slice(0, MAX_ERROR_LINE_PREVIEW_CHARS);
-          fail(new Error(`Kimi ACP emitted invalid JSON: ${preview}`));
-        }
-      };
-
-      stdout.on("data", (chunk) => {
-        if (settled) {
-          return;
-        }
-        onActivity();
-        const bytes = typeof chunk === "string"
-          ? encoder.encode(chunk)
-          : chunk instanceof Uint8Array
-            ? chunk
-            : encoder.encode(chunk.toString());
-        buffer += decoder.decode(bytes, { stream: true });
-        if (Buffer.byteLength(buffer, "utf8") > MAX_ACP_LINE_BYTES) {
-          fail(new Error("Kimi ACP structured output exceeded maximum buffer size"));
-          return;
-        }
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          enqueueLine(line);
-          if (settled) {
-            return;
-          }
-        }
-      });
-      stdout.on("error", fail);
-      stdout.on("end", () => {
-        if (settled) {
-          return;
-        }
-        const tail = buffer + decoder.decode();
-        buffer = "";
-        enqueueLine(tail);
-        if (!settled) {
-          settled = true;
-          try { controller.close(); } catch { /* the reader already cancelled */ }
-        }
-      });
-    },
-    // Same guard as the Antigravity ACP stream: after the protocol reader cancels,
-    // these listeners must neither queue nor close, or the throw ends the Bot process.
-    cancel() { settled = true; },
+  const readable = createAcpReadable(stdout, {
+    maxFrameBytes: MAX_ACP_LINE_BYTES,
+    overflowMessage: "Kimi ACP structured output exceeded maximum buffer size",
+    invalidJsonMessage: line => `Kimi ACP emitted invalid JSON: ${line.slice(0, MAX_ERROR_LINE_PREVIEW_CHARS)}`,
+    onActivity,
   });
 
   const writable = new WritableStream<unknown>({

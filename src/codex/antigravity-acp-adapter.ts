@@ -1,4 +1,5 @@
 import { raceAbort } from "../runtime/abort-race.js";
+import { createAcpReadable } from "./acp-jsonl-stream.js";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -369,39 +370,12 @@ function buildCommandInvocation(command: string, args: string[]): { command: str
 }
 
 function createAcpStream(stdout: AgyReadable, stdin: AgyWritable, onActivity: () => void, onFailure: (error: Error) => void): Stream {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let settled = false;
-  const readable = new ReadableStream<unknown>({
-    start(controller) {
-      // A line that is not protocol JSON, an oversized line or a failed pipe: the session cannot continue.
-      const fail = (error: Error) => { if (!settled) { settled = true; controller.error(error); onFailure(error); } };
-      const enqueueLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        try { controller.enqueue(JSON.parse(trimmed) as unknown); }
-        catch { fail(new Error("Antigravity ACP emitted invalid JSON")); }
-      };
-      stdout.on("data", (chunk) => {
-        if (settled) return;
-        onActivity();
-        buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-        if (Buffer.byteLength(buffer, "utf8") > MAX_ACP_LINE_BYTES) { fail(new Error("Antigravity ACP output exceeded the maximum line size")); return; }
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) { enqueueLine(line); if (settled) return; }
-      });
-      stdout.on("error", fail);
-      stdout.on("end", () => {
-        if (settled) return;
-        enqueueLine(buffer + decoder.decode());
-        buffer = "";
-        if (!settled) { settled = true; try { controller.close(); } catch { /* the reader already cancelled */ } }
-      });
-    },
-    // The protocol reader cancels when a write fails (the process never started or is gone).
-    // Nothing may be queued or closed afterwards: a throw in these listeners ends the Bot process.
-    cancel() { settled = true; },
+  const readable = createAcpReadable(stdout, {
+    maxFrameBytes: MAX_ACP_LINE_BYTES,
+    overflowMessage: "Antigravity ACP output exceeded the maximum line size",
+    invalidJsonMessage: () => "Antigravity ACP emitted invalid JSON",
+    onActivity,
+    onFailure,
   });
   const writable = new WritableStream<unknown>({
     write(message) {
