@@ -23,6 +23,8 @@ import {
   type ClientConnection,
   CreateElicitationRequest as CreateElicitationRequestGuard,
   PROTOCOL_VERSION,
+  RequestError,
+  type Notice,
   type ContentBlock,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
@@ -52,6 +54,8 @@ import {
   type WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk/unstable";
 
+import { KimiPromptBusyError, KimiPromptFailureError, KimiTurnFailedError } from "./adapter.js";
+import { engineRetryReason } from "./turn-retry.js";
 import type {
   AdapterUsage,
   CodexAdapter,
@@ -129,6 +133,28 @@ export type KimiChildProcess = {
 
 export type SpawnKimi = (command: string, args: string[], options: SpawnOptions) => KimiChildProcess;
 
+type KimiRetryEvent = Extract<EngineStreamEvent, { type: "engine_retry" }>;
+type KimiRetryProgress = {
+  count: number;
+  active?: KimiRetryEvent;
+};
+
+/** ACP 2.9 forwards autonomous text without a turn ID. Confirm admission
+ * through an exact local user-prompt receipt once per foreground turn. */
+type KimiForegroundReceipt = { turnId: string; at: number };
+type KimiForegroundScope = {
+  prompt: string;
+  sentAt: number;
+  workspace: string;
+  receipt?: KimiForegroundReceipt;
+  checks?: number;
+  checking?: Promise<KimiForegroundReceipt | undefined>;
+  nextCheckAt?: number;
+  quarantined?: Array<{ notification: SessionNotification; receivedAt: number }>;
+  quarantinedBytes?: number;
+  overflowed?: boolean;
+};
+
 type PendingKimiTurn = {
   compactionId?: string;
   turnId: number;
@@ -136,6 +162,11 @@ type PendingKimiTurn = {
   promptText: string;
   /** A turn-content ACP update was routed to this turn. */
   engineActivity: boolean;
+  /** User-visible reply text or activity that may already have run a tool. */
+  observedWork: boolean;
+  retry: KimiRetryProgress;
+  promptSent: boolean;
+  foregroundScope?: KimiForegroundScope;
   /** The ACP session/prompt request itself has settled. */
   promptReturned: boolean;
   /** UserPromptQueued carried this prompt: Kimi queued it behind its own turn. */
@@ -160,11 +191,16 @@ type PendingKimiTurn = {
   cancelGraceTimeout?: ReturnType<typeof setTimeout>;
   timeoutsDisabled: boolean;
   stopError?: Error;
+  stopRequested?: boolean;
   failurePromise: Promise<never>;
   rejectFailure: (error: Error) => void;
   interruptionPromise: Promise<never>;
   rejectInterruption: (error: Error) => void;
   eventChain: Promise<void>;
+};
+
+type KimiAcceptedUpdate = SessionNotification & {
+  arrival: { pending: PendingKimiTurn | null; at: number };
 };
 
 type KimiToolState = {
@@ -287,6 +323,8 @@ type IgnoredKimiHookTurn = {
   startedAt: number;
   /** Its terminal already arrived: drop its late updates, never hold prompts. */
   endedAt?: number;
+  /** Engine-owned, ACP streams it without a turn ID. */
+  nativeAutonomous?: boolean;
 };
 
 type KimiHookTerminal = {
@@ -461,6 +499,10 @@ const DEFAULT_QUEUED_PROMPT_RECEIPT_GRACE_MS = 3_000;
 const QUEUED_REPLY_WIRE_READ_ATTEMPTS = 20;
 const QUEUED_REPLY_WIRE_READ_INTERVAL_MS = 100;
 const KIMI_VERSION_PROBE_TIMEOUT_MS = 5_000;
+const KIMI_NATIVE_AUTONOMOUS_ORIGINS = new Set(["cron_job", "cron_missed", "system_trigger"]);
+const KIMI_FOREGROUND_WIRE_RECHECK_MS = 30;
+const MAX_KIMI_FOREGROUND_UPDATES = 2048;
+const MAX_KIMI_FOREGROUND_UPDATE_BYTES = 4 * 1024 * 1024;
 const MAX_ACP_ERROR_DETAILS_CHARS = 2_000;
 
 type SyncWorkspaceInstructions = (workspacePath: string, instructions: string | null) => Promise<string>;
@@ -536,8 +578,53 @@ function normalizeKimiAcpError(error: unknown): Error {
   return enriched;
 }
 
+function kimiAcpErrorCode(error: RequestError): string | undefined {
+  const data = error.data;
+  const code = data !== null && typeof data === "object" && "code" in data ? data.code : undefined;
+  // Kimi's native code is a bounded identifier. Free-form provider details
+  // can contain credentials, URLs or tool input and stay in the private cause.
+  return typeof code === "string" && /^[a-z][a-z0-9_.-]{0,95}$/.test(code) ? code : undefined;
+}
+
+function normalizeKimiPromptError(error: unknown, observedWork: boolean): Error {
+  const normalized = normalizeKimiAcpError(error);
+  const nativeCode = error instanceof RequestError ? kimiAcpErrorCode(error) : undefined;
+  if (error instanceof RequestError && error.code === -32600 && nativeCode === "turn.agent_busy" && !observedWork) {
+    return new KimiPromptBusyError({ cause: normalized });
+  }
+  if (observedWork) return new KimiTurnFailedError(normalized, nativeCode);
+  if (error instanceof RequestError && error.code === -32603 && nativeCode) {
+    return new KimiPromptFailureError(nativeCode, normalized);
+  }
+  return normalized;
+}
+
+function kimiRetryNotice(update: Notice, state: KimiRetryProgress): KimiRetryEvent | undefined {
+  // Kimi 2.9 uses a plain ACP notice with this title, not a typed retry schema.
+  // Do not parse arbitrary model text or save the raw provider diagnostics.
+  if (update.severity !== "warning" || !/^Model request failed; retrying \(attempt [1-9]\d{0,3}\)$/.test(update.title)) return;
+  const description = update.description?.slice(0, 240) ?? "";
+  const delay = /^in (\d{1,6})s(?: ·|$)/.exec(description);
+  const reason = /(?:^| · )429(?: ·|$)/.test(description) ? "rate-limit" : engineRetryReason(description) ?? "capacity";
+  const event: KimiRetryEvent = { type: "engine_retry", status: "waiting", attempt: ++state.count, reason, delayMs: delay ? Number(delay[1]) * 1_000 : 0 };
+  state.active = event;
+  return event;
+}
+
+function settleKimiRetry(state: KimiRetryProgress, status: "resumed" | "cancelled" | "failed"): KimiRetryEvent | undefined {
+  if (!state.active) return;
+  const active = state.active;
+  state.active = undefined;
+  return { ...active, status, delayMs: 0 };
+}
+
 function isSlashCommand(text: string): boolean {
   return /^\/[A-Za-z0-9_-]+(?:(?::|\.)[A-Za-z0-9_.-]+)?(?:\s|$)/.test(text.trimStart());
+}
+
+function kimiStreamsAutonomousTurns(initialized: InitializeResponse | undefined): boolean {
+  const version = /^(\d+)\.(\d+)\./.exec(initialized?.agentInfo?.version ?? "");
+  return Boolean(version && (Number(version[1]) > 2 || Number(version[1]) === 2 && Number(version[2]) >= 9));
 }
 
 function kimiModeForApprovalMode(mode: ApprovalMode): KimiRuntimeOptions["mode"] {
@@ -983,6 +1070,89 @@ async function readKimiWireTailLines(wirePath: string): Promise<string[]> {
   } finally {
     await handle?.close().catch(() => undefined);
   }
+}
+
+async function kimiForegroundWirePaths(engineHomePath: string | undefined, sessionId: string, workspace: string): Promise<string[]> {
+  if (!engineHomePath || !isSafeKimiPathSegment(sessionId)) return [];
+  const sessions = await realpath(path.join(engineHomePath, "sessions")).catch(() => undefined);
+  if (!sessions) return [];
+  const physicalWorkspace = await realpath(workspace).catch(() => workspace);
+  const session = sessionId.startsWith("session_") ? sessionId : `session_${sessionId}`;
+  const candidates = [...new Set([workspace, physicalWorkspace])].map((directory) => {
+    // Kimi's 2.9 CLI keys local workspaces by normalized path. Avoid scanning
+    // all workspace buckets just to stream one owned turn.
+    const normalized = directory.replaceAll("\\", "/").replace(/\/+$/, "");
+    const name = normalized.split("/").at(-1) ?? "";
+    const slug = name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/^-+|-+$/g, "");
+    const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+    return path.join(sessions, `wd_${slug && slug !== "." && slug !== ".." ? slug : "workspace"}_${hash}`, session, "agents", "main", "wire.jsonl");
+  });
+  const resolved = await Promise.all(candidates.map((candidate) => realpath(candidate).catch(() => undefined)));
+  return resolved.filter((wire): wire is string => wire !== undefined && isPathInside(sessions, wire));
+}
+
+function holdKimiForegroundUpdate(scope: KimiForegroundScope, notification: SessionNotification, receivedAt: number): void {
+  if (scope.overflowed) return;
+  const updates = scope.quarantined ??= [];
+  const bytes = (scope.quarantinedBytes ?? 0) + Buffer.byteLength(JSON.stringify(notification.update));
+  if (updates.length >= MAX_KIMI_FOREGROUND_UPDATES || bytes > MAX_KIMI_FOREGROUND_UPDATE_BYTES) {
+    scope.overflowed = true;
+    return;
+  }
+  scope.quarantinedBytes = bytes;
+  updates.push({ notification, receivedAt });
+}
+
+function takeKimiForegroundUpdates(scope: KimiForegroundScope) {
+  const updates = scope.quarantined ?? [];
+  scope.quarantined = undefined;
+  scope.quarantinedBytes = undefined;
+  return updates;
+}
+
+async function readKimiForegroundReceipt(engineHomePath: string | undefined, sessionId: string, scope: KimiForegroundScope): Promise<KimiForegroundReceipt | undefined> {
+  // The worker owns this session's write lock. Match the prompt, origin and
+  // timestamp rather than using the newest turn regardless of its owner.
+  for (const wire of await kimiForegroundWirePaths(engineHomePath, sessionId, scope.workspace)) {
+    const lines = await readKimiWireTailLines(wire);
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const line = lines[index];
+      if (!line?.includes("turn.prompt")) continue;
+      const record = parseKimiWireRecord(line);
+      if (record?.type !== "turn.prompt" || typeof record.time !== "number" || record.time < scope.sentAt
+        || typeof record.agentId === "string" && record.agentId !== "main") continue;
+      const origin = record.origin as { kind?: string } | null | undefined;
+      const part = Array.isArray(record.input) ? record.input[0] as { type?: string; text?: string } | undefined : undefined;
+      const turnId = String(record.turnId ?? "");
+      if (origin?.kind === "user" && part?.type === "text" && typeof part.text === "string" && kimiPromptMatches(part.text, scope.prompt)
+        && isSafeKimiPathSegment(turnId)) return { turnId, at: record.time };
+    }
+  }
+  return undefined;
+}
+
+async function confirmKimiForeground(
+  engineHomePath: string | undefined,
+  sessionId: string,
+  scope: KimiForegroundScope,
+  receivedAt: number,
+): Promise<KimiForegroundReceipt | undefined> {
+  if (!scope.receipt && (scope.checking || (scope.checks ?? 0) < 2 && Date.now() >= (scope.nextCheckAt ?? 0))) {
+    if (!scope.checking) {
+      scope.checks = (scope.checks ?? 0) + 1;
+      scope.checking = readKimiForegroundReceipt(engineHomePath, sessionId, scope);
+    }
+    try {
+      scope.receipt ??= await scope.checking;
+    } finally {
+      scope.checking = undefined;
+      scope.nextCheckAt = Date.now() + KIMI_FOREGROUND_WIRE_RECHECK_MS;
+    }
+  }
+  const receipt = scope.receipt;
+  // An old turn can issue an ACP update just before the foreground starts,
+  // while the lookup completes afterwards. Its arrival predates this receipt.
+  return receipt && receipt.at <= receivedAt ? receipt : undefined;
 }
 
 async function resolveKimiTaskOriginFromWire(
@@ -2190,7 +2360,8 @@ export class KimiAcpAdapter implements CodexAdapter {
     if (worker.historySettingsUncertain) return "busy";
     if (worker.pendingTurn || worker.turnReservations > (this.historyWorkers.has(worker) ? 1 : 0)) return "busy";
     if (worker.backgroundTasks.size || worker.backgroundContinuations.size || worker.detachedQuestions.size
-      || worker.detachedApprovalControllers.size || worker.activeHookTurn?.originKind === "task" || worker.terminals.size) return "background_work";
+      || worker.detachedApprovalControllers.size || worker.activeHookTurn?.originKind === "task"
+      || this.isIgnoredKimiHookTurnRunning(worker, Date.now()) || worker.terminals.size) return "background_work";
     return undefined;
   }
 
@@ -2658,6 +2829,9 @@ export class KimiAcpAdapter implements CodexAdapter {
         ...existing.backgroundTasks.keys(),
         ...existing.backgroundContinuations.keys(),
       ]).size;
+      if (existing.ignoredHookTurn?.nativeAutonomous && this.isIgnoredKimiHookTurnRunning(existing, now)) {
+        throw new KimiPromptBusyError();
+      }
       if (count > 0) {
         if (existing.workspacePath !== workspacePath) {
           throw new Error(
@@ -2745,7 +2919,13 @@ export class KimiAcpAdapter implements CodexAdapter {
     const connection = acpClient()
       .onRequest(acpMethods.client.session.requestPermission, ({ params }) => this.handlePermissionRequest(worker, params))
       .onRequest(acpMethods.client.elicitation.create, ({ params }) => this.handleElicitationRequest(worker, params))
-      .onNotification(acpMethods.client.session.update, ({ params }) => this.queueKimiSessionUpdate(worker, params))
+      .onNotification(acpMethods.client.session.update, ({ params }) => {
+        // Capture admission at arrival so idle and late updates cannot join
+        // a later prompt while the delivery queue or hook relay catches up.
+        const current = worker.pendingTurn;
+        const pending = current?.promptSent && !current.promptReturned ? current : null;
+        return this.queueKimiSessionUpdate(worker, { ...params, arrival: { pending, at: Date.now() } });
+      })
       .onRequest(acpMethods.client.terminal.create, ({ params }) => this.createAcpTerminal(worker, params))
       .onRequest(acpMethods.client.terminal.output, ({ params }) => this.readAcpTerminal(worker, params))
       .onRequest(acpMethods.client.terminal.waitForExit, ({ params }) => this.waitForAcpTerminal(worker, params))
@@ -2830,7 +3010,7 @@ export class KimiAcpAdapter implements CodexAdapter {
           connection.agent.request(acpMethods.agent.initialize, {
             protocolVersion: PROTOCOL_VERSION,
             clientInfo: { name: "tarocub", version: "0.1.0" },
-            clientCapabilities: { terminal: true, elicitation: { form: {} } },
+            clientCapabilities: { terminal: true, elicitation: { form: {} }, session: { notices: {} } },
           }),
           worker.failurePromise,
         ]),
@@ -2963,6 +3143,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       || worker.detachedQuestions.size > 0
       || worker.detachedApprovalControllers.size > 0
       || worker.activeHookTurn?.originKind === "task"
+      || this.isIgnoredKimiHookTurnRunning(worker, Date.now())
       || worker.terminals.size > 0
     ) throw new Error("busy");
     const idle = worker;
@@ -3014,21 +3195,59 @@ export class KimiAcpAdapter implements CodexAdapter {
     });
     // Settles with the native prompt itself, even after a local stop.
     let nativePrompt: Promise<void> | undefined;
-    let turn: { text: string; boundary: boolean; emit: (event: EngineStreamEvent) => void | Promise<void> } | undefined;
+    type SideTurn = {
+      text: string;
+      boundary: boolean;
+      observedWork: boolean;
+      scope?: KimiForegroundScope;
+      retry: KimiRetryProgress;
+      emit: (event: EngineStreamEvent) => void | Promise<void>;
+    };
+    let turn: SideTurn | undefined;
+    let sideUpdates = Promise.resolve();
+    let streamsAutonomousTurns = false;
+    const applySideUpdate = (current: SideTurn, update: SessionNotification["update"]) => {
+      if (update.sessionUpdate === "notice") {
+        const retry = kimiRetryNotice(update, current.retry);
+        if (retry) void this.emitEngineEvent(current.emit, retry);
+        return;
+      }
+      const retry = settleKimiRetry(current.retry, "resumed");
+      if (retry) void this.emitEngineEvent(current.emit, retry);
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        current.observedWork = true;
+        if (update.sessionUpdate === "tool_call") current.boundary = true;
+      } else if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text) {
+        const text = current.boundary && current.text && !current.text.endsWith("\n") ? `\n\n${update.content.text.trimStart()}` : update.content.text;
+        current.boundary = false;
+        current.text += text;
+        current.observedWork ||= Boolean(text.trim());
+        void this.emitEngineEvent(current.emit, { type: "assistant_text", text, delta: true });
+      }
+    };
     const connection = acpClient()
       .onRequest(acpMethods.client.session.requestPermission, async () => ({ outcome: { outcome: "cancelled" } }))
-      .onNotification(acpMethods.client.session.update, async ({ params: notification }) => {
+      .onNotification(acpMethods.client.session.update, ({ params: notification }) => {
         const current = turn;
         if (!current || notification.sessionId !== sessionId) return;
-        const update = notification.update;
-        if (update.sessionUpdate === "tool_call") {
-          current.boundary = true;
-        } else if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text) {
-          const text = current.boundary && current.text && !current.text.endsWith("\n") ? `\n\n${update.content.text.trimStart()}` : update.content.text;
-          current.boundary = false;
-          current.text += text;
-          try { await current.emit({ type: "assistant_text", text, delta: true }); } catch { /* Progress delivery is best-effort. */ }
-        }
+        const receivedAt = Date.now();
+        sideUpdates = sideUpdates.then(async () => {
+          if (turn !== current) return;
+          const update = notification.update;
+          if (update.sessionUpdate !== "notice" && update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+          const scope = current.scope;
+          if (scope) {
+            const receipt = await confirmKimiForeground(this.engineHomePath, notification.sessionId, scope, receivedAt);
+            if (turn !== current) return;
+            if (!receipt) {
+              if (!scope.receipt) holdKimiForegroundUpdate(scope, notification, receivedAt);
+              return;
+            }
+            for (const earlier of takeKimiForegroundUpdates(scope)) if (earlier.receivedAt >= receipt.at) applySideUpdate(current, earlier.notification.update);
+          }
+          applySideUpdate(current, update);
+        });
+        return sideUpdates;
       })
       .connect(createBoundedAcpStream(child.stdout, child.stdin, () => undefined));
     const call = <T>(promise: Promise<T>, label: string, timeoutMs = this.initializeTimeoutMs): Promise<T> =>
@@ -3068,12 +3287,13 @@ export class KimiAcpAdapter implements CodexAdapter {
       const initialized = await call(connection.agent.request(acpMethods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientInfo: { name: "tarobot", version: "0.1.0" },
-        clientCapabilities: {},
+        clientCapabilities: { session: { notices: {} } },
       }), "initialize");
       this.validateInitializeResponse(initialized);
       const capabilities = initialized.agentCapabilities?.sessionCapabilities;
       if (!capabilities?.fork || !capabilities.delete) throw new Error("unsupported");
       promptCapabilities = initialized.agentCapabilities?.promptCapabilities ?? undefined;
+      streamsAutonomousTurns = kimiStreamsAutonomousTurns(initialized);
       await this.releaseIdleKimiParent(sourceSessionId);
       input.abortSignal?.throwIfAborted();
       const forked = await call(connection.agent.request(acpMethods.agent.session.fork, { sessionId: sourceSessionId, cwd: workspacePath, mcpServers: [] }), "session/fork");
@@ -3123,7 +3343,11 @@ export class KimiAcpAdapter implements CodexAdapter {
         request.abortSignal.throwIfAborted();
         if (disposed || exited) throw new Error("expired");
         if (turn) throw new Error("busy");
-        const current = { text: "", boundary: false, emit: request.onEngineEvent };
+        const prompt = blocks[0]!.type === "text" ? blocks[0]!.text : "";
+        const current: SideTurn = {
+          text: "", boundary: false, observedWork: false, retry: { count: 0 }, emit: request.onEngineEvent,
+          ...(streamsAutonomousTurns ? { scope: { prompt, sentAt: Date.now(), workspace: workspacePath } } : {}),
+        };
         turn = current;
         let rejectAbort!: (error: Error) => void;
         const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
@@ -3138,15 +3362,33 @@ export class KimiAcpAdapter implements CodexAdapter {
           const settled = native.then(() => undefined, () => undefined);
           nativePrompt = settled;
           void settled.then(() => { if (nativePrompt === settled) nativePrompt = undefined; });
-          const prompt = Promise.race([native, failurePromise, aborted]);
-          const result = this.turnTimeoutMs === null ? await prompt : await withTimeout(prompt, this.turnTimeoutMs, "Kimi side turn timed out");
+          const readReply = native.then((result) => ({ result }), (error: unknown) => ({ error })).then(async (reply) => {
+            // Snapshot updates accepted before this prompt's terminal frame.
+            await sideUpdates;
+            return reply;
+          });
+          const replied = Promise.race([readReply, failurePromise, aborted]);
+          const reply = this.turnTimeoutMs === null ? await replied : await withTimeout(replied, this.turnTimeoutMs, "Kimi side turn timed out");
+          const stopReason = "result" in reply ? reply.result.stopReason : undefined;
+          const scope = current.scope;
+          if (scope && (stopReason === "end_turn" || "error" in reply && reply.error instanceof RequestError && reply.error.code === -32603)) {
+            for (const earlier of takeKimiForegroundUpdates(scope)) {
+              if (!scope.receipt || earlier.receivedAt >= scope.receipt.at) applySideUpdate(current, earlier.notification.update);
+            }
+            if (scope.overflowed) current.observedWork = true;
+          }
+          const retry = settleKimiRetry(current.retry, stopReason === "cancelled" ? "cancelled" : stopReason === "end_turn" ? "resumed" : "failed");
+          if (retry) void this.emitEngineEvent(current.emit, retry);
+          if ("error" in reply) throw reply.error;
+          const { result } = reply;
           if (result.stopReason === "cancelled") throw new Error("cancelled");
           if (result.stopReason !== "end_turn") throw new Error(`Kimi ACP stopped the side turn with reason ${result.stopReason}`);
+          if (scope?.overflowed) throw new Error("Kimi ACP could not confirm all side output within the ownership buffer");
           const usage = usageFromPromptResult(result);
           return { text: current.text.trim(), ...(usage ? { usage } : {}) };
         } catch (error) {
           if (disposed || (exited && !request.abortSignal.aborted)) throw new Error("expired");
-          throw error instanceof Error && error.message === "cancelled" ? error : normalizeKimiAcpError(error);
+          throw error instanceof Error && error.message === "cancelled" ? error : normalizeKimiPromptError(error, current.observedWork);
         } finally {
           request.abortSignal.removeEventListener("abort", onAbort);
           if (turn === current) turn = undefined;
@@ -3217,7 +3459,7 @@ export class KimiAcpAdapter implements CodexAdapter {
           connection.agent.request(acpMethods.agent.initialize, {
             protocolVersion: PROTOCOL_VERSION,
             clientInfo: { name: "tarocub", version: "0.1.0" },
-            clientCapabilities: {},
+            clientCapabilities: { session: { notices: {} } },
           }),
           failurePromise,
         ]),
@@ -3236,7 +3478,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (!stderr || normalized.message.includes(stderr)) {
         throw normalized;
       }
-      throw new Error(`${normalized.message}\n\nKimi stderr:\n${stderr}`);
+      throw new Error(`${normalized.message}\n\nKimi stderr:\n${stderr}`, { cause: normalized });
     } finally {
       active = false; this.historyReaders.delete(connection);
       if (options.history) {
@@ -3260,11 +3502,28 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
   }
 
+  private async allowsKimiReverseRequest(worker: KimiWorker, pending: PendingKimiTurn | null, receivedAt: number, toolCallId?: string): Promise<boolean> {
+    if (!kimiStreamsAutonomousTurns(worker.initialized)) return true;
+    if (worker.removed || this.isIgnoredKimiHookTurnActive(worker, Date.now())) return false;
+    if (toolCallId && worker.detachedQuestions.has(toolCallId)) return true;
+    if (this.backgroundContinuationForUpdate(worker)) return true;
+    if (!pending || worker.pendingTurn !== pending || !pending.promptSent || pending.promptReturned) return false;
+    const scope = pending.foregroundScope;
+    if (!scope) return true;
+    const receipt = await confirmKimiForeground(this.engineHomePath, worker.currentSessionId!, scope, receivedAt);
+    if (!receipt || worker.pendingTurn !== pending || pending.promptReturned) return false;
+    return !toolCallId || toolCallId.startsWith(`${receipt.turnId}:`);
+  }
+
   private async createAcpTerminal(
     worker: KimiWorker,
     request: CreateTerminalRequest,
   ): Promise<CreateTerminalResponse> {
     this.assertAcpTerminalSession(worker, request.sessionId);
+    const pending = worker.pendingTurn;
+    const receivedAt = Date.now();
+    if (kimiStreamsAutonomousTurns(worker.initialized)) await this.drainKimiSessionUpdates(worker);
+    if (!await this.allowsKimiReverseRequest(worker, pending, receivedAt)) throw new Error("Kimi ACP terminal request has no confirmed turn owner");
     const cwd = request.cwd ?? worker.workspacePath;
     if (!path.isAbsolute(cwd)) {
       throw new Error(`ACP terminal cwd must be absolute: ${cwd}`);
@@ -3282,6 +3541,10 @@ export class KimiAcpAdapter implements CodexAdapter {
       }
       spawnCwd = realCwd;
     }
+    this.assertAcpTerminalSession(worker, request.sessionId);
+    if (kimiStreamsAutonomousTurns(worker.initialized) && (worker.pendingTurn !== pending || pending?.promptReturned)) {
+      throw new Error("Kimi ACP terminal request lost its turn owner");
+    }
     const outputByteLimit = Math.min(
       MAX_ACP_TERMINAL_OUTPUT_BYTES,
       Math.max(0, Math.floor(request.outputByteLimit ?? DEFAULT_ACP_TERMINAL_OUTPUT_BYTES)),
@@ -3297,6 +3560,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
+    if (pending && worker.pendingTurn === pending) pending.observedWork = true;
     if (!child.stdout || !child.stderr) {
       this.killProcessTreeFn(child.pid);
       throw new Error("ACP terminal subprocess did not expose output pipes");
@@ -3582,6 +3846,9 @@ export class KimiAcpAdapter implements CodexAdapter {
       turnId: this.nextTurnId++,
       promptText: prompt,
       engineActivity: false,
+      observedWork: false,
+      retry: { count: 0 },
+      promptSent: false,
       promptReturned: false,
       assistantText: "",
       assistantBoundaryPending: false,
@@ -3641,30 +3908,47 @@ export class KimiAcpAdapter implements CodexAdapter {
         pending.failurePromise,
         pending.interruptionPromise,
       ]);
-      const result = await Promise.race([
+      pending.promptSent = true;
+      if (kimiStreamsAutonomousTurns(worker.initialized)) {
+        pending.foregroundScope = { prompt, sentAt: Date.now(), workspace: worker.workspacePath };
+      }
+      const reply = await Promise.race([
         worker.connection.agent.request(acpMethods.agent.session.prompt, {
           sessionId,
           prompt: [{ type: "text", text: prompt }],
-        }),
+        }).then((result) => ({ result }), (error: unknown) => ({ error })),
         pending.failurePromise,
       ]);
       pending.promptReturned = true;
-      // ACP can deliver a confirmed plan immediately before any terminal
-      // response. Drain accepted updates before retiring this turn.
+      // A terminal error can follow useful accepted updates. Drain them
+      // before deciding whether the prompt ran or showing its final status.
       await Promise.race([
         this.drainKimiSessionUpdates(worker),
         pending.failurePromise,
         pending.interruptionPromise,
       ]);
-      // Raced against the failure promise: eventChain delivery is best-effort,
-      // and with runtime timeouts disabled a hung onEngineEvent (e.g. a Lark
-      // API call that never settles) would otherwise pin pendingTurn forever —
-      // every later message then bounces off "already has an in-flight turn".
+      const stopReason = "result" in reply ? reply.result.stopReason : undefined;
+      const scope = pending.foregroundScope;
+      if (scope && (stopReason === "end_turn" || "error" in reply && reply.error instanceof RequestError && reply.error.code === -32603)) {
+        for (const earlier of takeKimiForegroundUpdates(scope)) {
+          if (!scope.receipt || earlier.receivedAt >= scope.receipt.at) {
+            await this.handleSessionUpdate(worker, { ...earlier.notification, arrival: { pending, at: earlier.receivedAt } }, true);
+          }
+        }
+        if (scope.overflowed) pending.observedWork = true;
+      }
+      const retry = settleKimiRetry(pending.retry, stopReason === "cancelled" ? "cancelled" : stopReason === "end_turn" ? "resumed" : "failed");
+      if (retry) this.queueEngineEvent(pending, { ...retry, sessionId });
+      // As with all turn callbacks, event delivery cannot outlive stop or the
+      // runtime watchdog.
       await Promise.race([
         pending.eventChain,
         pending.failurePromise,
         pending.interruptionPromise,
       ]);
+      if ("error" in reply) throw reply.error;
+      if (scope?.overflowed) throw new Error("Kimi ACP could not confirm all output within the ownership buffer");
+      const { result } = reply;
       if (result.stopReason === "cancelled") {
         throw pending.stopError ?? new EngineTurnCancelledError("Kimi ACP turn was cancelled");
       }
@@ -3689,7 +3973,9 @@ export class KimiAcpAdapter implements CodexAdapter {
       ]);
       return { text, usage: usageFromPromptResult(result) };
     } catch (error) {
-      const effectiveError = pending.stopError ?? (error instanceof Error ? error : new Error(String(error)));
+      if (pending.stopRequested || this.destroyed || error instanceof EngineTurnCancelledError) throw pending.stopError ?? error;
+      const effectiveError = normalizeKimiPromptError(pending.stopError ?? error, pending.observedWork);
+      if (effectiveError instanceof KimiPromptBusyError || effectiveError instanceof KimiPromptFailureError || effectiveError instanceof KimiTurnFailedError) throw effectiveError;
       throw this.withDiagnostics(worker, effectiveError);
     } finally {
       this.finishPendingTurn(worker, pending);
@@ -3801,7 +4087,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     throw new Error("Kimi answered the queued message, but its reply could not be read from the Kimi session.");
   }
 
-  private queueKimiSessionUpdate(worker: KimiWorker, notification: SessionNotification): Promise<void> {
+  private queueKimiSessionUpdate(worker: KimiWorker, notification: KimiAcceptedUpdate): Promise<void> {
     const reader = this.historyReaders.get(worker.connection);
     if (reader?.sessionId === notification.sessionId) { reader.add(notification.update); return Promise.resolve(); }
     if (notification.sessionId === worker.currentSessionId && notification.update.sessionUpdate === "config_option_update") {
@@ -3826,7 +4112,8 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
   }
 
-  private async handleSessionUpdate(worker: KimiWorker, notification: SessionNotification): Promise<void> {
+  private async handleSessionUpdate(worker: KimiWorker, notification: KimiAcceptedUpdate, acceptQuarantine = false): Promise<void> {
+    const { pending: acceptedPending, at: receivedAt } = notification.arrival;
     // The pipe is worker-owned, but ACP still carries an explicit session ID.
     // Child/late/foreign notifications cannot update this conversation merely
     // by arriving on the same transport.
@@ -3844,7 +4131,9 @@ export class KimiAcpAdapter implements CodexAdapter {
     if (worker.removed) {
       return;
     }
-    if (this.isIgnoredKimiHookTurnActive(worker, Date.now())) {
+    const ignored = worker.ignoredHookTurn;
+    if (this.isIgnoredKimiHookTurnActive(worker, Date.now())
+      && !(ignored?.nativeAutonomous && acceptedPending?.foregroundScope?.receipt && receivedAt < ignored.startedAt)) {
       return;
     }
     const continuation = this.backgroundContinuationForUpdate(worker);
@@ -3854,7 +4143,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     // Kimi forwards no ACP update for the turn that runs a queued prompt (its
     // reply is read from the wire): an update now belongs to another turn,
     // for example a review whose hold bound has passed.
-    const pending = continuation || worker.pendingTurn?.awaitingQueuedTurn ? null : worker.pendingTurn;
+    const pending = continuation || acceptedPending !== worker.pendingTurn || acceptedPending?.awaitingQueuedTurn ? null : acceptedPending;
     // Replayed history arrives with neither a foreground turn nor a retained
     // task-origin continuation, so it remains ignored. Kimi 0.33 can start a
     // synthetic task-origin turn after the foreground ACP prompt has returned;
@@ -3864,8 +4153,33 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
     const update = notification.update;
     const sessionId = worker.currentSessionId ?? notification.sessionId;
-    if (pending && ["agent_message_chunk", "agent_thought_chunk", "plan", "tool_call", "tool_call_update"].includes(update.sessionUpdate)) {
+    if (pending && ["notice", "agent_message_chunk", "agent_thought_chunk", "plan", "tool_call", "tool_call_update"].includes(update.sessionUpdate)) {
+      const scope = pending.foregroundScope;
+      if (scope && !acceptQuarantine) {
+        const receipt = await confirmKimiForeground(this.engineHomePath, sessionId, scope, receivedAt);
+        if (!receipt) {
+          if (!scope.receipt) holdKimiForegroundUpdate(scope, notification, receivedAt);
+          return;
+        }
+        for (const earlier of takeKimiForegroundUpdates(scope)) {
+          if (earlier.receivedAt >= receipt.at) await this.handleSessionUpdate(worker, { ...earlier.notification, arrival: { pending, at: earlier.receivedAt } }, true);
+        }
+      }
+      if (worker.removed || worker.pendingTurn !== pending) return;
+      if (update.sessionUpdate === "notice") {
+        const retry = kimiRetryNotice(update, pending.retry);
+        if (retry) this.queueEngineEvent(pending, { ...retry, sessionId });
+        return;
+      }
       pending.engineActivity = true;
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update"
+        || update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text.trim()) {
+        pending.observedWork = true;
+      }
+      if (update.sessionUpdate !== "plan") {
+        const retry = settleKimiRetry(pending.retry, "resumed");
+        if (retry) this.queueEngineEvent(pending, { ...retry, sessionId });
+      }
     }
 
     if (update.sessionUpdate === "agent_message_chunk") {
@@ -4115,7 +4429,8 @@ export class KimiAcpAdapter implements CodexAdapter {
   private backgroundContinuationTurnBusy(worker: KimiWorker): boolean {
     // An ignored duplicate review is still a turn Kimi runs: a prompt sent now
     // would be queued behind it and answered at once with an empty end_turn.
-    return worker.backgroundContinuations.size > 0 || this.isIgnoredKimiHookTurnRunning(worker, Date.now());
+    return worker.backgroundContinuations.size > 0
+      || !worker.ignoredHookTurn?.nativeAutonomous && this.isIgnoredKimiHookTurnRunning(worker, Date.now());
   }
 
   /** Hold a foreground prompt until no Kimi-owned turn is running, and show
@@ -4617,6 +4932,13 @@ export class KimiAcpAdapter implements CodexAdapter {
       // start is the end of the queued prompt's turn.
       this.endQueuedKimiTurn(queuedTurn, { status: "completed" });
     }
+    if (KIMI_NATIVE_AUTONOMOUS_ORIGINS.has(event.originKind)) {
+      const now = Date.now();
+      worker.activeHookTurn = undefined;
+      worker.ignoredHookTurn = { turnId: event.turnId, startedAt: now, nativeAutonomous: true };
+      this.armKimiTurnWatch(worker, this.hookTerminalGraceMs);
+      return;
+    }
     if (event.originKind !== "task") {
       // Kimi runs its queue in order: the first turn with an abandoned prompt's
       // text is that prompt's, even when a waiting message has the same text.
@@ -4624,6 +4946,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (abandoned >= 0) worker.abandonedQueuedPrompts.splice(abandoned, 1);
       const ownPrompt = Boolean(abandoned < 0 && pending && pending.kimiTurnId === undefined
         && kimiPromptMatches(event.prompt, pending.promptText));
+      const afterAutonomousTurn = worker.ignoredHookTurn?.nativeAutonomous === true;
       this.clearIgnoredKimiHookTurn(worker);
       if (worker.activeHookTurn?.originKind === "task") {
         const previous = worker.activeHookTurn.continuationTaskId
@@ -4640,6 +4963,8 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (pending && ownPrompt) {
         pending.kimiTurnId = event.turnId;
         if (event.originKind === "user") {
+          const scope = pending.foregroundScope;
+          if (scope && !scope.receipt) scope.receipt = { turnId: event.turnId, at: afterAutonomousTurn ? Date.now() : scope.sentAt };
           worker.foregroundPlanOwner = pending.onEngineEvent
             ? {
                 reader: new KimiContinuationPlanReader(event.turnId), onEngineEvent: pending.onEngineEvent,
@@ -4906,7 +5231,12 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
     const ended = await readKimiTurnEndFromWire(this.engineHomePath, sessionId, ignored.turnId).catch(() => undefined);
     if (ended && worker.ignoredHookTurn === ignored) {
-      this.clearIgnoredKimiHookTurn(worker);
+      if (ignored.nativeAutonomous) {
+        ignored.endedAt = Date.now();
+        this.resolveBackgroundContinuationWaiters(worker);
+      } else {
+        this.clearIgnoredKimiHookTurn(worker);
+      }
     }
   }
 
@@ -4981,6 +5311,10 @@ export class KimiAcpAdapter implements CodexAdapter {
       // The prompt's own turn ended after its ACP request had already returned.
       worker.activeHookTurn = undefined;
       this.endQueuedKimiTurn(pending, terminal);
+      return;
+    }
+    if (worker.ignoredHookTurn?.nativeAutonomous && !worker.activeHookTurn) {
+      await this.refreshIgnoredKimiHookTurnFromWire(worker);
       return;
     }
     if (this.consumeIgnoredKimiHookTerminal(worker)) {
@@ -5362,7 +5696,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     if (event.hookEventName === "TaskStarted") {
       // Foreground tools also use Kimi's task service. Only detached work can
       // outlive the foreground turn and therefore belongs in restart guards.
-      if (event.detached === false) {
+      if (event.detached === false || worker.ignoredHookTurn?.nativeAutonomous && this.isIgnoredKimiHookTurnRunning(worker, Date.now())) {
         return;
       }
       const now = Date.now();
@@ -5687,10 +6021,12 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
     this.markActivity(worker);
     const pendingAtRequest = worker.pendingTurn;
+    const receivedAt = Date.now();
     // ACP 1.x can dispatch this request before the preceding tool_call update
     // finishes processing. Drain it so background ownership and raw input are
     // available before the form is handed to a channel.
     await this.drainKimiSessionUpdates(worker);
+    if (!await this.allowsKimiReverseRequest(worker, pendingAtRequest, receivedAt, request.toolCallId ?? undefined)) return { action: "cancel" };
     const pending = pendingAtRequest ?? worker.pendingTurn;
     const continuation = pending ? undefined : this.backgroundContinuationForUpdate(worker);
     const toolCallId = request.toolCallId ?? undefined;
@@ -5823,10 +6159,12 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
     this.markActivity(worker);
     const pendingAtRequest = worker.pendingTurn;
+    const receivedAt = Date.now();
     // ACP SDK 1.x dispatches notifications and reverse requests concurrently.
     // Drain earlier tool_call updates before resolving the matching permission
     // request so raw input and detached-question ownership are available.
     await this.drainKimiSessionUpdates(worker);
+    if (!await this.allowsKimiReverseRequest(worker, pendingAtRequest, receivedAt, request.toolCall.toolCallId)) return { outcome: { outcome: "cancelled" } };
     // Keep the originating turn long enough to answer deny if /stop settles it
     // while the preceding update chain is draining.
     const pending = pendingAtRequest ?? worker.pendingTurn;
@@ -6201,6 +6539,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       return;
     }
     pending.stopError = error;
+    pending.stopRequested = true;
     pending.rejectInterruption(error);
     pending.approvalAbortController.abort(error);
     if (pending.promptReturned) {
@@ -6281,7 +6620,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     if (!stderr || normalized.message.includes(stderr)) {
       return normalized;
     }
-    return new Error(`${normalized.message}\n\nKimi stderr:\n${stderr}`);
+    return new Error(`${normalized.message}\n\nKimi stderr:\n${stderr}`, { cause: normalized });
   }
 
   private async emitEngineEvent(
@@ -6330,6 +6669,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         || worker.detachedQuestions.size > 0
         || worker.detachedApprovalControllers.size > 0
         || worker.activeHookTurn?.originKind === "task"
+        || this.isIgnoredKimiHookTurnRunning(worker, now)
         || now - worker.lastActivityAt < this.idleWorkerTtlMs
       ) {
         continue;

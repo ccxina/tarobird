@@ -25,6 +25,27 @@ export class AntigravityCommandStreamInterruptedError extends EngineIncompleteRe
   constructor(message: string) { super(message, "interrupted"); this.name = "AntigravityCommandStreamInterruptedError"; }
 }
 
+/** Kimi rejected the prompt before admission while a native turn was active. */
+export class KimiPromptBusyError extends Error {
+  constructor(options?: ErrorOptions) { super("Kimi did not accept the prompt because another turn is active", options); this.name = "KimiPromptBusyError"; }
+}
+
+/** Kimi ended its request with a structured error and no observed output or tools. */
+export class KimiPromptFailureError extends Error {
+  constructor(readonly nativeCode: string, override readonly cause: Error) {
+    super(`Kimi prompt failed (${nativeCode}): ${cause.message}`);
+    this.name = "KimiPromptFailureError";
+  }
+}
+
+/** Kimi reported a failed turn or lost a turn that already produced work. */
+export class KimiTurnFailedError extends EngineIncompleteResponseError {
+  constructor(override readonly cause: Error, readonly nativeCode?: string) {
+    super(`Kimi turn failed${nativeCode ? ` (${nativeCode})` : ""}: ${cause.message}`, "interrupted");
+    this.name = "KimiTurnFailedError";
+  }
+}
+
 /** Codex reported an unavailable model in a failed native turn. */
 export class CodexModelUnavailableError extends Error {
   constructor(message: string) { super(message); this.name = "CodexModelUnavailableError"; }

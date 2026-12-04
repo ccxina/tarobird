@@ -1,5 +1,6 @@
 import { SIDE_TOOL_INSTRUCTIONS } from "../codex/side-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
+import { KimiPromptBusyError, KimiPromptFailureError, KimiTurnFailedError } from "../codex/adapter.js";
 import type { AdapterUsage, AppPlatformTools, EngineSideAttachment, EngineSideSession, EngineStreamEvent, SideCapability } from "../codex/adapter.js";
 import type { SideDelivery } from "../client-protocol/side.js";
 import { SIDE_ANSWER_LIMIT, SIDE_ATTACHMENT_FILE_BYTES, SIDE_ATTACHMENT_IMAGE_BYTES, SIDE_ATTACHMENT_TOTAL_BYTES, SIDE_HISTORY_LIMIT, SIDE_LEASE_MS, sideErrorSchema, type SideAttachmentRef, type SideCapabilityView, type SideErrorCode, type SideReply, type SideScope, type SideView } from "../client-protocol/side.js";
@@ -13,6 +14,8 @@ export type SideAttachmentSupport = NonNullable<SideCapability["attachments"]>;
 const nativeImage = (mime: string) => /^image\/(png|jpe?g|gif|webp)$/i.test(mime);
 export function sideErrorCode(error: unknown): SideErrorCode {
   if (error instanceof SideSessionError) return error.code;
+  if (error instanceof KimiPromptBusyError) return "busy";
+  if (error instanceof KimiPromptFailureError || error instanceof KimiTurnFailedError) return "failed";
   const message = error instanceof Error ? error.message : "";
   const direct = sideErrorSchema.safeParse(message); if (direct.success) return direct.data;
   if (/abort|cancel/i.test(message)) return "cancelled";

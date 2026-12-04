@@ -5,6 +5,8 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { KimiAcpAdapter, type KimiChildProcess, type SpawnKimi } from "../src/codex/kimi-acp-adapter.js";
 import type { KimiHookEvent } from "../src/codex/kimi-hook-relay.js";
+import type { EngineStreamEvent } from "../src/codex/adapter.js";
+import { sideErrorCode } from "../src/core/side-sessions.js";
 
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, any>; result?: any; error?: any };
 
@@ -14,6 +16,7 @@ class FakeReadable extends EventEmitter {
 }
 
 class FakeServer {
+  agentVersion = "test";
   readonly messages: Message[] = [];
   readonly pendingPrompts = new Map<number | string, Message>();
   capabilities: Record<string, unknown> = { loadSession: true, sessionCapabilities: { list: {}, fork: {}, delete: {}, close: {} } };
@@ -43,13 +46,19 @@ class FakeServer {
     this.pendingPrompts.delete(id);
     this.send({ jsonrpc: "2.0", id, result });
   }
+  rejectPrompt(error: { code: number; message: string; data?: unknown }) {
+    const id = this.pendingPrompts.keys().next().value;
+    if (id === undefined) throw new Error("No pending side prompt");
+    this.pendingPrompts.delete(id);
+    this.send({ jsonrpc: "2.0", id, error });
+  }
   private handle(message: Message) {
     this.messages.push(message);
     if (!message.method) return;
     const reply = (result: unknown) => this.send({ jsonrpc: "2.0", id: message.id, result });
     const configOptions = [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "yolo", options: [{ value: "default", name: "Default" }, { value: "yolo", name: "YOLO" }] }];
     switch (message.method) {
-      case "initialize": return reply({ protocolVersion: 1, agentInfo: { name: "Fake Kimi", version: "test" }, agentCapabilities: this.capabilities, authMethods: [] });
+      case "initialize": return reply({ protocolVersion: 1, agentInfo: { name: "Fake Kimi", version: this.agentVersion }, agentCapabilities: this.capabilities, authMethods: [] });
       case "session/new": return reply({ sessionId: this.sessionId, configOptions });
       case "session/fork":
         if (this.forkError) return this.send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Internal error", data: { details: this.forkError } } });
@@ -129,6 +138,37 @@ const ask = (side: Awaited<ReturnType<KimiAcpAdapter["openSideSession"]>>, text:
   side.send({ text, onEngineEvent: () => {}, abortSignal: signal });
 
 describe("Kimi native side forks", () => {
+  it("keeps side retry notices and rejected native output out of the side answer", async () => {
+    const h = harness((server, index) => { if (index === 2) server.agentVersion = "2.9.0"; });
+    try {
+      await idleParent(h);
+      const side = await h.adapter.openSideSession({ sourceSessionId: "kimi-parent" });
+      const server = h.children[1]!.server;
+      expect(server.requests("initialize")[0]?.params?.clientCapabilities).toEqual({ session: { notices: {} } });
+      const events: EngineStreamEvent[] = [];
+      const send = () => side.send({ text: "Test", abortSignal: new AbortController().signal, onEngineEvent(event) { events.push(event); } });
+      const rejected = send().catch((error: unknown) => error);
+      await waitFor(() => server.pendingPrompts.size === 1);
+      server.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Native continuation" } }, "kimi-fork");
+      server.rejectPrompt({ code: -32600, message: "another turn is already in progress", data: { code: "turn.agent_busy" } });
+      expect(sideErrorCode(await rejected)).toBe("busy");
+      expect(events).toEqual([]);
+
+      const accepted = send();
+      void accepted.catch(() => undefined);
+      await waitFor(() => server.pendingPrompts.size === 1);
+      server.update({ sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)" }, "kimi-fork");
+      server.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Accepted" } }, "kimi-fork");
+      server.respondPrompt();
+      await expect(accepted).resolves.toMatchObject({ text: "Accepted" });
+      expect(events).toContainEqual(expect.objectContaining({ type: "engine_retry", status: "waiting" }));
+      expect(events.filter((event) => event.type === "assistant_text")).toEqual([{ type: "assistant_text", text: "Accepted", delta: true }]);
+      expect(server.requests("session/prompt")).toHaveLength(2);
+    } finally {
+      await h.adapter.destroy();
+    }
+  });
+
   it("reports native, non-concurrent, permission-enforced, deleted-on-close capability", () => {
     expect(harness().adapter.sideCapability()).toEqual({ context: "native", concurrent: false, readOnly: "enforced", residue: "deleted-on-close", seesInProgressTurn: false, attachments: { images: true, files: "text", paths: true } });
   });
