@@ -19,6 +19,7 @@ import "../../src/porcelain-details.css";
 
 const query = new URLSearchParams(location.search);
 const watchRun = query.get("watchRun") === "1";
+const legacyStorage = query.get("legacyStorage") === "1";
 if (query.get("lang") === "en") setLocale("en");
 document.documentElement.dataset.theme = query.get("theme") ?? "light";
 document.documentElement.dataset.palette = query.get("palette") ?? "mono";
@@ -324,7 +325,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
 
   const connection = {
     identity: { hubPublicKey: kind === "mac" ? pkMac : kind === "win" ? pkWin : pkSrv },
-    teamworkAvailable: true,
+    teamworkAvailable: !legacyStorage,
     isReadOnly: false,
     state: {
       status: online ? "online" : "offline",
@@ -641,6 +642,10 @@ const hosts: AdhdHost[] = [
 
 teamworkRuntime.setHostsProvider(() => hosts);
 const fixtureTarget = teamworkStorageTarget(hosts[0]?.connection);
+if (legacyStorage && fixtureTarget.key) {
+  const key = `tarobird:teamwork:workflows:v1:${fixtureTarget.key}`;
+  if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
+}
 
 function AppFixture() {
   const [closed, setClosed] = useState(false);

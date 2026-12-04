@@ -153,6 +153,39 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(search).toHaveValue("window");
   });
 
+  test("legacy Hub quota errors keep the unsaved draft and report unpersisted run history", async ({ page }) => {
+    await page.goto(`${baseUrl}?watchRun=1&legacyStorage=1`);
+    const name = page.getByRole("textbox", { name: "工作流名称" });
+    const original = "动态全链路仿真流";
+    await expect(name).toHaveValue(original);
+    const fillStorage = () => page.evaluate(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("tarobird:teamwork:")) throw new DOMException("Fixture storage is full", "QuotaExceededError");
+        return setItem.call(this, key, value);
+      };
+    });
+    await fillStorage();
+    await name.fill("Quota rejected fixture edit");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("无法写入 Team work 本地存储");
+    await expect(page.getByText("Team work 工作流已保存", { exact: true })).toHaveCount(0);
+
+    await page.getByRole("button", { name: "返回聊天" }).click();
+    const dialog = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    await dialog.getByRole("button", { name: "保存并离开" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("无法写入 Team work 本地存储");
+    await dialog.getByRole("button", { name: "放弃修改" }).click();
+    await expect(page.getByTestId("closed-state")).toBeVisible();
+    await page.reload();
+    await expect(name).toHaveValue(original);
+
+    await fillStorage();
+    await page.getByRole("button", { name: "启动监听流" }).click();
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("本次 Team work 运行记录未能保存到本地存储");
+  });
+
   test("adds conversations & Bots across hosts, connects edges, authorizes cross-host checkbox inline, switches layouts, uses Undo/Redo & MiniMap, and opens Legacy Agent Bus", async ({ page }) => {
     const errors: string[] = [];
     page.on("pageerror", err => errors.push(err.message));

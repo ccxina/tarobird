@@ -94,6 +94,7 @@ import {
   listTeamworkWorkflows,
   readTeamworkDetail,
   type TeamworkStorageTarget,
+  TeamworkLocalStorageError,
   mergeTeamworkBindings,
   updateTeamworkDraft,
   workflowConfig,
@@ -101,6 +102,11 @@ import {
 import "./teamwork.css";
 
 const NO_PERMISSION_CHECKS: TeamworkCrossHostPermissionCheck[] = [];
+
+function workflowError(error: unknown, fallback: string): string {
+  if (error instanceof TeamworkLocalStorageError) return t("无法写入 Team work 本地存储。请检查此设备的存储空间后重试。");
+  return error instanceof Error ? error.message : fallback;
+}
 
 function runIsActive(run?: TeamworkRun): boolean {
   return run?.status === "running" || run?.status === "watching";
@@ -258,6 +264,7 @@ export function TeamworkWorkspace({
   const [goal, setGoal] = useState("");
   const [activeRun, setActiveRun] = useState<TeamworkRun | undefined>(undefined);
   const [runHistory, setRunHistory] = useState<TeamworkRun[]>([]);
+  const [runStorageFailure, setRunStorageFailure] = useState(false);
   const runningRun = runHistory.find(runIsActive) ?? (runIsActive(activeRun) ? activeRun : undefined);
   const workflowIsExecuting = currentWorkflow && teamworkRuntime.isRunning(target, currentWorkflow.id);
   const running = !!runningRun || !!workflowIsExecuting;
@@ -266,9 +273,13 @@ export function TeamworkWorkspace({
 
   useEffect(() => {
     const wfId = currentWorkflow?.id;
-    if (!wfId) return;
+    if (!wfId) {
+      setRunStorageFailure(false);
+      return;
+    }
     let lastLive: TeamworkRun | undefined;
     const syncLive = () => {
+      setRunStorageFailure(teamworkRuntime.hasRunStorageFailure(target, wfId));
       const liveRun = teamworkRuntime.getRun(target, wfId);
       if (liveRun === lastLive && !liveRun) return;
       lastLive = liveRun;
@@ -597,6 +608,7 @@ export function TeamworkWorkspace({
     savingRef.current = true;
     setSaving(true);
     setErrorBanner("");
+    setStatusBanner("");
     try {
       const parsed = teamworkWorkflowConfigSchema.parse(config);
       let saved: TeamworkWorkflow;
@@ -617,7 +629,7 @@ export function TeamworkWorkspace({
       setWorkflows(list);
       return saved;
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : t("保存工作流失败"));
+      setErrorBanner(workflowError(err, t("保存工作流失败")));
       return undefined;
     } finally {
       savingRef.current = false;
@@ -670,7 +682,7 @@ export function TeamworkWorkspace({
         resetToBlankWorkflow();
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : t("删除工作流失败"));
+      setErrorBanner(workflowError(err, t("删除工作流失败")));
     }
   };
 
@@ -1362,7 +1374,13 @@ export function TeamworkWorkspace({
         </div>
       )}
 
-      {(errorBanner || statusBanner) && (
+      {runStorageFailure && (
+        <div className="teamwork-perm-bar" role="alert">
+          {t("本次 Team work 运行记录未能保存到本地存储。")}
+        </div>
+      )}
+
+      {!pendingLeaveAction && (errorBanner || statusBanner) && (
         <div
           className="teamwork-perm-bar"
           style={{
@@ -2418,6 +2436,7 @@ export function TeamworkWorkspace({
           showHost={false}
         >
           <p>{t("是否保存当前 Team work 画布的修改？后台正在运行的任务不会因为离开界面而中断。")}</p>
+          {errorBanner && <p className="error-text" role="alert">{errorBanner}</p>}
           <footer>
             <button type="button" disabled={saving} onClick={() => setPendingLeaveAction(undefined)}>{t("继续编辑")}</button>
             <button

@@ -38,19 +38,88 @@ function makeConnection(hostKey: string, userId: string, role = "owner", teamwor
   return { state, http, connection: { identity: { hubPublicKey: hostKey }, state, isReadOnly: false, teamworkAvailable, http } as unknown as HubConnection };
 }
 
-function stubBrowserStorage() {
+function stubBrowserStorage(canWrite = () => true) {
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => storage.set(key, value),
+    setItem: (key: string, value: string) => {
+      if (!canWrite()) throw new DOMException("Fixture storage is full", "QuotaExceededError");
+      storage.set(key, value);
+    },
   });
   vi.stubGlobal("window", new EventTarget());
 }
 
 describe("Teamwork storage identity", () => {
-  beforeEach(stubBrowserStorage);
+  beforeEach(() => stubBrowserStorage());
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["local", "legacy Hub"])("rejects writes at quota and preserves %s data on reopen", async (mode) => {
+    let writable = true;
+    stubBrowserStorage(() => writable);
+    const legacy = makeConnection("legacy_host", "owner_a", "owner", false);
+    const target = mode === "local" ? teamworkStorageTarget() : teamworkStorageTarget(legacy.connection);
+    const original = await createTeamworkWorkflow(config, target);
+    const originalRun = { ...run, workflowId: original.id };
+    await saveTeamworkRun(original.id, originalRun, target);
+    writable = false;
+    const changed = { ...config, name: "Unsaved edit" };
+    const writes = [
+      () => createTeamworkWorkflow(changed, target),
+      () => updateTeamworkWorkflow(original.id, original.revision, changed, target),
+      () => saveTeamworkRun(original.id, { ...originalRun, id: "new_run" }, target),
+      () => deleteTeamworkWorkflow(original.id, original.revision, target),
+    ];
+    const results = [];
+    for (const write of writes) results.push((await Promise.allSettled([write()]))[0]);
+    expect(results).toEqual(writes.map(() => ({
+      status: "rejected", reason: expect.objectContaining({ message: "teamwork_local_storage_failed" }),
+    })));
+
+    expect(await listTeamworkWorkflows(target)).toEqual([expect.objectContaining({
+      id: original.id, name: original.name, revision: original.revision, latestRun: originalRun,
+    })]);
+    expect((await readTeamworkDetail(original.id, target))?.runs).toEqual([originalRun]);
+  });
+
+  it("rejects an offline Hub run cache write while retaining the last saved snapshot", async () => {
+    let writable = true;
+    stubBrowserStorage(() => writable);
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    host.http.mockResolvedValueOnce({ items: [workflow] }).mockResolvedValueOnce(run);
+    const target = teamworkStorageTarget(host.connection);
+    await listTeamworkWorkflows(target);
+    await saveTeamworkRun(workflow.id, run, target);
+
+    host.state.status = "offline";
+    writable = false;
+    await expect(saveTeamworkRun(workflow.id, { ...run, id: "offline_run" }, target))
+      .rejects.toThrow("teamwork_local_storage_failed");
+    await expect(updateTeamworkWorkflow(workflow.id, workflow.revision, config, target))
+      .rejects.toThrow("teamwork_host_offline");
+    expect(await readTeamworkDetail(workflow.id, target)).toMatchObject({
+      workflow: { latestRun: run }, runs: [run],
+    });
+    expect(host.http).toHaveBeenCalledTimes(2);
+  });
+
+  it("continues authoritative Hub reads and writes when the cache is full", async () => {
+    stubBrowserStorage(() => false);
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    host.http.mockResolvedValueOnce({ items: [workflow] }).mockResolvedValueOnce(workflow)
+      .mockResolvedValueOnce(workflow).mockResolvedValueOnce(run).mockResolvedValueOnce({ ok: true });
+
+    await expect(listTeamworkWorkflows(target)).resolves.toEqual([workflow]);
+    await expect(createTeamworkWorkflow(config, target)).resolves.toEqual(workflow);
+    await expect(updateTeamworkWorkflow(workflow.id, workflow.revision, config, target)).resolves.toEqual(workflow);
+    await expect(saveTeamworkRun(workflow.id, run, target)).resolves.toBeUndefined();
+    await expect(deleteTeamworkWorkflow(workflow.id, workflow.revision, target)).resolves.toBeUndefined();
+    expect(host.http.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "POST", "PUT", "POST", "DELETE"]);
+  });
 
   it("chooses the explicit host for both lists and canvases even when another host is online", () => {
     const first = makeConnection("host_a", "owner_a");
@@ -90,7 +159,8 @@ describe("Teamwork storage identity", () => {
     expect(await readTeamworkDetail(workflow.id, teamworkStorageTarget(owner.connection))).toBeUndefined();
     const created = await createTeamworkWorkflow({ ...workflowConfig(), name: "Host-only workflow" }, teamworkStorageTarget(owner.connection));
     expect(await listTeamworkWorkflows(teamworkStorageTarget(owner.connection))).toEqual([created]);
-    expect(await listTeamworkWorkflows()).toEqual([workflow]);
+    expect(await listTeamworkWorkflows()).toEqual([{ ...workflow, latestRun: run, updatedAt: run.finishedAt }]);
+    expect(JSON.parse(localStorage.getItem("tarobird:teamwork:workflows:v1")!)).toEqual([workflow]);
   });
 });
 
@@ -99,7 +169,7 @@ function workflowConfig() {
 }
 
 describe("Teamwork Hub storage", () => {
-  beforeEach(stubBrowserStorage);
+  beforeEach(() => stubBrowserStorage());
 
   afterEach(() => vi.unstubAllGlobals());
 
@@ -204,7 +274,7 @@ describe("Teamwork Hub storage", () => {
 });
 
 describe("Teamwork runtime storage target", () => {
-  beforeEach(stubBrowserStorage);
+  beforeEach(() => stubBrowserStorage());
 
   afterEach(() => {
     vi.useRealTimers();
