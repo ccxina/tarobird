@@ -2409,7 +2409,7 @@ async function runNormalizedCoreMessage(
         const bodyText = backgroundTaskBody(event, locale);
         const replyTo = backgroundTaskReplyTo(event, normalized.messageId, input.channel.profile);
         const context = backgroundTaskContext(event, locale);
-        const background = event.origin && context ? { origin: event.origin, context, status: event.reason === "engine_exit" ? "interrupted" : event.status } : undefined;
+        const background = event.origin && context ? { origin: event.origin, context, status: event.reason === "engine_exit" ? "interrupted" : event.status, contentKind: event.contentKind } : undefined;
         const headerText = renderCoreBackgroundTaskHeader(locale, event.status);
         const notificationText = [headerText, context, bodyText.trim()].filter(Boolean).join("\n");
         const notificationFallbackText = [headerText, context, cleanCardText(bodyText, locale)].filter(Boolean).join("\n");

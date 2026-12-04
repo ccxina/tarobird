@@ -1,3 +1,5 @@
+import { backgroundTaskNotice } from "../../src/client-protocol/background-task.js";
+import { anyRun, isRunActive } from "../../src/client-protocol/run.js";
 import type { Message } from "../../src/client-protocol/index.js";
 import { isTranscriptionMessage } from "../../src/client-protocol/voice-presentation.js";
 import { isAgentBusRecord } from "./agent-bus-record.js";
@@ -12,6 +14,17 @@ export type AgentState = "idle" | "working" | "done" | "failed" | "ask";
 /** `at` is the Host time of the reply or request that decided the state. */
 export type AgentSignal = { state: AgentState; at: number };
 export const IDLE_AGENT: AgentSignal = Object.freeze({ state: "idle", at: 0 });
+
+/** Read-only Kimi follow-up work shares the activity projection, without
+ * changing the delivery or reply status of the original user message. */
+export function isNativeConversationWork(message: Message): boolean {
+  return message.authorType === "bot" && message.status === "complete" && !message.forwardedFrom && !message.historyContext
+    && message.blocks.some(block => {
+      if (block.type !== "card" || block.extra?.scopedRun === undefined || !backgroundTaskNotice(block)?.conversationWork) return false;
+      const run = anyRun(block);
+      return !!run && isRunActive(run.phase);
+    });
+}
 
 /** Keep only the newest reply per Bot. Forwarded copies, mirrored Agent Bus
  * records and Host transcription cards are not this conversation's own turn. */
@@ -32,7 +45,7 @@ export function projectReply(activity: ReplyActivity, message: Message, at: numb
  * Only active IDs/timestamps are retained; terminal updates remove their ID. */
 export function projectWorkingReply(activity: Pick<ReplyActivity, "workingReplies">, message: Message, at: number): void {
   const working = activity.workingReplies ??= {};
-  if (message.authorType === "bot" && !message.forwardedFrom && !isAgentBusRecord(message) && !isTranscriptionMessage(message) && message.status === "streaming") working[message.id] = at;
+  if (message.authorType === "bot" && !message.forwardedFrom && !isAgentBusRecord(message) && !isTranscriptionMessage(message) && (message.status === "streaming" || isNativeConversationWork(message))) working[message.id] = at;
   else delete working[message.id];
 }
 

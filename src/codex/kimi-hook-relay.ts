@@ -40,11 +40,13 @@ export type KimiHookEvent =
       sessionId: string;
       cwd?: string;
       stopHookActive?: boolean;
+      turnId?: string;
     }
   | {
       hookEventName: "StopFailure";
       sessionId: string;
       cwd?: string;
+      turnId?: string;
       errorType?: string;
       errorMessage?: string;
     }
@@ -216,6 +218,7 @@ export function parseKimiHookEvent(input: unknown): KimiHookEvent | null {
       hookEventName,
       sessionId,
       ...(cwd ? { cwd } : {}),
+      ...(optionalIdentifier(raw.turn_id) ? { turnId: optionalIdentifier(raw.turn_id) } : {}),
       ...(typeof raw.stop_hook_active === "boolean" ? { stopHookActive: raw.stop_hook_active } : {}),
     };
   }
@@ -225,6 +228,7 @@ export function parseKimiHookEvent(input: unknown): KimiHookEvent | null {
       hookEventName,
       sessionId,
       ...(cwd ? { cwd } : {}),
+      ...(optionalIdentifier(raw.turn_id) ? { turnId: optionalIdentifier(raw.turn_id) } : {}),
       ...(optionalString(raw.error_type) ? { errorType: optionalString(raw.error_type) } : {}),
       ...(optionalString(raw.error_message) ? { errorMessage: optionalString(raw.error_message) } : {}),
     };

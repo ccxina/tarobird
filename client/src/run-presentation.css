@@ -202,3 +202,5 @@
 :root .message .native-run.is-scoped .scoped-task-description .card-text>.markdown{font-size:inherit;line-height:inherit}
 .scoped-task-description .markdown :is(h1,h2,h3,h4,h5,h6){font-size:1em;font-weight:600}
 @media(max-width:760px),(hover:none) and (pointer:coarse){.scoped-task-description-heading>button{min-height:44px}}
+
+.run-command-output { white-space: pre-wrap; overflow-wrap: anywhere; }

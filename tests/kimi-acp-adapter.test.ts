@@ -1400,6 +1400,7 @@ describe("KimiAcpAdapter", () => {
       if (output) {
         expect(event.reason).toBeUndefined();
         expect(event.text).toContain("Test Files  3 failed | 773 passed");
+        expect(event).toMatchObject({ contentKind: "command_output" });
         // One card's worth, from the end: the reason is at the bottom of a long log.
         expect(event.text.length).toBeLessThan(4_500);
         expect(event.text.startsWith("…")).toBe(true);
@@ -4264,6 +4265,55 @@ describe("KimiAcpAdapter", () => {
       }
       return server;
     }
+
+    it.each(["Stop", "StopFailure", "Interrupt", "wire", "disconnect"] as const)(
+      "publishes conversation activity after two process completions and settles it on %s",
+      async terminal => {
+        const root = await mkdtemp(path.join(os.tmpdir(), "kimi-autonomous-work-"));
+        const harness = createHarness(), events: EngineStreamEvent[] = [], nextEvents: EngineStreamEvent[] = [];
+        const adapter = new KimiAcpAdapter("kimi", {
+          ...adapterOptions(harness), engineHomePath: root, hookRelayEnabled: true, hookTerminalGraceMs: 0,
+        });
+        try {
+          const server = await reviewTwoTasks(harness, adapter, events);
+          const work = () => events.filter((event): event is Extract<EngineStreamEvent, { type: "scoped" }> => event.type === "scoped" && event.event.type === "scope_status");
+          const prior = work().length;
+          await postKimiHook(harness, { hook_event_name: "TurnStarted", turn_id: "19", origin_kind: "task", prompt: taskNotification("bash-steered-b") });
+          server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "read-sample", title: "Read", kind: "read", status: "completed", rawInput: { path: "sample.md" }, rawOutput: "Sample." });
+          server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "grep-sample", title: "Grep", kind: "search", status: "completed", rawInput: { pattern: "sample" }, rawOutput: "one match" });
+          await expect.poll(() => work().slice(prior)).toMatchObject([
+            { detached: true, conversationWork: true, event: { status: "running" } },
+          ]);
+          expect(adapter.isSessionInputBlocked(server.sessionId)).toBe(true);
+          expect(adapter.isSessionInputBlocked("another-session")).toBe(false);
+          await postKimiHook(harness, { hook_event_name: "Stop", turn_id: "18", stop_hook_active: false });
+          expect(adapter.isSessionInputBlocked(server.sessionId)).toBe(true);
+          const next = adapter.sendUserMessage(server.sessionId, { text: "Continue once", files: [], onEngineEvent: event => { nextEvents.push(event); } });
+          void next.catch(() => undefined);
+          await waitFor(() => nextEvents.some(event => event.type === "background_review_wait" && event.status === "started"));
+          expect(server.prompts).toHaveLength(1);
+          if (terminal === "disconnect") harness.children[0].close(null, "SIGTERM");
+          else if (terminal === "wire") await writeKimiWire(root, [{ type: "turn.ended", turnId: 19, reason: "completed", time: 1 }]);
+          else await postKimiHook(harness, { hook_event_name: terminal, turn_id: "19", stop_hook_active: false });
+          await expect.poll(() => work().slice(prior)).toMatchObject([
+            { event: { status: "running" } },
+            { scope: work().at(prior)?.scope, event: { status: terminal === "Stop" || terminal === "wire" ? "done" : terminal === "StopFailure" ? "error" : "stopped" } },
+          ]);
+          expect(adapter.isSessionInputBlocked(server.sessionId)).toBe(false);
+          if (terminal === "disconnect") {
+            await expect(next).rejects.toThrow();
+            expect(server.prompts).toHaveLength(1);
+          } else {
+            await waitFor(() => server.prompts.length === 2);
+            server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Continued once." } });
+            server.respondPrompt();
+            await expect(next).resolves.toMatchObject({ text: "Continued once." });
+            expect(server.prompts).toHaveLength(2);
+            expect(nextEvents.filter(event => event.type === "scoped")).toEqual([]);
+          }
+        } finally { await adapter.destroy(); await rm(root, { recursive: true, force: true }); }
+      },
+    );
 
     it("holds a user prompt until Kimi's ignored task-origin turn really ends, even after five seconds", async () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "kimi-acp-ignored-task-turn-hold-test-"));

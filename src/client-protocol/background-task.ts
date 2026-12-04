@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /** Additive card metadata; older clients retain the readable fallback. No
  * native session/tool IDs or cross-conversation navigation targets are stored. */
-export const backgroundTaskSchema = z.object({ version: z.literal(1), origin: z.enum(["bound", "unattributed"]), status: z.enum(["running", "done", "error", "stopped", "unknown"]).optional(), delivery: z.literal("unconfirmed").optional() });
+export const backgroundTaskSchema = z.object({ version: z.literal(1), origin: z.enum(["bound", "unattributed"]), status: z.enum(["running", "done", "error", "stopped", "unknown"]).optional(), delivery: z.literal("unconfirmed").optional(), contentKind: z.literal("command_output").optional(), conversationWork: z.literal(true).optional() });
 export type BackgroundTaskNotice = z.infer<typeof backgroundTaskSchema>;
 export function backgroundTaskNotice(block: { extra?: Record<string, unknown> }): BackgroundTaskNotice | undefined {
   const parsed = backgroundTaskSchema.safeParse(block.extra?.backgroundTask);

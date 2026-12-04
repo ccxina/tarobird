@@ -16,6 +16,7 @@ type Foreground = { apply(event: EngineStreamEvent): Promise<void>; isFinished?(
 type ScopeState = {
   owner: object; groupId: string; context: Context; scope: RunScope; origin: "bound" | "unattributed";
   record: RunRecord; status: string; body: string; detached: boolean; background: boolean; closed: boolean;
+  conversationWork?: true;
   messageId?: string; tail: Promise<unknown>; timer?: ReturnType<typeof setTimeout>; touchedAt: number;
 };
 type Registry = { states: Map<string, ScopeState>; forgotten: Map<string, { owner: object; foregroundOnly: boolean }> };
@@ -40,18 +41,18 @@ function statusText(state: ScopeState): string {
   if (state.status === "interrupted") return hostT(locale, "后续处理已中断。");
   if (state.status === "error") return hostT(locale, "后续处理未完成。");
   if (state.status === "partial") return hostT(locale, "引擎未确认最终状态。");
-  return hostT(locale, "正在继续处理，可在过程详情查看公开步骤。");
+  return hostT(locale, state.conversationWork ? "正在继续处理。" : "正在继续处理，可在过程详情查看公开步骤。");
 }
 function childFinishedBody(state: ScopeState): string {
   const note = hostT(state.context.locale, "子代理执行已结束。");
   return state.body.includes(note) ? state.body : [state.body, note].filter(Boolean).join("\n\n");
 }
-function card(state: ScopeState, finalBody?: string, finalStatus?: string): Record<string, unknown> | null {
+function card(state: ScopeState, finalBody?: string, finalStatus?: string, contentKind?: Notification["contentKind"]): Record<string, unknown> | null {
   const { locale } = state.context;
   const body = finalBody ?? (state.body || statusText(state));
   const header = state.background ? renderBackgroundTaskHeader(locale, finalStatus ?? (state.closed ? state.status : "running"))
     : hostT(locale, "子代理过程");
-  const background = state.background ? { origin: state.origin, context: backgroundTaskContext({ origin: state.origin }, locale)!, status: finalStatus ?? (state.closed ? state.status : "running") } : undefined;
+  const background = state.background ? { origin: state.origin, context: backgroundTaskContext({ origin: state.origin }, locale)!, status: finalStatus ?? (state.closed ? state.status : "running"), conversationWork: state.conversationWork, contentKind } : undefined;
   const rendered = renderCoreNotificationCard(header, body, locale, background, "gateway");
   // Only bound background subagents share a parent-turn group. Review scopes
   // carry the final report and remain standalone, as do unattributed scopes.
@@ -149,7 +150,7 @@ export function createScopedRunPresentation(context: Context): {
           if (canAttach) await options.foreground!.apply(event);
           return true;
         }
-        state = { owner, groupId, context, scope, origin: event.origin, record: createRunRecord(), status: "running", body: "", detached: false, background: scope.kind === "background" || !!event.detached, closed: false, tail: Promise.resolve(), touchedAt: Date.now() };
+        state = { owner, groupId, context, scope, origin: event.origin, record: createRunRecord(), conversationWork: event.conversationWork, status: "running", body: "", detached: false, background: scope.kind === "background" || !!event.detached, closed: false, tail: Promise.resolve(), touchedAt: Date.now() };
         state.record.rootScopeId = scope.id;
         // Claim before any asynchronous publication: one stdout batch can invoke
         // this callback repeatedly without awaiting the first invocation.
@@ -184,7 +185,7 @@ export function createScopedRunPresentation(context: Context): {
       }
       if (isRoot && inner.type === "scope_status" && inner.status !== "running") {
         state.closed = true;
-        state.status = inner.status === "done" ? scope.kind === "background" ? "delivering" : "done"
+        state.status = inner.status === "done" ? scope.kind === "background" && !state.conversationWork ? "delivering" : "done"
           : inner.status === "stopped" ? "interrupted" : inner.status === "unknown" ? "partial" : inner.status;
         if (scope.kind === "subagent" && inner.status === "done") state.body = childFinishedBody(state);
       }
@@ -209,9 +210,10 @@ export async function finishScopedRunPresentation(input: Pick<Context, "channel"
   return await serial(state, async () => {
     const status = event.status?.trim().toLowerCase() ?? "";
     const completed = ["done", "completed", "success", "succeeded"].includes(status);
-    state.status = !deliveryConfirmed ? "partial" : ["failed", "error"].includes(status) ? "error"
-      : event.reason === "engine_exit" || ["stopped", "interrupted", "cancelled", "canceled", "aborted", "killed"].includes(status) ? "interrupted"
-      : completed ? "done" : "partial";
+    const interrupted = event.reason === "engine_exit" || event.note === "review_interrupted"
+      || ["stopped", "interrupted", "cancelled", "canceled", "aborted", "killed"].includes(status);
+    state.status = !deliveryConfirmed ? "partial" : interrupted ? "interrupted"
+      : ["failed", "error"].includes(status) ? "error" : completed ? "done" : "partial";
     const { locale } = state.context;
     let body = backgroundTaskBody(event, locale);
     if (event.settlesCurrentTurn) body = hostT(locale, "结果已并入本轮回复。");
@@ -224,7 +226,7 @@ export async function finishScopedRunPresentation(input: Pick<Context, "channel"
     }
     if ((event.settlesCurrentTurn || event.suppressUserDelivery) && !state.messageId) return false;
     const finalStatus = state.status === "done" ? "completed" : state.status === "error" ? "failed" : state.status === "interrupted" ? "interrupted" : "unknown";
-    const finalCard = card(state, body, finalStatus);
+    const finalCard = card(state, body, finalStatus, event.suppressUserDelivery || event.settlesCurrentTurn ? undefined : event.contentKind);
     if (!finalCard) { state.body = statusText(state); await publish(state); return false; }
     // A card carrying the user-facing report never collapses into a group row.
     if (!event.settlesCurrentTurn && !event.suppressUserDelivery) delete finalCard.appScopedGroup;

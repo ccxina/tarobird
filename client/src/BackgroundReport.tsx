@@ -31,13 +31,15 @@ export function BackgroundReport({ block, message, connection, source }: {
   const [opened, open] = useState<string>();
   useLayoutEffect(() => { open(current => hostActive && current === key ? current : undefined); }, [hostActive, key]);
   useMessageOverlay(message.id, opened === key && hostActive);
-  const { needsReader, preview } = useRunReportPreview(runProse(block).map(entry => entry.text!).join("\n\n"), false);
-  const status = backgroundTaskNotice(block)?.delivery === "unconfirmed" ? t("交付未确认") : conversationPreview(block.elements[0]?.text ?? "") || t("后台任务");
+  const notice = backgroundTaskNotice(block)!;
+  const commandOutput = notice.contentKind === "command_output";
+  const { needsReader, preview } = useRunReportPreview(runProse(block).map(entry => entry.text!).join("\n\n"), false, commandOutput);
+  const status = notice.delivery === "unconfirmed" ? t("交付未确认") : conversationPreview(block.elements[0]?.text ?? "") || t("后台任务");
   return <section ref={card} tabIndex={-1} className="native-run is-scoped background-report" aria-label={t("后台任务结果")}>
     <div className="native-run-heading"><span className="run-scope-heading"><GitBranch size={14}/>{status}</span></div>
-    <BackgroundTaskReference notice={backgroundTaskNotice(block)!} message={message} source={source} compact/>
+    <BackgroundTaskReference notice={notice} message={message} source={source} compact/>
     {preview}
-    {needsReader && <div className="native-run-actions"><button type="button" className="run-report-trigger" ref={trigger} onClick={() => open(key)}>{t("查看完整回复")}</button></div>}
+    {needsReader && <div className="native-run-actions"><button type="button" className="run-report-trigger" ref={trigger} onClick={() => open(key)}>{t(commandOutput ? "查看命令输出" : "查看完整回复")}</button></div>}
     {opened === key && hostActive && createPortal(<RunReport key={key} status={status} block={block} message={message} source={source} close={() => open(undefined)} returnFocus={reportFocus}/>, document.body)}
   </section>;
 }

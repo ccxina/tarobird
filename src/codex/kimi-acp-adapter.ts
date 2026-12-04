@@ -70,6 +70,7 @@ import type {
   EngineSessionRestartOptions,
   EngineSessionRestartResult,
   EngineStreamEvent,
+  ScopedEngineEvent,
   ExternalSessionInfo,
   SideCapability,
   NativeHistoryAnchor,
@@ -312,9 +313,17 @@ type KimiBackgroundContinuation = {
   terminalTimer?: ReturnType<typeof setTimeout>;
   pendingTerminal?: KimiHookTerminal;
   taskOriginReviewStarted?: boolean;
+  work?: KimiConversationWork;
   lateAfterFallback?: boolean;
   suppressUserDelivery?: boolean;
   startedInTurnId?: number;
+};
+
+type KimiConversationWork = {
+  turnId: string;
+  scopeId: string;
+  origin: "bound" | "unattributed";
+  handler: KimiWorker["onEngineEvent"];
 };
 
 type KimiHookTurn = {
@@ -344,6 +353,7 @@ type KimiHookTerminal = {
 };
 
 type PendingKimiHookTerminal = {
+  turnId?: string;
   terminal: KimiHookTerminal;
   receivedAt: number;
 };
@@ -439,6 +449,7 @@ type KimiWorker = {
   /** What the App task list shows for detached work, kept while its tombstone lives. */
   taskListEntries: Map<string, { label: string; kind?: string; startedAt: number }>;
   terminals: Map<string, KimiAcpTerminal>;
+  conversationWork?: KimiConversationWork;
   activeHookTurn?: KimiHookTurn;
   ignoredHookTurn?: IgnoredKimiHookTurn;
   pendingHookTerminal?: PendingKimiHookTerminal;
@@ -2256,6 +2267,11 @@ export class KimiAcpAdapter implements CodexAdapter {
 
   async createSession(chatId: number): Promise<CodexSessionHandle> {
     return { sessionId: `tarobot-${chatId}` };
+  }
+
+  isSessionInputBlocked(sessionId: string): boolean {
+    const worker = this.workers.get(sessionId);
+    return !!worker && !worker.removed && this.backgroundContinuationTurnBusy(worker);
   }
 
   hasPendingNativeWork(): boolean { return this.historySessions.size > 0 || this.historyControls.size > 0; }
@@ -4460,7 +4476,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     // An ignored duplicate review is still a turn Kimi runs: a prompt sent now
     // would be queued behind it and answered at once with an empty end_turn.
     return worker.backgroundContinuations.size > 0
-      || !worker.ignoredHookTurn?.nativeAutonomous && this.isIgnoredKimiHookTurnRunning(worker, Date.now());
+      || this.isIgnoredKimiHookTurnRunning(worker, Date.now());
   }
 
   /** Hold a foreground prompt until no Kimi-owned turn is running, and show
@@ -4899,6 +4915,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     continuation?.approvalAbortController.abort();
     worker.backgroundTasks.delete(stopped.taskId);
     worker.backgroundContinuations.delete(stopped.taskId);
+    if (continuation?.work) this.finishKimiConversationWork(worker, "stopped", continuation.work.turnId);
     if (worker.activeHookTurn?.continuationTaskId === stopped.taskId) {
       this.markIgnoredKimiHookTurn(worker, worker.activeHookTurn.turnId, Date.now(), worker.activeHookTurn.terminalObserved);
       worker.activeHookTurn = undefined;
@@ -4951,6 +4968,31 @@ export class KimiAcpAdapter implements CodexAdapter {
     return undefined;
   }
 
+  private emitKimiConversationWork(work: KimiConversationWork, event: ScopedEngineEvent): void {
+    void this.emitEngineEvent(work.handler, {
+      type: "scoped", scope: { id: work.scopeId, kind: "background" },
+      origin: work.origin, detached: true, conversationWork: true, event,
+    });
+  }
+
+  private startKimiConversationWork(worker: KimiWorker, turnId: string, handler: KimiWorker["onEngineEvent"], origin: KimiConversationWork["origin"]): KimiConversationWork | undefined {
+    const previous = worker.conversationWork;
+    if (previous?.turnId === turnId) return previous;
+    if (!handler) return;
+    const work = { turnId, scopeId: randomUUID(), handler, origin };
+    worker.conversationWork = work;
+    this.emitKimiConversationWork(work, { type: "scope_status", status: "running" });
+    if (previous) this.emitKimiConversationWork(previous, { type: "scope_status", status: "done" });
+    return work;
+  }
+
+  private finishKimiConversationWork(worker: KimiWorker, status: "done" | "error" | "stopped" | "unknown", turnId?: string): void {
+    const work = worker.conversationWork;
+    if (!work || (turnId !== undefined && work.turnId !== turnId)) return;
+    worker.conversationWork = undefined;
+    this.emitKimiConversationWork(work, { type: "scope_status", status });
+  }
+
   private async handleKimiTurnStarted(
     worker: KimiWorker,
     event: Extract<KimiHookEvent, { hookEventName: "TurnStarted" }>,
@@ -4964,9 +5006,15 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
     if (KIMI_NATIVE_AUTONOMOUS_ORIGINS.has(event.originKind)) {
       const now = Date.now();
+      this.startKimiConversationWork(worker, event.turnId, worker.onEngineEvent, "unattributed");
+      const previous = worker.activeHookTurn?.continuationTaskId
+        ? worker.backgroundContinuations.get(worker.activeHookTurn.continuationTaskId) : undefined;
       worker.activeHookTurn = undefined;
       worker.ignoredHookTurn = { turnId: event.turnId, startedAt: now, nativeAutonomous: true };
       this.armKimiTurnWatch(worker, this.hookTerminalGraceMs);
+      if (previous) await this.finishKimiBackgroundContinuation(worker, previous, { status: "completed" });
+      const terminal = this.takePendingKimiHookTerminal(worker, event.turnId);
+      if (terminal) await this.handleKimiHookTerminal(worker, terminal, event.turnId);
       return;
     }
     if (event.originKind !== "task") {
@@ -4977,6 +5025,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       const ownPrompt = Boolean(abandoned < 0 && pending && pending.kimiTurnId === undefined
         && kimiPromptMatches(event.prompt, pending.promptText));
       const afterAutonomousTurn = worker.ignoredHookTurn?.nativeAutonomous === true;
+      this.finishKimiConversationWork(worker, "done");
       this.clearIgnoredKimiHookTurn(worker);
       if (worker.activeHookTurn?.originKind === "task") {
         const previous = worker.activeHookTurn.continuationTaskId
@@ -4986,7 +5035,7 @@ export class KimiAcpAdapter implements CodexAdapter {
           await this.finishKimiBackgroundContinuation(worker, previous, { status: "completed" });
         }
       }
-      const terminalAlreadyArrived = Boolean(this.takePendingKimiHookTerminal(worker));
+      const terminalAlreadyArrived = Boolean(this.takePendingKimiHookTerminal(worker, event.turnId));
       worker.activeHookTurn = terminalAlreadyArrived
         ? undefined
         : { turnId: event.turnId, originKind: event.originKind };
@@ -5027,6 +5076,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       ? undefined
       : await this.resolveTaskOriginFn(this.engineHomePath, event.sessionId, wireCandidateIds)
         .catch(() => undefined);
+    if (worker.removed) return;
     const unmatchedTasks = [...worker.backgroundTasks.values()].filter((entry) => (
       !worker.backgroundContinuations.has(entry.taskId)
     ));
@@ -5042,6 +5092,8 @@ export class KimiAcpAdapter implements CodexAdapter {
     const lateTerminal = resurrectionProbe
       .map((id) => ({ id, terminal: this.getTerminalBackgroundTask(worker, id, now) }))
       .find(({ id, terminal }) => terminal && !worker.backgroundContinuations.has(id));
+    const source = worker.backgroundContinuations.get(taskId) ?? worker.backgroundTasks.get(taskId) ?? lateTerminal?.terminal;
+    const work = this.startKimiConversationWork(worker, event.turnId, source?.onEngineEvent ?? worker.onEngineEvent, kimiNotificationOrigin(source?.startedInTurnId));
     if (lateTerminal?.terminal) {
       const activeTaskId = worker.activeHookTurn?.originKind === "task"
         ? worker.activeHookTurn.continuationTaskId
@@ -5077,6 +5129,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         reviewTurnId: event.turnId,
         taskOriginReviewStarted: true,
         lateAfterFallback: true,
+        work,
         startedInTurnId: lateTerminal.terminal.startedInTurnId,
         suppressUserDelivery: lateTerminal.terminal.suppressUserDelivery,
       };
@@ -5088,7 +5141,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         continuationTaskId: lateTerminal.id,
       };
       worker.tools.clear();
-      const pendingTerminal = this.takePendingKimiHookTerminal(worker);
+      const pendingTerminal = this.takePendingKimiHookTerminal(worker, event.turnId);
       if (pendingTerminal) {
         this.scheduleKimiContinuationFinish(worker, continuation, pendingTerminal);
       } else {
@@ -5106,6 +5159,10 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (worker.activeHookTurn.turnId === event.turnId || (previous && activeTaskId === taskId)) {
         if (previous) {
           previous.lastSeenAt = now;
+          previous.activeTurnId = event.turnId;
+          previous.reviewTurnId = event.turnId;
+          previous.work = work;
+          worker.activeHookTurn.turnId = event.turnId;
           this.armKimiContinuationFallback(worker, previous);
         }
         return;
@@ -5155,11 +5212,13 @@ export class KimiAcpAdapter implements CodexAdapter {
     continuation.activeTurnId = event.turnId;
     continuation.reviewTurnId = event.turnId;
     continuation.taskOriginReviewStarted = true;
+    continuation.work = work;
     continuation.suppressUserDelivery ||= sourceTask.suppressUserDelivery;
     if (continuation.fallbackTimer) {
       clearTimeout(continuation.fallbackTimer);
       continuation.fallbackTimer = undefined;
     }
+    if (worker.removed) return;
     worker.backgroundContinuations.set(taskId, continuation);
     this.clearIgnoredKimiHookTurn(worker);
     worker.activeHookTurn = {
@@ -5169,7 +5228,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     };
     worker.tools.clear();
 
-    const pendingTerminal = this.takePendingKimiHookTerminal(worker);
+    const pendingTerminal = this.takePendingKimiHookTerminal(worker, event.turnId);
     if (pendingTerminal) {
       this.scheduleKimiContinuationFinish(worker, continuation, pendingTerminal);
     } else {
@@ -5177,12 +5236,15 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
   }
 
-  private takePendingKimiHookTerminal(worker: KimiWorker): KimiHookTerminal | undefined {
+  private takePendingKimiHookTerminal(worker: KimiWorker, turnId?: string): KimiHookTerminal | undefined {
     const pending = worker.pendingHookTerminal;
-    worker.pendingHookTerminal = undefined;
-    if (!pending || Date.now() - pending.receivedAt > PENDING_HOOK_TERMINAL_TTL_MS) {
-      return undefined;
+    if (!pending) return;
+    if (Date.now() - pending.receivedAt > PENDING_HOOK_TERMINAL_TTL_MS) {
+      worker.pendingHookTerminal = undefined;
+      return;
     }
+    if (pending.turnId && pending.turnId !== turnId) return;
+    worker.pendingHookTerminal = undefined;
     return pending.terminal;
   }
 
@@ -5202,7 +5264,8 @@ export class KimiAcpAdapter implements CodexAdapter {
     // Stop/StopFailure can also arrive before TurnStarted. If one is already
     // buffered, it belongs to this ignored tombstoned turn and must not be
     // inherited by the next live continuation. Either way this turn is over.
-    if (terminalObserved || this.takePendingKimiHookTerminal(worker)) {
+    if (terminalObserved || this.takePendingKimiHookTerminal(worker, turnId)) {
+      this.finishKimiConversationWork(worker, "done", turnId);
       worker.ignoredHookTurn = { turnId, startedAt: now, endedAt: now };
       this.resolveBackgroundContinuationWaiters(worker);
       return;
@@ -5214,19 +5277,21 @@ export class KimiAcpAdapter implements CodexAdapter {
     this.armKimiTurnWatch(worker, this.hookTerminalGraceMs);
   }
 
-  private clearIgnoredKimiHookTurn(worker: KimiWorker): void {
+  private clearIgnoredKimiHookTurn(worker: KimiWorker, status: "done" | "error" | "stopped" | "unknown" = "done"): void {
+    const ignored = worker.ignoredHookTurn;
+    if (ignored) this.finishKimiConversationWork(worker, status, ignored.turnId);
     worker.ignoredHookTurn = undefined;
     this.resolveBackgroundContinuationWaiters(worker);
   }
 
-  private consumeIgnoredKimiHookTerminal(worker: KimiWorker): boolean {
+  private consumeIgnoredKimiHookTerminal(worker: KimiWorker, status: "done" | "error" | "stopped"): boolean {
     this.pruneIgnoredKimiHookTerminals(worker, Date.now());
     if (worker.ignoredHookTerminalStarts.length === 0) {
       return false;
     }
     worker.ignoredHookTerminalStarts.shift();
     if (worker.ignoredHookTerminalStarts.length === 0) {
-      this.clearIgnoredKimiHookTurn(worker);
+      this.clearIgnoredKimiHookTurn(worker, status);
     }
     return true;
   }
@@ -5243,7 +5308,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       ? now - ignored.endedAt > PENDING_HOOK_TERMINAL_TTL_MS
       : now - ignored.startedAt > this.taskTurnHoldSafetyMs;
     if (expired) {
-      this.clearIgnoredKimiHookTurn(worker);
+      this.clearIgnoredKimiHookTurn(worker, "unknown");
       return false;
     }
     return true;
@@ -5260,12 +5325,15 @@ export class KimiAcpAdapter implements CodexAdapter {
       return;
     }
     const ended = await readKimiTurnEndFromWire(this.engineHomePath, sessionId, ignored.turnId).catch(() => undefined);
-    if (ended && worker.ignoredHookTurn === ignored) {
+    if (ended && worker.ignoredHookTurn === ignored && !worker.removed) {
+      const status = ended.reason === "interrupted" || ended.reason === "cancelled" ? "stopped"
+        : ended.reason && ended.reason !== "completed" ? "error" : "done";
       if (ignored.nativeAutonomous) {
+        this.finishKimiConversationWork(worker, status, ignored.turnId);
         ignored.endedAt = Date.now();
         this.resolveBackgroundContinuationWaiters(worker);
       } else {
-        this.clearIgnoredKimiHookTurn(worker);
+        this.clearIgnoredKimiHookTurn(worker, status);
       }
     }
   }
@@ -5330,7 +5398,10 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
   }
 
-  private async handleKimiHookTerminal(worker: KimiWorker, terminal: KimiHookTerminal): Promise<void> {
+  private async handleKimiHookTerminal(worker: KimiWorker, terminal: KimiHookTerminal, turnId?: string): Promise<void> {
+    const ownerId = worker.activeHookTurn?.turnId ?? worker.ignoredHookTurn?.turnId;
+    if (turnId && ownerId && turnId !== ownerId) return;
+    const status = terminal.note === "review_interrupted" ? "stopped" : terminal.status === "failed" ? "error" : "done";
     const pending = worker.pendingTurn;
     if (
       pending?.promptReturned
@@ -5344,10 +5415,16 @@ export class KimiAcpAdapter implements CodexAdapter {
       return;
     }
     if (worker.ignoredHookTurn?.nativeAutonomous && !worker.activeHookTurn) {
-      await this.refreshIgnoredKimiHookTurnFromWire(worker);
+      if (turnId) {
+        this.finishKimiConversationWork(worker, status, turnId);
+        worker.ignoredHookTurn.endedAt = Date.now();
+        this.resolveBackgroundContinuationWaiters(worker);
+      } else {
+        await this.refreshIgnoredKimiHookTurnFromWire(worker);
+      }
       return;
     }
-    if (this.consumeIgnoredKimiHookTerminal(worker)) {
+    if ((!turnId || turnId === worker.ignoredHookTurn?.turnId) && this.consumeIgnoredKimiHookTerminal(worker, status)) {
       return;
     }
     const active = worker.activeHookTurn;
@@ -5355,10 +5432,10 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (this.isIgnoredKimiHookTurnRunning(worker, Date.now())) {
         // No other turn can own this terminal: it ends the running ignored turn.
         worker.ignoredHookTerminalStarts.length = 0;
-        this.clearIgnoredKimiHookTurn(worker);
+        this.clearIgnoredKimiHookTurn(worker, status);
         return;
       }
-      worker.pendingHookTerminal = { terminal, receivedAt: Date.now() };
+      worker.pendingHookTerminal = { turnId, terminal, receivedAt: Date.now() };
       return;
     }
     active.terminalObserved = true;
@@ -5571,6 +5648,8 @@ export class KimiAcpAdapter implements CodexAdapter {
     continuation.pendingTerminal = undefined;
     continuation.approvalAbortController.abort();
     worker.backgroundContinuations.delete(continuation.taskId);
+    if (continuation.work) this.finishKimiConversationWork(worker, terminal.safetyExpiry ? "unknown"
+      : terminal.note === "review_interrupted" ? "stopped" : terminal.status === "failed" ? "error" : "done", continuation.work.turnId);
     if (worker.activeHookTurn?.continuationTaskId === continuation.taskId) {
       worker.activeHookTurn = undefined;
     }
@@ -5598,6 +5677,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         : "completed";
     const streamedAssistantText = continuation.assistantText.trim();
     let capturedText = continuation.rawText?.trim() || "";
+    const command = sourceTask?.kind === "process" || continuation.taskId.startsWith("bash-");
     const deliverySessionId = continuation.sessionId ?? sourceTask?.sessionId ?? worker.currentSessionId ?? undefined;
     const deliveryHandler = continuation.onEngineEvent ?? sourceTask?.onEngineEvent ?? worker.onEngineEvent;
     const deliveryApprovalHandler = continuation.onApprovalRequest ?? sourceTask?.onApprovalRequest;
@@ -5638,9 +5718,10 @@ export class KimiAcpAdapter implements CodexAdapter {
     // notification takes over. Then nothing was read and nothing was said, while what the command printed is
     // on disk. A person is about to read this notice: give them the end of that output.
     if (!capturedText && !assistantText && !intermediate && !suppressUserDelivery
-      && (sourceTask?.kind === "process" || continuation.taskId.startsWith("bash-"))) {
+      && command) {
       capturedText = kimiOutputTail(await this.readBackgroundTaskOutputFn(this.engineHomePath, deliverySessionId, continuation.taskId).catch(() => undefined));
     }
+    const commandOutput = command && !assistantText && !!capturedText;
     const bodyText = terminal.status === "failed"
       ? [...new Set([capturedText, assistantText].filter(Boolean))].join("\n\n")
       : assistantText || capturedText;
@@ -5653,6 +5734,8 @@ export class KimiAcpAdapter implements CodexAdapter {
       : finalStatus === "completed" ? await appendSavedArtifactDeliveryTags(content, worker.workspacePath) : content;
     await this.emitEngineEvent(deliveryHandler, {
       type: "task_notification",
+      ...(continuation.work ? { scopeId: continuation.work.scopeId } : {}),
+      ...(commandOutput ? { contentKind: "command_output" as const } : {}),
       text,
       ...(content ? {} : { reason: "no_result" as const }),
       ...(terminal.note ? { note: terminal.note } : {}),
@@ -5691,7 +5774,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       return;
     }
     if (event.hookEventName === "Stop") {
-      await this.handleKimiHookTerminal(worker, { status: "completed" });
+      await this.handleKimiHookTerminal(worker, { status: "completed" }, event.turnId);
       return;
     }
     if (event.hookEventName === "UserPromptQueued") {
@@ -5708,7 +5791,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       await this.handleKimiHookTerminal(worker, {
         status: "failed",
         ...(event.errorMessage ?? event.errorType ? { errorText: event.errorMessage ?? event.errorType } : { note: "review_failed" as const }),
-      });
+      }, event.turnId);
       return;
     }
     if (event.hookEventName === "Interrupt") {
@@ -5719,8 +5802,9 @@ export class KimiAcpAdapter implements CodexAdapter {
       }
       await this.handleKimiHookTerminal(worker, {
         status: "failed",
-        ...(event.reason ? { errorText: event.reason } : { note: "review_interrupted" as const }),
-      });
+        note: "review_interrupted",
+        ...(event.reason ? { errorText: event.reason } : {}),
+      }, event.turnId);
       return;
     }
     if (event.hookEventName === "TaskStarted") {
@@ -6795,6 +6879,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   }
 
   private async failBackgroundTasks(worker: KimiWorker): Promise<void> {
+    this.finishKimiConversationWork(worker, "stopped");
     if (worker.removed || (worker.backgroundTasks.size === 0 && worker.backgroundContinuations.size === 0)) {
       return;
     }
@@ -6830,6 +6915,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         type: "task_notification",
         text: `${continuation.summary ?? task?.description ?? "Kimi background task"} stopped because the Kimi engine process exited before its result review completed.`,
         reason: "engine_exit",
+        ...(continuation.work ? { scopeId: continuation.work.scopeId } : {}),
         sessionId: continuation.sessionId ?? task?.sessionId ?? worker.currentSessionId ?? undefined,
         taskId: continuation.taskId,
         status: "failed",

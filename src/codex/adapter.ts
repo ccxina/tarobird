@@ -503,6 +503,7 @@ type UnscopedEngineStreamEvent =
       type: "task_notification";
       /** Host-created review scope, never a CLI session or another conversation. */
       scopeId?: string;
+      contentKind?: "command_output";
       text: string;
       /** Whether this callback belongs to the task's original request. */
       origin?: "bound" | "unattributed";
@@ -530,6 +531,8 @@ export type ScopedEngineEvent = Extract<UnscopedEngineStreamEvent,
 export type EngineStreamEvent = UnscopedEngineStreamEvent | {
   type: "scoped"; scope: RunScope; rootScope?: RunScope;
   origin: "bound" | "unattributed"; event: ScopedEngineEvent; taskId?: string; detached?: boolean;
+  /** This scope owns a native session turn and contributes to conversation activity. */
+  conversationWork?: true;
 };
 
 /** Host-owned tools; closures are bound to one authorized App conversation.

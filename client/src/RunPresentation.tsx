@@ -132,9 +132,10 @@ export function RunPresentation({ run, block, message, connection, backgroundSou
   const backgroundNote = block.elements.find(entry => entry.id === "run_background_note")?.text;
   useLayoutEffect(() => { open(current => hostActive && current?.key === key && !(current.kind === "process" && scopeUnsupported) ? current : undefined); }, [key, hostActive, scopeUnsupported]);
   useMessageOverlay(message.id, opened?.key === key && hostActive);
-  const reportPreview = useRunReportPreview(prose.map(entry => entry.text!).join("\n\n"), active);
+  const commandOutput = notice?.contentKind === "command_output";
+  const reportPreview = useRunReportPreview(prose.map(entry => entry.text!).join("\n\n"), active, commandOutput);
   const publicReply = prose.map(entry => entry.text!).join("\n\n").trim();
-  const inlineScopedReply = scoped && !active && publicReply.length > 0 && publicReply.length <= 1600 && publicReply.split("\n").length <= 16;
+  const inlineScopedReply = scoped && !commandOutput && !active && publicReply.length > 0 && publicReply.length <= 1600 && publicReply.split("\n").length <= 16;
   // Wall time is not evidence of engine progress. Freeze offline/terminal
   // records; a gap between public events does not imply idle or stalled work.
   const observedNow = now + (state.serverTimeOffset ?? 0);
@@ -200,7 +201,7 @@ export function RunPresentation({ run, block, message, connection, backgroundSou
     {scoped && !inlineScopedReply ? reportPreview.preview : <div className="native-run-prose">{prose.map((entry, index) => <div className="card-text" key={entry.id ?? index}><MarkdownText text={entry.text!} reply/></div>)}</div>}
     {stopNotice && <p className="run-notice run-stop-notice" role="status">{stopNotice}</p>}
     {backgroundNote && <p className="run-notice">{backgroundNote}</p>}
-    <div className="native-run-actions">{scoped && !inlineScopedReply && reportPreview.needsReader && <button type="button" ref={reportTrigger} className="run-report-trigger" onClick={() => open({ key, kind: "report" })}>{t("查看完整回复")}</button>}{!scopeUnsupported && <button ref={trigger} className="run-process-trigger" onClick={() => open({ key, kind: "process" })} aria-label={t("查看运行过程")}><ChevronRight size={14}/><span>{run.count ? t("过程 · {0} 个动作", run.count) : t("查看运行过程")}</span></button>}
+    <div className="native-run-actions">{scoped && !inlineScopedReply && reportPreview.needsReader && <button type="button" ref={reportTrigger} className="run-report-trigger" onClick={() => open({ key, kind: "report" })}>{t(commandOutput ? "查看命令输出" : "查看完整回复")}</button>}{!scopeUnsupported && <button ref={trigger} className="run-process-trigger" onClick={() => open({ key, kind: "process" })} aria-label={t("查看运行过程")}><ChevronRight size={14}/><span>{run.count ? t("过程 · {0} 个动作", run.count) : t("查看运行过程")}</span></button>}
       {!scoped && <DiffViewerTrigger connection={connection} message={message}/>}
       {!scoped && active && !interrupted && <button className="run-stop" disabled={disconnected || waiting} onClick={() => void stop()}><CircleStop size={14}/>{waiting ? t("等待停止确认") : waitingInKimiQueue ? t("停止等待") : waitingForBackground || waitingForNativeInput ? t("取消等待") : t("停止")}</button>}
     </div>{error && <p role="alert">{error}</p>}
