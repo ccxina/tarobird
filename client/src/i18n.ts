@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
-import english from "./locales/en.json" with { type: "json" };
-import japanese from "./locales/ja.json" with { type: "json" };
+import { UI_CATALOGS } from "./locales/ui-catalogs.js";
 import {
   localeBcp47,
   localeIntlTag,
@@ -18,10 +17,7 @@ import {
 export type { Locale, LocalePreference, SupportedLocale };
 export { localeBcp47, localeIntlTag, normalizeLocale, SUPPORTED_LANGUAGES };
 
-export const UI_CATALOGS: Record<string, Record<string, string>> = {
-  en: english,
-  ja: japanese,
-};
+export { UI_CATALOGS };
 
 let preference: LocalePreference = "system";
 let locale: SupportedLocale = "zh";
