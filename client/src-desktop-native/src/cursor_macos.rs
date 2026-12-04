@@ -49,7 +49,8 @@ struct CursorImage {
 
 fn cursor_image(cursor: &AnyObject) -> Option<CursorImage> {
     let hotspot: NSPoint = unsafe { msg_send![cursor, hotSpot] };
-    let image: Retained<AnyObject> = unsafe { msg_send![cursor, image] };
+    let image: Option<Retained<AnyObject>> = unsafe { msg_send![cursor, image] };
+    let image = image?;
     let bitmap: *const CGImage = unsafe {
         msg_send![&image, CGImageForProposedRect: null_mut::<NSRect>(), context: null::<AnyObject>(), hints: null::<AnyObject>()]
     };
