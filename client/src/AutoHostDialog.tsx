@@ -7,6 +7,7 @@ import {
   type HostBalanceCandidate,
   type HostBalanceExclusionReason,
   type HostBalancePreference,
+  type HostBalanceSelectionReason,
   type HostEngineEvaluation,
   type LoadBalancingPreferences,
 } from "../../src/client-protocol/host-balancer.js";
@@ -48,6 +49,15 @@ type HostProbe = {
   catalog?: BotCatalog;
   quotas?: QuotaDirectory;
 };
+
+function selectionReasonLabel(reason: HostBalanceSelectionReason): string {
+  switch (reason) {
+    case "preferred": return t("优先主机");
+    case "least_busy": return t("最空闲");
+    case "low_load": return t("低负载");
+    case "less_often": return t("少用主机");
+  }
+}
 
 function exclusionLabel(reason: HostBalanceExclusionReason): string {
   switch (reason) {
@@ -277,7 +287,9 @@ export function AutoHostDialog({
     };
   }, [hostProbes, engine, model, prefs.hostPreferences, recentAssignments]);
 
-  const chosenCandidate = selection?.ranked.find((item) => item.candidate.hostId === pinnedHostId)?.candidate ?? selection?.selected ?? null;
+  const chosenRanked = selection?.ranked.find((item) => item.candidate.hostId === pinnedHostId) ?? selection?.ranked[0];
+  const chosenCandidate = chosenRanked?.candidate ?? selection?.selected ?? null;
+  const chosenReason = chosenRanked?.selectionReason ?? selection?.selectionReason;
   const maxModelLength = engine === "pi" || engine === "deepseek" ? 512 : 128;
 
   const submitAuto = async () => {
@@ -436,6 +448,7 @@ export function AutoHostDialog({
                   <CheckCircle2 size={15} className="lb-ok-icon" aria-hidden="true"/>
                   <span>{t("已自动选定")}</span>
                   <strong>{chosenCandidate.hostName}</strong>
+                  {chosenReason && <span className="lb-selection-reason" data-reason={chosenReason}>{selectionReasonLabel(chosenReason)}</span>}
                 </div>
                 <div className="lb-result-actions">
                   <button type="button" className="lb-inline-btn" disabled={busy || evaluating} onClick={() => { if (!busy) void evaluate(engine, true); }}>

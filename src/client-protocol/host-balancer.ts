@@ -9,6 +9,15 @@ import type { PermissionChoice } from "../state/permission-options.js";
 export const hostBalancePreferenceSchema = z.enum(["normal", "prefer", "less_often", "manual_only"]);
 export type HostBalancePreference = z.infer<typeof hostBalancePreferenceSchema>;
 
+export const hostBalanceSelectionReasonSchema = z.enum(["preferred", "least_busy", "low_load", "less_often"]);
+export type HostBalanceSelectionReason = z.infer<typeof hostBalanceSelectionReasonSchema>;
+
+export const HOST_BALANCE_PREFERENCES_PATH = "/api/host-balance-preferences" as const;
+export const hostBalancePreferencesUpdateSchema = z.object({
+  hostPreferences: z.record(z.string().max(128), hostBalancePreferenceSchema).default({}),
+}).strict();
+export type HostBalancePreferencesUpdate = z.infer<typeof hostBalancePreferencesUpdateSchema>;
+
 export const loadBalancingPreferencesSchema = z.object({
   enabled: z.boolean().default(false),
   hostPreferences: z.record(z.string().max(128), hostBalancePreferenceSchema).default({}),
@@ -53,6 +62,7 @@ export interface HostBalanceCandidate {
 export interface RankedHostCandidate {
   candidate: HostBalanceCandidate;
   score: number;
+  selectionReason: HostBalanceSelectionReason;
 }
 
 export interface ExcludedHostCandidate {
@@ -63,6 +73,7 @@ export interface ExcludedHostCandidate {
 
 export interface HostBalanceSelection {
   selected: HostBalanceCandidate | null;
+  selectionReason?: HostBalanceSelectionReason;
   ranked: RankedHostCandidate[];
   excluded: ExcludedHostCandidate[];
   reason?: "no_eligible_host";
@@ -338,6 +349,7 @@ export function evaluateHostEngineCandidate(params: {
   requestedModel?: string;
   bots: readonly BalanceHostBot[];
   canCreateBot: boolean;
+  requireOnlineBot?: boolean;
   catalog?: BotCatalog;
   quotas?: QuotaDirectory;
   now?: number;
@@ -345,7 +357,7 @@ export function evaluateHostEngineCandidate(params: {
   const now = params.now ?? Date.now();
   const requestedModel = params.requestedModel?.trim() ?? "";
   const usableBots = params.bots.filter(
-    (bot) => !bot.deletedAt && bot.role !== "worker" && bot.role !== "dispatcher",
+    (bot) => !bot.deletedAt && bot.role !== "worker" && bot.role !== "dispatcher" && (!params.requireOnlineBot || Boolean(bot.online)),
   );
   const matchingBots = usableBots.filter(
     (bot) => bot.engine === params.engine && (!requestedModel || (bot.model ?? "") === requestedModel),
@@ -466,10 +478,15 @@ export function selectBalancedHost(
     let score = cpu * 0.45 + mem * 0.25 + activeTurns * 18 + activeTickets * 10 + latencyPenalty;
 
     const hasSpareCapacity = cpu < 75 && mem < 85;
+    let selectionReason: HostBalanceSelectionReason = activeTurns + activeTickets === 0 && cpu < 60 && mem < 80
+      ? "least_busy"
+      : "low_load";
     if (item.preference === "prefer" && hasSpareCapacity) {
       score -= 18;
+      selectionReason = "preferred";
     } else if (item.preference === "less_often") {
       score += 28;
+      selectionReason = "less_often";
     }
 
     // Slight preference for reusing an already-ready matching Bot on that Host
@@ -482,7 +499,7 @@ export function selectBalancedHost(
     const lastIndex = recent.lastIndexOf(item.hostId);
     score += recentCount * 8 + (lastIndex >= 0 && lastIndex === recent.length - 1 ? 6 : 0);
 
-    eligible.push({ candidate: item, score: Math.round(score * 100) / 100 });
+    eligible.push({ candidate: item, score: Math.round(score * 100) / 100, selectionReason });
   }
 
   eligible.sort((a, b) => {
@@ -493,5 +510,5 @@ export function selectBalancedHost(
   if (!eligible.length) {
     return { selected: null, ranked: [], excluded, reason: "no_eligible_host" };
   }
-  return { selected: eligible[0]!.candidate, ranked: eligible, excluded };
+  return { selected: eligible[0]!.candidate, selectionReason: eligible[0]!.selectionReason, ranked: eligible, excluded };
 }

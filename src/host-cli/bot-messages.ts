@@ -15,7 +15,7 @@ import { CORE_FILE_UPLOAD_MAX_BYTES, preflightCoreDeliveryPath, resolveCoreDeliv
 import { channelProfile, withChannelProfile } from "../core/channel-profile.js";
 import { loadInstanceConfig, resolveInstanceWorkspacePath } from "../state/instance-config.js";
 
-export type BotMessageOptions = { host?: string; bot?: string; to?: string; "source-bot"?: string; "text-file"?: string; file?: string[];
+export type BotMessageOptions = { host?: string; bot?: string; engine?: string; model?: string; to?: string; "source-bot"?: string; "text-file"?: string; file?: string[];
   "new-conversation"?: string; message?: string; timeout?: string; out?: string; "request-id"?: string; "context-message"?: string; from?: string; "cross-host"?: boolean;
   delivery?: string; enabled?: string };
 type Call = (body: BotLocalRequest) => Promise<any>;
@@ -133,7 +133,7 @@ function replyFilename(id: string, value: string): string {
 
 export async function runBotMessagesCommand(directory: string, command: string, options: BotMessageOptions, signal: AbortSignal = new AbortController().signal) {
   const allow: Record<string, string[]> = {
-    list: ["host", "bot", "source-bot"], send: ["to", "source-bot", "text-file", "file", "new-conversation", "request-id", "context-message", "delivery"],
+    list: ["host", "bot", "source-bot"], send: ["to", "host", "engine", "model", "source-bot", "text-file", "file", "new-conversation", "request-id", "context-message", "delivery"],
     wait: ["to", "source-bot", "message", "timeout", "out"], allow: ["from", "bot"], revoke: ["from", "bot"], grants: ["cross-host"], steering: ["bot", "enabled"],
   };
   if (!allow[command]) throw new Error("unknown_bot_message_command");
@@ -183,7 +183,11 @@ export async function runBotMessagesCommand(directory: string, command: string, 
       if (source.conversation) throw new Error("grant_requires_host_and_source_bot_id");
       return await client.grant({ sourceHost: source.host, sourceBot: source.bot, targetBot: required(options.bot, "bot"), revoke: command === "revoke" });
     }
-    const destination = command === "list" ? { host: required(options.host, "host"), bot: required(options.bot, "bot") } : parseBotDestination(required(options.to, "to"));
+    const destination = command === "list"
+      ? { host: required(options.host, "host"), bot: required(options.bot, "bot") }
+      : command === "send" && !options.to && options.host === "auto" && options.engine
+        ? { host: "auto", bot: `engine:${options.engine.trim()}${options.model?.trim() ? `@${options.model.trim()}` : ""}` }
+        : parseBotDestination(required(options.to, "to"));
     const requestId = options["request-id"] ?? randomUUID();
     if (command === "send") console.error(`请求编号：${requestId}。连接断开或超时不会重发；保留编号核对，勿换新编号重复发送。`);
     const invoke = (operation: BotLocalRequest["operation"], data: Record<string, unknown> = {}, target = destination): Promise<any> => {
@@ -236,7 +240,14 @@ export async function runBotMessagesCommand(directory: string, command: string, 
           : "steer_uncertain: 对方主机无法确认消息是否并入进行中的回复，也不会再排队。先用 messages wait 查看 delivery.turn 那次回复，再决定是否重发。 / The receiving host cannot tell whether the message joined the live reply, and will not queue it. Check that reply with messages wait --message <delivery.turn.messageId> before sending again.");
         process.exitCode = 1;
       }
-      return delivery === "queue" && receipt && typeof receipt === "object" && !("delivery" in receipt) ? { ...receipt, delivery: { requested: "queue", actual: "queued" } } : receipt;
+      const enriched = receipt && typeof receipt === "object"
+        ? {
+          ...receipt,
+          ...(target.selectionReason ? { selectionReason: target.selectionReason } : {}),
+          ...(delivery === "queue" && !("delivery" in receipt) ? { delivery: { requested: "queue", actual: "queued" } } : {}),
+        }
+        : receipt;
+      return enriched;
     }
     const messageId = idSchema.parse(required(options.message, "message")), timeout = Number(options.timeout ?? "120");
     if (!Number.isFinite(timeout) || timeout < 0 || timeout > 3600) throw new Error("timeout_must_be_0_to_3600_seconds");

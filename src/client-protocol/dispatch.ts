@@ -70,10 +70,14 @@ export const ticketFailureSchema = z.object({
 }).strict();
 export type TicketFailure = z.infer<typeof ticketFailureSchema>;
 
+export const ticketHostSelectionReasonSchema = z.enum(["preferred", "least_busy", "low_load", "less_often", "quota_warning", "manual"]);
+export type TicketHostSelectionReason = z.infer<typeof ticketHostSelectionReasonSchema>;
+
 export const ticketTargetSchema = z.object({
   botId: id, engine: dispatchEngineSchema, model: z.string().max(512), effort,
   hostId: id.optional(),
   hostName: z.string().max(128).optional(),
+  hostSelectionReason: ticketHostSelectionReasonSchema.optional(),
   remoteTicketId: id.optional(),
   remoteConversationId: id.optional(),
   remoteMessageId: id.optional(),
@@ -117,6 +121,7 @@ export const dispatchTicketSchema = z.object({
   batchTotal: z.number().int().positive().optional(),
   hostId: id.optional(),
   hostName: z.string().max(128).optional(),
+  hostSelectionReason: ticketHostSelectionReasonSchema.optional(),
   artifacts: z.array(ticketArtifactSchema).max(64).optional(),
   createdAt: z.number().int(), updatedAt: z.number().int(),
 }).strict();
@@ -163,6 +168,12 @@ export const updateTicketSchema = z.object({
   status: z.enum(["queued", "needs_answer", "needs_review", "blocked", "done", "cancelled"]).optional(),
   note: z.string().trim().max(2000).optional(),
 }).strict();
+export const redirectTicketSchema = z.object({
+  ticketId: id,
+  /** Target Host ID (`hub_...`) or `"auto"` to re-pick by load/quota/preference. */
+  hostId: id,
+}).strict();
+export type RedirectTicketInput = z.infer<typeof redirectTicketSchema>;
 export const TICKET_ACTIONS = ["pause", "resume", "cancel", "accept", "remove"] as const;
 export const ticketActionSchema = z.object({ requestId: id, action: z.enum(TICKET_ACTIONS) }).strict();
 export type TicketAction = z.infer<typeof ticketActionSchema>["action"];
@@ -212,9 +223,9 @@ export type TicketOverviewList = z.infer<typeof ticketOverviewListSchema>;
 
 /** Ticket wire projections for 1.6.0's strict full and nested validators. */
 export function legacyDispatchTicket(ticket: (DispatchTicket | TicketOverview) & { resultExcerpt?: string }) {
-  const { batchId, batchIndex, batchTotal, hostId, hostName, artifacts, resultExcerpt, ...base } = ticket;
+  const { batchId, batchIndex, batchTotal, hostId, hostName, hostSelectionReason, artifacts, resultExcerpt, ...base } = ticket;
   return { ...base, attempts: ticket.attempts.map(attempt => {
-    const { hostId, hostName, remoteTicketId, remoteConversationId, remoteMessageId, remoteBotName, ...legacy } = attempt;
+    const { hostId, hostName, hostSelectionReason, remoteTicketId, remoteConversationId, remoteMessageId, remoteBotName, ...legacy } = attempt;
     return legacy;
   }) };
 }
@@ -385,17 +396,28 @@ export const remoteDispatchStatusResponseSchema = z.object({
   failure: ticketFailureSchema.optional(),
   artifacts: z.array(ticketArtifactSchema).max(64),
   updatedAt: z.number().int(),
+  conversationId: id.optional(),
+  messageId: id.optional(),
+  botId: id.optional(),
+  botName: z.string().max(128).optional(),
 }).strict();
 export type RemoteDispatchStatusResponse = z.infer<typeof remoteDispatchStatusResponseSchema>;
 
 export const remoteDispatchStopRequestSchema = z.object({
-  remoteTicketId: id,
+  remoteTicketId: id.optional(),
+  remoteRequestId: id.optional(),
   action: z.enum(["pause", "cancel"]),
-}).strict();
+}).strict().refine(value => Boolean(value.remoteTicketId || value.remoteRequestId), {
+  message: "remoteTicketId or remoteRequestId is required",
+});
 
 export const remoteDispatchStopResponseSchema = z.object({
   remoteTicketId: id,
   status: z.enum(["queued", "working", "needs_answer", "completed", "failed", "cancelled"]),
   stopped: z.boolean(),
+  conversationId: id.optional(),
+  messageId: id.optional(),
+  botId: id.optional(),
+  botName: z.string().max(128).optional(),
 }).strict();
 export type RemoteDispatchStopResponse = z.infer<typeof remoteDispatchStopResponseSchema>;

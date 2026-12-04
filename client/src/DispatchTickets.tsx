@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ChevronRight, ListChecks, Paperclip, Server } from "lucide-react";
-import { OPEN_TICKET_STATUSES, dispatchTicketSchema, engineHealthSchema, ticketOverviewListSchema, type DispatchTicket, type EngineHealth, type TicketAction, type TicketOverview, type TicketOverviewList, type TicketStatus } from "../../src/client-protocol/dispatch.js";
+import { OPEN_TICKET_STATUSES, dispatchNodesResponseSchema, dispatchTicketSchema, engineHealthSchema, ticketOverviewListSchema, type DispatchNodeTarget, type DispatchTicket, type EngineHealth, type TicketAction, type TicketHostSelectionReason, type TicketOverview, type TicketOverviewList, type TicketStatus } from "../../src/client-protocol/dispatch.js";
 import type { HubConnection } from "./connection.js";
 import { botMessageHostId } from "./bot-message-hosts.js";
 import { HubHttpError } from "./http-error.js";
@@ -13,6 +13,16 @@ import { beginTicketRead, publishTicketSignal } from "./dispatcher-signal.js";
 import { queueRequest } from "./prompt-queue-request.js";
 
 const statusLabel = (status: TicketStatus) => t(status === "queued" ? "排队" : status === "working" ? "进行中" : status === "needs_answer" ? "待你回答" : status === "needs_review" ? "待你验收" : status === "blocked" ? "卡住" : status === "done" ? "完成" : "已取消");
+function hostSelectionReasonLabel(reason: TicketHostSelectionReason): string {
+  switch (reason) {
+    case "preferred": return t("优先主机");
+    case "least_busy": return t("最空闲");
+    case "low_load": return t("低负载");
+    case "less_often": return t("少用主机");
+    case "quota_warning": return t("额度预警");
+    case "manual": return t("手动指定");
+  }
+}
 const isOpen = (ticket: TicketOverview) => OPEN_TICKET_STATUSES.includes(ticket.status);
 const displayStatus = (ticket: TicketOverview): TicketStatus => ticket.status === "working" && ticket.attempts.at(-1)?.waitingFor && !ticket.attempts.at(-1)?.stopRequested ? "needs_answer" : ticket.status;
 /** What an action leaves visible on the ticket once the Host has applied it. */
@@ -24,6 +34,9 @@ function actionError(error: unknown, action?: TicketAction) {
     case "ticket_not_finished": return t("只能移除已完成或已取消的工单。");
     case "dispatch_worker_permissions_unsafe": return t("接收主机上的旧执行 Bot 权限过宽。请接收方主人运行 tarobot logs，按其中的指引删除该执行 Bot，再重新派发。");
     case "ticket_closed": return t("这张工单已经结束。");
+    case "ticket_working": return t("工单已开始执行，无法在执行中切换主机。");
+    case "ticket_not_queued": return t("仅可在工单开始执行前切换主机。");
+    case "dispatch_no_eligible_node": return t("当前没有可切换的可用主机。");
     case "ticket_not_reviewable": return t("这张工单现在不需要验收。");
     case "ticket_stop_pending": return t("正在等待执行停止，确认结束后才能继续。");
     default: return t("操作结果未确认，请稍后重试。");
@@ -55,6 +68,7 @@ export function DispatchTickets({ connection, botId, conversationId, botLabel, c
   const [scope, setScope] = useState<"conversation" | "all">("conversation");
   const [busy, setBusy] = useState(""), [confirming, setConfirming] = useState<{ id: string; action: "cancel" | "remove" }>(), [confirmBulkCancel, setConfirmBulkCancel] = useState(false), [error, setError] = useState(""), [refresh, setRefresh] = useState(0);
   const [detailId, setDetailId] = useState(""), [details, setDetails] = useState<Record<string, DispatchTicket>>({});
+  const [redirectId, setRedirectId] = useState(""), [redirectNodes, setRedirectNodes] = useState<DispatchNodeTarget[]>([]), [loadingNodes, setLoadingNodes] = useState(false);
   // An unconfirmed action keeps its request ID until a later read shows its
   // effect or a later action on the ticket succeeds. Progress such as a new
   // question or note is not proof either way, so it never changes the ID.
@@ -152,6 +166,35 @@ export function DispatchTickets({ connection, botId, conversationId, botLabel, c
       if (alive.current) setError(actionError(cause));
     } finally { request.dispose(); reads.current++; if (alive.current) { setBusy(""); setRefresh(value => value + 1); } }
   };
+  const toggleRedirect = async (ticket: TicketOverview) => {
+    if (redirectId === ticket.id) { setRedirectId(""); return; }
+    setRedirectId(ticket.id); setError(""); setLoadingNodes(true);
+    const request = queueRequest([], 10_000);
+    try {
+      const res = dispatchNodesResponseSchema.parse(await request.wait(connection.http(`/api/bots/${encodeURIComponent(botId)}/dispatch-nodes`, { signal: request.signal })));
+      if (alive.current) setRedirectNodes(res.nodes);
+    } catch (cause) {
+      if (alive.current) setError(actionError(cause));
+    } finally { request.dispose(); if (alive.current) setLoadingNodes(false); }
+  };
+  const redirectHost = async (ticket: TicketOverview, hostId: string) => {
+    if (busy) return;
+    setBusy(ticket.id); setError(""); reads.current++;
+    const request = queueRequest([], 20_000);
+    try {
+      const next = dispatchTicketSchema.parse(await request.wait(connection.http(`/api/bots/${encodeURIComponent(botId)}/tickets/redirect`, {
+        method: "POST",
+        body: JSON.stringify({ ticketId: ticket.id, hostId }),
+        signal: request.signal,
+      })));
+      if (alive.current) {
+        setRedirectId("");
+        setFetched(value => value && { ...value, data: { ...value.data, tickets: value.data.tickets.map(item => item.id === next.id ? next : item) } });
+      }
+    } catch (cause) {
+      if (alive.current) setError(actionError(cause));
+    } finally { request.dispose(); reads.current++; if (alive.current) { setBusy(""); setRefresh(value => value + 1); } }
+  };
   const fetchDetail = async (ticketId: string) => {
     try {
       const full = dispatchTicketSchema.parse(await connection.http(`/api/tickets/${encodeURIComponent(ticketId)}`));
@@ -204,13 +247,15 @@ export function DispatchTickets({ connection, botId, conversationId, botLabel, c
     const attempt = ticket.attempts.at(-1), stopping = !!attempt?.stopRequested && !attempt.endedAt, open_ = isOpen(ticket), disabled = !online || !!busy;
     const ticketHostId = ticket.hostId ?? attempt?.hostId;
     const ticketHostName = ticket.hostName ?? attempt?.hostName;
+    const ticketSelectionReason = ticket.hostSelectionReason ?? attempt?.hostSelectionReason;
     const isRemote = !!(ticketHostId && (!ownHostId || ticketHostId !== ownHostId));
     const canReassign = !!(open_ && crossHostSupported && attempt && (ticket.status === "blocked" || (ticket.status === "queued" && !!attempt.failure)));
+    const canRedirect = !!(open_ && crossHostSupported && ticket.status === "queued" && !ticket.attempts.some(item => !item.endedAt));
     const detail = detailId === ticket.id ? details[ticket.id] : undefined;
     const foreignTitle = scope === "all" && ticket.conversationId !== conversationId ? conversationTitles?.get(ticket.conversationId) : undefined;
     const artifactsCount = ticket.artifacts?.length ?? 0;
     return <li key={ticket.id} className="dispatch-ticket" data-status={ticket.status} data-ticket-id={ticket.id}>
-      <div className="dispatch-ticket-heading"><strong title={ticket.title}>{ticket.title}</strong>{foreignTitle && <button type="button" className="dispatch-ticket-origin" title={t("前往来源对话：{0}", foreignTitle)} onClick={() => open(ticket.conversationId)}>{foreignTitle}</button>}{ticket.batchIndex !== undefined && ticket.batchTotal !== undefined && <span className="dispatch-ticket-batch">{t("批次 {0}/{1}", ticket.batchIndex + 1, ticket.batchTotal)}</span>}{!nodeGroups && ticketHostName && <span className="dispatch-ticket-host">{ticketHostName}</span>}{ticket.paused && open_ && !stopping && <span className="dispatch-ticket-paused">{t("已暂停")}</span>}<span className="dispatch-ticket-status">{stopping ? t(attempt.stopRequested === "cancel" ? "正在取消" : "正在暂停") : statusLabel(displayStatus(ticket))}</span></div>
+      <div className="dispatch-ticket-heading"><strong title={ticket.title}>{ticket.title}</strong>{foreignTitle && <button type="button" className="dispatch-ticket-origin" title={t("前往来源对话：{0}", foreignTitle)} onClick={() => open(ticket.conversationId)}>{foreignTitle}</button>}{ticket.batchIndex !== undefined && ticket.batchTotal !== undefined && <span className="dispatch-ticket-batch">{t("批次 {0}/{1}", ticket.batchIndex + 1, ticket.batchTotal)}</span>}{!nodeGroups && ticketHostName && <span className="dispatch-ticket-host">{ticketHostName}</span>}{ticketSelectionReason && <span className="dispatch-ticket-reason" data-reason={ticketSelectionReason}>{hostSelectionReasonLabel(ticketSelectionReason)}</span>}{ticket.paused && open_ && !stopping && <span className="dispatch-ticket-paused">{t("已暂停")}</span>}<span className="dispatch-ticket-status">{stopping ? t(attempt.stopRequested === "cancel" ? "正在取消" : "正在暂停") : statusLabel(displayStatus(ticket))}</span></div>
       {attempt?.waitingFor && !attempt.endedAt && !stopping && <p role="status">{isRemote ? t("接收主机的主人会收到通知。请在接收主机的对话列表里打开与工单同名的对话，处理审批或问题。") : t("打开执行会话，处理问题或权限审批。")}</p>}
       {stopping && <p role="status">{t("正在等待执行停止，确认结束后才能继续。")}</p>}
       {attempt?.failure && !stopping && <p className="dispatch-ticket-failure" role="status">{attempt.failure.message || attempt.failure.category}</p>}
@@ -219,12 +264,33 @@ export function DispatchTickets({ connection, botId, conversationId, botLabel, c
       <div className="dispatch-ticket-actions">
         {attempt && !isRemote && <button type="button" onClick={() => open(attempt.conversationId)}>{t("打开")}</button>}
         {isRemote && <button type="button" onClick={() => void toggleDetail(ticket)}>{detailId === ticket.id ? t("收起详情") : t("查看结果")}</button>}
+        {canRedirect && <button type="button" disabled={disabled} onClick={() => void toggleRedirect(ticket)}>{redirectId === ticket.id ? t("收起主机") : t("切换主机")}</button>}
         {canReassign && <button type="button" disabled={disabled} onClick={() => void reassign(ticket)}>{t("改派重试")}</button>}
         {ticket.status === "needs_review" && <button type="button" disabled={disabled} onClick={() => void act(ticket, "accept")}>{t("验收")}</button>}
         {open_ && <button type="button" disabled={disabled || stopping} onClick={() => void act(ticket, ticket.paused ? "resume" : "pause")}>{ticket.paused && !stopping ? t("继续") : t("暂停")}</button>}
         {open_ && <button type="button" disabled={disabled} onClick={() => setConfirming({ id: ticket.id, action: "cancel" })}>{t("取消")}</button>}
         {!open_ && list?.capabilities?.remove === true && <button type="button" disabled={disabled || ticket.attempts.some(item => !item.endedAt)} onClick={() => setConfirming({ id: ticket.id, action: "remove" })}>{t("移除")}</button>}
       </div>
+      {redirectId === ticket.id && canRedirect && <div className="dispatch-ticket-redirect" role="group" aria-label={t("选择目标主机")}>
+        <div className="dispatch-ticket-redirect-head">
+          <span>{t("开始前可切换到其他可用主机")}</span>
+          {loadingNodes && <span>{t("正在读取主机状态…")}</span>}
+        </div>
+        <div className="dispatch-ticket-redirect-list">
+          <button type="button" disabled={disabled || loadingNodes} onClick={() => void redirectHost(ticket, "auto")}>{t("自动选择")}</button>
+          {redirectNodes.filter(node => node.enabled && node.online && node.authorized).map(node => (
+            <button
+              key={node.hostId}
+              type="button"
+              aria-current={ticketHostId === node.hostId ? "true" : undefined}
+              disabled={disabled || loadingNodes || ticketHostId === node.hostId}
+              onClick={() => void redirectHost(ticket, node.hostId)}
+            >
+              {node.hostName}{node.activeOnNode > 0 ? ` (${node.activeOnNode}/${node.maxConcurrent})` : ""}
+            </button>
+          ))}
+        </div>
+      </div>}
       {detailId === ticket.id && <div className="dispatch-ticket-detail">
         <p>{detail?.result || ticket.resultExcerpt || detail?.note || t("暂无结果摘要。")}</p>
         {!!(detail?.artifacts?.length ?? ticket.artifacts?.length) && <ul className="dispatch-ticket-artifacts">

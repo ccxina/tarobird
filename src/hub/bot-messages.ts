@@ -2,7 +2,12 @@ import { createHash, randomUUID, verify } from "node:crypto";
 import { open } from "node:fs/promises";
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, textSchema, uploadSchema, blocksText, type Block, type Conversation } from "../client-protocol/index.js";
-import { BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, resolveBotTarget, signedBotPassportSchema, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, parseAutoEngineTarget, resolveBotTarget, signedBotPassportSchema, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { createBotSchema } from "../client-protocol/bots.js";
+import type { QuotaDirectory } from "../client-protocol/engine-quota.js";
+import { hostBalanceResourcesSchema, type HostBalanceResources } from "../client-protocol/host-balance-resources.js";
+import { evaluateHostEngineCandidate, hostBalancePreferencesUpdateSchema, selectBalancedHost, type HostBalanceCandidate, type HostBalancePreference, type HostBalanceSelectionReason } from "../client-protocol/host-balancer.js";
+import { readHostBalanceResources } from "./host-balance-resources.js";
 import { networkCanonical, type NetworkHost } from "../client-protocol/private-network.js";
 import { isRunActive, runSummarySchema } from "../client-protocol/run.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
@@ -123,6 +128,36 @@ type WaitResult = BotMessageTarget & { messageId: string } & ReplyState & { deli
 type DeliveryContext = { p: BotPassport; bot: { id: string; name: string }; target: BotMessageTarget; input: { text: string; attachments: string[] }; delivery: BotMessageDelivery;
   key: string; content: string; clientMsgId: string; scope: (admitting?: boolean) => Promise<void>; attachmentGuard: (id: string) => Promise<void>; guard: Guard; validate: Guard };
 
+export const HOST_BALANCE_PREFERENCES_META_KEY = "host-balance:preferences" as const;
+const autoEngineProbeRequestSchema = z.object({
+  engine: createBotSchema.shape.engine,
+  model: z.string().max(128).optional(),
+}).strict();
+const autoEngineProbeResponseSchema = z.union([
+  z.object({ eligible: z.literal(false) }).strict(),
+  z.object({
+    eligible: z.literal(true),
+    hostId: idSchema,
+    hostName: z.string().max(256),
+    online: z.literal(true),
+    engineAvailable: z.boolean(),
+    loginRequired: z.boolean(),
+    quotaExhausted: z.boolean(),
+    resources: hostBalanceResourcesSchema,
+    matchingBotId: idSchema,
+    matchingBotName: z.string().max(256),
+  }).strict(),
+]);
+type AutoEngineProbeResponse = z.infer<typeof autoEngineProbeResponseSchema>;
+type AutoEngineMemo = {
+  engine: string;
+  model: string;
+  hostPublicKey: string;
+  hostId: string;
+  botId: string;
+  selectionReason: HostBalanceSelectionReason;
+};
+
 /** A narrow peer protocol, independent of Agent Bus. All authority is checked
  * by the receiving Hub; the CLI never receives either Hub's signing key. */
 export class BotMessages {
@@ -139,6 +174,12 @@ export class BotMessages {
     readonly foldersUpdated: (userId: string, folders: ConversationFoldersState) => void = () => undefined) {}
   /** Cross-host Superagent dispatch handler (issue #86); HubServer wires it. */
   public remoteDispatch?: (passport: BotPassport, routePath: string, data: Record<string, unknown>, localAdmission?: Guard) => Promise<unknown>;
+  /** Host resource sampler for Bot-to-Bot auto-host engine delegation (#88). */
+  public readBalanceResources: () => Promise<HostBalanceResources> = () => readHostBalanceResources(this.store);
+  /** Cached engine quota directory reader for Bot-to-Bot auto-host engine delegation (#88). */
+  public readQuotaDirectory?: () => Promise<QuotaDirectory | undefined>;
+  /** Ring buffer of recently selected Host IDs so equally idle Hosts share consecutive delegations (#88). */
+  private readonly recentAutoHosts: string[] = [];
   /** Steer records whose Gateway call this process is still awaiting: they are
    * reconciled only after that call has returned or been lost. */
   private readonly steersInFlight = new Set<string>();
@@ -337,6 +378,83 @@ export class BotMessages {
     if (!grant || grant.revoked) throw new HubError(grant ? "bot_message_grant_revoked" : "bot_message_not_authorized", 403);
     if (!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", [botId])) throw new HubError("bot_deleted", 410);
   }
+  /** Owner-managed per-Host load-balancing preferences stored on this Hub for Bot-to-Bot delegation (#88). */
+  async readHostBalancePreferences(userId: string, guard?: Guard): Promise<{ hostPreferences: Record<string, HostBalancePreference> }> {
+    return this.store.db.serial(async () => {
+      await guard?.();
+      await this.store.requireOwner(userId);
+      const stored = await this.memo<{ hostPreferences?: Record<string, HostBalancePreference> }>(HOST_BALANCE_PREFERENCES_META_KEY);
+      const parsed = hostBalancePreferencesUpdateSchema.safeParse(stored ?? {});
+      return parsed.success ? parsed.data : { hostPreferences: {} };
+    });
+  }
+  async updateHostBalancePreferences(userId: string, actor: string, raw: unknown, guard?: Guard): Promise<{ hostPreferences: Record<string, HostBalancePreference> }> {
+    const parsed = hostBalancePreferencesUpdateSchema.parse(raw);
+    return this.store.db.transaction(async () => {
+      await guard?.();
+      await this.store.requireOwner(userId);
+      await this.put(HOST_BALANCE_PREFERENCES_META_KEY, parsed);
+      await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), actor, "host-balance.preferences-updated", JSON.stringify({ count: Object.keys(parsed.hostPreferences).length })]);
+      return parsed;
+    });
+  }
+  private async probeOwnAutoEngine(sourceKey: string, sourceBotId: string, engine: z.infer<typeof createBotSchema.shape.engine>, model: string | undefined, guard?: Guard): Promise<AutoEngineProbeResponse> {
+    const grantedBots = await this.store.db.serial(async () => {
+      await guard?.();
+      await this.network.requireMessagePeerInTransaction(sourceKey);
+      const rows = await this.store.db.all<{ id: string; name: string; engine: string; model: string; online: number; role: string | null }>(
+        "SELECT id,name,engine,model,online,role FROM bots WHERE deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher')) ORDER BY name,id",
+      );
+      const allowed: Array<{ id: string; name: string; engine: string; model: string; online: boolean }> = [];
+      for (const bot of rows) {
+        const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, bot.id));
+        if (grant && !grant.revoked) {
+          allowed.push({ id: bot.id, name: bot.name, engine: bot.engine, model: bot.model, online: true });
+        }
+      }
+      return allowed;
+    });
+    if (!grantedBots.length) return { eligible: false };
+    const quotas = await this.readQuotaDirectory?.().catch(() => undefined);
+    const evaluated = evaluateHostEngineCandidate({
+      engine,
+      requestedModel: model,
+      bots: grantedBots,
+      canCreateBot: false,
+      requireOnlineBot: true,
+      quotas,
+    });
+    if (!evaluated.matchingBot || !evaluated.matchingBot.online) return { eligible: false };
+    const [profile, resources] = await Promise.all([
+      this.network.view(guard),
+      this.readBalanceResources(),
+    ]);
+    // Final authorization fence before returning Host/Bot metadata and load (#88):
+    // re-verify active peer membership, exact (sourceKey, sourceBotId, targetBotId) grant, and online status.
+    const verifiedBot = await this.store.db.serial(async () => {
+      await guard?.();
+      await this.network.requireMessagePeerInTransaction(sourceKey);
+      const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, evaluated.matchingBot!.id));
+      if (!grant || grant.revoked) return null;
+      return this.store.db.get<{ id: string; name: string }>(
+        "SELECT id,name FROM bots WHERE id=? AND deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher'))",
+        [evaluated.matchingBot!.id],
+      );
+    });
+    if (!verifiedBot) return { eligible: false };
+    return {
+      eligible: true,
+      hostId: messageHostId(this.auth.publicKey),
+      hostName: profile.host.name,
+      online: true,
+      engineAvailable: evaluated.engineAvailable,
+      loginRequired: evaluated.loginRequired,
+      quotaExhausted: evaluated.quotaExhausted,
+      resources,
+      matchingBotId: verifiedBot.id,
+      matchingBotName: verifiedBot.name,
+    };
+  }
   /** Only local instance auth or the enrolled owner controller may invoke this. */
   async local(raw: unknown, sourceBot: string, guard: Guard, operator = false): Promise<unknown> {
     let requestId = "invalid";
@@ -353,24 +471,140 @@ export class BotMessages {
       // entry is not authority to start a new send after that turn has ended.
       const admit = async () => { await guard(); if (contextBound) await context(); };
       const hosts = await this.hosts(guard), own = hosts.find(h => h.publicKey === this.auth.publicKey)!;
-      const host = resolveBotTarget(input.host, hosts, "host");
+      const autoEngine = parseAutoEngineTarget(input.host, input.bot);
+      let targetBotValue = input.bot;
+      let autoSelectionReason: HostBalanceSelectionReason | undefined;
       let sourceConversationId: string | undefined;
-      const source = await this.store.db.serial(async () => {
-        await guard(); await this.network.requireMessagePeerInTransaction(host.publicKey);
-        const bot = await this.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=? AND deleted_at IS NULL", [sourceBot]);
-        if (!bot || input.sourceBot && input.sourceBot !== sourceBot) throw new HubError("bot_message_source_invalid", 403);
-        let hops = 1;
-        if (contextBound) {
-          const row = await context();
-          sourceConversationId = row.conversation_id;
-          // A group discussion turn speaks only in its own group. It never
-          // delegates or messages other Bots (which could also leak a sealed
-          // independent answer), whatever the Hub-side grants allow.
-          hops = row.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)).hops + 1 : 1;
-        } else if (!operator && (["send", "upload", "chunk", "complete"].includes(input.operation) || input.operation === "resolve" && !input.conversation)) throw new HubError("bot_message_context_required", 403);
-        if (hops > 3 && (input.operation !== "resolve" || !input.conversation)) throw new HubError("bot_message_hop_limit", 429);
-        return { hostId: own.id, hostName: own.name, botId: sourceBot, botName: bot.name, requestId: input.requestId, hops: Math.min(hops, 3) };
-      });
+      let host: (typeof hosts)[number];
+      let source: BotSource;
+      if (autoEngine) {
+        if (input.operation !== "resolve") throw new HubError("bot_message_auto_host_resolve_only", 400);
+        if (input.conversation) throw new HubError("bot_message_auto_host_no_conversation", 400);
+        const engineParsed = createBotSchema.shape.engine.safeParse(autoEngine.engine);
+        if (!engineParsed.success) throw new HubError("bot_message_unsupported_engine", 400);
+        const requestedEngine = engineParsed.data;
+        const requestedModel = autoEngine.model ?? "";
+        source = await this.store.db.serial(async () => {
+          await guard();
+          const bot = await this.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=? AND deleted_at IS NULL", [sourceBot]);
+          if (!bot || input.sourceBot && input.sourceBot !== sourceBot) throw new HubError("bot_message_source_invalid", 403);
+          let hops = 1;
+          if (contextBound) {
+            const row = await context();
+            sourceConversationId = row.conversation_id;
+            hops = row.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)).hops + 1 : 1;
+          } else if (!operator) throw new HubError("bot_message_context_required", 403);
+          if (hops > 3) throw new HubError("bot_message_hop_limit", 429);
+          return { hostId: own.id, hostName: own.name, botId: sourceBot, botName: bot.name, requestId: input.requestId, hops: Math.min(hops, 3) };
+        });
+        const autoKey = memoKey("auto-engine", sourceBot, input.requestId);
+        const cached = await this.store.db.serial(async () => { await admit(); return this.memo<AutoEngineMemo>(autoKey); });
+        if (cached) {
+          if (cached.engine !== requestedEngine || cached.model !== requestedModel) throw new HubError("bot_message_request_conflict", 409);
+          const matchedHost = hosts.find(h => h.publicKey === cached.hostPublicKey);
+          if (!matchedHost) throw new HubError("bot_message_no_eligible_host", 409);
+          host = matchedHost;
+          targetBotValue = cached.botId;
+          autoSelectionReason = cached.selectionReason;
+        } else {
+          const prefs = await this.store.db.serial(async () => {
+            await admit();
+            const stored = await this.memo<{ hostPreferences?: Record<string, HostBalancePreference> }>(HOST_BALANCE_PREFERENCES_META_KEY);
+            const parsed = hostBalancePreferencesUpdateSchema.safeParse(stored ?? {});
+            return parsed.success ? parsed.data.hostPreferences : {};
+          });
+          const probeBody = Buffer.from(JSON.stringify({ engine: requestedEngine, ...(requestedModel ? { model: requestedModel } : {}) }));
+          const probeDigest = digest(probeBody);
+          const candidates: HostBalanceCandidate[] = await Promise.all(hosts.map(async (candidateHost): Promise<HostBalanceCandidate> => {
+            const pref: HostBalancePreference = prefs[candidateHost.publicKey] ?? prefs[candidateHost.id] ?? "normal";
+            if (pref === "manual_only") {
+              return { hostId: candidateHost.id, hostName: candidateHost.name, hostKey: candidateHost.publicKey, online: true, preference: pref, engineAvailable: false, quotaExhausted: false };
+            }
+            const started = Date.now();
+            try {
+              let rawProbe: unknown;
+              if (candidateHost.publicKey === this.auth.publicKey) {
+                rawProbe = await this.probeOwnAutoEngine(this.auth.publicKey, sourceBot, requestedEngine, requestedModel || undefined, admit);
+              } else {
+                const probePassport: BotPassport = {
+                  v: 1,
+                  sourceKey: this.auth.publicKey,
+                  targetKey: candidateHost.publicKey,
+                  source,
+                  targetBot: AUTO_ENGINE_PROBE_TARGET_BOT,
+                  method: "POST",
+                  path: "/api/bot-messages/engine-probe",
+                  digest: probeDigest,
+                  expiresAt: Date.now() + BOT_PASSPORT_TTL_MS,
+                  nonce: randomUUID(),
+                };
+                rawProbe = await this.exchange(candidateHost as NetworkHost, { passport: probePassport, signature: this.auth.signBotPassport(probePassport) }, probeBody);
+              }
+              const parsedProbe = autoEngineProbeResponseSchema.safeParse(rawProbe);
+              if (!parsedProbe.success || !parsedProbe.data.eligible) {
+                return { hostId: candidateHost.id, hostName: candidateHost.name, hostKey: candidateHost.publicKey, online: true, preference: pref, engineAvailable: false, quotaExhausted: false };
+              }
+              const p = parsedProbe.data;
+              return {
+                hostId: candidateHost.id,
+                hostName: candidateHost.name,
+                hostKey: candidateHost.publicKey,
+                online: true,
+                preference: pref,
+                engineAvailable: p.engineAvailable,
+                loginRequired: p.loginRequired,
+                quotaExhausted: p.quotaExhausted,
+                latencyMs: candidateHost.publicKey === this.auth.publicKey ? 0 : Math.max(0, Date.now() - started),
+                resources: p.resources,
+                matchingBotId: p.matchingBotId,
+                matchingBotName: p.matchingBotName,
+              };
+            } catch {
+              return { hostId: candidateHost.id, hostName: candidateHost.name, hostKey: candidateHost.publicKey, online: false, preference: pref, engineAvailable: false, quotaExhausted: false };
+            }
+          }));
+          const selection = selectBalancedHost(candidates, { recentAssignments: this.recentAutoHosts, requireResources: true });
+          if (!selection.selected?.matchingBotId) throw new HubError("bot_message_no_eligible_host", 409);
+          const pickedHost = hosts.find(h => h.id === selection.selected!.hostId);
+          if (!pickedHost) throw new HubError("bot_message_no_eligible_host", 409);
+          host = pickedHost;
+          targetBotValue = selection.selected.matchingBotId;
+          autoSelectionReason = selection.selectionReason ?? "low_load";
+          this.recentAutoHosts.push(host.id);
+          if (this.recentAutoHosts.length > 10) this.recentAutoHosts.splice(0, this.recentAutoHosts.length - 10);
+          await this.store.db.transaction(async () => {
+            await admit();
+            const existing = await this.memo<AutoEngineMemo>(autoKey);
+            if (!existing) {
+              await this.put(autoKey, { engine: requestedEngine, model: requestedModel, hostPublicKey: host.publicKey, hostId: host.id, botId: targetBotValue, selectionReason: autoSelectionReason! } satisfies AutoEngineMemo);
+              await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), sourceBot, "bot-message.auto-host-selected", JSON.stringify({ engine: requestedEngine, ...(requestedModel ? { model: requestedModel } : {}), hostId: host.id, botId: targetBotValue, selectionReason: autoSelectionReason })]);
+            } else {
+              if (existing.engine !== requestedEngine || existing.model !== requestedModel) throw new HubError("bot_message_request_conflict", 409);
+              const existingHost = hosts.find(h => h.publicKey === existing.hostPublicKey);
+              if (existingHost) { host = existingHost; targetBotValue = existing.botId; autoSelectionReason = existing.selectionReason; }
+            }
+          });
+        }
+        await this.store.db.serial(async () => { await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey); });
+      } else {
+        host = resolveBotTarget(input.host, hosts, "host");
+        source = await this.store.db.serial(async () => {
+          await guard(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+          const bot = await this.store.db.get<{ name: string }>("SELECT name FROM bots WHERE id=? AND deleted_at IS NULL", [sourceBot]);
+          if (!bot || input.sourceBot && input.sourceBot !== sourceBot) throw new HubError("bot_message_source_invalid", 403);
+          let hops = 1;
+          if (contextBound) {
+            const row = await context();
+            sourceConversationId = row.conversation_id;
+            // A group discussion turn speaks only in its own group. It never
+            // delegates or messages other Bots (which could also leak a sealed
+            // independent answer), whatever the Hub-side grants allow.
+            hops = row.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)).hops + 1 : 1;
+          } else if (!operator && (["send", "upload", "chunk", "complete"].includes(input.operation) || input.operation === "resolve" && !input.conversation)) throw new HubError("bot_message_context_required", 403);
+          if (hops > 3 && (input.operation !== "resolve" || !input.conversation)) throw new HubError("bot_message_hop_limit", 429);
+          return { hostId: own.id, hostName: own.name, botId: sourceBot, botName: bot.name, requestId: input.requestId, hops: Math.min(hops, 3) };
+        });
+      }
       let data = input.data, downgraded = false, queueRequested = false;
       // Queue is the default: never put it on the wire (an older receiving Host refuses the field).
       if (input.operation === "send" && data.delivery === "queue") { const { delivery: _delivery, ...plain } = data; data = plain; queueRequested = true; }
@@ -386,7 +620,7 @@ export class BotMessages {
       };
       const body = input.operation === "chunk" ? Buffer.from(z.string().max(CHUNK_BYTES * 2).parse(data.bytes), "base64") : Buffer.from(JSON.stringify(data));
       if (body.length > CHUNK_BYTES) throw new HubError("bot_message_body_too_large", 413);
-      const passport: BotPassport = { v: 1, sourceKey: this.auth.publicKey, targetKey: host.publicKey, source, targetBot: input.bot, ...(input.conversation ? { conversation: input.conversation } : {}),
+      const passport: BotPassport = { v: 1, sourceKey: this.auth.publicKey, targetKey: host.publicKey, source, targetBot: targetBotValue, ...(input.conversation ? { conversation: input.conversation } : {}),
         method: input.operation === "chunk" ? "PUT" : "POST", path: routes[input.operation], digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
       // A lost reply is uncertain. Only an explicit caller rerun can transmit
       // again; the same request number cannot change target or content.
@@ -395,7 +629,7 @@ export class BotMessages {
         const key = memoKey("outgoing", sourceBot, input.requestId);
         // Delivery is a preference, not content: a retry may name another one.
         const { delivery: _delivery, ...sent } = data;
-        const content = hashSecret(networkCanonical({ target: host.publicKey, bot: input.bot, conversation: input.conversation, data: sent }));
+        const content = hashSecret(networkCanonical({ target: host.publicKey, bot: targetBotValue, conversation: input.conversation, data: sent }));
         const old = await this.memo<{ content: string }>(key);
         if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
         await this.put(key, { content, state: "unconfirmed", at: Date.now() });
@@ -410,7 +644,7 @@ export class BotMessages {
         const parsed = botMessageTargetSchema.safeParse(result);
         if (!parsed.success) throw new HubError("bot_message_reply_invalid", 502);
         if (parsed.data.hostId !== messageHostId(host.publicKey)) throw new HubError("bot_message_reply_target_mismatch", 502);
-        result = parsed.data;
+        result = autoSelectionReason ? { ...parsed.data, selectionReason: autoSelectionReason } : parsed.data;
       }
       await this.store.db.serial(async () => { await guard(); await this.network.requireMessagePeerInTransaction(host.publicKey); });
       if (input.operation === "send" || input.operation === "wait") await this.store.audit(`bot-message.outgoing-${input.operation}`, sourceBot, { requestId: input.requestId, hostId: host.id, ...(downgraded ? { delivery: "receiver_update_required" } : {}) });
@@ -439,7 +673,8 @@ export class BotMessages {
       } catch { throw new HubError("bot_message_signature_invalid", 403); }
       const passport = signed.passport;
       const isRemoteDispatch = method === "POST" && /^\/api\/bot-messages\/dispatch\/(probe|run|status|stop|download)$/.test(path) && !!this.remoteDispatch;
-      const allowedRoute = isRemoteDispatch || method === "POST" && (/^\/api\/bot-messages\/(conversations|resolve|send|wait|download|capabilities)$/.test(path) || path === "/api/uploads" || /^\/api\/uploads\/[\w-]+\/complete$/.test(path))
+      const isAutoEngineProbe = method === "POST" && path === "/api/bot-messages/engine-probe";
+      const allowedRoute = isRemoteDispatch || isAutoEngineProbe || method === "POST" && (/^\/api\/bot-messages\/(conversations|resolve|send|wait|download|capabilities)$/.test(path) || path === "/api/uploads" || /^\/api\/uploads\/[\w-]+\/complete$/.test(path))
         || method === "PUT" && /^\/api\/uploads\/[\w-]+\/\d+$/.test(path);
       if (!allowedRoute) throw new HubError("bot_message_operation_forbidden", 403);
       if (isRemoteDispatch) {
@@ -447,6 +682,12 @@ export class BotMessages {
         if (passport.expiresAt <= Date.now() - BOT_PASSPORT_CLOCK_SKEW_MS || passport.expiresAt > Date.now() + BOT_PASSPORT_TTL_MS + BOT_PASSPORT_CLOCK_SKEW_MS) throw new HubError("bot_message_passport_expired", 401);
         await this.store.db.serial(() => this.network.requireMessagePeerInTransaction(passport.sourceKey));
         return { signed, bot: { id: REMOTE_DISPATCH_TARGET_BOT, name: "Dispatch" } };
+      }
+      if (isAutoEngineProbe) {
+        if (passport.targetBot !== AUTO_ENGINE_PROBE_TARGET_BOT) throw new HubError("bot_message_operation_forbidden", 403);
+        if (passport.expiresAt <= Date.now() - BOT_PASSPORT_CLOCK_SKEW_MS || passport.expiresAt > Date.now() + BOT_PASSPORT_TTL_MS + BOT_PASSPORT_CLOCK_SKEW_MS) throw new HubError("bot_message_passport_expired", 401);
+        await this.store.db.serial(() => this.network.requireMessagePeerInTransaction(passport.sourceKey));
+        return { signed, bot: { id: AUTO_ENGINE_PROBE_TARGET_BOT, name: "AutoEngineProbe" } };
       }
       const bots = await this.store.db.serial(async () => {
         await this.network.requireMessagePeerInTransaction(passport.sourceKey);
@@ -471,6 +712,10 @@ export class BotMessages {
       const data = method === "PUT" ? {} : z.record(z.string(), z.unknown()).parse(JSON.parse(body.toString("utf8")));
       if (method === "POST" && /^\/api\/bot-messages\/dispatch\/(probe|run|status|stop|download)$/.test(path) && passport.targetBot === REMOTE_DISPATCH_TARGET_BOT && this.remoteDispatch) {
         return await this.remoteDispatch(passport, path, data, localAdmission);
+      }
+      if (method === "POST" && path === "/api/bot-messages/engine-probe" && passport.targetBot === AUTO_ENGINE_PROBE_TARGET_BOT) {
+        const probeReq = autoEngineProbeRequestSchema.parse(data);
+        return await this.probeOwnAutoEngine(passport.sourceKey, passport.source.botId, probeReq.engine, probeReq.model, localAdmission);
       }
       const guard = () => this.allowed(passport, bot.id), validate = () => this.store.db.serial(guard);
       await validate();

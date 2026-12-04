@@ -7612,5 +7612,17 @@
   "测试连接": "Test connection",
   "验证并保存": "Verify & save",
   "添加自定义 ACP Agent": "Add custom ACP agent",
-  "本机自定义 ACP Agent": "Host custom ACP agents"
+  "本机自定义 ACP Agent": "Host custom ACP agents",
+  "优先主机": "Preferred",
+  "最空闲": "Least busy",
+  "低负载": "Low load",
+  "少用主机": "Less often",
+  "额度预警": "Quota warning",
+  "工单已开始执行，无法在执行中切换主机。": "This ticket is already running and cannot be redirected to another Host.",
+  "仅可在工单开始执行前切换主机。": "You can only redirect a ticket to another Host before it starts.",
+  "当前没有可切换的可用主机。": "No other eligible Host is available right now.",
+  "收起主机": "Hide Hosts",
+  "选择目标主机": "Choose target Host",
+  "开始前可切换到其他可用主机": "Redirect to another eligible Host before it starts",
+  "正在读取主机状态…": "Checking Host status..."
 }
