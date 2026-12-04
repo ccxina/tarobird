@@ -34,6 +34,7 @@ import {
 import { parseOmpFormRequest } from "./omp-form.js";
 import { OmpSessionStore } from "./omp-session-store.js";
 import { OmpRpcClient, OmpRpcCommandError, type OmpLaunchSpec, type OmpSpawn } from "./omp-rpc-client.js";
+import { ompExtensionUiNeedsResponse } from "./omp-rpc-protocol.js";
 import type {
   OmpBtwRecord, OmpExtensionUiRequest, OmpGoalModeState, OmpGoalRecord, OmpGoalUpdatedFrame,
   OmpHostToolCallFrame, OmpHostToolCancelFrame, OmpPromptResultFrame, OmpSessionEntry,
@@ -2655,10 +2656,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       }
       return;
     }
-    // Fire-and-forget presentation frames need no response.
-    if (["notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"].includes(req.method)) {
-      return;
-    }
+    if (!ompExtensionUiNeedsResponse(req.method)) return;
 
     const turn = worker.activeTurn && !worker.activeTurn.settled ? worker.activeTurn : undefined;
     const onApproval = turn
