@@ -58,8 +58,8 @@
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .sidebar .search-box:focus-within{background:var(--raised);box-shadow:0 0 0 1px var(--border-strong),0 0 0 4px color-mix(in srgb,var(--focus) 12%,transparent)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .sidebar .search-box:not(:focus-within) kbd{opacity:0}
 /* The view switch: a filled track with a raised white chip. */
-:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .sidebar-layout-switch{background:var(--surface)}
-:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .sidebar-layout-switch>button[aria-pressed=true]{background:var(--raised);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(31,30,38,.08),0 0 0 .5px rgba(31,30,38,.06)}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.sidebar-layout-switch,.sidebar-unread-filter){background:var(--surface)}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.sidebar-layout-switch>button,.sidebar-unread-filter>.sidebar-filter-chip)[aria-pressed=true]{background:var(--raised);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(31,30,38,.08),0 0 0 .5px rgba(31,30,38,.06)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .sidebar-layout-switch>button[aria-pressed=true]>svg{color:var(--accent)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.sidebar-label,.sidebar .folder-heading){font-size:11.5px;font-weight:600;color:var(--label,var(--muted))}
 /* Rows: one selection signal in every list view. */

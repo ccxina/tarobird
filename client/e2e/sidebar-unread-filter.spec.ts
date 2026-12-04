@@ -571,7 +571,8 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await expect(workingChip.locator(".sidebar-working-total")).toHaveText("3");
     await expect(row(offlineChat.id)).toHaveCount(0);
 
-    // Narrowest desktop sidebar (200px) with all 5 multi-host chips wraps without overflow or overlapping chips.
+    // Narrowest desktop sidebar (200px): the filters stay on one line and those that do not fit
+    // fold into 「···」 (owner, 2026-12-04), so nothing overflows, overlaps or becomes unreachable.
     const separator = workspace(page).getByRole("separator", { name: "调整侧栏宽度" });
     await separator.focus();
     await page.keyboard.press("Home");
@@ -589,14 +590,30 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
         }
       }
       return {
-        count: rects.length,
+        oneLine: new Set(rects.map(({ rect }) => Math.round(rect.top))).size === 1,
+        hasMore: !!group.querySelector(".sidebar-filter-more"),
         noHorizontalOverflow: group.scrollWidth <= group.clientWidth + 1,
         allWithinContainer: rects.every(({ rect, fitsSelf }) => fitsSelf && rect.left >= container.left - 1 && rect.right <= container.right + 1),
         overlaps,
       };
     });
-    expect(layoutCheck).toEqual({ count: 5, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
-    await separator.dblclick();
+    expect(layoutCheck).toEqual({ oneLine: true, hasMore: true, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
+    const labels = (nodes: Element[]) => nodes.map(node => node.querySelector("span")?.textContent ?? "");
+    const shownFilters = await filterGroup.locator(".sidebar-filter-chip:not(.sidebar-filter-more)").evaluateAll(labels);
+    const more = filterGroup.locator(".sidebar-filter-more");
+    await expect(more).not.toHaveAttribute("aria-haspopup");
+    await more.click();
+    await expect(more).toHaveAttribute("aria-expanded", "true");
+    const moreMenu = page.getByRole("group", { name: "更多筛选", exact: true });
+    await expect(moreMenu).toBeVisible();
+    const foldedFilters = await moreMenu.getByRole("button").evaluateAll(labels);
+    expect([...shownFilters, ...foldedFilters]).toEqual(["全部", "未读", "待处理", "工作中", "本主机"]);
+    await page.keyboard.press("Escape");
+    await expect(moreMenu).toBeHidden();
+    // At the default 272px width three count badges fold 本主机 into 「···」; widen the sidebar so the
+    // filters below are separate chips again.
+    await separator.focus();
+    await page.keyboard.press("End");
 
     // Host dropdown narrows Working; 本主机 switches cleanly and clicking Working restores all hosts.
     await hostSelect.selectOption({ label: "studio-b" });
