@@ -585,13 +585,19 @@ an immediate rebuild, dependency upgrade or new publication.
   Preserve one owner for system-bar/keyboard insets; do not blindly add another
   edge-to-edge helper or delete older-Android compatibility handling just to
   suppress a warning.
-  Source status, 2026-11-18: app code now calls `EdgeToEdge.enable()` and no
-  longer calls `setStatusBarColor`, `setNavigationBarColor`,
-  `setStatusBarContrastEnforced` or sets `layoutInDisplayCutoutMode`. The
-  packaged AndroidX activity/core/splash-screen, Material and Cordova classes
-  still contain such calls, so the Console may keep listing them. Android 9-14
-  now keep the window in the display cutout outside the reader as well; that
-  path and the Console readback for a new bundle are not yet verified.
+  For [#503](https://github.com/cloveric/tarobird/issues/503), run
+  `python3 scripts/check-android-edge-to-edge.py PLAY.aab --dexdump "$ANDROID_HOME/build-tools/36.0.0/dexdump"`
+  on the Play bundle. It checks the app-owned bytecode for deprecated window
+  calls and verifies that `NativeAppearance` calls the AndroidX Activity
+  helper only below API 35. On Android 15 and later the app relies on the
+  target SDK's enforced edge-to-edge layout and paints its own bar backgrounds.
+  Verify that the merged launch and post-splash themes still use enforced
+  edge-to-edge and that `NativeInsets` handles the safe rectangle.
+  Material 1.14 guards its legacy window color calls below API 35. Material
+  window-fitting calls and AndroidX Activity/Core/SplashScreen and Cordova
+  code still appear in the bundle. Check upstream stable releases and the
+  detailed caller list, if available, when reading back the next authorized
+  Play upload. The bundle check only covers code owned by TaroBird.
 - Validate the changed **release** packages on isolated devices/emulators:
   Android 15/16 and the older Android branches affected by the change; gesture
   and three-button navigation; light/dark themes; keyboard open/close;

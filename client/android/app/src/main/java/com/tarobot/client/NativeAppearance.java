@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 import androidx.activity.ComponentActivity;
@@ -68,18 +69,26 @@ final class NativeAppearance {
         var window = activity.getWindow();
         window.setBackgroundDrawable(new ColorDrawable(color));
         window.getDecorView().setBackgroundColor(color);
-        // Transparent bars over that canvas on every Android version. A fixed
-        // light or dark style follows the app theme rather than the system one,
-        // and adds no OS contrast scrim behind three-button navigation.
-        var style = darkIcons ? SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT) : SystemBarStyle.dark(Color.TRANSPARENT);
-        EdgeToEdge.enable(activity, style, style);
-        followConfiguration(activity);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            // Older systems need the compatibility setup for transparent bars
+            // and cutouts. Explicit styles also keep the OS from adding a scrim.
+            var style = darkIcons ? SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT) : SystemBarStyle.dark(Color.TRANSPARENT);
+            EdgeToEdge.enable(activity, style, style);
+            followConfiguration(activity);
+        } else {
+            // The target SDK already enables edge-to-edge and cutout layout.
+            // The decor paints both bars, including behind three-button navigation.
+            window.setNavigationBarContrastEnforced(false);
+            var controller = WindowCompat.getInsetsController(window, window.getDecorView());
+            controller.setAppearanceLightStatusBars(darkIcons);
+            controller.setAppearanceLightNavigationBars(darkIcons);
+        }
         // DecorView's background update can clear the padding owned by
         // NativeInsets. Restore it synchronously, before the next layout/paint.
         NativeInsets.restorePadding(activity);
     }
-    /** EdgeToEdge keeps a hidden DecorView child that replays the style of its
-     * first call on every configuration change, after the Activity callback.
+    /** On the compatibility path, EdgeToEdge keeps a hidden DecorView child
+     * that replays its first style after the Activity configuration callback.
      * A later sibling restores the current canvas within that same dispatch. */
     private static void followConfiguration(ComponentActivity activity) {
         var decor = (ViewGroup) activity.getWindow().getDecorView();
