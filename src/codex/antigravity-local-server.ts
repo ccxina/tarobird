@@ -14,6 +14,8 @@ const LOCAL_TIMEOUT_MS = 2_500;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 
 export type LocalExecFn = (file: string, args: string[], signal?: AbortSignal) => Promise<{ stdout: string }>;
+type LoopbackHost = "127.0.0.1" | "::1";
+type ListeningEndpoint = { host: LoopbackHost; port: number };
 export type LocalConnectRequestFn = (
   port: number,
   tls: boolean,
@@ -21,6 +23,7 @@ export type LocalConnectRequestFn = (
   body: string,
   csrf?: string,
   signal?: AbortSignal,
+  host?: LoopbackHost,
 ) => Promise<{ status: number; text: string } | null>;
 
 export type AntigravityLocalProbeDeps = {
@@ -118,8 +121,8 @@ function parseEndpoint(endpoint: string): { host: string; port: number } | null 
   return { host, port };
 }
 
-export function parseNetstatListeningPorts(stdout: string, pid: string): number[] {
-  const ports = new Set<number>();
+export function parseNetstatListeningEndpoints(stdout: string, pid: string): ListeningEndpoint[] {
+  const endpoints = new Map<string, ListeningEndpoint>();
   for (const line of stdout.split(/\r?\n/)) {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 5 || !/^TCP$/i.test(parts[0]!) || parts[parts.length - 1] !== pid) continue;
@@ -131,9 +134,10 @@ export function parseNetstatListeningPorts(stdout: string, pid: string): number[
     if (!isListening) continue;
     const endpoint = parseEndpoint(local);
     if (!endpoint || !isLoopbackOrWildcardHost(endpoint.host)) continue;
-    ports.add(endpoint.port);
+    const host = endpoint.host.startsWith("[") ? "::1" : "127.0.0.1";
+    endpoints.set(`${host}:${endpoint.port}`, { host, port: endpoint.port });
   }
-  return [...ports];
+  return [...endpoints.values()];
 }
 
 export function parseLsofListeningPorts(stdout: string): number[] {
@@ -156,6 +160,7 @@ export function postLoopbackConnect(
   body: string,
   csrf?: string,
   signal?: AbortSignal,
+  host: LoopbackHost = "127.0.0.1",
 ): Promise<{ status: number; text: string } | null> {
   if (signal?.aborted) return Promise.resolve(null);
   return new Promise(resolve => {
@@ -182,7 +187,7 @@ export function postLoopbackConnect(
     try {
       req = (tls ? https : http).request(
         {
-          host: "127.0.0.1",
+          host,
           port,
           method: "POST",
           path: pathName,
@@ -419,15 +424,19 @@ export function decodeAntigravityLocalStatus(body: unknown, now = Date.now()): Q
   return parsed.data;
 }
 
-async function listListeningPorts(deps: AntigravityLocalProbeDeps, pid: string, signal?: AbortSignal): Promise<number[]> {
+async function listListeningEndpoints(deps: AntigravityLocalProbeDeps, pid: string, signal?: AbortSignal): Promise<ListeningEndpoint[]> {
   if (signal?.aborted) return [];
   try {
     if (deps.platform === "win32") {
-      const { stdout } = await deps.execFile("netstat.exe", ["-ano", "-p", "TCP"], signal);
-      return parseNetstatListeningPorts(stdout, pid);
+      // Windows splits TCP by address family. Omit UDP and keep the working
+      // family if the other query fails or exceeds the bounded output buffer.
+      const outputs = await Promise.all(["TCP", "TCPv6"].map(protocol =>
+        deps.execFile("netstat.exe", ["-ano", "-p", protocol], signal).then(result => result.stdout, () => ""),
+      ));
+      return parseNetstatListeningEndpoints(outputs.join("\n"), pid);
     }
     const { stdout } = await deps.execFile("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], signal);
-    return parseLsofListeningPorts(stdout);
+    return parseLsofListeningPorts(stdout).map(port => ({ host: "127.0.0.1", port }));
   } catch {
     return [];
   }
@@ -473,13 +482,13 @@ export async function probeAntigravityLocalServerQuota(options: {
 
   for (const pid of pids) {
     if (options.signal?.aborted) return null;
-    const ports = await listListeningPorts(deps, pid, options.signal);
+    const endpoints = await listListeningEndpoints(deps, pid, options.signal);
     if (options.signal?.aborted) return null;
-    for (const port of ports) {
+    for (const { host, port } of endpoints) {
       if (options.signal?.aborted) return null;
       for (const tls of [false, true]) {
         if (options.signal?.aborted) return null;
-        const summaryRes = await deps.request(port, tls, SUMMARY_PATH, "{}", undefined, options.signal);
+        const summaryRes = await deps.request(port, tls, SUMMARY_PATH, "{}", undefined, options.signal, host);
         if (options.signal?.aborted) return null;
         if (summaryRes?.status === 200) {
           try {
@@ -488,7 +497,7 @@ export async function probeAntigravityLocalServerQuota(options: {
           } catch { /* try next */ }
         }
         if (options.signal?.aborted) return null;
-        const statusRes = await deps.request(port, tls, STATUS_PATH, "{}", undefined, options.signal);
+        const statusRes = await deps.request(port, tls, STATUS_PATH, "{}", undefined, options.signal, host);
         if (options.signal?.aborted) return null;
         if (statusRes?.status === 200) {
           try {

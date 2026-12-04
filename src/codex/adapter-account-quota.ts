@@ -10,7 +10,7 @@ import { QUOTA_TTL_MS, unavailableQuota } from "./account-quota.js";
 const ANTIGRAVITY_SIGN_IN_RETRY_MS = 30 * 60_000;
 export type EngineQuotaReadOptions = { refresh: boolean; expectedRevision?: string; signal?: AbortSignal; timeoutMs?: number; accountProofKey?: Uint8Array };
 export type EngineQuotaReadResult = { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof };
-/** `credentialRevision` changes with any byte of the credential material (token refreshes included) and keys the cache.
+/** `credentialRevision` tracks the adapter's credential source and keys the cache.
  * `accountIdentity` changes only when the signed-in account or its credential source changes; a live worker's
  * spawn-time guard compares this one, so a token refresh or an unrelated config rewrite does not disown it. */
 export type AdapterQuotaScope = { revision: string; credentialRevision: string; accountIdentity: string; verifiable: boolean; authMode: QuotaAuthMode };
@@ -426,23 +426,32 @@ export class AdapterQuotaCache {
         material = [this.executable, engineHome, kimiConfigScope, credDirs, metaFiles, envFlags];
       } else {
         const geminiHome = path.join(home, ".gemini");
-        const settings = readBounded(path.join(engineHome, "settings.json"));
+        const settings = statMetadata(path.join(engineHome, "settings.json"));
         const onboardingText = readBounded(path.join(engineHome, "cache", "onboarding.json"));
         const onboarding = jsonRecord(onboardingText);
-        const oauthCreds = readBounded(path.join(geminiHome, "oauth_creds.json"));
-        const googleAccounts = readBounded(path.join(geminiHome, "google_accounts.json"));
-        const env = envMaterial(this.env, /^(GEMINI_|GOOGLE_|ANTIGRAVITY_|AGY_|CLOUDSDK_)/, this.platform);
+        // Legacy installs can lack onboarding state. Use file metadata for that
+        // sign-in hint and cache invalidation, without opening any credential file.
+        const legacyLogin = statSync(path.join(geminiHome, "oauth_creds.json"), { bigint: true, throwIfNoEntry: false });
+        const googleAccounts = statMetadata(path.join(geminiHome, "google_accounts.json"));
+        const envNames = Object.keys(this.env)
+          .map(name => this.platform === "win32" ? name.toUpperCase() : name)
+          .filter(name => /^(GEMINI_|GOOGLE_|ANTIGRAVITY_|AGY_|CLOUDSDK_)/.test(name))
+          .sort(compareCodeUnits);
         const onboarded = onboarding.onboardingComplete === true
           || onboarding.consumerOnboardingComplete === true
           || onboarding.enterpriseOnboardingComplete === true;
         const geminiApiKey = readPlatformEnv(this.env, "GEMINI_API_KEY", this.platform);
         const googleAdc = readPlatformEnv(this.env, "GOOGLE_APPLICATION_CREDENTIALS", this.platform);
-        authMode = onboarded || oauthCreds.trim().length > 0 ? "subscription"
+        authMode = onboarded || (legacyLogin?.isFile() && legacyLogin.size > 0n) ? "subscription"
           : geminiApiKey ? "api_key"
           : googleAdc ? "adc"
           : "unknown";
         verifiable = true;
-        material = [this.executable, engineHome, configured, settings, onboardingText, oauthCreds, googleAccounts, env];
+        // Keep the revision tied to the explicitly configured API-key or ADC
+        // selector in those modes. ADC is a path; the credential file stays unopened.
+        const modeRevision = authMode === "api_key" ? digest(geminiApiKey) : authMode === "adc" ? googleAdc : undefined;
+        material = [this.executable, engineHome, configured, settings, onboardingText,
+          legacyLogin ? formatStat(legacyLogin) : "missing", googleAccounts, envNames, authMode, modeRevision];
       }
     } catch {
       // A failed identity read invalidates the cache; it is never equivalent to an empty/default identity.
