@@ -948,6 +948,28 @@ describe("PiRpcAdapter turns", () => {
     expect((await r.adapter.sendUserMessage(sessionId, message("after"))).sessionId).toBe(sessionId);
   });
 
+  it("settles Stop after the native run when the result observer never returns", async () => {
+    const r = await rig({ pi: { onPrompt: run => { run.reply("native completed"); run.finish(); } } });
+    const { sessionId } = await r.adapter.createSession(1);
+    const stop = new AbortController();
+    const callbacks: string[] = [];
+    const turn = failure(r.adapter.sendUserMessage(sessionId, message("work", {
+      abortSignal: stop.signal,
+      onEngineEvent: event => {
+        callbacks.push(event.type);
+        if (event.type === "result") return new Promise<void>(() => undefined);
+      },
+    })));
+    let stopped: Error | undefined;
+    void turn.then(error => { stopped = error; });
+    await waitFor(() => callbacks.includes("result"));
+    stop.abort();
+    await waitFor(() => stopped !== undefined);
+    expect(stopped?.name).toBe("AbortError");
+    expect(r.adapter.hasPendingNativeWork()).toBe(false);
+    expect((await r.adapter.sendUserMessage(sessionId, message("after"))).text).toBe("native completed");
+  });
+
   it("ends the process when Pi does not settle after a stop", async () => {
     const r = await rig({ pi: { onPrompt: () => {}, onCommand: (command, process) => { if (command.type === "abort") { process.respond(command); return true; } return false; } } });
     const { sessionId } = await r.adapter.createSession(1);
@@ -2841,6 +2863,30 @@ describe("PiRpcAdapter input during a run", () => {
     expect(await r.adapter.steerActiveTurn(sessionId, { text: "/session" })).toBe(true);
     release(); await turn;
     expect(texts(input.events).some(line => /session/i.test(line) && line !== "done")).toBe(true);
+  });
+
+  it("clears and aborts the native turn while a stopped queue notice is blocked", async () => {
+    const r = await rig({ pi: { onPrompt: () => {} } });
+    const { sessionId } = await r.adapter.createSession(1);
+    const stop = new AbortController();
+    let observed = false, stopped: Error | undefined;
+    const turn = failure(r.adapter.sendUserMessage(sessionId, message("long", {
+      abortSignal: stop.signal,
+      onEngineEvent: event => {
+        if (event.type !== "assistant_text" || !event.text.includes("queued fixture note")) return;
+        observed = true;
+        return new Promise<void>(() => undefined);
+      },
+    })));
+    void turn.then(error => { stopped = error; });
+    await waitFor(() => Boolean(r.spawner.processes[0]?.activeRun));
+    expect(await r.adapter.steerActiveTurn(sessionId, { text: "queued fixture note" })).toBe(true);
+    stop.abort();
+    await waitFor(() => observed && stopped !== undefined);
+    expect(stopped?.name).toBe("AbortError");
+    expect(commands(r.spawner.last()).map(command => command.type).filter(type => type === "clear_queue" || type === "abort"))
+      .toEqual(["clear_queue", "abort", "clear_queue"]);
+    expect(r.adapter.hasPendingNativeWork()).toBe(false);
   });
 
   it("hands back what was still queued when the turn is stopped, like Pi's Esc", async () => {
