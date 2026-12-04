@@ -12,7 +12,7 @@ const MAX_REQUEST_BYTES = 64 * 1024;
 /** Stored records read when the SDK has no summary for a session; more is refused, never cut short. */
 const MAX_STORED_ENTRIES = 500_000;
 type Phase = "validate" | "inspect" | "fork";
-type Request = { v: 1; operation: "inspect" | "fork"; sessionId: string; workspace: string; upToMessageId?: string; expectedHead?: string };
+type Request = { v: 1; operation: "inspect" | "fork"; sessionId: string; workspace: string; summaryOnly?: true; upToMessageId?: string; expectedHead?: string };
 type SessionSdk = Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "forkSession" | "getSessionInfo" | "getSessionMessages" | "importSessionToStore">;
 const nativeSdk: SessionSdk = { forkSession, getSessionInfo, getSessionMessages, importSessionToStore };
 
@@ -24,7 +24,8 @@ function request(value: unknown): Request {
   const r = value as Record<string, unknown>;
   if (r.v !== 1 || !["inspect", "fork"].includes(String(r.operation)) || typeof r.sessionId !== "string" || !UUID.test(r.sessionId)
     || typeof r.workspace !== "string" || !path.isAbsolute(r.workspace) || r.workspace.includes("\0")
-    || Object.keys(r).some(key => !["v", "operation", "sessionId", "workspace", "upToMessageId", "expectedHead"].includes(key))
+    || Object.keys(r).some(key => !["v", "operation", "sessionId", "workspace", "summaryOnly", "upToMessageId", "expectedHead"].includes(key))
+    || r.summaryOnly !== undefined && (r.operation !== "inspect" || r.summaryOnly !== true)
     || r.upToMessageId !== undefined && (typeof r.upToMessageId !== "string" || !UUID.test(r.upToMessageId))
     || r.expectedHead !== undefined && (typeof r.expectedHead !== "string" || !/^[a-f0-9]{64}$/.test(r.expectedHead))
     || r.operation === "inspect" && (r.upToMessageId !== undefined || r.expectedHead !== undefined)) throw new HistoryFailure("invalid_request");
@@ -119,7 +120,11 @@ export async function handleClaudeHistoryRequest(value: unknown, sdk: SessionSdk
     const r = request(value);
     phase = "inspect";
     const source = await inspect(r, sdk);
-    if (r.operation === "inspect") return source;
+    if (r.operation === "inspect") {
+      if (!r.summaryOnly) return source;
+      const { messages, ...summary } = source;
+      return { ...summary, hasConversationMessages: messages.some(message => message.type !== "system") };
+    }
     if (r.expectedHead !== undefined && r.expectedHead !== source.head) throw new HistoryFailure("source_changed");
     if (r.upToMessageId !== undefined && !source.messages.some(message => message.uuid === r.upToMessageId)) throw new HistoryFailure("anchor_missing");
     phase = "fork";

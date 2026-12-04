@@ -60,6 +60,18 @@ describe("what a Claude session's history can do now", () => {
     expect(h.calls.map(call => [call.request.operation, call.env])).toEqual([["inspect", ENV]]);
   });
 
+  it("requests a summary and accepts a system-only state, but needs the full chain for fork", async () => {
+    const h = scripted({ override: request => ({
+      kind: "reply",
+      reply: { v: 1, ok: true, sessionId: request.sessionId, head: "stable", hasConversationMessages: false },
+    }) });
+    expect(await claudeHistoryState(h.base)).toEqual({ head: "stable", fork: { whole: false, anchored: true } });
+    expect(h.asked("inspect")[0]?.summaryOnly).toBe(true);
+    expect(await claudeForkHistory(h.base)).toMatchObject({ outcome: "rejected", reason: "not_ready" });
+    expect(h.asked("inspect")[1]?.summaryOnly).toBeUndefined();
+    expect(h.asked("fork")).toHaveLength(0);
+  });
+
   it("says why nothing can be done", async () => {
     const h = scripted();
     expect(await claudeHistoryState({ ...h.base, blocked: () => "background_work" })).toMatchObject({ head: h.head(SOURCE), blocked: "background_work" });
