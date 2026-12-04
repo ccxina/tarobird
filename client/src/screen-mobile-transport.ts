@@ -147,7 +147,10 @@ export function createMobileScreenViewerTransport(bridge: ScreenNativeBridge): S
           if (lease.signal.aborted) { close(); throw new Error("screen_connection_changed"); }
           lease.signal.addEventListener("abort", retired, { once: true });
           events.attach(port);
-          const { rtc: _rtc, ...nativeJoin } = join;
+          // WebRTC and local cursor negotiation belong to the viewer. Native
+          // opens the pinned sockets with the strict, older join shape.
+          const { session, controlTicket, mediaTicket, expiresAt, serverTime, quality } = join;
+          const nativeJoin = { session, controlTicket, mediaTicket, expiresAt, serverTime, ...(quality === undefined ? {} : { quality }) };
           if (!closed) await bridge.invoke("net_screen_open", { id: lease.id, network, join: nativeJoin, events: { onmessage: event } });
         // A session native already ended keeps its own reason over the open call's.
         // Its close event may also still be on the way (Android sends the open

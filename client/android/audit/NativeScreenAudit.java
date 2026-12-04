@@ -42,6 +42,25 @@ public final class NativeScreenAudit {
         long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);while(true){JSONArray open=request(new JSONObject().put("action","stats")).getJSONArray("open");boolean found=false;for(int i=0;i<open.length();i++)if(sid.equals(open.getJSONObject(i).getString("id")))found=true;if(!found)return;if(System.nanoTime()>end)throw new Exception("peer remained open");Thread.sleep(10);}
     }
     static JSONObject command(JSONObject join,String type) throws Exception {return new JSONObject().put("type",type).put("sessionId",join.getJSONObject("session").getString("id")).put("generation",join.getJSONObject("session").getString("generation"));}
+    static void rtcFrameMetadata() throws Exception {
+        JSONObject join=join(false); String id=open(join),sid=join.getJSONObject("session").getString("id");
+        JSONObject frame=command(join,"rtc-frame").put("nonce",String.join("",Collections.nCopies(43,"n")))
+            .put("streamGeneration",1).put("frameSequence",0x80000000L).put("rtpTimestamp",1).put("captureMs",1);
+        JSONObject message=new JSONObject().put("action","message").put("id",sid);
+        request(message.put("value",frame));
+        JSONObject legacy=event(id,"screen");
+        check(!legacy.getJSONObject("value").has("encoder"),"legacyRtcFrameDelivered");
+        transport.screenAck(id,legacy.getLong("deliverySequence"));
+        frame.put("encoder","VideoToolbox").put("powerEfficient",true);
+        request(message.put("value",frame));
+        JSONObject delivery=event(id,"screen");
+        JSONObject value=delivery.getJSONObject("value");
+        check("VideoToolbox".equals(value.getString("encoder"))&&value.getBoolean("powerEfficient"),"rtcFrameMetadataDelivered");
+        transport.screenAck(id,delivery.getLong("deliverySequence"));
+        request(message.put("value",frame.put("powerEfficient","true")));
+        check("screen_protocol_invalid".equals(event(id,"close").getString("reason")),"invalidRtcFrameMetadataRejected");
+        closedOnPeer(sid);
+    }
     static void frame(JSONObject join,long generation,int sequence) throws Exception {request(new JSONObject().put("action","frame").put("id",join.getJSONObject("session").getString("id")).put("sequence",sequence).put("generation",generation).put("size",4096));}
     /** The next `binaries` binary deliveries of `id` in order, or stops at its close (then the last entry is that close). Bounded. */
     static List<JSONObject> deliveries(String id,int binaries) throws Exception {
@@ -146,6 +165,7 @@ public final class NativeScreenAudit {
             fixture=new ProcessBuilder("node","client/android/audit/screen-fixture.mjs",args[1]).directory(new File(args[0])).redirectError(ProcessBuilder.Redirect.INHERIT).start();
             input=new BufferedWriter(new OutputStreamWriter(fixture.getOutputStream(),"UTF-8"));output=new BufferedReader(new InputStreamReader(fixture.getInputStream(),"UTF-8"));network=new JSONObject(output.readLine());
             transport=new HubTransport(new HubTls(),e->{synchronized(events){events.add(e);events.notifyAll();}},active::get);document=transport.document();
+            rtcFrameMetadata();
             JSONObject good=join(false);String id=open(good);frame(good,1,false);JSONObject binary=event(id,"binary");long n=binary.getLong("deliverySequence");
             reject(()->transport.screenAck(id,n),"partialAckRejected");reject(()->transport.screenRead(id,n,1,262144),"nonSequentialReadRejected");reject(()->transport.screenRead(id,n,0,262145),"oversizeReadRejected");
             byte[] a=transport.screenRead(id,n,0,262144),b=transport.screenRead(id,n,a.length,262144);check(a.length==262144&&a.length+b.length==binary.getInt("byteLength")&&b[b.length-1]==97,"binaryReassembledExactly");transport.screenAck(id,n);

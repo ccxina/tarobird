@@ -187,12 +187,16 @@ final class HubScreenSession: @unchecked Sendable {
             switch type {
             case "state": try applyState(value)
             case "rtc-frame":
-                try Self.keys(value, "type sessionId generation nonce streamGeneration frameSequence captureMs rtpTimestamp")
+                try Self.keys(value, "type sessionId generation nonce streamGeneration frameSequence captureMs rtpTimestamp", "encoder powerEfficient")
                 guard value["sessionId"] as? String == sessionID, value["generation"] as? String == generation,
                       let nonce = value["nonce"] as? String, Self.ticket(nonce),
                       Self.revision(value["streamGeneration"]), let sequence = Self.integer(value["frameSequence"]), sequence >= 0x80000000,
                       sequence <= 0xffffffff, Self.integer(value["captureMs"]) != nil,
                       let rtpTimestamp = Self.integer(value["rtpTimestamp"]), rtpTimestamp <= 0xffffffff else { throw HubNetworkError("screen_scope_invalid") }
+                if let encoder = value["encoder"] {
+                    guard let name = encoder as? String, Self.matches(name, "\\A[A-Za-z0-9 ._:/-]{1,64}\\z") else { throw HubNetworkError("screen_protocol_invalid") }
+                }
+                if value["powerEfficient"] != nil, Self.boolean(value["powerEfficient"]) == nil { throw HubNetworkError("screen_protocol_invalid") }
             case "frame-ready":
                 guard value["sessionId"] as? String == sessionID, value["generation"] as? String == generation,
                       Self.revision(value["frameSequence"]), Self.revision(value["streamGeneration"]), Self.integer(value["expiresAt"]) != nil else { throw HubNetworkError("screen_scope_invalid") }
