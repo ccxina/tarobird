@@ -12,7 +12,7 @@ import activateExtension, { OMP_BRIDGE_GLOBAL_KEY } from "../src/codex/omp-bridg
 import { openOmpBridgeEndpoint } from "../src/codex/omp-bridge-host.js";
 import { parseOmpFormRequest } from "../src/codex/omp-form.js";
 import { OmpRpcCommandError } from "../src/codex/omp-rpc-client.js";
-import { OmpFrameError, OmpProtocolVersionError } from "../src/codex/omp-rpc-protocol.js";
+import { OmpFrameError, OmpProtocolVersionError, type OmpSessionEntry } from "../src/codex/omp-rpc-protocol.js";
 import { OmpSessionStore } from "../src/codex/omp-session-store.js";
 import { resolveOmpExecutable } from "../src/runtime/omp-executable.js";
 import type { SteeringApplication } from "../src/client-protocol/steering-outcome.js";
@@ -1196,6 +1196,95 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
       } else {
         expect(anchors).toEqual([]);
       }
+    } finally { await adapter.destroy(); }
+  });
+
+  it.each([
+    { scenario: "matching older history", outcomes: ["dropped"] },
+    { scenario: "matching main prompt only", outcomes: ["dropped"] },
+    { scenario: "one new active-branch entry", outcomes: ["applied"] },
+    { scenario: "one new entry for two steers", outcomes: ["applied", "dropped"] },
+    { scenario: "one live adoption also in history", outcomes: ["applied", "dropped"] },
+    { scenario: "delayed main prompt event", outcomes: ["dropped"] },
+    { scenario: "late main event and distinct durable steering", outcomes: ["applied"] },
+    { scenario: "replayed live event", outcomes: ["applied", "dropped"] },
+    { scenario: "distinct live event with the main prompt text", outcomes: ["applied"] },
+    { scenario: "an entry on another branch", outcomes: ["dropped"] },
+    { scenario: "no pre-turn boundary", outcomes: ["dropped"] },
+  ])("requires fresh OMP steering transcript evidence: $scenario", async ({ scenario, outcomes }) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-steer-transcript-"));
+    dirs.push(dir);
+    const steerText = "Keep the current plan";
+    const lateMain = scenario === "delayed main prompt event" || scenario === "late main event and distinct durable steering";
+    const distinctLive = scenario === "distinct live event with the main prompt text";
+    const sameAsPrompt = scenario === "matching main prompt only" || lateMain || distinctLive;
+    const promptText = sameAsPrompt ? steerText : "Review the record";
+    const messages: OmpSessionEntry[] = [
+      { id: "earlier", parentId: null, type: "message", message: { role: "user", content: steerText } },
+      { id: "boundary", parentId: "earlier", type: "message", message: { role: "assistant", content: "Past answer" } },
+    ];
+    let leafId = "boundary";
+    const append = (id: string, message: NonNullable<OmpSessionEntry["message"]>) => {
+      messages.push({ id, parentId: leafId, type: "message", message });
+      leafId = id;
+    };
+    let finish: (() => void) | undefined;
+    const adapter = launchScriptedOmp(dir, (cmd, rpc) => {
+      const reply = (data?: object) => rpc.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
+      if (cmd.type === "get_entries") {
+        reply(scenario === "no pre-turn boundary" && !finish ? {} : { entries: messages, leafId });
+      } else if (cmd.type === "prompt") {
+        reply();
+        rpc.send({ type: "agent_start" });
+        const main = { role: "user", content: promptText, timestamp: 1000 };
+        append("main", main);
+        if (distinctLive) {
+          rpc.send({ type: "message_start", messageId: "native-main", message: main });
+        }
+        finish = () => {
+          if (scenario === "one new active-branch entry" || scenario === "one new entry for two steers" || scenario === "no pre-turn boundary") {
+            append("new-steer", { role: "user", content: steerText });
+          } else if (scenario === "an entry on another branch") {
+            leafId = "earlier";
+            append("other-branch-steer", { role: "user", content: steerText });
+          }
+          const answer = { role: "assistant", content: "Done" };
+          append("answer", answer);
+          rpc.send({ type: "message_end", message: answer });
+          rpc.send({ type: "prompt_result", id: cmd.id, agentInvoked: true, status: "completed", sessionSettled: true });
+        };
+      } else if (cmd.type === "steer") {
+        if (lateMain) {
+          rpc.send({ type: "message_start", messageId: "native-main", message: messages.at(-1)!.message });
+        }
+        if (distinctLive || ["one live adoption also in history", "replayed live event", "late main event and distinct durable steering"].includes(scenario)) {
+          const message = { role: "user", content: steerText, timestamp: 2000 };
+          const first = leafId === "main";
+          if (first) append("live-steer", message);
+          if (first || scenario === "replayed live event") {
+            rpc.send({ type: "message_start", messageId: "live-steer", message });
+          }
+        }
+        reply();
+      } else return false;
+      return true;
+    });
+    try {
+      const result = adapter.sendUserMessage("steer-transcript", { text: promptText, files: [], onEngineEvent: () => {} });
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+      const receipts: Array<[number, SteeringApplication]> = [];
+      for (let index = 0; index < outcomes.length; index++) {
+        expect(await adapter.steerActiveTurn("steer-transcript", { text: steerText, onOutcome: outcome => receipts.push([index, outcome]) })).toBe(true);
+      }
+      if (distinctLive) {
+        expect(receipts).toEqual([[0, { status: "applied", via: "fold" }]]);
+      }
+      if (lateMain) expect(receipts).toEqual([]);
+      finish!();
+      expect((await result).text).toBe("Done");
+      expect(receipts).toEqual(outcomes.map((status, index) => [index, status === "applied"
+        ? { status, via: "fold" }
+        : { status, reason: "not_started" }]));
     } finally { await adapter.destroy(); }
   });
 
