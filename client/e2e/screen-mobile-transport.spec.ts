@@ -8,7 +8,7 @@ const display = { id: "display", nativeId: "1", name: "Fixture display", revisio
 const join: ScreenJoin = { session: { id: "session", desktopId: "desktop", deviceId: "device", deviceName: "Fixture", generation: "generation", display, controlAllowed: true, state: "viewing", createdAt: 1 }, controlTicket: "c".repeat(43), mediaTicket: "m".repeat(43), expiresAt: 2, serverTime: 1 };
 const stamp = { sessionId: "session", generation: "generation" };
 const frame = () => writeScreenFrame({ key: true, codec: "h264", sequence: 7, geometryRevision: 1, streamGeneration: 1, captureMs: 1, width: 1280, height: 720 }, new Uint8Array(300_000));
-function fixture(window?: number) {
+function fixture(window?: number, screenJoin: ScreenJoin = join) {
   const life = new AbortController(), calls: { name: string; args: Record<string, unknown> }[] = [], values: unknown[] = [];
   let deliver: (value: unknown) => void = () => {}, port: ScreenViewerPort;
   const allocation: ScreenAllocation = { id: "native-group", document: "native-document", signal: life.signal };
@@ -23,10 +23,20 @@ function fixture(window?: number) {
     if (name === "net_screen_read") { await options.read; return options.bytes.slice(args.offset as number, (args.offset as number) + (args.maxBytes as number)).buffer as T; }
     return {} as T;
   } };
-  const channel = createMobileScreenViewerTransport(bridge)(join);
+  const channel = createMobileScreenViewerTransport(bridge)(screenJoin);
   const open = () => channel.open({ url: "https://fixture.invalid", publicKey: "fixture" }, { attach: value => { port = value; value.start(data => values.push(data)); }, fail: reason => { throw new Error(reason); } });
   return { life, allocation, calls, values, options, channel, open, post: (value: Record<string, unknown>) => port.postMessage(value), event: (value: Record<string, unknown>) => deliver({ id: allocation.id, document: allocation.document, ...value }) };
 }
+
+test("passes only native socket join fields and keeps viewer features on the page", async () => {
+  const nativeJoin: ScreenJoin = { ...join, quality: "qhd" };
+  const screenJoin: ScreenJoin = { ...nativeJoin, rtc: true, rtcInput: true, rtcRelayFirst: true, localCursor: true };
+  const f = fixture(undefined, screenJoin);
+  await f.open();
+  expect(f.calls.find(call => call.name === "net_screen_open")?.args.join).toEqual(nativeJoin);
+  expect(screenJoin).toEqual({ ...nativeJoin, rtc: true, rtcInput: true, rtcRelayFirst: true, localCursor: true });
+  f.channel.close();
+});
 
 test("the packet window is three unless native reports a wider one; one packet beyond it ends the session", async () => {
   const run = async (window: number | undefined, packets: number) => {

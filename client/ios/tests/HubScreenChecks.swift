@@ -175,6 +175,25 @@ final class ScreenClock: @unchecked Sendable {
     static func peer(_ fixture: ScreenFixture, _ join: [String: Any], _ role: String, _ value: [String: Any]) throws {
         _ = try fixture.request(["action": "message", "id": sid(join), "role": role, "value": value])
     }
+    static func rtcFrameMetadata(_ manager: HubTransport, _ log: ScreenEvents, _ fixture: ScreenFixture, _ document: String) async throws {
+        let join = join(), id = try await open(manager, log, fixture, document, join)
+        var frame = command(join, "rtc-frame", ["nonce": String(repeating: "n", count: 43), "streamGeneration": 1,
+                                                 "frameSequence": 0x80000000, "rtpTimestamp": 1, "captureMs": 1])
+        try peer(fixture, join, "control", frame)
+        let legacy = try await event(manager, log, id, "screen")
+        try check((legacy["value"] as? [String: Any])?["encoder"] == nil, "legacyRtcFrameDelivered")
+        _ = try await call(manager, "screenAck", ["id": id, "deliverySequence": legacy["deliverySequence"]!])
+        frame["encoder"] = "VideoToolbox"; frame["powerEfficient"] = true
+        try peer(fixture, join, "control", frame)
+        let delivered = try await event(manager, log, id, "screen"), value = delivered["value"] as? [String: Any]
+        try check(value?["encoder"] as? String == "VideoToolbox" && value?["powerEfficient"] as? Bool == true, "rtcFrameMetadataDelivered")
+        _ = try await call(manager, "screenAck", ["id": id, "deliverySequence": delivered["deliverySequence"]!])
+        frame["powerEfficient"] = "true"
+        try peer(fixture, join, "control", frame)
+        let closed = try await event(manager, log, id, "close")
+        try check(closed["reason"] as? String == "screen_protocol_invalid", "invalidRtcFrameMetadataRejected")
+        try await peerClosed(fixture, join)
+    }
     /// Both sockets have said hello; the peer has replied nothing yet.
     static func openUnattached(_ manager: HubTransport, _ fixture: ScreenFixture, _ document: String, _ join: [String: Any]) async throws -> String {
         var registered = join; registered["fixtureMode"] = "no-attach"
@@ -535,6 +554,7 @@ final class ScreenClock: @unchecked Sendable {
         var document = try await call(transport, "document")["value"] as! String
         try await reject("inactiveAllocationRejected") { _ = try await call(transport, "allocate", ["kind": "screen", "document": document]) }
         transport.setScreenActive(true)
+        try await rtcFrameMetadata(transport, log, fixture, document)
         let good = join(), id = try await open(transport, log, fixture, document, good)
         try await Task.sleep(nanoseconds: 6_000_000_000)
         try check(log.count(id) == 0, "healthyIdleSessionSurvivesNativeResourceTimer")
