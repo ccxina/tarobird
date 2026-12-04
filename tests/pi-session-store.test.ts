@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -763,4 +763,27 @@ describe("hasPiTrustGatedFiles", () => {
     ]);
     expect(Object.isFrozen(PI_TRUST_GATED_PATHS)).toBe(true);
   });
+});
+
+it("restores a listed legacy import beyond the cold search window after restart and rename", async () => {
+  const { cwd, store, make } = await scratch();
+  await store.ensureDirs();
+  const legacy = [...Array(200).keys()].map(index => writeFile(
+    path.join(store.sessionDir, `copy-${String(index).padStart(3, "0")}.jsonl`), `${header(`other-${index}`, cwd)}\n`,
+  ));
+  await Promise.all(legacy);
+  const oldPath = path.join(store.sessionDir, "zz-last.jsonl");
+  await writeFile(oldPath, `${header("legacy-last", cwd)}\n${nameEntry("Last copy")}\n`);
+  await utimes(oldPath, new Date(2_100_000_000_000), new Date(2_100_000_000_000));
+  expect(await store.list({ cwd, limit: 1 })).toMatchObject([{ sessionId: "legacy-last", path: oldPath }]);
+
+  const restarted = make();
+  expect(await restarted.find("legacy-last", cwd)).toMatchObject({ sessionId: "legacy-last", path: oldPath, name: "Last copy" });
+  const renamed = path.join(store.sessionDir, "zz-moved.jsonl");
+  await rename(oldPath, renamed);
+  await writeFile(oldPath, `${header("replaced-with-another-session", cwd)}\n`);
+  expect(await restarted.find("legacy-last", cwd)).toMatchObject({ sessionId: "legacy-last", path: renamed });
+  const anotherWorkspace = path.join(cwd, "other-workspace");
+  await writeFile(renamed, `${header("legacy-last", anotherWorkspace)}\n`);
+  expect(await restarted.find("legacy-last", cwd)).toBeUndefined();
 });
