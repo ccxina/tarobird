@@ -42,6 +42,7 @@
     "dev": "tsx src/index.ts",
     "start": "node dist/src/index.js",
     "smoke:claude-auth": "bash scripts/smoke-claude-auth.sh",
+    "test:types:dispatch": "tsc -p tsconfig.tests-dispatch.json",
     "test": "vitest run",
     "posttest": "node --test scripts/macos-artifact-paths.test.mjs scripts/check-upload-privacy.test.mjs scripts/release-version.test.mjs scripts/claude-history-native-helper.test.mjs",
     "test:watch": "vitest",
