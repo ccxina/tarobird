@@ -1,3 +1,4 @@
+import { failedTurnUsage } from "../src/codex/adapter.js";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import type { EngineStreamEvent } from "../src/codex/adapter.js";
@@ -82,6 +83,8 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     expect(error).toBeInstanceOf(EngineRetryableError);
     expect((error as EngineRetryableError).retry).toMatchObject({ sessionId, mode: "continue", reason: "capacity", retryAfterMs: 4_000 });
     expect((error as Error).message).toBe("Service is too busy");
+    expect((error as EngineRetryableError).retry.usage).toMatchObject({ inputTokens: 30, outputTokens: 4 });
+    expect(failedTurnUsage(error)).toBeUndefined();
 
     // The continuation is an ordinary queued prompt on that same session.
     const resumed = start((error as EngineRetryableError).retry.sessionId, "continue");
@@ -112,6 +115,23 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(EngineRetryableError);
     await adapter.destroy();
+  });
+
+  it("preserves confirmed native usage on a fatal turn without a retry receipt", async () => {
+    const { adapter, gateway, start, prompted } = boot();
+    try {
+      const { sessionId } = await adapter.createSession(46);
+      const turn = start(sessionId);
+      await prompted(1);
+      await gateway.admit(sessionId, 1, 1);
+      const usage = { inputTokens: 30, outputTokens: 4, cacheReadTokens: 5, cacheWriteTokens: 2 };
+      await gateway.emit2(sessionId, "assistant/chunk", { turn: 1, step: 1, chunk: { type: "usage", usage } }, 2);
+      await gateway.emit2(sessionId, "assistant/message", { turn: 1, step: 1, message: { content: [{ type: "text", text: "Partial" }] }, usage }, 3);
+      await gateway.emit2(sessionId, "turn/end", { turn: 1, reason: { kind: "error", error: { message: "Synthetic hard limit", code: "QUOTA" } } }, 4);
+      const { error } = await turn.result;
+      expect(error).toMatchObject({ message: "Synthetic hard limit" });
+      expect(failedTurnUsage(error)).toMatchObject({ inputTokens: 30, outputTokens: 4, cachedTokens: 7 });
+    } finally { await adapter.destroy(); }
   });
 
   it("withholds the receipt while a tool call has no result", async () => {
