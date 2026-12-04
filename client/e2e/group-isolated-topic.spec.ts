@@ -18,14 +18,17 @@ for (const phone of [false, true]) {
         const group = await hub.store.createConversation("owner", ["alpha", "beta"], "AI 剧情协作组", "group", { type: "group" });
         const url = `**/api/groups/${group.id}/rooms?requestId=*`;
         const attempts: Array<{ id: string | null; title: string }> = [];
+        let loseReceipt = true, rejectRetry = false;
         await page.route(url, async route => {
           const request = route.request();
           attempts.push({ id: new URL(request.url()).searchParams.get("requestId"), title: request.postDataJSON().title });
-          if (attempts.length === 1) {
+          if (loseReceipt) {
+            loseReceipt = false;
             const response = await route.fetch();
             expect(response.status()).toBe(201);
             await route.abort("failed");
-          } else await route.continue();
+          } else if (rejectRetry) await route.fulfill({ status: 503, json: { error: "unavailable" } });
+          else await route.continue();
         });
         await page.goto(hub.url);
         await page.getByLabel("主机名称", { exact: true }).fill("创作主机");
@@ -93,6 +96,45 @@ for (const phone of [false, true]) {
         expect(records.map(record => record.title)).toEqual(["分镜专项", "日常补充"]);
         expect(await bindings(records[1]!.id)).toEqual([]);
         expect(attempts).toHaveLength(2);
+
+        await open();
+        const isolated = dialog.getByRole("radio", { name: "为每位 Bot 新建会话", exact: true });
+        const retry = dialog.getByRole("button", { name: "重试创建", exact: true });
+        await isolated.check();
+        await title.fill("待核对的话题");
+        loseReceipt = true;
+        await dialog.getByRole("button", { name: "创建话题", exact: true }).click();
+        await expect(retry).toBeEnabled();
+        rejectRetry = true;
+        await retry.click();
+        await expect(retry).toBeEnabled();
+        expect(attempts).toHaveLength(4);
+        expect(attempts[3]).toEqual(attempts[2]);
+        await expect(title).toBeDisabled();
+        const committedBeforeAbandon = await topics();
+        expect(committedBeforeAbandon.map(record => record.title)).toContain("待核对的话题");
+
+        const abandon = dialog.getByRole("button", { name: "放弃本地重试", exact: true });
+        await expect(abandon).toHaveAccessibleDescription("主机可能已创建此话题。放弃仅清除本设备的重试记录。");
+        await abandon.click();
+        await expect(title).toBeEnabled();
+        await expect(isolated).toBeEnabled();
+        expect(attempts).toHaveLength(4);
+        expect(await topics()).toEqual(committedBeforeAbandon);
+
+        await page.reload();
+        await open();
+        await expect(title).toHaveValue("");
+        await expect(retry).toHaveCount(0);
+        await isolated.check();
+        await title.fill("重新规划");
+        rejectRetry = false;
+        await dialog.getByRole("button", { name: "创建话题", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "重新规划", level: 1, exact: true })).toBeVisible();
+        expect(attempts).toHaveLength(5);
+        expect(attempts[4]!.id).not.toBe(attempts[2]!.id);
+        expect(attempts[4]!.title).toBe("重新规划");
+        expect((await topics()).map(record => record.title)).toEqual([...committedBeforeAbandon.map(record => record.title), "重新规划"]);
       } finally {
         await page.close();
         await hub.close();

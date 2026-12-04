@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { conversationSchema, idSchema, type Conversation } from "../../src/client-protocol/index.js";
-import { createGroupRoomInputSchema, GROUP_ROOM_IDEMPOTENCY_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { createGroupRoomInputSchema, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, type CreateGroupRoomInput } from "../../src/client-protocol/group-members.js";
 import { timeoutSignal } from "./abort-signals.js";
 import type { HubConnection } from "./connection.js";
 import { HubHttpError } from "./http-error.js";
 
 const attemptSchema = z.object({ requestId: idSchema, input: createGroupRoomInputSchema }).strict();
+export type GroupRoomAttempt = z.infer<typeof attemptSchema>;
 
 export function roomRetryAvailable(connection: HubConnection) {
   return !!connection.state.hostCapabilities?.includes(GROUP_ROOM_IDEMPOTENCY_CAPABILITY);
@@ -19,7 +20,14 @@ export async function pendingGroupRoom(connection: HubConnection, groupId: strin
   return raw ? attemptSchema.parse(JSON.parse(raw)) : undefined;
 }
 
-export async function requestGroupRoom(connection: HubConnection, groupId: string, requestId: string, input: z.infer<typeof createGroupRoomInputSchema>): Promise<Conversation> {
+export async function abandonPendingGroupRoom(connection: HubConnection, groupId: string, requestId: string): Promise<boolean> {
+  const key = attemptKey(connection, groupId);
+  const raw = await connection.cache.operationRecord(key);
+  if (!raw || attemptSchema.parse(JSON.parse(raw)).requestId !== requestId) return false;
+  return connection.cache.updateOperationIfMatches(key, raw, "");
+}
+
+export async function requestGroupRoom(connection: HubConnection, groupId: string, requestId: string, input: CreateGroupRoomInput): Promise<Conversation> {
   const path = `/api/groups/${groupId}/rooms?requestId=${encodeURIComponent(requestId)}`;
   const raw = await connection.http(path, {
     method: "POST",
@@ -31,14 +39,15 @@ export async function requestGroupRoom(connection: HubConnection, groupId: strin
   return room;
 }
 
-export async function createGroupRoom(connection: HubConnection, groupId: string, input: z.infer<typeof createGroupRoomInputSchema>): Promise<Conversation> {
+export async function createGroupRoom(connection: HubConnection, groupId: string, input: CreateGroupRoomInput, expectedRequestId?: string): Promise<Conversation> {
   if (!roomRetryAvailable(connection)) throw new Error("group_room_retry_unavailable");
   const key = attemptKey(connection, groupId);
   const existing = await connection.cache.operationRecord(key);
-  const attempt = existing ? attemptSchema.parse(JSON.parse(existing)) : { requestId: crypto.randomUUID(), input };
-  if (attempt.input.title !== input.title) throw new Error("group_room_attempt_changed");
+  const pending = existing ? attemptSchema.parse(JSON.parse(existing)) : undefined;
+  if (pending?.requestId !== expectedRequestId) throw new Error("group_room_attempt_changed");
+  const attempt = pending ?? { requestId: crypto.randomUUID(), input };
   const stored = existing || JSON.stringify(attempt);
-  if (!existing && !await connection.cache.updateOperationIfMatches(key, "", stored)) throw new Error("group_room_attempt_changed");
+  if (!await connection.cache.updateOperationIfMatches(key, existing, stored)) throw new Error("group_room_attempt_changed");
   if (!roomRetryAvailable(connection)) throw new Error("group_room_retry_unavailable");
   try {
     const receipt = await requestGroupRoom(connection, groupId, attempt.requestId, attempt.input);
