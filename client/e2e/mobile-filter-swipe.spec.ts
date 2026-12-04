@@ -596,7 +596,9 @@ test.describe('phone Working filter', () => {
       await expect(home.getByText('没有匹配的会话', { exact: true })).toBeVisible();
       await home.getByRole('button', { name: '关闭搜索', exact: true }).tap();
       await expect(rows).toHaveCount(3);
-      await expect(row(readChat.title).locator('.host-source-badge')).toHaveText('示例主机 A');
+      const folders = home.locator('.mh-filter-pane[data-role="current"] .conversation-folder');
+      await expect(folders.filter({ has: page.getByText(readChat.title, { exact: true }) }).locator('.folder-heading .host-source-badge')).toHaveText('示例主机 A');
+      await expect(folders.filter({ has: page.getByText(remoteChat.title, { exact: true }) }).locator('.folder-heading .host-source-badge')).toHaveText('示例主机 B');
       await page.screenshot({ path: info.outputPath('phone-working-zh.png'), animations: 'disabled' });
 
       await page.setViewportSize({ width: 320, height: 740 });
