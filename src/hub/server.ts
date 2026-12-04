@@ -5,6 +5,8 @@ import { CONVERSATION_HISTORY_CAPABILITY, HISTORY_SIDE_REASON_QUERY, compatHisto
 import { hubEngineQuotas, type HubQuotaProofEntry } from "./engine-quota.js";
 import { ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_HUB_REFRESH_MS } from "../client-protocol/engine-quota.js";
 import { ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY, quotaAccountProofReplySchema } from "../runtime/engine-quota-scope.js";
+import { WorkbenchHostCopies } from "./workbench-host-copy.js";
+import { WORKBENCH_HOST_COPY_BODY_BYTES, workbenchHostCopyDeleteSchema, workbenchHostCopyWriteSchema } from "../client-protocol/workbench-host-copy.js";
 import { DesignShareBroker, metaDesignShareRepository, type DesignSharePeer } from "./workbench-design-sharing.js";
 import { DESIGN_SHARE_CLIENT_CAPABILITY } from "../client-protocol/workbench-design-sharing.js";
 import { OfficialPluginCatalogService, type OfficialPluginCatalogOptions } from "./official-plugin-catalog.js";
@@ -2548,6 +2550,30 @@ export class HubServer {
     const reply = async (status: number, value: unknown) => { await validate(); this.json(res, status, value); };
     this.requestGuards.set(req, validate);
     try {
+      const hostCopy = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]{1,128})\/workbench-copies(?:\/([A-Za-z0-9_-]{1,128}))?$/);
+      if (hostCopy) {
+        const copies = new WorkbenchHostCopies(this.store, userId, hostCopy[1]!);
+        const id = hostCopy[2];
+        if (req.method === "GET") {
+          await serial(async () => {
+            const result = id ? await copies.read(id) : await copies.list();
+            if (!result) throw new HubError("workbench_host_copy_missing", 404);
+            this.json(res, 200, result);
+          });
+          return;
+        }
+        if (req.method === "PUT" && id) {
+          await serial(() => this.store.requireMember(userId, hostCopy[1]!));
+          const input = workbenchHostCopyWriteSchema.parse(await this.jsonBody(req, WORKBENCH_HOST_COPY_BODY_BYTES));
+          await reply(200, await transaction(() => copies.write(id, input))); return;
+        }
+        if (req.method === "DELETE" && id) {
+          const { expectedRevision } = workbenchHostCopyDeleteSchema.parse(await this.jsonBody(req, 1024));
+          await transaction(() => copies.delete(id, expectedRevision));
+          await reply(200, { deleted: true }); return;
+        }
+        throw new HubError("method_not_allowed", 405);
+      }
       if (route === "/api/plugins/official-catalog") {
         if (req.method !== "GET") throw new HubError("method_not_allowed", 405);
         await requireOwner();

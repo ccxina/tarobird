@@ -40,6 +40,7 @@ export interface BoardController {
   redo(request: BoardRequest): Promise<BoardResult>;
   insertImage(request: BoardImageRequest): Promise<BoardResult>;
   flush(): Promise<void>;
+  dirty(): boolean;
   /** True while this editor holds the board's exclusive edit lock. */
   ownsEditor?(): boolean;
   selection(): string[];

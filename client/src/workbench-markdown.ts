@@ -95,6 +95,7 @@ export class MarkdownSession {
   recovery() { return { content: this.text(), revision: this.draftBaseRevision ?? this.savedRevision }; }
   text() { return this.draft ?? this.document.content; }
   dirty() { return this.draft !== undefined || this.savedRevision !== this.document.revision; }
+  hasPendingEdits() { return this.composing || this.dirty(); }
   local(content: string, base = { revision: this.document.revision, content: this.text() }) {
     if (!this.active || this.readOnly) return;
     if (new TextEncoder().encode(content).length > WORKBENCH_MARKDOWN_BYTES) throw new Error("markdown_too_large");

@@ -6,6 +6,7 @@ import { getPluginRegistry, resolvePluginScopeId, unavailablePluginRegistry, typ
 import { PluginSandboxFrame } from "./PluginSandboxFrame.js";
 import { isPluginSandboxSupported } from "./plugin-sandbox-runtime.js";
 import { t, useLocale } from "./i18n.js";
+import { WorkbenchHostCopies, WorkbenchHostCopySave } from "./WorkbenchHostCopies.js";
 import { WorkbenchSplitPicker } from "./WorkbenchSplitPicker.js";
 import { WorkbenchController } from "./workbench-controller.js";
 import { scheduleBrowserLayout } from "./workbench-browser.js";
@@ -48,6 +49,10 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
   const uninstalledWorkbenchPlugins = phone ? [] : activePluginRegistry.catalogForPlatform("desktop").filter(entry =>
     entry.manifest.official && !pluginState.installed[entry.manifest.id] && entry.manifest.contributions.some(c => c.kind === "workbench-item"),
   );
+  const hostCopyAvailable = useSyncExternalStore(subscribeConnection, () => !!connection.state.workbenchHostCopyAvailable);
+  const hostCopyOnline = useSyncExternalStore(subscribeConnection, () => connection.state.status === "online" && !connection.isReadOnly);
+  const [hostCopiesOpen, setHostCopiesOpen] = useState(false);
+  const [hostCopyLinkChange, setHostCopyLinkChange] = useState(0);
   const sharingAvailable = useSyncExternalStore(subscribeConnection, () => !!connection.state.workbenchDesignShareAvailable);
   const panel = useRef<HTMLElement>(null), grid = useRef<HTMLDivElement>(null), tabbar = useRef<HTMLDivElement>(null);
   const menuElement = useRef<HTMLDivElement>(null), menuTrigger = useRef<HTMLElement | null>(null), allTabsButton = useRef<HTMLButtonElement>(null), recentAllButton = useRef<HTMLButtonElement>(null);
@@ -274,6 +279,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
       </div>
       <button className="workbench-new-tab" data-workbench-menu aria-label={t("新建内容")} title={t("新建内容")} aria-controls={`${id}-new-content`} aria-expanded={menu === "add"} onClick={event => toggleMenu("add", event.currentTarget)}><Plus size={18}/></button>
       {menu === "add" && !menuPoint && <div id={`${id}-new-content`} ref={menuElement} className="workbench-menu workbench-new-menu" role="menu" data-workbench-menu data-workbench-overlay>
+        {hostCopyAvailable && <button disabled={!hostCopyOnline} onClick={() => { setMenu(undefined); setHostCopiesOpen(true); }}><FolderOpen size={15}/>{t("从主机打开")}</button>}
         {sharingAvailable && <><button onClick={() => { setMenu(undefined); setSharedList(true); }}><Users size={15}/>{t("共享给我的项目")}</button><hr/></>}
         <>{!phone && <button onClick={() => action(() => controller.createDesign(t("演示文稿"), undefined, undefined, undefined, "slides"))}><Presentation size={15}/>{t("演示文稿")}</button>}
           <button onClick={() => { setMenu(undefined); pptxImporter.current?.click(); }}><Presentation size={15}/>{t("导入演示文稿 (.pptx)")}</button>
@@ -294,6 +300,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
         </div>}
       </div>
     </div>
+    {visible && hostCopiesOpen && <WorkbenchHostCopies controller={controller} close={() => setHostCopiesOpen(false)} onChanged={() => setHostCopyLinkChange(value => value + 1)} returnFocus={menuTrigger}/>}
     {sharedList && <div className="workbench-shared-list-host">
       <Suspense fallback={<p role="status">{t("正在读取共享设计…")}</p>}>
         <WorkbenchSharedDesigns controller={controller} onClose={() => { setSharedList(false); menuTrigger.current?.focus({preventScroll:true}); }}/>
@@ -313,6 +320,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
           {showPaneHeaders && <header className="workbench-pane-header"><span>{tab.title}</span><button aria-label={t("标签选项")} onClick={event => toggleMenu(tab.id, event.currentTarget)}><MoreHorizontal size={14}/></button>
             <button aria-label={t("放大当前区域")} onClick={() => action(() => controller.change({ type: "maximize", id: tab.id }))}><Maximize2 size={14}/></button>
             <button aria-label={t("移出分屏，保留标签")} onClick={() => action(() => controller.change({ type: "remove", id: tab.id }))}><X size={15}/></button></header>}
+          {active && hostCopyAvailable && (tab.kind === "whiteboard" || tab.kind === "markdown") && <WorkbenchHostCopySave controller={controller} tab={tab} revision={(tab.kind === "markdown" ? state.notes : state.boards).get(tab.id)?.revision} online={hostCopyOnline} linkChange={hostCopyLinkChange}/>}
           <div className={`workbench-pane-content workbench-${tab.kind}`}>
             {tab.kind === "whiteboard" ? state.boards.has(tab.id) ? <Suspense fallback={<p role="status">{t("正在加载白板…")}</p>}><WorkbenchCanvas key={tab.id} scope={controller.scope} document={state.boards.get(tab.id)!} savedRevision={() => controller.boardSavedRevision(tab.id)} visible={active} lang={locale}
               persist={(revision, document) => controller.persistBoard(revision, document)} onDocument={controller.boardDocument} onController={value => controller.bindBoard(tab.id, value)} onAnnotate={onAnnotate} onImportBoard={content => controller.importBoard(content)}/></Suspense> : <p>{t("白板文件不可用。")}</p>
