@@ -65,6 +65,7 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PI_OWN_SESSION_FILE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i;
 /** How many files that Pi did not name are opened to look for a session by its header. */
 const MAX_HEADER_LOOKUP_FILES = 200;
+const SESSION_STAT_BATCH_SIZE = 16;
 const isLegacyImportName = (value: unknown): value is string => typeof value === "string"
   && value.endsWith(".jsonl") && !/[\/\\\0]/.test(value) && !PI_OWN_SESSION_FILE.test(value);
 
@@ -354,8 +355,13 @@ export class PiSessionStore {
     const directories: Array<[string, PiSessionFile["origin"]]> = [[this.sessionDir, "bot"],
       ...(await this.nativeSessionDirs(cwd)).map(dir => [dir, "native"] as [string, "native"])];
     for (const [dir, origin] of directories) {
-      for (const file of await this.sessionFilesIn(dir)) {
-        try { candidates.push({ file, origin, mtime: (await stat(file)).mtimeMs }); } catch { /* removed meanwhile */ }
+      const files = await this.sessionFilesIn(dir);
+      for (let offset = 0; offset < files.length; offset += SESSION_STAT_BATCH_SIZE) {
+        const batch = await Promise.all(files.slice(offset, offset + SESSION_STAT_BATCH_SIZE).map(async file => {
+          try { return { file, origin, mtime: (await stat(file)).mtimeMs }; }
+          catch { return undefined; } // Removed meanwhile.
+        }));
+        candidates.push(...batch.filter(candidate => candidate !== undefined));
       }
     }
     candidates.sort((a, b) => b.mtime - a.mtime);
