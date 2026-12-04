@@ -71,7 +71,7 @@ import type {
   NativeHistoryResult,
   NativeHistoryState,
 } from "./adapter.js";
-import { EngineIncompleteResponseError, EngineSteeringRejectedError } from "./adapter.js";
+import { EngineIncompleteResponseError, EngineSteeringRejectedError, withFailedTurnUsage } from "./adapter.js";
 import { killProcessTree } from "./process-tree.js";
 import { EngineSessionRestarts, observeEngineProcessExit } from "./engine-session-restart.js";
 import { extractAntigravityTaskPlan, parseAcpPlanSummary, type AntigravityTodoItem } from "./antigravity-task-plan.js";
@@ -1869,6 +1869,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private settleTurn(turn: Turn, error?: Error, reply?: string): void {
     if (turn.done) return;
     turn.done = true;
+    if (error) error = withFailedTurnUsage(error, turn.usage);
     const worker = turn.worker;
     if (worker.turn === turn) worker.turn = null;
     for (const tool of worker.tools.values()) if (tool.turn === turn && (tool.status === "pending" || tool.status === "in_progress")) tool.background = true;

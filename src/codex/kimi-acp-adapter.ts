@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { EngineSessionRestarts, observeEngineProcessExit } from "./engine-session-restart.js";
-import { EngineTurnCancelledError } from "./adapter.js";
+import { EngineTurnCancelledError, withFailedTurnUsage } from "./adapter.js";
 import { KimiContinuationPlanReader, parseKimiWireRecord } from "./kimi-plan-wire.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
 import { KimiHistoryError, KimiHistoryReplay, kimiHistoryRejection } from "./kimi-history.js";
@@ -3925,6 +3925,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       input.abortSignal.addEventListener("abort", onAbort, { once: true });
     }
 
+    let usage: AdapterUsage | undefined;
     try {
       // Register the pending turn before delivering the session event. Lark may
       // perform network I/O in this callback; racing both failure channels
@@ -3945,6 +3946,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         }).then((result) => ({ result }), (error: unknown) => ({ error })),
         pending.failurePromise,
       ]);
+      usage = usageFromPromptResult(result);
       pending.promptReturned = true;
       // A terminal error can follow useful accepted updates. Drain them
       // before deciding whether the prompt ran or showing its final status.
@@ -3997,12 +3999,12 @@ export class KimiAcpAdapter implements CodexAdapter {
         pending.failurePromise,
         pending.interruptionPromise,
       ]);
-      return { text, usage: usageFromPromptResult(result) };
+      return { text, usage };
     } catch (error) {
       if (pending.stopRequested || this.destroyed || error instanceof EngineTurnCancelledError) throw pending.stopError ?? error;
       const effectiveError = normalizeKimiPromptError(pending.stopError ?? error, pending.observedWork);
       if (effectiveError instanceof KimiPromptBusyError || effectiveError instanceof KimiPromptFailureError || effectiveError instanceof KimiTurnFailedError) throw effectiveError;
-      throw this.withDiagnostics(worker, effectiveError);
+      throw withFailedTurnUsage(this.withDiagnostics(worker, effectiveError), usage);
     } finally {
       this.finishPendingTurn(worker, pending);
     }
