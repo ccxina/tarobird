@@ -637,6 +637,7 @@ export class HubServer {
       return result;
     });
     const pushSender = createPushSender(options.push ?? {}), pushHostId = `hub_${createHash("sha256").update(Buffer.from(this.auth.publicKey, "base64")).digest("hex")}`;
+    this.disposers.push(pushSender.close);
     const foregroundTimeoutMs = options.foregroundTimeoutMs ?? 20_000;
     this.pushWorker = new PushWorker(store, (subscription, payload) => pushSender(subscription, { ...payload, hostId: pushHostId }), (deviceId) => {
       const now = Date.now();

@@ -1,6 +1,6 @@
 import { sign } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { connect, sensitiveHeaders } from "node:http2";
+import { connect, constants, sensitiveHeaders, type ClientHttp2Session } from "node:http2";
 import * as webpush from "web-push";
 import { z } from "zod";
 import { apnsTopicSchema, pushSubscriptionSchema, type PushPayload, type PushSubscription } from "../../client-protocol/push.js";
@@ -69,8 +69,34 @@ export function validatePushDestination(raw: unknown, config: PushConfig): PushS
   }
   return subscription;
 }
-export function createPushSender(config: PushConfig, request: typeof fetch = fetch): PushSender {
+export function createPushSender(config: PushConfig, request: typeof fetch = fetch): PushSender & { close(): void } {
   let apnsToken: { value: string; until: number } | undefined; let fcmToken: { value: string; until: number } | undefined; let refresh: Promise<string> | undefined;
+  let apnsSession: ClientHttp2Session | undefined;
+  const apnsSessions = new Set<ClientHttp2Session>();
+  const apnsAuthenticated = new WeakSet<ClientHttp2Session>();
+  const apnsOpening = new WeakMap<ClientHttp2Session, Promise<PushResult>>();
+  let apnsRefresh: Promise<NonNullable<typeof apnsToken>> | undefined;
+  const apnsAccessToken = (settings: NonNullable<PushConfig["apns"]>) => {
+    if (apnsToken && apnsToken.until >= Date.now()) return Promise.resolve(apnsToken);
+    apnsRefresh ??= (async () => {
+      const key = await readFile(settings.keyFile, "utf8");
+      return apnsToken = { value: signedJwt("ES256", key, { iss: settings.teamId, iat: Math.floor(Date.now() / 1000) }, settings.keyId), until: Date.now() + 50 * 60_000 };
+    })().finally(() => { apnsRefresh = undefined; });
+    return apnsRefresh;
+  };
+  const apnsConnection = (sandbox: boolean) => {
+    if (apnsSession && !apnsSession.closed && !apnsSession.destroyed) return apnsSession;
+    const session = connect(sandbox ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com");
+    apnsSession = session;
+    apnsSessions.add(session);
+    const forget = () => { if (apnsSession === session) apnsSession = undefined; };
+    session.on("error", forget);
+    session.once("goaway", () => { forget(); session.close(); });
+    session.once("close", () => { forget(); apnsSessions.delete(session); });
+    session.setTimeout(60_000, () => session.destroy());
+    session.unref();
+    return session;
+  };
   const fcmAccessToken = async () => {
     if (fcmToken && fcmToken.until > Date.now()) return fcmToken.value;
     if (!refresh) refresh = (async () => {
@@ -82,7 +108,7 @@ export function createPushSender(config: PushConfig, request: typeof fetch = fet
     })().finally(() => { refresh = undefined; });
     return refresh;
   };
-  return async (subscription, payload) => {
+  const send: PushSender = async (subscription, payload) => {
     try {
       // A declared topic later removed from the allowlist waits for the
       // configuration; it is never sent under another topic or discarded.
@@ -92,18 +118,40 @@ export function createPushSender(config: PushConfig, request: typeof fetch = fet
       if (subscription.provider === "apns") {
         if (!config.apns) return "unconfigured";
         const settings = config.apns, topic = subscription.topic ?? settings.topic;
-        if (!apnsToken || apnsToken.until < Date.now()) apnsToken = { value: signedJwt("ES256", await readFile(settings.keyFile, "utf8"), { iss: settings.teamId, iat: Math.floor(Date.now() / 1000) }, settings.keyId), until: Date.now() + 50 * 60_000 };
-        return await new Promise<PushResult>((resolve) => {
-          const session = connect(settings.sandbox ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com"); let settled = false;
-          const finish = (result: PushResult) => { if (settled) return; settled = true; session.destroy(); resolve(result); };
-          session.on("error", () => finish("retry")); session.setTimeout(10_000, () => finish("retry"));
-          const stream = session.request({ ":method": "POST", ":path": `/3/device/${subscription.token}`, authorization: `bearer ${apnsToken!.value}`, "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": String(Math.floor(payload.at / 1000) + 86400), "apns-collapse-id": payload.id.slice(-64), [sensitiveHeaders]: ["authorization", ":path"] });
-          let status = 0; let body = ""; stream.on("response", (headers) => { status = Number(headers[":status"]); }); stream.on("error", () => finish("retry")); stream.on("data", (chunk: Buffer) => { body += chunk.toString(); if (body.length > 4096) finish("retry"); });
+        const token = await apnsAccessToken(settings);
+        const session = apnsConnection(settings.sandbox);
+        // APNs initially allows one stream until it has seen a valid token.
+        const opening = apnsOpening.get(session);
+        if (opening) {
+          await opening;
+          if (!apnsAuthenticated.has(session) || session.closed || session.destroyed) return "retry";
+        }
+        const stream = session.request({ ":method": "POST", ":path": `/3/device/${subscription.token}`, authorization: `bearer ${token.value}`, "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": String(Math.floor(payload.at / 1000) + 86400), "apns-collapse-id": payload.id.slice(-64), [sensitiveHeaders]: ["authorization", ":path"] });
+        const result = new Promise<PushResult>((resolve) => {
+          const finish = (result: PushResult) => { clearTimeout(timer); resolve(result); };
+          const cancel = () => { finish("retry"); stream.close(constants.NGHTTP2_CANCEL); };
+          const timer = setTimeout(cancel, 10_000);
+          timer.unref();
+          let status = 0; let body = "";
+          stream.on("response", headers => {
+            status = Number(headers[":status"]);
+            if (status && status !== 403) apnsAuthenticated.add(session);
+          });
+          stream.on("error", () => finish("retry"));
+          stream.on("close", () => finish("retry"));
+          stream.on("data", (chunk: Buffer) => { body += chunk.toString(); if (body.length > 4096) cancel(); });
           // A token for another App's topic is a Host routing mismatch, not a
           // dead token: clearing it would destroy a valid subscription.
-          stream.on("end", () => { if (status === 403) apnsToken = undefined; finish(status === 200 ? "sent" : status === 400 && /DeviceTokenNotForTopic/.test(body) ? "rejected" : status === 410 || status === 400 && /BadDeviceToken/.test(body) ? "gone" : "retry"); });
-          stream.end(JSON.stringify({ aps: { alert: { title: "TaroBird", body: payload.body }, sound: "default" }, ...payload }));
+          stream.on("end", () => {
+            if (status === 403 && apnsToken === token) apnsToken = undefined;
+            finish(status === 200 ? "sent" : status === 400 && /DeviceTokenNotForTopic/.test(body) ? "rejected" : status === 410 || status === 400 && /BadDeviceToken/.test(body) ? "gone" : "retry");
+          });
+          try { stream.end(JSON.stringify({ aps: { alert: { title: "TaroBird", body: payload.body }, sound: "default" }, ...payload })); }
+          catch { cancel(); }
         });
+        if (apnsAuthenticated.has(session)) return await result;
+        apnsOpening.set(session, result);
+        try { return await result; } finally { apnsOpening.delete(session); }
       }
       if (subscription.provider === "fcm") {
         if (!config.fcm) return "unconfigured";
@@ -126,4 +174,9 @@ export function createPushSender(config: PushConfig, request: typeof fetch = fet
       return response.ok ? "sent" : response.status === 404 || response.status === 410 ? "gone" : "retry";
     } catch { return "retry"; } // Provider bodies/errors can contain credentials.
   };
+  return Object.assign(send, { close() {
+    apnsSession = undefined;
+    for (const session of apnsSessions) session.destroy();
+    apnsSessions.clear();
+  } });
 }
