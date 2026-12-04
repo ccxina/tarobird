@@ -1,10 +1,10 @@
-# System Smoothness & Zero-Lag UX Optimization (Orca Benchmark, 2026-11-26)
+# TaroBird Client smoothness benchmark (2026-11-26)
 
 Refs #82
 
 ## Scope & Measurement Boundary
 
-This document records the architecture audit against the MIT-licensed [Orca](https://github.com/nicbarker/orca) reference tree (`app-keyboard-router.ts`, `useSidebarResize.ts`, `NativeChatMessageList.tsx`, `NativeChatMessageRow.tsx`) and reproducible headless Chromium + real `HubServer` before/after measurements on macOS for TaroBird `client/dist`.
+This report measures two TaroBird Client builds on macOS with headless Chromium and a real `HubServer` serving `client/dist`. The separate architectural review uses the MIT-licensed [Orca source at `fd2d488e`](https://github.com/stablyai/orca/tree/fd2d488e544a06eb63673950975c3bf310b6f339). The table reports TaroBird measurements only. Orca had no runtime measurements in this pass.
 
 **Explicit boundary**:
 - Benchmarks below were measured on macOS headless Chromium (`Playwright`) connected directly to an in-process `HubServer` serving built `client/dist`.
@@ -12,20 +12,20 @@ This document records the architecture audit against the MIT-licensed [Orca](htt
 
 ---
 
-## Root Causes Identified vs. Orca
+## TaroBird bottlenecks and source comparison
 
 1. **Uncached conversation switches (`client/src/storage.ts`, `client/src/conversation-messages.ts`)**:
    - Every conversation switch cleared `current` to an empty array and waited for an asynchronous IndexedDB `getAllFromIndex("messages", "conversation", conversationId)` read + sort, causing 1–2 visible blank frames on every switch (`38.9–51.6ms` first content, 7 blank frames across 6 warm switches).
 2. **Proliferating global `document`/`window` listeners (`client/src/`)**:
    - Independent modules and hooks (`DesktopMenu`, `Content`, `PreferencesPanel`, `Sidebar`, `HostApp`, `App`, `motion`, `message-action-hover`, `useMessageHold`, `useConversationHold`, `focus-intent`, `ShareInbox`, `ComposerSuggestions`, `connection`, `local-day`, `use-diff-review`, `GroupDiscussionBar`) each attached their own global listeners (`38–40` document listeners and `51` window listeners in idle/menu states).
-   - Orca pools global DOM listeners into shared dispatchers (`app-keyboard-router.ts`) with a single listener per `(target, eventType, capture)`.
+   - Orca's keyboard router registers one capture listener for `keydown` and one for `keyup` on its installed target. [Pinned keyboard router](https://github.com/stablyai/orca/blob/fd2d488e544a06eb63673950975c3bf310b6f339/src/renderer/src/lib/keyboard/app-keyboard-router.ts).
 3. **Unmemoized message rows, per-row context providers, and sidebar O(N^2) passes (`client/src/App.tsx`, `client/src/ConversationList.tsx`)**:
    - Virtualized message items rendered inline JSX with per-row `<TurnStopContext.Provider>` / `<MessageOverlayContext.Provider>` wrappers, causing unchanged rows to re-render when typing or streaming one chunk.
    - `ConversationList` performed repeated linear scans (`bots.find`, `conversations.find`, `includes`) across every row per render without `React.memo` or pre-indexed maps/sets.
 4. **Un-coalesced pointer drag & resize observers (`client/src/Sidebar.tsx`, `client/src/HostApp.tsx`, `client/src/styles.css`)**:
    - Sidebar drag `onPointerMove` and `ResizeObserver` callbacks triggered synchronous state/DOM updates on every event without `requestAnimationFrame` coalescing or layout containment (`contain: layout style`), causing dropped frames (`33.4ms` max frame time during drag + viewport resize).
 5. **Conservative remote route switch hysteresis (`client/src/route-performance.ts`)**:
-   - `RoutePerformance.shouldSwitch` previously required `max(50ms, active * 0.3)` improvement; aligned to Orca's `max(25ms, active * 0.2)` hysteresis to switch faster to meaningfully healthier routes without flapping.
+   - `RoutePerformance.shouldSwitch` previously required `max(50ms, active * 0.3)` improvement; the TaroBird change lowered that threshold to `max(25ms, active * 0.2)`.
 
 ---
 
@@ -47,13 +47,13 @@ All changes are original TaroBird implementations inspired by Orca's architectur
 
 ---
 
-## Reproducible Benchmark Results (Before vs. After)
+## TaroBird before and after
 
 Seeded state per run (`HubServer` + headless Chromium `1280x800`):
 - 2 bots (`codex`, `claude`), 30 conversations (2 long threads with 1,500 Markdown/code messages each, 1 streaming thread with 200 messages, 27 sidebar conversations).
 - Script measures: listener counts (idle & menu open), cold switch + 6 warm A<->B switches on 1,500-message threads, 50-step scroll on 1,500-message thread, 30 keystrokes during 50ms bot streaming intervals, and sidebar drag + 3 viewport resizes.
 
-| Metric | Baseline (`origin/main`) | Optimized | Delta |
+| Metric | TaroBird baseline (historical main) | TaroBird optimized | Delta |
 |---|---:|---:|---|
 | Document listeners (idle) | `38` | `27` | `-11` (`-28.9%`) |
 | Document listeners (menu open) | `40` | `28` | `-12` (`-30.0%`) |
