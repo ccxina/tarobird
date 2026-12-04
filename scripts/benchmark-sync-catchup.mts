@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { bootstrapTrusted } from "../tests/helpers/pairing-invite.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(`${REPO}/package.json`);
@@ -63,8 +64,8 @@ async function scenario(name: string, opts: { desktop?: boolean; legacy?: boolea
   const root = await mkdtemp(path.join(os.tmpdir(), "hubsync-"));
   const hub = await HubServer.start({ stateDir: root });
   try {
-    const pair = await (await fetch(`${hub.url}/api/pair`, { method: "POST", body: JSON.stringify({ deviceId: "device", name: "phone-sim", platform: "ios", publicKey }) })).json() as { code: string };
-    await hub.auth.approve(pair.code, "local-owner");
+    // Bootstrap the disposable device outside the measured, signed WebSocket flow.
+    await bootstrapTrusted(hub.auth, { deviceId: "device", name: "phone-sim", platform: "ios", publicKey });
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','Bot','fixture')");
     const hist = await hub.store.createConversation("owner", ["bot"], "History", "hist");
     const live = await hub.store.createConversation("owner", ["bot"], "Live", "live");
