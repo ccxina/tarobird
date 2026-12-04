@@ -5,7 +5,7 @@ import http from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateOfficialPluginCompatibility,
   OFFICIAL_PLUGIN_CATALOG_CAPABILITY,
@@ -577,12 +577,15 @@ describe("OfficialPluginCatalogService & Hub endpoints", () => {
     const fsPromises = await import("node:fs/promises");
     let failRenameOnce: ((oldPath: string, newPath: string) => boolean) | undefined;
 
+    const updateConfigFile = path.join(dir, "update-config.json");
+    const useKey = (pubkey: string) => writeFile(updateConfigFile, JSON.stringify({ plugins: { updater: { pubkey } } }));
+    await useKey(kp.encodedPublicKey);
     const makeService = () => new OfficialPluginCatalogService({
       stateDir,
       pluginArtifactsDir: hasRealDistCanvas ? path.resolve("dist/plugins") : bundledArtifactsDir,
       hostCapabilities: [OFFICIAL_PLUGIN_CATALOG_CAPABILITY],
       options: {
-        publicKey: kp.encodedPublicKey,
+        updateConfigFile,
         catalogUrl: `${origin}/official-catalog.v1.json`,
         signatureUrl: `${origin}/official-catalog.v1.json.sig`,
         allowedOrigins: [origin],
@@ -632,6 +635,42 @@ describe("OfficialPluginCatalogService & Hub endpoints", () => {
       expect(res.source).toBe("remote");
       expect(res.catalogVersion).toBe(v);
     }
+
+    const verification = vi.spyOn(svc as unknown as { verifyCatalogPayload(...args: unknown[]): unknown }, "verifyCatalogPayload");
+    expect((await svc.getCatalog({ refresh: false })).catalogVersion).toBe(25);
+    verification.mockClear();
+    const warm = await svc.getCatalog({ refresh: false });
+    expect(warm.catalogVersion).toBe(25);
+    expect(warm.verifiedManifests).toContainEqual(weatherV1.manifest);
+    expect(verification).not.toHaveBeenCalled();
+    verification.mockRestore();
+
+    const originalManifest = warm.verifiedManifests!.find(m => m.id === "tarobird.weather" && m.version === "1.0.0")!;
+    originalManifest.name = "Modified caller copy";
+    expect((await svc.getCatalog({ refresh: false })).verifiedManifests).toContainEqual(weatherV1.manifest);
+
+    // A replacement of the same size and mtime cannot reuse verification.
+    const proofDir = path.join(stateDir, "official-plugin-catalog", "proofs", "tarobird.weather", "1.0.0");
+    const [proofName] = await fsPromises.readdir(proofDir);
+    const proofPath = path.join(proofDir, proofName!);
+    const intact = await readFile(proofPath, "utf8");
+    const timing = await fsPromises.stat(proofPath);
+    const proof = JSON.parse(intact);
+    const signature = proof.signatureText as string;
+    const corruptSignature = (signature[0] === "A" ? "B" : "A") + signature.slice(1);
+    const changed = intact.replace(JSON.stringify(signature), JSON.stringify(corruptSignature));
+    expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(intact));
+    await writeFile(proofPath, changed);
+    await fsPromises.utimes(proofPath, timing.atime, timing.mtime);
+    expect((await svc.getCatalog({ refresh: false })).verifiedManifests).not.toContainEqual(weatherV1.manifest);
+    await writeFile(proofPath, intact);
+
+    await useKey(createTestMinisignKeypair().encodedPublicKey);
+    expect(await svc.getCatalog({ refresh: false })).toMatchObject({ source: "bundled", catalogVersion: 0, entries: [] });
+    expect((await svc.getCatalog({ refresh: false })).verifiedManifests).toBeUndefined();
+    await useKey(kp.encodedPublicKey);
+    expect((await svc.getCatalog({ refresh: false })).verifiedManifests).toContainEqual(weatherV1.manifest);
+
 
     // Go offline and start a brand-new service instance -> durable proof STILL certifies weather v1.0.0!
     offline = true;
