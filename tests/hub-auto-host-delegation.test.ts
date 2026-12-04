@@ -448,6 +448,10 @@ describe("Issue #88: selection reasons, pre-start Host redirect, and Bot-to-Bot 
   it("R2: excludes offline Bots from auto-delegation, enforces final probe auth fence on mid-probe revoke, and fences pre-start redirect against in-flight scheduler sweep (#88)", async () => {
     const { hubA, hubB, hubC, idA, idB, idC, aDir, bDir, cDir } = await startThreeHostNetwork();
 
+    // This case advances each reconciliation explicitly, including an in-flight sweep.
+    // A real-time background sweep can otherwise consume a one-shot failure between assertions.
+    await Promise.all([hubA.dispatch.stop(), hubB.dispatch.stop(), hubC.dispatch.stop()]);
+
     // --- 1. Offline granted Bot on healthy low-load remote Host MUST NOT be selected or get a dead chat ---
     await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('coord','Coordinator','s','claude','',1)");
     await hubC.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('codex_offline','Codex Offline','s','codex','',0)");
