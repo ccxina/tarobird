@@ -224,8 +224,10 @@ export class CodexPickerCatalog {
       }
       const choices: ModelSettings["choices"] = [
         { id: "", efforts: [""] },
-        ...discovered.models.map(model => ({
-          ...model, efforts: modelEffortChoices("codex", model.id).filter(effort => model.efforts.includes(effort)),
+        ...discovered.models.map(({ id, label, efforts }) => ({
+          id,
+          ...(label ? { label } : {}),
+          efforts: modelEffortChoices("codex", id).filter(effort => efforts.includes(effort)),
         })),
       ];
       const revision = previous && JSON.stringify(previous.choices) === JSON.stringify(choices) ? previous.revision : randomUUID();
