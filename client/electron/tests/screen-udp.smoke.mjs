@@ -355,8 +355,23 @@ try {
         || udp.value.width !== expectedWidth || udp.value.height !== expectedHeight || (udp.firstTcpAt > udp.firstUdpAt) || !udp.firstTcpAt)
         throw new Error('full-size moving HD UDP picture was not proven');
     }
-    if (mode === 'relay' ? udp.value.metrics.route !== 'udp_vps_relay' || relayBytes <= 0
-      : !['udp_lan_direct', 'udp_direct'].includes(udp.value.metrics.route)) throw new Error('selected route was not exercised');
+    const pair = hd ?? await page.evaluate(() => window.screenSelectedStats);
+    const route = udp.value.metrics.route;
+    if (mode === 'relay') {
+      if (route !== 'udp_vps_relay' || relayBytes <= 0) throw new Error('selected relay was not exercised');
+    } else {
+      // Chromium on Windows can learn a peer-reflexive candidate while both
+      // endpoints are on this machine. Verify the actual local-only negotiation
+      // and pair before accepting that classification as direct UDP.
+      const ends = [pair?.local, pair?.remote];
+      const localPeerReflexive = route === 'udp_p2p' && pair?.ice === 'succeeded' && pair.dtls === 'connected'
+        && ends.every(end => end?.protocol === 'udp' && ['host', 'prflx'].includes(end.candidateType))
+        && ends.some(end => end.candidateType === 'prflx');
+      if (prepareModes.join(',') !== 'lan' || relayBytes !== 0
+        || (!['udp_lan_direct', 'udp_direct'].includes(route) && !localPeerReflexive)) {
+        throw new Error('expected local UDP: ' + JSON.stringify({ route, prepareModes, relayBytes, pair }));
+      }
+    }
     const status = async (query, token = viewer.token) => {
       const response = await fetch(hub.url + '/api/screens/status?' + query, { headers: { Authorization: 'Bearer ' + token } });
       if (!response.ok) throw new Error('could not read screen status');
@@ -446,7 +461,7 @@ try {
       recovery = { sameSession: true, changedPixels: true, fallbackMs: Math.round(after.fallbackAt - lossAt), codec: 'h264',
         width: afterLoss.state.width, height: afterLoss.state.height, generation: afterLoss.generation };
     }
-    report = { mode, engine, ...(gestures ? { gestures } : {}), ...(hd ? { quality, selected: hd, changedPixels: true, tcpFirst: true, udpEnabled: Boolean(policy?.udpBoost),
+    report = { mode, engine, prepareModes, selected: pair, ...(gestures ? { gestures } : {}), ...(hd ? { quality, changedPixels: true, tcpFirst: true, udpEnabled: Boolean(policy?.udpBoost),
       disableWhilePlaying, continuity, recovery } : {}), viewport: page.viewportSize(), denied: denied.status, tamperDenied, udpAcks: udp.udpAcks,
       udpMetrics: udp.value.metrics, relayBytes, confirmedControl: true, closedSockets: after.closed,
       ...(mode === 'relay' ? { fallbackTcpAcks: after.tcpAcks - before, blackFrames: after.blackFrames,
