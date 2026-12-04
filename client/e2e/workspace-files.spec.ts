@@ -96,6 +96,8 @@ async function createFixture(page: Page, options: { phone?: boolean; addFrom?: s
 
   return {
     hub,
+    wsA,
+    wsB,
     convA,
     convB,
     groupConv,
@@ -648,5 +650,163 @@ test("Files seen marks persist for both mounted hosts", async ({ page }) => {
   } finally {
     await page.close();
     await Promise.all([a.close(), b?.close()]);
+  }
+});
+
+test("phone workspace files hand binary, previewable, and confirmed-sensitive files to another app cleanly (#341)", async ({ page }) => {
+  const f = await createFixture(page, { phone: true });
+  try {
+    const xlsxBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    const xlsxPath = path.join(f.wsA, "budget.xlsx");
+    const envPath = path.join(f.wsA, ".env");
+    await writeFile(xlsxPath, xlsxBytes);
+    await writeFile(envPath, "APP_MODE=demo_only\n");
+
+    // Simulate Capacitor Android native shell (Filesystem + TaroBotAttachmentOpener + Share).
+    await page.evaluate(() => {
+      const w = window as unknown as Record<string, any>;
+      const cap = w.Capacitor;
+      const state = {
+        platform: "android" as "android" | "ios",
+        fail: "",
+        files: {} as Record<string, string>,
+        removed: [] as string[],
+        opened: [] as Array<{ uri: string; mime: string; title: string }>,
+        shared: [] as Array<{ title: string; files: string[] }>,
+        pauseGetUri: false,
+        getUriPaused: false,
+        releaseGetUri: null as (() => void) | null,
+      };
+      w.__wfExternal = state;
+      cap.isNativePlatform = () => true;
+      cap.getPlatform = () => state.platform;
+      cap.PluginHeaders = [
+        { name: "Filesystem", methods: ["readdir", "mkdir", "writeFile", "appendFile", "getUri", "rmdir"].map(name => ({ name, rtype: "promise" })) },
+        { name: "Share", methods: [{ name: "share", rtype: "promise" }] },
+        { name: "TaroBotAttachmentOpener", methods: [{ name: "open", rtype: "promise" }] },
+      ];
+      cap.nativePromise = async (plugin: string, method: string, options: any) => {
+        if (plugin === "Filesystem") {
+          if (method === "readdir") return { files: [] };
+          if (method === "mkdir") return {};
+          if (method === "rmdir") { state.removed.push(options.path); return {}; }
+          if (method === "writeFile") { state.files[options.path] = options.data ?? ""; return {}; }
+          if (method === "appendFile") { state.files[options.path] = (state.files[options.path] ?? "") + (options.data ?? ""); return {}; }
+          if (method === "getUri") {
+            if (state.pauseGetUri) {
+              state.getUriPaused = true;
+              await new Promise<void>((resolve) => { state.releaseGetUri = resolve; });
+            }
+            return { uri: `file:///cache/${options.path}` };
+          }
+        }
+        if (plugin === "TaroBotAttachmentOpener" && method === "open") {
+          if (state.fail) throw new Error(state.fail);
+          state.opened.push(options);
+          return {};
+        }
+        if (plugin === "Share" && method === "share") {
+          if (state.fail) throw new Error(state.fail);
+          state.shared.push(options);
+          return {};
+        }
+        throw new Error(`unexpected_native:${plugin}.${method}`);
+      };
+    });
+
+    await enterMobileChat(page, f.convA.title);
+    const header = page.locator(".conversation-header:visible");
+    await header.getByRole("button", { name: "更多聊天操作", exact: true }).click();
+    const actions = page.getByRole("dialog", { name: "聊天操作", exact: true });
+    await actions.getByRole("button", { name: "工作区文件", exact: true }).click();
+    const filesPanel = page.locator("aside.workspace-files-panel.workspace-files-phone");
+    await expect(filesPanel).toBeVisible();
+    await expect(filesPanel.getByText("budget.xlsx", { exact: true })).toBeVisible();
+
+    // 1. Binary spreadsheet (`budget.xlsx`): shows binary fallback AND external-app action; delivers exact original bytes + MIME.
+    await filesPanel.getByRole("button", { name: /budget\.xlsx/ }).first().click();
+    await expect(filesPanel).toContainText("此二进制文件暂不支持文本预览");
+    const openExternalBtns = filesPanel.getByRole("button", { name: "用其他应用打开", exact: true });
+    await expect(openExternalBtns.first()).toBeVisible();
+    await openExternalBtns.last().click();
+
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.opened.length)).toBe(1);
+    const xlsxHandoff = await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      const call = s.opened[0];
+      const rel = call.uri.replace("file:///cache/", "");
+      return { call, base64: s.files[rel] };
+    });
+    expect(xlsxHandoff.call.uri).toMatch(/\/budget\.xlsx$/);
+    expect(xlsxHandoff.call.mime).toBe("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    expect(Buffer.from(xlsxHandoff.base64, "base64")).toEqual(xlsxBytes);
+
+    // 2. Previewable text file (`README.md`): in-app preview remains visible AND "用其他应用打开" transfers exact original bytes.
+    await filesPanel.getByRole("button", { name: "返回目录", exact: true }).click();
+    await filesPanel.getByRole("button", { name: /README\.md/ }).first().click();
+    await expect(filesPanel).toContainText("Workspace A");
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.opened.length)).toBe(2);
+    const mdHandoff = await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      const call = s.opened[1];
+      const rel = call.uri.replace("file:///cache/", "");
+      return { call, base64: s.files[rel] };
+    });
+    expect(mdHandoff.call.uri).toMatch(/\/README\.md$/);
+    expect(mdHandoff.call.mime).toBe("text/markdown");
+    expect(Buffer.from(mdHandoff.base64, "base64").toString("utf8")).toBe("# Workspace A\n");
+
+    // 3. Sensitive file (`.env`): external open is hidden until explicit confirmation, then delivers exact bytes.
+    await filesPanel.getByRole("button", { name: "返回目录", exact: true }).click();
+    await filesPanel.getByRole("button", { name: /\.env/ }).first().click();
+    await expect(filesPanel).toContainText("此文件可能包含敏感凭据");
+    await expect(filesPanel.getByRole("button", { name: "用其他应用打开", exact: true })).toHaveCount(0);
+    await filesPanel.getByRole("button", { name: "确认查看内容", exact: true }).click();
+    await expect(filesPanel).toContainText("APP_MODE=demo_only");
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.opened.length)).toBe(3);
+
+    // 4. iOS system share-sheet cancellation returns cleanly to the same preview with zero error banner and host file untouched.
+    await page.evaluate(() => { (window as any).__wfExternal.platform = "ios"; (window as any).__wfExternal.fail = "Share canceled"; });
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).click();
+    await expect(filesPanel.locator(".wf-external-banner.is-error")).toHaveCount(0);
+    await expect(filesPanel).toContainText("APP_MODE=demo_only");
+
+    // 5. Missing compatible app surfaces an inline alert explaining the failure without leaving the workspace.
+    await page.evaluate(() => { (window as any).__wfExternal.platform = "android"; (window as any).__wfExternal.fail = "attachment_reader_missing"; });
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).click();
+    await expect(filesPanel.locator(".wf-external-banner.is-error")).toContainText("请安装对应的阅读应用");
+
+    // 6. Closing the Files panel while native cache preparation (`Filesystem.getUri`) is in flight aborts handoff,
+    // never invokes the external opener late, and cleans up the temporary cache folder.
+    await filesPanel.getByRole("button", { name: "返回目录", exact: true }).click();
+    await filesPanel.getByRole("button", { name: /budget\.xlsx/ }).first().click();
+    await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      s.fail = "";
+      s.pauseGetUri = true;
+      s.getUriPaused = false;
+      s.releaseGetUri = null;
+      s.removed = [];
+    });
+    await filesPanel.getByRole("button", { name: "用其他应用打开", exact: true }).last().click();
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.getUriPaused)).toBe(true);
+    await filesPanel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
+    await expect(filesPanel).toBeHidden();
+    await page.evaluate(() => {
+      const s = (window as any).__wfExternal;
+      s.pauseGetUri = false;
+      s.releaseGetUri?.();
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__wfExternal.removed.length)).toBeGreaterThan(0);
+    expect(await page.evaluate(() => (window as any).__wfExternal.opened.length)).toBe(3);
+
+    // Confirm host file bytes were never modified.
+    const { readFile } = await import("node:fs/promises");
+    expect(await readFile(xlsxPath)).toEqual(xlsxBytes);
+  } finally {
+    await page.close();
+    await f.close();
   }
 });

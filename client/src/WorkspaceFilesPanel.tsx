@@ -4,6 +4,7 @@ import {
   AtSign,
   ChevronRight,
   Code2,
+  ExternalLink,
   Eye,
   File,
   FileCode2,
@@ -31,6 +32,8 @@ import {
 } from "../../src/client-protocol/workspace-files.js";
 import type { Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
+import { canOpenAttachmentExternally, openAttachmentExternally } from "./attachment-export.js";
+import { HubHttpError } from "./http-error.js";
 import { DiffCounts } from "./DiffCounts.js";
 import { DiffViewerTrigger } from "./DiffViewerTrigger.js";
 import { SidePanelResize } from "./SidePanelResize.js";
@@ -254,12 +257,18 @@ export function WorkspaceFilesPanel({
   const [previewError, setPreviewError] = useState("");
   const [previewErrorHint, setPreviewErrorHint] = useState("");
   const [rawMarkdown, setRawMarkdown] = useState(false);
+  const [revealedPath, setRevealedPath] = useState<string | undefined>(undefined);
+  const [externalBusy, setExternalBusy] = useState(false);
+  const [externalStage, setExternalStage] = useState("");
+  const [externalError, setExternalError] = useState("");
 
   const scopeGenRef = useRef(0);
   const scopeAbortRef = useRef<AbortController | null>(null);
   const manualRefreshAbortRef = useRef<AbortController | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewSeqRef = useRef(0);
+  const externalAbortRef = useRef<AbortController | null>(null);
+  const externalSeqRef = useRef(0);
   const activeRefreshCountRef = useRef(0);
 
   const expandedRef = useRef<ReadonlySet<string>>(expanded);
@@ -318,6 +327,9 @@ export function WorkspaceFilesPanel({
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
     previewSeqRef.current += 1;
+    externalAbortRef.current?.abort();
+    externalAbortRef.current = null;
+    externalSeqRef.current += 1;
     selectedRef.current = undefined;
     setSelectedPath(undefined);
     setPreview(undefined);
@@ -325,6 +337,10 @@ export function WorkspaceFilesPanel({
     setPreviewError("");
     setPreviewErrorHint("");
     setRawMarkdown(false);
+    setRevealedPath(undefined);
+    setExternalBusy(false);
+    setExternalStage("");
+    setExternalError("");
   }, []);
 
   const fetchDir = useCallback(async (dirPath: string, callerSignal?: AbortSignal) => {
@@ -410,6 +426,9 @@ export function WorkspaceFilesPanel({
     const controller = new AbortController();
     previewAbortRef.current = controller;
     const seq = ++previewSeqRef.current;
+    externalAbortRef.current?.abort();
+    externalAbortRef.current = null;
+    externalSeqRef.current += 1;
     const { signal, dispose } = combineSignals(scopeAbortRef.current?.signal, controller.signal);
 
     selectedRef.current = filePath;
@@ -419,6 +438,10 @@ export function WorkspaceFilesPanel({
     setPreviewError("");
     setPreviewErrorHint("");
     setRawMarkdown(false);
+    setRevealedPath(reveal ? filePath : undefined);
+    setExternalBusy(false);
+    setExternalStage("");
+    setExternalError("");
     try {
       const qs = new URLSearchParams({ botId, path: filePath, ...(reveal ? { reveal: "1" } : {}) });
       const raw = await connection.http<unknown>(`/api/conversations/${conversationId}/workspace-files/preview?${qs}`, { signal });
@@ -426,6 +449,7 @@ export function WorkspaceFilesPanel({
       const parsed = workspacePreviewResponseSchema.parse(raw);
       if (scopeGenRef.current !== gen || previewSeqRef.current !== seq || signal.aborted) return;
       setPreview(parsed);
+      if (parsed.kind === "sensitive") setRevealedPath(undefined);
     } catch (error) {
       if (scopeGenRef.current !== gen || previewSeqRef.current !== seq || isAbortError(error, signal)) return;
       setPreview(undefined);
@@ -441,6 +465,67 @@ export function WorkspaceFilesPanel({
       }
     }
   }, [botId, connection, conversationId]);
+
+  const openInAnotherApp = useCallback(async () => {
+    if (!canOpenAttachmentExternally() || !selectedPath || !preview || preview.kind === "sensitive") return;
+    if (connection.state.workspaceFilesDownloadAvailable === false) {
+      setExternalError(t("当前主机版本暂不支持从工作区用其他应用打开，请升级主机。"));
+      return;
+    }
+    const gen = scopeGenRef.current;
+    externalAbortRef.current?.abort();
+    const controller = new AbortController();
+    externalAbortRef.current = controller;
+    const seq = ++externalSeqRef.current;
+    const { signal, dispose } = combineSignals(scopeAbortRef.current?.signal, controller.signal);
+
+    setExternalBusy(true);
+    setExternalStage(t("正在获取文件…"));
+    setExternalError("");
+    try {
+      const { blob, name } = await connection.downloadWorkspaceFile(
+        conversationId,
+        botId,
+        selectedPath,
+        revealedPath === selectedPath,
+        signal,
+      );
+      if (scopeGenRef.current !== gen || externalSeqRef.current !== seq || signal.aborted) return;
+      await openAttachmentExternally(blob, name, {
+        signal,
+        stage: (stage) => {
+          if (scopeGenRef.current !== gen || externalSeqRef.current !== seq || signal.aborted) return;
+          setExternalStage(stage === "preparing" ? t("正在获取文件…") : t("正在调起其他应用…"));
+        },
+      });
+    } catch (error) {
+      if (scopeGenRef.current !== gen || externalSeqRef.current !== seq || isAbortError(error, signal)) return;
+      if (error instanceof HubHttpError) {
+        if (error.code === "workspace_files_sensitive_confirmation_required") {
+          setExternalError(t("此文件需要先确认查看敏感内容，才能用其他应用打开。"));
+        } else if (error.code === "workspace_files_too_large" || error.status === 413) {
+          setExternalError(t("文件超过传输大小限制，无法发送到其他应用。"));
+        } else if (error.status === 404 && !connection.state.workspaceFilesDownloadAvailable) {
+          setExternalError(t("当前主机版本暂不支持从工作区用其他应用打开，请升级主机。"));
+        } else {
+          setExternalError(t("文件传输未完成，请检查网络连接后重试。"));
+        }
+      } else if (error instanceof Error && error.message && error.message !== "workspace_files_incomplete") {
+        setExternalError(error.message);
+      } else {
+        setExternalError(t("文件传输未完成，请检查网络连接后重试。"));
+      }
+    } finally {
+      dispose();
+      if (scopeGenRef.current === gen && externalSeqRef.current === seq) {
+        setExternalBusy(false);
+        setExternalStage("");
+        if (externalAbortRef.current === controller) {
+          externalAbortRef.current = null;
+        }
+      }
+    }
+  }, [botId, connection, conversationId, preview, revealedPath, selectedPath]);
 
   const refreshExpanded = useCallback(async (callerSignal?: AbortSignal) => {
     const gen = scopeGenRef.current;
@@ -480,6 +565,9 @@ export function WorkspaceFilesPanel({
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
     previewSeqRef.current += 1;
+    externalAbortRef.current?.abort();
+    externalAbortRef.current = null;
+    externalSeqRef.current += 1;
     activeRefreshCountRef.current = 0;
 
     const initialExpanded = new Set([""]);
@@ -508,6 +596,10 @@ export function WorkspaceFilesPanel({
     setFilter("");
     setChangedOnly(false);
     setRawMarkdown(false);
+    setRevealedPath(undefined);
+    setExternalBusy(false);
+    setExternalStage("");
+    setExternalError("");
 
     return () => {
       scopeGenRef.current += 1;
@@ -518,8 +610,27 @@ export function WorkspaceFilesPanel({
       previewAbortRef.current?.abort();
       previewAbortRef.current = null;
       previewSeqRef.current += 1;
+      externalAbortRef.current?.abort();
+      externalAbortRef.current = null;
+      externalSeqRef.current += 1;
     };
   }, [conversationId, botId, connection]);
+
+  // Cancel any in-flight external-app handoff when hiding the panel or leaving the selected file.
+  useEffect(() => {
+    if (!visible) {
+      externalAbortRef.current?.abort();
+      externalAbortRef.current = null;
+      externalSeqRef.current += 1;
+      setExternalBusy(false);
+      setExternalStage("");
+    }
+    return () => {
+      externalAbortRef.current?.abort();
+      externalAbortRef.current = null;
+      externalSeqRef.current += 1;
+    };
+  }, [visible, selectedPath]);
 
   // Initial load & refresh on new turns while visible
   useEffect(() => {
@@ -1008,12 +1119,35 @@ export function WorkspaceFilesPanel({
                   <span>{rawMarkdown ? t("渲染") : t("源码")}</span>
                 </button>
               )}
+              {canOpenAttachmentExternally() && preview && preview.kind !== "sensitive" && (
+                <button
+                  type="button"
+                  className="wf-mini-btn"
+                  disabled={externalBusy}
+                  onClick={() => void openInAnotherApp()}
+                >
+                  {externalBusy ? <LoaderCircle size={13} className="spin"/> : <ExternalLink size={13}/>}
+                  <span>{t("用其他应用打开")}</span>
+                </button>
+              )}
               <button type="button" className="wf-mini-btn is-primary" onClick={() => selectedPath && onMentionFile(selectedPath)}>
                 <AtSign size={13}/>
                 <span>{t("引用给 Bot")}</span>
               </button>
             </div>
           </div>
+
+          {externalBusy && externalStage && (
+            <div className="wf-external-banner" role="status">
+              <LoaderCircle size={14} className="spin" aria-hidden="true"/>
+              <span>{externalStage}</span>
+            </div>
+          )}
+          {externalError && !externalBusy && (
+            <div className="wf-external-banner is-error" role="alert">
+              <span>{externalError}</span>
+            </div>
+          )}
 
           {previewLoading && <div className="wf-state-box" role="status"><LoaderCircle size={18} className="spin"/><span>{t("正在加载预览…")}</span></div>}
           {previewError && (
@@ -1075,7 +1209,19 @@ export function WorkspaceFilesPanel({
             <div className="wf-state-card">
               <WorkspaceFileStateArt kind="file"/>
               <p className="wf-state-title">{preview.kind === "too_large" ? t("文件过大，暂不支持直接预览。") : t("此二进制文件暂不支持文本预览。")}</p>
-              <p className="wf-state-detail">{preview.kind === "too_large" ? t("仅支持直接预览 4 MB 以内的图片和 10 MB 以内的 PDF 文件。") : t("你可以先把它引用给 Bot，由 Bot 在工作区里读取或处理。")}</p>
+              <p className="wf-state-detail">{preview.kind === "too_large" ? t("仅支持直接预览 4 MB 以内的图片和 10 MB 以内的 PDF 文件。") : canOpenAttachmentExternally() ? t("你可以用其他应用打开查看，或先引用给 Bot 处理。") : t("你可以先把它引用给 Bot，由 Bot 在工作区里读取或处理。")}</p>
+              {canOpenAttachmentExternally() && (
+                <div className="wf-external-card-actions">
+                  <button
+                    type="button"
+                    className="wf-retry-btn"
+                    disabled={externalBusy}
+                    onClick={() => void openInAnotherApp()}
+                  >
+                    {externalBusy ? t("正在获取文件…") : t("用其他应用打开")}
+                  </button>
+                </div>
+              )}
               <small className="wf-error-code">{formatFileLimit(preview.size)}</small>
             </div>
           )}

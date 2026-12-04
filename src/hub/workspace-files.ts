@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, opendir, readFile, realpath } from "node:fs/promises";
+import { lstat, open, opendir, readFile, realpath, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { attachmentMime } from "../client-protocol/attachment-mime.js";
 import { isCredentialStylePath } from "../runtime/credential-files.js";
 import {
+  WORKSPACE_FILES_MAX_DOWNLOAD_BYTES,
   WORKSPACE_FILES_MAX_ENTRIES,
   WORKSPACE_FILES_MAX_IMAGE_BYTES,
   WORKSPACE_FILES_MAX_PDF_BYTES,
@@ -760,6 +762,81 @@ export class HubWorkspaceFiles {
       lines,
       truncated,
     });
+  }
+
+  /** Open a read-only canonical handle for transferring the exact original bytes of a workspace file.
+   * Enforces the same root containment, single-link non-symlink identity, authorization, and
+   * sensitive-file confirmation boundaries as preview(). Caller owns closing `handle`. */
+  async openDownload(
+    scope: Scope,
+    relPath: string,
+    revealSensitive: boolean,
+    signal: AbortSignal,
+    authorize: () => Promise<void>,
+    maxBytes = WORKSPACE_FILES_MAX_DOWNLOAD_BYTES,
+  ): Promise<{ handle: FileHandle; name: string; mime: string; size: number; mtimeMs: number; verifyUnchanged: () => Promise<void> }> {
+    await authorize();
+    const cleanPath = workspaceRequiredPathSchema.parse(relPath);
+    const { root } = await this.resolveWorkspaceRoot(scope, signal);
+    const { resolved } = await this.resolveInsideRoot(root, cleanPath);
+    const identity = await identifyCanonicalFile(root, resolved);
+
+    const name = path.posix.basename(cleanPath);
+    const size = safeInt(identity.leaf.size);
+    const mtimeMs = safeMtimeMs(identity.leaf);
+    const sensitive = isSensitiveEntry(cleanPath, path.join(root, cleanPath), resolved);
+
+    if (sensitive && !revealSensitive) {
+      throw new HubError("workspace_files_sensitive_confirmation_required", 403);
+    }
+
+    const limit = Math.max(1, Math.min(maxBytes, WORKSPACE_FILES_MAX_DOWNLOAD_BYTES));
+    if (identity.leaf.size > BigInt(limit)) {
+      throw new HubError("workspace_files_too_large", 413);
+    }
+
+    signal.throwIfAborted();
+    await recheckFileIdentity(identity);
+
+    let handle: FileHandle;
+    try {
+      handle = await open(identity.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ELOOP") throw new HubError("workspace_files_outside_root", 403);
+      if (isNotFoundError(error)) throw new HubError("workspace_files_not_found", 404);
+      if (code === "EISDIR" || code === "ENXIO") throw new HubError("workspace_files_not_file", 400);
+      if (isAccessError(error)) throw new HubError("workspace_files_unavailable", 409);
+      throw error;
+    }
+
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (!isSingleLinkedRegularFile(before) || !unchanged(identity.leaf, before)) {
+        throw new HubError("workspace_files_changed_during_read", 409);
+      }
+      await authorize();
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+
+    const ext = path.extname(name).toLowerCase();
+    const mime = IMAGE_MIME[ext] ?? attachmentMime(name);
+    return {
+      handle,
+      name,
+      mime,
+      size,
+      mtimeMs,
+      verifyUnchanged: async () => {
+        const after = await handle.stat({ bigint: true });
+        if (!isSingleLinkedRegularFile(after) || !unchanged(identity.leaf, after)) {
+          throw new HubError("workspace_files_changed_during_read", 409);
+        }
+        await recheckFileIdentity(identity);
+      },
+    };
   }
 }
 

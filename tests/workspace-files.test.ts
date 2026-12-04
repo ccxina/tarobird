@@ -396,6 +396,79 @@ describe("Workspace read-only file tree and preview (#99)", () => {
 
       const unauth = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/tree?botId=bot1`);
       expect(unauth.status).toBe(401);
+
+      // Download endpoint (#341): exact original bytes, filename, MIME, sensitive-file confirmation, and access checks.
+      const xlsxBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x21]);
+      await writeFile(path.join(workspace, "budget.xlsx"), xlsxBytes);
+      await writeFile(path.join(workspace, ".env"), "SECRET_EXAMPLE=placeholder\n");
+
+      const dlXlsx = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=budget.xlsx`, { headers });
+      expect(dlXlsx.status).toBe(200);
+      expect(dlXlsx.headers.get("content-type")).toBe("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      expect(dlXlsx.headers.get("content-disposition")).toContain("budget.xlsx");
+      expect(Buffer.from(await dlXlsx.arrayBuffer())).toEqual(xlsxBytes);
+
+      const dlMd = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=docs%2Fguide.md`, { headers });
+      expect(dlMd.status).toBe(200);
+      expect(dlMd.headers.get("content-type")).toBe("text/markdown");
+      expect(await dlMd.text()).toBe("# Guide\n");
+
+      // Sensitive file requires explicit reveal=1 confirmation.
+      const dlEnvDenied = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=.env`, { headers });
+      expect(dlEnvDenied.status).toBe(403);
+      expect(await dlEnvDenied.json()).toMatchObject({ error: "workspace_files_sensitive_confirmation_required" });
+
+      const dlEnvConfirmed = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=.env&reveal=1`, { headers });
+      expect(dlEnvConfirmed.status).toBe(200);
+      expect(await dlEnvConfirmed.text()).toBe("SECRET_EXAMPLE=placeholder\n");
+
+      // Wrong bot, path traversal, and unauthenticated requests are rejected.
+      const dlWrongBot = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=other&path=budget.xlsx`, { headers });
+      expect(dlWrongBot.status).toBe(410);
+      const dlTraversal = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=..%2Fsecret.txt`, { headers });
+      expect(dlTraversal.status).toBe(400);
+      const dlUnauth = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=budget.xlsx`);
+      expect(dlUnauth.status).toBe(401);
+      // 0-byte file downloads cleanly with exact 0 length.
+      const dlEmpty = await fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=empty.pdf`, { headers });
+      expect(dlEmpty.status).toBe(200);
+      expect(dlEmpty.headers.get("content-type")).toBe("application/pdf");
+      expect(dlEmpty.headers.get("content-length")).toBe("0");
+      expect((await dlEmpty.arrayBuffer()).byteLength).toBe(0);
+
+      // Revoking the device session while verifyUnchanged() is pending must prevent
+      // sending the final chunk/200 completion.
+      const origOpen = hub.workspaceFiles.openDownload.bind(hub.workspaceFiles);
+      let enteredVerify!: () => void;
+      let releaseVerify!: () => void;
+      const verifyEntered = new Promise<void>((resolve) => { enteredVerify = resolve; });
+      const verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve; });
+      const openSpy = vi.spyOn(hub.workspaceFiles, "openDownload").mockImplementationOnce(async (...args) => {
+        const opened = await origOpen(...args);
+        const origVerify = opened.verifyUnchanged;
+        return {
+          ...opened,
+          verifyUnchanged: async () => {
+            enteredVerify();
+            await verifyGate;
+            await origVerify();
+          },
+        };
+      });
+      const revokedDownload = fetch(`${hub.url}/api/conversations/${conv.id}/workspace-files/download?botId=bot1&path=budget.xlsx`, { headers })
+        .then(
+          (res) => ({ ok: true as const, status: res.status }),
+          (err) => ({ ok: false as const, err: String(err) }),
+        );
+      try {
+        await verifyEntered;
+        await hub.auth.revoke("owner-dev", "local-owner");
+      } finally {
+        releaseVerify();
+        openSpy.mockRestore();
+      }
+      const revokedOutcome = await revokedDownload;
+      expect(revokedOutcome.ok ? revokedOutcome.status : 401).not.toBe(200);
     } finally {
       await hub.close();
     }
