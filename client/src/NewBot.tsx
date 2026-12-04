@@ -5,11 +5,11 @@ import { deepSeekDefaultUnavailable } from "../../src/client-protocol/model.js";
 import { DeepSeekSourceSelect } from "./DeepSeekSourceControl.js";
 import type { DeepSeekConfigSource } from "../../src/state/deepseek-config-source.js";
 import { EngineSettings } from "./EngineSettings.js";
-import { CustomAgentCapabilityBadges } from "./CustomAgentsSettings.js";
+import { CustomAgentCapabilityBadges, CustomAgentRegistrationDialog } from "./CustomAgentsSettings.js";
 import { PermissionSelect } from "./PermissionSelect.js";
 import { permissionOptions, type PermissionChoice } from "../../src/state/permission-options.js";
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { Bot as BotIcon, Folder, LoaderCircle, SquareTerminal } from "lucide-react";
+import { Bot as BotIcon, Folder, LoaderCircle, Plus, SquareTerminal } from "lucide-react";
 import type { BotCatalog, CreateBotInput } from "../../src/client-protocol/bots.js";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import { useSavedWorkspaces } from "./WorkspacePicker.js";
@@ -112,6 +112,12 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   // offer an explicit retry instead of requiring the dialog to be reopened.
   const [catalogError, setCatalogError] = useState<"offline" | "failed" | "forbidden" | "unsupported" | "settingsUnavailable">();
   const [catalogAttempt, setCatalogAttempt] = useState(0), [pathsOpen, setPathsOpen] = useState(false), [pathsBusy, setPathsBusy] = useState(false), [pathsDirty, setPathsDirty] = useState(false), online = state.status === "online";
+  const [registrationHost, setRegistrationHost] = useState<HubConnection>();
+  const canRegister = state.user?.role === "owner" && state.customAgentsAvailable === true;
+  const closeRegistration = () => setRegistrationHost(undefined);
+  useEffect(() => {
+    if (registrationHost && (registrationHost !== connection || !canRegister)) setRegistrationHost(undefined);
+  }, [canRegister, connection, registrationHost]);
   const savedWorkspaces = useSavedWorkspaces(connection, online && !!state.savedWorkspacesAvailable && state.user?.role === "owner");
   useEffect(() => {
     if (catalog && loadedCatalog.current?.connection === connection && loadedCatalog.current.attempt === catalogAttempt && loadedCatalog.current.source === deepseekSource) return;
@@ -152,6 +158,13 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     // before the first successful read must still receive the engine's defaults.
     selectionOnRefresh.current = shown.current.catalog ? { connection, engine: shown.current.engine, customAgentId: shown.current.customAgentId } : undefined;
     setCatalogAttempt(value => value + 1);
+  };
+  const selectRegisteredAgent = (agentId: string) => {
+    changeEngine("custom-acp", undefined, agentId);
+    selectionOnRefresh.current = { connection, engine: "custom-acp", customAgentId: agentId };
+    setCatalogLoading(true);
+    setCatalogAttempt(value => value + 1);
+    closeRegistration();
   };
   const redetectCatalog = () => {
     redetectEngines.current = true;
@@ -205,6 +218,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
         if (raw.startsWith("custom-acp:")) changeEngine("custom-acp", catalog, raw.slice("custom-acp:".length));
         else changeEngine(raw as CreateBotInput["engine"]);
       }}>{catalog?.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.id}{!e.available ? t("（未检测到 CLI）") : ""}</option>)}{customAgents.length > 0 && <optgroup label={t("本机自定义 ACP Agent")}>{customAgents.map((agent) => <option key={agent.id} value={`custom-acp:${agent.id}`} disabled={!agent.available}>{agent.name} (ACP){!agent.available ? t("（未检测到 CLI）") : ""}</option>)}</optgroup>}</select></label>
+      {canRegister && <button type="button" className="secondary new-bot-add-cli" aria-haspopup="dialog" disabled={!online} onClick={() => setRegistrationHost(connection)}><Plus size={15} aria-hidden="true"/>{t("添加其他 CLI（ACP）…")}</button>}
       {selectedCustomAgent && <CustomAgentCapabilityBadges capabilities={selectedCustomAgent.capabilities}/>}
       {/* Detection only proves the executable exists; sign-in is still the owner's step. */}
       <p id={cliHelp} className="new-bot-hint new-bot-cli"><SquareTerminal size={14} aria-hidden="true"/><span>{hostName ? t("需先在「{0}」安装此引擎的 CLI，并完成登录或 API 密钥配置。", hostName) : t("需先在运行主机上安装此引擎的 CLI，并完成登录或 API 密钥配置。")}</span></p>
@@ -240,5 +254,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       {pathsDirty && <p role="status" id={pathsReason} className="new-bot-status">{t("CLI 路径有未保存的修改。请先在「找不到引擎？检查 CLI 路径」中保存或取消，再创建 Bot。")}</p>}
       <button className="primary full new-bot-submit" disabled={creationBlocked} aria-describedby={pathsDirty ? pathsReason : undefined}>{busy ? <LoaderCircle className="spin" size={17}/> : <BotIcon size={17}/>} {busy ? t("正在创建 Bot…") : pending.current ? t("重试创建") : t("创建 Bot")}</button>
     </div>
-  </form>}</CreationDialog>;
+  </form>}
+  {canRegister && registrationHost === connection && <CustomAgentRegistrationDialog connection={connection} close={closeRegistration} onSaved={selectRegisteredAgent}/>}
+  </CreationDialog>;
 }

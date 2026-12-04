@@ -7636,6 +7636,8 @@
   "测试连接": "Test connection",
   "验证并保存": "Verify & save",
   "添加自定义 ACP Agent": "Add custom ACP agent",
+  "添加其他 CLI（ACP）…": "Add another CLI (ACP)…",
+  "CLI 必须直接或通过桥接程序使用 stdio 支持 ACP。可执行文件和启动参数在所选主机上解析，登记也仅属于该主机。": "The CLI must support ACP over stdio, directly or through a bridge. The selected host resolves the executable and arguments and stores the registration locally.",
   "本机自定义 ACP Agent": "Host custom ACP agents",
   "优先主机": "Preferred",
   "最空闲": "Least busy",

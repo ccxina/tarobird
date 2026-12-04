@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   customAgentProbeResultSchema,
   customAgentsStateSchema,
@@ -11,6 +11,7 @@ import {
   type CustomAgentsState,
 } from "../../src/client-protocol/custom-agents.js";
 import type { HubConnection } from "./connection.js";
+import { CreationDialog } from "./CreationDialog.js";
 import { RuntimeHostContext } from "./RuntimeHost.js";
 import { SettingsGroupHeading } from "./SettingsParts.js";
 import { HubHttpError } from "./http-error.js";
@@ -58,16 +59,31 @@ export function CustomAgentCapabilityBadges({ capabilities }: { capabilities: Cu
   );
 }
 
+export function CustomAgentRegistrationDialog({ connection, onSaved, close }: {
+  connection: HubConnection;
+  onSaved: (agentId: string) => void;
+  close: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <CreationDialog title={t("添加其他 CLI（ACP）…")} close={close} closeLabel={t("返回")} back busy={busy}>
+      <CustomAgentsSettings connection={connection} active onBusy={setBusy} registration={{ onSaved, close }}/>
+    </CreationDialog>
+  );
+}
+
 export function CustomAgentsSettings({
   connection,
   active,
   onBusy,
   onSaved,
+  registration,
 }: {
   connection: HubConnection;
   active: boolean;
   onBusy?: (busy: boolean) => void;
   onSaved?: () => void;
+  registration?: { onSaved: (agentId: string) => void; close: () => void };
 }) {
   const locale = useLocale();
   const host = useContext(RuntimeHostContext);
@@ -100,13 +116,14 @@ export function CustomAgentsSettings({
     setStatus("");
   }, [locale]);
 
-  useEffect(() => {
-    generation.current += 1;
+  useLayoutEffect(() => {
     setView(undefined);
+    setBusy(false);
     setAdding(false);
     setProbe(null);
     setError("");
     setStatus("");
+    return () => { generation.current += 1; };
   }, [connection, owner, supported]);
 
   const load = async (requestId?: string) => {
@@ -196,6 +213,10 @@ export function CustomAgentsSettings({
       );
       if (gen !== generation.current) return;
       setView(customAgentsStateSchema.parse({ revision: res.revision, receipt: res.receipt, agents: res.agents }));
+      if (registration) {
+        registration.onSaved(effectiveId);
+        return;
+      }
       setAdding(false);
       setName("");
       setId("");
@@ -212,7 +233,7 @@ export function CustomAgentsSettings({
         setError(probeFailureMessage(cause.code.slice("custom_agent_probe_failed:".length)));
       } else if (cause instanceof HubHttpError && cause.code === "custom_agents_revision_conflict") {
         setError(t("此主机的自定义 Agent 配置已变化，正在重新读取…"));
-        void load();
+        await load();
       } else {
         setError(t("保存自定义 ACP Agent 失败，请检查配置后重试。"));
       }
@@ -247,15 +268,20 @@ export function CustomAgentsSettings({
 
   return (
     <div className="custom-agents-settings">
-      <SettingsGroupHeading scope="host" host={host}>{t("自定义 ACP Agent")}</SettingsGroupHeading>
+      {!registration && <SettingsGroupHeading scope="host" host={host}>{t("自定义 ACP Agent")}</SettingsGroupHeading>}
       <p className="settings-note muted">
-        {t("在此主机上登记支持 ACP（stdio JSON-RPC）的本地第三方 Agent（例如通过 GenericAgent 的 genericagent_acp_bridge.py）。仅属于当前主机，测试通过后即可在新建 Bot 时选用。")}
+        {registration
+          ? t("CLI 必须直接或通过桥接程序使用 stdio 支持 ACP。可执行文件和启动参数在所选主机上解析，登记也仅属于该主机。")
+          : t("在此主机上登记支持 ACP（stdio JSON-RPC）的本地第三方 Agent（例如通过 GenericAgent 的 genericagent_acp_bridge.py）。仅属于当前主机，测试通过后即可在新建 Bot 时选用。")}
       </p>
 
       {status && <p className="engine-path-feedback" role="status">{status}</p>}
       {error && <p className="settings-warning" role="alert">{error}</p>}
+      {registration && error && !view && <div className="engine-path-actions">
+        <button type="button" className="secondary" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+      </div>}
 
-      {view && view.agents.length > 0 && (
+      {!registration && view && view.agents.length > 0 && (
         <div className="custom-agent-list">
           {view.agents.map((agent) => (
             <section key={agent.id} className="engine-path-card custom-agent-card" aria-label={agent.name} data-custom-agent-id={agent.id}>
@@ -285,7 +311,7 @@ export function CustomAgentsSettings({
         </div>
       )}
 
-      {adding ? (
+      {registration || adding ? (
         <div className="engine-path-card custom-agent-form">
           <label>
             {t("显示名称")}
@@ -375,10 +401,10 @@ export function CustomAgentsSettings({
             <button type="button" className="secondary" disabled={busy || !online || !executable.trim()} onClick={() => void runProbe()}>
               {t("测试连接")}
             </button>
-            <button type="button" className="primary" disabled={busy || !online || !name.trim() || !effectiveId || !executable.trim()} onClick={() => void saveAgent()}>
+            <button type="button" className="primary" disabled={!view || busy || !online || !name.trim() || !effectiveId || !executable.trim()} onClick={() => void saveAgent()}>
               {t("验证并保存")}
             </button>
-            <button type="button" className="secondary" disabled={busy} onClick={() => { setAdding(false); setProbe(null); setError(""); }}>
+            <button type="button" className="secondary" disabled={busy} onClick={registration?.close ?? (() => { setAdding(false); setProbe(null); setError(""); })}>
               {t("取消")}
             </button>
           </div>
