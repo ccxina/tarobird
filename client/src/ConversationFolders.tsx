@@ -160,17 +160,19 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
     if (!folder) return null;
     const children = rows.filter(row => (known.has(assignments.get(row.conversation.id) ?? '') ? assignments.get(row.conversation.id) : '') === folder.id);
     if ((filtered || !folders.length && folderFilter !== undefined) && !children.length) return null;
-    const key = folder.id || 'unfiled', folded = !filtered && !!collapsed[key];
+    const collapseKey = id === null ? 'unfiled' : folder.id === 'unfiled' ? 'folder:unfiled' : folder.id;
+    const sectionKey = id === null ? '__system_unfiled__' : `folder:${folder.id}`;
+    const folded = !filtered && !!collapsed[collapseKey];
     const unread = children.reduce((sum, row) => sum + row.unread, 0);
     const attention = children.some(row => row.attention.length > 0);
     const pinned = isFolderPinned(state.conversationFolders ?? emptyConversationFolders(), id);
-    return <section className="conversation-folder" data-folder-id={folder.id} data-pinned={pinned || undefined} key={key}>
-      <button type="button" className="folder-heading" data-host-id={hostId} data-rename-folder-id={folder.id} aria-expanded={!folded} aria-controls={`${prefix}_${key}`} onClick={() => setFolderCollapsed(collapseHost, key, !folded)}
+    return <section className="conversation-folder" data-folder-id={folder.id} data-pinned={pinned || undefined} key={sectionKey}>
+      <button type="button" className="folder-heading" data-host-id={hostId} data-rename-folder-id={folder.id} aria-expanded={!folded} aria-controls={`${prefix}_${collapseKey}`} onClick={() => setFolderCollapsed(collapseHost, collapseKey, !folded)}
         onContextMenu={event => { event.preventDefault(); event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); openActions(event.currentTarget, id, { x: event.clientX || rect.left, y: event.clientY || rect.bottom }); }}
         onKeyDown={event => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); openActions(event.currentTarget, id, { x: rect.left, y: rect.bottom }); } }}>
         {folded ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}<span className="folder-label"><span className="folder-name">{folder.name}</span><span className="folder-count">{children.length}</span>{pinned && <Pin size={12} className="folder-pin" role="img" aria-label={t('已置顶')}/>}</span>{showHostBadge && hostName && <HostSourceBadge name={hostName}/>}{folded && unread > 0 && <b className="unread-badge" role="img" aria-label={t("{0} 条新消息", unread)} title={t("{0} 条新消息", unread)}>{unread}</b>}{folded && attention && <span className="folder-attention" role="img" aria-label={t('需要处理')}/>}
       </button>
-      <div id={`${prefix}_${key}`} hidden={folded}>{children.length ? children.map(row => <div key={row.key}>{renderRow(row)}</div>) : <p className="folder-empty">{t('暂无对话')}</p>}</div>
+      <div id={`${prefix}_${collapseKey}`} hidden={folded}>{children.length ? children.map(row => <div key={row.key}>{renderRow(row)}</div>) : <p className="folder-empty">{t('暂无对话')}</p>}</div>
     </section>;
   })}{visible && action && <RuntimeHostContext.Provider value={hostName}><FolderActions key={action.id ?? "unfiled"} connection={connection} folderId={action.id} hostName={hostName} showHostBadge={showHostBadge} crossHost={crossHost} point={action.point} returnFocus={trigger} close={() => setAction(undefined)} rename={folder => { setAction(undefined); setRenaming(folder); }}/></RuntimeHostContext.Provider>}{visible && renaming && <RuntimeHostContext.Provider value={hostName}><FolderManager connection={connection} initialView="rename" initialFolder={renaming} returnFocus={trigger} close={() => setRenaming(undefined)}/></RuntimeHostContext.Provider>}</div>;
 }
@@ -360,7 +362,7 @@ export function FolderManager({ connection, initialView, initialFolder, returnFo
         }, ordering.base.revision);
       }}>{busy ? t('正在保存…') : t('保存')}</button></div>
     </> : view === 'delete' ? <><p>{folder ? t('删除「{0}」分组？', folder.name) : t('此分组已删除，请重新选择')}</p><p className="muted">{t('对话将移回“未分组”，聊天记录保留。')}</p><div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="button" className="danger" disabled={busy || !allowed || !folder} onClick={() => edit({ type: 'delete', id: target })}>{t('删除分组')}</button></div></>
-      : <form onSubmit={event => { event.preventDefault(); if (!name.trim()) return; edit(view === 'create' ? { type: 'create', id: crypto.randomUUID(), name: name.trim() } : { type: 'rename', id: target, name: name.trim() }); }}>
+      : <form onSubmit={event => { event.preventDefault(); if (!name.trim()) return; if (view === 'rename' && !folder) return; edit(view === 'create' ? { type: 'create', id: crypto.randomUUID(), name: name.trim() } : { type: 'rename', id: target, name: name.trim() }); }}>
         <label>{t('分组名称')}<input ref={input} value={name} maxLength={48} required disabled={busy} onChange={e => setName(e.target.value)} onKeyDown={imeEnter}/></label>
         <div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="submit" className="primary" disabled={busy || !allowed || !name.trim() || view === 'rename' && !folder}>{busy ? t('正在保存…') : t('保存')}</button></div>
       </form>}
