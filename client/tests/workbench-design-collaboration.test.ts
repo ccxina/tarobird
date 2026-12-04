@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DesignShareClient, DesignShareError, DesignShareManager, joinDesignShare, openDesignShare, type DesignShareTransport } from "../src/workbench-design-collaboration.js";
 import { DesignSession } from "../src/workbench-design-session.js";
 import { emptyDesign, emptySlides, encodeDesignFile, type DesignDocument } from "../src/workbench-design.js";
-import type { DesignShareServerFrame } from "../../src/client-protocol/workbench-design-sharing.js";
+import { DESIGN_SHARE_LIMITS, designShareChunkSchema, type DesignShareServerFrame } from "../../src/client-protocol/workbench-design-sharing.js";
 
 function transport(behaviour: { throwing?: string; rejecting?: boolean } = {}) {
   const listeners = new Set<(frame: DesignShareServerFrame) => void>(), sent: { requestId: string }[] = [];
@@ -200,5 +200,32 @@ describe("a first share open cancelled while on the wire", () => {
     await expect(joinDesignShare(client, { shareId: view.shareId, windowId: "w", user: () => ({ id: "guest", name: "Guest" }) })).rejects.toMatchObject({ code: "design_canvas_removed" });
     expect(ops).toEqual(["join", "leave"]);
     client.dispose();
+  });
+});
+
+describe("source-side design chunk reads", () => {
+  it("returns exact bytes for aligned, unaligned and terminal offsets while enforcing current visibility", async () => {
+    const chunk = DESIGN_SHARE_LIMITS.chunkBytes;
+    const bytes = Uint8Array.from({ length: chunk * 2 + 5 }, (_, index) => index % 251);
+    const asset = encodeDesignFile(bytes, "application/octet-stream");
+    const privateFile = encodeDesignFile(new Uint8Array([8, 9]), "application/octet-stream");
+    const project = emptySlides("ranges");
+    let current: DesignDocument = { ...project, files: { ...project.files, "project/file.bin": asset, "project/db/data/users/alice/sample.json": privateFile } };
+    const session = new DesignSession(project, async () => current, async () => {}, () => {});
+    const fetch = (sha256: string, offset: number, userId = "reader") => session.requestForShare({
+      kind: "fetch", payload: { sha256, offset }, from: { userId, name: userId, role: "viewer", requestId: "read" },
+      admit: async () => {}, pull: async () => { throw new Error("unexpected pull"); },
+    }).then(result => designShareChunkSchema.parse(result));
+    for (const offset of [0, 1, 2, 3, chunk, chunk + 1, bytes.length - 2, bytes.length - 1, bytes.length]) {
+      const result = await fetch(asset.sha256, offset);
+      expect(Buffer.from(result.base64, "base64")).toEqual(Buffer.from(bytes.subarray(offset, offset + chunk)));
+      expect(result).toMatchObject({ offset, size: bytes.length, eof: offset + chunk >= bytes.length });
+    }
+    await expect(fetch(asset.sha256, bytes.length + 1)).rejects.toThrow("design_share_blob_unavailable");
+    await expect(fetch(privateFile.sha256, 0)).rejects.toThrow("design_share_blob_unavailable");
+    expect((await fetch(privateFile.sha256, 1, "alice")).base64).toBe("CQ==");
+    current = { ...current, revision: current.revision + 1, files: { ...current.files } };
+    delete current.files["project/file.bin"];
+    await expect(fetch(asset.sha256, 0)).rejects.toThrow("design_share_blob_unavailable");
   });
 });
