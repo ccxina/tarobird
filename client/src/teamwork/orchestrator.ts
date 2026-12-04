@@ -458,11 +458,7 @@ export class TeamworkOrchestrator {
         for (const reply of newBotMessages) {
           inactivity.observe(reply.id, reply.version, () => teamworkReplyContent(reply.blocks));
         }
-        if (!inactivity.remainingMs) {
-          finish(() => reject(new Error("node_reply_timeout")));
-          return;
-        }
-
+        const expired = !inactivity.remainingMs;
         const pendingQ = findPendingQuestionCard(newBotMessages);
         const pausedQuestionApproval: TeamworkPendingApproval | undefined =
           pendingQ && (input.workflow.questionPolicy === "pause_branch" || manualQuestions.has(pendingQ.messageId))
@@ -475,6 +471,10 @@ export class TeamworkOrchestrator {
 
         // 1. Surface non-question approval cards (or paused AskUserQuestion in pause_branch mode) on the canvas.
         const pendingApproval = findPendingApprovalCard(newBotMessages) ?? pausedQuestionApproval;
+        if (expired && (pendingApproval || pendingQ || resolvingQuestion)) {
+          finish(() => reject(new Error("node_reply_timeout")));
+          return;
+        }
         if (pendingApproval && lastApprovalMessageId !== pendingApproval.messageId) {
           lastApprovalMessageId = pendingApproval.messageId;
           input.run.nodeStates[input.node.id] = {
@@ -566,7 +566,8 @@ export class TeamworkOrchestrator {
         } else if (!anyActive && !pendingApproval && !pendingQ && (final || artifacts.length)) {
           const last = final?.reply ?? completed.at(-1);
           finish(() => resolve({ output: final?.text ?? "", messageId: last?.id, artifacts }));
-          return;
+        } else if (expired) {
+          finish(() => reject(new Error("node_reply_timeout")));
         }
       };
 

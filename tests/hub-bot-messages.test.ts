@@ -731,7 +731,12 @@ it("runs a signed Teamwork handoff through approval and downloads the remote rep
   }
 });
 
-it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outside the preview and finishes as %s", async terminal => {
+it.each([
+  ["final between polls", true, "completed"],
+  ["unchanged progress at cutoff", true, "failed"],
+  ["final behind an in-flight pending response", false, "completed"],
+  ["no progress behind an in-flight pending response", false, "failed"],
+] as const)("handles a signed Teamwork reply at the inactivity cutoff: %s", async (scenario, tail, expected) => {
   const remote = await target();
   const local = await a.store.createConversation("owner", ["source"], "Entry", "entry");
   const common = { kind: "conversation", hostName: "Host", botName: "Bot", x: 0, y: 0 };
@@ -758,13 +763,13 @@ it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outsid
   let now = Date.now();
   const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const realLocal = source.local.bind(source);
-  let afterPoll: (() => void) | undefined;
+  let afterPoll: ((result: unknown) => void | Promise<void>) | undefined;
   const signed = vi.spyOn(source, "local").mockImplementation(async (...args) => {
     const result = await realLocal(...args);
     if ((args[0] as BotLocalRequest).operation === "wait" && afterPoll) {
       const action = afterPoll;
       afterPoll = undefined;
-      action();
+      await action(result);
     }
     return result;
   });
@@ -797,7 +802,7 @@ it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outsid
     await expect.poll(() => findInput(b, remote.conversationId), { interval: 10 }).toBeDefined();
     const remoteInput = (await findInput(b, remote.conversationId))!;
     await observe();
-    for (let index = 0; index < 201; index++) {
+    for (let index = 0; tail && index < 201; index++) {
       await b.store.publishBotMessage("target", {
         conversationId: remote.conversationId, replyTo: remoteInput.id, blocks: [{ type: "text", text: "Earlier answer segment" }],
       });
@@ -817,7 +822,7 @@ it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outsid
     const request = { messageId: remoteInput.id, teamworkReply: true };
     const legacy = await call(input("wait", request, remote.conversationId));
     expect(legacy).not.toHaveProperty("teamworkProgress");
-    expect(legacy.text).not.toContain("Progress 4");
+    if (tail) expect(legacy.text).not.toContain("Progress 4");
     const progress = await call(input("wait", { ...request, teamworkProgress: true }, remote.conversationId));
     expect(progress.teamworkProgress).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "stream", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }),
@@ -826,12 +831,12 @@ it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outsid
     await advanceAfterPoll(14 * 60_000);
     await publish("Progress 4");
     await observe();
-    if (terminal === "failed") {
+    if (scenario === "unchanged progress at cutoff") {
       await advanceAfterPoll(60_000 - 1);
       await observe();
       expect((await current())?.status).toBe("running");
       await advanceAfterPoll(1);
-    } else {
+    } else if (scenario === "final between polls") {
       // Return one last pending read, then publish before its sleep ends.
       // The simulated deadline advances after the reply has committed.
       afterPoll = () => {
@@ -843,8 +848,27 @@ it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outsid
         });
       };
     }
-    await expect.poll(async () => (await current())?.status, { interval: 10 }).toBe(terminal);
-    if (terminal === "failed") expect((await current())?.nodeStates.remote?.error).toBe("cross_host_reply_timeout");
+    let pollsAtCutoff: number | undefined;
+    if (!tail) {
+      await advanceAfterPoll(60_000 - 1);
+      afterPoll = async result => {
+        expect(result).toMatchObject({ status: "pending" });
+        pollsAtCutoff = polls();
+        if (expected === "completed") {
+          await publish("Final answer", "complete");
+          await b.store.acknowledgeDelivery("target", remoteInput.id);
+        }
+        now++;
+      };
+    }
+    await expect.poll(async () => (await current())?.status, { interval: 10 }).toBe(expected);
+    if (expected === "failed") expect((await current())?.nodeStates.remote?.error).toBe("cross_host_reply_timeout");
+    if (!tail) {
+      expect(pollsAtCutoff).toBeDefined();
+      expect(polls()).toBe(pollsAtCutoff! + 1);
+      expect(signed.mock.calls.at(-1)?.[0]).toMatchObject({ operation: "wait", data: { waitMs: 0 } });
+      if (expected === "completed") expect((await current())?.nodeStates.remote?.fullOutput).toBe("Final answer");
+    }
     expect(signed.mock.calls.filter(([request]) => (request as BotLocalRequest).operation === "send")).toHaveLength(1);
   } finally {
     runner.close();

@@ -477,6 +477,7 @@ export class HubTeamworkRunner {
     const legacyFiles = new Set<string>();
 
     while (!signal.aborted) {
+      const remainingAtRequest = inactivity.remainingMs;
       const waited = (await this.hooks.botMessages.local(
         {
           operation: "wait",
@@ -488,7 +489,7 @@ export class HubTeamworkRunner {
             messageId: sendRes.messageId,
             teamworkReply: true,
             teamworkProgress: true,
-            ...(this.hooks.pollMs === undefined ? { waitMs: Math.min(6_000, inactivity.remainingMs) } : {}),
+            waitMs: this.hooks.pollMs === undefined ? Math.min(6_000, remainingAtRequest) : 0,
           },
         },
         sourceBot,
@@ -544,7 +545,12 @@ export class HubTeamworkRunner {
       if (waited?.status === "failed" || waited?.status === "error" || waited?.status === "cancelled" || waited?.status === "uncertain") {
         throw new Error(`cross_host_turn_${waited.status}`);
       }
-      if (!inactivity.remainingMs) break;
+      if (!inactivity.remainingMs) {
+        // A pending snapshot requested before the deadline can reach us
+        // after it. Take one immediate snapshot at the deadline before failing.
+        if (!remainingAtRequest) break;
+        continue;
+      }
       await sleep(Math.min(pollMs, inactivity.remainingMs), undefined, { signal });
       if (this.hooks.pollMs === undefined) pollMs = Math.min(pollMs * 2, REMOTE_POLL_MAX_MS);
     }

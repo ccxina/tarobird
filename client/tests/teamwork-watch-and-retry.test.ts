@@ -172,6 +172,27 @@ it.each(["text", "tool output"] as const)("keeps a node streaming %s alive past 
   });
 });
 
+it("accepts a final status with unchanged text on the inactivity deadline", async () => {
+  const { workflow, messages, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const started = start("initial task");
+  await vi.advanceTimersByTimeAsync(0);
+  const reply = message("last_reply", "conv_a", {
+    replyTo: messages.conv_a![0]!.id, status: "streaming", blocks: [{ type: "text", text: "Final answer" }],
+  });
+  messages.conv_a!.push(reply);
+  await vi.advanceTimersByTimeAsync(1200);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+  reply.version++;
+  reply.status = "complete";
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await started).toMatchObject({
+    status: "completed",
+    nodeStates: { a: { status: "completed", outputExcerpt: "Final answer" } },
+  });
+});
+
 it("does not resend the timed-out turn while it is active and admits one retry after terminal evidence", async () => {
   const { orchestrator, workflow, messages, send, callbacks, start } = fixture("manual");
   const started = start("initial task");
