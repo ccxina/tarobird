@@ -4,13 +4,20 @@ import { botMessageGrantsSnapshotSchema, type BotMessageGrantsSnapshot } from ".
 import { errorText } from "./BotMessageGrants.js";
 import type { HubConnection } from "./connection.js";
 import { t } from "./i18n.js";
-import { applyLocalMesh, localMeshCounts, missingLocalGrants } from "./local-bot-mesh.js";
+import { applyLocalMesh, canShowLocalMesh, localMeshCounts, missingLocalGrants } from "./local-bot-mesh.js";
 
 const route = "/api/bot-messages/grants";
 
-/** One click in the Bot 通信 tab: every local Bot may message every other local Bot.
+export function localMeshCompleteNotice(snapshot: BotMessageGrantsSnapshot): string {
+  if (snapshot.selfTargetSupported && snapshot.bots.length === 1) return t("已开通：本机 1 个 Bot 可以向自身其他对话发消息。");
+  if (snapshot.selfTargetSupported) return t("已开通：本机 {0} 个 Bot 可以相互发消息（含自身其他对话）。", snapshot.bots.length);
+  return t("已开通：本机 {0} 个 Bot 可以相互发消息。", snapshot.bots.length);
+}
+
+/** One click in the Bot 通信 tab: every local Bot may message every other local Bot
+ * (plus its own other conversations on Hosts advertising `selfTargetSupported`).
  * It uses the existing per-source `local-message-grants` command with the Host's current revision, adds only the
- * missing grants (existing ones and self-grants are untouched), and confirms the result with a fresh read.
+ * missing grants (existing grants are untouched), and confirms the result with a fresh read.
  * Revoking stays in Settings → Bot 消息授权. Owner-only; the caller decides when to show it. */
 export function AllLocalBotsMessaging({ connection, active, refreshKey, onLayoutChange }: {
   connection: HubConnection;
@@ -45,7 +52,7 @@ export function AllLocalBotsMessaging({ connection, active, refreshKey, onLayout
     });
     return () => controller.abort();
   }, [active, busy, read, refreshKey]);
-  const visibleMesh = !!view && view.bots.length >= 2;
+  const visibleMesh = !!view && canShowLocalMesh(view);
   const meshDone = visibleMesh && localMeshCounts(view).allowed === localMeshCounts(view).total;
   useLayoutEffect(() => {
     if (!visibleMesh) return;
@@ -75,7 +82,7 @@ export function AllLocalBotsMessaging({ connection, active, refreshKey, onLayout
       if (!mounted.current) return;
       setView(fresh);
       if (missingLocalGrants(fresh).length) throw new Error("grants_changed");
-      setNotice(t("已开通：本机 {0} 个 Bot 可以相互发消息。", fresh.bots.length));
+      setNotice(localMeshCompleteNotice(fresh));
     } catch (failure) {
       if (!mounted.current) return;
       const reason = failure instanceof Error && failure.message === "grants_changed" ? t("授权又发生了变化，请重新载入后核对。") : errorText(failure);
@@ -94,14 +101,17 @@ export function LocalBotMeshRow({ snapshot, busy, disabled = false, disabledHint
   error?: string; notice?: string; onRun: () => Promise<void>;
 }) {
   const feedback = (error || notice) && <p className={`workspace-mesh-feedback${error ? " is-error" : ""}`} role={error ? "alert" : "status"}>{error || notice}</p>;
-  if (!snapshot || snapshot.bots.length < 2) return feedback ? <div className="workspace-mesh">{feedback}</div> : null;
+  if (!snapshot || !canShowLocalMesh(snapshot)) return feedback ? <div className="workspace-mesh">{feedback}</div> : null;
   const counts = localMeshCounts(snapshot), done = counts.allowed === counts.total;
+  const summary = snapshot.selfTargetSupported
+    ? t("本机 {0} 个 Bot · 已开通 {1}/{2} 条授权（含自身其他对话）", counts.bots, counts.allowed, counts.total)
+    : t("本机 {0} 个 Bot · 已开通 {1}/{2} 条授权", counts.bots, counts.allowed, counts.total);
   return <div className="workspace-mesh">
     <div className={`workspace-mesh-row${done ? " is-done" : ""}`}>
       <span className="workspace-mesh-icon" aria-hidden="true">{done ? <Check size={14}/> : <Network size={14}/>}</span>
       <span className="workspace-mesh-text">
         <strong>{done ? t("本机所有 Bot 已相互通信") : t("本机所有 Bot 相互通信")}</strong>
-        <small>{t("本机 {0} 个 Bot · 已开通 {1}/{2} 条授权", counts.bots, counts.allowed, counts.total)}</small>
+        <small>{summary}</small>
       </span>
       {!done && <button type="button" className="workspace-mesh-btn" disabled={busy || disabled} title={disabledHint} onClick={() => void onRun()}>{busy ? t("正在开通…") : t("一键开通")}</button>}
     </div>
