@@ -53,9 +53,10 @@ const RTC_INACTIVE_MS = 2500;
  * the DataChannel when there is one) instead of the click stopping the attempt
  * and pinning the whole lease to TCP. When the attempt ends, or at this limit,
  * the request goes over TCP as it always did: an unreachable UDP path delays a
- * click by this much at most, and only a click made this soon after the first
- * picture. */
+ * click by this much at most before the first UDP picture. A late first paint
+ * can use one bounded confirmation interval. */
 export const SCREEN_CONTROL_UPGRADE_WAIT_MS = 2000;
+const SCREEN_CONTROL_CONFIRM_GRACE_MS = 500;
 /** One controller object per explicit viewing session; never reconnects/replays. */
 export class RemoteScreenViewer {
   state: ViewerState = { state: "connecting", controlling: false, pending: false, fresh: false };
@@ -264,7 +265,12 @@ export class RemoteScreenViewer {
       }
       if (!stamp || stamp.streamGeneration !== this.minimumGeneration) return;
       this.rtcActive = true; this.rtcStartedAt = performance.now(); this.rtcAttemptOpen = false;
-      // Keep the original deadline until the Host confirms a fresh UDP picture.
+      // A picture painted just before the negotiation deadline still needs a
+      // round trip to confirm. Only the first paint can extend this timer.
+      if (this.controlWait) {
+        const remaining = this.rtcAttemptAt + SCREEN_CONTROL_UPGRADE_WAIT_MS - this.rtcStartedAt;
+        this.armControlWait(Math.max(remaining, SCREEN_CONTROL_CONFIRM_GRACE_MS));
+      }
       this.clearKeyframeTimer(); this.recoveringKeyframe = false; this.decodeErrors = 0;
       this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch;
       this.metricsTracker.resetStream(this.minimumGeneration);
@@ -492,12 +498,7 @@ export class RemoteScreenViewer {
     // TCP otherwise, and never again after a lease existed.
     const wait = this.rtc && !this.rtcActive && this.rtcAttemptOpen ? this.rtcAttemptAt + SCREEN_CONTROL_UPGRADE_WAIT_MS - performance.now() : 0;
     if (wait > 0) {
-      this.controlWait = { timer: setTimeout(() => {
-        // The first painted UDP frame replaced TCP, but may still be awaiting
-        // confirmation. Retire the unconfirmed route before ending the request.
-        if (this.rtcActive && !this.pictureFresh(performance.now())) this.rtc?.stop("media");
-        this.settleControlWait();
-      }, wait) };
+      this.armControlWait(wait);
       this.update({ controlling: false, pending: true, reason: undefined });
       return;
     }
@@ -514,6 +515,15 @@ export class RemoteScreenViewer {
     this.controlRequested = true; this.controlGeneration = this.minimumGeneration + 1; this.lease = undefined; this.heldKeys.clear(); this.heldButtons.clear(); this.lastRenewAt = -Infinity;
     this.update({ controlling: false, pending: true, reason: undefined }); this.send({ type: "control", frameSequence: this.picture!.sequence });
   }
+  private armControlWait(waitMs: number) {
+    this.clearControlWait();
+    this.controlWait = { timer: setTimeout(() => {
+      // TCP was retired on first UDP paint. If confirmation never arrived,
+      // recover the TCP picture and discard this click with the retired route.
+      if (this.rtcActive && !this.pictureFresh(performance.now())) this.rtc?.stop("media");
+      this.settleControlWait();
+    }, waitMs) };
+  }
   /** Decides a held Start request now: sent against the current picture when
    * the viewer could still press Start on it (control allowed, visible, a
    * fresh picture, input focus), otherwise dropped. It is never kept for a
@@ -525,7 +535,9 @@ export class RemoteScreenViewer {
   }
   private clearControlWait() { clearTimeout(this.controlWait?.timer); this.controlWait = undefined; }
   private cancelControlWait() { if (!this.controlWait) return; this.clearControlWait(); this.update({ pending: false }); }
-  release() { this.clearControlWait(); this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear(); this.pausedReason = undefined; this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.leaseInputTransport = "tcp"; if (this.rtcActive) this.metricsTracker.setInputTransport(this.rtc?.inputOpen ? "udp_datachannel" : "tcp"); this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), controlling: false, pending: false, reason: undefined }); }
+  release() {
+    if (this.disposed || this.state.state === "closed") return;
+    this.clearControlWait(); this.clearMove(); this.clearWheel(); this.heldKeys.clear(); this.heldButtons.clear(); this.pausedReason = undefined; this.controlRequested = false; this.send({ type: "release" }); this.lease = undefined; this.leaseInputTransport = "tcp"; if (this.rtcActive) this.metricsTracker.setInputTransport(this.rtc?.inputOpen ? "udp_datachannel" : "tcp"); this.usedChallenge = ""; this.lastRenewAt = -Infinity; this.update({ ...(this.state.state === "controlling" ? { state: "viewing" } : {}), controlling: false, pending: false, reason: undefined }); }
   visibility(visible: boolean) { this.requestedVisible = visible; this.applyVisibility(); }
   private applyVisibility() {
     const visible = this.requestedVisible && this.nativeVisible;

@@ -423,6 +423,21 @@ it("an unrelated state report while waiting does not end the wait", async () => 
   r.viewer.dispose();
 });
 
+it("a first UDP picture near the deadline has a bounded confirmation interval", async () => {
+  for (const [delay, accepted] of [[100, true], [550, false]] as const) {
+    const r = await rig();
+    r.viewer.control();
+    await r.live(1700);
+    await r.answer();
+    const sequence = r.udp(); // First paint at 1950 ms.
+    await vi.advanceTimersByTimeAsync(delay);
+    r.udpReady(sequence);
+    expect(r.posts("control")).toHaveLength(accepted ? 1 : 0);
+    expect(r.viewer.state.rtcVideoActive).toBe(accepted);
+    r.viewer.dispose();
+  }
+});
+
 it("late UDP confirmations cannot revive a Start click after the negotiation deadline", async () => {
   const r = await rig();
   r.viewer.control();
