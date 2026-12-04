@@ -12,6 +12,7 @@ import {
   type TeamworkRun,
   type TeamworkWorkflowConfig,
 } from "../../../src/client-protocol/teamwork.js";
+import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/client-protocol/teamwork-progress.js";
 import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
 import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../../../src/client-protocol/teamwork-reply.js";
 import type { AdhdHost } from "../AdhdBoard.js";
@@ -69,7 +70,6 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
   return out;
 }
 
-const NODE_REPLY_TIMEOUT_MS = 15 * 60_000;
 const UPSTREAM_QA_TIMEOUT_MS = 90_000;
 const POLL_INTERVAL_MS = 1200;
 
@@ -419,13 +419,14 @@ export class TeamworkOrchestrator {
     input.signal.throwIfAborted();
 
     const answeredQuestionMessageIds = new Set<string>();
-    const deadline = Date.now() + NODE_REPLY_TIMEOUT_MS;
+    const inactivity = new TeamworkReplyInactivity();
     let lastApprovalMessageId: string | undefined;
     let resolvingQuestion = false;
     const manualQuestions = new Set<string>();
 
     return await new Promise<{ output: string; messageId?: string; artifacts: TeamworkArtifactRef[] }>((resolve, reject) => {
       let settled = false;
+      let readingMessages = false;
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
@@ -444,14 +445,23 @@ export class TeamworkOrchestrator {
           finish(() => reject(new Error("node_host_disconnected")));
           return;
         }
-        if (Date.now() > deadline) {
-          finish(() => reject(new Error("node_reply_timeout")));
+        if (readingMessages) {
+          if (!inactivity.remainingMs) finish(() => reject(new Error("node_reply_timeout")));
           return;
         }
 
+        readingMessages = true;
         const messages = await conn.cache.messages(conversationId).catch(() => [] as Message[]);
+        readingMessages = false;
         if (settled) return;
         const newBotMessages = repliesToInput(messages, clientMsgId, input.node.botId);
+        for (const reply of newBotMessages) {
+          inactivity.observe(reply.id, reply.version, () => teamworkReplyContent(reply.blocks));
+        }
+        if (!inactivity.remainingMs) {
+          finish(() => reject(new Error("node_reply_timeout")));
+          return;
+        }
 
         const pendingQ = findPendingQuestionCard(newBotMessages);
         const pausedQuestionApproval: TeamworkPendingApproval | undefined =

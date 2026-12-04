@@ -731,6 +731,129 @@ it("runs a signed Teamwork handoff through approval and downloads the remote rep
   }
 });
 
+it.each(["completed", "failed"] as const)("tracks a signed Teamwork reply outside the preview and finishes as %s", async terminal => {
+  const remote = await target();
+  const local = await a.store.createConversation("owner", ["source"], "Entry", "entry");
+  const common = { kind: "conversation", hostName: "Host", botName: "Bot", x: 0, y: 0 };
+  const workflow = await a.teamworks.create("owner", {
+    config: {
+      name: "Signed inactivity",
+      nodes: [
+        { ...common, id: "entry", hostId: "local", hostPublicKey: a.auth.publicKey, botId: "source", conversationId: local.id },
+        { ...common, id: "remote", hostId: "remote", hostPublicKey: b.auth.publicKey, botId: "target", conversationId: remote.conversationId },
+      ],
+      edges: [{ id: "out", fromNodeId: "entry", toNodeId: "remote", relation: "handoff" }],
+    },
+  });
+  let work: Promise<void> | undefined;
+  const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+    localPublicKey: a.auth.publicKey, pollMs: 30, botMessages: source,
+    onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+    trackRun: task => { work = task; },
+  });
+  const findInput = (hub: HubServer, conversation: string) => hub.store.db.get<{ id: string }>(
+    "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=?",
+    [conversation],
+  );
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const realLocal = source.local.bind(source);
+  let afterPoll: (() => void) | undefined;
+  const signed = vi.spyOn(source, "local").mockImplementation(async (...args) => {
+    const result = await realLocal(...args);
+    if ((args[0] as BotLocalRequest).operation === "wait" && afterPoll) {
+      const action = afterPoll;
+      afterPoll = undefined;
+      action();
+    }
+    return result;
+  });
+  const polls = () => signed.mock.calls.filter(([request]) => (request as BotLocalRequest).operation === "wait").length;
+  const observe = async () => {
+    const before = polls();
+    await expect.poll(polls, { interval: 10 }).toBeGreaterThan(before + 1);
+  };
+
+  const advanceAfterPoll = async (elapsed: number) => {
+    const advanced = Promise.withResolvers<void>();
+    afterPoll = () => {
+      now += elapsed;
+      advanced.resolve();
+    };
+    await advanced.promise;
+  };
+
+  let write: Promise<void> | undefined;
+  try {
+    const run = await runner.start("owner", workflow.id, {});
+    const current = async () => (await a.teamworks.detail("owner", workflow.id)).runs.find(item => item.id === run.id);
+    await expect.poll(() => findInput(a, local.id), { interval: 10 }).toBeDefined();
+    const localInput = (await findInput(a, local.id))!;
+    await a.store.publishBotMessage("source", {
+      conversationId: local.id, replyTo: localInput.id, blocks: [{ type: "text", text: "Entry answer" }],
+    });
+    await a.store.acknowledgeDelivery("source", localInput.id);
+
+    await expect.poll(() => findInput(b, remote.conversationId), { interval: 10 }).toBeDefined();
+    const remoteInput = (await findInput(b, remote.conversationId))!;
+    await observe();
+    for (let index = 0; index < 201; index++) {
+      await b.store.publishBotMessage("target", {
+        conversationId: remote.conversationId, replyTo: remoteInput.id, blocks: [{ type: "text", text: "Earlier answer segment" }],
+      });
+    }
+
+    const publish = (text: string, status: "streaming" | "complete" = "streaming") => b.store.publishBotMessage("target", {
+      id: "stream", conversationId: remote.conversationId, replyTo: remoteInput.id,
+      blocks: [{ type: "text", text }], status,
+    });
+    for (let step = 1; step <= 4; step++) {
+      await advanceAfterPoll(4 * 60_000);
+      await publish(`Progress ${step}`);
+      await observe();
+    }
+    expect((await current())?.nodeStates.remote?.status).toBe("running");
+
+    const request = { messageId: remoteInput.id, teamworkReply: true };
+    const legacy = await call(input("wait", request, remote.conversationId));
+    expect(legacy).not.toHaveProperty("teamworkProgress");
+    expect(legacy.text).not.toContain("Progress 4");
+    const progress = await call(input("wait", { ...request, teamworkProgress: true }, remote.conversationId));
+    expect(progress.teamworkProgress).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "stream", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }),
+    ]));
+
+    await advanceAfterPoll(14 * 60_000);
+    await publish("Progress 4");
+    await observe();
+    if (terminal === "failed") {
+      await advanceAfterPoll(60_000 - 1);
+      await observe();
+      expect((await current())?.status).toBe("running");
+      await advanceAfterPoll(1);
+    } else {
+      // Return one last pending read, then publish before its sleep ends.
+      // The simulated deadline advances after the reply has committed.
+      afterPoll = () => {
+        now += 60_000 - 75;
+        write = new Promise<void>(resolve => setTimeout(resolve, 5)).then(async () => {
+          await publish("Final answer", "complete");
+          await b.store.acknowledgeDelivery("target", remoteInput.id);
+          now += 75;
+        });
+      };
+    }
+    await expect.poll(async () => (await current())?.status, { interval: 10 }).toBe(terminal);
+    if (terminal === "failed") expect((await current())?.nodeStates.remote?.error).toBe("cross_host_reply_timeout");
+    expect(signed.mock.calls.filter(([request]) => (request as BotLocalRequest).operation === "send")).toHaveLength(1);
+  } finally {
+    runner.close();
+    await write;
+    await work;
+    clock.mockRestore();
+  }
+});
+
 it("does not borrow a granted source Bot when a Teamwork entry is remote", async () => {
   const remoteChat = await target();
   const workflow = await a.teamworks.create("owner", {
