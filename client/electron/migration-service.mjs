@@ -136,7 +136,7 @@ export class DesktopMigration {
       if (args.committedExportId) return this.#committedImport(args.committedExportId, active);
       this.#previous = [];
       this.#replaces = [];
-      const status = await this.store.inspect();
+      const status = await this.store.inspect({ newestOnly: true });
       if (status.manifest) {
         if (this.fingerprint && this.reader) {
           let binding;
