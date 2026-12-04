@@ -17,6 +17,7 @@ import { ProcessCodexAdapter } from "../src/codex/process-adapter.js";
 import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
 import { ProcessClaudeAdapter } from "../src/codex/claude-adapter.js";
 import { OmpRpcAdapter } from "../src/codex/omp-rpc-adapter.js";
+import { OmpSessionStore } from "../src/codex/omp-session-store.js";
 import {
   parseClaudeModels,
   parseCodexModels,
@@ -24,6 +25,7 @@ import {
 } from "../src/runtime/cli-model-discovery.js";
 import { resetOmpModelDiscoveryForTest } from "../src/runtime/omp-model-discovery.js";
 import { speedSettings } from "../src/runtime/speed-settings.js";
+import { withFileMutex } from "../src/state/file-mutex.js";
 import { HubServer } from "../src/hub/server.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import { attachGateway } from "../src/gateway/service.js";
@@ -507,11 +509,31 @@ describe("Claude Code adapters native fastMode delivery", () => {
 });
 
 describe("OMP adapter native speed tiers, conversation isolation, and session resume", () => {
+  it("does not persist a cancelled cold-session tier queued behind another state write", async () => {
+    const stateDir = await makeTempDir("omp-speed-expired-");
+    const store = new OmpSessionStore({ stateDir, childEnv: {} });
+    await store.setServiceTier(["session_a", "conversation_a"], "priority");
+    const gate = Promise.withResolvers<void>();
+    (store as unknown as { writeChain: Promise<void> }).writeChain = gate.promise;
+    const cancel = new AbortController();
+    const pending = store.setServiceTier(["session_a", "conversation_a"], "flex", { signal: cancel.signal });
+    const fail = expect(pending).rejects.toThrow("gateway_call_timeout");
+    cancel.abort(new Error("gateway_call_timeout"));
+    gate.resolve();
+    await fail;
+    const reopened = new OmpSessionStore({ stateDir, childEnv: {} });
+    for (const key of ["session_a", "conversation_a"]) {
+      expect(await store.getRecord(key)).toMatchObject({ serviceTier: "priority" });
+      expect(await reopened.getRecord(key)).toMatchObject({ serviceTier: "priority" });
+    }
+  });
+
   it("applies pre-session --service-tier, live RPC priority/ultrafast/flex/off, model rejection, resume, and conversation isolation", async () => {
     const dir = await makeTempDir("omp-speed-rpc-");
     const configPath = path.join(dir, "config.json");
     await writeFile(configPath, JSON.stringify({ engine: "omp", approvalMode: "bypass" }), "utf8");
 
+    let holdState: ((respond: () => void) => void) | undefined;
     const spawns: Array<{ args: string[]; rpcLog: string[] }> = [];
 
     const makeSpawn = () => ((_cmd: string, args: string[]) => {
@@ -560,7 +582,7 @@ describe("OMP adapter native speed tiers, conversation isolation, and session re
           if (cmd.type === "negotiate_protocol") {
             reply(true, { protocolVersion: 2 });
           } else if (cmd.type === "get_state") {
-            reply(true, {
+            const respond = () => reply(true, {
               sessionId: "omp_s1",
               sessionFile,
               model: currentModel,
@@ -581,6 +603,10 @@ describe("OMP adapter native speed tiers, conversation isolation, and session re
               slowModeEnabled,
               slowModeScope: "session",
             });
+            const hold = holdState;
+            holdState = undefined;
+            if (hold) hold(respond);
+            else respond();
           } else if (cmd.type === "get_entries") {
             reply(true, { entries: [], leafId: null });
           } else if (cmd.type === "open_session" || cmd.type === "switch_session") {
@@ -693,6 +719,27 @@ describe("OMP adapter native speed tiers, conversation isolation, and session re
         live: true, effective: "default", effectiveStatus: "off",
       });
 
+      // A stale model or cancelled live preflight must never send a speed mutation.
+      const logBefore = spawns[0]!.rpcLog.length;
+      expect(await adapter.setSpeedState("sessA", {
+        conversationKey: "lark:gw_convA", tier: "flex", expectedModel: "openai-codex/gpt-6.2-astra",
+      })).toMatchObject({ ok: false, error: "speed_conflict" });
+      const captured = Promise.withResolvers<() => void>();
+      holdState = captured.resolve;
+      const stop = new AbortController();
+      const commit = vi.fn();
+      const late = adapter.setSpeedState("sessA", {
+        conversationKey: "lark:gw_convA", tier: "flex", cancel: { signal: stop.signal, onCommitStart: commit },
+      });
+      const expired = expect(late).rejects.toThrow("gateway_call_timeout");
+      const replyToState = await captured.promise;
+      stop.abort(new Error("gateway_call_timeout"));
+      replyToState();
+      await expired;
+      expect(commit).not.toHaveBeenCalled();
+      expect(spawns[0]!.rpcLog.slice(logBefore)).toEqual(["get_state", "get_state"]);
+      expect(JSON.parse(await readFile(configPath, "utf8")).ompServiceTier).toBeUndefined();
+
       // 2. Live change on convA: priority -> ultrafast -> flex -> off!
       const toUltra = await adapter.setSpeedState("sessA", { conversationKey: "lark:gw_convA", tier: "ultrafast" });
       expect(toUltra).toMatchObject({ ok: true, state: { configured: "ultrafast", effective: "ultrafast", effectiveStatus: "active" } });
@@ -748,6 +795,42 @@ describe("OMP adapter native speed tiers, conversation isolation, and session re
 });
 
 describe("speedSettings runtime with mocked Codex/Claude/OMP CLI catalogs", () => {
+  it("rejects a model edit made during observation and drops cancelled observations", async () => {
+    const dir = await makeTempDir("speed-observation-conflict-");
+    const file = path.join(dir, "config.json");
+    const env = { TAROBOT_MODEL_DISCOVERY: "0", CODEX_HOME: dir };
+    const initial = { engine: "codex", model: "gpt-6.2-sol" };
+    await writeFile(file, JSON.stringify(initial));
+    const read = await speedSettings(dir, "codex", 0, { env });
+    if (!read.ok) throw new Error("unexpected fixture read failure");
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<null>();
+    const patch = { revision: read.settings.revision, tier: "priority" };
+    const write = speedSettings(dir, "codex", 0, {
+      env, patch, sessionBridge: { getSpeedState: () => { started.resolve(); return hold.promise; } },
+    });
+    await started.promise;
+    await withFileMutex(file, () => writeFile(file, JSON.stringify({ ...initial, model: "gpt-6.2-astra" })));
+    hold.resolve(null);
+    await expect(write).resolves.toMatchObject({ ok: false, error: "speed_conflict" });
+
+    const waiting = Promise.withResolvers<void>();
+    const delayed = Promise.withResolvers<null>();
+    const cancel = new AbortController();
+    const commit = vi.fn();
+    const second = speedSettings(dir, "codex", 0, {
+      env, patch, cancel: { signal: cancel.signal, onCommitStart: commit },
+      sessionBridge: { getSpeedState: () => { waiting.resolve(); return delayed.promise; } },
+    });
+    const expired = expect(second).rejects.toThrow("gateway_call_timeout");
+    await waiting.promise;
+    cancel.abort(new Error("gateway_call_timeout"));
+    await expired;
+    delayed.resolve(null);
+    expect(commit).not.toHaveBeenCalled();
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ ...initial, model: "gpt-6.2-astra" });
+  });
+
   it("handles Codex 0.172.0 per-model tiers, model-switch fallback, and older Codex CLI", async () => {
     const dir = await makeTempDir("speed-codex-catalog-");
     const fakeCodex = await writeExecutableScript(dir, "fake-codex.mjs", `#!/usr/bin/env node
@@ -796,8 +879,24 @@ rl.on("line", (line) => {
       ["ultrafast", "Ultrafast", true],
     ]);
 
-    // Enable Ultrafast on gpt-6.2-sol
-    const ultraOn = await speedSettings(dir, "codex", 0, { env, patch: { revision: solRead.settings.revision, tier: "ultrafast" } });
+    // An observation from an attached conversation must not own the Bot config mutex.
+    const observe = Promise.withResolvers<null>();
+    const entered = Promise.withResolvers<void>();
+    const inFlight = speedSettings(dir, "codex", 0, {
+      env, patch: { revision: solRead.settings.revision, tier: "ultrafast" },
+      sessionBridge: { getSpeedState: () => { entered.resolve(); return observe.promise; } },
+    });
+    await entered.promise;
+    const competingWriter = vi.fn();
+    const competing = withFileMutex(path.join(dir, "config.json"), async () => { competingWriter(); });
+    try {
+      await vi.waitFor(() => expect(competingWriter).toHaveBeenCalledOnce(), { timeout: 500 });
+    } finally {
+      observe.resolve(null);
+      await competing;
+      await inFlight;
+    }
+    const ultraOn = await inFlight;
     expect(ultraOn.ok).toBe(true);
     if (!ultraOn.ok) throw new Error("unexpected");
     expect(ultraOn.settings).toMatchObject({ configured: "ultrafast", effective: "ultrafast", effectiveStatus: "active" });
@@ -1279,6 +1378,37 @@ describe("speedSettings runtime, Hub routes, and older worker degradation", () =
         effort: "high",
         codexServiceTier: "priority",
       });
+
+      // Exercise the real gateway deadline with no live bridge RPC at all.
+      const file = path.join(botDir, "config.json");
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const held = withFileMutex(file, async () => { locked.resolve(); await release.promise; });
+      await locked.promise;
+      const rpc = hub as unknown as {
+        callBot(id: string, method: string, params: unknown, timeout?: number): Promise<unknown>;
+      };
+      const originalCall = rpc.callBot.bind(rpc);
+      const callBot = vi.spyOn(rpc, "callBot").mockImplementation((id, method, params, timeout) =>
+        originalCall(id, method, params, method === "speed.set" ? 600 : timeout));
+
+      try {
+        const timedOut = await fetch(`${hub.url}/api/bots/alpha/speed`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${owner.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ revision: after.revision, tier: "default", conversationId: conv.id }),
+        });
+        expect(timedOut.status).toBe(504);
+      } finally {
+        release.resolve();
+        await held;
+        callBot.mockRestore();
+      }
+      // Drain the same mutex so a timed-out write cannot race past the readback.
+      await withFileMutex(file, async () => undefined);
+      const reread = await fetch(`${hub.url}/api/bots/alpha/speed`, { headers: { Authorization: `Bearer ${owner.token}` } });
+      expect(await reread.json()).toMatchObject({ configured: "priority", revision: after.revision });
+      expect(JSON.parse(await readFile(file, "utf8")).codexServiceTier).toBe("priority");
 
       // Unknown conversationId rejected cleanly
       const badConv = await fetch(`${hub.url}/api/bots/alpha/speed?conversationId=nonexistent`, {

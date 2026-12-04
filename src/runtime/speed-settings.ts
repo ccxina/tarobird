@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   normalizeCodexServiceTier,
@@ -23,9 +23,13 @@ import type { InstanceEngine } from "../state/instance-config.js";
 import { discoverCliModels, type DiscoveredModel, type DiscoveredModels, type DiscoveredServiceTier } from "./cli-model-discovery.js";
 import { discoverOmpModels, type OmpModelCatalog } from "./omp-model-discovery.js";
 
+import { assertSettingsWriteActive, writeSettingsJsonAtomically, type SettingsWriteCancellation } from "./settings-write.js";
+
+const SPEED_OBSERVATION_MS = 4_000;
+
 export interface SpeedSessionBridge {
   getSpeedState?(): Promise<EngineObservedSpeedState | null>;
-  setSpeedState?(tier: SpeedTierId): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }>;
+  setSpeedState?(tier: SpeedTierId, cancel?: SettingsWriteCancellation, expectedModel?: string): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }>;
 }
 
 async function readConfig(file: string): Promise<ConfigFile> {
@@ -33,15 +37,33 @@ async function readConfig(file: string): Promise<ConfigFile> {
   catch { throw new Error("speed_config_unreadable"); }
 }
 
-async function writeConfigAtomic(file: string, config: ConfigFile): Promise<void> {
-  const temporary = `${file}.${randomUUID()}.tmp`;
+async function observeSpeed(
+  bridge: SpeedSessionBridge | undefined,
+  isWrite: boolean,
+  cancel?: SettingsWriteCancellation,
+): Promise<EngineObservedSpeedState | null> {
+  if (!bridge?.getSpeedState) return null;
+  assertSettingsWriteActive(cancel);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    const handle = await open(temporary, "r+");
-    try { await handle.sync(); } finally { await handle.close(); }
-    await rename(temporary, file);
+    const expired = new Promise<never>((_resolve, reject) => {
+      onAbort = () => { reject(cancel?.signal?.reason ?? new Error("gateway_call_timeout")); };
+      cancel?.signal?.addEventListener("abort", onAbort, { once: true });
+      const remaining = cancel?.deadlineAt === undefined ? Infinity : cancel.deadlineAt - Date.now();
+      timer = setTimeout(() => reject(new Error("speed_session_unavailable")), Math.min(SPEED_OBSERVATION_MS, remaining));
+      timer.unref();
+    });
+    const observed = await Promise.race([bridge.getSpeedState(), expired]);
+    assertSettingsWriteActive(cancel);
+    return observed;
+  } catch {
+    assertSettingsWriteActive(cancel);
+    if (isWrite) throw new Error("speed_session_unavailable");
+    return null;
   } finally {
-    await unlink(temporary).catch(() => undefined);
+    if (timer) clearTimeout(timer);
+    if (onAbort) cancel?.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -587,12 +609,15 @@ export async function speedSettings(
     sessionBridge?: SpeedSessionBridge;
     conversationScoped?: boolean;
     env?: NodeJS.ProcessEnv;
+    cancel?: SettingsWriteCancellation;
   } = {},
 ): Promise<SpeedResult> {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   const env = options.env ?? process.env;
   const isWrite = options.patch !== undefined;
+  const { cancel } = options;
   try {
+    assertSettingsWriteActive(cancel);
     const file = path.join(stateDir, "config.json");
     const initial = await readConfig(file);
     if ((initial.engine ?? "codex") !== engine) throw new Error("speed_engine_changed");
@@ -619,7 +644,8 @@ export async function speedSettings(
       };
     }
 
-    const configuredWorkspace = initial.workspacePath ?? initial.resume?.workspacePath ?? path.join(stateDir, "workspace");
+    const configWorkspace = (config: ConfigFile) => config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace");
+    const configuredWorkspace = configWorkspace(initial);
     const workspace = existsSync(configuredWorkspace) ? configuredWorkspace : undefined;
 
     // Pre-fetch external CLI capability discovery outside the config file mutex.
@@ -631,42 +657,49 @@ export async function speedSettings(
       engine === "omp" ? discoverOmpModels(env, workspace, isWrite) : Promise.resolve(undefined),
     ]);
 
-    const readCurrent = async (config: ConfigFile): Promise<SpeedSettings> => {
+    assertSettingsWriteActive(cancel);
+    const observed = await observeSpeed(options.sessionBridge, isWrite, cancel);
+    const observedAt = Date.now();
+    const snapshot = (config: ConfigFile, live = observed): SpeedSettings => {
       if ((config.engine ?? "codex") !== engine) throw new Error("speed_engine_changed");
-      const observed = options.sessionBridge?.getSpeedState
-        ? await options.sessionBridge.getSpeedState().catch(() => null)
-        : null;
-      if (engine === "codex") {
-        return buildCodexSnapshot({
+      const settings = engine === "codex"
+        ? buildCodexSnapshot({
           config,
           discovered: cliDiscovered,
           codexDefaultModel: codexDefaults?.model,
           codexDefaultTier: codexDefaults?.serviceTier,
-          observed,
+          observed: live,
           activeTurns: activeCount(),
-        });
-      }
-      if (engine === "claude") {
-        return buildClaudeSnapshot({
+        })
+        : engine === "claude"
+        ? buildClaudeSnapshot({
           config,
           discovered: cliDiscovered,
-          observed,
+          observed: live,
+          activeTurns: activeCount(),
+        })
+        : buildOmpSnapshot({
+          config,
+          catalog: ompCatalog ?? { status: "unavailable", models: [] },
+          observed: live,
+          scope: options.conversationScoped ? "conversation" : "bot",
           activeTurns: activeCount(),
         });
-      }
-      return buildOmpSnapshot({
-        config,
-        catalog: ompCatalog ?? { status: "unavailable", models: [] },
-        observed,
-        scope: options.conversationScoped ? "conversation" : "bot",
-        activeTurns: activeCount(),
-      });
+      return {
+        ...settings,
+        revision: makeRevision([settings.revision, settings.supported, settings.tiers.map(tier => [tier.id, tier.eligible])]),
+      };
+    };
+    const verifyConfig = (config: ConfigFile) => {
+      assertSettingsWriteActive(cancel);
+      if ((config.engine ?? "codex") !== engine) throw new Error("speed_engine_changed");
+      if (config.model !== initial.model || configWorkspace(config) !== configuredWorkspace) throw new Error("speed_conflict");
+    };
+    const assertFreshObservation = () => {
+      if (options.sessionBridge?.getSpeedState && Date.now() - observedAt >= SPEED_OBSERVATION_MS) throw new Error("speed_conflict");
     };
 
-    if (!isWrite) {
-      const config = await readConfig(file);
-      return { ok: true, settings: await readCurrent(config) };
-    }
+    if (!isWrite) return { ok: true, settings: snapshot(await readConfig(file)) };
 
     const update = speedPatchSchema.parse(options.patch);
 
@@ -674,7 +707,9 @@ export async function speedSettings(
     // without touching Bot-wide config.json.
     if (engine === "omp" && options.conversationScoped) {
       const config = await readConfig(file);
-      const before = await readCurrent(config);
+      verifyConfig(config);
+      assertFreshObservation();
+      const before = snapshot(config);
       if (update.revision !== before.revision) return { ok: false, error: "speed_conflict" };
       const targetTier = update.tier === "fast" ? "priority" : update.tier;
       if (targetTier !== "" && targetTier !== "default") {
@@ -691,23 +726,19 @@ export async function speedSettings(
       if (!options.sessionBridge?.setSpeedState) {
         return { ok: false, error: "speed_session_unavailable" };
       }
-      const applied = await options.sessionBridge.setSpeedState(targetTier);
+      assertSettingsWriteActive(cancel);
+      const applied = await options.sessionBridge.setSpeedState(targetTier, cancel, before.model);
       if (!applied.ok) return applied;
-      const after = buildOmpSnapshot({
-        config: await readConfig(file),
-        catalog: ompCatalog ?? { status: "unavailable", models: [] },
-        observed: applied.state,
-        scope: "conversation",
-        activeTurns: activeCount(),
-      });
-      return { ok: true, settings: after };
+      return { ok: true, settings: snapshot(config, applied.state) };
     }
 
     // Bot-scoped persistence for Codex, Claude, and OMP Bot-default.
     let failure: { ok: false; error: SpeedError; detail?: string } | undefined;
     const updated = await withFileMutex(file, async () => {
       const config = await readConfig(file);
-      const before = await readCurrent(config);
+      verifyConfig(config);
+      assertFreshObservation();
+      const before = snapshot(config);
       if (update.revision !== before.revision) {
         failure = { ok: false, error: "speed_conflict" };
         return undefined;
@@ -792,9 +823,9 @@ export async function speedSettings(
       }
 
       config._clientSpeedRevision = randomUUID();
-      await writeConfigAtomic(file, config);
-      return await readCurrent(await readConfig(file));
-    });
+      await writeSettingsJsonAtomically(file, config, cancel, assertFreshObservation);
+      return snapshot(config);
+    }, cancel?.signal ? { signal: cancel.signal } : undefined);
 
     if (failure) return failure;
     if (!updated) return { ok: false, error: "speed_apply_failed" };

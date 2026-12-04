@@ -389,14 +389,14 @@ export class OmpRpcClient {
     }
   }
 
-  getState(): Promise<OmpSessionState> {
-    return this.command<OmpSessionState>({ type: "get_state" }).then(r => r.data);
+  getState(timeoutMs?: number): Promise<OmpSessionState> {
+    return this.command<OmpSessionState>({ type: "get_state" }, timeoutMs).then(r => r.data);
   }
   getAvailableModels(): Promise<{ models: OmpModel[] }> {
     return this.command<{ models: OmpModel[] }>({ type: "get_available_models" }).then(r => r.data ?? { models: [] });
   }
-  getAvailableCommands(): Promise<{ commands: OmpSlashCommand[] }> {
-    return this.command<{ commands: OmpSlashCommand[] }>({ type: "get_available_commands" }).then(r => r.data ?? { commands: [] });
+  getAvailableCommands(timeoutMs?: number): Promise<{ commands: OmpSlashCommand[] }> {
+    return this.command<{ commands: OmpSlashCommand[] }>({ type: "get_available_commands" }, timeoutMs).then(r => r.data ?? { commands: [] });
   }
   openSession(sessionDir: string, provider?: string, modelId?: string): Promise<{ cancelled: boolean; resumed: boolean; sessionId?: string; sessionFile?: string }> {
     return this.command<{ cancelled: boolean; resumed: boolean; sessionId?: string; sessionFile?: string }>({
@@ -411,11 +411,11 @@ export class OmpRpcClient {
   setThinkingLevel(level: string): Promise<void> {
     return this.command({ type: "set_thinking_level", level }).then(() => undefined);
   }
-  setFastMode(enabled: boolean): Promise<{ enabled?: boolean; active?: boolean }> {
-    return this.command<{ enabled?: boolean; active?: boolean }>({ type: "set_fast_mode", enabled }).then(r => r.data ?? {});
+  setFastMode(enabled: boolean, timeoutMs?: number): Promise<{ enabled?: boolean; active?: boolean }> {
+    return this.command<{ enabled?: boolean; active?: boolean }>({ type: "set_fast_mode", enabled }, timeoutMs).then(r => r.data ?? {});
   }
-  setSlowMode(enabled: boolean): Promise<{ enabled?: boolean }> {
-    return this.command<{ enabled?: boolean }>({ type: "set_slow_mode", enabled }).then(r => r.data ?? {});
+  setSlowMode(enabled: boolean, timeoutMs?: number): Promise<{ enabled?: boolean }> {
+    return this.command<{ enabled?: boolean }>({ type: "set_slow_mode", enabled }, timeoutMs).then(r => r.data ?? {});
   }
   prompt(message: string, images?: PiImageContent[], streamingBehavior?: "steer" | "followUp", explicitId?: string): Promise<{ id: string; data?: { agentInvoked?: boolean } }> {
     return this.command<{ agentInvoked?: boolean }>(
