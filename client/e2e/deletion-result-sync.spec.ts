@@ -57,7 +57,8 @@ for (const view of ["search", "files"] as const) for (const mode of ["duplicate"
         await input.fill("SHARED_DELETION_WITNESS"); await input.press("Enter");
       } else {
         await peer.getByRole("button", { name: "更多聊天操作", exact: true }).click();
-        await peer.getByRole("button", { name: "文件", exact: true }).click();
+        const actions = peer.getByRole("group", { name: "聊天操作", exact: true });
+        await actions.getByRole("button", { name: "文件", exact: true }).click();
       }
       await expect(rows).toHaveCount(1);
       const previousSyncs = syncs;
