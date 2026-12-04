@@ -552,6 +552,7 @@ async function createAdapter(
       stateDir: config.stateDir,
       childEnv,
       configPath,
+      carriesHostDirectives: hasCorePostTurnDelivery,
     });
   }
 
