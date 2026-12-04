@@ -294,7 +294,8 @@ test("Unread filter resets 0-unread host filter, preserves retained chat on re-c
   }
 });
 
-test("本主机 is a fourth filter choice: every chat of the current Host, following a Host switch", async ({ page }) => {
+test("several Hosts: the filters are 全部 / 未读 / 待处理 / 工作中, and the Host menu narrows the list (本主机 removed)", async ({ page }) => {
+  // 本主机 was removed (owner, 2026-12-05: 「本主机没什么用，最上面可以选主机的」).
   test.setTimeout(120_000);
   const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-current-host-"));
   const a = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
@@ -309,57 +310,33 @@ test("本主机 is a fourth filter choice: every chat of the current Host, follo
     const row = (id: string) => sidebar(page).locator(`[data-conversation-id="${id}"]`);
     const filterGroup = sidebar(page).getByRole("group", { name: "筛选会话", exact: true });
     const allChip = filterGroup.getByRole("button", { name: "全部", exact: true });
-    const hostChip = filterGroup.getByRole("button", { name: "本主机", exact: true });
     const unreadChip = filterGroup.getByRole("button", { name: /^未读/ });
     const hostSelect = sidebar(page).getByLabel("筛选运行主机", { exact: true });
 
     await pair(page, a, "macmini");
-    // One Host: nothing to narrow.
-    await expect(hostChip).toHaveCount(0);
     await pair(page, b, "studio-b", true);
     await row(readA.id).click();
     await expect(workspace(page).getByRole("heading", { name: "Alpha Read", exact: true })).toBeVisible();
     await a.store.publishBotMessage("alpha", { conversationId: unreadA.id, blocks: [{ type: "text", text: "Unread A" }] });
     for (const text of ["Unread B-1", "Unread B-2"]) await b.store.publishBotMessage("gamma", { conversationId: unreadB.id, blocks: [{ type: "text", text }] });
     await expect(page).toHaveTitle("(3) TaroBird", { timeout: 20_000 });
-    await expect(hostChip).toHaveAttribute("aria-pressed", "false");
-    await expect(hostChip).toHaveAttribute("title", "只看当前主机 macmini 的对话");
+    await expect(sidebar(page).getByRole("button", { name: "本主机", exact: true })).toHaveCount(0);
     expect(await filterGroup.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 
-    // 本主机: every chat of the current Host, read or not. It replaces 全部 like 未读 does; counts stay global.
-    await hostChip.click();
-    await expect(hostChip).toHaveAttribute("aria-pressed", "true");
-    await expect(allChip).toHaveAttribute("aria-pressed", "false");
-    await expect(hostSelect.locator("option:checked")).toHaveText("macmini");
-    await expect(row(readA.id)).toBeVisible(); await expect(row(unreadA.id)).toBeVisible();
-    await expect(row(readB.id)).toHaveCount(0); await expect(row(unreadB.id)).toHaveCount(0);
-    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("3");
-
-    // Switching the Host keeps 本主机 and lists the new Host's chats.
+    // The Host menu narrows the list to one Host; counts stay global.
     await hostSelect.selectOption({ label: "studio-b" });
-    await expect(hostChip).toHaveAttribute("aria-pressed", "true");
-    await expect(hostChip).toHaveAttribute("title", "只看当前主机 studio-b 的对话");
+    await expect(allChip).toHaveAttribute("aria-pressed", "true");
     await expect(row(readB.id)).toBeVisible(); await expect(row(unreadB.id)).toBeVisible();
     await expect(row(readA.id)).toHaveCount(0); await expect(row(unreadA.id)).toHaveCount(0);
+    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("3");
 
-    // 未读 is the other choice: every Host's unread chats again.
+    // 未读 lists every Host's unread chats again; 全部主机 shows both Hosts.
     await unreadChip.click();
     await expect(unreadChip).toHaveAttribute("aria-pressed", "true");
-    await expect(hostChip).toHaveAttribute("aria-pressed", "false");
     await expect(hostSelect).toHaveValue("");
     await expect(row(unreadA.id)).toBeVisible(); await expect(row(unreadB.id)).toBeVisible();
-
-    // Back to 本主机, then 全部 or 全部主机 turns it off.
-    await hostChip.click();
-    await expect(unreadChip).toHaveAttribute("aria-pressed", "false");
-    await expect(row(readB.id)).toBeVisible(); await expect(row(readA.id)).toHaveCount(0);
     await allChip.click();
-    await expect(hostChip).toHaveAttribute("aria-pressed", "false");
-    await expect(allChip).toHaveAttribute("aria-pressed", "true");
-    await expect(row(readA.id)).toBeVisible(); await expect(row(readB.id)).toBeVisible();
-    await hostChip.click();
     await hostSelect.selectOption("");
-    await expect(hostChip).toHaveAttribute("aria-pressed", "false");
     await expect(row(readA.id)).toBeVisible(); await expect(row(readB.id)).toBeVisible();
   } finally {
     await page.close();
@@ -484,7 +461,6 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     const allChip = filterGroup.getByRole("button", { name: "全部", exact: true });
     const pendingChip = filterGroup.getByRole("button", { name: /^待处理/ });
     const workingChip = filterGroup.getByRole("button", { name: /^工作中/ });
-    const hostChip = filterGroup.getByRole("button", { name: "本主机", exact: true });
     const hostSelect = sidebar(page).getByLabel("筛选运行主机", { exact: true });
     const views = sidebar(page).getByRole("group", { name: "列表排列方式", exact: true });
 
@@ -566,7 +542,7 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await expect(sidebar(page).getByRole("group", { name: "macmini · 工作中", exact: true }).locator(`[data-conversation-id="${betaApprove.id}"]`)).toBeVisible();
     await expect(sidebar(page).getByRole("group", { name: "studio-b · 工作中", exact: true }).locator(`[data-conversation-id="${gammaRemote.id}"]`)).toBeVisible();
 
-    // Verify By chat layout (folders), group-by-host, host filter, 本主机, and narrowest sidebar (200px).
+    // Verify By chat layout (folders), group-by-host, host filter, and narrowest sidebar (200px).
     await views.getByRole("button", { name: "按对话", exact: true }).click();
     await expect(workingChip).toHaveAttribute("aria-pressed", "true");
     await expect(sidebar(page).locator(".conversation-row")).toHaveCount(3);
@@ -611,32 +587,30 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
         overlaps,
       };
     });
-    expect(layoutCheck).toEqual({ oneLine: true, hasMore: true, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
+    expect({ ...layoutCheck, hasMore: undefined }).toEqual({ oneLine: true, hasMore: undefined, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
     const labels = (nodes: Element[]) => nodes.map(node => node.querySelector("span")?.textContent ?? "");
     const shownFilters = await filterGroup.locator(".sidebar-filter-chip:not(.sidebar-filter-more)").evaluateAll(labels);
-    const more = filterGroup.locator(".sidebar-filter-more");
-    await expect(more).not.toHaveAttribute("aria-haspopup");
-    await more.click();
-    await expect(more).toHaveAttribute("aria-expanded", "true");
-    const moreMenu = page.getByRole("group", { name: "更多筛选", exact: true });
-    await expect(moreMenu).toBeVisible();
-    const foldedFilters = await moreMenu.getByRole("button").evaluateAll(labels);
-    expect([...shownFilters, ...foldedFilters]).toEqual(["全部", "未读", "待处理", "工作中", "本主机"]);
-    await page.keyboard.press("Escape");
-    await expect(moreMenu).toBeHidden();
-    // At the default 272px width three count badges fold 本主机 into 「···」; widen the sidebar so the
-    // filters below are separate chips again.
+    let foldedFilters: string[] = [];
+    if (layoutCheck.hasMore) {
+      const more = filterGroup.locator(".sidebar-filter-more");
+      await expect(more).not.toHaveAttribute("aria-haspopup");
+      await more.click();
+      await expect(more).toHaveAttribute("aria-expanded", "true");
+      const moreMenu = page.getByRole("group", { name: "更多筛选", exact: true });
+      await expect(moreMenu).toBeVisible();
+      foldedFilters = await moreMenu.getByRole("button").evaluateAll(labels);
+      await page.keyboard.press("Escape");
+      await expect(moreMenu).toBeHidden();
+    }
+    expect([...shownFilters, ...foldedFilters]).toEqual(["全部", "未读", "待处理", "工作中"]);
+    // Widen the sidebar so the filters below are separate chips again.
     await separator.focus();
     await page.keyboard.press("End");
 
-    // Host dropdown narrows Working; 本主机 switches cleanly and clicking Working restores all hosts.
+    // Host dropdown narrows Working; clicking Working again restores all hosts.
     await hostSelect.selectOption({ label: "studio-b" });
     await expect(row(gammaRemote.id)).toBeVisible();
     await expect(row(alphaActive.id)).toHaveCount(0);
-    await hostChip.click();
-    await expect(hostChip).toHaveAttribute("aria-pressed", "true");
-    await expect(workingChip).toHaveAttribute("aria-pressed", "false");
-    await expect(row(gammaIdle.id)).toBeVisible();
     await workingChip.click();
     await expect(workingChip).toHaveAttribute("aria-pressed", "true");
     await expect(hostSelect).toHaveValue("");

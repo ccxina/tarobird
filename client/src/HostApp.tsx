@@ -21,7 +21,7 @@ const TeamworkWorkspace = lazy(() => import("./teamwork/TeamworkWorkspace.js").t
 import type { AdhdSidebarOptions } from "./AdhdBoard.js";
 import { adhdBoardSupported, adhdSupported, type AdhdPaneRef } from "./adhd-board-state.js";
 import { timeoutSignal } from "./abort-signals.js";
-import { CurrentHostFilterContext, DisconnectedBotsSwitch, HostGroupingSwitch, SidebarLayoutSwitch, SidebarOverviewContext, emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
+import { DisconnectedBotsSwitch, HostGroupingSwitch, SidebarLayoutSwitch, SidebarOverviewContext, emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { OverviewBoard, OverviewSidebar, OverviewSummary, type OverviewHost } from "./ConversationOverview.js";
 import { Sidebar } from "./Sidebar.js";
 import { BrandName } from "./BrandScenes.js";
@@ -279,10 +279,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   const [startupAttempts, setStartupAttempts] = useState<StartupAttempt[]>();
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences);
   const [activeId, setActiveId] = useState(""), [filter, setFilter] = useState("");
-  // 「本主机」 (owner, 2026-11-29, option A): a fourth choice beside 全部 / 未读 / 待处理 that lists only
-  // the current Host's chats. It follows the Host chosen in the footer or the Host menu.
-  const [currentHostOnly, setCurrentHostOnly] = useState(false);
-  const hostFilter = currentHostOnly && activeId ? activeId : filter;
+  // 「本主机」 was removed (owner, 2026-12-05: 「本主机没什么用，最上面可以选主机的」): the Host menu above the list does it.
   const [historyHostId, setHistoryHostId] = useState("");
   const [mobileTab, setMobileTab] = useState<MobileTab>("messages");
   const [mobileInbox, setMobileInbox] = useState<MobileInboxState>({ query: "", filter: "all" });
@@ -390,7 +387,6 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     return entry && dir?.registration === entry.host.registrationId ? dir : undefined;
   };
   const changeInboxFilter = (next: InboxFilter | undefined) => {
-    setCurrentHostOnly(false);
     if (next && filter) setFilter("");
     if (next === inboxFilter) return;
     setInboxFilter(next);
@@ -403,7 +399,6 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       setRetainedOpen(undefined);
     }
   };
-  const showCurrentHost = () => { setInboxFilter(undefined); setRetainedOpen(undefined); setFilter(""); setCurrentHostOnly(true); };
   // Each Host's Workspace has its own sidebar copy of the shared list. Opening a chat on another Host shows that
   // copy, which kept its own scroll: keep the opened row where it was on screen instead (owner, 2026-11-29).
   const listAnchor = useRef<{ hostId: string; conversationId: string; top: number; until: number }>(undefined);
@@ -760,8 +755,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     restoreOverviewFocus.current = true;
     setOverviewExpanded(false);
   };
-  const controls = multiHost ? <div className="host-controls"><label><Monitor size={15}/><select aria-label={t("筛选运行主机")} value={overviewOn ? filter : hostFilter} onChange={(event) => { const id = event.target.value; if (!overviewOn && !id) setCurrentHostOnly(false); setFilter(!overviewOn && currentHostOnly ? "" : id); if (id) selectHost(id); }}><option value="">{t("全部主机")}</option>{hosts.map((entry) => <option key={entry.host.id} value={entry.host.id}>{entry.host.name}</option>)}</select></label></div> : null;
-  const currentHostChip = multiHost ? { on: currentHostOnly, hostName: hosts.find(entry => entry.host.id === activeId)?.host.name ?? "", show: showCurrentHost } : undefined;
+  const controls = multiHost ? <div className="host-controls"><label><Monitor size={15}/><select aria-label={t("筛选运行主机")} value={filter} onChange={(event) => { const id = event.target.value; setFilter(id); if (id) selectHost(id); }}><option value="">{t("全部主机")}</option>{hosts.map((entry) => <option key={entry.host.id} value={entry.host.id}>{entry.host.name}</option>)}</select></label></div> : null;
   const overviewControl = adhd || !overviewWide ? undefined : {
     active: !!preferences.sidebarOverview,
     open: () => setPreferences(old => old.sidebarOverview ? old : { ...old, sidebarOverview: true }),
@@ -781,7 +775,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   const navigation = (currentId: string, current: HostDirectory & { selected: string }, board?: AdhdSidebarOptions) => {
     const layout = board ? "conversations" : preferences.sidebarLayout;
     const entries = board ? hosts.filter(entry => !filter || entry.host.id === filter)
-      : hostsInScope(currentId, overviewOn ? filter : hostFilter);
+      : hostsInScope(currentId, filter);
     const dataFor = (id: string) => {
       const data = board ? directories[id]?.registration === entries.find(entry => entry.host.id === id)?.host.registrationId ? directories[id] : undefined : id === currentId ? current : directories[id];
       if (!data || !board?.query) return data;
@@ -821,7 +815,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       ? `${board.focused?.hostId ?? ""}:${board.focused?.registrationId ?? ""}:${board.focused?.conversationId ?? ""}`
       : `${activeId}:${activeId === currentId ? current.selected : selected[activeId] ?? ""}`;
     const combinedFolders = !preferences.sidebarGroupByHost && entries.length > 1;
-    const bulkScope = (children: ReactNode) => <ConversationBulkProvider hosts={bulkHosts} showGroupHint={layout !== "conversations"} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scopeKey={`${layout}:${board ? filter : hostFilter}:${!!board}`} archived={(host, ids) => { if (!board) conversationsArchived(host.id, ids); }}><SidebarBotSettingsProvider hosts={sidebarSettingsHosts} visible={sidebarVisible} scope={`${layout}:${board ? filter : hostFilter}:${!!board}:${selectedScope}`}><ConversationBulkToolbar/><FolderListOptions hosts={bulkHosts} combined={combinedFolders} defaultConnection={toolbarHost?.connection} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scope={`${layout}:${filter}:${!!board}:${preferences.sidebarGroupByHost}`} options={grouping}>{children}</FolderListOptions></SidebarBotSettingsProvider></ConversationBulkProvider>;
+    const bulkScope = (children: ReactNode) => <ConversationBulkProvider hosts={bulkHosts} showGroupHint={layout !== "conversations"} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scopeKey={`${layout}:${filter}:${!!board}`} archived={(host, ids) => { if (!board) conversationsArchived(host.id, ids); }}><SidebarBotSettingsProvider hosts={sidebarSettingsHosts} visible={sidebarVisible} scope={`${layout}:${filter}:${!!board}:${selectedScope}`}><ConversationBulkToolbar/><FolderListOptions hosts={bulkHosts} combined={combinedFolders} defaultConnection={toolbarHost?.connection} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scope={`${layout}:${filter}:${!!board}:${preferences.sidebarGroupByHost}`} options={grouping}>{children}</FolderListOptions></SidebarBotSettingsProvider></ConversationBulkProvider>;
     if (board?.query && !entries.some(entry => dataFor(entry.host.id)?.conversations.some(c => !c.archived))) return bulkScope(<><p className="empty-sidebar">{t("没有找到对话，换个关键词试试。")}</p></>);
     const unavailable = (entry: ConnectedHost) => <button className="host-unavailable" onClick={() => setManaging(true)}>{entry.host.name} · {entry.host.state === "removing" ? t("等待完成移除") : entry.error ? t("无法打开主机，请重试") : localStopped && entry.host.publicKey === localHostKey ? t("本机主机已停用") : t("正在连接主机…")}</button>;
     if (combinedFolders) {
@@ -948,7 +942,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   return <SidebarOverviewContext.Provider value={overviewControl}><AppleWatchBinding host={watchEntry?.host} connection={watchEntry?.connection} open={(hostId, conversationId) => leaveTeamworkForNavigation(() => {
     if (adhdRef.current) setBoardNavigation({ hostId, conversationId, serial: ++sequence.current });
     else command(hostId, { kind: "select", conversationId });
-  })}/><CurrentHostFilterContext.Provider value={currentHostChip}><LocalHostKeyContext.Provider value={localHostKey}><BotMessageHostsContext.Provider value={state.hosts}><WorkbenchLibraryContext.Provider value={{ hosts: libraryHosts, open: openLibraryFile, request: workbenchFileRequest, consumed: serial => setWorkbenchFileRequest(old => old?.serial === serial ? undefined : old) }}>{state.hosts.filter((entry) => entry.connection).map((entry) => <DirectoryObserver key={entry.host.registrationId} entry={entry} changed={changed}/>)}
+  })}/><LocalHostKeyContext.Provider value={localHostKey}><BotMessageHostsContext.Provider value={state.hosts}><WorkbenchLibraryContext.Provider value={{ hosts: libraryHosts, open: openLibraryFile, request: workbenchFileRequest, consumed: serial => setWorkbenchFileRequest(old => old?.serial === serial ? undefined : old) }}>{state.hosts.filter((entry) => entry.connection).map((entry) => <DirectoryObserver key={entry.host.registrationId} entry={entry} changed={changed}/>)}
     {!!localStartupError && <div className="host-error" role="alert">{localStartupError}{localStopped && <LocalHostStartButton control={localStartControl}/>}<button onClick={() => setLocalStartupError("")}>{t("关闭")}</button>{localStopped && <LocalHostStartError control={localStartControl}/>}</div>}
     {!!error && <div className="host-error" role="alert">{error}<button onClick={() => setError("")}>{t("关闭")}</button></div>}
     {adhd && !pairingVisible && <Suspense fallback={<div className="loading-screen">{t("正在读取面板…")}</div>}><AdhdBoard navigationRejected={serial => setWorkbenchFileRequest(old => old?.serial === serial ? undefined : old)} busNavigation={busNavigation} openTeamwork={() => openTeamwork(undefined)} obscured={teamworkOpen} compact={!adhdBoard} agentBus={desktopBoard} activeHostId={activeId} navigation={boardNavigation} registry={registry} preferences={preferences} updatePreferences={setPreferences} Workspace={Workspace} sidebarControls={controls} tools={{ manageHosts: openNetwork, manageConnections: openConnections, addHost: () => { setAdhd(false); setPairing(true); }, createBot: hostId => { setAdhd(false); command(hostId, { kind: "bot" }); } }} renderConversations={options => navigation(activeId, { ...(directories[activeId] ?? { conversations: [], bots: [], pins: [], activity: {} }), selected: selected[activeId] ?? "" }, options)}
@@ -1007,7 +1001,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       if (beforeLeave) beforeLeave(navigate); else navigate();
     }} manageConnections={beforeLeave => openConnections(navigate => { const leave = () => { setNetworkDeviceHostKey(undefined); leaveNetworkPage(navigate); }; if (beforeLeave) beforeLeave(leave); else leave(); })}/></Suspense></RuntimeHostContext.Provider>}
     {boardSettingsHost && <RuntimeHostContext.Provider value={boardSettingsHost.host.name}><Suspense fallback={null}><ConnectionPanel key={boardSettingsHost.host.registrationId} connection={boardSettingsHost.connection!} close={() => setBoardConnectionSettings("")} backLabel={t("返回此设备的连接")}/></Suspense></RuntimeHostContext.Provider>}
-    {connections && <HostManager registry={registry} entries={state.hosts} pool={pool} close={() => { setConnections(false); connectionNavigationGuard.current = undefined; }} history={id => leaveConnectionPage(() => { setHistoryHostId(id); selectHost(id); })} settings={id => { const entry = allHosts.find(entry => entry.host.id === id); if (entry) setBoardConnectionSettings(entry.host.registrationId); }} add={() => leaveConnectionPage(() => setPairing(true))}/>}</WorkbenchLibraryContext.Provider></BotMessageHostsContext.Provider></LocalHostKeyContext.Provider></CurrentHostFilterContext.Provider></SidebarOverviewContext.Provider>;
+    {connections && <HostManager registry={registry} entries={state.hosts} pool={pool} close={() => { setConnections(false); connectionNavigationGuard.current = undefined; }} history={id => leaveConnectionPage(() => { setHistoryHostId(id); selectHost(id); })} settings={id => { const entry = allHosts.find(entry => entry.host.id === id); if (entry) setBoardConnectionSettings(entry.host.registrationId); }} add={() => leaveConnectionPage(() => setPairing(true))}/>}</WorkbenchLibraryContext.Provider></BotMessageHostsContext.Provider></LocalHostKeyContext.Provider></SidebarOverviewContext.Provider>;
 }
 
 function HostManager({ registry, entries, pool, close, add, settings, history }: { registry: HostRegistry; entries: ConnectedHost[]; pool: HostConnections; close: () => void; add: () => void; settings: (id:string) => void; history: (id:string) => void }) {

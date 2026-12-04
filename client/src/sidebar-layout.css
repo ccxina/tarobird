@@ -49,8 +49,6 @@
    In very narrow or multi-host sidebars the chips still wrap onto a second line instead of overflowing. */
 .sidebar-unread-filter{display:flex;flex:none;flex-wrap:wrap;align-items:center;gap:2px;margin:2px 2px 4px;padding:2px;min-width:0;background:var(--surface-alt);border-radius:var(--radius)}
 .sidebar-filter-chip{display:inline-flex;flex:1 1 auto;align-items:center;justify-content:center;gap:4px;min-width:0;max-width:100%;min-height:24px;padding:2px 6px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--muted);font-size:12px;font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer}
-.sidebar-unread-filter.has-host-scope{column-gap:2px}
-.sidebar-unread-filter.has-host-scope .sidebar-filter-chip{padding-inline:4px}
 .sidebar-filter-chip:hover{color:var(--text)}
 .sidebar-filter-chip[aria-pressed=true]{background:var(--raised);color:var(--text);font-weight:600;box-shadow:var(--elev-1)}
 .sidebar-filter-chip:focus-visible{outline:none}
@@ -61,7 +59,6 @@
 .sidebar-filter-more>svg{flex:none;opacity:.7}
 .sidebar-filter-measure{position:absolute;top:0;left:0;display:flex;flex-wrap:nowrap;gap:2px;width:max-content;height:0;overflow:hidden;visibility:hidden;pointer-events:none}
 .sidebar-filter-measure .sidebar-filter-chip{flex:none}
-.sidebar-filter-measure.has-host-scope .sidebar-filter-chip{padding-inline:4px}
 .sidebar-filter-menu{min-width:150px}
 .sidebar-filter-menu .sidebar-filter-menu-check{margin-left:auto;color:var(--accent)}
 .sidebar-unread-total,.sidebar-pending-total,.sidebar-working-total{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:#d13e42;color:#fff;font-size:10px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}

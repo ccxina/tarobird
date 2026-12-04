@@ -171,7 +171,7 @@ test("全览 lists every conversation by Host and state, moves tiles live, and o
     await expect(sidebar(page).locator(".conversation-overview")).toHaveCount(0);
     await expect(sidebar(page).getByRole("group", { name: "列表排列方式", exact: true }).getByRole("button", { name: "按对话", exact: true })).toHaveAttribute("aria-pressed", "true");
     // The hidden inbox filter must not narrow overview. Restore it when leaving.
-    await sidebar(page).getByRole("button", { name: "本主机", exact: true }).click();
+    await sidebar(page).getByRole("group", { name: "筛选会话", exact: true }).getByRole("button", { name: /^未读/ }).click();
     await views.getByRole("button", { name: "全览", exact: true }).click();
     await expect(sidebar(page).locator(".overview-host")).toHaveCount(2);
     const scope = sidebar(page).getByLabel("筛选运行主机", { exact: true });
@@ -189,7 +189,7 @@ test("全览 lists every conversation by Host and state, moves tiles live, and o
     await page.keyboard.press("Escape");
     await expect(expand).toBeFocused();
     await views.getByRole("button", { name: "按对话", exact: true }).click();
-    await expect(sidebar(page).getByRole("button", { name: "本主机", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(sidebar(page).getByRole("group", { name: "筛选会话", exact: true }).getByRole("button", { name: /^未读/ })).toHaveAttribute("aria-pressed", "true");
     await views.getByRole("button", { name: "全览", exact: true }).click();
     await expand.click();
     await page.setViewportSize({ width: 390, height: 844 });
