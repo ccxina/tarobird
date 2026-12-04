@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -126,6 +126,34 @@ async function agyFixture(options: { withState?: boolean; extraEnv?: Record<stri
   const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH, ...options.extraEnv };
   return { root, home, agyHome, cacheDir, env };
 }
+
+it("uses Windows legacy sign-in file metadata without opening its contents", async () => {
+  const f = await agyFixture({ withState: false });
+  const legacyMarker = path.join(f.home, ".gemini", "oauth_creds.json");
+  await writeFile(legacyMarker, "");
+  // The old content reader rejects files beyond its 1 MiB bound before either quota path can run.
+  await truncate(legacyMarker, 1024 * 1024 + 1);
+  const cache = new AdapterQuotaCache("antigravity", "agy", { USERPROFILE: f.home }, undefined, undefined, "win32");
+  const scope = cache.capture("process");
+  const spawn = vi.fn((_executable: string, args: string[]) => {
+    const child = new MockChild();
+    child.finish(0, args[0] === "--version" ? "1.5.14" : JSON.stringify(currentUsagePayload()));
+    return child;
+  });
+  const options = { refresh: true };
+  expect(cache.response(scope, options)).toBeUndefined();
+  const result = await readOwnedAntigravityQuota({
+    executable: "agy", cwd: f.root, env: {}, cache, scope, spawn, options,
+    captureScope: () => cache.capture("process"),
+  });
+  expect(result.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Gemini Models" }, { label: "Claude and GPT models" }, { label: "Gemini 4 Argon" }] });
+  expect(spawn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+
+  await truncate(legacyMarker, 0);
+  const cleared = cache.capture("process");
+  expect(cleared.revision).not.toBe(scope.revision);
+  expect(cache.response(cleared, options)?.snapshot).toMatchObject({ state: "login_required", pools: [] });
+});
 
 it("discards quota when the credential scope changes during model discovery", async () => {
   const f = await agyFixture();

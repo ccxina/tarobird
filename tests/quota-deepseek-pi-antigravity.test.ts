@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +13,7 @@ import {
   decodeAntigravityLocalStatus,
   decodeAntigravityLocalSummary,
   parseLsofListeningPorts,
-  parseNetstatListeningPorts,
+  parseNetstatListeningEndpoints,
   postLoopbackConnect,
   probeAntigravityLocalServerQuota,
 } from "../src/codex/antigravity-local-server.js";
@@ -440,14 +441,22 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
       "agy 6441 user 15u IPv4 0x4 0t0 TCP 198.51.100.5:63646 (LISTEN)",
     ].join("\n"))).toEqual([63643, 63645]);
 
-    expect(parseNetstatListeningPorts([
+    expect(parseNetstatListeningEndpoints([
       "  TCP    127.0.0.1:54321        0.0.0.0:0              LISTENING       9100",
       "  TCP    [::1]:54322            [::]:0                 LISTENING       9100",
       "  TCP    0.0.0.0:54323          0.0.0.0:0              ABHOREN         9100",
       "  TCP    198.51.100.5:51111     203.0.113.10:443       ESTABLISHED     9100",
       "  TCP    127.0.0.1:51112        127.0.0.1:54321        CLOSE_WAIT      9100",
       "  TCP    198.51.100.5:54324     0.0.0.0:0              LISTENING       9100",
-    ].join("\r\n"), "9100")).toEqual([54321, 54322, 54323]);
+      "  TCP    [::]:54321             [::]:0                  LISTENING       9100",
+      "  TCP    127.0.0.1:54326        0.0.0.0:0              LISTENING       9101",
+      "  UDP    127.0.0.1:54327        *:*                    9100",
+    ].join("\r\n"), "9100")).toEqual([
+      { host: "127.0.0.1", port: 54321 },
+      { host: "::1", port: 54322 },
+      { host: "127.0.0.1", port: 54323 },
+      { host: "::1", port: 54321 },
+    ]);
 
     const summary = decodeAntigravityLocalSummary({
       response: {
@@ -477,6 +486,29 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     }, now);
     expect(status?.pools[0]?.label).toBe("Gemini 2.5 Pro");
     expect(status?.pools[0]?.windows[0]).toMatchObject({ metric: "percent", usedPercent: 40 });
+  });
+
+  it("reads an IPv6-only Windows listener for the Bot-owned PID", async () => {
+    const server = createServer((_req, res) => {
+      res.end(JSON.stringify({ response: { groups: [{ displayName: "Gemini Models", buckets: [
+        { bucketId: "weekly", displayName: "Weekly Limit Remaining", remainingFraction: 0.75 },
+      ] }] } }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen({ host: "::1", port: 0, ipv6Only: true }, resolve);
+    });
+    disposals.push(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+    const { port } = server.address() as net.AddressInfo;
+    const execFile = vi.fn(async (_file: string, args: string[]) => ({
+      // Windows filters TCP and TCPv6 separately when -p is present.
+      stdout: args.includes("-p") ? "" : `  TCP    [::1]:${port}    [::]:0    LISTENING    6441\r\n`,
+    }));
+
+    const result = await probeAntigravityLocalServerQuota({ preferredPids: [6441], deps: { platform: "win32", execFile } });
+
+    expect(result).toMatchObject({ state: "ready", pools: [{ windows: [{ usedPercent: 25 }] }] });
+    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano"], undefined);
   });
 
   it("never enumerates system-wide processes when no verified Bot-owned preferredPids exist", async () => {
