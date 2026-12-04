@@ -37,7 +37,8 @@ source; the old App transcript is not duplicated into a second message history.
 | Kimi ACP | Yes, with native list/load/fork/close support | Not advertised: no attributable message boundary | Not advertised |
 | DeepSeek Harness web | Native event-prefix fork | Through the selected native turn's end event | Not advertised: the native event history is append-only |
 | Pi RPC | Native persistent clone | Use the native `/fork` picker; App anchors are not guessed from extension-added messages | Not advertised: tree navigation alone is not persisted across restart |
-| Antigravity | Not advertised without a supported programmatic native operation | Not advertised | Not advertised |
+| Antigravity ACP | Yes, when ACP advertises native fork, list, load, resume and close (verified with agy 1.5.23) | No ACP message anchor | No ACP rewind |
+| Antigravity print | No native fork | No native message anchor | No native rewind |
 
 Capabilities still depend on the installed engine and current session. A missing
 or unreadable source never falls back to creating a blank replacement session.
@@ -64,6 +65,20 @@ native replay continues, an ordinary pending message waits for that same replay
 and restoration, with cancellation; it does not start a second load. Uncertain
 mutations and unconfirmed preferences remain blocked. Temporary helpers must exit
 before successful cleanup is reported.
+
+Antigravity ACP verifies the bound native session ID and its canonical workspace
+from the ACP list result. A temporary process replays the source only to compute
+its head, without sending that replay to the App or changing the live worker's
+configuration. The adapter requests one native fork and checks the source and the
+durable destination with an independent ACP process. These helpers submit no
+prompts or permission grants. A missing fork acknowledgment or failed readback
+leaves the operation uncertain.
+
+Antigravity ACP 1.5.23 creates a persistent session for `session/fork`.
+`session/close` releases its resources but leaves it available to load, and the
+handshake advertises no ephemeral fork or enforced read-only side session.
+The native Side Conversation control therefore stays unavailable. The existing
+independent `/btw` command continues to use its own session.
 
 ## Owner API and CLI
 

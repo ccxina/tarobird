@@ -78,6 +78,12 @@ class FakeAgyServer {
   readonly pendingPrompts = new Map<number | string, JsonRpcMessage>();
   answerClose = true;
   answerInitialize = true;
+  supportsFork = false;
+  historyWorkspace = "/tmp/agy-workspace";
+  answerFork = true;
+  answerHistoryLoad = true;
+  forkSessionId = SESSION_B;
+  historyText = "persisted source text";
   autoCancel = true;
   currentModeId = "default";
   configOptions: Array<Record<string, unknown>> = [
@@ -169,7 +175,7 @@ class FakeAgyServer {
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: true, audio: false, embeddedContext: true },
-          sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, additionalDirectories: {} },
+          sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, additionalDirectories: {}, ...(this.supportsFork ? { fork: {} } : {}) },
         },
         authMethods: [],
       });
@@ -181,9 +187,19 @@ class FakeAgyServer {
       this.respond(message, { ...this.sessionResult(), sessionId: undefined });
       return;
     }
+    if (message.method === "session/list") {
+      this.respond(message, { sessions: [SESSION_A, SESSION_B].map(sessionId => ({ sessionId, cwd: this.historyWorkspace })) });
+      return;
+    }
+    if (message.method === "session/fork") {
+      if (this.answerFork) this.respond(message, { sessionId: this.forkSessionId });
+      return;
+    }
     if (message.method === "session/load") {
-      this.text("replayed history must never be shown");
-      this.respond(message, this.sessionResult());
+      if (!this.answerHistoryLoad) return;
+      const sessionId = String(message.params?.sessionId);
+      this.sendUpdate({ sessionUpdate: "user_message_chunk", content: { type: "text", text: this.historyText } }, sessionId);
+      this.respond(message, { ...this.sessionResult(), sessionId });
       return;
     }
     if (message.method === "session/set_config_option") {
@@ -309,6 +325,92 @@ function track(adapter: AntigravityAcpAdapter): AntigravityAcpAdapter {
 function promptBlocks(server: FakeAgyServer, index = 0): Array<Record<string, unknown>> {
   return server.prompts[index]!.params!.prompt as Array<Record<string, unknown>>;
 }
+
+describe("Antigravity native conversation history", () => {
+  it("verifies a durable whole fork without sending replay, config writes or a prompt to the live source", async () => {
+    const harness = createHarness(server => { server.supportsFork = true; });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage(SESSION_A, { text: "hello", files: [] });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const owner = harness.children[0]!.server;
+    owner.text("source response");
+    owner.respondPrompt();
+    await reply;
+
+    const snapshot = await adapter.getHistoryState(SESSION_A);
+    expect(snapshot).toMatchObject({ head: expect.any(String), fork: { whole: true, anchored: false } });
+    await expect(adapter.forkHistory(SESSION_A, { expectedHead: snapshot.head })).resolves.toEqual({
+      outcome: "applied", sessionId: SESSION_B, head: snapshot.head, boundary: "whole",
+    });
+    expect(owner.requests("session/load")).toHaveLength(0);
+    expect(owner.requests("session/close")).toHaveLength(0);
+    expect(owner.requests("session/fork")).toHaveLength(0);
+    const helpers = harness.children.slice(1).map(child => child.server);
+    expect(helpers.flatMap(server => server.requests("session/fork")).map(request => request.params))
+      .toEqual([{ sessionId: SESSION_A, cwd: "/tmp/agy-workspace", mcpServers: [] }]);
+    expect(helpers.filter(server => server.requests("session/fork").length)[0]?.requests("session/load").map(request => request.params?.sessionId))
+      .toEqual([SESSION_A]);
+    expect(helpers.filter(server => server.requests("session/load").some(request => request.params?.sessionId === SESSION_B))).toHaveLength(1);
+    expect(helpers.flatMap(server => [...server.prompts, ...server.requests("session/set_mode"), ...server.requests("session/set_config_option")])).toHaveLength(0);
+    expect(harness.spawnCalls.slice(1).every(call => !call.args.includes("--dangerously-skip-permissions"))).toBe(true);
+  });
+
+  it("leaves old ACP and an unsupported anchor disabled without opening a source", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness));
+    await expect(adapter.getHistoryState(SESSION_A)).resolves.toEqual({ head: null });
+    await expect(adapter.forkHistory(SESSION_A, { anchor: { sessionId: SESSION_A, inputId: "native", rewind: false, fork: true } }))
+      .resolves.toEqual({ outcome: "rejected", reason: "unsupported" });
+    expect(harness.children).toHaveLength(1);
+    expect(harness.children[0]!.server.clientMessages.map(request => request.method)).toEqual(["initialize"]);
+  });
+
+  it("rejects a source outside the scoped workspace before loading or forking", async () => {
+    const harness = createHarness(server => { server.supportsFork = true; server.historyWorkspace = "/tmp/other-workspace"; });
+    const adapter = track(await adapterFor(harness));
+    await expect(adapter.forkHistory(SESSION_A)).resolves.toEqual({ outcome: "rejected", reason: "source_changed" });
+    expect(harness.children[0]!.server.clientMessages.map(request => request.method)).toEqual(["initialize", "session/list"]);
+  });
+
+  it("keeps the exact source fenced when a cancelled helper's exit is unconfirmed", async () => {
+    const harness = createHarness((server, index) => {
+      server.supportsFork = true;
+      if (index === 0) server.answerHistoryLoad = false;
+    });
+    const adapter = track(await adapterFor(harness, undefined, {
+      killProcessTreeFn: (pid: number | undefined) => {
+        if (pid === 900) return Promise.reject(new Error("synthetic signal failure"));
+        return harness.killProcessTreeFn(pid);
+      },
+    }));
+    const cancel = new AbortController();
+    const reading = adapter.getHistoryState(SESSION_A, { signal: cancel.signal });
+    await waitFor(() => !!harness.children[0]?.server.requests("session/load").length);
+    cancel.abort();
+    await expect(reading).resolves.toMatchObject({ head: null });
+    await expect(adapter.forkHistory(SESSION_A)).resolves.toEqual({ outcome: "rejected", reason: "busy" });
+    await expect(adapter.sendUserMessage(SESSION_A, { text: "same source", files: [] })).rejects.toThrow(/history busy/);
+    expect(harness.children).toHaveLength(1);
+
+    harness.children[0]!.exit(null, "SIGTERM");
+    await waitFor(() => !adapter.hasPendingNativeWork());
+    await expect(adapter.getHistoryState(SESSION_A)).resolves.toMatchObject({ head: expect.any(String) });
+  });
+
+  it("rejects a stale source without requesting a fork and treats a missing fork receipt as uncertain", async () => {
+    const harness = createHarness((server, index) => {
+      server.supportsFork = true;
+      if (index > 0) server.historyText = "a different native head";
+      server.answerFork = false;
+    });
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }, { initializeTimeoutMs: 50 }));
+    const old = await adapter.getHistoryState(SESSION_A);
+    await expect(adapter.forkHistory(SESSION_A, { expectedHead: old.head })).resolves.toEqual({ outcome: "rejected", reason: "source_changed" });
+    expect(harness.children[1]!.server.requests("session/fork")).toHaveLength(0);
+    await expect(adapter.forkHistory(SESSION_A)).resolves.toEqual({ outcome: "unknown" });
+    expect(harness.children.flatMap(child => child.server.requests("session/fork"))).toHaveLength(1);
+  });
+});
 
 describe("AntigravityAcpAdapter core", () => {
   it("starts agy acp with the approval flags and workspace, then streams one turn", async () => {

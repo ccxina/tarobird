@@ -1227,7 +1227,7 @@ export const HOST_JA: Record<keyof typeof HOST_EN, string> = {
   "当前 omp session：{0}": "現在の omp セッション：{0}",
   "已断开当前 Pi session，并恢复到 /resume 之前的对话。": "現在の Pi セッションを切り離し、/resume の前の会話に戻しました。",
   "已断开当前 omp session，并恢复到 /resume 之前的对话。": "現在の omp セッションを切り離し、/resume の前の会話に戻しました。",
-  "Antigravity Bot 支持在对话中直接使用原生工作流命令（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）以及 Antigravity ACP 动态广播的工作区 Skill。侧边追问继续使用 TaroBird 侧边对话或 `/btw`；桌面端专属命令 `/automation` 会指引使用 TaroBird `/cron` 或 `/schedule`。": "Antigravity Bot は、会話内でネイティブのワークフローコマンド（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）を直接使用でき、Antigravity ACP が動的に通知するワークスペースの Skill も利用できます。サイド質問は引き続き TaroBird のサイド会話または `/btw` を使用してください。デスクトップ専用の `/automation` は、TaroBird の `/cron` または `/schedule` の使用を案内します。",
+  "Antigravity Bot 支持在对话中直接使用原生工作流命令（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）以及 Antigravity ACP 动态广播的工作区 Skill。`/btw` 使用独立会话。桌面端专属命令 `/automation` 会指引使用 TaroBird `/cron` 或 `/schedule`。": "Antigravity Bot は、会話内でネイティブのワークフローコマンド（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）を直接使用でき、Antigravity ACP が動的に通知するワークスペースの Skill も利用できます。`/btw` は独立したセッションを使います。デスクトップ専用の `/automation` は、TaroBird の `/cron` または `/schedule` の使用を案内します。",
   "omp：主机工具审批；无 OS 沙箱": "omp：Host ツール承認（OS サンドボックスなし）",
   "omp 原生访问；无 OS 沙箱": "omp ネイティブアクセス（OS サンドボックスなし）",
   "🔔 模式：仅发送提醒卡片，不会运行 Bot": "🔔 モード：リマインダーカードのみ送信し、Bot は実行しません",
