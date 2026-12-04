@@ -53,7 +53,13 @@ export class RouteMonitor {
   private async check(): Promise<void> {
     const key = "route_monitor"; const previous = await this.store.db.serial(() => this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [key]));
     const state = stateSchema.parse(previous ? JSON.parse(previous.value) : {});
-    const persist = () => this.store.db.serial(() => this.store.db.run("INSERT OR REPLACE INTO meta VALUES(?,?)", [key, JSON.stringify(state)]));
+    let persisted = JSON.stringify(state);
+    const persist = async () => {
+      const value = JSON.stringify(state);
+      if (value === persisted) return;
+      await this.store.db.serial(() => this.store.db.run("INSERT OR REPLACE INTO meta VALUES(?,?)", [key, value]));
+      persisted = value;
+    };
     const results = await Promise.all(this.config.routes.map(async (route) => ({ route, online: await this.probe(route.url, route).catch(() => false) })));
     if (this.stopped) return;
     for (const { route, online } of results) {
