@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ConversationWorkspace } from "../src/ConversationWorkspace.js";
+import type { Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "../src/connection.js";
 import { ResourcesTriggerButton } from "../src/ResourcesPanel.js";
 import { setLocale } from "../src/i18n.js";
@@ -201,7 +202,7 @@ function runMessage(id: string, opts: {
   conversationId?: string;
   phase?: "thinking" | "working" | "answering" | "done";
   detailsUnavailable?: boolean;
-  forwardedFrom?: { conversationId: string; messageId: string; conversationTitle?: string };
+  forwardedFrom?: Message["forwardedFrom"];
   runChanges?: { files: number; edits: number; additions: number | null; deletions: number | null; unavailable?: number; childEdits?: number; partial?: boolean };
 } = {}) {
   const runId = `run_${id}`;
@@ -300,7 +301,7 @@ it("waits for message history before reporting empty and excludes forwarded or c
 
   const foreign = runMessage("foreign_1", { conversationId: "other_conv", phase: "done", runChanges: { files: 3, edits: 3, additions: 10, deletions: 2 } });
   const forwarded = runMessage("fwd_1", {
-    forwardedFrom: { conversationId: "other_conv", messageId: "orig_1" },
+    forwardedFrom: { conversationId: "other_conv", messageId: "orig_1", conversationTitle: "Original", authorName: "Author", createdAt: 1 },
     phase: "done",
     runChanges: { files: 2, edits: 2, additions: 8, deletions: 1 },
   });
