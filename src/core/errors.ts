@@ -12,6 +12,9 @@ import { formatCoreFileSize, isCoreAttachmentTooLargeError } from "./files.js";
 import { isChineseLocale, type Locale } from "../runtime/locale.js";
 import { hostT } from "../locales/index.js";
 import { EngineRecoveryBudgetError, EngineRecoveryExhaustedError, EngineRecoveryUnconfirmedError } from "../runtime/engine-recovery.js";
+import { DeepSeekHarnessRunFailure } from "../codex/deepseek-harness-failure.js";
+import { DeepSeekHarnessRpcError } from "../codex/deepseek-harness-protocol.js";
+import { EngineRetryableError } from "../codex/turn-retry.js";
 
 const ATTACHMENT_KIND_KEYS: Record<string, string> = {
   image: "图片",
@@ -61,6 +64,41 @@ export function renderCoreUserFacingError(
   error: unknown,
   phase: "prepare" | "engine" | "tool",
   locale: Locale = "zh",
+): string {
+  const original = error instanceof EngineRetryableError ? error.cause : error;
+  const cause = original instanceof DeepSeekHarnessRpcError && (original.method === "session/prompt" || original.method === "session.prompt")
+    ? new DeepSeekHarnessRunFailure(original.message, "prompt-rpc", "rejected", { code: original.code })
+    : original;
+  if (phase !== "engine" || !(cause instanceof DeepSeekHarnessRunFailure)) {
+    return renderCoreErrorText(error, phase, locale);
+  }
+  const status = [cause.status, cause.code, cause.httpStatus === undefined ? undefined : `HTTP ${cause.httpStatus}`].filter(Boolean).join(" · ");
+  if (cause.origin === "result-delivery") {
+    return hostT(locale, "DeepSeek Harness 已完成本轮，但结果未能交付。请先查看运行过程。");
+  }
+  const category = classifyFailure(error);
+  // Preserve the existing dispatch label when it was already classified as a
+  // runtime failure. A new diagnostic alone must not mark an engine unhealthy.
+  const lead = category === "engine-cli" ? `${hostT(locale, "错误：引擎运行失败。")} ` : "";
+  if (cause.origin === "reply-stream") {
+    return lead + hostT(locale, "错误：DeepSeek Harness 的回复流已中断（{0}）。本轮原生结束状态尚未确认，请先查看运行过程。", status);
+  }
+  if (cause.origin === "prompt-rpc") {
+    return lead + hostT(locale, "错误：DeepSeek Harness 拒绝了本轮提交请求（{0}）。请先查看运行过程。", status);
+  }
+  const native = cause.origin === "turn-end"
+    ? hostT(locale, "错误：DeepSeek Harness 已报告本轮原生终态（{0}）。", status)
+    : hostT(locale, "错误：DeepSeek Harness 报告了原生代理错误，本轮结束状态尚未确认。请先查看运行过程。");
+  if (["auth", "engine-quota", "engine-rate-limit", "engine-backend", "engine-content-policy", "engine-tool-input"].includes(category)) {
+    return `${native}\n\n${renderCoreErrorText(error, phase, locale)}`;
+  }
+  return lead + native;
+}
+
+function renderCoreErrorText(
+  error: unknown,
+  phase: "prepare" | "engine" | "tool",
+  locale: Locale,
 ): string {
   if (error instanceof ClaudeTurnWorkspaceUnavailableError) return hostT(locale, "为恢复 Claude 会话选用的工作区不可用。请恢复原文件夹或修复主机对已配置文件夹的访问权限，然后重试。如需使用其他文件夹，请选择有效的工作区新建对话，再用 /resume 绑定同一个 Claude 会话。");
   if (error instanceof SessionHistoryPendingError) return hostT(locale, "上一次历史操作的结果尚未确认，请先在会话历史操作中核对结果，再继续。对话和文件已保留。");

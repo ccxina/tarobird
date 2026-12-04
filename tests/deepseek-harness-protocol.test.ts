@@ -529,6 +529,18 @@ describe("DeepSeekHarnessProtocolClient", () => {
       value: { phase: "complete" },
       seq: 6,
     });
+    server.sendRemote("session/control", {
+      type: "projection",
+      sessionId: "session-1",
+      seq: 7,
+      changes: [{ key: "title", val: "Fixture title" }, { key: "goal", val: null }],
+    });
+    server.sendRemote("session/control", {
+      type: "projection",
+      sessionId: "session-1",
+      seq: 8,
+      changes: { title: "Earlier format" },
+    });
 
     await vi.waitFor(() => {
       expect(frames.some((frame) => frame.payload.type === "session/event")).toBe(true);
@@ -538,6 +550,10 @@ describe("DeepSeekHarnessProtocolClient", () => {
       expect(frames.some((frame) => (
         frame.payload.type === "session/projection" && frame.payload.seq === 6
       ))).toBe(true);
+      expect(frames.filter(frame => frame.payload.type === "session/projection" && frame.payload.seq === 7)
+        .map(frame => [frame.payload.key, frame.payload.value])).toEqual([["title", "Fixture title"], ["goal", null]]);
+      expect(frames.find(frame => frame.payload.type === "session/projection" && frame.payload.seq === 8)?.payload)
+        .toMatchObject({ key: "title", value: "Earlier format" });
     });
     expect(frames.find((frame) => frame.payload.type === "session/event")?.payload).toMatchObject({
       sessionId: "session-1",
@@ -545,6 +561,27 @@ describe("DeepSeekHarnessProtocolClient", () => {
     });
 
     await client.close();
+  });
+
+  it.each([
+    { frame: { type: "end" }, status: "ended", code: undefined },
+    { frame: { type: "error", error: { code: "internal", message: "follow lost", details: {} } }, status: "error", code: "internal" },
+  ])("keeps a remote follow $status distinct from a native turn end", async ({ frame, status, code }) => {
+    const server = new ProtocolServer(); servers.push(server);
+    const baseUrl = await server.listen();
+    server.requireAuthentication("launch-token", "dsh_browser_session=follow-failure");
+    const onHostFrame = vi.fn();
+    const client = new DeepSeekHarnessProtocolClient(`${baseUrl}/?token=launch-token`);
+    try {
+      await client.connect({ onMuxFrame: () => {}, onHostFrame });
+      await client.request("session.history", { sessionId: "session-1" });
+      const streamId = await server.waitForRemoteStream("session/follow");
+      server.send("/api/remote.mux", { ...frame, streamId });
+      await vi.waitFor(() => expect(onHostFrame).toHaveBeenCalledWith(expect.objectContaining({
+        payload: expect.objectContaining({ type: "host/agent-error", sessionId: "session-1", source: "reply-stream", status }),
+      })));
+      expect(onHostFrame.mock.calls[0]![0].payload.code).toBe(code);
+    } finally { await client.close(); }
   });
 
   it("subscribes to cursorless assistant frames, reconstructs a reconnect prefix and leaves history unchanged", async () => {
@@ -590,11 +627,10 @@ describe("DeepSeekHarnessProtocolClient", () => {
     server.sendRemote("session/control", {
       type: "projection",
       sessionId: "session-1",
-      key: "modelSelection",
-      value: {
+      changes: [{ key: "modelSelection", val: {
         lastUsed: null,
         next: { provider: "deepseek-official", model: "new-model" },
-      },
+      } }],
       seq: 8,
     });
     server.sendRemote("session/follow", {
@@ -866,6 +902,7 @@ describe("DeepSeekHarnessProtocolClient", () => {
     const request = client.request("session.cancel", { sessionId: "session-1" });
     await expect(request).rejects.toBeInstanceOf(DeepSeekHarnessRpcError);
     await expect(request).rejects.toMatchObject({
+      method: "session.cancel",
       code: "agent-busy",
       message: "session is busy",
       details: { retryable: true },
