@@ -1,10 +1,11 @@
 import { notificationAllowed, notificationShowsPreview, pushPayloadSchema, pushSubscriptionSchema } from "../../client-protocol/push.js";
 import type { HubStore } from "../store.js";
-import { decodeNotificationClass, genericNotificationBody } from "../../client-protocol/notification-content.js";
-import { effectivePreferences, quietNow } from "./model.js";
+import { classifyNotification, decodeNotificationClass, genericNotificationBody } from "../../client-protocol/notification-content.js";
+import { HubError } from "../errors.js";
+import { effectivePreferences, pushPreviewForMessage, quietNow } from "./model.js";
 import type { PushSender } from "./providers.js";
 
-type Row = { id: string; device_id: string; conversation_id: string; event_seq: number; payload_json: string; attempts: number; push_json: string | null; binding_revision: string | null; revoked: number; muted: number; read_seq: number; preferences_json: string | null; options_json: string | null; notice_class: string | null };
+type Row = { id: string; device_id: string; user_id: string; conversation_id: string; event_seq: number; payload_json: string; attempts: number; push_json: string | null; binding_revision: string | null; revoked: number; muted: number; read_seq: number; preferences_json: string | null; options_json: string | null; notice_class: string | null };
 const readJson = (value: string | null): unknown => { try { return JSON.parse(value ?? "null"); } catch { return null; } };
 export class PushWorker {
   private timer?: ReturnType<typeof setInterval>; private running?: Promise<void>; private stopped = false;
@@ -12,7 +13,7 @@ export class PushWorker {
   start(): void { if (this.timer) return; this.stopped = false; this.timer = setInterval(() => { void this.tick().catch(() => undefined); }, 500); this.timer.unref(); }
   tick(): Promise<void> { if (this.running) return this.running; this.running = this.drain().finally(() => { this.running = undefined; }); return this.running; }
   private async drain(): Promise<void> {
-    const rows = await this.store.db.serial(() => this.store.db.all<Row>("SELECT o.*,d.push_json,d.revoked,b.revision binding_revision,COALESCE(m.muted,1) muted,COALESCE(r.seq,0) read_seq,p.preferences_json,n.options_json FROM push_outbox o JOIN devices d ON d.id=o.device_id LEFT JOIN conversation_members m ON m.conversation_id=o.conversation_id AND m.member_type='user' AND m.member_id=d.user_id LEFT JOIN reads r ON r.user_id=d.user_id AND r.conversation_id=o.conversation_id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options n ON n.device_id=d.id LEFT JOIN push_bindings b ON b.device_id=d.id WHERE o.status='pending' AND o.next_at<=? ORDER BY o.next_at,o.rowid LIMIT 32", [this.now()]));
+    const rows = await this.store.db.serial(() => this.store.db.all<Row>("SELECT o.*,d.user_id,d.push_json,d.revoked,b.revision binding_revision,COALESCE(m.muted,1) muted,COALESCE(r.seq,0) read_seq,p.preferences_json,n.options_json FROM push_outbox o JOIN devices d ON d.id=o.device_id LEFT JOIN conversation_members m ON m.conversation_id=o.conversation_id AND m.member_type='user' AND m.member_id=d.user_id LEFT JOIN reads r ON r.user_id=d.user_id AND r.conversation_id=o.conversation_id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options n ON n.device_id=d.id LEFT JOIN push_bindings b ON b.device_id=d.id WHERE o.status='pending' AND o.next_at<=? ORDER BY o.next_at,o.rowid LIMIT 32", [this.now()]));
     const deliveries = await Promise.allSettled(rows.map(async (row) => {
       if (this.stopped) return;
       const update = (status: string) => this.store.db.serial(() => this.store.db.run("UPDATE push_outbox SET status=? WHERE id=? AND status='pending'", [status, row.id]));
@@ -22,7 +23,29 @@ export class PushWorker {
       const notice = parsed.success ? decodeNotificationClass(row.notice_class, parsed.data.kind) : undefined;
       if (!parsed.success || !notice || !sub.success || row.revoked || row.muted || !prefs.enabled || !notificationAllowed(prefs, notice.topics) || row.read_seq >= row.event_seq || this.now() - parsed.data.at > 86400_000) { await update("cancelled"); return; }
       if (this.foreground(row.device_id) || quietNow(prefs, this.now())) { await update("suppressed"); return; }
-      const payload = notificationShowsPreview(prefs) ? parsed.data : { ...parsed.data, body: genericNotificationBody(notice.generic) };
+      // The outbox owns delivery identity. Rebuild the body from the current
+      // visible message for every attempt, including same-kind replacements.
+      const body = await this.store.db.serial(async () => {
+        const message = await this.store.messageForUserInTransaction(row.user_id, parsed.data.messageId).catch(error => {
+          if (error instanceof HubError && (error.status === 403 || error.status === 404)) return undefined;
+          throw error;
+        });
+        if (!message || message.conversationId !== row.conversation_id) return undefined;
+        const current = classifyNotification(message);
+        if (!current || current.kind !== parsed.data.kind || !notificationAllowed(prefs, current.topics)) return undefined;
+        // The wire preview has two lines. Previously queued generic notices
+        // stay generic even if previews have since been enabled.
+        const showPreview = notificationShowsPreview(prefs) && parsed.data.body.includes("\n");
+        if (showPreview) return pushPreviewForMessage(this.store.db, message, current);
+        // Older outbox rows without a stored class used a neutral fallback.
+        return genericNotificationBody(notice.generic === "message" ? "message" : current.generic);
+      });
+      if (body === undefined) {
+        await update("cancelled");
+        return;
+      }
+      if (this.stopped) return;
+      const payload = { ...parsed.data, body };
       const result = await this.send(sub.data, payload).catch(() => "retry" as const);
       if (result === "sent") await update("sent");
       else if (result === "gone") { await this.store.db.transaction(async () => { await this.store.db.run("UPDATE devices SET push_json=NULL WHERE id=? AND push_json=? AND (SELECT revision FROM push_bindings WHERE device_id=devices.id) IS ?", [row.device_id, row.push_json, row.binding_revision]); await this.store.db.run("UPDATE push_outbox SET status='cancelled' WHERE id=?", [row.id]); }); }

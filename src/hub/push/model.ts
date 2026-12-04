@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { HubEvent } from "../../client-protocol/index.js";
 import { messageSchema, type Message } from "../../client-protocol/index.js";
 import { quietNow, notificationAllowed, notificationOptionsSchema, notificationPreferencesSchema, notificationShowsPreview, type NotificationOptions, type NotificationPreferences, type PushPayload } from "../../client-protocol/push.js";
-import { classifyNotification, encodeNotificationClass, genericNotificationBody, notificationPreview } from "../../client-protocol/notification-content.js";
+import { classifyNotification, encodeNotificationClass, genericNotificationBody, notificationPreview, type NotificationClass } from "../../client-protocol/notification-content.js";
 import { hasPendingCardAction } from "../../client-protocol/message-clear.js";
 import type { HubDatabase } from "../database.js";
 
@@ -19,6 +19,13 @@ export function effectivePreferences(preferences: string | null | undefined, opt
   const legacy = parsePreferences(preferences);
   return { enabled: legacy.enabled, quietStart: legacy.quietStart, quietEnd: legacy.quietEnd, timeZone: legacy.timeZone, ...parseNotificationOptions(options) };
 }
+
+/** Read preview context on the same database queue as the message. */
+export async function pushPreviewForMessage(db: HubDatabase, message: Message, notice: NotificationClass): Promise<string> {
+  const context = await db.get<{ title: string; bot_name: string }>("SELECT c.title,COALESCE(b.name,'') bot_name FROM conversations c LEFT JOIN bots b ON b.id=? WHERE c.id=?", [message.authorId, message.conversationId]);
+  return notificationPreview(message, context?.title ?? "", context?.bot_name ?? "", notice.kind, notice.incomplete, notice.uncertainBackground);
+}
+
 /** Called inside the same transaction that appends the event. No message can
  * commit while its notification disappears in the crash window afterwards. */
 export async function enqueueEventPush(db: HubDatabase, event: HubEvent): Promise<void> {
@@ -32,18 +39,15 @@ export async function enqueueEventPush(db: HubDatabase, event: HubEvent): Promis
   const { kind } = notice;
   const recipients = await db.all<{ id: string; preferences_json: string | null; options_json: string | null }>("SELECT d.id,p.preferences_json,o.options_json FROM devices d JOIN conversation_members m ON m.member_type='user' AND m.member_id=d.user_id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE m.conversation_id=? AND m.muted=0 AND d.revoked=0 AND d.push_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message_deletions x WHERE x.user_id=d.user_id AND x.message_id=?)", [event.conversationId, message.id]);
   let preview: string | undefined;
-  const previewBody = async () => {
-    if (preview !== undefined) return preview;
-    const context = await db.get<{ title: string; bot_name: string }>("SELECT c.title,COALESCE(b.name,'') bot_name FROM conversations c LEFT JOIN bots b ON b.id=? WHERE c.id=?", [message.authorId, event.conversationId]);
-    return preview = notificationPreview(message, context?.title ?? "", context?.bot_name ?? "", kind, notice.incomplete, notice.uncertainBackground);
-  };
   for (const device of recipients) {
     const preferences = effectivePreferences(device.preferences_json, device.options_json);
     if (!preferences.enabled || quietNow(preferences, event.at) || !notificationAllowed(preferences, notice.topics)) continue;
     const id = "push_" + createHash("sha256").update(`${device.id}\0${message.id}\0${kind}`).digest("hex");
     if (await db.get("SELECT 1 FROM push_receipts WHERE id=?", [id])) continue;
     // Hidden previews never store or send the conversation, Bot, file names or excerpt.
-    const body = notificationShowsPreview(preferences) ? await previewBody() : genericNotificationBody(notice.generic);
+    const body = notificationShowsPreview(preferences)
+      ? (preview ??= await pushPreviewForMessage(db, message, notice))
+      : genericNotificationBody(notice.generic);
     // Legacy wire discriminator used by installed clients' strict schema.
     // Providers/native shells render the current TaroBird/conversation title.
     const payload: PushPayload = { id, title: "TaroCub", body, conversationId: event.conversationId, messageId: message.id, kind, at: event.at };

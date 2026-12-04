@@ -1388,7 +1388,16 @@ export class HubStore {
       await this.requireUnsealedInTransaction(botId, rows.map(row => row.message_id));
     });
   }
-  messageForUser(userId: string, id: string): Promise<Message> { return this.db.serial(async () => { const row = await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=? AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?)", [id, userId]); if (!row) throw new HubError("message_not_found", 404); await this.requireMember(userId, row.conversation_id); return this.decodeMessage(row); }); }
+  messageForUser(userId: string, id: string): Promise<Message> {
+    return this.db.serial(() => this.messageForUserInTransaction(userId, id));
+  }
+  /** Caller holds db.serial or db.transaction. */
+  async messageForUserInTransaction(userId: string, id: string): Promise<Message> {
+    const row = await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=? AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?)", [id, userId]);
+    if (!row) throw new HubError("message_not_found", 404);
+    await this.requireMember(userId, row.conversation_id);
+    return this.decodeMessage(row);
+  }
   /** Queue operations already hold the database transaction and emit only after commit. */
   async queuedMessageInTransaction(id: string): Promise<Message> {
     const row = await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [id]);
