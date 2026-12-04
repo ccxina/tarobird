@@ -7,7 +7,11 @@ import type { HubConnection } from "./connection.js";
 import { HubHttpError, transientUploadError } from "./http-error.js";
 import { isRecordedVoiceFile } from "./voice-recording-marker.js";
 
-export type UploadSource = Pick<File, "name" | "size" | "type"> & { readChunk(start: number, end: number): Promise<Blob> };
+export type UploadSource = Pick<File, "name" | "size" | "type"> & {
+  readChunk(start: number, end: number): Promise<Blob>;
+  /** Set only for a prepared immutable file from the native share inbox. */
+  stagedSha256?: string;
+};
 type UploadConnection = Pick<HubConnection, "state" | "subscribe" | "http" | "resume" | "isClosed" | "beginFileTransfer">;
 export type UploadOptions = { signal?: AbortSignal; recovering?: (value: boolean) => void };
 export function formatFileLimit(bytes: number): string {
@@ -47,10 +51,17 @@ export async function uploadFile(connection: UploadConnection, conversationId: s
       try { return "readChunk" in file ? await file.readChunk(start, Math.min(file.size, end)) : file.slice(start, end); }
       catch (cause) { throw new Error(t("文件读取失败，请重新选择文件。"), { cause }); }
     };
-    const hash = sha256.create();
-    for (let start = 0; start < file.size; start += CHUNK_BYTES) { checkUpload(connection, options.signal); hash.update(new Uint8Array(await (await read(start, start + CHUNK_BYTES)).arrayBuffer())); }
+    let fileHash = "readChunk" in file ? file.stagedSha256 : undefined;
+    if (!fileHash || !/^[0-9a-f]{64}$/.test(fileHash)) {
+      const hash = sha256.create();
+      for (let start = 0; start < file.size; start += CHUNK_BYTES) {
+        checkUpload(connection, options.signal);
+        hash.update(new Uint8Array(await (await read(start, start + CHUNK_BYTES)).arrayBuffer()));
+      }
+      fileHash = bytesToHex(hash.digest());
+    }
     const mime = (file.type.split(";")[0] || "application/octet-stream").trim();
-    const metadata = JSON.stringify({ conversationId, name: file.name, mime, size: file.size, sha256: bytesToHex(hash.digest()), ...(connection.state.audioRecordingMarkerAvailable && /^audio\//i.test(mime) ? { recording: isRecordedVoiceFile(file) } : {}) });
+    const metadata = JSON.stringify({ conversationId, name: file.name, mime, size: file.size, sha256: fileHash, ...(connection.state.audioRecordingMarkerAvailable && /^audio\//i.test(mime) ? { recording: isRecordedVoiceFile(file) } : {}) });
     let id: string | undefined, failedSince: number | undefined, confirmed = 0;
     for (;;) {
       checkUpload(connection, options.signal);

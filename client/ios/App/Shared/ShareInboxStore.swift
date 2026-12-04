@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 
 /// Shared by the containing app and its Share extension. No device keys enter this container.
@@ -106,6 +107,17 @@ final class ShareInboxStore {
             pinned["mentions"] = mentions
         }
         if item["delivery"] == nil { item["delivery"] = pinned; try write(id, item) }
+        if let files = item["files"] as? [[String: Any]] {
+            let folder = try directory(id)
+            item["files"] = files.enumerated().map { index, file in
+                var verified = file
+                let stamp = verified.removeValue(forKey: "stagedModifiedAt") as? Double
+                let stored = folder.appendingPathComponent(String(index))
+                if let stamp, Self.matchesStagedFile(stored, file: file, modifiedAt: stamp) { return verified }
+                verified.removeValue(forKey: "stagedSha256")
+                return verified
+            }
+        }
         return item
     }
     func copyFile(_ source: URL, id: String, index: Int, name: String, mime: String, remaining: Int) throws -> [String: Any] {
@@ -120,23 +132,32 @@ final class ShareInboxStore {
         guard used + size <= 2 * maxBytes else { throw failure("share_inbox_full") }
         let target = try directory(id).appendingPathComponent(String(index))
         guard let input = InputStream(url: source), let output = OutputStream(url: target, append: false) else { throw failure("share_file_unavailable") }
-        input.open(); output.open(); defer { input.close(); output.close() }
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024); var written = 0
-        while true {
-            let count = input.read(&buffer, maxLength: buffer.count)
-            if count == 0 { break }; guard count > 0 else { throw failure("share_read_failed") }
-            written += count; guard written <= size else { throw failure("share_file_changed") }
-            try buffer.withUnsafeBufferPointer { ptr in
-                var offset = 0
-                while offset < count { let n = output.write(ptr.baseAddress!.advanced(by: offset), maxLength: count - offset); guard n > 0 else { throw failure("share_write_failed") }; offset += n }
+        var digest = SHA256()
+        do {
+            input.open(); output.open(); defer { input.close(); output.close() }
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024); var written = 0
+            while true {
+                let count = input.read(&buffer, maxLength: buffer.count)
+                if count == 0 { break }; guard count > 0 else { throw failure("share_read_failed") }
+                written += count; guard written <= size else { throw failure("share_file_changed") }
+                try buffer.withUnsafeBufferPointer { ptr in
+                    var offset = 0
+                    while offset < count { let n = output.write(ptr.baseAddress!.advanced(by: offset), maxLength: count - offset); guard n > 0 else { throw failure("share_write_failed") }; offset += n }
+                    digest.update(bufferPointer: UnsafeRawBufferPointer(start: ptr.baseAddress, count: count))
+                }
             }
+            guard written == size else { throw failure("share_file_changed") }
         }
-        guard written == size else { throw failure("share_file_changed") }
         #if os(iOS)
         try fm.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: target.path)
         #endif
         let safeName = name.replacingOccurrences(of: "[\\\\/\\p{Cc}]", with: "_", options: .regularExpression)
-        return ["name": Self.fitFileName(safeName), "type": String(mime.prefix(200)), "size": size]
+        var file: [String: Any] = ["name": Self.fitFileName(safeName), "type": String(mime.prefix(200)), "size": size]
+        if let modifiedAt = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970 {
+            file["stagedSha256"] = digest.finalize().map { String(format: "%02x", $0) }.joined()
+            file["stagedModifiedAt"] = modifiedAt
+        }
+        return file
     }
     private static func fitFileName(_ name: String) -> String {
         if name.isEmpty || name == "." || name == ".." { return "shared-file" }
@@ -158,6 +179,12 @@ final class ShareInboxStore {
         }
         if prefix.isEmpty { prefix = String("shared-file".prefix(available)) }
         return prefix + suffix
+    }
+    // Inbox copies are app-private and immutable after staging. If the file has
+    // disappeared or changed, omit its cached digest and let the upload verify bytes.
+    private static func matchesStagedFile(_ url: URL, file: [String: Any], modifiedAt: Double) -> Bool {
+        guard let size = file["size"] as? Int, let metadata = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) else { return false }
+        return metadata.isRegularFile == true && metadata.fileSize == size && metadata.contentModificationDate?.timeIntervalSince1970 == modifiedAt
     }
     func chunk(_ id: String, index: Int, offset: Int, length: Int) throws -> String {
         let item = try read(id)
