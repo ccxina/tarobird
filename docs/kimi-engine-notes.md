@@ -4,6 +4,14 @@ This document records the protocol evidence used to add Kimi Code CLI as a
 TaroCub engine. It is intentionally evidence-first: behavior is marked as
 verified only when it was observed against the locally installed binary.
 
+## Restart a conversation
+
+Send `/restart` in a Kimi chat to stop its current turn and close that chat's
+ACP worker. The next message loads the same native Kimi session in a new
+process. Other chats on the Bot keep running. The Host asks for confirmation
+for background work the adapter has detected before closing the worker. If the old process
+has yet to exit, send `/restart` again to retry closing it.
+
 ## Kimi 2.5.2 compatibility re-probe (2026-11-10)
 
 The current checkout uses ACP TypeScript SDK 2.4.0. The installed Kimi Code

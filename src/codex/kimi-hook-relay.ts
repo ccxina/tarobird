@@ -110,6 +110,7 @@ type InstalledPluginFile = {
 export type KimiHookRelayRuntime = {
   env: NodeJS.ProcessEnv;
   drainAcceptedEvents: () => Promise<void>;
+  pendingForSession?: (sessionId: string) => Promise<void> | undefined;
   close: () => Promise<void>;
 };
 
@@ -477,6 +478,7 @@ export async function startKimiHookRelay(options: {
   await ensureKimiHookRelayPlugin(options.engineHomePath);
   const token = randomBytes(32).toString("hex");
   let eventChain = Promise.resolve();
+  const pendingBySession = new Map<string, Promise<void>>();
   let closing = false;
   let closePromise: Promise<void> | undefined;
   const drainAcceptedEvents = async (): Promise<void> => {
@@ -522,9 +524,11 @@ export async function startKimiHookRelay(options: {
         return;
       }
       reply(response, 202, "accepted");
-      eventChain = eventChain.then(async () => {
-        await options.onEvent(event);
-      }).catch(() => undefined);
+      const accepted = eventChain.then(() => options.onEvent(event)).catch(() => undefined);
+      pendingBySession.set(event.sessionId, accepted);
+      eventChain = accepted.then(() => {
+        if (pendingBySession.get(event.sessionId) === accepted) pendingBySession.delete(event.sessionId);
+      });
     })();
   });
   server.on("clientError", (_error, socket) => socket.destroy());
@@ -555,6 +559,7 @@ export async function startKimiHookRelay(options: {
       [KIMI_HOOK_RELAY_TOKEN_ENV]: token,
     },
     drainAcceptedEvents,
+    pendingForSession: sessionId => pendingBySession.get(sessionId),
     close: () => {
       if (closePromise) {
         return closePromise;

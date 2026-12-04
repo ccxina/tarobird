@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { EngineSessionRestarts, observeEngineProcessExit } from "./engine-session-restart.js";
 import { EngineTurnCancelledError } from "./adapter.js";
 import { KimiContinuationPlanReader, parseKimiWireRecord } from "./kimi-plan-wire.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
@@ -66,6 +67,8 @@ import type {
   EngineApprovalDecision,
   EngineApprovalRequest,
   EngineSideSession,
+  EngineSessionRestartOptions,
+  EngineSessionRestartResult,
   EngineStreamEvent,
   ExternalSessionInfo,
   SideCapability,
@@ -125,6 +128,9 @@ type KimiWritable = NodeJS.WritableStream & {
 
 export type KimiChildProcess = {
   pid?: number;
+  readonly exitCode?: number | null;
+  readonly signalCode?: NodeJS.Signals | null;
+  once(event: "exit", listener: () => void): void;
   stdin?: KimiWritable;
   stdout?: KimiReadable;
   stderr?: KimiReadable;
@@ -367,6 +373,7 @@ type KimiAcpTerminalExitStatus = {
 type KimiAcpTerminal = {
   terminalId: string;
   sessionId: string;
+  foregroundTurnId?: number;
   child: ChildProcess;
   outputChunks: Array<{ text: string; byteLength: number }>;
   outputByteLength: number;
@@ -418,6 +425,7 @@ type KimiWorker = {
    *  the gap before pendingTurn is installed, so no idle release kills it. */
   turnReservations: number;
   sessionUpdateChain: Promise<void>;
+  pendingSessionUpdates: number;
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   tools: Map<string, KimiToolState>;
   backgroundTasks: Map<string, KimiBackgroundTask>;
@@ -2141,6 +2149,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   private readonly readBackgroundTaskOwnershipFn: ReadKimiBackgroundTaskOwnership;
   private readonly resolveTaskOriginFn: ResolveKimiTaskOrigin;
   private readonly readTaskReviewTextFn: ReadKimiTaskReviewText;
+  private readonly sessionRestarts = new EngineSessionRestarts();
   private readonly workers = new Map<string, KimiWorker>();
   private readonly pendingWorkers = new Map<string, Promise<KimiWorker>>();
   private readonly idleSweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -2303,7 +2312,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   private async withHistorySession<T>(sessionId: string, input: { workspaceOverride?: string; signal?: AbortSignal }, operation: (context: KimiHistoryContext) => Promise<T>, readOnly = false): Promise<T> {
     if (this.destroyed) throw new KimiHistoryError("not_ready");
     if (input.signal?.aborted) throw new KimiHistoryError("cancelled");
-    if (this.historySessions.has(sessionId) || this.pendingWorkers.has(sessionId)) throw new KimiHistoryError("busy");
+    if (this.historySessions.has(sessionId) || this.pendingWorkers.has(sessionId) || this.sessionRestartPending(sessionId)) throw new KimiHistoryError("busy");
     const worker = this.findWorkerForHook(sessionId);
     if (worker) { const busy = this.historyBusy(worker); if (busy) throw new KimiHistoryError(busy); }
     this.historySessions.add(sessionId);
@@ -2727,6 +2736,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   ): Promise<KimiWorker> {
     await this.waitForHistoryRead(sessionId, signal);
     if (this.historySessions.has(sessionId)) throw new KimiHistoryError("busy");
+    if (this.sessionRestartPending(sessionId)) throw new Error("Kimi session restart is pending");
     const claim = (worker: KimiWorker): KimiWorker => { worker.turnReservations += 1; return worker; };
     const settingsKey = JSON.stringify({ runtimeOptions, instructionSettingsKey });
     const existing = this.workers.get(sessionId);
@@ -2809,7 +2819,8 @@ export class KimiAcpAdapter implements CodexAdapter {
       return claim(await pending);
     }
 
-    const creation = this.createWorker(sessionId, workspacePath, runtimeOptions, settingsKey);
+    signal?.throwIfAborted();
+    const creation = this.createWorker(sessionId, workspacePath, runtimeOptions, settingsKey, signal);
     this.pendingWorkers.set(sessionId, creation);
     try {
       return claim(await creation);
@@ -2825,8 +2836,10 @@ export class KimiAcpAdapter implements CodexAdapter {
     workspacePath: string,
     runtimeOptions: KimiRuntimeOptions,
     settingsKey: string,
+    signal?: AbortSignal,
   ): Promise<KimiWorker> {
     const childEnv = await this.resolveWorkerChildEnv();
+    signal?.throwIfAborted();
     if (this.destroyed) {
       throw new Error("Adapter destroyed");
     }
@@ -2885,6 +2898,7 @@ export class KimiAcpAdapter implements CodexAdapter {
       pendingTurn: null,
       turnReservations: 0,
       sessionUpdateChain: Promise.resolve(),
+      pendingSessionUpdates: 0,
       onEngineEvent: undefined,
       tools: new Map(),
       backgroundTasks: new Map(),
@@ -3001,6 +3015,73 @@ export class KimiAcpAdapter implements CodexAdapter {
     }
   }
 
+  sessionRestartPending(sessionId: string): Promise<void> | undefined {
+    return this.sessionRestarts.exiting(sessionId);
+  }
+
+  async restartSession(sessionId: string, options?: EngineSessionRestartOptions): Promise<EngineSessionRestartResult> {
+    if (this.sessionRestartPending(sessionId)) return this.sessionRestarts.close(sessionId);
+    const worker = this.workers.get(sessionId);
+    if (this.historySessions.has(sessionId) || (!worker && this.pendingWorkers.has(sessionId))) return { outcome: "busy" };
+    if (!worker) return this.sessionRestarts.close(sessionId, undefined, options?.beforeStop);
+    // New work may have arrived while the owner was confirming earlier tasks.
+    if (worker.pendingSessionUpdates || this.hookRelayRuntime?.pendingForSession?.(sessionId)) return { outcome: "busy" };
+    if (this.restartImpact(worker).some(task => !options?.confirmedTaskIds?.has(task.id))) return { outcome: "busy" };
+    return this.sessionRestarts.close(sessionId, {
+      exited: observeEngineProcessExit(worker.child),
+      stop: () => {
+        if (!worker.removed) {
+          this.failWorker(worker, new EngineTurnCancelledError("Task was stopped by user"));
+          this.removeWorker(worker);
+        }
+        return this.killProcessTreeFn(worker.child.pid);
+      },
+    }, options?.beforeStop);
+  }
+
+  async listRestartTasks(sessionId: string): Promise<EngineTask[]> {
+    const worker = this.workers.get(sessionId);
+    if (!worker) return [];
+    if (worker.hookRelayActive && this.hookRelayRuntime) {
+      const relay = this.hookRelayRuntime;
+      const pending = relay.pendingForSession ? relay.pendingForSession(sessionId) : relay.drainAcceptedEvents();
+      if (pending) await withTimeout(pending, HOOK_RELAY_DRAIN_TIMEOUT_MS, "Kimi restart hook relay busy");
+    }
+    await withTimeout(this.drainKimiSessionUpdates(worker), HOOK_RELAY_DRAIN_TIMEOUT_MS, "Kimi restart updates busy");
+    await this.refreshIgnoredKimiHookTurnFromWire(worker);
+    return this.restartImpact(worker);
+  }
+
+  // A completed task can still own a live review or permission request. The
+  // App task list omits internal reviews and only retains 128 entries.
+  private restartImpact(worker: KimiWorker): EngineTask[] {
+    const tasks = new Map<string, EngineTask>();
+    const add = (type: string, key: string, label: string, kind: EngineTask["kind"]) => {
+      const id = createHash("sha256").update(JSON.stringify([worker.child.pid, type, key])).digest("hex");
+      if (!tasks.has(id)) tasks.set(id, { id, label, kind, mode: "background", status: "running", canStop: false, updatedAt: worker.lastActivityAt });
+    };
+    for (const id of worker.backgroundTasks.keys()) add("task", id, worker.taskListEntries.get(id)?.label || "Kimi background task", "unknown");
+    for (const id of worker.backgroundContinuations.keys()) add("task", id, "Kimi background review", "subagent");
+    const active = worker.activeHookTurn;
+    if (active?.originKind === "task" && !active.terminalObserved) {
+      if (active.continuationTaskId) add("task", active.continuationTaskId, "Kimi background review", "subagent");
+      else add("review", active.turnId, "Kimi background review", "subagent");
+    }
+    if (worker.ignoredHookTurn && this.isIgnoredKimiHookTurnRunning(worker, Date.now())) {
+      add("review", worker.ignoredHookTurn.turnId, "Kimi background review", "subagent");
+    }
+    for (const [id, approval] of [...worker.detachedQuestions, ...worker.detachedApprovalControllers]) {
+      if (approval.taskId) add("task", approval.taskId, "Kimi background task", "unknown");
+      else add("approval", id, "Kimi permission request", "unknown");
+    }
+    for (const terminal of worker.terminals.values()) {
+      if (!terminal.exitStatus && (!worker.pendingTurn || terminal.foregroundTurnId !== worker.pendingTurn.turnId)) {
+        add("terminal", terminal.terminalId, "Kimi terminal", "shell");
+      }
+    }
+    return [...tasks.values()];
+  }
+
   /**
    * Detached Kimi work of this session's live worker, for the App task list:
    * running tasks first by start, then those that ended within the tombstone
@@ -3055,7 +3136,7 @@ export class KimiAcpAdapter implements CodexAdapter {
    * side conversation; an idle parent worker is released exactly as the idle
    * reaper would release it, and its next turn reloads the same session. */
   private async releaseIdleKimiParent(sessionId: string): Promise<void> {
-    if (this.historySessions.has(sessionId)) throw new Error("busy");
+    if (this.historySessions.has(sessionId) || this.sessionRestartPending(sessionId)) throw new Error("busy");
     if (this.pendingWorkers.has(sessionId)) throw new Error("busy");
     let worker = this.findWorkerForHook(sessionId);
     if (!worker) return;
@@ -3068,7 +3149,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         HOOK_RELAY_DRAIN_TIMEOUT_MS,
         "Kimi Hook relay did not settle before releasing the parent",
       ).catch(() => { throw new Error("busy"); });
-      if (this.pendingWorkers.has(sessionId)) throw new Error("busy");
+      if (this.pendingWorkers.has(sessionId) || this.sessionRestartPending(sessionId)) throw new Error("busy");
       worker = this.findWorkerForHook(sessionId);
       if (!worker) return;
     }
@@ -3493,6 +3574,10 @@ export class KimiAcpAdapter implements CodexAdapter {
       env[variable.name] = variable.value;
     }
 
+    // Directory resolution may have yielded to a restart. Only the current
+    // worker can create and register a new terminal for this native session.
+    this.assertAcpTerminalSession(worker, request.sessionId);
+    if (this.sessionRestartPending(request.sessionId)) throw new Error("Kimi session restart is pending");
     const child = spawnEngine(request.command, request.args ?? [], {
       cwd: spawnCwd,
       env,
@@ -3512,6 +3597,7 @@ export class KimiAcpAdapter implements CodexAdapter {
     const terminal: KimiAcpTerminal = {
       terminalId: randomUUID(),
       sessionId: request.sessionId,
+      foregroundTurnId: worker.pendingTurn?.turnId,
       child,
       outputChunks: [],
       outputByteLength: 0,
@@ -3602,7 +3688,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   }
 
   private assertAcpTerminalSession(worker: KimiWorker, sessionId: string): void {
-    if (!worker.currentSessionId || worker.currentSessionId !== sessionId) {
+    if (worker.removed || !worker.currentSessionId || worker.currentSessionId !== sessionId) {
       throw new Error(`ACP terminal request does not belong to active session ${worker.currentSessionId ?? "unknown"}`);
     }
   }
@@ -4032,8 +4118,10 @@ export class KimiAcpAdapter implements CodexAdapter {
     if (notification.sessionId === worker.currentSessionId && notification.update.sessionUpdate === "config_option_update") {
       worker.configOptions = notification.update.configOptions;
     }
+    worker.pendingSessionUpdates++;
     const delivery = worker.sessionUpdateChain.then(async () => {
-      await this.handleSessionUpdate(worker, notification);
+      try { await this.handleSessionUpdate(worker, notification); }
+      finally { worker.pendingSessionUpdates--; }
     });
     worker.sessionUpdateChain = delivery.catch((error: unknown) => {
       console.error(`Kimi ACP session update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -6583,6 +6671,7 @@ export class KimiAcpAdapter implements CodexAdapter {
   }
 
   private rekeyWorker(worker: KimiWorker, sessionId: string): void {
+    if (worker.removed) return;
     for (const [key, candidate] of this.workers.entries()) {
       if (candidate === worker && key !== sessionId) {
         this.workers.delete(key);

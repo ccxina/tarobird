@@ -320,6 +320,8 @@ describe("Kimi hook relay", () => {
       });
       expect(response.status).toBe(202);
 
+      expect(runtime.pendingForSession?.("session-1")).toBeInstanceOf(Promise);
+      expect(runtime.pendingForSession?.("other-session")).toBeUndefined();
       let drainResolved = false;
       const drainPromise = runtime.drainAcceptedEvents().then(() => {
         drainResolved = true;
@@ -329,6 +331,7 @@ describe("Kimi hook relay", () => {
       releaseHandler?.();
       await drainPromise;
       expect(drainResolved).toBe(true);
+      expect(runtime.pendingForSession?.("session-1")).toBeUndefined();
     } finally {
       releaseHandler?.();
       await runtime.close();
