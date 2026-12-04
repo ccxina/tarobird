@@ -1051,7 +1051,7 @@ export function renderCoreNotificationCard(
   headerText: string,
   bodyText: string,
   locale: Locale = "zh",
-  background?: { origin: "bound" | "unattributed"; context: string; status?: string },
+  background?: { origin: "bound" | "unattributed"; context: string; status?: string; contentKind?: "command_output"; conversationWork?: true },
   profile: ChannelProfile = channelProfile(),
 ): Record<string, unknown> | null {
   if (profile !== channelProfile()) return withChannelProfile(profile, () => renderCoreNotificationCard(headerText, bodyText, locale, background));
@@ -1075,7 +1075,15 @@ export function renderCoreNotificationCard(
     : ["running", "in_progress"].includes(status ?? "") ? "running" : "unknown";
   return {
     schema: "2.0",
-    ...(background && channelProfile() === "gateway" ? { appBackgroundTask: { version: 1, origin: background.origin, status: backgroundStatus } } : {}),
+    ...(background && channelProfile() === "gateway" ? {
+      appBackgroundTask: {
+        version: 1,
+        origin: background.origin,
+        status: backgroundStatus,
+        ...(background.contentKind ? { contentKind: background.contentKind } : {}),
+        ...(background.conversationWork ? { conversationWork: true } : {}),
+      },
+    } : {}),
     config: { update_multi: true, summary: { content: headerText } },
     body: {
       direction: "vertical",

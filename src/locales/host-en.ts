@@ -690,6 +690,7 @@ export const HOST_EN = {
   "后续处理已中断。": "The follow-up process was interrupted.",
   "后续处理未完成。": "The follow-up process did not complete.",
   "引擎未确认最终状态。": "The engine did not confirm the final state.",
+  "正在继续处理。": "Continuing in the background.",
   "正在继续处理，可在过程详情查看公开步骤。": "Follow-up work is in progress. Public steps are available in the process details.",
   "子代理执行已结束。": "Subagent execution has finished.",
   "子代理过程": "Subagent process",

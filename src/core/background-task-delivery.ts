@@ -18,7 +18,7 @@ export async function deliverBackgroundTaskResponse(input: Parameters<typeof del
     const context = backgroundTaskContext(event, locale);
     const body = backgroundTaskBody(event, locale);
     const card = event.origin && context && input.channel.profile === "gateway"
-      ? renderCoreNotificationCard(renderBackgroundTaskHeader(locale, event.status), body, locale, { origin: event.origin, context, status: event.reason === "engine_exit" ? "interrupted" : event.status }, input.channel.profile) : undefined;
+      ? renderCoreNotificationCard(renderBackgroundTaskHeader(locale, event.status), body, locale, { origin: event.origin, context, status: event.reason === "engine_exit" ? "interrupted" : event.status, contentKind: event.contentKind }, input.channel.profile) : undefined;
     if (!card) {
       const delivery = await deliverCoreResponse(input);
       if (input.conversationKey) await finishScopedRunPresentation({ channel: input.channel, conversationKey: input.conversationKey, replyTo: input.replyTo }, event, delivery.ok);

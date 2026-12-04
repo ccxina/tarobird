@@ -8,6 +8,7 @@ import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
+import type { EngineStreamEvent } from "../../src/codex/adapter.js";
 import type { GatewayChannel } from "../../src/gateway/channel.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import { initializeHost } from "../../src/host-cli/setup.js";
@@ -22,7 +23,7 @@ const copy = {
 };
 
 async function openChat(browser: Browser, hub: HubServer, phone: boolean, english: boolean, title: string) {
-  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1360, height: 900 }, locale: english ? "en-US" : "zh-CN", serviceWorkers: "block" });
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1360, height: 900 }, locale: english ? "en-US" : "zh-CN", isMobile: phone, hasTouch: phone, serviceWorkers: "block" });
   const page = await context.newPage(), text = copy[english ? "en" : "zh"];
   await page.goto(hub.url);
   if (english) {
@@ -100,5 +101,89 @@ for (const phone of [false, true]) for (const english of [false, true]) test(`${
     for (const release of gates) release();
     await context?.close().catch(() => undefined);
     await gateway?.disconnect().catch(() => undefined); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const phone of [false, true]) test(`${phone ? "phone" : "desktop"}: Kimi stays working after two command results and the Host claims the follow-up once`, async ({ browser }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "kimi-autonomous-app-")), stateDir = path.join(root, "bot");
+  await mkdir(stateDir);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "kimi", locale: "en" }));
+  await initializeHost(root, "Demo Host");
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('bot','Kimi',?,'kimi')", [hashSecret(secret)]);
+  const chat = await hub.store.createConversation("owner", ["bot"], "Kimi review", "review-chat");
+  const sibling = await hub.store.createConversation("owner", ["bot"], "Separate conversation", "separate-chat");
+  let gateway: GatewayChannel | undefined;
+  let context: Awaited<ReturnType<typeof openChat>>["context"] | undefined;
+  let publish: ((event: EngineStreamEvent) => void | Promise<void>) | undefined;
+  let working = false, dispatched = 0;
+  try {
+    gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "bot", engine: "kimi", runtime: createCoreServiceRuntime(), bridge: {
+      canStartQueuedTurn: async () => !working,
+      handleAuthorizedMessage: async input => {
+        const first = ++dispatched === 1;
+        if (first) publish = input.onEngineEvent;
+        const text = first ? "The review has started." : "Here is the finished review.";
+        await input.onEngineEvent?.({ type: "assistant_text", text, delta: true });
+        return { text };
+      },
+    } });
+    const opened = await openChat(browser, hub, phone, true, chat.title); context = opened.context;
+    const page = opened.page;
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    const send = async (text: string) => {
+      await composer.fill(text);
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+      await expect(composer).toHaveValue("");
+    };
+    await send("Review both checks.");
+    const main = page.getByRole("main");
+    await expect(main.getByText("The review has started.", { exact: true })).toBeVisible();
+    await expect(page.locator(".header-activity")).toHaveText("");
+
+    for (const id of ["one", "two"]) await publish!({
+      type: "task_notification", taskId: id, status: "completed", origin: "bound", contentKind: "command_output",
+      text: `Sample command ${id} output\nsecond line`,
+    });
+    const scope = { id: "native-followup", kind: "background" } as const;
+    working = true;
+    await publish!({ type: "scoped", scope, origin: "bound", detached: true, conversationWork: true, event: { type: "scope_status", status: "running" } });
+    for (const toolName of ["Read", "Grep"]) await publish!({
+      type: "scoped", scope, origin: "bound", detached: true, conversationWork: true,
+      event: { type: "tool_use", toolName, toolUseId: toolName },
+    });
+    const activity = page.locator(".header-activity");
+    await expect(activity).toHaveText("Working in the background");
+    if (!phone) {
+      await expect(page.getByRole("button", { name: "Working 1 working conversations", exact: true })).toBeVisible();
+      await page.locator(`[data-conversation-id="${sibling.id}"]`).click();
+      await expect(activity).toHaveText("");
+      await page.locator(`[data-conversation-id="${chat.id}"]`).click();
+      await expect(activity).toHaveText("Working in the background");
+    }
+    await expect(main.getByText("Command output", { exact: true })).toHaveCount(2);
+    const output = main.getByRole("button", { name: "View command output", exact: true }).last();
+    await output.click();
+    await expect(page.getByRole("dialog", { name: "Command output" }).locator("pre")).toHaveText("Sample command two output\nsecond line");
+    await page.getByRole("button", { name: "Close full response", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "Command output" })).toHaveCount(0);
+
+    await send("Continue once.");
+    const queue = page.getByRole("button", { name: /Manage 1 pending messages/ });
+    await expect(queue).toBeVisible();
+    expect(dispatched).toBe(1);
+    await publish!({ type: "scoped", scope, origin: "bound", detached: true, conversationWork: true, event: { type: "scope_status", status: "done" } });
+    working = false;
+    await expect(main.getByText("Here is the finished review.", { exact: true })).toBeVisible();
+    await expect(activity).toHaveText("");
+    if (!phone) await expect(page.getByRole("button", { name: "Working", exact: true })).toBeVisible();
+    await expect.poll(async () => (await hub.store.snapshot("owner", chat.id)).messages.filter(message => message.authorType === "user").length).toBe(2);
+    expect(dispatched).toBe(2);
+  } finally {
+    await context?.close();
+    await gateway?.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
