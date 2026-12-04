@@ -25,10 +25,10 @@ import {
 } from "../runtime/custom-acp-agents.js";
 import { HubError } from "./store.js";
 
-function fingerprintCustomAgentSave(input: CustomAgentSaveInput): string {
+function fingerprintCustomAgentSave(input: CustomAgentSaveInput, op: "save" | "create"): string {
   return createHash("sha256")
     .update(JSON.stringify({
-      op: "save",
+      op,
       id: input.agent.id,
       name: input.agent.name,
       executable: input.agent.executable,
@@ -101,7 +101,10 @@ export class HubCustomAgents {
   }
 
   list(requestId?: string): CustomAgentsState {
-    const stored = this.read();
+    return this.view(this.read(), requestId);
+  }
+
+  private view(stored: StoredCustomAgentsFile, requestId?: string): CustomAgentsState {
     const env = this.envProvider();
     const revision = customAgentsRevision(stored.agents);
     const receipt = requestId && stored.receipt?.requestId === requestId ? stored.receipt : null;
@@ -129,17 +132,16 @@ export class HubCustomAgents {
     return probeCustomAcpAgent(input, { env: this.envProvider(), fallbackCwd: this.directory });
   }
 
-  async save(rawInput: CustomAgentSaveInput): Promise<{ state: CustomAgentsState; probe: CustomAgentProbeResult }> {
+  async save(rawInput: CustomAgentSaveInput, operation: "save" | "create" = "save"): Promise<{ state: CustomAgentsState; probe: CustomAgentProbeResult }> {
     const input = customAgentSaveInputSchema.parse(rawInput);
     const env = this.envProvider();
-    const fingerprint = fingerprintCustomAgentSave(input);
+    const fingerprint = fingerprintCustomAgentSave(input, operation);
 
     const buildReplayResponse = (stored: StoredCustomAgentsFile): { state: CustomAgentsState; probe: CustomAgentProbeResult } | null => {
-      const state = this.list(input.requestId);
+      if (stored.receipt?.requestId !== input.requestId) return null;
+      const state = this.view(stored, input.requestId);
       const saved = state.agents.find((a) => a.id === input.agent.id);
-      if (!verifyReplayReceipt(stored, input.requestId, fingerprint, () => sameLegacySavePayload(saved, input))) {
-        return null;
-      }
+      verifyReplayReceipt(stored, input.requestId, fingerprint, operation === "save" ? () => sameLegacySavePayload(saved, input) : undefined);
       if (!saved || !saved.capabilities) {
         throw new HubError("custom_agents_request_conflict", 409);
       }
@@ -158,28 +160,35 @@ export class HubCustomAgents {
     const fastReplay = buildReplayResponse(existing);
     if (fastReplay) return fastReplay;
 
-    // Probe BEFORE taking write lock / mutating state so failed setups never leave dirty files.
-    const probe = await probeCustomAcpAgent(
-      {
-        executable: input.agent.executable,
-        args: input.agent.args,
-        ...(input.agent.cwd ? { cwd: input.agent.cwd } : {}),
-      },
-      { env, fallbackCwd: this.directory },
-    );
-    if (!probe.ok) {
-      throw new HubError(`custom_agent_probe_failed:${probe.code}`, 400);
-    }
+    const probeAgent = async () => {
+      const result = await probeCustomAcpAgent(
+        {
+          executable: input.agent.executable,
+          args: input.agent.args,
+          ...(input.agent.cwd ? { cwd: input.agent.cwd } : {}),
+        },
+        { env, fallbackCwd: this.directory },
+      );
+      if (!result.ok) throw new HubError(`custom_agent_probe_failed:${result.code}`, 400);
+      return result;
+    };
+    const saveProbe = operation === "save" ? await probeAgent() : undefined;
 
     return withFileMutex(customAgentsFile(this.directory), async () => {
       const stored = this.read();
       const lockedReplay = buildReplayResponse(stored);
       if (lockedReplay) return lockedReplay;
 
+      if (operation === "create" && stored.agents.some(agent => agent.id === input.agent.id)) {
+        throw new HubError("custom_agent_id_exists", 409);
+      }
       const currentRevision = customAgentsRevision(stored.agents);
       if (input.revision !== currentRevision) {
         throw new HubError("custom_agents_revision_conflict", 409);
       }
+      // Keep create's check and probe in the same lock. A competing duplicate
+      // can neither launch its command nor replace the first registration.
+      const probe = saveProbe ?? await probeAgent();
       const nextEntry: StoredCustomAgent = {
         id: input.agent.id,
         name: input.agent.name,

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   customAgentProbeResultSchema,
   customAgentsStateSchema,
@@ -104,6 +104,7 @@ export function CustomAgentsSettings({
   const [probe, setProbe] = useState<CustomAgentProbeResult | null>(null);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+  const duplicateIdHint = useId();
   const generation = useRef(0);
 
   useEffect(() => {
@@ -152,6 +153,7 @@ export function CustomAgentsSettings({
   if (!owner || !supported) return null;
 
   const effectiveId = idTouched ? id.trim() : slugifyAgentId(name);
+  const duplicateId = !!registration && !!view?.agents.some(agent => agent.id === effectiveId);
 
   const runProbe = async () => {
     if (!executable.trim() || !online || busy) return;
@@ -182,7 +184,7 @@ export function CustomAgentsSettings({
   };
 
   const saveAgent = async () => {
-    if (!view || !online || busy) return;
+    if (!view || !online || busy || duplicateId) return;
     if (!name.trim() || !effectiveId || !executable.trim()) {
       setError(t("请填写名称、标识 ID 和主机可执行文件路径。"));
       return;
@@ -196,7 +198,7 @@ export function CustomAgentsSettings({
       const res = await connection.http<{ revision: string; receipt: { requestId: string; revision: string } | null; agents: CustomAgentEntry[]; probe?: CustomAgentProbeResult }>(
         "/api/settings/custom-agents",
         {
-          method: "PUT",
+          method: registration ? "POST" : "PUT",
           signal: timeoutSignal(20_000),
           body: JSON.stringify({
             requestId,
@@ -231,9 +233,11 @@ export function CustomAgentsSettings({
       if (gen !== generation.current) return;
       if (cause instanceof HubHttpError && cause.code.startsWith("custom_agent_probe_failed:")) {
         setError(probeFailureMessage(cause.code.slice("custom_agent_probe_failed:".length)));
-      } else if (cause instanceof HubHttpError && cause.code === "custom_agents_revision_conflict") {
-        setError(t("此主机的自定义 Agent 配置已变化，正在重新读取…"));
+      } else if (cause instanceof HubHttpError && (cause.code === "custom_agents_revision_conflict" || cause.code === "custom_agent_id_exists")) {
+        if (cause.code === "custom_agents_revision_conflict") setError(t("此主机的自定义 Agent 配置已变化，正在重新读取…"));
         await load();
+      } else if (registration && cause instanceof HubHttpError && cause.status === 404) {
+        setError(t("请更新主机后再从这里添加 CLI，或返回引擎列表选择已登记的 CLI。"));
       } else {
         setError(t("保存自定义 ACP Agent 失败，请检查配置后重试。"));
       }
@@ -335,12 +339,15 @@ export function CustomAgentsSettings({
               spellCheck={false}
               autoCapitalize="none"
               placeholder="genericagent"
+              aria-invalid={duplicateId || undefined}
+              aria-describedby={duplicateId ? duplicateIdHint : undefined}
               onChange={(e) => {
                 setIdTouched(true);
                 setId(e.target.value);
               }}
             />
           </label>
+          {duplicateId && <p id={duplicateIdHint} className="settings-warning" role="alert">{t("此标识 ID 已登记。请使用其他 ID，或返回引擎列表选择已登记的 CLI。")}</p>}
           <label>
             {t("主机可执行文件路径")}
             <input
@@ -401,7 +408,7 @@ export function CustomAgentsSettings({
             <button type="button" className="secondary" disabled={busy || !online || !executable.trim()} onClick={() => void runProbe()}>
               {t("测试连接")}
             </button>
-            <button type="button" className="primary" disabled={!view || busy || !online || !name.trim() || !effectiveId || !executable.trim()} onClick={() => void saveAgent()}>
+            <button type="button" className="primary" disabled={!view || busy || !online || duplicateId || !name.trim() || !effectiveId || !executable.trim()} onClick={() => void saveAgent()}>
               {t("验证并保存")}
             </button>
             <button type="button" className="secondary" disabled={busy} onClick={registration?.close ?? (() => { setAdding(false); setProbe(null); setError(""); })}>

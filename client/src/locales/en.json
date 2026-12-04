@@ -7670,6 +7670,8 @@
   "请填写名称、标识 ID 和主机可执行文件路径。": "Enter a display name, ID, and host executable path.",
   "自定义 ACP Agent 已验证并保存到此主机。": "Custom ACP agent verified and saved to this host.",
   "此主机的自定义 Agent 配置已变化，正在重新读取…": "Custom agent settings changed on this host. Reloading…",
+  "此标识 ID 已登记。请使用其他 ID，或返回引擎列表选择已登记的 CLI。": "This ID is already registered. Use a different ID, or return to the engine list to select the registered CLI.",
+  "请更新主机后再从这里添加 CLI，或返回引擎列表选择已登记的 CLI。": "Update the host to add a CLI here, or return to the engine list to select a registered CLI.",
   "保存自定义 ACP Agent 失败，请检查配置后重试。": "Could not save custom ACP agent. Check the configuration and try again.",
   "已从此主机移除「{0}」。": "Removed \"{0}\" from this host.",
   "移除自定义 Agent 失败，请刷新后重试。": "Could not remove custom agent. Refresh and try again.",

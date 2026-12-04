@@ -21,6 +21,8 @@ const profileIdx = args.indexOf("--profile");
 const profile = profileIdx >= 0 ? args[profileIdx + 1] : "genericagent";
 const storeIdx = args.indexOf("--store");
 const storeFile = storeIdx >= 0 ? args[storeIdx + 1] : null;
+const probeMarkerIdx = args.indexOf("--probe-marker");
+if (probeMarkerIdx >= 0) fs.writeFileSync(args[probeMarkerIdx + 1], "started");
 
 if (profile === "non-acp") {
   process.stdout.write("hello world, not json-rpc\\n");
@@ -270,6 +272,41 @@ describe("custom ACP agents (#339)", () => {
     expect(formatCustomAgentArgs(parsed)).toBe('/path/to/genericagent_acp_bridge.py --llm-no 0 --note "hello world"');
   });
 
+  it("registers an ACP id once without probing a duplicate or overwriting an existing launch command", async () => {
+    const { root, script } = await makeMockFixture();
+    const manager = new HubCustomAgents(root, () => process.env);
+    const agent = { id: "sample", name: "Sample CLI", executable: process.execPath, args: [script, "--profile", "genericagent"] };
+    const original = await manager.save({ requestId: "legacy-save", revision: manager.list().revision, agent });
+    const originalBytes = await readFile(customAgentsFile(root));
+    const duplicateMarker = path.join(root, "duplicate-probe");
+    const duplicate = { ...agent, name: "Another CLI", args: [script, "--profile", "full", "--probe-marker", duplicateMarker] };
+
+    await expect(manager.save({ requestId: "duplicate-create", revision: original.state.revision, agent: duplicate }, "create"))
+      .rejects.toMatchObject({ status: 409, message: "custom_agent_id_exists" });
+    expect(await readFile(customAgentsFile(root))).toEqual(originalBytes);
+    expect(existsSync(duplicateMarker)).toBe(false);
+
+    const attempts = ["first", "second"].map(label => ({
+      requestId: `create-${label}`,
+      revision: original.state.revision,
+      agent: { ...agent, id: "new-cli", args: [script, "--probe-marker", path.join(root, `probe-${label}`)] },
+    }));
+    const results = await Promise.allSettled(attempts.map(attempt => manager.save(attempt, "create")));
+    const winnerIndex = results.findIndex(result => result.status === "fulfilled");
+    expect(winnerIndex).toBeGreaterThanOrEqual(0);
+    expect(results[1 - winnerIndex]).toMatchObject({ status: "rejected", reason: { status: 409, message: "custom_agent_id_exists" } });
+    const winner = attempts[winnerIndex]!;
+    expect(existsSync(winner.agent.args[2]!)).toBe(true);
+    expect(existsSync(attempts[1 - winnerIndex]!.agent.args[2]!)).toBe(false);
+    const revision = manager.list().revision;
+    const replay = await manager.save(winner, "create");
+    expect(replay.state.receipt).toMatchObject({ requestId: winner.requestId, revision });
+    await expect(manager.save(winner)).rejects.toMatchObject({ status: 409, message: "custom_agents_request_conflict" });
+
+    const edit = await manager.save({ requestId: "explicit-edit", revision, agent: duplicate });
+    expect(edit.state.agents.find(entry => entry.id === agent.id)).toMatchObject(duplicate);
+  });
+
   it("probes GenericAgent-profile and full-profile ACP agents and rejects invalid setups without dirty state", async () => {
     const { root, script } = await makeMockFixture();
     const stateDir = path.join(root, "host-state");
@@ -363,6 +400,7 @@ describe("custom ACP agents (#339)", () => {
     for (const [method, urlPath, body] of [
       ["GET", "/api/settings/custom-agents", undefined],
       ["POST", "/api/settings/custom-agents/test", { executable: process.execPath, args: [script] }],
+      ["POST", "/api/settings/custom-agents", { requestId: "create-member", revision: "default", agent: { id: "ga", name: "GA", executable: process.execPath, args: [script] } }],
       ["PUT", "/api/settings/custom-agents", { requestId: "m1", revision: "default", agent: { id: "ga", name: "GA", executable: process.execPath, args: [script] } }],
       ["DELETE", "/api/settings/custom-agents/ga", { requestId: "m2", revision: "default" }],
     ] as const) {
@@ -423,6 +461,15 @@ describe("custom ACP agents (#339)", () => {
     });
     expect(staleRes.status).toBe(409);
 
+    const duplicateRes = await fetch(`${hubA.url}/api/settings/custom-agents`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerA}`, "content-type": "application/json" },
+      body: JSON.stringify({ ...savePayload, requestId: "create-duplicate", revision: saved.revision, agent: { ...savePayload.agent, executable: "missing-cli" } }),
+    });
+    expect(duplicateRes.status).toBe(409);
+    expect(await duplicateRes.json()).toMatchObject({ error: "custom_agent_id_exists" });
+    expect(hubA.customAgents.list().revision).toBe(saved.revision);
+
     // Host B remains completely isolated (0 custom agents)
     const listB = await fetch(`${hubB.url}/api/settings/custom-agents`, {
       headers: { authorization: `Bearer ${ownerB}` },
@@ -437,7 +484,16 @@ describe("custom ACP agents (#339)", () => {
       body: JSON.stringify({ requestId: "del-ga-1", revision: saved.revision }),
     });
     expect(delRes.status).toBe(200);
-    expect((await delRes.json() as { agents: unknown[] }).agents).toEqual([]);
+    const afterDelete = await delRes.json() as { revision: string; agents: unknown[] };
+    expect(afterDelete.agents).toEqual([]);
+
+    const createRes = await fetch(`${hubA.url}/api/settings/custom-agents`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerA}`, "content-type": "application/json" },
+      body: JSON.stringify({ ...savePayload, requestId: "create-after-delete", revision: afterDelete.revision }),
+    });
+    expect(createRes.status).toBe(200);
+    expect(await createRes.json()).toMatchObject({ agents: [savePayload.agent] });
   });
 
   it("supports multi-turn sessions, session/load across restarts, model selection, permission modes, and cancel in CustomAcpAdapter", async () => {

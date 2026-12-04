@@ -234,6 +234,34 @@ for (const viewport of [
         expect(await f.hub.store.db.all("SELECT id FROM bots")).toEqual([]);
         await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 
+        const registryPath = path.join(f.root, "custom-agents.json");
+        const registered = await readFile(registryPath);
+        await add.click();
+        await agentName.fill("Duplicate CLI");
+        await executable.fill(process.execPath);
+        await args.fill('-e "process.exit(1)"');
+        const agentId = registration.getByLabel("标识 ID（英文小写/数字/连字符）");
+        await agentId.fill("draft-bridge");
+        await expect(agentId).toHaveAttribute("aria-invalid", "true");
+        await expect(registration.getByRole("alert")).toContainText("此标识 ID 已登记");
+        await expect(save).toBeDisabled();
+        expect(await readFile(registryPath)).toEqual(registered);
+        await agentId.fill("second-cli");
+        await expect(save).toBeEnabled();
+
+        // An older Host still lists the registered CLI but has no create-only route.
+        const settingsUrl = `${f.hub.url}/api/settings/custom-agents`;
+        await page.route(settingsUrl, async route => {
+          if (route.request().method() === "POST") await route.fulfill({ status: 404, json: { error: "not_found" } });
+          else await route.continue();
+        });
+        await save.click();
+        await expect(registration.getByRole("alert")).toContainText("请更新主机后再从这里添加 CLI");
+        await page.unroute(settingsUrl);
+        expect(await readFile(registryPath)).toEqual(registered);
+        await registration.getByRole("button", { name: "取消", exact: true }).click();
+        await expect(engine).toHaveValue("custom-acp:draft-bridge");
+
         await draft.getByRole("button", { name: "创建 Bot", exact: true }).click();
         await expect(draft.getByText("Draft ACP Bot 已创建", { exact: true })).toBeVisible();
         expect(await f.hub.store.db.all("SELECT name, engine FROM bots")).toEqual([{ name: "Draft ACP Bot", engine: "custom-acp" }]);

@@ -2877,11 +2877,11 @@ export class HubServer {
         const includeOmp = url.searchParams.get("includeOmp") === "1";
         await reply(200, { ...view, engines: view.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) }); return;
       }
-      if (route === "/api/settings/custom-agents" && ["GET", "PUT"].includes(req.method ?? "")) {
+      if (route === "/api/settings/custom-agents" && ["GET", "PUT", "POST"].includes(req.method ?? "")) {
         await requireOwner();
-        if (req.method === "PUT") {
+        if (req.method === "PUT" || req.method === "POST") {
           const command = customAgentSaveInputSchema.parse(await this.jsonBody(req, 16_384));
-          const { state, probe } = await this.customAgents.save(command);
+          const { state, probe } = await this.customAgents.save(command, req.method === "POST" ? "create" : "save");
           await serial(async () => {
             await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [
               Date.now(), session.deviceId, "custom_agents.saved",
