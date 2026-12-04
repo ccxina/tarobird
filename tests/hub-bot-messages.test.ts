@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { request as httpRequest } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,8 @@ import { networkCanonical, networkManifestSchema } from "../src/client-protocol/
 import { parseBotDestination, resolveBotTarget, type BotLocalRequest, type BotPassport } from "../src/client-protocol/bot-messages.js";
 import { HubPromptQueue } from "../src/hub/prompt-queue.js";
 import { HubMaintenance } from "../src/hub/maintenance.js";
+import { RUN_FINAL_ANSWER_ELEMENT } from "../src/client-protocol/run.js";
+import { HubTeamworkRunner } from "../src/hub/teamwork-runner.js";
 
 let root: string, a: HubServer, b: HubServer, source: BotMessages;
 const guard = async () => undefined;
@@ -628,4 +630,201 @@ describe("cross-Bot input and active group discussions", () => {
     const direct = await target();
     expect((await send(direct.conversationId, "Direct task")).status).toBe("queued");
   });
+});
+
+it("runs a signed Teamwork handoff through approval and downloads the remote reply file", async () => {
+  const remoteChat = await target();
+  const localEntry = await a.store.createConversation("owner", ["source"], "Entry", "entry");
+  const localReview = await a.store.createConversation("owner", ["target"], "Review", "review");
+  const common = { kind: "conversation", hostName: "Host", botName: "Bot", x: 0, y: 0 };
+  const workflow = await a.teamworks.create("owner", {
+    config: {
+      name: "Signed Teamwork",
+      questionPolicy: "pause_branch",
+      nodes: [
+        { ...common, id: "entry", hostId: "local", hostPublicKey: a.auth.publicKey, botId: "source", conversationId: localEntry.id },
+        { ...common, id: "remote", hostId: "remote", hostPublicKey: b.auth.publicKey, botId: "target", conversationId: remoteChat.conversationId },
+        { ...common, id: "review", hostId: "local", hostPublicKey: a.auth.publicKey, botId: "target", conversationId: localReview.id },
+      ],
+      edges: [
+        { id: "out", fromNodeId: "entry", toNodeId: "remote", relation: "handoff" },
+        { id: "back", fromNodeId: "remote", toNodeId: "review", relation: "handoff" },
+      ],
+    },
+  });
+  const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+    localPublicKey: a.auth.publicKey, pollMs: 15, botMessages: source, attachments: a.attachments,
+    onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+  });
+  const findInput = (hub: HubServer, conversationId: string) => hub.store.db.get<{ id: string }>(
+    "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=?",
+    [conversationId],
+  );
+  try {
+    const active = await runner.start("owner", workflow.id, {});
+    const current = async () => (await a.teamworks.detail("owner", workflow.id)).runs.find(run => run.id === active.id);
+    await expect.poll(() => findInput(a, localEntry.id)).toBeDefined();
+    const entry = (await findInput(a, localEntry.id))!;
+    await a.store.publishBotMessage("source", { conversationId: localEntry.id, replyTo: entry.id, blocks: [{ type: "text", text: "Entry answer" }] });
+    await a.store.acknowledgeDelivery("source", entry.id);
+
+    await expect.poll(() => findInput(b, remoteChat.conversationId)).toBeDefined();
+    const remote = (await findInput(b, remoteChat.conversationId))!;
+    const card = await b.store.publishBotMessage("target", {
+      conversationId: remoteChat.conversationId, replyTo: remote.id,
+      blocks: [{
+        type: "card", title: "Approval needed", elements: [{
+          type: "button", text: "Allow", actionId: "allow", value: { cctb_lark: "approval", requestId: "approval", decision: "allow_once" },
+        }],
+      }],
+    });
+    await expect.poll(async () => (await current())?.nodeStates.remote).toMatchObject({
+      status: "blocked",
+      lastInputMessageId: remote.id,
+      lastInputClientMsgId: (await b.store.messageForUser("owner", remote.id)).clientMsgId,
+      pendingApproval: { messageId: card.id, title: "Approval needed" },
+    });
+    expect(await findInput(a, localReview.id)).toBeUndefined();
+
+    const bytes = Buffer.from("Verified remote attachment");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const file = await b.attachments.create("owner", { conversationId: remoteChat.conversationId, name: "remote.txt", mime: "text/plain", size: bytes.length, sha256 });
+    await b.attachments.putChunk("owner", file.id, 0, bytes);
+    await b.attachments.complete("owner", file.id);
+    await b.store.publishBotMessage("target", { id: card.id, conversationId: remoteChat.conversationId, blocks: [{ type: "card", elements: [] }] });
+    await b.store.publishBotMessage("target", {
+      conversationId: remoteChat.conversationId, replyTo: remote.id,
+      blocks: [{ type: "text", text: "**Team work Auto-Resolved** internal audit" }],
+    });
+    await b.store.publishBotMessage("target", {
+      conversationId: remoteChat.conversationId, replyTo: remote.id,
+      blocks: [
+        { type: "card", title: "Native run", elements: [
+          { type: "markdown", text: "Progress log should stay on the remote Host" },
+          { type: "markdown", name: RUN_FINAL_ANSWER_ELEMENT, text: "Remote answer" },
+        ], extra: { nativeRun: { version: 1, id: "remote_native_run", revision: 2, phase: "done",
+          startedAt: 1, updatedAt: 2, count: 1, completed: 1, failed: 0, truncated: false } } },
+        { type: "file", attachmentId: file.id, name: "remote.txt", mime: "text/plain", size: bytes.length },
+      ],
+    });
+    await b.store.acknowledgeDelivery("target", remote.id);
+
+    await expect.poll(() => findInput(a, localReview.id)).toBeDefined();
+    const review = (await findInput(a, localReview.id))!;
+    const delivery = await a.store.messageForUser("owner", review.id);
+    expect(delivery.blocks).toEqual(expect.arrayContaining([expect.objectContaining({ type: "text", text: expect.stringContaining("Remote answer") })]));
+    expect(JSON.stringify(delivery.blocks)).not.toContain("internal audit");
+    expect(JSON.stringify(delivery.blocks)).not.toContain("Progress log");
+    const deliveredFile = delivery.blocks.find(block => block.type === "file");
+    expect(deliveredFile).toMatchObject({ name: "remote.txt", size: bytes.length });
+    const readback = await a.attachments.download({ userId: "owner" }, deliveredFile!.attachmentId);
+    expect(await readFile(readback.path)).toEqual(bytes);
+    const remoteState = (await current())?.nodeStates.remote;
+    expect(remoteState?.status).toBe("completed");
+    expect(remoteState?.pendingApproval).toBeUndefined();
+
+    await a.store.publishBotMessage("target", { conversationId: localReview.id, replyTo: review.id, blocks: [{ type: "text", text: "Reviewed" }] });
+    await a.store.acknowledgeDelivery("target", review.id);
+    await expect.poll(async () => (await current())?.status).toBe("completed");
+  } finally {
+    runner.close();
+  }
+});
+
+it("does not borrow a granted source Bot when a Teamwork entry is remote", async () => {
+  const remoteChat = await target();
+  const workflow = await a.teamworks.create("owner", {
+    config: {
+      name: "Remote entry",
+      nodes: [{
+        kind: "conversation", id: "remote", hostId: "remote", hostPublicKey: b.auth.publicKey, hostName: "Windows",
+        botId: "target", botName: "Target", conversationId: remoteChat.conversationId, x: 0, y: 0,
+      }],
+      edges: [],
+    },
+  });
+  const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+    localPublicKey: a.auth.publicKey, botMessages: source,
+    onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+  });
+  try {
+    await runner.start("owner", workflow.id, {});
+    await expect.poll(async () => (await a.teamworks.detail("owner", workflow.id)).runs[0]).toMatchObject({
+      status: "failed", nodeStates: { remote: { status: "failed", error: "cross_host_source_bot_required" } },
+    });
+    expect(await b.store.db.all("SELECT message_id FROM deliveries")).toEqual([]);
+  } finally {
+    runner.close();
+  }
+});
+
+it("refuses to sign a remote Teamwork merge containing output from different local Bots", async () => {
+  const remoteChat = await target();
+  await b.botMessages.grant({ sourceHost: "Mac", sourceBot: "target", targetBot: "target" }, guard);
+  const local = await Promise.all(["source", "target"].map(bot => a.store.createConversation("owner", [bot], bot, `merge_${bot}`)));
+  const common = { kind: "conversation", hostName: "Host", botName: "Bot", x: 0, y: 0 };
+  const workflow = await a.teamworks.create("owner", {
+    config: {
+      name: "Mixed source merge",
+      nodes: [
+        ...local.map((conversation, index) => ({
+          ...common, id: `branch_${index}`, hostId: "a", hostPublicKey: a.auth.publicKey,
+          botId: index === 0 ? "source" : "target", conversationId: conversation.id,
+        })),
+        { ...common, id: "remote", hostId: "b", hostPublicKey: b.auth.publicKey, botId: "target", conversationId: remoteChat.conversationId },
+      ],
+      edges: local.map((_conversation, index) => ({ id: `merge_${index}`, fromNodeId: `branch_${index}`, toNodeId: "remote", relation: "merge" })),
+    },
+  });
+  const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+    localPublicKey: a.auth.publicKey, pollMs: 15, botMessages: source,
+    onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+  });
+  try {
+    await runner.start("owner", workflow.id, {});
+    const sent = () => a.store.db.all<{ messageId: string; botId: string; conversationId: string }>(
+      "SELECT d.message_id AS messageId,d.bot_id AS botId,m.conversation_id AS conversationId FROM deliveries d JOIN messages m ON m.id=d.message_id",
+    );
+    await expect.poll(async () => (await sent()).length).toBe(2);
+    for (const item of await sent()) {
+      await a.store.publishBotMessage(item.botId, {
+        conversationId: item.conversationId, replyTo: item.messageId, blocks: [{ type: "text", text: `Reply from ${item.botId}` }],
+      });
+      await a.store.acknowledgeDelivery(item.botId, item.messageId);
+    }
+    await expect.poll(async () => (await a.teamworks.detail("owner", workflow.id)).runs[0]).toMatchObject({
+      status: "failed", nodeStates: { remote: { status: "failed", error: "cross_host_source_bot_required" } },
+    });
+    expect(await b.store.db.all("SELECT message_id FROM deliveries")).toEqual([]);
+  } finally {
+    runner.close();
+  }
+});
+
+it("preserves the delegated turn outcome when Teamwork asks for a reply", async () => {
+  const chat = await target();
+  const sent = await send(chat.conversationId);
+  await b.store.publishBotMessage("target", {
+    conversationId: chat.conversationId, replyTo: sent.messageId,
+    blocks: [{ type: "text", text: "Draft before timeout" }],
+  });
+  await b.store.acknowledgeDelivery("target", sent.messageId, { outcome: "runtime_limit", limitMinutes: 1 });
+  const request = { messageId: sent.messageId };
+  const legacy = await call(input("wait", request, chat.conversationId));
+  const teamwork = await call(input("wait", { ...request, teamworkReply: true }, chat.conversationId));
+  expect(legacy).toMatchObject({ status: "completed", turnOutcome: "runtime_limit", limitMinutes: 1, replyReceived: true });
+  expect(teamwork).toEqual({ ...legacy, teamworkFailed: true });
+});
+
+it("long-polls signed Bot replies without blocking publication or multiplying audit rows", async () => {
+  const chat = await target();
+  const sent = await send(chat.conversationId);
+  const wait = call(input("wait", { messageId: sent.messageId, waitMs: 1_000 }, chat.conversationId));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await b.store.publishBotMessage("target", {
+    conversationId: chat.conversationId, replyTo: sent.messageId, blocks: [{ type: "text", text: "Finished during wait" }],
+  });
+  await b.store.acknowledgeDelivery("target", sent.messageId);
+  await expect(wait).resolves.toMatchObject({ status: "completed", text: "Finished during wait" });
+  expect(await b.store.db.all("SELECT 1 FROM audit_log WHERE kind='bot-message.wait'")).toHaveLength(1);
 });

@@ -23,13 +23,14 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { z } from "zod";
-import { AUDIO_RECORDING_CAPABILITY, MAX_FRAME_BYTES, conversationSchema, idSchema, jsonSchema, messageSchema, type Conversation, type Json, type Message } from "../client-protocol/index.js";
+import { AUDIO_RECORDING_CAPABILITY, MAX_FRAME_BYTES, conversationSchema, idSchema, jsonSchema, messageSchema, type Conversation, type Json } from "../client-protocol/index.js";
 import { JsonStore } from "../state/json-store.js";
 import { isLoopback } from "../hub/network.js";
 import { EXTERNAL_ROUTE_ALERT_UNCONFIGURED, botRuntimeStatusSchema } from "../client-protocol/instance.js";
 import { AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, agentBusDispatchSchema, type AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { GROUP_DISCUSSION_WORKER_CAPABILITY, groupDiscussionDispatchSchema, type GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
 import { groupLocalSessionDispatchSchema, type GroupLocalSessionDispatch } from "../client-protocol/group-members.js";
+import { teamworkTurnSchema } from "../client-protocol/teamwork-turn.js";
 
 const requestSchema = z.object({ v: z.literal(1), type: z.literal("instance.request"), id: idSchema, method: z.string(), params: jsonSchema });
 const journalSchema = z.object({ requests: z.array(requestSchema) });
@@ -43,11 +44,13 @@ type JournalUpdate = {
   resolve: () => void;
   reject: (error: unknown) => void;
 };
+const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional() });
+export type GatewayDeliveryMessage = z.infer<typeof gatewayDeliveryMessageSchema>;
 const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.ready"), capabilities: z.array(z.string()).optional(), quotaProofKey: z.string().regex(QUOTA_ACCOUNT_KEY_HEX).optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.queue"), conversationId: idSchema }),
   z.object({ v: z.literal(1), type: z.literal("instance.result"), id: idSchema, result: jsonSchema.optional(), error: z.string().optional() }),
-  z.object({ v: z.literal(1), type: z.literal("instance.message"), workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), message: messageSchema, conversation: conversationSchema, ticketNotice: z.boolean().optional(), agentBus: agentBusDispatchSchema.optional(), groupDiscussion: groupDiscussionDispatchSchema.optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }),
+  z.object({ v: z.literal(1), type: z.literal("instance.message"), workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), message: gatewayDeliveryMessageSchema, conversation: conversationSchema, ticketNotice: z.boolean().optional(), agentBus: agentBusDispatchSchema.optional(), groupDiscussion: groupDiscussionDispatchSchema.optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.call"), id: idSchema, method: z.string(), params: jsonSchema, timeoutMs: z.number().int().positive().optional() }),
   z.object({ v: z.literal(1), type: z.literal("pong") }),
 ]);
@@ -130,7 +133,7 @@ export class GatewayTransport {
   /** Includes admission/approval and publication persistence before runtime
    * activeRuns is populated, so an idle drain cannot cut off accepted work. */
   isBusy(): boolean { return this.receiving > 0 || this.pending.size > 0 || this.journal.length > 0 || this.bootPending || this.partialFrame; }
-  onMessage?: (message: Message, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
+  onMessage?: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
   onQueue?: (conversationId: string) => void;
   onCall?: (method: string, params: Json, meta?: GatewayCallMeta) => Promise<Json>;
   /** Once per process attachment, after old publications and before new input. */
@@ -427,8 +430,8 @@ export class GatewayTransport {
    * on reattachment through GatewayReceipts, just like a lost push delivery. */
   async takeQueued(
     conversationId: string,
-    onAccepted?: (payload: { message: Message; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean }) => void,
-  ): Promise<{ message: Message; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean } | null> {
+    onAccepted?: (payload: { message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean }) => void,
+  ): Promise<{ message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean } | null> {
     this.throwIfStopped();
     if (!this.capabilities.includes(PROMPT_QUEUE_PULL_CAPABILITY)) throw new Error("queue_unsupported");
     const ws = this.ws;
@@ -438,7 +441,7 @@ export class GatewayTransport {
     const timer = setTimeout(() => { this.pending.get(id)?.reject(new Error("gateway_queue_timeout")); this.pending.delete(id); this.transient.delete(id); ws.terminate(); }, 10_000); timer.unref();
     this.send({ v: 1, type: "instance.request", id, method: "queue.take", params: { conversationId } });
     try {
-      const parsed = z.object({ message: messageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }).nullable().parse(await result);
+      const parsed = z.object({ message: gatewayDeliveryMessageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }).nullable().parse(await result);
       if (parsed) onAccepted?.(parsed);
       return parsed;
     } finally {

@@ -37,7 +37,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
   </tr>
   <tr>
     <td valign="top"><b>Agent 之间互相沟通</b><br>Bot 之间可以互发消息、托付任务、回传结果，同一台电脑或跨电脑都行。</td>
-    <td valign="top"><b>群组与多 Bot 协作</b><br>多 Bot 同群、按话题讨论，群成员可来自不同主机，也可用 Agent Bus 编排流程。</td>
+    <td valign="top"><b>群组与多 Bot 协作</b><br>多 Bot 同群、按话题讨论，群成员可来自不同主机，也可用 Team work（原 Agent Bus 升级）编排跨主机可视化工作流。</td>
     <td valign="top"><b>全览与 ADHD</b><br>按主机和状态看全部对话，或让最多 12 个对话同屏并行。</td>
   </tr>
 </table>
@@ -77,7 +77,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 - **请另一个 Bot 帮忙。** 直接对 Bot 说“请审阅 Bot 检查一下这份草稿”。请求和回复都以消息往来，发起的 Bot 拿到结果后继续工作。
 - **一键让本机 Bot 互通。** 授权按方向生效。会话工作区的 **Bot 通信** 标签可以一键开通本机所有 Bot 相互通信；需要收回某个方向时，在 **设置 → Bot 消息授权** 里撤销。
 - **每次往来都看得到。** 同一个标签列出每个 Bot 托付了什么、对方回了什么、谁来找这边帮忙，以及每条消息的送达状态，没有暗箱操作。
-- **还有更多协作方式。** 把几个 Bot 拉进[群组](#group-chats)，用 [Agent Bus](#agent-bus-workspace) 编排可视化流程，或把目标交给[幕僚长](#chancellor)，由它拆成工单分给其他 Bot。
+- **还有更多协作方式。** 把几个 Bot 拉进[群组](#group-chats)，在 [Team work](#teamwork-workspace)（原 Agent Bus 入口升级，内含旧版 Agent Bus 过渡入口）中拖拽编排跨主机可视化流程，或把目标交给[幕僚长](#chancellor)，由它拆成工单分给其他 Bot。
 
 <h3 align="center">跨多台电脑</h3>
 
@@ -98,7 +98,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 </p>
 <p align="center"><sub>隔离主机上的真实设置与签名授权，使用虚构演示数据，未运行模型 · 也可通过 <a href="docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机">CLI 授权</a></sub></p>
 
-Agent Bus 流程仍在同一台主机内运行；跨主机协作通过 Bot 直接互发消息、跨主机群组和幕僚长委派完成。[授权与恢复](docs/client/cross-host-message-permissions.md) · [组网设置](docs/details.zh-CN.md#私有网络) · [命令与投递规则](docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机)
+Team work 画布已全面支持网络内跨主机多会话协作，并在界面内提供按 Bot/Host 方向精确勾选开启跨主机通信；原 Agent Bus 保留过渡入口。[Team work 设计文档](docs/teamwork-design.md) · [授权与恢复](docs/client/cross-host-message-permissions.md) · [组网设置](docs/details.zh-CN.md#私有网络) · [命令与投递规则](docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机)
 
 <a id="adhd-workspace"></a>
 <h3 align="center">ADHD · 多对话并行面板</h3>
@@ -122,18 +122,21 @@ Agent Bus 流程仍在同一台主机内运行；跨主机协作通过 Bot 直�
 </p>
 <p align="center"><sub>桌面端 · 真实界面、演示数据 · 点头像即在对应主机上打开那段对话</sub></p>
 
+<a id="teamwork-workspace"></a>
 <a id="agent-bus-workspace"></a>
-<h3 align="center">Agent Bus · 可视化多 Bot 协作</h3>
-<p align="center">为每个环节分配任务，清晰呈现 Bot 之间的接力。<br>从侧栏打开已保存的 Bus，成员对话与协作流程同屏呈现。</p>
+<h3 align="center">Team work · 跨主机可视化多会话工作流</h3>
+<p align="center">把网络内任意主机的已有会话或 Bot 拖进大画布，用自适应动态连线串联起协作工作流。<br>原 Agent Bus 位置升级为 Team work，并在界面内保留旧版 Agent Bus 过渡入口。</p>
 
 <p align="center">
   <a href="assets/product/agent-bus-zh.png"><img src="assets/product/agent-bus-demo-zh.gif" width="100%" alt="Agent Bus 演示：已保存的产品简报流程与三个成员面板；切到「配置」查看每个环节的 Bot 与任务，再回到「运行」查看 Codex 协调、Kimi 已完成、Claude 正在写简报"></a>
 </p>
-<p align="center"><sub>桌面端专属 · macOS / Windows · 真实界面录制，使用演示数据与模拟运行状态 · <a href="assets/product/agent-bus-zh.png">查看原图</a> · <a href="assets/product/agent-bus-setup-zh.png">成员配置</a></sub></p>
+<p align="center"><sub>桌面端 · macOS / Windows · 上图为旧版 Agent Bus 演示；新版 Team work 完整规范见 <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
 
-- **编排协作流程。** 提供单次委派、并行分工、串联步骤、交叉验证与研究团队五种模式；每个环节绑定 Bot 与记录对话，并配置独立任务。
-- **进度一目了然。** 流程图实时显示各环节状态，对话面板呈现输出；保存的 Bus 可随时复用，关闭面板不会中止协作。
-- **同一主机内运行。** 成员在独立会话中执行，结果写入对应对话。[设计与使用](docs/client/agent-bus-workspace-2026-10-18.md) · [分环节任务](docs/client/agent-bus-stage-tasks-2026-10-19.md)
+- **自由拖入会话或 Bot（跨网络全主机）。** 拖入已有会话直接复用上下文，拖入 Bot 自动在对应主机新建专属对话；支持网络内所有可见主机的会话与 Bot。
+- **点击连线在线上安排任务。** 支持顶部总任务输入 + 点击任意连线编辑交接指令与关系（串联交接、并行分发、多路汇聚、有界审查回路），支持按次触发任务流（默认）与常驻监听流。
+- **乱中整齐的摆放与自适应动态连线。** 平时可自由拖拽（带轻磁吸对齐与防重叠），并可一键平滑切换横向流、竖向流、环形围坐与自由微整；连线按距离与拓扑自动在直线、平滑曲线与双向分离弧间切换，执行中带流动光效，清晰区分待机、运行中、已完成、未授权、失败与断开连接状态。
+- **跨主机精确方向就地勾选放行。** 检测到不同主机 Bot 间未开启跨主机通信时，连线和权限栏直接提示并支持按 `源 Host/Bot → 目标 Host/Bot` 精确勾选开启。
+- **工作流内自主回答 `AskUserQuestion`。** 默认策略会自动回答受支持的提问卡，并保留假设供事后查阅。需要人工回答时，可选暂停策略。[Team work 设计文档](docs/teamwork-design.md) · [旧版 Agent Bus 说明](docs/client/agent-bus-workspace-2026-10-18.md)
 
 <p align="center"><sub>截图为真实界面，使用演示数据 · <a href="assets/product/README.md">截图来源</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD 设计与验证</a></sub></p>
 

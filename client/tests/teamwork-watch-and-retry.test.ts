@@ -1,0 +1,160 @@
+import type { TeamworkRun } from "../../src/client-protocol/teamwork.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { type Message } from "../../src/client-protocol/index.js";
+import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
+import { initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
+import { withChannelProfile } from "../../src/core/channel-profile.js";
+import { createRunRecord } from "../../src/core/run-record.js";
+import { translateCard } from "../../src/gateway/card-translator.js";
+import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
+
+function fixture(mode: "watch" | "manual" = "watch", reverse = false) {
+  vi.useFakeTimers();
+  const nodes = ["a", "b"].map(id => ({
+    id, kind: "conversation", hostId: "host", hostPublicKey: "pk", hostName: "Host",
+    botId: "bot_" + id, botName: id, conversationId: "conv_" + id, x: 0, y: 0,
+  }));
+  const edges = [{ id: "ab", fromNodeId: "a", toNodeId: "b" }];
+  if (reverse) edges.push({ id: "ba", fromNodeId: "b", toNodeId: "a" });
+  const workflow = teamworkWorkflowConfigSchema.parse({ name: "Delivery", triggerMode: mode, nodes, edges });
+  const messages: Record<string, Message[]> = { conv_a: [], conv_b: [] };
+  const send = vi.fn(async (payload: { clientMsgId: string; conversationId: string }) => {
+    messages[payload.conversationId]!.push(message("user_" + payload.clientMsgId, payload.conversationId, {
+      authorType: "user", authorId: "owner", clientMsgId: payload.clientMsgId,
+    }));
+  });
+  const host = {
+    host: { id: "host", publicKey: "pk" },
+    connection: {
+      state: { status: "online" },
+      cache: { messages: async (id: string) => [...messages[id]!] },
+      send, subscribe: () => () => undefined,
+    },
+  };
+  const callbacks: TeamworkOrchestratorCallbacks = {
+    getHosts: () => [host] as unknown as ReturnType<TeamworkOrchestratorCallbacks["getHosts"]>,
+    onNodeConversationBound: vi.fn(),
+    onRunUpdate: vi.fn(),
+  };
+  const orchestrator = new TeamworkOrchestrator();
+  const start = (goal = "") => orchestrator.start({ workflowId: "workflow", workflow, goal, callbacks });
+  return { orchestrator, workflow, messages, send, callbacks, start };
+}
+
+function message(id: string, conversationId: string, overrides: Partial<Message> = {}): Message {
+  return {
+    id, conversationId, authorId: "bot_a", authorType: "bot", status: "complete", version: 1,
+    createdAt: Date.now(), blocks: [{ type: "text", text: id }], ...overrides,
+  };
+}
+
+function input(id: string, clientMsgId: string): Message {
+  return message(id, "conv_a", { authorType: "user", authorId: "owner", clientMsgId });
+}
+
+afterEach(() => vi.useRealTimers());
+
+it("rejects a cycle of ordinary edges even beside a valid bounded review edge", () => {
+  const { workflow } = fixture();
+  const review = { id: "review", fromNodeId: "b", toNodeId: "a", relation: "review_loop" };
+  expect(teamworkWorkflowConfigSchema.safeParse({ ...workflow, edges: [...workflow.edges, review] }).success).toBe(true);
+  const third = { ...workflow.nodes[0]!, id: "c" };
+  const cyclic = { ...workflow, nodes: [...workflow.nodes, third], edges: [
+    ...workflow.edges, review, { id: "bc", fromNodeId: "b", toNodeId: "c", relation: "broadcast" },
+    { id: "ca", fromNodeId: "c", toNodeId: "a", relation: "merge" },
+  ] };
+  expect(teamworkWorkflowConfigSchema.safeParse(cyclic).success).toBe(false);
+});
+
+it("forwards the owning Bot's final reply, queues busy handoffs and excludes consultation replies", async () => {
+  const { orchestrator, messages, start } = fixture();
+  const complete: Array<() => void> = [];
+  const execute = vi.spyOn(orchestrator as unknown as { executeNodeTurn: (input: { prompt: string }) => Promise<{ output: string; artifacts: [] }> }, "executeNodeTurn")
+    .mockImplementation(() => new Promise(resolve => complete.push(() => resolve({ output: "", artifacts: [] }))));
+  await start();
+  messages.conv_a!.push(
+    input("request1", "ordinary1"),
+    message("wrong_bot", "conv_a", { authorId: "bot_intruder", replyTo: "request1" }),
+    message("intermediate", "conv_a", { replyTo: "request1" }),
+    message("final_first", "conv_a", { replyTo: "request1", status: "streaming" }),
+    input("ask", "twupq_a1"),
+    message("consultation", "conv_a", { replyTo: "ask" }),
+  );
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(execute).not.toHaveBeenCalled();
+  messages.conv_a![3]!.status = "complete";
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(execute.mock.calls[0]![0].prompt).toContain("final_first");
+  expect(execute.mock.calls[0]![0].prompt).not.toMatch(/wrong_bot|intermediate|consultation/);
+  messages.conv_a!.push(input("request2", "ordinary2"), message("final_second", "conv_a", { replyTo: "request2" }));
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(execute).toHaveBeenCalledTimes(1);
+  complete.shift()!();
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(execute.mock.calls[1]![0].prompt).toContain("final_second");
+  orchestrator.stop();
+  complete.shift()!();
+});
+
+it.each([
+  ["full", renderCoreRunCard],
+  ["compact", renderCoreRunCardCompact],
+] as const)("hands off the final answer from a real Core run card (%s)", async (_kind, render) => {
+  const { orchestrator, messages, start, send } = fixture();
+  await start();
+  const state = initialCoreRunState("conv_a");
+  state.nativeRun = createRunRecord();
+  state.status = "done";
+  state.resultText = "canonical native answer";
+  state.goalObjective = "native goal banner";
+  state.reasoning = { active: false, content: "private intermediate thinking" };
+  const source = withChannelProfile("gateway", () => render(state, "en"));
+  const { appRun, ...fallback } = JSON.parse(JSON.stringify(source)) as Record<string, unknown>;
+  const card = translateCard(fallback);
+  card.extra = { ...card.extra, nativeRun: (appRun as { summary: unknown }).summary };
+  messages.conv_a!.push(input("request_native", "native"), message("reply_native", "conv_a", {
+    replyTo: "request_native", blocks: [card],
+  }), message("native-intermediate-last-in-cache", "conv_a", { replyTo: "request_native" }));
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: expect.stringContaining("canonical native answer"),
+  }));
+  expect(send.mock.calls[0]![0]).toEqual(expect.objectContaining({
+    text: expect.not.stringMatching(/private intermediate thinking|native goal banner|native-intermediate-last-in-cache|\*\*Done\*\*/),
+  }));
+  orchestrator.stop();
+});
+
+it("does not resend the timed-out turn while it is active and admits one retry after terminal evidence", async () => {
+  const { orchestrator, workflow, messages, send, callbacks, start } = fixture("manual");
+  const started = start("initial task");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(send).toHaveBeenCalledTimes(1);
+  const original = messages.conv_a![0]!;
+  const reply = message("prior_reply", "conv_a", { replyTo: original.id, status: "streaming" });
+  messages.conv_a!.push(reply);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 + 1200);
+  const run = await started;
+  expect(run.nodeStates.a?.error).toBe("node_reply_timeout");
+  const receipt = Promise.withResolvers<TeamworkRun | undefined>();
+  const admit = vi.fn(() => receipt.promise);
+  const retry = () => orchestrator.retryNode({ workflow, run, nodeId: "a", callbacks, admit });
+  const rejected = expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(send).toHaveBeenCalledTimes(1);
+  await rejected;
+  expect(admit).not.toHaveBeenCalled();
+  reply.status = "complete";
+  const first = retry();
+  const second = retry();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(admit).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  receipt.resolve({ ...run, status: "running", snapshotSequence: 1, finishedAt: undefined });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(send).toHaveBeenCalledTimes(2);
+  orchestrator.stop();
+  await Promise.all([first, second]);
+});

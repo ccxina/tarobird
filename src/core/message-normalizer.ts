@@ -19,6 +19,7 @@ export interface CoreResourceDescriptor {
 export interface CoreIncomingMessage {
   reviewAdmission?: "native";
   nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
+  teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
@@ -70,6 +71,7 @@ export interface CoreNormalizedBridgeMessage {
   historyInputMerged?: boolean;
   reviewAdmission?: "native";
   nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
+  teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
@@ -138,7 +140,7 @@ export function normalizeCoreMessage(
   const text = buildCoreText(message, attachments);
 
   return {
-    ...(message.botSource ? { botSource: message.botSource } : {}),
+    ...(message.teamworkTurn ? { teamworkTurn: message.teamworkTurn } : {}), ...(message.botSource ? { botSource: message.botSource } : {}),
     ...(message.agentBus ? { agentBus: message.agentBus } : {}),
     ...(message.groupDiscussion ? { groupDiscussion: message.groupDiscussion } : {}),
     ...(message.engineOverride ? { engineOverride: message.engineOverride } : {}),

@@ -37,7 +37,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
   </tr>
   <tr>
     <td valign="top"><b>Agents talk to each other</b><br>Bots message, delegate and reply to one another, on one computer or across your computers.</td>
-    <td valign="top"><b>Groups and collaboration</b><br>Multi-Bot groups with topics, across hosts too, plus visual workflows with Agent Bus.</td>
+    <td valign="top"><b>Groups and collaboration</b><br>Multi-Bot groups with topics, across hosts too, plus visual cross-host workflows with Team work (evolving Agent Bus).</td>
     <td valign="top"><b>Overview and ADHD</b><br>See every conversation by host and state, or keep up to 12 side by side.</td>
   </tr>
 </table>
@@ -77,7 +77,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
 - **Ask another Bot.** Tell a Bot to bring in a colleague: “ask the review Bot to check this draft”. The request and the answer travel as messages, and the asking Bot continues with the result.
 - **One click for the whole computer.** Permissions are per direction. The **Bot Comms** tab of the conversation workspace can allow every Bot on this host to message every other one in one step; revoke any direction in **Settings → Bot message permissions**.
 - **See every exchange.** The same tab lists what each Bot asked, what came back, requests from other Bots and each delivery state, so nothing happens out of sight.
-- **More ways to team up.** Put several Bots in a [group](#group-chats), define a visual workflow with [Agent Bus](#agent-bus-workspace), or give a goal to a [Superagent](#chancellor) that splits it into tickets for other Bots.
+- **More ways to team up.** Put several Bots in a [group](#group-chats), build a cross-host visual workflow in [Team work](#agent-bus-workspace) (with a transition entry to legacy Agent Bus), or give a goal to a [Superagent](#chancellor) that splits it into tickets for other Bots.
 
 <h3 align="center">Across your computers</h3>
 
@@ -98,7 +98,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
 </p>
 <p align="center"><sub>Real settings and signed authorization with disposable hosts and fictional data; no model ran · Also available through <a href="docs/details.md#bot-to-bot-tasks-across-hosts">CLI authorization</a></sub></p>
 
-Agent Bus workflows still run within one host; cross-host work uses direct Bot messages, cross-host groups and Superagent delegation. [Permissions and recovery](docs/client/cross-host-message-permissions.md) · [Network setup](docs/details.md#private-network) · [Commands and delivery guarantees](docs/details.md#bot-to-bot-tasks-across-hosts)
+Team work workflows span every connected host in your private network with exact Bot/Host directional permission checkboxes inline; legacy Agent Bus remains accessible inside Team work during transition. [Team work design](docs/teamwork-design.md) · [Permissions and recovery](docs/client/cross-host-message-permissions.md) · [Network setup](docs/details.md#private-network) · [Commands and delivery guarantees](docs/details.md#bot-to-bot-tasks-across-hosts)
 
 <a id="adhd-workspace"></a>
 <h3 align="center">ADHD · Parallel conversation workspace</h3>
@@ -122,18 +122,21 @@ Agent Bus workflows still run within one host; cross-host work uses direct Bot m
 </p>
 <p align="center"><sub>Desktop · Actual UI with demonstration data · Opening a tile opens that conversation on its host</sub></p>
 
+<a id="teamwork-workspace"></a>
 <a id="agent-bus-workspace"></a>
-<h3 align="center">Agent Bus · Visual multi-Bot collaboration</h3>
-<p align="center">Assign a task to each step and see how work moves between Bots.<br>Open a saved Bus from the sidebar to view member conversations alongside the workflow.</p>
+<h3 align="center">Team work · Visual cross-host multi-session workflow</h3>
+<p align="center">Drag existing conversations or Bots from any connected host onto one expressive canvas, connect them with adaptive animated lines, and orchestrate work end to end.<br>Replaces the Agent Bus entry position while keeping a built-in transition entry to legacy Agent Bus.</p>
 
 <p align="center">
   <a href="assets/product/agent-bus-en.png"><img src="assets/product/agent-bus-demo-en.gif" width="100%" alt="Agent Bus demo: a saved Product brief workflow with three member panes; the Configuration tab shows each step's Bot and task, then the Run tab shows Codex coordinating, Kimi's step complete and Claude writing the brief"></a>
 </p>
-<p align="center"><sub>Desktop only · macOS / Windows · Real interface with demonstration data and a simulated run status · <a href="assets/product/agent-bus-en.png">Full-size workflow</a> · <a href="assets/product/agent-bus-setup-en.png">Member configuration</a></sub></p>
+<p align="center"><sub>Desktop · macOS / Windows · Legacy Agent Bus preview shown while Team work canvas evolves · <a href="docs/teamwork-design.md">Team work specification</a></sub></p>
 
-- **Orchestrate the workflow.** Choose delegation, parallel work, sequential steps, verification or a research crew, and bind each step to a Bot and a result conversation with its own task.
-- **Progress at a glance.** The flow shows the status of every step while the panes show its output. Saved Buses are reusable, and closing the panel does not stop a running collaboration.
-- **Runs within one host.** Members work in independent sessions and record their results in the bound conversations. [Design and operation](docs/client/agent-bus-workspace-2026-10-18.md) · [Per-step tasks](docs/client/agent-bus-stage-tasks-2026-10-19.md)
+- **Drag conversations or Bots across your network.** Dropping an existing conversation reuses its context; dropping a Bot automatically creates a dedicated conversation on its host. Works across all hosts in your private network.
+- **Arrange tasks right on the connecting lines.** Click any edge to set its handoff prompt, relationship (`handoff`, parallel `broadcast`, `merge` with all/any join, or bounded `review_loop`), and run either on-demand (`manual`) or as a persistent listener (`watch`).
+- **Ordered freedom & adaptive animated connections.** Drag freely with magnetic snap guides and soft anti-overlap, or switch smoothly between Horizontal Flow, Vertical Flow, Ring/Roundtable, and Tidy Freeform. Connections adapt dynamically between straight lines, smooth Bezier curves, and twin review arcs with live flowing execution animations and distinct states for running, completed, missing permission, failed, and disconnected sessions.
+- **Inline exact-direction cross-host permissions.** Missing cross-host Bot/Host directions are flagged directly on the edge and can be authorized via checkbox right inside Team work.
+- **Autonomous `AskUserQuestion` resolution.** The default workflow policy answers supported question cards and records assumptions for review. Choose the pause policy when a human should answer. [Team work design](docs/teamwork-design.md) · [Legacy Agent Bus design](docs/client/agent-bus-workspace-2026-10-18.md)
 
 <p align="center"><sub>Actual UI with demonstration data · <a href="assets/product/README.md">Screenshot provenance</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD design and verification</a></sub></p>
 

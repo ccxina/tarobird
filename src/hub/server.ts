@@ -50,6 +50,9 @@ import { BotMessages, messageHostId } from "./bot-messages.js";
 import { STEER_CALL_TIMEOUT_MS, STEER_RECONCILE_TIMEOUT_MS, STEER_STATUS_TIMEOUT_MS, botMessageSteeringProofTarget } from "./bot-message-steering.js";
 import { BOT_MESSAGE_STEER_CAPABILITY, botMessageSteeringCommandSchema } from "../client-protocol/bot-message-delivery.js";
 import { HubAgentBuses } from "./agent-bus.js";
+import { HubTeamworkWorkflows } from "./teamwork.js";
+import { TEAMWORK_CAPABILITY } from "../client-protocol/teamwork.js";
+import { HubTeamworkRunner } from "./teamwork-runner.js";
 import { HubGroupDiscussions } from "./group-discussions.js";
 import { HubCrossHostGroups, MAX_GROUP_MAIL_REQUEST_BYTES } from "./group-cross-host.js";
 import { CROSS_HOST_GROUPS_CAPABILITY } from "../client-protocol/group-members.js";
@@ -221,6 +224,8 @@ export class HubServer {
   readonly cloudflare: HubCloudflareTunnel;
   readonly botMessages: BotMessages;
   readonly agentBuses: HubAgentBuses;
+  readonly teamworks: HubTeamworkWorkflows;
+  readonly teamworkRunner: HubTeamworkRunner;
   readonly dispatch: HubDispatch;
   private readonly remoteDispatchCtx: RemoteDispatchContext;
   readonly groupDiscussions: HubGroupDiscussions;
@@ -605,6 +610,16 @@ export class HubServer {
       stop: (botId, params) => this.callBot(botId, "agentBus.stop", params),
       conversationsCreated,
     });
+    this.teamworks = new HubTeamworkWorkflows(store);
+    this.teamworkRunner = new HubTeamworkRunner(store, this.teamworks, {
+      localPublicKey: this.auth.publicKey,
+      botMessages: this.botMessages,
+      attachments: this.attachments,
+      copyAttachment: (id, conversationId, userId) => this.attachments.copyToConversation(id, conversationId, userId),
+      trackRun: work => this.trackTask(work.catch(() => options.onWarning?.("teamwork_run_failed"))),
+      onConversationsCreated: (userId, conversations) => conversationsCreated(userId, conversations),
+      onBotDispatchNeeded: (botId) => this.scheduleDispatch(botId),
+    });
     this.groupDiscussions = new HubGroupDiscussions(store, {
       workerCapable: (botId) => { const connection = this.bots.get(botId); return connection?.ready ? connection.groupDiscussion : undefined; },
       // Exactly this input's live run; never another turn of the conversation.
@@ -843,6 +858,7 @@ export class HubServer {
       hub.syncLineage = (await store.db.get<{ value: string }>("SELECT value FROM meta WHERE key='sync_lineage'"))?.value;
       // Runs whose input settled while this Hub was stopped never stay active.
       await hub.agentBuses.reconcile();
+      await hub.teamworks.interruptHeadlessRuns();
       // Discussion turns settled while stopped advance once; uncertain ones pause.
       await hub.groupDiscussions.reconcile();
       await hub.cloudflare.load();
@@ -883,6 +899,7 @@ export class HubServer {
    * Once accepted, an expired/cancelled CLI drain must never resume work. */
   beginShutdown(): void {
     this.stopping = true;
+    this.teamworkRunner.close();
     this.workbench.close(); this.designSharing.close();
     this.hostTerminal.beginShutdown();
     if (this.hostDrainLease) clearTimeout(this.hostDrainLease.timer);
@@ -936,6 +953,7 @@ export class HubServer {
     // Accepted socket work can enqueue its final publication while settling.
     // Admission is frozen; drain the complete set before closing SQLite.
     while (this.httpTasks.size) await Promise.allSettled([...this.httpTasks]);
+    await errors.run("teamwork.interrupt", () => this.teamworks.interruptHeadlessRuns());
     await errors.run("host-terminal.drain", () => this.hostTerminal.dispose());
     await errors.run("controller.finish", () => this.controllerEnrollment);
     await errors.run("drain.finish", () => this.hostDrainControl);
@@ -1090,6 +1108,12 @@ export class HubServer {
   }
   private eventFrame(client: Client, event: HubEvent): unknown {
     if (event.kind === "message.created" || event.kind === "message.updated") {
+      const payload = event.payload;
+      // Older workflow builds persisted the worker directive in replay bodies.
+      if (payload && typeof payload === "object" && !Array.isArray(payload) && "teamworkTurn" in payload) {
+        const { teamworkTurn: _directive, ...message } = payload;
+        event = { ...event, payload: message };
+      }
       const parsed = messageSchema.safeParse(event.payload);
       if (parsed.success) {
         // Durable events retain full snapshots. Each connection starts with a
@@ -1332,7 +1356,7 @@ export class HubServer {
           if (client.capabilities.includes("management.v1")) {
             const user = await this.store.user(session.userId);
             const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
-            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: SERVER_CAPABILITIES,
+            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY],
               uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations: [], avatars: [] });
             client.readySent = true; client.syncing = false;
             client.pendingPublications.length = 0; client.pendingSync.clear();
@@ -1357,7 +1381,7 @@ export class HubServer {
           const user = await this.store.user(session.userId);
           const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
           const avatars = await this.avatars.list(session.userId, session);
-          await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: SERVER_CAPABILITIES, uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), avatars });
+          await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY], uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), avatars });
           while (client.pendingPublications.length) await this.sendClient(client, client.pendingPublications.shift());
           client.readySent = true;
           if (client.capabilities.includes(CONVERSATION_SYNC_CAPABILITY)) {
@@ -1757,8 +1781,9 @@ export class HubServer {
           const groupDiscussion = connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id) : undefined;
           if (!active()) { connection.replayQueue = true; break; }
           const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
+          const deliveryMessage = await this.store.workerDeliveryMessage(id, message);
           if (!active()) { connection.replayQueue = true; break; }
-          await this.send(connection.ws, { v: 1, type: "instance.message", message, conversation, ...workbenchMetadata, ...(!agentBus && !groupDiscussion && this.canvasTurnHint(connection, message, workbenchMetadata)), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(agentBus ? { agentBus } : {}), ...(groupDiscussion ? { groupDiscussion } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) });
+          await this.send(connection.ws, { v: 1, type: "instance.message", message: deliveryMessage, conversation, ...workbenchMetadata, ...(!agentBus && !groupDiscussion && this.canvasTurnHint(connection, message, workbenchMetadata)), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(agentBus ? { agentBus } : {}), ...(groupDiscussion ? { groupDiscussion } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) });
           if (localBinding.blocked === false && localBinding.historyIncluded) {
             const { scopeConversationId, memberKey, sessionId } = localBinding.historyIncluded;
             this.trackTask(this.crossHostGroups.markLocalHistoryBackfilled(scopeConversationId, memberKey, sessionId).catch(() => undefined));
@@ -2356,8 +2381,9 @@ export class HubServer {
           this.trackTask(this.crossHostGroups.markLocalHistoryBackfilled(scopeConversationId, memberKey, sessionId).catch(() => undefined));
         }
         const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
+        const deliveryMessage = await this.store.workerDeliveryMessage(botId, message);
         if (!active()) { connection.replayQueue = true; return null; }
-        return { message, conversation, ...workbenchMetadata, ...this.canvasTurnHint(connection, message, workbenchMetadata), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) };
+        return { message: deliveryMessage, conversation, ...workbenchMetadata, ...this.canvasTurnHint(connection, message, workbenchMetadata), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) };
       }
     }
     if (method === "run.recover") { const input = z.object({ before: z.number().int().nonnegative().max(Date.now()) }).strict().parse(params); await this.store.recoverOrphanRuns(botId, input.before); await this.store.retireNativeInputs(botId, input.before); await this.settleDiscussion(() => this.groupDiscussions.settleBot(botId)); return null; }
@@ -4352,6 +4378,56 @@ export class HubServer {
         }
         const removed = await this.agentBuses.remove(userId, workspaceId, await this.jsonBody(req), validateInQueue);
         await this.store.audit("agent_bus.deleted", session.deviceId, { workspaceId });
+        await reply(200, removed); return;
+      }
+      if (req.method === "POST" && (route === "/api/teamworks/attest" || route === "/api/teamworks/handoff")) {
+        await requireOwner();
+        const body = await this.jsonBody(req);
+        const result = route === "/api/teamworks/attest"
+          ? await this.botMessages.attestTeamwork(userId, body, validateInQueue)
+          : await this.botMessages.admitTeamworkHandoff(userId, body, validateInQueue);
+        await reply(200, result);
+        return;
+      }
+      if (route === "/api/teamworks" && (req.method === "GET" || req.method === "POST")) {
+        await requireOwner();
+        if (req.method === "GET") { await reply(200, { items: await this.teamworks.list(userId, validateInQueue) }); return; }
+        const workflow = await this.teamworks.create(userId, await this.jsonBody(req), validateInQueue);
+        await this.store.audit("teamwork.saved", session.deviceId, { workflowId: workflow.id });
+        await reply(200, workflow); return;
+      }
+      const teamwork = route.match(/^\/api\/teamworks\/([A-Za-z0-9_-]+)(\/runs(?:\/(start)|\/([A-Za-z0-9_-]+)\/(stop|retry))?)?$/);
+      if (teamwork && (teamwork[2] ? req.method === "POST" : ["GET", "PUT", "DELETE"].includes(req.method ?? ""))) {
+        await requireOwner();
+        const workflowId = teamwork[1]!;
+        if (teamwork[3] === "start") {
+          const run = await this.teamworkRunner.start(userId, workflowId, await this.jsonBody(req), validateInQueue);
+          await this.store.audit("teamwork.run_started", session.deviceId, { workflowId, runId: run.id });
+          await reply(200, run); return;
+        }
+        if (teamwork[4] && teamwork[5] === "retry") {
+          const run = await this.teamworks.claimRetry(userId, workflowId, teamwork[4], await this.jsonBody(req), validateInQueue);
+          await this.store.audit("teamwork.retry_claimed", session.deviceId, { workflowId, runId: run.id });
+          await reply(200, run); return;
+        }
+        if (teamwork[4] && teamwork[5] === "stop") {
+          const run = await this.teamworkRunner.stop(userId, workflowId, teamwork[4], await this.jsonBody(req), validateInQueue);
+          await this.store.audit("teamwork.run_stopped", session.deviceId, { workflowId, runId: run.id });
+          await reply(200, run); return;
+        }
+        if (teamwork[2]) {
+          const run = await this.teamworks.saveRun(userId, workflowId, await this.jsonBody(req), validateInQueue);
+          await this.store.audit("teamwork.run_saved", session.deviceId, { workflowId, runId: run.id, status: run.status });
+          await reply(200, run); return;
+        }
+        if (req.method === "GET") { await reply(200, await this.teamworks.detail(userId, workflowId, validateInQueue)); return; }
+        if (req.method === "PUT") {
+          const workflow = await this.teamworks.update(userId, workflowId, await this.jsonBody(req), validateInQueue);
+          await this.store.audit("teamwork.saved", session.deviceId, { workflowId });
+          await reply(200, workflow); return;
+        }
+        const removed = await this.teamworks.remove(userId, workflowId, await this.jsonBody(req), validateInQueue);
+        await this.store.audit("teamwork.deleted", session.deviceId, { workflowId });
         await reply(200, removed); return;
       }
       const collaboration = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/collaboration$/);

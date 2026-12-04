@@ -1,8 +1,9 @@
 import { createHash, randomUUID, verify } from "node:crypto";
 import { open } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, textSchema, uploadSchema, blocksText, type Block, type Conversation } from "../client-protocol/index.js";
-import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, deliveryTurnOutcomeSchema, isBotControl, parseAutoEngineTarget, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type DeliveryTurnOutcome, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, parseAutoEngineTarget, parseStoredDeliveryTurnOutcome, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
 import { createBotSchema } from "../client-protocol/bots.js";
 import type { QuotaDirectory } from "../client-protocol/engine-quota.js";
 import { hostBalanceResourcesSchema, type HostBalanceResources } from "../client-protocol/host-balance-resources.js";
@@ -14,11 +15,14 @@ import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { HubError, type HubStore } from "./store.js";
 import type { HubAttachments } from "./attachments.js";
 import type { PrivateNetwork } from "./private-network.js";
+import { TEAMWORK_HANDOFF_PATH, teamworkAttestSchema, teamworkHandoffSchema } from "../client-protocol/teamwork-handoff.js";
 import { exchangeBotMessage } from "./bot-message-transport.js";
 import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, messageHostIdSchema, type BotMessageGrantsSnapshot, type CrossHostMessageGrantsSnapshot } from "../client-protocol/bot-message-grants.js";
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
   type BotMessageDelivery, type BotMessageDeliveryReceipt, type BotMessageSteeringSnapshot, type BotSteerFallbackReason } from "../client-protocol/bot-message-delivery.js";
 import { botSteerCallSchema, botSteerStatusSchema, steerResultSchema, type SteerResult } from "../client-protocol/steering.js";
+import { teamworkReplyText } from "../client-protocol/teamwork-reply.js";
+import type { TeamworkPendingApproval } from "../client-protocol/teamwork.js";
 import { hasPendingCardAction } from "../client-protocol/message-clear.js";
 import { BOT_COMMS_LIMIT, botCommDeliverySchema, botCommItemSchema, conversationBotCommsSchema, type BotCommDelivery, type BotCommItem, type BotCommPendingApproval, type BotCommStatus, type ConversationBotComms } from "../client-protocol/workspace-comms.js";
 import type { Message } from "../client-protocol/index.js";
@@ -32,6 +36,8 @@ const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const activeRunPhases = runSummarySchema.shape.phase.options.filter(isRunActive);
 const activeRunPhaseParams = activeRunPhases.map(() => "?").join(",");
 const memoKey = (kind: string, ...parts: string[]) => `bot-messages:${kind}:${hashSecret(JSON.stringify(parts))}`;
+export const botMessageInputClientId = (sourceKey: string, sourceBot: string, requestId: string) =>
+  `bm_${hashSecret(memoKey("incoming", sourceKey, sourceBot, requestId))}`;
 const TRACE_LIMIT = 32;
 /** An outgoing trace nobody has updated for this long is no longer shown as in progress: only a later
  * `wait` by the sending Bot updates a cross-host trace, and a Bot may never wait. */
@@ -125,6 +131,9 @@ class NotDeliverable extends Error { constructor(readonly reason: string) { supe
 type ReplyState = {
   status: string;
   activeReplies?: number;
+  pendingApproval?: TeamworkPendingApproval;
+  teamworkText?: string;
+  teamworkFailed?: boolean;
   replyReceived: boolean;
   turnOutcome: BotMessageTurnOutcome;
   limitMinutes?: number;
@@ -464,6 +473,60 @@ export class BotMessages {
       matchingBotName: verifiedBot.name,
     };
   }
+
+  async attestTeamwork(userId: string, raw: unknown, guard: Guard): Promise<SignedBotPassport> {
+    const request = teamworkAttestSchema.parse(raw);
+    const own = await this.ownSource();
+    return this.store.db.serial(async () => {
+      await guard();
+      await this.store.requireOwner(userId);
+      await this.network.requireMessagePeerInTransaction(request.targetKey);
+      const bot = await this.store.db.get<{ name: string }>(
+        "SELECT name FROM bots WHERE id=? AND deleted_at IS NULL AND role!='worker'", [request.sourceBot],
+      );
+      if (!bot) throw new HubError("bot_not_found", 404);
+      const passport: BotPassport = {
+        v: 1, sourceKey: this.auth.publicKey, targetKey: request.targetKey,
+        source: { ...own, botId: request.sourceBot, botName: bot.name, hops: 1, requestId: request.clientMsgId },
+        targetBot: request.targetBot, conversation: request.conversationId,
+        method: "POST", path: TEAMWORK_HANDOFF_PATH, digest: request.digest,
+        expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID(),
+      };
+      return { passport, signature: this.auth.signBotPassport(passport) };
+    });
+  }
+
+  async admitTeamworkHandoff(userId: string, raw: unknown, guard: Guard): Promise<{ messageId: string }> {
+    const { intent, proofs } = teamworkHandoffSchema.parse(raw);
+    if (intent.targetKey !== this.auth.publicKey || proofs.length !== intent.sources.length || isBotControl(intent.text)) {
+      throw new HubError("teamwork_handoff_invalid", 400);
+    }
+    const digest = hashSecret(networkCanonical(intent));
+    const passports: BotPassport[] = [];
+    for (const [index, origin] of intent.sources.entries()) {
+      const { signed } = await this.authorizePassport(proofs[index], "POST", TEAMWORK_HANDOFF_PATH);
+      const p = signed.passport;
+      if (p.sourceKey !== origin.hostPublicKey || p.source.botId !== origin.botId || p.digest !== digest
+        || p.targetBot !== intent.targetBot || p.conversation !== intent.conversationId || p.source.requestId !== intent.clientMsgId) {
+        throw new HubError("teamwork_handoff_mismatch", 403);
+      }
+      passports.push(p);
+    }
+    const result = await this.store.sendMessage(userId, {
+      conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
+      attachments: intent.attachments, text: intent.text, botSource: passports[0]!.source, previewUrl: null,
+    }, async () => {
+      await guard();
+      await this.store.requireOwner(userId);
+      // Recheck every edge inside the same transaction that creates the delivery.
+      for (const p of passports) await this.allowed(p, intent.targetBot);
+      if (!await this.store.db.get("SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_type='bot' AND member_id=?", [intent.conversationId, intent.targetBot])) {
+        throw new HubError("teamwork_target_changed", 409);
+      }
+    });
+    return { messageId: result.message.id };
+  }
+
   /** Only local instance auth or the enrolled owner controller may invoke this. */
   async local(raw: unknown, sourceBot: string, guard: Guard, operator = false): Promise<unknown> {
     let requestId = "invalid";
@@ -683,7 +746,7 @@ export class BotMessages {
       const passport = signed.passport;
       const isRemoteDispatch = method === "POST" && /^\/api\/bot-messages\/dispatch\/(probe|run|status|stop|download)$/.test(path) && !!this.remoteDispatch;
       const isAutoEngineProbe = method === "POST" && path === "/api/bot-messages/engine-probe";
-      const allowedRoute = isRemoteDispatch || isAutoEngineProbe || method === "POST" && (/^\/api\/bot-messages\/(conversations|resolve|send|wait|download|capabilities)$/.test(path) || path === "/api/uploads" || /^\/api\/uploads\/[\w-]+\/complete$/.test(path))
+      const allowedRoute = isRemoteDispatch || isAutoEngineProbe || (method === "POST" && path === TEAMWORK_HANDOFF_PATH) || method === "POST" && (/^\/api\/bot-messages\/(conversations|resolve|send|wait|download|capabilities)$/.test(path) || path === "/api/uploads" || /^\/api\/uploads\/[\w-]+\/complete$/.test(path))
         || method === "PUT" && /^\/api\/uploads\/[\w-]+\/\d+$/.test(path);
       if (!allowedRoute) throw new HubError("bot_message_operation_forbidden", 403);
       if (isRemoteDispatch) {
@@ -829,11 +892,12 @@ export class BotMessages {
         const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input }));
         // Without `delivery` this stays the legacy path below, unless this
         // request ID already asked to steer: its replay reports that outcome.
-        const context: DeliveryContext = { p, bot, target, input, delivery: delivery ?? "queue", key, content, clientMsgId: `bm_${hashSecret(key)}`, scope, attachmentGuard: id => attachmentGuard(id), guard, validate };
+        const clientMsgId = botMessageInputClientId(p.sourceKey, p.source.botId, p.source.requestId);
+        const context: DeliveryContext = { p, bot, target, input, delivery: delivery ?? "queue", key, content, clientMsgId, scope, attachmentGuard: id => attachmentGuard(id), guard, validate };
         // A failed lookup keeps the legacy path; it only adds replay of a steer request.
         if (delivery || await this.priorSteerRequest(key).catch(() => false)) return await this.deliver(context);
         try {
-        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId: `bm_${hashSecret(key)}`, mentions: [bot.id], botSource: p.source, previewUrl: null }, async () => {
+        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId, mentions: [bot.id], botSource: p.source, previewUrl: null }, async () => {
           await scope();
           const old = await this.memo<{ content: string }>(key);
           if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
@@ -856,8 +920,10 @@ export class BotMessages {
       }
       if (["/api/bot-messages/wait", "/api/bot-messages/download"].includes(path) && method === "POST") {
         const messageId = idSchema.parse(data.messageId);
-        if (path.endsWith("/wait")) await this.reconcileSteer(p, bot.id, target, messageId);
-        const result = await this.store.db.serial(async (): Promise<WaitResult> => {
+        const isWait = path.endsWith("/wait");
+        const waitMs = isWait ? z.number().int().min(0).max(8_000).optional().parse(data.waitMs) ?? 0 : 0;
+        if (isWait) await this.reconcileSteer(p, bot.id, target, messageId);
+        const readReply = () => this.store.db.serial(async (): Promise<WaitResult> => {
           await scope();
           const row = await this.store.db.get<{ bot_source_json: string; status: string }>("SELECT m.bot_source_json,d.status FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=?", [messageId, target.conversationId, bot.id]);
           // A steered message has no delivery of its own: it reports the turn it joined.
@@ -865,10 +931,24 @@ export class BotMessages {
           const origin = row?.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)) : undefined;
           if (!row || !origin || origin.hostId !== passport.source.hostId || origin.botId !== passport.source.botId) throw new HubError("bot_message_reply_forbidden", 403);
           const reason = (await this.memo<IncomingMemo>(memoKey("incoming", passport.sourceKey, passport.source.botId, origin.requestId)))?.steer?.reason;
-          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status),
+          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status, isWait && data.teamworkReply === true),
             ...(reason ? { delivery: { requested: "steer" as const, actual: "fell_back_to_queue" as const, reason } } : {}) };
         });
-        if (path.endsWith("/wait")) { await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status, turnOutcome: result.turnOutcome }); await validate(); return result; }
+        let result = await readReply();
+        if (isWait) {
+          // Leave the DB queue free while the remote Bot is working. Every
+          // read rechecks the same grant and source binding in the queue.
+          const deadline = Date.now() + waitMs;
+          while (result.status === "pending" && !result.pendingApproval && Date.now() < deadline) {
+            await sleep(Math.min(1_000, deadline - Date.now()));
+            await validate();
+            result = await readReply();
+          }
+          await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status, turnOutcome: result.turnOutcome });
+          await validate();
+          return result;
+        }
+
         const id = idSchema.parse(data.attachmentId), file = result.files.find(f => f.id === id);
         if (!file) throw new HubError("bot_message_reply_file_forbidden", 403);
         const offset = z.number().int().min(0).parse(data.offset);
@@ -884,7 +964,7 @@ export class BotMessages {
   }
 
   /** The replies to one input message, as `messages wait` reports them. */
-  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string): Promise<ReplyState> {
+  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string, teamwork = false): Promise<ReplyState> {
     const messages = await this.store.db.all<{ id: string; blocks_json: string; status: string }>("SELECT id,blocks_json,status FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted' ORDER BY created_at,id LIMIT 201", [conversationId, botId, inputId]);
     const files = await this.store.db.all<{ id: string; name: string; size: number; mime: string; sha256: string }>(`SELECT DISTINCT a.id,a.name,a.size,a.mime,a.sha256 FROM attachments a JOIN message_attachments ma ON ma.attachment_id=a.id JOIN messages m ON m.id=ma.message_id WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted' AND a.complete=1`, [inputId, botId, conversationId]);
     // An accepted delivery only ends the foreground turn. Bound background
@@ -905,13 +985,7 @@ export class BotMessages {
       "SELECT outcome_json FROM deliveries WHERE message_id=? AND bot_id=?",
       [inputId, botId],
     );
-    let deliveryOutcome: DeliveryTurnOutcome | undefined;
-    if (deliveryMeta?.outcome_json) {
-      try {
-        const parsedOutcome = deliveryTurnOutcomeSchema.safeParse(JSON.parse(deliveryMeta.outcome_json));
-        if (parsedOutcome.success) deliveryOutcome = parsedOutcome.data;
-      } catch { /* ignore malformed historical metadata */ }
-    }
+    const deliveryOutcome = parseStoredDeliveryTurnOutcome(deliveryMeta?.outcome_json);
     const { errorCount } = (await this.store.db.get<{ errorCount: number }>(
       "SELECT COUNT(*) AS errorCount FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status='error'",
       [conversationId, botId, inputId],
@@ -929,9 +1003,12 @@ export class BotMessages {
     const foregroundActive = activeForeground ?? 0;
     const scopedActive = activeScoped ?? 0;
     const active = deliveryOutcome ? scopedActive : (foregroundActive + scopedActive);
+    const replies = messages.slice(0, 200).map(({ id, status, blocks_json }) => ({
+      id, status, blocks: JSON.parse(blocks_json) as Block[],
+    }));
+    const text = replies.map(message => blocksText(message.blocks)).filter(Boolean).join("\n\n");
     const replying = deliveryStatus === "accepted" && active > 0;
     const status = replying ? "pending" : deliveryStatus === "accepted" ? errorCount > 0 ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending";
-    const parsed = messages.slice(0, 200).map(m => ({ status: m.status, blocks: JSON.parse(m.blocks_json) as Block[] }));
     let runtimeLimit: { limitMinutes?: number } | undefined;
     let inactivityTimeout: { limitMinutes?: number } | undefined;
     let foregroundCancelled = false;
@@ -1023,16 +1100,29 @@ export class BotMessages {
       replyReceived = false;
       turnOutcome = "incomplete";
     }
-    return {
+    const result: ReplyState = {
       status,
       ...(replying ? { activeReplies: active } : {}),
       replyReceived,
       turnOutcome,
       ...(limitMinutes !== undefined ? { limitMinutes } : {}),
-      text: parsed.map(m => blocksText(m.blocks)).filter(Boolean).join("\n\n"),
+      text,
       files,
       truncated: messages.length > 200,
     };
+    if (!teamwork) return result;
+
+    if (status === "pending" || (!deliveryOutcome && status === "completed")) {
+      const approval = replies
+        .filter(message => message.status !== "error")
+        .map(message => summarizePendingCard(message.id, message.blocks))
+        .find(summary => !!summary);
+      if (approval) result.pendingApproval = approval;
+    }
+    const teamworkText = replies.map(teamworkReplyText).filter(Boolean).join("\n\n");
+    if (teamworkText !== text) result.teamworkText = teamworkText;
+    if (status !== "pending" && turnOutcome !== "completed") result.teamworkFailed = true;
+    return result;
   }
   /** What actually happened to a request that asked to steer. The record's
    * steering block is authoritative; the memo carries the turn and reason. */

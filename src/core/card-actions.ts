@@ -1,5 +1,10 @@
 import { deliverEngineQuestion } from "./engine-question.js";
 import { createSteerSplitCoordinator } from "./steer-split.js";
+import {
+  formatAutonomousQuestionAuditMarkdown,
+  getTeamworkAutonomousTurn,
+  resolveAutonomousAskUserQuestion,
+} from "./teamwork-question.js";
 import { deliverBackgroundTaskResponse } from "./background-task-delivery.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
 import { asyncAnswerFeedback, questionFeedback, type AsyncAnswerPhase } from "./question-feedback.js";
@@ -139,6 +144,49 @@ export async function requestCoreApproval(input: {
 }): Promise<EngineApprovalDecision> {
   if (input.abortSignal?.aborted) {
     return { behavior: "deny" };
+  }
+
+  // Team work autonomous workflows (`auto_resolve`) never stall waiting for a human to answer
+  // an AskUserQuestion card: auto-resolve deterministically and post an audit note.
+  // (`upstream_resolve` lets the card surface so the client orchestrator can consult the live upstream Bot.)
+  if (isAskUserQuestionRequest(input.request)) {
+    const autonomousTurn = getTeamworkAutonomousTurn(input.conversationKey, input.replyTo);
+    if (autonomousTurn && autonomousTurn.policy === "auto_resolve") {
+      const locale = input.locale ?? "zh";
+      const resolution = resolveAutonomousAskUserQuestion(input.request.toolInput, autonomousTurn);
+      if (resolution.records.length > 0) {
+        const root = objectValue(input.request.toolInput) ?? {};
+        const questions = normalizeAskUserQuestions(input.request.toolInput);
+        const auditMarkdown = formatAutonomousQuestionAuditMarkdown(resolution.records, locale);
+        if (auditMarkdown) {
+          void sendCoreMarkdown(
+            input.channel,
+            input.chatId,
+            auditMarkdown,
+            coreReplyOptions(input.replyTo, input.replyInThread),
+          ).catch(() => undefined);
+        }
+        if (input.asyncQuestion?.answerActiveTurn && Object.keys(resolution.answers).length > 0) {
+          const asyncPayload = "User answers to request_user_input_async:\n" + JSON.stringify({
+            ...(input.asyncQuestion.nativeRequestId ? { requestId: input.asyncQuestion.nativeRequestId } : {}),
+            answers: Object.entries(resolution.answers).map(([question, answer]) => ({ question, answer })),
+          });
+          void input.asyncQuestion.answerActiveTurn(asyncPayload).catch(() => undefined);
+        }
+        input.onPresented?.();
+        return {
+          behavior: "allow",
+          updatedInput: {
+            ...root,
+            questions: Array.isArray(root.questions) ? root.questions : questions,
+            answers: resolution.answers,
+            ...(input.request.engine === "pi" || input.request.engine === "omp"
+              ? { selections: askFormPiSelections(questions, resolution.formValues as Record<string, unknown>) }
+              : {}),
+          },
+        };
+      }
+    }
   }
 
   const requestId = randomUUID();

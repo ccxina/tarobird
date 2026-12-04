@@ -1,0 +1,1268 @@
+import { blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
+import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
+import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run.js";
+import {
+  composeTeamworkNodePrompt,
+  isReviewLoopApproved,
+  teamworkEntryNodes,
+  teamworkWorkflowConfigSchema,
+  type TeamworkEdge,
+  type TeamworkNode,
+  type TeamworkPendingApproval,
+  type TeamworkRun,
+  type TeamworkWorkflowConfig,
+} from "../../../src/client-protocol/teamwork.js";
+import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
+import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../../../src/client-protocol/teamwork-reply.js";
+import type { AdhdHost } from "../AdhdBoard.js";
+import { networkCanonical } from "../../../src/client-protocol/private-network.js";
+import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
+import type { TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
+import { uploadFile } from "../files.js";
+import { nativeQuestionData, type QuestionData } from "../question-draft.js";
+import { checkTeamworkCrossHostPermissions } from "./permissions.js";
+
+function hasActiveRunCard(blocks: readonly Block[]): boolean {
+  return blocks.some(block => {
+    if (block.type !== "card") return false;
+    const summary = anyRun(block);
+    return !!summary && isRunActive(summary.phase);
+  });
+}
+
+function isQuestionFormMessage(message: Message): boolean {
+  const hasForm = (elements: CardElement[]): boolean =>
+    elements.some(el => (el.type === "form" && !!nativeQuestionData(el)) || (!!el.children?.length && hasForm(el.children)));
+  return message.blocks.some(b => b.type === "card" && hasForm(b.elements));
+}
+
+export interface TeamworkArtifactRef {
+  id: string;
+  name: string;
+  mime: string;
+  hostPublicKey: string;
+  conversationId: string;
+}
+
+function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: string): TeamworkArtifactRef[] {
+  const seen = new Set<string>();
+  const out: TeamworkArtifactRef[] = [];
+  const visitBlock = (block: Block, conversationId: string) => {
+    if ((block.type === "file" || block.type === "image") && block.attachmentId && !seen.has(block.attachmentId)) {
+      seen.add(block.attachmentId);
+      const name = "name" in block && typeof block.name === "string" && block.name.trim()
+        ? block.name.trim()
+        : block.type === "image"
+          ? `${block.attachmentId}.png`
+          : `${block.attachmentId}.bin`;
+      const mime = "mime" in block && typeof block.mime === "string" && block.mime.trim()
+        ? block.mime.trim()
+        : block.type === "image"
+          ? "image/png"
+          : "application/octet-stream";
+      out.push({ id: block.attachmentId, name, mime, hostPublicKey, conversationId });
+    }
+  };
+  for (const msg of messages) {
+    for (const block of msg.blocks) visitBlock(block, msg.conversationId);
+  }
+  return out;
+}
+
+const NODE_REPLY_TIMEOUT_MS = 15 * 60_000;
+const UPSTREAM_QA_TIMEOUT_MS = 90_000;
+const POLL_INTERVAL_MS = 1200;
+
+interface PendingQuestionCard {
+  messageId: string;
+  actionId: string;
+  data: QuestionData;
+}
+
+function findPendingQuestionCard(messages: readonly Message[]): PendingQuestionCard | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (msg.status === "deleted" || msg.authorType !== "bot") continue;
+    const visit = (elements: CardElement[]): PendingQuestionCard | undefined => {
+      for (const el of elements) {
+        if (el.type === "form" && !el.disabled) {
+          const data = nativeQuestionData(el);
+          const submit = el.children?.find(child => child.name === "askq_submit" && !child.disabled && child.actionId);
+          if (data && submit?.actionId) {
+            return { messageId: msg.id, actionId: submit.actionId, data };
+          }
+        }
+        if (el.children?.length) {
+          const nested = visit(el.children);
+          if (nested) return nested;
+        }
+      }
+      return undefined;
+    };
+    for (const block of msg.blocks) {
+      if (block.type === "card") {
+        const found = visit(block.elements);
+        if (found) return found;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Detect a pending non-question approval card (e.g. shell/file permission) so the canvas can highlight it cleanly. */
+function findPendingApprovalCard(messages: readonly Message[]): TeamworkPendingApproval | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (msg.status === "deleted" || msg.authorType !== "bot") continue;
+    if (!hasPendingCardAction(msg.blocks)) continue;
+    // Skip AskUserQuestion forms (handled by findPendingQuestionCard)
+    if (findPendingQuestionCard([msg])) continue;
+    const card = msg.blocks.find((b): b is Extract<Message["blocks"][number], { type: "card" }> => b.type === "card");
+    const title = card?.title?.trim().slice(0, 180);
+    const detail = blocksText(msg.blocks).replace(title ?? "", "").trim().slice(0, 320);
+    return {
+      messageId: msg.id,
+      ...(title ? { title } : {}),
+      ...(detail ? { detail } : {}),
+    };
+  }
+  return undefined;
+}
+
+function messageVisibleText(message: Message): string {
+  return blocksText(message.blocks).trim();
+}
+
+function repliesToInput(messages: readonly Message[], clientMsgId: string, botId: string): Message[] {
+  const input = messages.find(message => message.authorType === "user" && message.clientMsgId === clientMsgId);
+  if (!input) return [];
+  return messages.filter(message =>
+    message.authorType === "bot" && message.authorId === botId &&
+    message.replyTo === input.id && message.status !== "deleted",
+  );
+}
+
+function makeClientId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
+}
+
+export interface TeamworkOrchestratorCallbacks {
+  getHosts: () => AdhdHost[];
+  onNodeConversationBound: (nodeId: string, conversationId: string, title: string) => void;
+  onRunUpdate: (run: TeamworkRun) => void;
+}
+
+/** Cross-host multi-session orchestrator supporting on-demand DAG/review-loop runs,
+ * persistent Watch mode, live upstream Bot Q&A, approval card surfacing, and autonomous question resolution. */
+export class TeamworkOrchestrator {
+  private abortController?: AbortController;
+  private watchCleanup?: () => void;
+  private activeRun?: TeamworkRun;
+  private retrying = false;
+
+  get retryInProgress(): boolean {
+    return this.retrying;
+  }
+
+  get running(): boolean {
+    return this.activeRun?.status === "running" || this.activeRun?.status === "watching";
+  }
+
+  get currentRun(): TeamworkRun | undefined {
+    return this.activeRun;
+  }
+
+  stop(): void {
+    this.abortController?.abort();
+    this.abortController = undefined;
+    this.watchCleanup?.();
+    this.watchCleanup = undefined;
+    if (this.activeRun && (this.activeRun.status === "running" || this.activeRun.status === "watching")) {
+      this.activeRun = {
+        ...this.activeRun,
+        status: "stopped",
+        finishedAt: Date.now(),
+      };
+    }
+  }
+
+  private findHost(hosts: readonly AdhdHost[], node: TeamworkNode): AdhdHost | undefined {
+    return hosts.find(h => h.host.publicKey === node.hostPublicKey)
+      ?? hosts.find(h => h.host.id === node.hostId);
+  }
+
+  private async ensureNodeConversation(
+    node: TeamworkNode,
+    workflowName: string,
+    callbacks: TeamworkOrchestratorCallbacks,
+  ): Promise<{ host: AdhdHost; conversationId: string }> {
+    const hosts = callbacks.getHosts();
+    const host = this.findHost(hosts, node);
+    if (!host?.connection || host.blocked || host.connection.state.status !== "online") {
+      throw new Error("node_host_disconnected");
+    }
+    if (node.conversationId) {
+      const exists = host.directory?.conversations.some(c => c.id === node.conversationId && !c.archived);
+      if (exists !== false) {
+        return { host, conversationId: node.conversationId };
+      }
+    }
+    const title = `${workflowName} · ${node.botName}`.slice(0, 120);
+    const created = await host.connection.createConversation({
+      v: 1,
+      type: "conversation.create",
+      clientActionId: makeClientId("twconv"),
+      botIds: [node.botId],
+      title,
+      conversationType: "direct",
+    });
+    // Bind immediately on the active run's node copy so Watch mode, review_loop Round 2+,
+    // and live upstream Q&A reuse the exact same dedicated conversation.
+    node.conversationId = created.id;
+    node.conversationTitle = created.title;
+    callbacks.onNodeConversationBound(node.id, created.id, created.title);
+    return { host, conversationId: created.id };
+  }
+
+  /** Ask the live upstream Bot to answer a downstream node's AskUserQuestion in real time. */
+  private async consultUpstreamBotForQuestion(input: {
+    upstreamNode: TeamworkNode;
+    downstreamNode: TeamworkNode;
+    workflow: TeamworkWorkflowConfig;
+    goal: string;
+    questions: QuestionData["questions"];
+    signal: AbortSignal;
+    callbacks: TeamworkOrchestratorCallbacks;
+  }): Promise<string | undefined> {
+    const host = this.findHost(input.callbacks.getHosts(), input.upstreamNode);
+    const conn = host?.connection;
+    if (input.signal.aborted || !host || !conn || host.blocked || conn.state.status !== "online" || !input.upstreamNode.conversationId) {
+      return undefined;
+    }
+    const checks = await checkTeamworkCrossHostPermissions(
+      [input.downstreamNode, input.upstreamNode],
+      [{ id: "upstream_question", fromNodeId: input.downstreamNode.id, toNodeId: input.upstreamNode.id }],
+      input.callbacks.getHosts(),
+    );
+    if (input.signal.aborted || checks.some(check => check.status !== "allowed")) return undefined;
+    const convId = input.upstreamNode.conversationId;
+    const clientMsgId = makeClientId("twupq");
+
+    const formattedQuestions = input.questions
+      .map((q, idx) => {
+        const opts = q.options.length
+          ? `\n可选方案：\n${q.options.map((o, oi) => `  ${oi + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`).join("\n")}`
+          : "\n（开放回答，无预设选项）";
+        return `${idx + 1}. [${q.header}] ${q.question}${opts}`;
+      })
+      .join("\n\n");
+
+    const askText = [
+      `[TAROBIRD_TEAMWORK_AUTONOMOUS] policy=auto_resolve`,
+      `[Team work 上游代答请求 · ${input.workflow.name}]`,
+      `下游节点 **${input.downstreamNode.botName} (${input.downstreamNode.hostName})** 在执行总目标「${input.goal.slice(0, 300)}」时提出了澄清问题。`,
+      `请你作为上游直接替用户做决策（不要反问用户），明确给出所选方案名称或简明回答：`,
+      "",
+      formattedQuestions,
+    ].join("\n");
+
+    try {
+      await this.sendNodeInput(input.upstreamNode, [input.downstreamNode], input.callbacks.getHosts(),
+        { clientMsgId, conversationId: convId, text: askText, attachments: [] }, input.signal);
+    } catch {
+      return undefined;
+    }
+    if (input.signal.aborted) return undefined;
+
+    const deadline = Date.now() + UPSTREAM_QA_TIMEOUT_MS;
+    return await new Promise<string | undefined>(resolve => {
+      let done = false;
+      const finish = (answer?: string) => {
+        if (done) return;
+        done = true;
+        clearInterval(timer);
+        unsubscribe();
+        input.signal.removeEventListener("abort", onAbort);
+        resolve(answer);
+      };
+      const onAbort = () => finish(undefined);
+      input.signal.addEventListener("abort", onAbort, { once: true });
+
+      const check = async () => {
+        if (done) return;
+        if (Date.now() > deadline) {
+          finish(undefined);
+          return;
+        }
+        const messages = await conn.cache.messages(convId).catch(() => [] as Message[]);
+        if (done) return;
+        const replies = repliesToInput(messages, clientMsgId, input.upstreamNode.botId);
+        const active = replies.some(m => m.status === "pending" || m.status === "streaming" || hasActiveRunCard(m.blocks) || hasPendingCardAction(m.blocks));
+        const answer = teamworkFinalReply(replies.filter(reply => !isQuestionFormMessage(reply)));
+        if (!active && replies.some(teamworkReplyFailed)) finish(undefined);
+        else if (!active && answer) finish(answer.text);
+      };
+
+      const unsubscribe = conn.subscribe(() => { void check(); });
+      const timer = setInterval(() => { void check(); }, 1000);
+      void check();
+    });
+  }
+
+  /** Attachments can be reused directly only inside their original conversation. */
+  private async prepareTargetAttachments(
+    artifacts: readonly TeamworkArtifactRef[],
+    targetHost: AdhdHost,
+    targetConversationId: string,
+    signal: AbortSignal,
+    callbacks: TeamworkOrchestratorCallbacks,
+  ): Promise<string[]> {
+    if (artifacts.length === 0 || !targetHost.connection) return [];
+    const hosts = callbacks.getHosts();
+    const resolved: string[] = [];
+    for (const art of artifacts.slice(0, 8)) {
+      if (signal.aborted) break;
+      if (art.hostPublicKey === targetHost.host.publicKey && art.conversationId === targetConversationId) {
+        resolved.push(art.id);
+        continue;
+      }
+      const sourceHost = hosts.find(h => h.host.publicKey === art.hostPublicKey);
+      if (!sourceHost?.connection || sourceHost.blocked || sourceHost.connection.state.status !== "online") continue;
+      try {
+        const downloaded = await sourceHost.connection.file(art.id, { signal });
+        try {
+          const blob = downloaded.blob;
+          if (blob.size === 0) continue;
+          const file = new File([blob], art.name, { type: art.mime || blob.type || "application/octet-stream" });
+          const uploadedId = await uploadFile(targetHost.connection, targetConversationId, file, () => {}, { signal });
+          resolved.push(uploadedId);
+        } finally {
+          await downloaded.dispose();
+        }
+      } catch {
+        /* Best-effort attachment copy; text handoff proceeds cleanly. */
+      }
+    }
+    return resolved;
+  }
+
+  private async sendNodeInput(target: TeamworkNode, sources: readonly TeamworkNode[], hosts: AdhdHost[],
+    intent: Pick<TeamworkHandoffIntent, "conversationId" | "clientMsgId" | "text" | "attachments">, signal: AbortSignal): Promise<void> {
+    const targetHost = this.findHost(hosts, target);
+    const conn = targetHost?.connection;
+    if (!conn || targetHost.blocked || conn.state.status !== "online") throw new Error("teamwork_target_offline");
+    const remote = sources.filter((n, i) => n.hostPublicKey !== target.hostPublicKey
+      && sources.findIndex(other => other.hostPublicKey === n.hostPublicKey && other.botId === n.botId) === i);
+    signal.throwIfAborted();
+    if (!remote.length) {
+      await conn.send({ v: 1, type: "message.send", ...intent, mentions: [target.botId] });
+      return;
+    }
+    const handoff: TeamworkHandoffIntent = { ...intent, targetKey: target.hostPublicKey, targetBot: target.botId,
+      sources: remote.map(n => ({ hostPublicKey: n.hostPublicKey, botId: n.botId })) };
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(networkCanonical(handoff)));
+    const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+    const proofs = await Promise.all(remote.map(async node => {
+      const source = this.findHost(hosts, node);
+      if (!source?.connection || source.blocked || source.connection.state.status !== "online") throw new Error("teamwork_source_offline");
+      return source.connection.http<SignedBotPassport>("/api/teamworks/attest", { method: "POST", signal,
+        body: JSON.stringify({ sourceBot: node.botId, targetKey: target.hostPublicKey, targetBot: target.botId,
+          conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, digest }) });
+    }));
+    signal.throwIfAborted();
+    await conn.http("/api/teamworks/handoff", { method: "POST", signal, body: JSON.stringify({ intent: handoff, proofs }) });
+  }
+
+  /** Execute one node turn on its owning Host, handling AskUserQuestion auto/upstream resolution, attachment handoff & approval card surfacing. */
+  private async executeNodeTurn(input: {
+    workflow: TeamworkWorkflowConfig;
+    run: TeamworkRun;
+    node: TeamworkNode;
+    prompt: string;
+    upstreamArtifacts?: TeamworkArtifactRef[];
+    upstreamInputs?: ReadonlyArray<{ fromNode: TeamworkNode; edge: TeamworkEdge }>;
+    upstreamNode?: TeamworkNode;
+    upstreamContextText?: string;
+    signal: AbortSignal;
+    callbacks: TeamworkOrchestratorCallbacks;
+  }): Promise<{ output: string; messageId?: string; artifacts: TeamworkArtifactRef[] }> {
+    input.signal.throwIfAborted();
+    if (input.upstreamInputs?.length) {
+      const checks = await checkTeamworkCrossHostPermissions(
+        [input.node, ...input.upstreamInputs.map(item => item.fromNode)],
+        input.upstreamInputs.map(item => item.edge),
+        input.callbacks.getHosts(),
+      );
+      input.signal.throwIfAborted();
+      if (checks.some(check => check.status !== "allowed")) throw new Error("teamwork_cross_host_grant_required");
+    }
+    const { host, conversationId } = await this.ensureNodeConversation(
+      input.node,
+      input.workflow.name,
+      input.callbacks,
+    );
+    const conn = host.connection!;
+    const clientMsgId = makeClientId("twmsg");
+    const attachments = await this.prepareTargetAttachments(
+      input.upstreamArtifacts ?? [],
+      host,
+      conversationId,
+      input.signal,
+      input.callbacks,
+    );
+
+    input.signal.throwIfAborted();
+    input.run.nodeStates[input.node.id] = { ...input.run.nodeStates[input.node.id]!, lastInputClientMsgId: clientMsgId, lastInputMessageId: undefined };
+    input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
+    await this.sendNodeInput(input.node, (input.upstreamInputs ?? []).map(item => item.fromNode), input.callbacks.getHosts(),
+      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal);
+    input.signal.throwIfAborted();
+
+    const answeredQuestionMessageIds = new Set<string>();
+    const deadline = Date.now() + NODE_REPLY_TIMEOUT_MS;
+    let lastApprovalMessageId: string | undefined;
+    let resolvingQuestion = false;
+    const manualQuestions = new Set<string>();
+
+    return await new Promise<{ output: string; messageId?: string; artifacts: TeamworkArtifactRef[] }>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(timer);
+        unsubscribe();
+        input.signal.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const onAbort = () => finish(() => reject(new Error("teamwork_stopped")));
+      input.signal.addEventListener("abort", onAbort, { once: true });
+
+      const inspect = async () => {
+        if (settled) return;
+        const latestHost = this.findHost(input.callbacks.getHosts(), input.node);
+        if (!latestHost?.connection || latestHost.blocked || latestHost.connection.state.status !== "online") {
+          finish(() => reject(new Error("node_host_disconnected")));
+          return;
+        }
+        if (Date.now() > deadline) {
+          finish(() => reject(new Error("node_reply_timeout")));
+          return;
+        }
+
+        const messages = await conn.cache.messages(conversationId).catch(() => [] as Message[]);
+        if (settled) return;
+        const newBotMessages = repliesToInput(messages, clientMsgId, input.node.botId);
+
+        const pendingQ = findPendingQuestionCard(newBotMessages);
+        const pausedQuestionApproval: TeamworkPendingApproval | undefined =
+          pendingQ && (input.workflow.questionPolicy === "pause_branch" || manualQuestions.has(pendingQ.messageId))
+            ? {
+                messageId: pendingQ.messageId,
+                title: pendingQ.data.questions[0]?.header || "待回答提问",
+                detail: pendingQ.data.questions[0]?.question?.slice(0, 320),
+              }
+            : undefined;
+
+        // 1. Surface non-question approval cards (or paused AskUserQuestion in pause_branch mode) on the canvas.
+        const pendingApproval = findPendingApprovalCard(newBotMessages) ?? pausedQuestionApproval;
+        if (pendingApproval && lastApprovalMessageId !== pendingApproval.messageId) {
+          lastApprovalMessageId = pendingApproval.messageId;
+          input.run.nodeStates[input.node.id] = {
+            ...input.run.nodeStates[input.node.id]!,
+            status: "blocked",
+            pendingApproval,
+          };
+          input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
+        } else if (!pendingApproval && lastApprovalMessageId) {
+          lastApprovalMessageId = undefined;
+          input.run.nodeStates[input.node.id] = {
+            ...input.run.nodeStates[input.node.id]!,
+            status: "running",
+            pendingApproval: undefined,
+          };
+          input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
+        }
+
+        // 2. AskUserQuestion interception (auto_resolve OR real live upstream Bot consultation!).
+        if (input.workflow.questionPolicy !== "pause_branch" && pendingQ && !resolvingQuestion && !manualQuestions.has(pendingQ.messageId) && !answeredQuestionMessageIds.has(pendingQ.messageId)) {
+          resolvingQuestion = true;
+          try {
+            let liveUpstreamAnswer: string | undefined;
+            if (input.workflow.questionPolicy === "upstream_resolve" && input.upstreamNode) {
+              liveUpstreamAnswer = await this.consultUpstreamBotForQuestion({
+                upstreamNode: input.upstreamNode,
+                downstreamNode: input.node,
+                workflow: input.workflow,
+                goal: input.run.goal,
+                questions: pendingQ.data.questions,
+                signal: input.signal,
+                callbacks: input.callbacks,
+              });
+            }
+
+            if (settled || input.signal.aborted) return;
+            const resolved = resolveAutonomousAskUserQuestion(
+              { questions: pendingQ.data.questions },
+              {
+                runId: input.run.id,
+                nodeId: input.node.id,
+                nodeLabel: `${input.node.botName} (${input.node.hostName})`,
+                conversationId,
+                goal: input.run.goal,
+                upstreamAnswerText:
+                  liveUpstreamAnswer ??
+                  (input.workflow.questionPolicy === "upstream_resolve" ? input.upstreamContextText : undefined),
+              },
+            );
+            if (resolved.records.length === 0) {
+              manualQuestions.add(pendingQ.messageId);
+              return;
+            }
+            await conn.send({
+              v: 1,
+              type: "interaction.submit",
+              conversationId,
+              messageId: pendingQ.messageId,
+              actionId: pendingQ.actionId,
+              values: resolved.formValues,
+              clientActionId: `twans_${pendingQ.messageId}`.slice(0, 128),
+            });
+            answeredQuestionMessageIds.add(pendingQ.messageId);
+            input.run.resolvedQuestions = [...input.run.resolvedQuestions, ...resolved.records];
+            input.callbacks.onRunUpdate({ ...input.run, resolvedQuestions: [...input.run.resolvedQuestions] });
+          } catch {
+            // Let the owner answer if the receiving connection does not confirm submission.
+            manualQuestions.add(pendingQ.messageId);
+          } finally {
+            resolvingQuestion = false;
+          }
+          return;
+        }
+
+        if (resolvingQuestion) return;
+
+        // 3. Wait until at least one real bot reply completes and none remain active, pending approval, or unanswered.
+        const anyActive = newBotMessages.some(
+          m => m.status === "pending" || m.status === "streaming" || hasActiveRunCard(m.blocks),
+        );
+        const completed = newBotMessages.filter(reply => reply.status === "complete" &&
+          !answeredQuestionMessageIds.has(reply.id) && !isQuestionFormMessage(reply));
+        const errored = newBotMessages.find(teamworkReplyFailed);
+        const final = teamworkFinalReply(completed);
+        const artifacts = extractMessageArtifacts(completed, input.node.hostPublicKey);
+
+        if (!anyActive && errored) {
+          finish(() => reject(new Error(errored.status === "error" ? messageVisibleText(errored) || "bot_turn_failed" : "bot_turn_failed")));
+        } else if (!anyActive && !pendingApproval && !pendingQ && (final || artifacts.length)) {
+          const last = final?.reply ?? completed.at(-1);
+          finish(() => resolve({ output: final?.text ?? "", messageId: last?.id, artifacts }));
+          return;
+        }
+      };
+
+      const unsubscribe = conn.subscribe(() => { void inspect(); });
+      const timer = setInterval(() => { void inspect(); }, POLL_INTERVAL_MS);
+      void inspect();
+    });
+  }
+
+  /** Run a full on-demand workflow (DAG + broadcast + merge + early-exit review_loop) OR persistent Watch mode. */
+  async start(input: {
+    workflowId: string;
+    workflow: TeamworkWorkflowConfig;
+    goal: string;
+    admit?: (run: TeamworkRun) => Promise<void>;
+    callbacks: TeamworkOrchestratorCallbacks;
+  }): Promise<TeamworkRun> {
+    const workflow = teamworkWorkflowConfigSchema.parse(input.workflow);
+    this.stop();
+    const controller = new AbortController();
+    this.abortController = controller;
+    const { workflowId, goal, callbacks } = input;
+
+    const nodeStates: TeamworkRun["nodeStates"] = {};
+    for (const node of workflow.nodes) {
+      const host = this.findHost(callbacks.getHosts(), node);
+      const online = !!host?.connection && !host.blocked && host.connection.state.status === "online";
+      nodeStates[node.id] = {
+        status: online ? "idle" : "disconnected",
+        roundsCompleted: 0,
+      };
+    }
+
+    const edgeStates: TeamworkRun["edgeStates"] = {};
+    for (const edge of workflow.edges) {
+      const fromOnline = nodeStates[edge.fromNodeId]?.status !== "disconnected";
+      const toOnline = nodeStates[edge.toNodeId]?.status !== "disconnected";
+      edgeStates[edge.id] = {
+        status: fromOnline && toOnline ? "idle" : "disconnected",
+        transfers: 0,
+      };
+    }
+
+    const run: TeamworkRun = {
+      id: makeClientId("twr"),
+      workflowId,
+      goal,
+      triggerMode: workflow.triggerMode,
+      questionPolicy: workflow.questionPolicy,
+      status: workflow.triggerMode === "watch" ? "watching" : "running",
+      startedAt: Date.now(),
+      nodeStates,
+      edgeStates,
+      resolvedQuestions: [],
+    };
+    if (input.admit) {
+      await input.admit(run);
+      if (controller.signal.aborted) return run;
+    }
+    this.activeRun = run;
+    const emit = () => callbacks.onRunUpdate({
+      ...run,
+      nodeStates: { ...run.nodeStates },
+      edgeStates: { ...run.edgeStates },
+      resolvedQuestions: [...run.resolvedQuestions],
+    });
+    emit();
+
+    if (workflow.triggerMode === "watch") {
+      return this.startWatchLoop({ workflow, run, signal: controller.signal, callbacks, emit });
+    }
+
+    const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
+    const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
+    const incomingEdges = new Map<string, TeamworkEdge[]>();
+    const outgoingEdges = new Map<string, TeamworkEdge[]>();
+    for (const node of workflow.nodes) {
+      incomingEdges.set(node.id, []);
+      outgoingEdges.set(node.id, []);
+    }
+    for (const edge of workflow.edges) {
+      incomingEdges.get(edge.toNodeId)?.push(edge);
+      outgoingEdges.get(edge.fromNodeId)?.push(edge);
+    }
+
+    const edgeDeliveries = new Map<string, { output: string; round: number; at: number; artifacts: TeamworkArtifactRef[] }>();
+    const edgeRounds = new Map<string, number>();
+    const pendingMergeEdges = new Map<string, Set<string>>();
+    const activeNodes = new Set<string>();
+    const executedCounts = new Map<string, number>();
+    const MAX_NODE_EXECUTIONS = 12;
+
+    const runNode = async (nodeId: string, triggerEdgeIds: string[]): Promise<void> => {
+      if (controller.signal.aborted) return;
+      const node = nodeById.get(nodeId);
+      if (!node || activeNodes.has(nodeId)) return;
+      if ((executedCounts.get(nodeId) ?? 0) >= MAX_NODE_EXECUTIONS) return;
+      activeNodes.add(nodeId);
+      const triggeredByReviewLoop = triggerEdgeIds.some(eid => edgeById.get(eid)?.relation === "review_loop");
+
+      const startedAt = Date.now();
+      run.nodeStates[nodeId] = {
+        ...run.nodeStates[nodeId]!,
+        status: "running",
+        startedAt,
+        error: undefined,
+        pendingApproval: undefined,
+      };
+      for (const edgeId of triggerEdgeIds) {
+        run.edgeStates[edgeId] = { ...run.edgeStates[edgeId]!, status: "running" };
+      }
+      emit();
+
+      const upstreamDeliveries = (incomingEdges.get(nodeId) ?? [])
+        .filter(edge => edgeDeliveries.has(edge.id))
+        .map(edge => ({
+          fromNode: nodeById.get(edge.fromNodeId)!,
+          edge,
+          delivery: edgeDeliveries.get(edge.id)!,
+        }))
+        .filter(item => !!item.fromNode);
+
+      const upstreamInputs = upstreamDeliveries.map(u => ({
+        fromNode: u.fromNode,
+        edge: u.edge,
+        output: u.delivery.output,
+        round: u.delivery.round,
+      }));
+      const upstreamArtifacts = upstreamDeliveries.flatMap(u => u.delivery.artifacts);
+
+      const primaryUpstreamNode = upstreamInputs[upstreamInputs.length - 1]?.fromNode;
+      const prompt = composeTeamworkNodePrompt({
+        workflowName: workflow.name,
+        runId: run.id,
+        goal,
+        node,
+        questionPolicy: workflow.questionPolicy,
+        upstreamInputs,
+      });
+      const upstreamContextText = upstreamInputs.map(u => u.output).join("\n\n").slice(0, 3000);
+
+      try {
+        const result = await this.executeNodeTurn({
+          workflow,
+          run,
+          node,
+          prompt,
+          upstreamInputs,
+          upstreamArtifacts,
+          upstreamNode: primaryUpstreamNode,
+          upstreamContextText,
+          signal: controller.signal,
+          callbacks,
+        });
+        const finishedAt = Date.now();
+        const nextRound = (executedCounts.get(nodeId) ?? 0) + 1;
+        executedCounts.set(nodeId, nextRound);
+
+        run.nodeStates[nodeId] = {
+          status: "completed",
+          startedAt,
+          finishedAt,
+          lastMessageId: result.messageId,
+          outputExcerpt: result.output.slice(0, 320),
+          fullOutput: result.output.slice(0, 40_000),
+          roundsCompleted: nextRound,
+        };
+        for (const edgeId of triggerEdgeIds) {
+          const prev = run.edgeStates[edgeId]!;
+          run.edgeStates[edgeId] = {
+            ...prev,
+            status: "completed",
+            transfers: prev.transfers + 1,
+            lastTransferredAt: finishedAt,
+            durationMs: Math.max(0, finishedAt - startedAt),
+            preview: result.output.slice(0, 140),
+          };
+        }
+        emit();
+
+        // Check if this review node explicitly approved so review_loop edges can finish early!
+        const approved = isReviewLoopApproved(result.output);
+        const out = outgoingEdges.get(nodeId) ?? [];
+        const downstreamTargets = new Map<string, string[]>();
+        for (const edge of out) {
+          if (edge.relation === "review_loop" && approved) {
+            run.edgeStates[edge.id] = {
+              ...run.edgeStates[edge.id]!,
+              status: "completed",
+              lastTransferredAt: finishedAt,
+              preview: "Review approved (loop finished early)",
+            };
+            continue;
+          }
+          const used = edgeRounds.get(edge.id) ?? 0;
+          // When re-entered via a review_loop return edge, allow forward edges to re-deliver revised work to the reviewer!
+          const limit = edge.relation === "review_loop" ? edge.maxRounds : (triggeredByReviewLoop ? used + 1 : 1);
+          if (used >= limit) continue;
+          const nextUse = used + 1;
+          edgeRounds.set(edge.id, nextUse);
+          edgeDeliveries.set(edge.id, { output: result.output, round: nextUse, at: finishedAt, artifacts: result.artifacts });
+          run.edgeStates[edge.id] = {
+            ...run.edgeStates[edge.id]!,
+            status: "running",
+            preview: result.output.slice(0, 140),
+          };
+
+          const targetPending = pendingMergeEdges.get(edge.toNodeId) ?? new Set<string>();
+          targetPending.add(edge.id);
+          pendingMergeEdges.set(edge.toNodeId, targetPending);
+
+          const targetIncoming = incomingEdges.get(edge.toNodeId) ?? [];
+          const nonLoopIncoming = targetIncoming.filter(e => e.relation !== "review_loop");
+          const ready =
+            edge.relation === "review_loop" ||
+            edge.mergePolicy === "any" ||
+            nonLoopIncoming.length <= 1 ||
+            nonLoopIncoming.every(e => edgeDeliveries.has(e.id));
+
+          if (ready) {
+            const drained = [...targetPending];
+            targetPending.clear();
+            const list = downstreamTargets.get(edge.toNodeId) ?? [];
+            for (const id of drained) {
+              if (!list.includes(id)) list.push(id);
+            }
+            downstreamTargets.set(edge.toNodeId, list);
+          }
+        }
+        emit();
+
+        activeNodes.delete(nodeId);
+        if (downstreamTargets.size > 0 && !controller.signal.aborted) {
+          await Promise.all(
+            [...downstreamTargets.entries()].map(([targetId, edgeIds]) => runNode(targetId, edgeIds)),
+          );
+        }
+      } catch (cause) {
+        activeNodes.delete(nodeId);
+        const code = cause instanceof Error ? cause.message : "teamwork_node_failed";
+        const isDisconnected = code === "node_host_disconnected";
+        const isStopped = code === "teamwork_stopped" || controller.signal.aborted;
+        if (!isStopped) {
+          run.nodeStates[nodeId] = {
+            ...run.nodeStates[nodeId]!,
+            status: isDisconnected ? "disconnected" : "failed",
+            finishedAt: Date.now(),
+            error: code,
+            pendingApproval: undefined,
+          };
+          for (const edgeId of triggerEdgeIds) {
+            run.edgeStates[edgeId] = {
+              ...run.edgeStates[edgeId]!,
+              status: isDisconnected ? "disconnected" : "failed",
+              error: code,
+            };
+          }
+          emit();
+        }
+      }
+    };
+
+    const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
+    await Promise.all(entries.map(node => runNode(node.id, [])));
+
+    if (controller.signal.aborted) {
+      run.status = "stopped";
+      run.finishedAt = run.finishedAt ?? Date.now();
+    } else {
+      // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
+      for (const edge of workflow.edges) {
+        if (run.edgeStates[edge.id]?.status === "running") {
+          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
+        }
+      }
+      const anyFailed = Object.values(run.nodeStates).some(
+        s => s.status === "failed" || s.status === "disconnected",
+      );
+      run.status = anyFailed ? "failed" : "completed";
+      run.finishedAt = Date.now();
+      emit();
+    }
+    return run;
+  }
+
+  private async startWatchLoop(input: {
+    workflow: TeamworkWorkflowConfig;
+    run: TeamworkRun;
+    signal: AbortSignal;
+    callbacks: TeamworkOrchestratorCallbacks;
+    emit: () => void;
+  }): Promise<TeamworkRun> {
+    const { workflow, run, signal, callbacks, emit } = input;
+    type Output = { output: string; messageId?: string; artifacts: TeamworkArtifactRef[] };
+    type Handoff = { fromNode: TeamworkNode; edge: TeamworkEdge; output: Output; round: number; rounds: Map<string, number> };
+    const seenTurns = new Map<string, Set<string>>();
+    const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
+    const outgoingEdges = new Map<string, TeamworkEdge[]>();
+    const pending = new Map<string, Handoff[]>();
+    const inFlight = new Set<string>();
+    for (const node of workflow.nodes) {
+      outgoingEdges.set(node.id, []);
+      pending.set(node.id, []);
+    }
+    for (const edge of workflow.edges) outgoingEdges.get(edge.fromNodeId)?.push(edge);
+
+    const seed = (node: TeamworkNode, messages: readonly Message[]) => {
+      const seen = new Set<string>();
+      for (const message of messages) {
+        if (message.authorType === "bot" && message.authorId === node.botId && message.replyTo) {
+          seen.add(message.replyTo);
+        }
+      }
+      seenTurns.set(node.id, seen);
+    };
+
+    for (const node of workflow.nodes) {
+      if (signal.aborted) break;
+      try {
+        const { host, conversationId } = await this.ensureNodeConversation(node, workflow.name, callbacks);
+        seed(node, await host.connection!.cache.messages(conversationId));
+      } catch {
+        run.nodeStates[node.id] = { ...run.nodeStates[node.id]!, status: "disconnected" };
+      }
+    }
+    emit();
+    if (signal.aborted) {
+      run.status = "stopped";
+      run.finishedAt = Date.now();
+      emit();
+      return run;
+    }
+
+    const publishOutput = (node: TeamworkNode, output: Output, rounds: Map<string, number>) => {
+      run.nodeStates[node.id] = {
+        ...run.nodeStates[node.id]!,
+        status: "completed",
+        finishedAt: Date.now(),
+        lastMessageId: output.messageId,
+        outputExcerpt: output.output.slice(0, 320),
+        fullOutput: output.output.slice(0, 40_000),
+        roundsCompleted: (run.nodeStates[node.id]?.roundsCompleted ?? 0) + 1,
+      };
+      for (const edge of outgoingEdges.get(node.id) ?? []) {
+        let round = 1;
+        if (edge.relation === "review_loop") {
+          if (isReviewLoopApproved(output.output)) continue;
+          round = (rounds.get(edge.id) ?? 0) + 1;
+          if (round > edge.maxRounds) continue;
+          rounds.set(edge.id, round);
+        }
+        pending.get(edge.toNodeId)?.push({ fromNode: node, edge, output, round, rounds });
+      }
+      emit();
+    };
+
+    const execute = async (target: TeamworkNode, handoff?: Handoff) => {
+      const startedAt = Date.now();
+      const upstreamInputs = handoff
+        ? [{ fromNode: handoff.fromNode, edge: handoff.edge, output: handoff.output.output, round: handoff.round }]
+        : [];
+      const edge = handoff?.edge;
+      inFlight.add(target.id);
+      run.nodeStates[target.id] = { ...run.nodeStates[target.id]!, status: "running", startedAt, error: undefined, pendingApproval: undefined };
+      if (handoff) run.edgeStates[handoff.edge.id] = { ...run.edgeStates[handoff.edge.id]!, status: "running", preview: handoff.output.output.slice(0, 140), error: undefined };
+      emit();
+      try {
+        const prompt = composeTeamworkNodePrompt({
+          workflowName: workflow.name,
+          runId: run.id,
+          goal: run.goal,
+          node: target,
+          questionPolicy: workflow.questionPolicy,
+          upstreamInputs,
+        });
+        const result = await this.executeNodeTurn({
+          workflow, run, node: target, prompt, upstreamInputs, signal, callbacks,
+          upstreamArtifacts: handoff?.output.artifacts,
+          upstreamNode: handoff?.fromNode,
+          upstreamContextText: handoff?.output.output,
+        });
+        if (signal.aborted) return;
+        if (edge) {
+          run.edgeStates[edge.id] = {
+            ...run.edgeStates[edge.id]!,
+            status: "completed",
+            transfers: (run.edgeStates[edge.id]?.transfers ?? 0) + 1,
+            lastTransferredAt: Date.now(),
+            durationMs: Date.now() - startedAt,
+            preview: result.output.slice(0, 140),
+          };
+        }
+        publishOutput(target, result, handoff?.rounds ?? new Map());
+      } catch (err) {
+        if (signal.aborted) return;
+        const error = err instanceof Error ? err.message : "watch_handoff_failed";
+        if (edge) run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "failed", error };
+        run.nodeStates[target.id] = { ...run.nodeStates[target.id]!, status: "failed", finishedAt: Date.now(), error };
+        emit();
+      } finally {
+        inFlight.delete(target.id);
+      }
+    };
+
+    if (run.goal.trim()) {
+      for (const entry of teamworkEntryNodes(workflow.nodes, workflow.edges)) void execute(entry);
+    }
+
+    let polling = false;
+    const poll = async () => {
+      if (signal.aborted || polling) return;
+      polling = true;
+      try {
+        const hosts = callbacks.getHosts();
+        for (const node of workflow.nodes) {
+          if (signal.aborted) return;
+          if (inFlight.has(node.id)) continue;
+          const host = this.findHost(hosts, node);
+          if (!host?.connection || host.blocked || host.connection.state.status !== "online") {
+            if (run.nodeStates[node.id]?.status !== "disconnected") {
+              run.nodeStates[node.id] = { ...run.nodeStates[node.id]!, status: "disconnected" };
+              for (const edge of outgoingEdges.get(node.id) ?? []) {
+                run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "disconnected" };
+              }
+              emit();
+            }
+            continue;
+          }
+          if (!node.conversationId) {
+            try {
+              await this.ensureNodeConversation(node, workflow.name, callbacks);
+            } catch {
+              continue;
+            }
+          }
+          if (!node.conversationId) continue;
+
+          const messages = await host.connection.cache.messages(node.conversationId).catch(() => undefined);
+          if (signal.aborted) return;
+          if (!messages) continue;
+          const seen = seenTurns.get(node.id);
+          if (!seen) {
+            seed(node, messages);
+            continue;
+          }
+
+          const inputs = new Map(messages.filter(m => m.status !== "deleted").map(m => [m.id, m]));
+          const repliesByTurn = new Map<string, Message[]>();
+          for (const message of messages) {
+            if (message.authorType !== "bot" || message.authorId !== node.botId || message.status === "deleted" || !message.replyTo || seen.has(message.replyTo)) continue;
+            const parent = inputs.get(message.replyTo);
+            // Our handoff outputs have a direct completion path. Consultations should
+            // never start a workflow branch, even when their answer arrives late.
+            if (!parent || parent.clientMsgId?.startsWith("twupq_") || parent.clientMsgId?.startsWith("twmsg_")) continue;
+            const replies = repliesByTurn.get(parent.id) ?? [];
+            replies.push(message);
+            repliesByTurn.set(parent.id, replies);
+          }
+          for (const [turnId, replies] of repliesByTurn) {
+            if (replies.some(reply => reply.status === "pending" || reply.status === "streaming" || hasActiveRunCard(reply.blocks) || hasPendingCardAction(reply.blocks))) continue;
+            if (replies.some(teamworkReplyFailed)) {
+              seen.add(turnId);
+              continue;
+            }
+            const final = teamworkFinalReply(replies.filter(reply => !isQuestionFormMessage(reply)));
+            if (!final) continue;
+            seen.add(turnId);
+            publishOutput(node, {
+              output: final.text,
+              messageId: final.reply.id,
+              artifacts: extractMessageArtifacts(replies, node.hostPublicKey),
+            }, new Map());
+          }
+        }
+        for (const [nodeId, queue] of pending) {
+          if (inFlight.has(nodeId)) continue;
+          const node = nodeById.get(nodeId)!;
+          const host = this.findHost(hosts, node);
+          if (!host?.connection || host.blocked || host.connection.state.status !== "online") continue;
+          const handoff = queue.shift();
+          if (handoff) void execute(node, handoff);
+        }
+      } finally {
+        polling = false;
+      }
+    };
+
+    const interval = setInterval(() => { void poll(); }, 2500);
+    this.watchCleanup = () => clearInterval(interval);
+    return run;
+  }
+
+  async retryNode(input: {
+    workflow: TeamworkWorkflowConfig;
+    run: TeamworkRun;
+    nodeId: string;
+    admit?: (prior: TeamworkRun, nodeId: string) => Promise<TeamworkRun | undefined>;
+    callbacks: TeamworkOrchestratorCallbacks;
+  }): Promise<void> {
+    const node = input.workflow.nodes.find(n => n.id === input.nodeId);
+    if (!node || this.running || this.retrying) return;
+    teamworkWorkflowConfigSchema.parse(input.workflow);
+    this.retrying = true;
+    const retryController = new AbortController();
+    const parentAbort = () => retryController.abort();
+    const existingController = this.abortController;
+    if (existingController) {
+      if (existingController.signal.aborted) retryController.abort();
+      else existingController.signal.addEventListener("abort", parentAbort, { once: true });
+    } else {
+      this.abortController = retryController;
+    }
+    const nodeById = new Map(input.workflow.nodes.map(n => [n.id, n]));
+    const incomingMap = new Map<string, TeamworkEdge[]>();
+    const outgoingMap = new Map<string, TeamworkEdge[]>();
+    for (const n of input.workflow.nodes) {
+      incomingMap.set(n.id, []);
+      outgoingMap.set(n.id, []);
+    }
+    for (const e of input.workflow.edges) {
+      incomingMap.get(e.toNodeId)?.push(e);
+      outgoingMap.get(e.fromNodeId)?.push(e);
+    }
+
+    const emit = () =>
+      input.callbacks.onRunUpdate({
+        ...input.run,
+        nodeStates: { ...input.run.nodeStates },
+        edgeStates: { ...input.run.edgeStates },
+        resolvedQuestions: [...input.run.resolvedQuestions],
+      });
+
+    const collectArtifactsFor = async (fromNode: TeamworkNode): Promise<TeamworkArtifactRef[]> => {
+      const msgId = input.run.nodeStates[fromNode.id]?.lastMessageId;
+      if (!msgId || !fromNode.conversationId) return [];
+      const host = this.findHost(input.callbacks.getHosts(), fromNode);
+      if (!host?.connection) return [];
+      const msgs = await host.connection.cache.messages(fromNode.conversationId).catch(() => [] as Message[]);
+      const found = msgs.find(m => m.id === msgId);
+      return found ? extractMessageArtifacts([found], fromNode.hostPublicKey) : [];
+    };
+
+    const visitedInRetry = new Set<string>();
+    let started = false;
+    const executeFrom = async (targetNodeId: string, overrideArtifacts?: TeamworkArtifactRef[]): Promise<void> => {
+      if (retryController.signal.aborted || visitedInRetry.has(targetNodeId)) return;
+      const targetNode = nodeById.get(targetNodeId);
+      if (!targetNode) return;
+      visitedInRetry.add(targetNodeId);
+      const previous = input.run.nodeStates[targetNodeId];
+      const priorTurnMayStillRun = previous && previous.status !== "completed" &&
+        (previous.lastInputClientMsgId || previous.lastInputMessageId || previous.error === "node_reply_timeout" ||
+          (input.run.snapshotSequence === undefined && previous.startedAt !== undefined));
+      if (priorTurnMayStillRun) {
+        const host = this.findHost(input.callbacks.getHosts(), targetNode);
+        const conn = host?.connection;
+        const messages = targetNode.conversationId && !host?.blocked && conn?.state.status === "online"
+          ? await conn.cache.messages(targetNode.conversationId).catch(() => [])
+          : [];
+        const previousInput = previous.lastInputMessageId ?? (previous.lastInputClientMsgId
+          ? messages.find(message => message.authorType === "user" && message.clientMsgId === previous.lastInputClientMsgId)?.id
+          : undefined);
+        const replies = previousInput
+          ? messages.filter(message => message.authorType === "bot" && message.authorId === targetNode.botId &&
+            message.replyTo === previousInput && message.status !== "deleted")
+          : [];
+        const active = replies.some(reply => reply.status === "pending" || reply.status === "streaming" ||
+          hasActiveRunCard(reply.blocks) || hasPendingCardAction(reply.blocks));
+        const terminal = replies.some(reply => teamworkReplyFailed(reply) || !!teamworkReplyText(reply) ||
+          reply.blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"));
+        if (active || !terminal) {
+          if (targetNodeId === node.id) throw new Error("teamwork_previous_turn_unconfirmed");
+          return;
+        }
+      }
+
+      const incoming = incomingMap.get(targetNode.id) ?? [];
+      const upstreamInputs = incoming
+        .filter(e => e.relation !== "review_loop" || input.run.nodeStates[e.fromNodeId]?.fullOutput)
+        .map(edge => {
+          const fromNode = nodeById.get(edge.fromNodeId);
+          const output = input.run.nodeStates[edge.fromNodeId]?.fullOutput ?? "";
+          return fromNode && output ? { fromNode, edge, output, round: 1 } : undefined;
+        })
+        .filter((x): x is NonNullable<typeof x> => !!x);
+
+      const upstreamArtifacts = overrideArtifacts
+        ?? (await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))).flat();
+
+      retryController.signal.throwIfAborted();
+      if (targetNodeId === node.id) {
+        const approved = await input.admit?.(input.run, node.id);
+        retryController.signal.throwIfAborted();
+        if (approved) input.run = approved;
+        started = true;
+      }
+      const startedAt = Date.now();
+      input.run.nodeStates[targetNode.id] = {
+        ...input.run.nodeStates[targetNode.id]!,
+        status: "running",
+        startedAt,
+        error: undefined,
+        pendingApproval: undefined,
+      };
+      for (const edge of incoming) {
+        if (edge.relation !== "review_loop") {
+          input.run.edgeStates[edge.id] = { ...input.run.edgeStates[edge.id]!, status: "running", error: undefined };
+        }
+      }
+      emit();
+
+      const prompt = composeTeamworkNodePrompt({
+        workflowName: input.workflow.name,
+        runId: input.run.id,
+        goal: input.run.goal,
+        node: targetNode,
+        questionPolicy: input.workflow.questionPolicy,
+        upstreamInputs,
+      });
+      const result = await this.executeNodeTurn({
+        workflow: input.workflow,
+        run: input.run,
+        node: targetNode,
+        prompt,
+        upstreamArtifacts,
+        upstreamInputs,
+        upstreamNode: upstreamInputs[upstreamInputs.length - 1]?.fromNode,
+        upstreamContextText: upstreamInputs.map(u => u.output).join("\n\n").slice(0, 3000),
+        signal: retryController.signal,
+        callbacks: input.callbacks,
+      });
+      const finishedAt = Date.now();
+      input.run.nodeStates[targetNode.id] = {
+        status: "completed",
+        startedAt,
+        finishedAt,
+        lastMessageId: result.messageId,
+        outputExcerpt: result.output.slice(0, 320),
+        fullOutput: result.output.slice(0, 40_000),
+        roundsCompleted: (input.run.nodeStates[targetNode.id]?.roundsCompleted ?? 0) + 1,
+      };
+      for (const edge of incoming) {
+        if (edge.relation !== "review_loop") {
+          input.run.edgeStates[edge.id] = {
+            ...input.run.edgeStates[edge.id]!,
+            status: "completed",
+            transfers: (input.run.edgeStates[edge.id]?.transfers ?? 0) + 1,
+            lastTransferredAt: finishedAt,
+            durationMs: Math.max(0, finishedAt - startedAt),
+            preview: result.output.slice(0, 140),
+          };
+        }
+      }
+      emit();
+
+      // Resume downstream nodes that were waiting on this previously failed node.
+      const nextTargets: string[] = [];
+      for (const edge of outgoingMap.get(targetNode.id) ?? []) {
+        if (edge.relation === "review_loop") continue;
+        const downstreamStatus = input.run.nodeStates[edge.toNodeId]?.status;
+        if (downstreamStatus === "completed" || downstreamStatus === "running") continue;
+        const targetIn = (incomingMap.get(edge.toNodeId) ?? []).filter(e => e.relation !== "review_loop");
+        const ready =
+          edge.mergePolicy === "any" ||
+          targetIn.length <= 1 ||
+          targetIn.every(e => input.run.nodeStates[e.fromNodeId]?.status === "completed");
+        if (ready && !nextTargets.includes(edge.toNodeId)) {
+          nextTargets.push(edge.toNodeId);
+        }
+      }
+      if (nextTargets.length > 0 && !retryController.signal.aborted) {
+        const downstream = await Promise.allSettled(nextTargets.map(id => executeFrom(id, result.artifacts)));
+        const failure = downstream.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
+      }
+    };
+
+    try {
+      await executeFrom(node.id);
+      if (started && !retryController.signal.aborted) {
+        input.run.status = Object.values(input.run.nodeStates).every(state => state.status === "completed") ? "completed" : "failed";
+        input.run.finishedAt = Date.now();
+        emit();
+      }
+    } catch (err) {
+      if (retryController.signal.aborted) return;
+      if (!started) throw err;
+      const code = err instanceof Error ? err.message : "teamwork_retry_failed";
+      for (const id of visitedInRetry) {
+        if (input.run.nodeStates[id]?.status === "running") {
+          input.run.nodeStates[id] = { ...input.run.nodeStates[id]!, status: "failed", finishedAt: Date.now(), error: code };
+          for (const edge of incomingMap.get(id) ?? []) {
+            if (input.run.edgeStates[edge.id]?.status === "running") {
+              input.run.edgeStates[edge.id] = { ...input.run.edgeStates[edge.id]!, status: "failed", error: code };
+            }
+          }
+        }
+      }
+      input.run.status = "failed";
+      input.run.finishedAt = Date.now();
+      emit();
+      throw err;
+    } finally {
+      this.retrying = false;
+      existingController?.signal.removeEventListener("abort", parentAbort);
+      if (this.abortController === retryController) this.abortController = undefined;
+    }
+  }
+}

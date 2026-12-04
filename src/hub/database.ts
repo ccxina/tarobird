@@ -106,7 +106,11 @@ export class HubDatabase {
         if (!botColumns.some(c => c.name === "deleted_at")) await result.exec("ALTER TABLE bots ADD COLUMN deleted_at INTEGER");
         if (!botColumns.some(c => c.name === "role")) await result.exec("ALTER TABLE bots ADD COLUMN role TEXT NOT NULL DEFAULT ''");
         if (!botColumns.some(c => c.name === "workspace_path")) await result.exec("ALTER TABLE bots ADD COLUMN workspace_path TEXT");
+        const teamworkRunColumns = await result.all<{ name: string }>("PRAGMA table_info(teamwork_runs)");
+        if (!teamworkRunColumns.some(c => c.name === "headless")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN headless INTEGER");
+        if (!teamworkRunColumns.some(c => c.name === "retry_claim_id")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN retry_claim_id TEXT");
         const messageColumns = await result.all<{ name: string }>("PRAGMA table_info(messages)");
+        if (!messageColumns.some(c => c.name === "teamwork_context_json")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_context_json TEXT");
         if (!messageColumns.some(c => c.name === "history_json")) await result.exec("ALTER TABLE messages ADD COLUMN history_json TEXT");
         if (!messageColumns.some(c => c.name === "bot_source_json")) await result.exec("ALTER TABLE messages ADD COLUMN bot_source_json TEXT");
         if (!messageColumns.some(c => c.name === "discussion_json")) await result.exec("ALTER TABLE messages ADD COLUMN discussion_json TEXT");
@@ -528,6 +532,10 @@ CREATE TABLE IF NOT EXISTS remote_dispatch_tickets (id TEXT PRIMARY KEY, source_
 CREATE INDEX IF NOT EXISTS remote_dispatch_tickets_status ON remote_dispatch_tickets(status);
 CREATE INDEX IF NOT EXISTS remote_dispatch_tickets_conversation ON remote_dispatch_tickets(conversation_id,input_message_id,bot_id);
 CREATE TABLE IF NOT EXISTS dispatch_batch_summaries (batch_id TEXT PRIMARY KEY, dispatcher_bot_id TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS teamwork_workflows (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, revision TEXT NOT NULL, config_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS teamwork_workflows_owner ON teamwork_workflows(owner_id,updated_at DESC);
+CREATE TABLE IF NOT EXISTS teamwork_runs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL, run_json TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, headless INTEGER, retry_claim_id TEXT);
+CREATE INDEX IF NOT EXISTS teamwork_runs_workflow ON teamwork_runs(workflow_id,started_at DESC);
 ${MESSAGE_ACTIVITY_SCHEMA}
 ${EVENT_HISTORY_SCHEMA}
 `;

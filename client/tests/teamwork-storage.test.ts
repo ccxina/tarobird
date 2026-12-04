@@ -1,0 +1,326 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
+import type { AdhdHost } from "../src/AdhdBoard.js";
+import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
+import type { HubConnection } from "../src/connection.js";
+import { HubHttpError } from "../src/http-error.js";
+import {
+  createTeamworkWorkflow,
+  deleteTeamworkWorkflow,
+  updateTeamworkWorkflow,
+  updateTeamworkDraft,
+  listTeamworkWorkflows,
+  primaryTeamworkHost,
+  readTeamworkDetail,
+  saveTeamworkRun,
+  teamworkStorageTarget,
+} from "../src/teamwork/storage.js";
+
+const config = {
+  name: "Workflow A",
+  description: "",
+  triggerMode: "manual",
+  questionPolicy: "auto_resolve",
+  layoutPreset: "free",
+  nodes: [],
+  edges: [],
+} satisfies Omit<TeamworkWorkflow, "id" | "revision" | "createdAt" | "updatedAt">;
+const workflow: TeamworkWorkflow = { ...config, nodes: [], edges: [], id: "tw_fixture", revision: "rev_fixture", createdAt: 1, updatedAt: 1 };
+const run: TeamworkRun = {
+  id: "run_fixture", workflowId: workflow.id, goal: "Private result", triggerMode: "manual",
+  questionPolicy: "auto_resolve", status: "completed", startedAt: 1, finishedAt: 2,
+  nodeStates: {}, edgeStates: {}, resolvedQuestions: [],
+};
+
+function makeConnection(hostKey: string, userId: string, role = "owner", teamworkAvailable = true) {
+  const state = { status: "offline", user: { id: userId, role } };
+  const http = vi.fn();
+  return { state, http, connection: { identity: { hubPublicKey: hostKey }, state, isReadOnly: false, teamworkAvailable, http } as unknown as HubConnection };
+}
+
+function stubBrowserStorage() {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+  });
+  vi.stubGlobal("window", new EventTarget());
+}
+
+describe("Teamwork storage identity", () => {
+  beforeEach(stubBrowserStorage);
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("chooses the explicit host for both lists and canvases even when another host is online", () => {
+    const first = makeConnection("host_a", "owner_a");
+    const second = makeConnection("host_b", "owner_b");
+    first.state.status = "online";
+    const hosts = [
+      { connection: first.connection, host: { id: "host_a", state: "ready" } } as AdhdHost,
+      { connection: second.connection, host: { id: "host_b", state: "ready" } } as AdhdHost,
+    ];
+    expect(primaryTeamworkHost(hosts, "host_b")).toBe(hosts[1]);
+    expect(primaryTeamworkHost([{ ...hosts[1]!, blocked: true }, hosts[0]!], "host_b")).toBeUndefined();
+  });
+
+  it("isolates workflow and run fallback by host and owner even for identical workflow IDs", async () => {
+    const first = makeConnection("host_a", "owner_a");
+    const second = makeConnection("host_b", "owner_a");
+    const otherOwner = makeConnection("host_a", "owner_b");
+    const member = makeConnection("host_a", "owner_a", "member");
+    first.state.status = "online";
+    first.http.mockResolvedValue({ items: [workflow] });
+    await listTeamworkWorkflows(teamworkStorageTarget(first.connection));
+    first.state.status = "offline";
+    await saveTeamworkRun(workflow.id, run, teamworkStorageTarget(first.connection));
+
+    expect((await readTeamworkDetail(workflow.id, teamworkStorageTarget(first.connection)))?.runs).toEqual([run]);
+    for (const connection of [second.connection, otherOwner.connection, member.connection]) {
+      expect(await listTeamworkWorkflows(teamworkStorageTarget(connection))).toEqual([]);
+      expect(await readTeamworkDetail(workflow.id, teamworkStorageTarget(connection))).toBeUndefined();
+    }
+  });
+
+  it("keeps unmarked legacy data available only to the local-only mode", async () => {
+    localStorage.setItem("tarobird:teamwork:workflows:v1", JSON.stringify([workflow]));
+    localStorage.setItem("tarobird:teamwork:runs:v1", JSON.stringify({ [workflow.id]: [run] }));
+    expect((await readTeamworkDetail(workflow.id))?.runs).toEqual([run]);
+    const owner = makeConnection("host_a", "owner_a", "owner", false);
+    expect(await readTeamworkDetail(workflow.id, teamworkStorageTarget(owner.connection))).toBeUndefined();
+    const created = await createTeamworkWorkflow({ ...workflowConfig(), name: "Host-only workflow" }, teamworkStorageTarget(owner.connection));
+    expect(await listTeamworkWorkflows(teamworkStorageTarget(owner.connection))).toEqual([created]);
+    expect(await listTeamworkWorkflows()).toEqual([workflow]);
+  });
+});
+
+function workflowConfig() {
+  return { ...config, nodes: [], edges: [] };
+}
+
+describe("Teamwork Hub storage", () => {
+  beforeEach(stubBrowserStorage);
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("surfaces advertised Hub mutation failures without creating local progress", async () => {
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    host.http.mockResolvedValueOnce({ items: [workflow] });
+    await listTeamworkWorkflows(target);
+    host.http.mockRejectedValueOnce(new HubHttpError(404, "teamwork_not_found"));
+    await expect(updateTeamworkWorkflow(workflow.id, workflow.revision, workflowConfig(), target)).rejects.toMatchObject({ status: 404 });
+    host.http.mockRejectedValueOnce(new HubHttpError(500, "server_error"));
+    await expect(deleteTeamworkWorkflow(workflow.id, workflow.revision, target)).rejects.toMatchObject({ status: 500 });
+    host.state.status = "offline";
+    expect(await listTeamworkWorkflows(target)).toEqual([workflow]);
+    await expect(createTeamworkWorkflow(workflowConfig(), target)).rejects.toMatchObject({ status: 0 });
+  });
+
+  it("serializes snapshots on the starting host and leaves a newly authenticated owner untouched", async () => {
+    const first = makeConnection("host_a", "owner_a");
+    first.state.status = "online";
+    const target = teamworkStorageTarget(first.connection);
+    const remote = Promise.withResolvers<unknown>();
+    first.http.mockReturnValueOnce(remote.promise);
+    const initial = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 1, status: "running" }, target);
+    await vi.waitFor(() => expect(first.http).toHaveBeenCalledTimes(1));
+    const final = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 2 }, target);
+    first.state.user.id = "owner_b";
+    remote.resolve(run);
+    await Promise.all([initial, final]);
+    expect(first.http).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(first.http.mock.calls[0]![1].body).run.snapshotSequence).toBe(1);
+    expect(await listTeamworkWorkflows(target)).toEqual([]);
+  });
+
+  it("sends the newest waiting snapshot after the in-flight write settles", async () => {
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const pending = Promise.withResolvers<unknown>();
+    host.http.mockReturnValueOnce(pending.promise);
+    const first = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 1, status: "running" }, target);
+    await vi.waitFor(() => expect(host.http).toHaveBeenCalledTimes(1));
+    const second = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 2, status: "running" }, target);
+    const final = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 3 }, target);
+    expect(host.http).toHaveBeenCalledTimes(1);
+    pending.resolve(run);
+    await Promise.all([first, second, final]);
+    expect(host.http.mock.calls.map(([, init]) => JSON.parse(init.body).run.snapshotSequence)).toEqual([1, 3]);
+  });
+
+  it("keeps pending requests from publishing a prior owner's workflow list", async () => {
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const remote = Promise.withResolvers<unknown>();
+    host.http.mockReturnValue(remote.promise);
+    const pending = listTeamworkWorkflows(teamworkStorageTarget(host.connection));
+    host.state.user.id = "owner_b";
+    remote.resolve({ items: [workflow] });
+    expect(await pending).toEqual([]);
+  });
+
+  it("retries a revision conflict caused only by background bindings while preserving canvas edits", async () => {
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const fixtureNode = {
+      id: "node_a", kind: "bot", hostId: "host_a", hostPublicKey: "pk_a", hostName: "Host A", botId: "bot_a",
+      botName: "Bot A", conversationTitle: "", role: "", x: 0, y: 0,
+    } as const;
+    const base = { ...workflow, nodes: [fixtureNode, { ...fixtureNode, id: "node_b", botId: "bot_b" }] };
+    const remote = {
+      ...base,
+      revision: "rev_remote",
+      nodes: base.nodes.map(node => ({ ...node, conversationId: "conv_remote", conversationTitle: "Started at Hub" })),
+    };
+    const draft = {
+      ...workflowConfig(),
+      name: "Edited name",
+      nodes: [
+        { ...fixtureNode, x: 15 },
+        { ...base.nodes[1]!, conversationId: "conv_manual", conversationTitle: "Manual binding" },
+      ],
+    };
+    host.http.mockRejectedValueOnce(new HubHttpError(409, "teamwork_conflict"));
+    host.http.mockResolvedValueOnce({ workflow: remote, runs: [] });
+    host.http.mockResolvedValueOnce(remote);
+    await updateTeamworkDraft(base, draft, target);
+    const submitted = JSON.parse(host.http.mock.calls[2]![1].body);
+    expect(submitted).toMatchObject({ revision: remote.revision, config: {
+      name: "Edited name",
+      nodes: [
+        { x: 15, conversationId: "conv_remote" },
+        { conversationId: "conv_manual" },
+      ],
+    } });
+    host.http.mockRejectedValueOnce(new HubHttpError(409, "teamwork_conflict"));
+    host.http.mockResolvedValueOnce({ workflow: { ...remote, name: "Concurrent edit" }, runs: [] });
+    await expect(updateTeamworkDraft(base, draft, target)).rejects.toMatchObject({ status: 409 });
+    expect(host.http).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe("Teamwork runtime storage target", () => {
+  beforeEach(stubBrowserStorage);
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits for Hub admission before creating any conversations and propagates a conflict", async () => {
+    const host = makeConnection("admission_host", "owner_a");
+    host.state.status = "online";
+    const createConversation = vi.fn();
+    const connection = Object.assign(host.connection, { createConversation });
+    teamworkRuntime.setHostsProvider(() => [{
+      host: { id: "host_a", publicKey: "admission_host" },
+      connection,
+    } as AdhdHost]);
+    const admit = Promise.withResolvers<unknown>();
+    host.http.mockReturnValueOnce(admit.promise);
+    const target = teamworkStorageTarget(connection);
+    const candidate = teamworkRuntime.start(target, workflow.id, {
+      ...workflowConfig(), triggerMode: "watch",
+      nodes: [{
+        id: "node_a", kind: "bot", hostId: "host_a", hostPublicKey: "admission_host", hostName: "Host A",
+        botId: "bot_a", botName: "Bot A", conversationTitle: "", role: "", x: 0, y: 0,
+      }],
+    }, "Fixture Goal");
+    const rejected = expect(candidate).rejects.toMatchObject({ status: 409 });
+    expect(host.http).toHaveBeenCalledTimes(1);
+    expect(createConversation).not.toHaveBeenCalled();
+    admit.reject(new HubHttpError(409, "teamwork_active_run"));
+    await rejected;
+    expect(createConversation).not.toHaveBeenCalled();
+    expect(teamworkRuntime.getRun(target, workflow.id)).toBeUndefined();
+  });
+
+  it("keeps active IDs and snapshots separate and accepts a stop from another device", async () => {
+    vi.useFakeTimers();
+    const first = makeConnection("watch_host_a", "owner_a");
+    const second = makeConnection("watch_host_b", "owner_a");
+    first.state.status = "online";
+    second.state.status = "online";
+    const from = teamworkStorageTarget(first.connection);
+    const other = teamworkStorageTarget(second.connection);
+    let hubRun: TeamworkRun | undefined;
+    first.http.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/runs") && init?.method === "POST") {
+        hubRun = JSON.parse(String(init.body)).run;
+        return hubRun;
+      }
+      return { workflow, runs: hubRun ? [hubRun] : [] };
+    });
+    const watching = await teamworkRuntime.start(from, workflow.id, { ...workflowConfig(), triggerMode: "watch" }, "Watch");
+    expect(watching.snapshotSequence).toBe(2);
+    expect(teamworkRuntime.getRun(other, workflow.id)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.http.mock.calls.map(([, init]) => JSON.parse(init.body).run.snapshotSequence)).toEqual([1, 2]);
+    expect(second.http).not.toHaveBeenCalled();
+    hubRun = { ...watching, status: "stopped", finishedAt: 3 };
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(teamworkRuntime.getRun(from, workflow.id)?.status).toBe("stopped");
+    expect(teamworkRuntime.isRunning(from, workflow.id)).toBe(false);
+    expect(second.http).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("uses the Hub retry receipt before sending and persists the failure under the private claim", async () => {
+    const host = makeConnection("retry_host", "owner_a");
+    host.state.status = "online";
+    const send = vi.fn(async () => { throw new Error("retry_send_failed"); });
+    const connection = Object.assign(host.connection, { send });
+    teamworkRuntime.setHostsProvider(() => [{
+      host: { id: "host_a", publicKey: "retry_host" },
+      connection,
+    } as AdhdHost]);
+    const stored = { ...workflow, nodes: [{
+      id: "node_a", kind: "bot" as const, hostId: "host_a", hostPublicKey: "retry_host", hostName: "Host A",
+      botId: "bot_a", botName: "Bot A", conversationId: "conv_a", conversationTitle: "Conversation", role: "", x: 0, y: 0,
+    }] };
+    const target = teamworkStorageTarget(connection);
+    const failed: TeamworkRun = {
+      ...run, status: "failed", snapshotSequence: 7,
+      nodeStates: { node_a: { status: "failed", roundsCompleted: 0 } },
+    };
+    const admission = Promise.withResolvers<unknown>();
+    host.http.mockReturnValueOnce(admission.promise);
+    const retry = teamworkRuntime.retryNode(target, stored, failed, "node_a");
+    const rejected = expect(retry).rejects.toThrow("retry_send_failed");
+    await vi.waitFor(() => expect(host.http).toHaveBeenCalledTimes(1));
+    expect(send).not.toHaveBeenCalled();
+    await expect(teamworkRuntime.retryNode(target, stored, failed, "node_a")).rejects.toThrow("teamwork_active_run");
+    const [route, request] = host.http.mock.calls[0]!;
+    const claim = JSON.parse(request.body);
+    expect(route).toBe(`/api/teamworks/${workflow.id}/runs/${failed.id}/retry`);
+    expect(claim).toMatchObject({ nodeId: "node_a", revision: workflow.revision, expectedSequence: 7 });
+    admission.resolve({ ...failed, status: "running", snapshotSequence: 8, finishedAt: undefined });
+    await rejected;
+    await vi.waitFor(() => {
+      const terminal = host.http.mock.calls.find(([, init]) => JSON.parse(init.body).run?.status === "failed");
+      expect(terminal).toBeDefined();
+      expect(JSON.parse(terminal![1].body)).toMatchObject({
+        retryClaimId: claim.claimId,
+        run: { snapshotSequence: 11, nodeStates: { node_a: { status: "failed", error: "retry_send_failed" } } },
+      });
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends stop and deletion to the owning Hub for a run created elsewhere", async () => {
+    const host = makeConnection("external_host", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const external = { ...run, status: "running" as const, finishedAt: undefined };
+    const stopped = { ...external, status: "stopped", finishedAt: 3 };
+    host.http.mockResolvedValueOnce(stopped);
+    await expect(teamworkRuntime.stop(target, workflow.id, external)).resolves.toEqual(stopped);
+    expect(host.http).toHaveBeenNthCalledWith(1, `/api/teamworks/${workflow.id}/runs/${external.id}/stop`, expect.objectContaining({ method: "POST" }));
+    await deleteTeamworkWorkflow(workflow.id, workflow.revision, target);
+    expect(host.http).toHaveBeenNthCalledWith(2, `/api/teamworks/${workflow.id}`, expect.objectContaining({ method: "DELETE" }));
+  });
+});

@@ -1,0 +1,1088 @@
+.teamwork-shell {
+  position: fixed;
+  inset: 0;
+  z-index: 42;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg, #f7f7f5);
+  color: var(--text, #1a1a1a);
+  font-family: inherit;
+  overflow: hidden;
+}
+
+.teamwork-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 52px;
+  padding: 0 12px;
+  background: var(--surface, #ffffff);
+  border-bottom: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  flex-shrink: 0;
+  z-index: 12;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.teamwork-topbar-left,
+.teamwork-topbar-center,
+.teamwork-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.teamwork-topbar-center {
+  margin: 0 auto;
+}
+
+.teamwork-brand-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #2563eb) 11%, transparent);
+  color: var(--accent, #2563eb);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.teamwork-title-input {
+  width: 128px;
+  max-width: 156px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.teamwork-title-input:hover,
+.teamwork-title-input:focus {
+  border-color: var(--border);
+  background: var(--bg);
+  outline: none;
+}
+
+.teamwork-select {
+  height: 30px;
+  max-width: 128px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.teamwork-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+.teamwork-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent, #2563eb) 9%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 32%, var(--border));
+}
+.teamwork-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.teamwork-btn.is-active {
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 46%, var(--border));
+  color: var(--accent, #2563eb);
+}
+.teamwork-btn.is-primary {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #fff;
+}
+.teamwork-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.teamwork-btn.is-danger {
+  color: #dc2626;
+  border-color: color-mix(in srgb, #dc2626 35%, var(--border));
+}
+.teamwork-btn.is-legacy {
+  border-style: dashed;
+  color: var(--muted, #666);
+}
+
+.teamwork-layout-group {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  gap: 2px;
+}
+.teamwork-layout-group button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted, #666);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+.teamwork-layout-group button:hover {
+  color: var(--text);
+}
+.teamwork-layout-group button.is-active {
+  background: var(--surface, #fff);
+  color: var(--accent, #2563eb);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+/* Cross-Host Permission Banner */
+.teamwork-perm-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 16px;
+  background: color-mix(in srgb, #f59e0b 11%, var(--surface, #fff));
+  border-bottom: 1px solid color-mix(in srgb, #f59e0b 32%, var(--border));
+  font-size: 12px;
+  z-index: 10;
+}
+.teamwork-perm-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: #b45309;
+}
+:root[data-theme="dark"] .teamwork-perm-title {
+  color: #fbbf24;
+}
+.teamwork-perm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface, #fff);
+  border: 1px solid color-mix(in srgb, #f59e0b 36%, var(--border));
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
+}
+.teamwork-perm-chip input[type="checkbox"] {
+  accent-color: #d97706;
+  cursor: pointer;
+}
+.teamwork-perm-chip.is-allowed {
+  border-color: color-mix(in srgb, #10b981 40%, var(--border));
+  color: #047857;
+}
+.teamwork-perm-chip.is-blocked {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.teamwork-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Left Palette Drawer */
+.teamwork-palette {
+  width: 272px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #fff);
+  border-right: 1px solid var(--border);
+  z-index: 8;
+}
+
+.teamwork-palette-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 10px 10px 6px;
+}
+.teamwork-palette-tabs button {
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--muted, #666);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.teamwork-palette-tabs button.is-active {
+  background: color-mix(in srgb, var(--accent, #2563eb) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 36%, var(--border));
+  color: var(--accent, #2563eb);
+  font-weight: 600;
+}
+
+.teamwork-palette-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 10px 8px;
+  padding: 0 9px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.teamwork-palette-search input {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  width: 100%;
+  outline: none;
+}
+
+.teamwork-palette-hint {
+  margin: 0 12px 8px;
+  font-size: 11px;
+  color: var(--muted, #777);
+  line-height: 1.45;
+}
+
+.teamwork-palette-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.teamwork-host-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted, #666);
+  padding: 2px 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.teamwork-host-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #9ca3af;
+  flex-shrink: 0;
+}
+.teamwork-host-dot.is-online {
+  background: #10b981;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #10b981 24%, transparent);
+}
+
+.teamwork-palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  cursor: grab;
+  transition: transform 120ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  user-select: none;
+}
+.teamwork-palette-item:hover {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.05);
+  transform: translateY(-1px);
+}
+.teamwork-palette-item:active {
+  cursor: grabbing;
+}
+
+.teamwork-palette-item-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.teamwork-palette-item-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.teamwork-palette-item-copy small {
+  font-size: 11px;
+  color: var(--muted, #777);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamwork-palette-add {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.teamwork-palette-add:hover {
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
+  color: var(--accent, #2563eb);
+}
+
+/* Main Interactive Canvas Stage */
+.teamwork-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg, #f7f7f5);
+  background-image: radial-gradient(color-mix(in srgb, var(--text, #1a1a1a) 13%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+  cursor: grab;
+}
+.teamwork-stage-wrap.is-panning {
+  cursor: grabbing;
+}
+.teamwork-stage-wrap.is-drop-target {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 55%, transparent);
+}
+
+.teamwork-canvas-world {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.teamwork-edges-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 4800px;
+  height: 3600px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.teamwork-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 18px;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.teamwork-edge-path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text, #1f2937) 30%, transparent);
+  stroke-width: 2px;
+  stroke-linecap: round;
+  transition: stroke 200ms ease, stroke-width 180ms ease;
+}
+
+.teamwork-edge-group.is-selected .teamwork-edge-path {
+  stroke: var(--accent, #2563eb);
+  stroke-width: 2.75px;
+}
+
+.teamwork-edge-group.is-running .teamwork-edge-path {
+  stroke: color-mix(in srgb, var(--accent, #2563eb) 42%, transparent);
+  stroke-width: 3px;
+}
+
+.teamwork-edge-flow {
+  fill: none;
+  stroke: var(--accent, #2563eb);
+  stroke-width: 3px;
+  stroke-linecap: round;
+  stroke-dasharray: 10 14;
+  animation: teamwork-edge-flow 0.9s linear infinite;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent, #2563eb) 55%, transparent));
+}
+
+.teamwork-edge-orb {
+  fill: var(--accent, #2563eb);
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--accent, #2563eb) 85%, transparent));
+}
+
+.teamwork-edge-group.is-completed .teamwork-edge-path {
+  stroke: #10b981;
+  stroke-width: 2.4px;
+}
+
+.teamwork-edge-group.is-blocked_permission .teamwork-edge-path {
+  stroke: #f59e0b;
+  stroke-width: 2.3px;
+  stroke-dasharray: 6 5;
+  animation: teamwork-edge-flow 2.4s linear infinite;
+}
+
+.teamwork-edge-group.is-failed .teamwork-edge-path {
+  stroke: #ef4444;
+  stroke-width: 2.5px;
+}
+
+.teamwork-edge-group.is-disconnected .teamwork-edge-path {
+  stroke: #9ca3af;
+  stroke-width: 2px;
+  stroke-dasharray: 3 7;
+  opacity: 0.78;
+}
+
+@keyframes teamwork-edge-flow {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+.teamwork-edge-draft {
+  fill: none;
+  stroke: var(--accent, #2563eb);
+  stroke-width: 2.2px;
+  stroke-dasharray: 6 6;
+  animation: teamwork-edge-flow 0.7s linear infinite;
+}
+
+.teamwork-guide-line {
+  stroke: color-mix(in srgb, var(--accent, #2563eb) 65%, transparent);
+  stroke-width: 1px;
+  stroke-dasharray: 4 4;
+}
+
+/* Edge Midpoint Pill */
+.teamwork-edge-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 172px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 95%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  transition: transform 140ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  z-index: 6;
+}
+.teamwork-edge-pill:hover,
+.teamwork-edge-pill.is-selected {
+  transform: translate(-50%, -50%) scale(1.04);
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.16);
+  z-index: 8;
+}
+.teamwork-edge-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.teamwork-edge-pill.is-running {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 55%, var(--border));
+  color: var(--accent, #2563eb);
+}
+.teamwork-edge-pill.is-completed {
+  border-color: color-mix(in srgb, #10b981 55%, var(--border));
+  color: #059669;
+}
+.teamwork-edge-pill.is-blocked_permission {
+  border-color: #f59e0b;
+  background: color-mix(in srgb, #fef3c7 85%, var(--surface));
+  color: #b45309;
+}
+.teamwork-edge-pill.is-failed {
+  border-color: #ef4444;
+  color: #dc2626;
+}
+.teamwork-edge-pill.is-disconnected {
+  border-style: dashed;
+  color: var(--muted, #777);
+}
+
+/* Canvas Nodes */
+.teamwork-node {
+  position: absolute;
+  width: 256px;
+  min-height: 112px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface, #ffffff);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.055);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  gap: 6px;
+  user-select: none;
+  cursor: grab;
+  z-index: 5;
+  transition: box-shadow 180ms ease, border-color 180ms ease;
+}
+.teamwork-node.is-animating-layout {
+  transition: left 360ms cubic-bezier(0.22, 1, 0.36, 1), top 360ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, border-color 180ms ease;
+}
+.teamwork-node:hover {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.085);
+}
+.teamwork-node.is-selected {
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #2563eb) 18%, transparent), 0 8px 24px rgba(0, 0, 0, 0.09);
+}
+.teamwork-node.is-running {
+  border-color: var(--accent, #2563eb);
+  animation: teamwork-node-pulse 1.8s ease-in-out infinite;
+}
+.teamwork-node.is-completed {
+  border-color: color-mix(in srgb, #10b981 62%, var(--border));
+}
+.teamwork-node.is-failed {
+  border-color: #ef4444;
+}
+.teamwork-node.is-disconnected {
+  border-style: dashed;
+  opacity: 0.78;
+}
+.teamwork-node.is-connect-target {
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent, #2563eb) 28%, transparent);
+}
+
+@keyframes teamwork-node-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 22%, transparent), 0 6px 20px rgba(37, 99, 235, 0.14); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent, #2563eb) 10%, transparent), 0 10px 26px rgba(37, 99, 235, 0.24); }
+}
+
+.teamwork-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.teamwork-node-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--muted, #666);
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.teamwork-node-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+}
+.teamwork-node-status.is-running {
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
+  color: var(--accent, #2563eb);
+}
+.teamwork-node-status.is-completed {
+  background: color-mix(in srgb, #10b981 15%, transparent);
+  color: #059669;
+}
+.teamwork-node-status.is-failed {
+  background: color-mix(in srgb, #ef4444 14%, transparent);
+  color: #dc2626;
+}
+.teamwork-node-status.is-disconnected {
+  background: color-mix(in srgb, #6b7280 15%, transparent);
+  color: #6b7280;
+}
+
+.teamwork-node-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.teamwork-node-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.teamwork-node-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.teamwork-node-copy small {
+  font-size: 11px;
+  color: var(--muted, #777);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamwork-node-role {
+  font-size: 11px;
+  color: var(--muted, #555);
+  background: var(--bg);
+  border-radius: 7px;
+  padding: 4px 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamwork-node-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.teamwork-node-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted, #666);
+  font-size: 11px;
+  cursor: pointer;
+}
+.teamwork-node-mini-btn:hover {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* Connector Port Handle */
+.teamwork-port {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid var(--accent, #2563eb);
+  background: var(--surface, #fff);
+  cursor: crosshair;
+  z-index: 6;
+  opacity: 0.72;
+  transition: transform 120ms ease, opacity 120ms ease, background 120ms ease;
+}
+.teamwork-node:hover .teamwork-port,
+.teamwork-node.is-selected .teamwork-port {
+  opacity: 1;
+}
+.teamwork-port:hover {
+  transform: scale(1.25);
+  background: var(--accent, #2563eb);
+}
+.teamwork-port-top {
+  top: -7px;
+  left: calc(50% - 7px);
+}
+.teamwork-port-right {
+  right: -7px;
+  top: calc(50% - 7px);
+}
+.teamwork-port-bottom {
+  bottom: -7px;
+  left: calc(50% - 7px);
+}
+.teamwork-port-left {
+  left: -7px;
+  top: calc(50% - 7px);
+}
+
+/* Edge / Node Inspector Popover */
+.teamwork-inspector {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 336px;
+  max-height: calc(100% - 110px);
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 96%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.13);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  z-index: 16;
+}
+.teamwork-inspector header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.teamwork-inspector header h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.teamwork-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted, #666);
+}
+.teamwork-field textarea,
+.teamwork-field input,
+.teamwork-field select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 7px 9px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.teamwork-field textarea {
+  resize: vertical;
+  min-height: 76px;
+  line-height: 1.45;
+}
+.teamwork-field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* Floating Bottom Command Bar */
+.teamwork-command-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: min(740px, calc(100% - 32px));
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 95%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.11);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 14;
+}
+
+.teamwork-command-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.teamwork-goal-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+.teamwork-goal-input:focus {
+  outline: none;
+  border-color: var(--accent, #2563eb);
+}
+
+.teamwork-command-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted, #666);
+}
+.teamwork-command-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Right Slide-Over Drawer (Audit / Legacy Agent Bus) */
+.teamwork-drawer {
+  width: 400px;
+  max-width: 48vw;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border);
+  background: var(--surface, #fff);
+  display: flex;
+  flex-direction: column;
+  z-index: 15;
+  overflow: hidden;
+}
+.teamwork-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.teamwork-drawer-header h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.teamwork-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.teamwork-audit-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.teamwork-audit-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.teamwork-audit-card pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--text);
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.teamwork-empty-canvas {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  pointer-events: none;
+  text-align: center;
+  padding: 24px;
+  color: var(--muted, #777);
+}
+.teamwork-empty-canvas h2 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--text);
+}
+.teamwork-empty-canvas p {
+  margin: 0;
+  max-width: 440px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.teamwork-zoom-pill {
+  position: absolute;
+  left: 14px;
+  bottom: 118px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 94%, transparent);
+  font-size: 11px;
+  color: var(--text);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.06);
+  z-index: 12;
+}
+.teamwork-zoom-pill button {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.teamwork-zoom-pill button:hover {
+  background: var(--bg);
+}
+
+.teamwork-legacy-bus-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.teamwork-legacy-bus-wrap .agent-bus-panel {
+  width: 100%;
+  height: 100%;
+  border-left: 0;
+}
+
+.teamwork-badge-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #2563eb) 16%, transparent);
+  color: var(--accent, #2563eb);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.teamwork-node.is-blocked {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #f59e0b 24%, transparent), 0 6px 18px rgba(245, 158, 11, 0.14);
+}
+.teamwork-node-status.is-blocked {
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  color: #b45309;
+}
+:root[data-theme="dark"] .teamwork-node-status.is-blocked {
+  color: #fbbf24;
+}
+
+.teamwork-approval-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #f59e0b 13%, var(--bg));
+  border: 1px solid color-mix(in srgb, #f59e0b 36%, var(--border));
+  font-size: 11px;
+  color: #b45309;
+}
+:root[data-theme="dark"] .teamwork-approval-callout {
+  color: #fbbf24;
+}
+.teamwork-approval-callout button {
+  border: 0;
+  border-radius: 6px;
+  background: #d97706;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.teamwork-minimap {
+  position: absolute;
+  right: 14px;
+  bottom: 118px;
+  width: 176px;
+  height: 114px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 90%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+  cursor: pointer;
+  z-index: 12;
+}
+.teamwork-minimap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.teamwork-minimap-viewport {
+  fill: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
+  stroke: color-mix(in srgb, var(--accent, #2563eb) 65%, transparent);
+  stroke-width: 1.5;
+}

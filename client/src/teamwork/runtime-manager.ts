@@ -1,0 +1,289 @@
+import type { TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
+import type { AdhdHost } from "../AdhdBoard.js";
+import { TeamworkOrchestrator } from "./orchestrator.js";
+import {
+  claimTeamworkRetry,
+  claimTeamworkRun,
+  isRemoteTeamwork,
+  readRemoteTeamworkRun,
+  readTeamworkDetail,
+  saveTeamworkRun,
+  stopRemoteTeamworkRun,
+  teamworkStorageTarget,
+  updateTeamworkWorkflow,
+  workflowConfig,
+  type TeamworkStorageTarget,
+} from "./storage.js";
+
+function runKey(target: TeamworkStorageTarget, workflowId: string): string {
+  return JSON.stringify([target.key, workflowId]);
+}
+
+type BindHandler = (before: TeamworkWorkflow, after: TeamworkWorkflow) => void;
+
+type RunSession = {
+  orchestrator: TeamworkOrchestrator;
+  target: TeamworkStorageTarget;
+  polling?: ReturnType<typeof setInterval>;
+  retryClaimId?: string;
+};
+
+/** App-global persistent Teamwork runtime manager.
+ * Keeps active runs and persistent Watch streams alive even when the user closes
+ * the Team work canvas or clicks "Open conversation" to inspect a Bot in real time. */
+class TeamworkRuntimeManager {
+  private readonly sessions = new Map<string, RunSession>();
+  private readonly runs = new Map<string, TeamworkRun>();
+  private readonly listeners = new Set<() => void>();
+  private hostsProvider: () => AdhdHost[] = () => [];
+  private conversationBindHandlers = new Map<string, BindHandler>();
+  private readonly pendingBindings = new Map<string, Promise<void>>();
+
+  setHostsProvider(getHosts: () => AdhdHost[]): void {
+    this.hostsProvider = getHosts;
+  }
+
+  registerBindHandler(
+    target: TeamworkStorageTarget,
+    workflowId: string,
+    handler: BindHandler,
+  ): () => void {
+    const key = runKey(target, workflowId);
+    this.conversationBindHandlers.set(key, handler);
+    return () => {
+      if (this.conversationBindHandlers.get(key) === handler) {
+        this.conversationBindHandlers.delete(key);
+      }
+    };
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(): void {
+    this.listeners.forEach(fn => fn());
+  }
+
+  getRun(target: TeamworkStorageTarget, workflowId: string): TeamworkRun | undefined {
+    return target.key ? this.runs.get(runKey(target, workflowId)) : undefined;
+  }
+
+  isRunning(target: TeamworkStorageTarget, workflowId: string): boolean {
+    const run = this.getRun(target, workflowId);
+    const session = this.sessions.get(runKey(target, workflowId));
+    return !!session && (run?.status === "running" || run?.status === "watching" || session.orchestrator.retryInProgress);
+  }
+
+  private async persistBoundConversation(
+    target: TeamworkStorageTarget,
+    workflowId: string,
+    nodeId: string,
+    conversationId: string,
+    title: string,
+    originalConversationId: string | undefined,
+  ): Promise<void> {
+    try {
+      const detail = await readTeamworkDetail(workflowId, target);
+      if (!detail) return;
+      const wf = detail.workflow;
+      const node = wf.nodes.find(n => n.id === nodeId);
+      if (!node || node.conversationId === conversationId) return;
+      // A concurrent editor may have rebound the node since the round began.
+      if (node.conversationId !== originalConversationId) return;
+      const updated = await updateTeamworkWorkflow(wf.id, wf.revision, {
+        ...workflowConfig(wf),
+        nodes: wf.nodes.map(n => (n.id === nodeId ? { ...n, conversationId, conversationTitle: title } : n)),
+      }, target);
+      this.conversationBindHandlers.get(runKey(target, workflowId))?.(wf, updated);
+    } catch {
+      /* Best-effort background persistence */
+    }
+  }
+
+  private publishRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub = true, retryClaimId?: string): TeamworkRun {
+    const key = runKey(target, run.workflowId);
+    const prior = this.runs.get(key);
+    const previousSequence = prior?.id === run.id ? prior.snapshotSequence : undefined;
+    const snapshot = {
+      ...structuredClone(run),
+      snapshotSequence: Math.max(previousSequence ?? 0, run.snapshotSequence ?? 0) + 1,
+    };
+    this.storeRun(target, snapshot, sendToHub, retryClaimId);
+    return snapshot;
+  }
+
+  private storeRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub: boolean, retryClaimId?: string): void {
+    this.runs.set(runKey(target, run.workflowId), run);
+    void saveTeamworkRun(run.workflowId, run, target, sendToHub, retryClaimId);
+    this.emit();
+  }
+
+  private beginSession(target: TeamworkStorageTarget, workflowId: string, workflow: TeamworkWorkflowConfig) {
+    if (!target.key || (target.connection && teamworkStorageTarget(target.connection).key !== target.key)) {
+      throw new Error("teamwork_owner_required");
+    }
+    const key = runKey(target, workflowId);
+    if (this.sessions.has(key)) throw new Error("teamwork_active_run");
+    const session: RunSession = { orchestrator: new TeamworkOrchestrator(), target };
+    this.sessions.set(key, session);
+    let initialSnapshot: TeamworkRun | undefined;
+    return {
+      session,
+      isCurrent: () => this.sessions.get(key) === session,
+      acknowledgeStart: (snapshot: TeamworkRun) => { initialSnapshot = snapshot; },
+      callbacks: {
+        getHosts: () => this.hostsProvider(),
+        onNodeConversationBound: (nodeId: string, conversationId: string, title: string) => {
+          if (this.sessions.get(key) !== session) return;
+          const original = workflow.nodes.find(node => node.id === nodeId);
+          if (!original) return;
+          const prior = this.pendingBindings.get(key) ?? Promise.resolve();
+          const next = prior.then(() => {
+            if (this.sessions.get(key) === session) return this.persistBoundConversation(target, workflowId, nodeId, conversationId, title, original.conversationId);
+          });
+          this.pendingBindings.set(key, next);
+          void next.finally(() => {
+            if (this.pendingBindings.get(key) === next) this.pendingBindings.delete(key);
+          });
+        },
+        onRunUpdate: (run: TeamworkRun) => {
+          if (this.sessions.get(key) !== session) return;
+          if (initialSnapshot) {
+            const confirmed = initialSnapshot;
+            initialSnapshot = undefined;
+            this.storeRun(target, confirmed, false);
+            return;
+          }
+          this.publishRun(target, run, true, session.retryClaimId);
+        },
+      },
+    };
+  }
+
+  private endSession(key: string): void {
+    const session = this.sessions.get(key);
+    this.sessions.delete(key);
+    if (!session) return;
+    if (session.polling !== undefined) clearInterval(session.polling);
+    session.orchestrator.stop();
+  }
+
+  private monitorHub(session: RunSession, run: TeamworkRun): void {
+    const key = runKey(session.target, run.workflowId);
+    let pending = false;
+    session.polling = setInterval(() => {
+      if (teamworkStorageTarget(session.target.connection).key !== session.target.key) {
+        const current = this.runs.get(key);
+        this.endSession(key);
+        if (current?.id === run.id) {
+          this.publishRun(session.target, { ...current, status: "stopped", finishedAt: Date.now() }, false);
+        }
+        return;
+      }
+      if (pending) return;
+      pending = true;
+      void readRemoteTeamworkRun(run.workflowId, run.id, session.target)
+        .then(remote => {
+          if (!remote || this.sessions.get(key) !== session || remote.status !== "stopped") return;
+          this.endSession(key);
+          this.storeRun(session.target, remote, false);
+        })
+        .catch(() => { /* Retry polling after the connection recovers. */ })
+        .finally(() => { pending = false; });
+    }, 2_500);
+  }
+
+  async start(target: TeamworkStorageTarget, workflowId: string, workflow: TeamworkWorkflowConfig, goal: string): Promise<TeamworkRun> {
+    const key = runKey(target, workflowId);
+    const { session, callbacks, isCurrent, acknowledgeStart } = this.beginSession(target, workflowId, workflow);
+    try {
+      const run = await session.orchestrator.start({
+        workflowId,
+        workflow: structuredClone(workflow),
+        goal,
+        admit: async initial => {
+          const snapshot = { ...initial, snapshotSequence: 1 };
+          await claimTeamworkRun(workflowId, snapshot, target);
+          if (!isCurrent()) {
+            if (isRemoteTeamwork(target)) await stopRemoteTeamworkRun(workflowId, snapshot.id, target);
+            return;
+          }
+          acknowledgeStart(snapshot);
+          if (isRemoteTeamwork(target)) this.monitorHub(session, snapshot);
+        },
+        callbacks,
+      });
+      const current = this.getRun(target, workflowId);
+      if (isCurrent() && run.status !== "watching") this.endSession(key);
+      return current?.id === run.id ? current : run;
+    } catch (error) {
+      if (isCurrent()) this.endSession(key);
+      throw error;
+    }
+  }
+
+  async stop(target: TeamworkStorageTarget, workflowId: string, run: TeamworkRun): Promise<TeamworkRun> {
+    const key = runKey(target, workflowId);
+    const session = this.sessions.get(key);
+    const current = this.runs.get(key);
+    const ownsRun = session && current?.id === run.id;
+    const origin = ownsRun ? session.target : target;
+    if (ownsRun) {
+      this.endSession(key);
+      if (current.status === "running" || current.status === "watching") {
+        this.publishRun(origin, { ...current, status: "stopped", finishedAt: Date.now() }, false);
+      } else {
+        this.emit();
+      }
+    }
+    if (isRemoteTeamwork(origin)) {
+      const stopped = await stopRemoteTeamworkRun(workflowId, run.id, origin);
+      // A newer local run may have started while the stop was pending.
+      if (!this.sessions.has(key)) this.storeRun(origin, stopped, false);
+      return stopped;
+    }
+    const stopped = this.getRun(origin, workflowId);
+    if (stopped?.id === run.id && stopped.status === "stopped") return stopped;
+    if (run.status !== "running" && run.status !== "watching") return run;
+    return this.publishRun(origin, { ...run, status: "stopped", finishedAt: Date.now() }, false);
+  }
+
+  async retryNode(target: TeamworkStorageTarget, workflow: TeamworkWorkflow, run: TeamworkRun, nodeId: string): Promise<void> {
+    if (run.workflowId !== workflow.id || run.status !== "failed") return;
+    const workflowId = workflow.id;
+    const current = this.getRun(target, workflowId);
+    const config = workflowConfig(workflow);
+    const { session, callbacks, isCurrent } = this.beginSession(target, workflowId, config);
+    const baseline = current?.id === run.id && (current.snapshotSequence ?? 0) >= (run.snapshotSequence ?? 0) ? current : run;
+    try {
+      await session.orchestrator.retryNode({
+        workflow: config,
+        run: structuredClone(baseline),
+        nodeId,
+        admit: async (prior, retryNodeId) => {
+          if (!isRemoteTeamwork(target)) return;
+          const claimId = `twretry_${crypto.randomUUID().replaceAll("-", "")}`;
+          const claimed = await claimTeamworkRetry(workflow, prior, retryNodeId, claimId, target);
+          if (!isCurrent()) {
+            await stopRemoteTeamworkRun(workflowId, claimed.id, target);
+            return;
+          }
+          session.retryClaimId = claimId;
+          this.monitorHub(session, claimed);
+          this.storeRun(target, structuredClone(claimed), false);
+          return claimed;
+        },
+        callbacks,
+      });
+    } finally {
+      if (isCurrent()) {
+        this.endSession(runKey(target, workflowId));
+        this.emit();
+      }
+    }
+  }
+}
+
+export const teamworkRuntime = new TeamworkRuntimeManager();

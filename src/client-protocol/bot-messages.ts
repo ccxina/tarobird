@@ -78,6 +78,13 @@ export const deliveryTurnOutcomeSchema = z.object({
   limitMinutes: z.number().int().positive().max(10080).optional(),
 }).strict();
 export type DeliveryTurnOutcome = z.infer<typeof deliveryTurnOutcomeSchema>;
+export function parseStoredDeliveryTurnOutcome(raw: string | null | undefined): DeliveryTurnOutcome | undefined {
+  if (!raw) return;
+  try {
+    const parsed = deliveryTurnOutcomeSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch { /* ignore malformed historical metadata */ }
+}
 export function isBotControl(text: string): boolean { return /^\s*\/[a-z][\w.-]*(?:@[\w-]+)?(?=\s|$)/iu.test(text); }
 /** IDs take precedence; a name never picks the first result. */
 export class TargetResolutionError extends Error {}
