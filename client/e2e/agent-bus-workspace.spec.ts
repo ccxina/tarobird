@@ -218,7 +218,7 @@ test("notification navigation from Team work preserves an unsaved canvas until t
     await notify();
     await prompt.getByRole("button", { name: "保存并离开" }).click();
     await expect(canvas).toBeHidden();
-    await expect(page.getByText("测试主机 · 审阅助手的独立记录", { exact: true })).toBeVisible();
+    await expect(page.getByRole("article").getByText("测试主机 · 审阅助手的独立记录", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "打开 Team work：发布草稿", exact: true }).click();
     await expect(name).toHaveValue("发布草稿");
     await notify();
