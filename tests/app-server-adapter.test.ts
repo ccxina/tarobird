@@ -8,7 +8,9 @@ import { removeTempRoot } from "./helpers/temp-files.js";
 
 import { describe, expect, it, vi } from "vitest";
 import type { AppPlatformTools, EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
-import { EngineContextCompactionPendingError } from "../src/codex/adapter.js";
+import { EngineContextCompactionPendingError, failedTurnUsage } from "../src/codex/adapter.js";
+import { recordFailedTurnUsage } from "../src/runtime/bridge-turn.js";
+import { UsageStore } from "../src/state/usage-store.js";
 import { createRunRecord, recordRunEvent } from "../src/core/run-record.js";
 import { classifyFailure } from "../src/runtime/error-classification.js";
 
@@ -3091,6 +3093,39 @@ describe("CodexAppServerAdapter", () => {
       text: `Done.\n[send-image:${generatedPath}]`,
       sessionId: "thread-123",
     });
+  });
+
+  it.each(["terminal", "readback", "foreign"] as const)("keeps only the failed Codex turn's native usage in the %s case", async mode => {
+    const f = await foregroundFixture();
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), "codex-failed-usage-"));
+    const usage = { inputTokens: 42, outputTokens: 3, cachedTokens: 11 };
+    const failure = { message: "Synthetic provider failure" };
+    try {
+      f.emit("thread/tokenUsage/updated", { turnId: "other-turn", tokenUsage: { last: { inputTokens: 999 } } });
+      const error = f.turn.catch(cause => cause);
+      if (mode === "readback") {
+        f.emit("turn/completed", { turn: { id: f.turnId, status: "completed", items: [] } });
+        await waitFor(() => f.frames().some(frame => frame.method === "thread/read"));
+        const read = f.frames().find(frame => frame.method === "thread/read");
+        f.child.stdout.emitData(JSON.stringify({ id: read.id, result: { thread: { turns: [
+          { id: "other-turn", usage: { inputTokens: 999 } },
+          { id: f.turnId, status: "failed", error: failure, usage },
+        ] } } }) + "\n");
+      } else {
+        if (mode === "terminal") f.emit("thread/tokenUsage/updated", { turnId: f.turnId, tokenUsage: { last: usage } });
+        f.emit("turn/completed", { turn: { id: f.turnId, status: "failed", error: failure, items: [] } });
+      }
+      const cause = await error;
+      expect(cause).toMatchObject(failure);
+      expect(failedTurnUsage(cause)).toEqual(mode === "foreign" ? undefined : usage);
+      expect(await recordFailedTurnUsage(stateDir, cause)).toBe(mode !== "foreign");
+      expect(await new UsageStore(stateDir).load()).toMatchObject(mode === "foreign"
+        ? { totalInputTokens: 0, requestCount: 0 }
+        : { totalInputTokens: 42, totalOutputTokens: 3, totalCachedTokens: 11, requestCount: 1 });
+    } finally {
+      await f.adapter.destroy();
+      await removeTempRoot(stateDir);
+    }
   });
 
   it("rejects with the turn error instead of resolving a fake completion message", async () => {

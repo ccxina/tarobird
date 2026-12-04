@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-import { EngineHistoryBusyError } from "./adapter.js";
+import { EngineHistoryBusyError, withFailedTurnUsage } from "./adapter.js";
 import type {
   CodexAdapter,
   CodexAdapterResponse,
@@ -817,7 +817,7 @@ export class ProcessCodexAdapter implements CodexAdapter {
     );
 
     if (result.state.lastTurnFailureMessage) {
-      throw new Error(result.state.lastTurnFailureMessage);
+      throw withFailedTurnUsage(new Error(result.state.lastTurnFailureMessage), result.state.usage ?? undefined);
     }
 
     if (result.exitCode !== 0) {
@@ -830,10 +830,8 @@ export class ProcessCodexAdapter implements CodexAdapter {
           usage: result.state.usage ?? undefined,
         };
       }
-      throw new Error(
-        result.state.lastErrorMessage ??
-          (stderrMessage || `codex exited with code ${result.exitCode}`),
-      );
+      const failure = result.state.lastErrorMessage ?? (stderrMessage || `codex exited with code ${result.exitCode}`);
+      throw withFailedTurnUsage(new Error(failure), result.state.usage ?? undefined);
     }
 
     return {
@@ -918,7 +916,7 @@ export class ProcessCodexAdapter implements CodexAdapter {
         clearTimers();
         clearAbortListener();
         killProcessTree(child.pid);
-        reject(error);
+        reject(withFailedTurnUsage(error, state.usage ?? undefined));
       };
 
       const resetInactivityTimeout = () => {
@@ -952,7 +950,7 @@ export class ProcessCodexAdapter implements CodexAdapter {
           settled = true;
           clearTimers();
           clearAbortListener();
-          reject(error);
+          reject(withFailedTurnUsage(error, state.usage ?? undefined));
         }
       });
       child.once("close", (code) => {
