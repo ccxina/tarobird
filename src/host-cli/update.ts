@@ -291,7 +291,7 @@ async function probePackage(directory: string, executable: string): Promise<void
   await run([path.join(directory, "dist/src/index.js"), "--help"]);
   await run(["--input-type=module", "-e", "import sqlite from 'sqlite3'; import { z } from 'zod'; z.string().parse('ok'); await new Promise((resolve,reject)=>{const db=new sqlite.Database(':memory:',error=>{if(error)reject(error);else db.close(error=>error?reject(error):resolve());});});"]);
 }
-async function readRevision(directory: string, id: string, verify = false): Promise<HostRuntimeRevision> {
+async function readRevision(directory: string, id: string, verification: "metadata" | "launch" | "full" = "launch"): Promise<HostRuntimeRevision> {
   idSchema.parse(id); const root = await hostRuntimeDirectory(directory), location = path.join(root, "versions", id);
   for (const folder of [root, path.join(root, "versions")]) if (!(await lstat(folder)).isDirectory()) throw new Error("host_update_revision_not_regular");
   if (!(await lstat(location)).isDirectory()) throw new Error("host_update_revision_not_regular");
@@ -310,7 +310,7 @@ async function readRevision(directory: string, id: string, verify = false): Prom
   const manifest = await packageMetadata(runtime);
   if (record.version !== manifest.version || record.minHubSchema !== manifest.tarobotHostUpdate.minHubSchema || record.maxHubSchema !== manifest.tarobotHostUpdate.maxHubSchema) throw new Error("host_update_invalid_revision");
   const executable = path.join(location, record.node.path); await regular(executable);
-  if (!verify) {
+  if (verification === "launch") {
     // The complete tree is checked at stage/apply/doctor; every launch checks
     // code entry, native modules and frozen executable without rehashing assets.
     if (JSON.stringify(await hashFile(executable, record.node.path)) !== JSON.stringify(record.node)) throw new Error("host_update_revision_changed");
@@ -318,7 +318,7 @@ async function readRevision(directory: string, id: string, verify = false): Prom
       if (JSON.stringify(await hashFile(path.join(runtime, entry.path), entry.path)) !== JSON.stringify(entry)) throw new Error("host_update_revision_changed");
     }
   }
-  if (verify && runtimeDigest(await inventory(runtime), await hashFile(executable, record.node.path), record.platform, record.arch) !== record.digest) throw new Error("host_update_revision_changed");
+  if (verification === "full" && runtimeDigest(await inventory(runtime), await hashFile(executable, record.node.path), record.platform, record.arch) !== record.digest) throw new Error("host_update_revision_changed");
   const { entries: _entries, format: _format, node: _node, ...metadata } = record;
   return { ...metadata, entrypoint: path.join(runtime, "dist/src/index.js"), executable };
 }
@@ -349,7 +349,7 @@ export async function stageHostUpdate(directory: string, from: string): Promise<
       const record: StoredRevision = { format: 1, id, version: manifest.version, createdAt: new Date().toISOString(), digest: checksum,
         minHubSchema: manifest.tarobotHostUpdate.minHubSchema, maxHubSchema: manifest.tarobotHostUpdate.maxHubSchema, entries, node, platform: process.platform, arch: process.arch };
       const target = path.join(root, "versions", id);
-      if (await exists(target)) return await readRevision(directory, id, true);
+      if (await exists(target)) return await readRevision(directory, id, "full");
       await atomicJson(path.join(temporary, "revision.json"), record); await rename(temporary, target);
       return await readRevision(directory, id);
     } finally { await rm(temporary, { recursive: true, force: true }); }
@@ -574,7 +574,7 @@ async function selectRuntime(directory: string, after: HostRuntimeSelection, ope
     if (expectedTransactionId && (await selection(directory))?.transactionId !== expectedTransactionId) throw new Error("host_update_selection_changed");
     const previous = await knownSelection(directory, options.currentEntrypoint), before = previous.runtime, hubSchema = await inspectSchema(directory); compatible(after, hubSchema);
     if (after.revisionId) {
-      const revision = await readRevision(directory, after.revisionId, true);
+      const revision = await readRevision(directory, after.revisionId, "full");
       if (revision.entrypoint !== after.entrypoint || revision.executable !== after.executable || revision.minHubSchema !== after.minHubSchema || revision.maxHubSchema !== after.maxHubSchema || revision.version !== after.version || revision.digest !== after.runtimeId) throw new Error("host_update_invalid_selection");
     } else {
       const packageRoot = path.resolve(path.dirname(after.entrypoint), "../.."), manifest = await packageMetadata(packageRoot);
@@ -593,7 +593,9 @@ async function selectRuntime(directory: string, after: HostRuntimeSelection, ope
   }));
 }
 export async function activateHostUpdate(directory: string, id: string, options: HostUpdateOptions): Promise<HostUpdateReceipt> {
-  const revision = await readRevision(directory, id, true);
+  // Resolve selection metadata here. selectRuntime validates all bytes under
+  // the update and stopped-host locks before changing the current revision.
+  const revision = await readRevision(directory, id, "metadata");
   return selectRuntime(directory, { entrypoint: revision.entrypoint, executable: revision.executable, revisionId: revision.id, runtimeId: revision.digest, version: revision.version, minHubSchema: revision.minHubSchema, maxHubSchema: revision.maxHubSchema }, "activate", options);
 }
 export const applyHostUpdate = activateHostUpdate;
@@ -602,12 +604,12 @@ export const applyHostUpdate = activateHostUpdate;
 export async function preflightHostUpdate(directory: string, revisionId?: string): Promise<HostRuntimeSelection> {
   let target: HostRuntimeSelection;
   if (revisionId) {
-    const revision = await readRevision(directory, revisionId, true);
+    const revision = await readRevision(directory, revisionId, "full");
     target = { entrypoint: revision.entrypoint, executable: revision.executable, revisionId: revision.id, runtimeId: revision.digest, version: revision.version, minHubSchema: revision.minHubSchema, maxHubSchema: revision.maxHubSchema };
   } else {
     const selected = await selection(directory); if (!selected) throw new Error("host_update_no_previous_runtime"); target = selected.previous;
     if (!target.revisionId) throw new Error("host_update_previous_runtime_not_frozen: 上一版来自可变的 App 或源码路径，不能安全自动回滚。请保留旧安装包，并在切换前将其 stage/apply 为冻结基线。");
-    await readRevision(directory, target.revisionId, true);
+    await readRevision(directory, target.revisionId, "full");
   }
   if ((await selection(directory))?.current.entrypoint === target.entrypoint) throw new Error("host_update_already_selected");
   compatible(target, await inspectSchema(directory, false)); await regular(target.entrypoint); await regular(target.executable);

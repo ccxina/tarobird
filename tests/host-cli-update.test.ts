@@ -48,6 +48,32 @@ it("rejects an already selected revision during preflight, before a caller drain
   await expect(preflightHostUpdate(state, revision.id)).rejects.toThrow("host_update_already_selected");
 }, 30_000);
 
+it("validates the full frozen tree before drain and once again during locked selection", async () => {
+  const { base, source, state } = await fixture();
+  const fallback = await candidate(path.join(base, "old"), "0.1.499");
+  const name = "client/dist/synthetic-asset.txt", data = "a".repeat(16 * 1024 * 1024);
+  await candidate(source);
+  await file(source, name, data);
+  await initialize(state);
+  const revision = await stageHostUpdate(state, source);
+  const asset = path.join(path.resolve(path.dirname(revision.entrypoint), "../.."), name);
+  const checkCount = () => vi.mocked(fsPromises.open).mock.calls.filter(([file]) => file === asset).length;
+  vi.mocked(fsPromises.open).mockClear();
+  await preflightHostUpdate(state, revision.id);
+  expect(checkCount()).toBe(1);
+  await expect(activateHostUpdate(state, revision.id, {
+    currentEntrypoint: fallback, assertStopped: async () => { await writeFile(asset, "changed after preflight"); },
+  })).rejects.toThrow("host_update_revision_changed");
+  expect(checkCount()).toBe(2);
+  expect((await resolveHostRuntime(state, fallback)).entrypoint).toBe(fallback);
+  await writeFile(asset, data);
+  vi.mocked(fsPromises.open).mockClear();
+  await preflightHostUpdate(state, revision.id);
+  await activateHostUpdate(state, revision.id, { currentEntrypoint: fallback });
+  expect(checkCount()).toBe(2);
+  expect((await resolveHostRuntime(state, fallback)).entrypoint).toBe(revision.entrypoint);
+}, 30_000);
+
 // The real Node executable is copied and hashed (over 100 MiB on macOS), and
 // package probes run as actual subprocesses. Leave time for shared test runners.
 describe("standalone host runtime updates", { timeout: 20_000 }, () => {
