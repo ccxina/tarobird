@@ -2,6 +2,7 @@
 // cannot be driven into quickly are given as a replaced /bot-comms, /tasks or /queue answer.
 import { chromium, test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
+import { RunJournal } from "../../src/hub/run-journal.js";
 import { closeHub, comms, item, LONG_BOT, LONG_TITLE_ZH, makeHub, mockComms, newPage, openConv, pair, setTheme, tr, type Fixture, type Locale } from "./fixtures/workspace-rail.js";
 import { waitForClientOnline } from "./fixtures/mobile.js";
 
@@ -1164,4 +1165,214 @@ test("Bot communications All stays flicker-free with layout-reserving scrollbars
     await classicBrowser.close();
     await closeHub(f);
   }
+});
+
+test("workspace overview and files panel track run changes across active turns, read-only follow-ups, long-history reopen, and sibling conversations", async ({ browser }) => {
+  let convAId = "", convBId = "", convRoId = "";
+  const { page, f, open, done } = await ready(browser, "zh", 1440, async (_page, f) => {
+    convAId = (await f.hub.store.createConversation("owner", ["bot_ops"], "编码对话 A", "coding_conv_a_379")).id;
+    convBId = (await f.hub.store.createConversation("owner", ["bot_ops"], "同目录对话 B", "coding_conv_b_379")).id;
+    convRoId = (await f.hub.store.createConversation("owner", ["bot_ops"], "只读问答 C", "readonly_conv_c_379")).id;
+  });
+  try {
+    const journal = new RunJournal(f.hub.store);
+    const worktreeRoot = `${f.root}/isolated-worktree`;
+    const convA = { id: convAId }, convB = { id: convBId }, convRo = { id: convRoId };
+
+    // 1. Active Turn 1: Overview communicates active state (never claims no changes) and opens RunDiffViewer directly.
+    const t1User = (await f.hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "t1_u", text: "修改 feature.ts 与 notes.md", attachments: [], mentions: ["bot_ops"], previewUrl: null })).message;
+    const t1RunId = "run_379_turn1";
+    const t1Start = Date.now() - 5_000;
+    const t1Reply = await f.hub.store.publishBotMessage("bot_ops", {
+      conversationId: convA.id,
+      replyTo: t1User.id,
+      status: "streaming",
+      blocks: [{
+        type: "card",
+        title: "正在修改文件",
+        elements: [{ type: "markdown", text: "正在写入改动…" }],
+        extra: {
+          nativeRun: { version: 1, id: t1RunId, revision: 1, phase: "working", startedAt: t1Start, updatedAt: t1Start + 1_000, count: 1, completed: 0, failed: 0, truncated: false, model: "gemini-3-pro" },
+        },
+      }],
+    });
+
+    await openConv(page, "编码对话 A");
+    await open();
+    const made = rail(page).getByRole("region", { name: "产物与改动", exact: true });
+    await expect(made.locator(".workspace-diff-row.is-status.is-pending")).toContainText("本轮仍在进行，完成后可查看已确认的修改。");
+    await expect(made).not.toContainText("暂无本轮改动、工作台内容或对话文件。");
+
+    // Clicking the active reply's 「本轮改动」 opens RunDiffViewer directly with the active message (not an empty Files panel).
+    await page.locator(".host-workspace:not([hidden])").getByRole("button", { name: "本轮改动", exact: true }).click();
+    const activeDialog = page.getByRole("dialog", { name: "本轮改动", exact: true });
+    await expect(activeDialog).toBeVisible();
+    await expect(activeDialog).toContainText("本轮仍在进行，完成后可查看已确认的修改。");
+    await activeDialog.getByRole("button", { name: "关闭改动查看器", exact: true }).click();
+    await expect(activeDialog).toHaveCount(0);
+
+    // 2. Turn 1 finishes with recorded edits in an isolated Git worktree.
+    const t1End = Date.now();
+    await journal.write("bot_ops", {
+      conversationId: convA.id,
+      messageId: t1Reply.id,
+      runId: t1RunId,
+      entries: [
+        { seq: 1, revision: 1, kind: "tool", status: "done", at: t1Start + 1_500, endedAt: t1Start + 2_500, name: "edit_file", changes: [{ path: `${worktreeRoot}/src/feature.ts`, diff: "@@ -1,2 +1,3 @@\n export const v = 1;\n-export const ok = false;\n+export const ok = true;\n+export const fixed = 379;" }] },
+        { seq: 2, revision: 2, kind: "tool", status: "done", at: t1Start + 3_000, endedAt: t1End, name: "write_file", changes: [{ path: `${worktreeRoot}/docs/notes.md`, diff: "@@ -0,0 +1,1 @@\n+# Notes 379" }] },
+      ],
+    });
+    await f.hub.store.publishBotMessage("bot_ops", {
+      id: t1Reply.id,
+      conversationId: convA.id,
+      replyTo: t1User.id,
+      version: 2,
+      status: "complete",
+      blocks: [{
+        type: "card",
+        title: "修改完成",
+        elements: [{ type: "markdown", text: "已更新 feature.ts 并新增 notes.md。" }],
+        extra: {
+          nativeRun: { version: 1, id: t1RunId, revision: 2, phase: "done", startedAt: t1Start, updatedAt: t1End, endedAt: t1End, count: 2, completed: 2, failed: 0, truncated: false, model: "gemini-3-pro" },
+          runChanges: { v: 1, runId: t1RunId, revision: 2, files: 2, edits: 2, additions: 3, deletions: 1, unavailable: 0, partial: false, childEdits: 0 },
+        },
+      }],
+    });
+
+    await expect(made.locator(".workspace-diff-row.is-status")).toHaveCount(0);
+    await expect(made.locator(".workspace-diff-summary-text")).toHaveText("2 个文件已更改");
+    await expect(made.locator(".workspace-diff-summary-counts")).toHaveText("+3-1");
+    await expect(made.locator(".workspace-diff-name")).toHaveText(["feature.ts", "notes.md"]);
+
+    // 3. Subsequent active Turn 2 keeps Turn 1's recorded changes visible alongside the active status row.
+    const t2User = (await f.hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: "t2_u", text: "解释一下上面的改动", attachments: [], mentions: ["bot_ops"], previewUrl: null })).message;
+    const t2RunId = "run_379_turn2";
+    const t2Start = Date.now();
+    const t2Reply = await f.hub.store.publishBotMessage("bot_ops", {
+      conversationId: convA.id,
+      replyTo: t2User.id,
+      status: "streaming",
+      blocks: [{
+        type: "card",
+        title: "正在整理说明",
+        elements: [{ type: "markdown", text: "读取中…" }],
+        extra: {
+          nativeRun: { version: 1, id: t2RunId, revision: 1, phase: "working", startedAt: t2Start, updatedAt: t2Start + 500, count: 1, completed: 0, failed: 0, truncated: false, model: "gemini-3-pro" },
+        },
+      }],
+    });
+    await expect(made.locator(".workspace-diff-row.is-status.is-pending")).toContainText("本轮仍在进行，完成后可查看已确认的修改。");
+    await expect(made.locator(".workspace-diff-summary-text")).toHaveText("2 个文件已更改");
+    await expect(made.locator(".workspace-diff-name")).toHaveText(["feature.ts", "notes.md"]);
+
+    // 4. Turn 2 completes as a read-only turn: no false-positive warning, Turn 1 stays visible in Overview AND Files panel.
+    const t2End = Date.now();
+    await f.hub.store.publishBotMessage("bot_ops", {
+      id: t2Reply.id,
+      conversationId: convA.id,
+      replyTo: t2User.id,
+      version: 2,
+      status: "complete",
+      blocks: [{
+        type: "card",
+        title: "说明完成",
+        elements: [{ type: "markdown", text: "只读解释，无文件改动。" }],
+        extra: {
+          nativeRun: { version: 1, id: t2RunId, revision: 2, phase: "done", startedAt: t2Start, updatedAt: t2End, endedAt: t2End, count: 1, completed: 1, failed: 0, truncated: false, model: "gemini-3-pro" },
+          runChanges: { v: 1, runId: t2RunId, revision: 2, files: 0, edits: 0, additions: 0, deletions: 0, unavailable: 0, partial: false, childEdits: 0 },
+        },
+      }],
+    });
+    await expect(made.locator(".workspace-diff-row.is-status")).toHaveCount(0);
+    await expect(made.locator(".workspace-diff-summary-text")).toHaveText("2 个文件已更改");
+    await expect(made.locator(".workspace-diff-name")).toHaveText(["feature.ts", "notes.md"]);
+
+    // Files panel 「这轮改动」 also retains Turn 1's edits instead of being cleared by read-only Turn 2.
+    await page.getByRole("button", { name: /^文件/ }).click();
+    const filesPanel = page.locator("aside.workspace-files-panel");
+    await expect(filesPanel).toBeVisible();
+    await expect(filesPanel.getByRole("region", { name: "这轮改动", exact: true })).toContainText("这轮改动 · 2 个文件");
+    await expect(filesPanel.getByRole("region", { name: "这轮改动", exact: true })).toContainText("feature.ts");
+    await filesPanel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
+
+    // Negative control: sibling Conversation B edits another file in the SAME isolated Git worktree.
+    const bUser = (await f.hub.store.sendMessage("owner", { conversationId: convB.id, clientMsgId: "b_u", text: "创建 other-conv-only.ts", attachments: [], mentions: ["bot_ops"], previewUrl: null })).message;
+    const bRunId = "run_379_convB";
+    const bNow = Date.now();
+    const bReply = await f.hub.store.publishBotMessage("bot_ops", {
+      conversationId: convB.id,
+      replyTo: bUser.id,
+      status: "complete",
+      blocks: [{
+        type: "card",
+        title: "已创建",
+        elements: [{ type: "markdown", text: "已创建 other-conv-only.ts。" }],
+        extra: {
+          nativeRun: { version: 1, id: bRunId, revision: 1, phase: "done", startedAt: bNow - 1_000, updatedAt: bNow, endedAt: bNow, count: 1, completed: 1, failed: 0, truncated: false, model: "gemini-3-pro" },
+          runChanges: { v: 1, runId: bRunId, revision: 1, files: 1, edits: 1, additions: 1, deletions: 0, unavailable: 0, partial: false, childEdits: 0 },
+        },
+      }],
+    });
+    await journal.write("bot_ops", {
+      conversationId: convB.id,
+      messageId: bReply.id,
+      runId: bRunId,
+      entries: [
+        { seq: 1, revision: 1, kind: "tool", status: "done", at: bNow - 500, endedAt: bNow, name: "write_file", changes: [{ path: `${worktreeRoot}/src/other-conv-only.ts`, diff: "@@ -0,0 +1,1 @@\n+export const siblingOnly = true;" }] },
+      ],
+    });
+
+    // Separate completed read-only conversation C reports empty (no false positive).
+    const cUser = (await f.hub.store.sendMessage("owner", { conversationId: convRo.id, clientMsgId: "c_u", text: "只读提问", attachments: [], mentions: ["bot_ops"], previewUrl: null })).message;
+    const cRunId = "run_379_convC";
+    const cNow = Date.now();
+    await f.hub.store.publishBotMessage("bot_ops", {
+      conversationId: convRo.id,
+      replyTo: cUser.id,
+      status: "complete",
+      blocks: [{
+        type: "card",
+        title: "只读回答",
+        elements: [{ type: "markdown", text: "没有修改任何文件。" }],
+        extra: {
+          nativeRun: { version: 1, id: cRunId, revision: 1, phase: "done", startedAt: cNow - 500, updatedAt: cNow, endedAt: cNow, count: 0, completed: 0, failed: 0, truncated: false, model: "gemini-3-pro" },
+          runChanges: { v: 1, runId: cRunId, revision: 1, files: 0, edits: 0, additions: 0, deletions: 0, unavailable: 0, partial: false, childEdits: 0 },
+        },
+      }],
+    });
+
+    // 5. Long conversation reopen: append 90 messages after Turn 1 so Turn 1 is far outside the virtualized viewport.
+    for (let i = 0; i < 45; i++) {
+      const follow = (await f.hub.store.sendMessage("owner", { conversationId: convA.id, clientMsgId: `long_u_${i}`, text: `后续讨论消息 #${i + 1}`, attachments: [], mentions: ["bot_ops"], previewUrl: null })).message;
+      await f.hub.store.publishBotMessage("bot_ops", { conversationId: convA.id, replyTo: follow.id, blocks: [{ type: "text", text: `只读回复 #${i + 1}` }], status: "complete" });
+    }
+
+    await page.reload();
+    await waitForClientOnline(page);
+    await openConv(page, "编码对话 A");
+    await open();
+
+    // Even after reopening a 90+ message conversation where Turn 1 is offscreen, Overview still finds Turn 1's edits
+    // and never leaks Conversation B's other-conv-only.ts.
+    await expect(made.locator(".workspace-diff-summary-text")).toHaveText("2 个文件已更改");
+    await expect(made.locator(".workspace-diff-name")).toHaveText(["feature.ts", "notes.md"]);
+    await expect(made).not.toContainText("other-conv-only.ts");
+    await made.locator(".workspace-diff-row button").click();
+    const diffDialog = page.getByRole("dialog", { name: "本轮改动", exact: true });
+    await expect(diffDialog).toBeVisible();
+    await expect(diffDialog).toContainText("feature.ts");
+    await expect(diffDialog).toContainText("notes.md");
+    await expect(diffDialog).not.toContainText("other-conv-only.ts");
+    await diffDialog.getByRole("button", { name: "关闭改动查看器", exact: true }).click();
+
+    // Conversation B shows ONLY its own file; Conversation C shows clean empty state.
+    await openConv(page, "同目录对话 B");
+    await expect(made.locator(".workspace-diff-summary-text")).toHaveText("1 个文件已更改");
+    await expect(made.locator(".workspace-diff-name")).toHaveText(["other-conv-only.ts"]);
+    await expect(made).not.toContainText("feature.ts");
+
+    await openConv(page, "只读问答 C");
+    await expect(made).toContainText("暂无本轮改动、工作台内容或对话文件。");
+    await expect(made.locator(".workspace-diff-row")).toHaveCount(0);
+  } finally { await done(); }
 });

@@ -12,6 +12,7 @@ import {
   type SpawnAgyAcp,
 } from "../src/codex/antigravity-acp-adapter.js";
 import { createRunRecord, recordRunEvent, summarizeRun } from "../src/core/run-record.js";
+import * as recordedDiff from "../src/core/recorded-diff.js";
 
 type JsonRpcMessage = {
   jsonrpc: "2.0";
@@ -1822,5 +1823,146 @@ describe("AntigravityAcpAdapter inactivity watchdog", () => {
     server.text("done");
     server.respondPrompt();
     await settleWithin(third);
+  });
+});
+
+describe("AntigravityAcpAdapter ACP diff receipts", () => {
+  it("captures unified patches from completed edit_file and write_file diff content in both plain and worktree paths", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }));
+    const events: EngineStreamEvent[] = [];
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "edit files", files: [], onEngineEvent: (event) => { events.push(event); } });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    const worktreeFile = "/tmp/wt-379/src/app.ts";
+    const plainNewFile = "/tmp/plain-379/notes.md";
+    const beforeLines = Array.from({ length: 60 }, (_, i) => `const v${i + 1} = ${i + 1};`);
+    const afterLines = [...beforeLines];
+    afterLines[29] = "const v30 = 300;";
+    afterLines.splice(30, 0, "const extra = true;");
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_edit", name: "edit_file", kind: "edit", title: `Edit ${worktreeFile}`, status: "in_progress", rawInput: { Path: worktreeFile } });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_edit",
+      status: "completed",
+      content: [{ type: "diff", path: worktreeFile, oldText: beforeLines.join("\n") + "\n", newText: afterLines.join("\n") + "\n" }],
+      rawOutput: { output: "Edited." },
+    });
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_write", name: "write_file", kind: "edit", title: `Write ${plainNewFile}`, status: "in_progress", locations: [{ path: plainNewFile }] });
+    // Real agy acp omits oldText on newly created files; empty diff.path falls back to locations[0].path.
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_write",
+      status: "completed",
+      content: [{ type: "diff", path: "", newText: "# Title\n\nBody\n" }],
+      rawOutput: { output: "Written." },
+    });
+
+    // Diff sent during an earlier in_progress update survives a content-less completed update.
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_staged", name: "edit_file", kind: "edit", title: "Edit /tmp/wt-379/staged.txt", status: "in_progress", rawInput: { Path: "/tmp/wt-379/staged.txt" } });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_staged", status: "in_progress", content: [{ type: "diff", path: "/tmp/wt-379/staged.txt", oldText: "before\n", newText: "after\n" }] });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_staged", status: "completed", rawOutput: { output: "Done." } });
+
+    server.text("All edits complete.");
+    server.respondPrompt();
+    await settleWithin(reply);
+
+    const results = events.filter((e): e is Extract<EngineStreamEvent, { type: "tool_result" }> => e.type === "tool_result");
+    expect(results).toHaveLength(3);
+    expect(results[0]!.changes).toHaveLength(1);
+    expect(results[0]!.changes![0]!.path).toBe(worktreeFile);
+    expect(results[0]!.changes![0]!.diff).toContain("@@ -27,7 +27,8 @@");
+    expect(results[0]!.changes![0]!.diff).toContain("-const v30 = 30;");
+    expect(results[0]!.changes![0]!.diff).toContain("+const v30 = 300;");
+    expect(results[0]!.changes![0]!.diff).toContain("+const extra = true;");
+
+    expect(results[1]!.changes).toEqual([{ path: plainNewFile, diff: "@@ -0,0 +1,3 @@\n+# Title\n+\n+Body" }]);
+    expect(results[2]!.changes).toEqual([{ path: "/tmp/wt-379/staged.txt", diff: "@@ -1,1 +1,1 @@\n-before\n+after" }]);
+  });
+
+  it("excludes task.md plan artifacts, failed edits, and no-op diffs from tool_result changes", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }));
+    const events: EngineStreamEvent[] = [];
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "plan and fail", files: [], onEngineEvent: (event) => { events.push(event); } });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    const taskPath = `/Users/example/.gemini/antigravity/brain/${SESSION_A}/task.md`;
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_task", name: "write_file", kind: "edit", title: `Write ${taskPath}`, status: "in_progress", rawInput: { Path: taskPath } });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_task", status: "completed", content: [{ type: "diff", path: taskPath, newText: "- [x] Done\n" }] });
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_fail", name: "edit_file", kind: "edit", title: "Edit /tmp/wt-379/broken.ts", status: "in_progress", rawInput: { Path: "/tmp/wt-379/broken.ts" } });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_fail", status: "failed", content: [{ type: "diff", path: "/tmp/wt-379/broken.ts", oldText: "a\n", newText: "b\n" }], rawOutput: { output: "Permission denied" } });
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_noop", name: "edit_file", kind: "edit", title: "Edit /tmp/wt-379/same.ts", status: "in_progress", rawInput: { Path: "/tmp/wt-379/same.ts" } });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_noop", status: "completed", content: [{ type: "diff", path: "/tmp/wt-379/same.ts", oldText: "unchanged\n", newText: "unchanged\n" }] });
+
+    server.text("Finished.");
+    server.respondPrompt();
+    await settleWithin(reply);
+
+    const results = events.filter((e): e is Extract<EngineStreamEvent, { type: "tool_result" }> => e.type === "tool_result");
+    expect(results.every((r) => !r.changes?.length)).toBe(true);
+  });
+
+  it("completes dense 90,000-line rewrites with bounded partial patches and still emits tool_result if diff generation throws", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }));
+    const record = createRunRecord();
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "rewrite table",
+      files: [],
+      onEngineEvent: (event) => { recordRunEvent(record, event); },
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    const tablePath = "/tmp/wt-379/table.txt";
+    const denseOld = Array.from({ length: 90_000 }, (_, i) => `a${i % 10}`).join("\n") + "\n";
+    const denseNew = Array.from({ length: 90_000 }, (_, i) => `b${i % 10}`).join("\n") + "\n";
+
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_dense", name: "edit_file", kind: "edit", title: `Edit ${tablePath}`, status: "in_progress", rawInput: { Path: tablePath } });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_dense",
+      status: "completed",
+      content: [{ type: "diff", path: tablePath, oldText: denseOld, newText: denseNew }],
+      rawOutput: { output: "Rewritten." },
+    });
+    await waitFor(() => record.entries.some((e) => e.callId === "call_dense" && e.status === "done"));
+
+    // If diff construction ever throws unexpectedly, tool_result is still emitted and marks unavailable/partial evidence.
+    const spy = vi.spyOn(recordedDiff, "unifiedPatchFromTexts").mockImplementationOnce(() => {
+      throw new RangeError("synthetic diff failure");
+    });
+    const fallbackPath = "/tmp/wt-379/fallback.ts";
+    try {
+      server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "call_throw", name: "edit_file", kind: "edit", title: `Edit ${fallbackPath}`, status: "in_progress", rawInput: { Path: fallbackPath } });
+      server.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_throw",
+        status: "completed",
+        content: [{ type: "diff", path: fallbackPath, oldText: "x\n", newText: "y\n" }],
+        rawOutput: { output: "Edited." },
+      });
+      server.text("Done.");
+      server.respondPrompt();
+      await settleWithin(reply);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const toolEntries = record.entries.filter((e) => e.kind === "tool");
+    expect(toolEntries).toHaveLength(2);
+    expect(toolEntries.every((e) => e.status === "done")).toBe(true);
+    expect(toolEntries[0]!.changes).toEqual([{ path: tablePath, diff: "" }]);
+    expect(toolEntries[1]!.changes).toEqual([{ path: fallbackPath, diff: "" }]);
+
+    const summary = recordedDiff.summarizeRecordedChanges(record.entries);
+    expect(summary).toMatchObject({ files: 2, edits: 2, additions: null, deletions: null, unavailable: 2, partial: true });
   });
 });

@@ -589,7 +589,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index]!;
       if (message.conversationId === selected && message.authorType === "bot" && !message.forwardedFrom
-        && current?.botIds.includes(message.authorId) && recordedRunChanges(message).summary) return message;
+        && current?.botIds.includes(message.authorId) && (recordedRunChanges(message).summary?.files ?? 0) > 0) return message;
     }
     return undefined;
   }, [messages, selected, current?.botIds]);
@@ -2277,7 +2277,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   };
   const openRunChangesInFiles = filesEligible && selected ? (message: Message) => {
     if (message.conversationId !== selected || message.authorType !== "bot" || message.forwardedFrom
-      || !current?.botIds.includes(message.authorId) || !messages.some(entry => entry.id === message.id)) return false;
+      || !current?.botIds.includes(message.authorId) || !messages.some(entry => entry.id === message.id)
+      || (recordedRunChanges(message).summary?.files ?? 0) <= 0) return false;
     setFilesFocus({ conversationId: selected, messageId: message.id, token: Date.now() });
     openFiles();
     return true;
@@ -2613,7 +2614,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   {pluginRuntimeAvailable && activePluginRegistry && phone && !pane && visible && mobilePluginPanel && mobilePluginRecord?.enabled && <MobilePluginSheet plugin={mobilePluginRecord} title={mobilePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={selected} close={() => setMobilePluginPanel(undefined)}/>}
   {pluginsOpen && <PluginsModal platform={phone ? "phone" : "desktop"} registry={activePluginRegistry} connection={connection} initialInstallId={pluginInstallId} close={() => { setPluginsOpen(false); setPluginInstallId(undefined); }} onOpenContribution={openPluginContribution}/>}
   {side.shown && sideEligible && <SideConversation key={side.scope} side={side} appearance={`${preferences.palette}:${preferences.fontSize}`} mainRecording={recording} recordingChanged={setSideRecording} online={state.status === "online" && !!activeBot?.online} visible={sideVisible && sideWindowLayout !== "pending"} trigger={sideTrigger} close={() => { void side.close(); }} returnToComposer={() => composer.current?.focus({ preventScroll: true })} insert={text => { changeDraft(`${draft}${draft ? "\n\n" : ""}${text.split("\n").map(line => `> ${line}`).join("\n")}`); composer.current?.focus({ preventScroll: true }); }}/>}
-  {workspaceVisible && current && <ConversationWorkspace id={workspaceId} connection={connection} conversation={current} group={group} bots={state.bots} botLabels={labels} hostName={hostName} connectionSummary={connectionSummary} contextUsage={current.type === "direct" && current.botIds.length === 1 ? usage.context : undefined} quotaUsage={current.type === "direct" && current.botIds.length === 1 ? usage.quota : undefined} streamingBots={streamingBots} messages={messages} comms={workspaceComms.data} commsLoading={workspaceComms.loading} commsError={workspaceComms.error} onRefreshComms={() => { void workspaceComms.refresh(); }} returnFocus={workspaceRailTrigger} takeFocus={workspaceTakesFocus} onClose={closeWorkspace} onJumpConversation={(conversationId, messageId) => {
+  {workspaceVisible && current && <ConversationWorkspace id={workspaceId} connection={connection} conversation={current} group={group} bots={state.bots} botLabels={labels} hostName={hostName} connectionSummary={connectionSummary} contextUsage={current.type === "direct" && current.botIds.length === 1 ? usage.context : undefined} quotaUsage={current.type === "direct" && current.botIds.length === 1 ? usage.quota : undefined} streamingBots={streamingBots} messages={messages} messagesReady={messagesReady} comms={workspaceComms.data} commsLoading={workspaceComms.loading} commsError={workspaceComms.error} onRefreshComms={() => { void workspaceComms.refresh(); }} returnFocus={workspaceRailTrigger} takeFocus={workspaceTakesFocus} onClose={closeWorkspace} onJumpConversation={(conversationId, messageId) => {
     // The rail can be a little behind: the other conversation may have been deleted or left since it was read.
     if (!conversations.some(item => item.id === conversationId)) { setError(t("协作对话已不存在，或当前不可访问。")); void workspaceComms.refresh(); return; }
     selectChat(conversationId); if (messageId) setFocusTarget({ conversationId, messageId });

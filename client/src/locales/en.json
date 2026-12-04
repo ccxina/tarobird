@@ -3886,6 +3886,7 @@
   "暂时无法读取修改记录，请稍后重试。": "Unable to read the edit record. Please try again.",
   "连接恢复后即可查看修改记录。": "Reconnect to view recorded edits.",
   "本轮仍在进行，完成后可查看已确认的修改。": "This run is still active. Confirmed edits will be available when it finishes.",
+  "本轮修改记录暂不可用，无法汇总改动。": "Edit history is unavailable for this run, so changes cannot be summarized.",
   "这轮没有保存可查看的差异，不代表没有修改文件。": "No viewable diff was saved for this run. This does not mean that no files changed.",
   "多次编辑按已记录步骤累计，不等于文件最终净变化。": "Counts accumulate recorded edit steps; they are not the final net change.",
   "本轮已记录的修改": "Edits recorded in this run",

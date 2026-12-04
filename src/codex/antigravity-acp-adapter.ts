@@ -78,6 +78,7 @@ import { extractAntigravityTaskPlan, parseAcpPlanSummary, type AntigravityTodoIt
 import { renderPrivateTurnInstructions } from "./turn-instructions.js";
 import { isChineseLocale } from "../runtime/locale.js";
 import { discoverAntigravityModels } from "./antigravity-models.js";
+import { RECORDED_DIFF_MAX_CHARS, unifiedPatchFromTexts } from "../core/recorded-diff.js";
 
 type SpawnOptions = {
   stdio: ["pipe", "pipe", "pipe"];
@@ -155,6 +156,12 @@ type RuntimeConfig = {
 type SelectOption = { value: string; name?: string };
 type ConfigSelect = { id: string; category?: string | null; currentValue?: string; options: SelectOption[] };
 
+type CapturedAcpDiff = {
+  path: string;
+  oldText?: string | null;
+  newText: string;
+};
+
 type ToolState = {
   id: string;
   /** Opaque handle shown to the App instead of the native call id. */
@@ -178,6 +185,10 @@ type ToolState = {
   isTaskArtifact?: boolean;
   lastDiffNewText?: string;
   lastOutput?: string;
+  /** Fallback file path observed in tool locations when a diff item omits path. */
+  locationPath?: string;
+  /** Latest ACP diff receipts captured before tool completion. */
+  diffs?: CapturedAcpDiff[];
 };
 
 type PromptOutcome = { result?: PromptResponse; error?: unknown };
@@ -2484,13 +2495,38 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (typeof update.kind === "string") tool.kind = update.kind;
     if (update.rawInput !== undefined) tool.rawInput = update.rawInput;
     if (typeof update.status === "string") tool.status = update.status;
+    if (Array.isArray(update.locations)) {
+      for (const loc of update.locations) {
+        const locPath = asRecord(loc)?.path;
+        if (typeof locPath === "string" && locPath.trim()) {
+          tool.locationPath = locPath;
+          break;
+        }
+      }
+    }
     const attributed = extractWorkerAttribution({ _meta: update._meta, toolCall: update }, tool.workerName);
     if (attributed) tool.workerName = attributed;
     if (Array.isArray(update.content)) {
+      const rawInputRec = asRecord(tool.rawInput);
+      const fallbackPath = (typeof rawInputRec?.Path === "string" && rawInputRec.Path.trim() ? rawInputRec.Path : undefined)
+        ?? (typeof rawInputRec?.path === "string" && rawInputRec.path.trim() ? rawInputRec.path : undefined)
+        ?? tool.locationPath;
+      const capturedDiffs: CapturedAcpDiff[] = [];
       for (const item of update.content) {
         const rec = asRecord(item);
-        if (rec?.type === "diff" && typeof rec.newText === "string") tool.lastDiffNewText = rec.newText;
+        if (rec?.type === "diff" && typeof rec.newText === "string") {
+          tool.lastDiffNewText = rec.newText;
+          const diffPath = (typeof rec.path === "string" && rec.path.trim() ? rec.path : undefined) ?? fallbackPath;
+          if (diffPath) {
+            capturedDiffs.push({
+              path: diffPath,
+              oldText: typeof rec.oldText === "string" ? rec.oldText : rec.oldText === null ? null : undefined,
+              newText: rec.newText,
+            });
+          }
+        }
       }
+      if (capturedDiffs.length > 0) tool.diffs = capturedDiffs;
     }
     const nextOutput = toolText(update);
     const hasNewOutput = nextOutput !== undefined && nextOutput.trim().length > 0 && nextOutput !== prevOutput;
@@ -2520,6 +2556,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const substantive = isOwnerTurn && (isNew || statusChanged || hasNewOutput || diffChanged || taskPlanChanged);
     const sessionId = worker.sessionId!;
     if (tool.isTaskArtifact) {
+      tool.diffs = undefined;
       if (taskPlan?.todos.length) this.emitPlan(owner, sessionId, taskPlan);
       if (!tool.emittedUse && !tool.emittedPermission) return substantive;
       owner.toolSeen = true;
@@ -2530,6 +2567,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       }
       if ((tool.status === "completed" || tool.status === "failed") && !tool.emittedResult) {
         tool.emittedResult = true;
+        tool.diffs = undefined;
         const output = nextOutput;
         const exitCode = asRecord(update.rawOutput)?.exit_code;
         this.emit(owner, {
@@ -2552,12 +2590,39 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       if (tool.status === "completed" && spawnsReactiveSubagent(tool)) {
         owner.hasAsyncSubagent = true;
       }
+      const capturedDiffs = tool.diffs;
+      tool.diffs = undefined;
+      tool.lastDiffNewText = undefined;
+      let changes: Array<{ path: string; diff: string }> | undefined;
+      if (tool.status === "completed" && capturedDiffs?.length) {
+        let diffBudget = RECORDED_DIFF_MAX_CHARS;
+        const built: Array<{ path: string; diff: string }> = [];
+        for (const entry of capturedDiffs) {
+          if (diffBudget <= 0) {
+            built.push({ path: entry.path, diff: "" });
+            continue;
+          }
+          try {
+            const diff = unifiedPatchFromTexts(entry.oldText, entry.newText, diffBudget);
+            if (diff !== undefined) {
+              built.push({ path: entry.path, diff });
+              diffBudget = Math.max(0, diffBudget - diff.length);
+            }
+          } catch {
+            // Never drop tool completion if diff generation fails; record the path with empty diff so
+            // recordedEdits flags unavailable/partial evidence honestly.
+            built.push({ path: entry.path, diff: "" });
+          }
+        }
+        if (built.length > 0) changes = built;
+      }
       const output = nextOutput;
       const exitCode = asRecord(update.rawOutput)?.exit_code;
       this.emit(owner, {
         type: "tool_result", toolName, toolUseId: id,
         ...(output !== undefined ? { output } : {}),
         ...(typeof exitCode === "number" && Number.isInteger(exitCode) ? { exitCode } : {}),
+        ...(changes?.length ? { changes } : {}),
         isError: tool.status === "failed", sessionId,
       });
     }

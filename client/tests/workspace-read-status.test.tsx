@@ -196,3 +196,115 @@ it("uses the same normalized MIME type for each file badge and description", asy
   expect(tiles[1]?.querySelector(".workspace-file-badge")?.textContent).toBe("PDF");
   expect(tiles[1]?.querySelector(".workspace-file-tile-meta")?.textContent).toContain("PDF 文档");
 });
+
+function runMessage(id: string, opts: {
+  conversationId?: string;
+  phase?: "thinking" | "working" | "answering" | "done";
+  detailsUnavailable?: boolean;
+  forwardedFrom?: { conversationId: string; messageId: string; conversationTitle?: string };
+  runChanges?: { files: number; edits: number; additions: number | null; deletions: number | null; unavailable?: number; childEdits?: number; partial?: boolean };
+} = {}) {
+  const runId = `run_${id}`;
+  const phase = opts.phase ?? "done";
+  return {
+    id,
+    conversationId: opts.conversationId ?? "example",
+    authorId: "bot_example",
+    authorType: "bot" as const,
+    createdAt: baseline,
+    version: 1,
+    status: phase === "done" ? "complete" as const : "streaming" as const,
+    ...(opts.forwardedFrom ? { forwardedFrom: opts.forwardedFrom } : {}),
+    blocks: [{
+      type: "card" as const,
+      title: "Run",
+      elements: [{ type: "markdown" as const, text: "done" }],
+      extra: {
+        nativeRun: {
+          version: 1,
+          id: runId,
+          revision: 1,
+          phase,
+          startedAt: baseline,
+          updatedAt: baseline,
+          ...(phase === "done" ? { endedAt: baseline } : {}),
+          ...(opts.detailsUnavailable ? { detailsUnavailable: true } : {}),
+          count: 1,
+          completed: phase === "done" ? 1 : 0,
+          failed: 0,
+          truncated: false,
+        },
+        ...(opts.runChanges ? {
+          runChanges: {
+            v: 1,
+            runId,
+            revision: 1,
+            unavailable: 0,
+            partial: false,
+            childEdits: 0,
+            ...opts.runChanges,
+          },
+        } : {}),
+      },
+    }],
+  };
+}
+
+it("communicates active, unavailable, and child-only run-change states without false positives on read-only turns", async () => {
+  const ownerConn = connection({}, { user: { id: "owner", role: "owner" } });
+
+  // Active turn: shows pending notice instead of claiming no changes.
+  await act(async () => root.render(workspace(ownerConn, { messages: [runMessage("active_1", { phase: "working" })] })));
+  expect(container.textContent).toContain("本轮仍在进行，完成后可查看已确认的修改。");
+  expect(container.textContent).not.toContain("暂无本轮改动、工作台内容或对话文件。");
+
+  // Active follow-up turn keeps prior turn's recorded changes visible alongside the pending notice.
+  const priorEdit = runMessage("edit_1", { phase: "done", runChanges: { files: 1, edits: 1, additions: 4, deletions: 1 } });
+  await act(async () => root.render(workspace(ownerConn, { messages: [priorEdit, runMessage("active_2", { phase: "working" })] })));
+  expect(container.textContent).toContain("本轮仍在进行，完成后可查看已确认的修改。");
+  expect(container.textContent).toContain("1 个文件已更改");
+
+  // Unrecorded edit receipt: communicates unavailability honestly.
+  await act(async () => root.render(workspace(ownerConn, {
+    messages: [runMessage("unavail_1", { phase: "done", runChanges: { files: 0, edits: 0, additions: 0, deletions: 0, unavailable: 1 } })],
+  })));
+  expect(container.textContent).toContain("这轮没有保存可查看的差异，不代表没有修改文件。");
+  expect(container.textContent).not.toContain("暂无本轮改动、工作台内容或对话文件。");
+
+  // Unavailable journal details: communicates unavailability honestly.
+  await act(async () => root.render(workspace(ownerConn, {
+    messages: [runMessage("details_unavail", { phase: "done", detailsUnavailable: true })],
+  })));
+  expect(container.textContent).toContain("本轮修改记录暂不可用，无法汇总改动。");
+
+  // Child-only edits: communicates that edits live in child tasks.
+  await act(async () => root.render(workspace(ownerConn, {
+    messages: [runMessage("child_only", { phase: "done", runChanges: { files: 0, edits: 0, additions: 0, deletions: 0, childEdits: 2 } })],
+  })));
+  expect(container.textContent).toContain("子任务的修改另见运行过程，未混入本轮统计。");
+
+  // Completed read-only turn: keeps empty state cleanly (no false positive).
+  await act(async () => root.render(workspace(ownerConn, {
+    messages: [runMessage("readonly_1", { phase: "done", runChanges: { files: 0, edits: 0, additions: 0, deletions: 0 } })],
+  })));
+  expect(container.textContent).toContain("暂无本轮改动、工作台内容或对话文件。");
+  expect(container.textContent).not.toContain("本轮仍在进行");
+  expect(container.textContent).not.toContain("这轮没有保存可查看的差异");
+});
+
+it("waits for message history before reporting empty and excludes forwarded or cross-conversation diff cards", async () => {
+  const ownerConn = connection({}, { user: { id: "owner", role: "owner" } });
+  await act(async () => root.render(workspace(ownerConn, { messages: [], messagesReady: false })));
+  expect(container.textContent).toContain("正在读取产物…");
+  expect(container.textContent).not.toContain("暂无本轮改动、工作台内容或对话文件。");
+
+  const foreign = runMessage("foreign_1", { conversationId: "other_conv", phase: "done", runChanges: { files: 3, edits: 3, additions: 10, deletions: 2 } });
+  const forwarded = runMessage("fwd_1", {
+    forwardedFrom: { conversationId: "other_conv", messageId: "orig_1" },
+    phase: "done",
+    runChanges: { files: 2, edits: 2, additions: 8, deletions: 1 },
+  });
+  await act(async () => root.render(workspace(ownerConn, { messages: [foreign, forwarded], messagesReady: true })));
+  expect(container.textContent).toContain("暂无本轮改动、工作台内容或对话文件。");
+  expect(container.textContent).not.toContain("个文件已更改");
+});

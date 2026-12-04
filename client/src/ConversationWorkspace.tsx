@@ -4,10 +4,12 @@ import {
   Bell,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   CornerDownRight,
   ExternalLink,
+  FileDiff,
   FolderOpen,
   Globe,
   HelpCircle,
@@ -27,13 +29,14 @@ import { promptQueueSnapshotSchema } from "../../src/client-protocol/prompt-queu
 import { conversationFilesPageSchema, type ConversationFile } from "../../src/client-protocol/conversation-files.js";
 import { permissionSettingsSchema, type PermissionSettings } from "../../src/client-protocol/permissions.js";
 import { BOT_COMMS_LIMIT, conversationBotCommsSchema, type BotCommItem, type ConversationBotComms } from "../../src/client-protocol/workspace-comms.js";
-import { nativeRun } from "../../src/client-protocol/run.js";
+import { isRunActive, nativeRun } from "../../src/client-protocol/run.js";
 import { runChangesSummarySchema } from "../../src/client-protocol/run-changes.js";
 import { isAgentBusRecord } from "./agent-bus-record.js";
 import { messageAttention } from "./attention.js";
 import { useAvatarMotion } from "./avatar-motion.js";
 import { BotName } from "./BotName.js";
 import type { Bot, HubConnection } from "./connection.js";
+import { DiffViewerTrigger } from "./DiffViewerTrigger.js";
 import { WorkspaceRunChanges } from "./WorkspaceRunChanges.js";
 import { engineTaskStatus } from "./EngineTasks.js";
 import {
@@ -237,6 +240,8 @@ export interface ConversationWorkspaceProps {
   quotaUsage?: QuotaView;
   streamingBots: string[];
   messages: Message[];
+  /** False while the selected conversation's local message history is still loading. */
+  messagesReady?: boolean;
   comms: ConversationBotComms | undefined;
   commsLoading: boolean;
   /** The newest read of the Bot messages failed. */
@@ -268,6 +273,7 @@ export function ConversationWorkspace({
   quotaUsage,
   streamingBots,
   messages,
+  messagesReady = true,
   comms,
   commsLoading,
   commsError,
@@ -504,22 +510,50 @@ export function ConversationWorkspace({
     return () => abort.abort();
   }, [connection, directBot?.id, mayReadPermissions, refreshTick]);
 
-  const diffMessages = useMemo(() => {
-    if (connState.user?.role !== "owner") return [];
+  type RunChangesNotice = { kind: "pending" | "unavailable" | "child_only"; message: Message; text: string };
+  const { diffMessages, runChangesNotice } = useMemo(() => {
+    if (connState.user?.role !== "owner") return { diffMessages: [] as Message[], runChangesNotice: undefined as RunChangesNotice | undefined };
     const found: Message[] = [];
-    for (let i = messages.length - 1; i >= 0 && found.length < 4; i--) {
+    let activeNotice: RunChangesNotice | undefined;
+    let latestCompletedNotice: RunChangesNotice | undefined;
+    let sawCompletedRun = false;
+    for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i]!;
-      if (msg.authorType !== "bot") continue;
+      if (msg.conversationId !== conversation.id || msg.authorType !== "bot" || msg.forwardedFrom || msg.status === "deleted") continue;
       const block = msg.blocks.find(b => b.type === "card" && nativeRun(b));
       if (!block || block.type !== "card") continue;
       const run = nativeRun(block);
+      if (!run) continue;
       const parsed = runChangesSummarySchema.safeParse(block.extra?.runChanges);
-      if (run && parsed.success && parsed.data.runId === run.id && parsed.data.revision === run.revision && parsed.data.files > 0) {
+      const summary = parsed.success && parsed.data.runId === run.id && parsed.data.revision === run.revision ? parsed.data : undefined;
+      if (isRunActive(run.phase)) {
+        if (!activeNotice) {
+          activeNotice = {
+            kind: run.detailsUnavailable ? "unavailable" : "pending",
+            message: msg,
+            text: run.detailsUnavailable ? t("本轮修改记录暂不可用，无法汇总改动。") : t("本轮仍在进行，完成后可查看已确认的修改。"),
+          };
+        }
+        continue;
+      }
+      if (!sawCompletedRun) {
+        sawCompletedRun = true;
+        if (!summary || summary.files === 0) {
+          if (run.detailsUnavailable) {
+            latestCompletedNotice = { kind: "unavailable", message: msg, text: t("本轮修改记录暂不可用，无法汇总改动。") };
+          } else if (summary && summary.unavailable > 0) {
+            latestCompletedNotice = { kind: "unavailable", message: msg, text: t("这轮没有保存可查看的差异，不代表没有修改文件。") };
+          } else if (summary && summary.childEdits > 0) {
+            latestCompletedNotice = { kind: "child_only", message: msg, text: t("子任务的修改另见运行过程，未混入本轮统计。") };
+          }
+        }
+      }
+      if (summary && summary.files > 0 && found.length < 4) {
         found.push(msg);
       }
     }
-    return found;
-  }, [messages, connState.user?.role]);
+    return { diffMessages: found, runChangesNotice: activeNotice ?? latestCompletedNotice };
+  }, [messages, conversation.id, connState.user?.role, locale]);
 
   const activeTasks = useMemo(() => tasks.filter(task => task.status === "running"), [tasks]);
   const subagentTasks = useMemo(() => activeTasks.filter(task => task.kind === "subagent"), [activeTasks]);
@@ -810,7 +844,8 @@ export function ConversationWorkspace({
   const pagedFileArtifacts = fileArtifacts.slice(shownFilePage * FILES_PAGE_SIZE, (shownFilePage + 1) * FILES_PAGE_SIZE);
 
   const artifactsCount = diffMessages.length + fileArtifacts.length;
-  const artifactsPending = filesRead === "loading" || workbenchRead === "loading";
+  const historyPending = !messagesReady || (messages.length === 0 && !!connState.syncProgress);
+  const artifactsPending = filesRead === "loading" || workbenchRead === "loading" || historyPending;
   const artifactsUnavailable = !online || filesRead === "unavailable" || workbenchRead === "unavailable";
   const artifactsStatus = artifactsUnavailable ? t("暂时无法读取产物，请刷新。")
     : artifactsPending ? t("正在读取产物…") : t("暂无本轮改动、工作台内容或对话文件。");
@@ -970,6 +1005,20 @@ export function ConversationWorkspace({
     );
   };
 
+  const renderRunChangesNotice = (notice: RunChangesNotice) => (
+    <div key={`diff-notice:${notice.message.id}`} className={`workspace-diff-row is-status is-${notice.kind}`}>
+      <DiffViewerTrigger connection={connection} message={notice.message}>
+        <span className="workspace-diff-status-line" role="status">
+          {notice.kind === "pending"
+            ? <LoaderCircle size={13} className="spin workspace-diff-status-icon" aria-hidden="true"/>
+            : <FileDiff size={13} className="workspace-diff-status-icon" aria-hidden="true"/>}
+          <span className="workspace-diff-status-text">{notice.text}</span>
+          <ChevronRight size={13} className="workspace-diff-chevron" aria-hidden="true"/>
+        </span>
+      </DiffViewerTrigger>
+    </div>
+  );
+
   const renderArtifactTile = (artifact: (typeof fileArtifacts)[number]) => (
     <button
       key={artifact.key}
@@ -1011,7 +1060,10 @@ export function ConversationWorkspace({
 
   const readableModel = directBot ? formatModelDisplayName(directBot.model, directBot.engine) : undefined;
   const rawModelTitle = directBot ? [directBot.engine, directBot.model, directBot.effort].filter(Boolean).join(" · ") : undefined;
-  const overviewFileSlice = diffMessages.length > 0 ? 2 : 3;
+  const overviewFileSlice = diffMessages.length > 0 || !!runChangesNotice ? 2 : 3;
+  const showFilesEmpty = (artifactsCount === 0 && !runChangesNotice)
+    || (fileFilter === "files" && fileArtifacts.length === 0)
+    || (fileFilter === "diff" && diffMessages.length === 0 && !runChangesNotice);
 
   const content = (
     <>
@@ -1403,12 +1455,13 @@ export function ConversationWorkspace({
                   </button>
                 )}
               </div>
-              {diffMessages.length === 0 && fileArtifacts.length === 0 ? (
+              {diffMessages.length === 0 && fileArtifacts.length === 0 && !runChangesNotice ? (
                 <div className="workspace-idle-strip">
                   <span role="status">{artifactsStatus}</span>
                 </div>
               ) : (
                 <div className="workspace-list">
+                  {runChangesNotice && renderRunChangesNotice(runChangesNotice)}
                   {diffMessages.slice(0, 1).map(msg => <WorkspaceRunChanges key={`diff:${msg.id}`} connection={connection} message={msg}/>)}
                   {fileArtifacts.length > 0 && (
                     <div className="workspace-file-grid">
@@ -1488,16 +1541,17 @@ export function ConversationWorkspace({
               </button>
             </div>
 
-            {artifactsCount === 0 ? (
+            {showFilesEmpty ? (
               <div className="workspace-empty">
                 <EmptyStateArt kind="files" />
                 <p role="status">{artifactsStatus}</p>
               </div>
             ) : (
               <div className="workspace-list">
-                {fileFilter !== "files" && diffMessages.length > 0 && (
+                {fileFilter !== "files" && (runChangesNotice || diffMessages.length > 0) && (
                   <>
                     <div className="workspace-group-label">{t("代码改动")}</div>
+                    {runChangesNotice && renderRunChangesNotice(runChangesNotice)}
                     {diffMessages.map(msg => <WorkspaceRunChanges key={`diff:${msg.id}`} connection={connection} message={msg}/>)}
                   </>
                 )}
