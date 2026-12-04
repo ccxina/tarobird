@@ -212,3 +212,47 @@ test("a committed import is finished only from an export main verifies", async (
   expect(await f.json(path.join(f.profile, "tarobot-desktop-profile-v1.json"))).toBeNull();
   expect(await f.exports()).toEqual([committed]);
 });
+
+for (const edited of [false, true]) {
+  test(`a preference quota failure opens imported data and ${edited ? "preserves a newer value" : "restores a missing value"} on launch`, async ({ page }) => {
+    const f = await lab(page, "preference-quota");
+    f.native.crashOnComplete = false;
+    await page.addInitScript(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === "tarocub-appearance" && sessionStorage.getItem("preference-quota") === "on") {
+          throw new DOMException("fixture quota", "QuotaExceededError");
+        }
+        return setItem.call(this, key, value);
+      };
+    });
+    await page.evaluate(() => sessionStorage.setItem("preference-quota", "on"));
+    await f.restart();
+    await expect(page.locator("#opened")).toHaveText("OPEN", { timeout: 6000 });
+    await expect(page.locator(".desktop-migration-notice")).toBeVisible();
+    const first = await page.evaluate(() => (window as any).migrationTest.readBack());
+    expect(first.drafts).toEqual(["已提交的草稿"]);
+    expect(first.pendingLocal).not.toBeNull();
+    expect(first.appearance).toBeNull();
+    expect(await f.json(path.join(f.profile, "tarobot-desktop-profile-v1.json"))).toMatchObject({ mode: "imported", exportId: first.importedExportId });
+    expect(await f.json(path.join(f.state, "desktop-migration", "receipts", `${first.importedExportId}.json`))).toMatchObject({ exportId: first.importedExportId });
+
+    await f.restart();
+    await expect(page.locator("#opened")).toHaveText("OPEN");
+    await expect(page.locator(".desktop-migration-notice")).toBeVisible();
+    expect((await page.evaluate(() => (window as any).migrationTest.readBack())).pendingLocal).toEqual(first.pendingLocal);
+
+    // Local edits after startup have priority over the saved migration value.
+    await page.evaluate(edited => {
+      sessionStorage.removeItem("preference-quota");
+      if (edited) localStorage.setItem("tarocub-appearance", '{"theme":"light"}');
+    }, edited);
+    await f.restart();
+    await expect(page.locator("#opened")).toHaveText("OPEN");
+    await expect(page.locator(".desktop-migration-notice")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).migrationTest.readBack())).toEqual({
+      importedExportId: first.importedExportId, pendingLocal: null, drafts: first.drafts, appearance: edited ? '{"theme":"light"}' : '{"theme":"dark"}',
+    });
+    expect(await f.exports()).toEqual([first.importedExportId]);
+  });
+}

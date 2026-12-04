@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { invoke, isElectron } from "./desktop-bridge.js";
-import { importDesktopData, indexedDbImportTarget } from "./desktop-migration-import.js";
+import { applyMigrationLocalStorage, importDesktopData, indexedDbImportTarget } from "./desktop-migration-import.js";
 import type { MigrationManifest } from "./desktop-migration-format.js";
 import { BrandMark } from "./BrandScenes.js";
 import { t, useLocale } from "./i18n.js";
@@ -9,6 +9,7 @@ import "./desktop-migration.css";
 
 type Inspection = { state: "fresh" | "profile" | "ready" | "committed" | "transition_required" | "invalid"; mode?: string; exportId?: string; manifest?: MigrationManifest; replacesExportId?: string; replacesExportIds?: string[]; sourceChanged?: boolean };
 let legacyNoticeExportId: string | undefined;
+let preferencesPending = false;
 const sizeErrors = new Set(['migration_too_large', 'migration_blob_too_large', 'migration_value_too_large', 'migration_too_many_skipped', 'migration_too_many_blobs']);
 async function readBytes(exportId: string, kind: "part" | "blob", identifier: number | string): Promise<Uint8Array> {
   let offset = 0;
@@ -32,11 +33,10 @@ async function electronStartup(): Promise<void> {
   let status = await invoke<Inspection>("desktop_migration_inspect", committed.importedExportId ? { committedExportId: committed.importedExportId } : {});
   if (status.state === "committed") {
     if (status.manifest?.exportId !== committed.importedExportId) throw new Error("migration_state_invalid");
-    if (committed.pendingLocalStorage) {
-      try { await target.setLocalStorage(committed.pendingLocalStorage); await target.finishLocalStorage(); }
-      catch { throw new Error("migration_local_storage_failed"); }
-    }
+    const preferences = committed.pendingLocalStorage ? await applyMigrationLocalStorage(target, committed.pendingLocalStorage) : "saved";
+    if (preferences === "failed") throw new Error("migration_local_storage_failed");
     await invoke("desktop_migration_complete", { exportId: committed.importedExportId });
+    preferencesPending = preferences === "quota";
     legacyNoticeExportId = status.sourceChanged ? committed.importedExportId : undefined;
     return;
   }
@@ -45,8 +45,11 @@ async function electronStartup(): Promise<void> {
   if (status.state === "profile") {
     const current = await target.state();
     if (status.mode === "imported" && current.importedExportId !== status.exportId) throw new Error("migration_profile_data_missing");
-    if (current.pendingLocalStorage) { await target.setLocalStorage(current.pendingLocalStorage); await target.finishLocalStorage(); }
+    // An established profile may already have preferences set by the new App.
+    const preferences = current.pendingLocalStorage ? await applyMigrationLocalStorage(target, current.pendingLocalStorage, { preserveExisting: true }) : "saved";
+    if (preferences === "failed") throw new Error("migration_local_storage_failed");
     await invoke("desktop_migration_complete", { ...(status.exportId ? { exportId: status.exportId } : {}) });
+    preferencesPending = preferences === "quota";
     legacyNoticeExportId = status.sourceChanged ? status.exportId : undefined;
     return;
   }
@@ -57,8 +60,9 @@ async function electronStartup(): Promise<void> {
       blob: sha => readBytes(manifest.exportId, "blob", sha),
     }, target);
     if (result.state === "target_not_empty") throw new Error("migration_target_not_empty");
-    if (result.localStorage !== "saved") throw new Error("migration_local_storage_failed");
+    if (result.localStorage === "failed") throw new Error("migration_local_storage_failed");
     await invoke("desktop_migration_complete", { exportId: manifest.exportId });
+    preferencesPending = result.localStorage === "quota";
     return;
   }
   if (status.state !== "fresh") throw new Error("migration_state_invalid");
@@ -88,17 +92,24 @@ export function DesktopMigrationGate({ children }: { children: ReactNode }) {
   const [state, setState] = useState<"checking" | "open" | "exported" | "failed">(() => isElectron() || isTauri() ? "checking" : "open");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState<string>();
+  const [preferencesNotice, setPreferencesNotice] = useState(false);
   const run = () => {
     setState("checking");
     const work = startup ??= checkStartup();
-    void work.then(value => { setState(value); setNotice(legacyNoticeExportId); }, reason => { if (startup === work) startup = undefined; setError(reason instanceof Error ? reason.message : "migration_failed"); setState("failed"); });
+    void work.then(value => { setState(value); setNotice(legacyNoticeExportId); setPreferencesNotice(preferencesPending); }, reason => { if (startup === work) startup = undefined; setError(reason instanceof Error ? reason.message : "migration_failed"); setState("failed"); });
   };
   useEffect(() => { if (isElectron() || isTauri()) run(); }, []);
-  if (state === "open") return <>{children}{notice && <aside role="status" className="desktop-migration-notice">
-    <span>{t("旧版另有数据变更。当前继续使用新版数据，两份记录均已保留，未自动合并。")}</span>
+  if (state === "open") return <>{children}{(notice || preferencesNotice) && <aside role="status" className="desktop-migration-notice">
+    <div>
+      {notice && <div>{t("旧版另有数据变更。当前继续使用新版数据，两份记录均已保留，未自动合并。")}</div>}
+      {preferencesNotice && <div>{t("旧版偏好暂时无法全部写入。会话可用，剩余偏好会在下次启动时尝试恢复。")}</div>}
+    </div>
     <button type="button" onClick={() => {
-      setNotice(undefined); legacyNoticeExportId = undefined;
-      void invoke("desktop_migration_complete", { exportId: notice, acknowledgeSourceChange: true }).catch(() => {});
+      setPreferencesNotice(false); preferencesPending = false;
+      if (notice) {
+        setNotice(undefined); legacyNoticeExportId = undefined;
+        void invoke("desktop_migration_complete", { exportId: notice, acknowledgeSourceChange: true }).catch(() => {});
+      }
     }}>{t("知道了")}</button>
   </aside>}</>;
   return <div className="loading-screen desktop-migration-gate"><BrandMark/>
