@@ -27,3 +27,17 @@
     scroll-margin-top: 2em;
   }
 }
+
+.conversation-creation .topic-session-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-block: 0 12px;
+}
+.topic-session-options label { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; }
+
+.conversation-creation .topic-retry-abandon { margin-block: 12px 0; }
+.topic-retry-abandon .creation-help { flex-basis: 100%; margin: 0; }
+@media (max-width: 760px) {
+  .topic-retry-abandon.quick-actions button { min-height: 44px; }
+}

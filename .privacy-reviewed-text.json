@@ -2007,7 +2007,7 @@
     },
     {
       "path": "tests/hub-server.test.ts",
-      "sha256": "777abac016a091653926514c17e9070fbcd94c5aabe9227311332a812191546c",
+      "sha256": "48f25b78b4f06b6ab209088bd02cc84a261b0bd2861cd07389fe398003cb5f91",
       "reviewer": "codex",
       "note": "Reviewed synthetic test identities, addresses and negative-case data; no owner deployment or contact information.",
       "findings": [

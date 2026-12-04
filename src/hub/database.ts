@@ -237,6 +237,19 @@ export class HubDatabase {
         // 26: native history operations keep durable admission fences that old Hosts must not ignore.
         // 27: designated group reply mode and cross-host per-session group tables.
         // 28: cross-host Superagent dispatch writes per-node settings and remote attempt fields into strict JSON columns, plus durable remote stop intents.
+        // Existing databases did not record when a Bot rejoined through
+        // ordinary group settings. Start its room context at upgrade, keeping
+        // revoked direct sessions and their history separate.
+        if (!await result.get("SELECT 1 FROM meta WHERE key='group_room_rejoin_floors_v1'")) {
+          await result.exec(`INSERT OR IGNORE INTO meta(key,value)
+            SELECT 'group-room-joined:'||c.id||':'||cm.member_id,
+              CAST(COALESCE((SELECT MAX(seq) FROM events WHERE conversation_id=c.id),0) AS TEXT)
+            FROM conversation_members cm JOIN conversations c ON c.id=cm.conversation_id
+            WHERE cm.member_type='bot' AND c.type='group' AND EXISTS (
+              SELECT 1 FROM group_former_sessions f WHERE f.group_id=COALESCE(c.parent_id,c.id)
+                AND f.member_key='local:'||cm.member_id);
+            INSERT INTO meta VALUES('group_room_rejoin_floors_v1','1')`);
+        }
         await result.run("INSERT OR REPLACE INTO meta VALUES('schema_version','28')");
       });
       return result;
@@ -342,6 +355,9 @@ CREATE TABLE IF NOT EXISTS group_remote_questions (
   answer_message_id TEXT
 );
 CREATE INDEX IF NOT EXISTS group_remote_questions_group ON group_remote_questions(group_id, created_at);
+CREATE TABLE IF NOT EXISTS group_room_posts (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS group_remote_questions_room ON group_remote_questions(group_id, conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS group_remote_questions_answer ON group_remote_questions(conversation_id, answer_message_id) WHERE answer_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS group_remote_questions_source ON group_remote_questions(conversation_id, source_message_id, member_key);
 CREATE INDEX IF NOT EXISTS group_remote_questions_sending ON group_remote_questions(created_at) WHERE status='sending' AND answer_message_id IS NULL;
 CREATE TABLE IF NOT EXISTS group_mail_inbox (
@@ -364,6 +380,10 @@ CREATE TABLE IF NOT EXISTS group_mail_inbox (
   reply_next_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS group_mail_inbox_delivered ON group_mail_inbox(delivered_message_id);
+CREATE TABLE IF NOT EXISTS group_project_inbox (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  local_task_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS group_mail_nonces (
   source_public_key TEXT NOT NULL,
   nonce TEXT NOT NULL,
@@ -371,6 +391,69 @@ CREATE TABLE IF NOT EXISTS group_mail_nonces (
   PRIMARY KEY (source_public_key, nonce)
 );
 CREATE INDEX IF NOT EXISTS group_mail_nonces_expiry ON group_mail_nonces(expires_at);
+-- Inline @Name hand-offs between room members (hub/group-handoffs.ts). One
+-- row per woken turn; the turn marker makes a replayed settlement wake no one.
+CREATE TABLE IF NOT EXISTS group_handoffs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('asked','question','answer','told')),
+  group_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  root_message_id TEXT NOT NULL,
+  source_input_id TEXT NOT NULL,
+  from_key TEXT NOT NULL,
+  from_name TEXT NOT NULL,
+  to_key TEXT NOT NULL,
+  to_name TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  line_message_id TEXT NOT NULL UNIQUE,
+  question_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('queued','admitted','answered','progress','failed','stopped','recorded')),
+  progress_text TEXT,
+  created_at INTEGER NOT NULL,
+  admitted_at INTEGER,
+  settled_at INTEGER,
+  UNIQUE(source_input_id, from_key, to_key, kind)
+);
+CREATE INDEX IF NOT EXISTS group_handoffs_root ON group_handoffs(root_message_id, from_key, to_key);
+CREATE INDEX IF NOT EXISTS group_handoffs_room ON group_handoffs(conversation_id, created_at);
+-- Explicit assignments and their work/review rounds. Old inline hand-offs
+-- have no task row and retain their original room session and return policy.
+CREATE TABLE IF NOT EXISTS group_project_tasks (
+  id TEXT PRIMARY KEY,
+  input_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  requester_key TEXT NOT NULL,
+  worker_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  UNIQUE(input_id,requester_key,request_id)
+);
+CREATE TABLE IF NOT EXISTS group_project_task_steps (
+  handoff_id TEXT PRIMARY KEY REFERENCES group_handoffs(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES group_project_tasks(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL CHECK(stage IN ('work','review','revision'))
+);
+CREATE INDEX IF NOT EXISTS group_project_steps_task ON group_project_task_steps(task_id);
+CREATE TABLE IF NOT EXISTS group_handoff_turns (
+  input_message_id TEXT NOT NULL,
+  speaker_key TEXT NOT NULL,
+  targets_json TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (input_message_id, speaker_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS group_handoff_pending (
+  input_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  speaker_key TEXT NOT NULL,
+  UNIQUE(input_id,speaker_key)
+);
+CREATE TRIGGER IF NOT EXISTS group_handoff_settled AFTER INSERT ON group_handoff_turns
+BEGIN DELETE FROM group_handoff_pending WHERE input_id=NEW.input_message_id AND speaker_key=NEW.speaker_key; END;
+CREATE TABLE IF NOT EXISTS group_handoff_stops (
+  conversation_id TEXT NOT NULL,
+  member_key TEXT NOT NULL,
+  through_at INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, member_key)
+) WITHOUT ROWID;
 `;
 
 const SCHEMA = `
@@ -505,6 +588,7 @@ CREATE INDEX IF NOT EXISTS attachments_conversation ON attachments(conversation_
 -- engine availability learned from worker failures and hidden engine workers.
 CREATE TABLE IF NOT EXISTS dispatcher_settings (bot_id TEXT PRIMARY KEY REFERENCES bots(id), settings_json TEXT NOT NULL, revision TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS dispatch_tickets (id TEXT PRIMARY KEY, dispatcher_bot_id TEXT NOT NULL REFERENCES bots(id), conversation_id TEXT NOT NULL REFERENCES conversations(id), request_id TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, attempts_json TEXT NOT NULL DEFAULT '[]', result TEXT, note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(dispatcher_bot_id,request_id));
+CREATE INDEX IF NOT EXISTS dispatch_tickets_room ON dispatch_tickets(conversation_id,status,updated_at);
 CREATE INDEX IF NOT EXISTS dispatch_tickets_status ON dispatch_tickets(dispatcher_bot_id,status);
 CREATE INDEX IF NOT EXISTS dispatch_tickets_sweep ON dispatch_tickets(status,id);
 -- Additive list visibility only; retained tickets keep execution history and request deduplication.

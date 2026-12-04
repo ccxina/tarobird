@@ -441,7 +441,7 @@ async function runAcceptedCoreMessage(
   if (input.channel.shouldDeferNewInput?.() && !isStopCommand(commandText)) {
     throw new ReceiptDeferredError();
   }
-  await recordKnownCoreChat(input.stateDir, normalized);
+  if (!normalized.groupTask) await recordKnownCoreChat(input.stateDir, normalized);
   await appendCoreTimelineEvent(input.stateDir, normalized, {
     type: "input.received",
     outcome: "accepted",
@@ -501,9 +501,10 @@ async function runAcceptedCoreMessage(
       });
       return true;
     }
+    const taskStopped = input.channel.stopGroupTaskTurns?.(normalized.chatId) ?? false;
     const stopped = await stopCoreConversation(input.runtime, normalized.conversationKey, input.stateDir, input.bridge, messageLocale);
     const { active, droppedBurst } = stopped;
-    const stopText = renderCoreConversationStop(stopped, messageLocale);
+    const stopText = renderCoreConversationStop(stopped, messageLocale, taskStopped);
     if (stopText) {
       await input.channel.send(normalized.chatId, { text: stopText }, {
         replyTo: normalized.messageId,
@@ -512,7 +513,7 @@ async function runAcceptedCoreMessage(
     }
     await appendCoreTimelineEvent(input.stateDir, normalized, {
       type: "command.handled",
-      outcome: active || droppedBurst || stopped.backgroundStopped ? "success" : "noop",
+      outcome: active || droppedBurst || stopped.backgroundStopped || taskStopped ? "success" : "noop",
       detail: "/stop",
       ...(droppedBurst ? { metadata: { cancelledPendingBurst: droppedBurst.members.length } } : {}),
     });
@@ -1746,6 +1747,13 @@ async function runNormalizedCoreMessage(
   },
   normalized: CoreNormalizedBridgeMessage,
 ): Promise<boolean> {
+  const taskController = normalized.groupTask?.controller;
+  const cancelBeforeRun = () => {
+    if (!taskController?.signal.aborted) return false;
+    input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
+    return true;
+  };
+  if (cancelBeforeRun()) return true;
   await appendCoreTimelineEvent(input.stateDir, normalized, {
     type: "turn.started",
     metadata: {
@@ -1836,6 +1844,7 @@ async function runNormalizedCoreMessage(
   if (input.channel.shouldDeferNewInput?.()) {
     await deferCoreQueuedTurn(input, normalized);
   }
+  if (cancelBeforeRun()) return true;
   const commandText = extractCoreMessageBody(normalized.text);
 
   // Claim the conversation's activeRuns slot — or, when a live /goal pursuit
@@ -1855,7 +1864,7 @@ async function runNormalizedCoreMessage(
   let workflowOutcome: "not_started" | "failed" | "delivered" = "not_started";
   const activateRun = (): AbortController => {
     if (!abortController) {
-      abortController = new AbortController();
+      abortController = taskController ?? new AbortController();
       activeRun = {
         abortController,
         startedAt: Date.now(),

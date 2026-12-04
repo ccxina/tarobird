@@ -129,6 +129,7 @@ describe("group discussions through the real Hub and Gateways", () => {
         expect(turn.text).toContain('Please answer me individually');
         expect(turn.text).not.toContain('REFERENCE MATERIAL');
         expect(turn.turnInstructions).toContain('Answer the user independently');
+        expect(turn.turnInstructions).not.toContain('Writing @Name');
         expect(turn.turnInstructions).not.toContain('group_stance');
       }
       release(); await until(async () => channels.every(channel => !channel.isBusy()));

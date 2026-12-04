@@ -4,6 +4,12 @@ import { channelProfile } from "./channel-profile.js";
 export type CoreBridgeChatType = "private" | "group";
 export type CoreChatMode = "p2p" | "group" | "topic";
 
+export interface CoreGroupTaskTurn {
+  id: string;
+  memberConversationId: string;
+  controller: AbortController;
+}
+
 export interface CoreResourceDescriptor {
   type: string;
   fileKey?: string;
@@ -23,6 +29,7 @@ export interface CoreIncomingMessage {
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
+  groupTask?: CoreGroupTaskTurn;
   engineOverride?: import("../state/instance-config.js").EngineOverride;
   /** Hub-owned dispatcher ticket directory for this conversation's turns. */
   workspaceOverride?: string;
@@ -75,6 +82,7 @@ export interface CoreNormalizedBridgeMessage {
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
+  groupTask?: CoreGroupTaskTurn;
   engineOverride?: import("../state/instance-config.js").EngineOverride;
   /** Hub-owned dispatcher ticket directory for this conversation's turns. */
   workspaceOverride?: string;
@@ -131,7 +139,8 @@ export function normalizeCoreMessage(
     return null;
   }
 
-  const conversationKey = buildCoreConversationKey(
+  const groupTask = channelProfile() === "gateway" && message.botSource ? message.groupTask : undefined;
+  const conversationKey = groupTask ? buildCoreGroupTaskKey(message.chatId, groupTask.memberConversationId, groupTask.id) : buildCoreConversationKey(
     message.chatId,
     coreSessionThreadIdForMessage(message.chatType, message.threadId, message.chatMode),
   );
@@ -143,6 +152,7 @@ export function normalizeCoreMessage(
     ...(message.teamworkTurn ? { teamworkTurn: message.teamworkTurn } : {}), ...(message.botSource ? { botSource: message.botSource } : {}),
     ...(message.agentBus ? { agentBus: message.agentBus } : {}),
     ...(message.groupDiscussion ? { groupDiscussion: message.groupDiscussion } : {}),
+    ...(groupTask ? { groupTask } : {}),
     ...(message.engineOverride ? { engineOverride: message.engineOverride } : {}),
     ...(message.workspaceOverride ? { workspaceOverride: message.workspaceOverride } : {}),
     ...(message.reviewAdmission === "native" && !message.botSource && !message.agentBus && !message.groupDiscussion && message.chatType === "p2p" ? { reviewAdmission: message.reviewAdmission, nativeInput: message.nativeInput } : {}),
@@ -169,6 +179,10 @@ export function normalizeCoreMessage(
 
 export function buildCoreConversationKey(chatId: string, threadId?: string): string {
   return threadId ? `lark:${chatId}:${threadId}` : `lark:${chatId}`;
+}
+
+export function buildCoreGroupTaskKey(conversationId: string, memberConversationId: string, taskId: string): string {
+  return buildCoreConversationKey(conversationId, `group-task:${memberConversationId}:${taskId}`);
 }
 
 export function coreSessionThreadIdForMessage(

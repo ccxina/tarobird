@@ -1,15 +1,8 @@
 import { blocksText, type Block, type Message } from "./index.js";
-import { anyRun, isRunActive, nativeRun, RUN_FINAL_ANSWER_ELEMENT } from "./run.js";
+import { anyRun, isRunActive, nativeRun, runFinalAnswer } from "./run.js";
 import { isTeamworkAuditText } from "./teamwork-question.js";
 
 type Reply = { status: string; blocks: Message["blocks"] };
-
-function runFinalAnswer(block: Extract<Block, { type: "card" }>): string | undefined {
-  const run = anyRun(block);
-  if (run && nativeRun(block)?.phase !== "done") return;
-  return block.elements.find(element => element.type === "markdown" &&
-    element.name === RUN_FINAL_ANSWER_ELEMENT)?.text?.trim();
-}
 
 export function teamworkReplyText(reply: Reply): string {
   if (reply.status !== "complete") return "";

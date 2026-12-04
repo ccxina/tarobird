@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Block } from "./index.js";
 
 // Details are a bounded, separately fetched journal, never a repeated message payload.
 export const RUN_CAPABILITY = "runs.v1";
@@ -95,4 +96,11 @@ export type ScopedJournal = z.infer<typeof scopedJournalSchema>;
 export function scopedJournal(block: { extra?: Record<string, unknown> }, run: RunSummary): ScopedJournal | undefined {
   const parsed = scopedJournalSchema.safeParse(block.extra?.scopedJournal);
   return parsed.success && parsed.data.runId === run.id && parsed.data.revision === run.revision ? parsed.data : undefined;
+}
+
+export function runFinalAnswer(block: Extract<Block, { type: "card" }>): string | undefined {
+  const run = anyRun(block);
+  if (run && nativeRun(block)?.phase !== "done") return;
+  return block.elements.find(element => element.type === "markdown" &&
+    element.name === RUN_FINAL_ANSWER_ELEMENT)?.text?.trim();
 }

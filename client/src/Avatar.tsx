@@ -133,7 +133,7 @@ function GroupPortrait({ locals, remotes, size }: { locals: { id: string; name: 
     </RoleStarSuppressed.Provider></AgentAvatarContext.Provider>
   </span>;
 }
-function RemoteGroupPortrait({ member, size }: { member: RemoteGroupAvatarMember; size: number }) {
+export function RemoteGroupPortrait({ member, size }: { member: RemoteGroupAvatarMember; size: number }) {
   const profiles = useContext(Profiles);
   const hosts = useContext(BotMessageHostsContext);
   const profile = member.profile;

@@ -1,0 +1,99 @@
+.group-activity-trigger {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: max(11px, calc(var(--font-size) - 3px));
+  white-space: nowrap;
+}
+.group-activity-trigger:hover { background: var(--hover); color: var(--text); }
+.group-activity-dialog.new-chat-panel { width: min(440px, calc(100vw - 28px)); }
+.group-activity-content { min-width: 0; }
+.group-activity-summary { display: grid; gap: 3px; margin-bottom: 14px; }
+.group-activity-summary strong { overflow-wrap: anywhere; }
+.group-activity-summary span, .group-activity-empty { color: var(--muted); font-size: .9em; }
+.group-activity-filters { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.group-activity-filters svg { flex: none; color: var(--muted); }
+.group-activity-filters select { min-width: 0; flex: 1 1 50%; }
+.group-activity-list { list-style: none; padding: 0; margin: 0; }
+.group-activity-list li + li { border-top: 1px solid var(--border); }
+.group-activity-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  width: 100%;
+  padding: 7px 5px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: start;
+  color: inherit;
+}
+button.group-activity-row:hover { background: var(--hover); }
+.group-activity-row > svg { flex: none; color: var(--muted); }
+.group-activity-member { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; min-width: 0; }
+.group-activity-member strong, .group-activity-member small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-activity-member strong { max-width: 100%; }
+.group-activity-member small { color: var(--muted); }
+.group-activity-state { flex-basis: 100%; font-size: .85em; color: var(--muted); }
+.group-activity-state[data-state="working"] { color: var(--accent); }
+.group-activity-state[data-state="failed"] { color: var(--red); }
+.group-activity-preview { flex-basis: 100%; }
+
+/* Keep the shared reply announcements while the group button owns the visual summary. */
+.group-activity-trigger ~ .header-activity,
+.group-activity-link-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (max-width: 760px) {
+  .group-activity-trigger { min-height: 44px; gap: 4px; padding-inline: 4px; }
+}
+.group-activity-list li { display: flex; align-items: center; min-width: 0; }
+.group-activity-list .group-activity-row { flex: 1; min-width: 0; }
+.group-activity-session { flex: none; }
+@media (max-width: 760px) {
+  .group-activity-session { min-width: 44px; min-height: 44px; }
+}
+.group-activity-views { display: flex; gap: 5px; margin-bottom: 12px; }
+.group-activity-views button { flex: 1; min-height: 35px; border: 0; border-radius: 7px; background: var(--surface); color: var(--muted); }
+.group-activity-views button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); font-weight: 650; }
+.group-work-items-filter { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.group-work-items-filter select { flex: 1; min-width: 0; }
+.group-work-section { padding-block: 9px; border-top: 1px solid var(--border); }
+.group-work-section h3, .group-work-section ul { margin: 0; padding: 0; }
+.group-work-section ul { list-style: none; }
+.group-work-section h3 button, .group-work-row {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  width: 100%;
+  padding: 6px 3px;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+}
+.group-work-section h3 button:hover, .group-work-row:hover { background: var(--hover); border-radius: 7px; }
+.group-work-section h3 button small { color: var(--muted); }
+.group-work-row { min-height: 45px; }
+.group-work-row > span { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.group-work-row strong { overflow-wrap: anywhere; }
+.group-work-row > svg, .group-work-row small { color: var(--muted); }
+.group-work-row > svg, .group-work-row > small { flex: none; }
+.group-work-detail { padding: 2px 8px 9px 26px; }
+.group-work-detail p { font-size: .9em; white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.group-work-detail p.group-work-result { color: var(--muted); }
+.group-work-actions, .group-work-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.group-work-actions button, .group-work-pagination button { padding: 5px 8px; font-size: .86em; }

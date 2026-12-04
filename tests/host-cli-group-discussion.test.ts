@@ -68,6 +68,23 @@ describe("groups CLI against the real Hub API", () => {
     await hub.close(); hub = await HubServer.start({ stateDir: root });
     expect((await hub.store.groupSettings('owner', chat.id)).policy.mode).toBe('parallel');
   });
+  it("lists a room's @ hand-offs read-only and gates older hosts", async () => {
+    hub = await HubServer.start({ stateDir: root });
+    for (const [id, name] of [["alpha", "Alpha"], ["beta", "Beta"]]) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [id, name, "fixture"]);
+    const chat = await hub.store.createConversation("owner", ["alpha", "beta"], "Panel", "handoff-panel", { type: "group" });
+    const request = (await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "handoff-post", text: "@Alpha draft it", attachments: [], mentions: ["alpha"] })).message;
+    await hub.store.publishBotMessage("alpha", { conversationId: chat.id, replyTo: request.id, blocks: [{ type: "text", text: "Draft ready. @Beta review it" }], status: "complete" });
+    await hub.store.acknowledgeDelivery("alpha", request.id);
+    await hub.groupHandoffs.localTurnSettled("alpha", request.id, { outcome: "completed" });
+    const { token, capabilities } = await session(), cli = client(token, capabilities);
+    expect(capabilities).toContain("groups.handoffs.v1");
+    await expect(runGroupsCommand(client(token, capabilities.filter(cap => cap !== "groups.handoffs.v1")), "handoffs", chat.id, {})).rejects.toThrow("主机尚不支持群内 Bot 交接记录");
+    const listed = await runGroupsCommand(cli, "handoffs", chat.id, {}) as { handoffs: Array<Record<string, unknown>> };
+    expect(listed.handoffs).toEqual([expect.objectContaining({ kind: "asked", from_key: "local:alpha", to_key: "local:beta", status: "queued", root_message_id: request.id })]);
+    expect(listed.handoffs[0]).not.toHaveProperty("excerpt");
+    await expect(runGroupsCommand(cli, "handoffs", chat.id, { member: "local:beta" })).rejects.toThrow("groups handoffs 不支持 --member");
+    expect(HOST_CLI_HELP).toContain("groups handoffs CONVERSATION");
+  });
   it("shows/updates settings and starts, controls and reads a discussion with the App's rules", async () => {
     hub = await HubServer.start({ stateDir: root });
     for (const id of ["alpha", "beta"]) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [id, id, "fixture"]);

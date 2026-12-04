@@ -6,6 +6,7 @@ import { z } from "zod";
 import { CHUNK_BYTES, conversationSchema, idSchema } from "../client-protocol/index.js";
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
 import { groupSettingsSchema } from "../client-protocol/groups.js";
+import { GROUP_HANDOFFS_CAPABILITY } from "../client-protocol/group-handoff.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility } from "../client-protocol/group-members.js";
 import {
   GROUP_DISCUSSION_CAPABILITY, GROUP_DISCUSSION_COMPOSER_CAPABILITY, GROUP_DISCUSSION_RECOVERY_CAPABILITY, GROUP_PARALLEL_CAPABILITY, GROUP_DISCUSSION_TEXT_LIMIT, groupDiscussionActionSchema, groupDiscussionControlSchema, groupDiscussionStartSchema, groupDiscussionNoteSchema,
@@ -43,12 +44,14 @@ export async function runGroupsCommand(client: Client, command: string | undefin
   const allowed: Record<string, string[]> = {
     show: [], update: ["from"], status: [], start: ["text-file", "file", "revision", "request-id", "reply-to", "participants", "supersedes"], note: ["run", "text-file", "file", "request-id", "reply-to", "then", "revision", "if-running"],
     pause: ["run", "revision", "request-id"], resume: ["run", "revision", "request-id"], end: ["run", "revision", "request-id"], retry: ["run", "revision", "request-id"],
-    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title", "request-id"], stop: [],
+    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title", "request-id"], stop: [], handoffs: [],
   };
-  if (!command || !Object.hasOwn(allowed, command)) throw new Error("用法：tarobot groups show|update|members|add-member|remove-member|switch-session|room|stop|status|start|note|pause|resume|end|retry；请执行 tarobot --help。");
+  if (!command || !Object.hasOwn(allowed, command)) throw new Error("用法：tarobot groups show|update|members|add-member|remove-member|switch-session|room|stop|handoffs|status|start|note|pause|resume|end|retry；请执行 tarobot --help。");
   for (const [key, value] of Object.entries(options)) if (value !== undefined && !allowed[command]!.includes(key)) throw new Error(`groups ${command} 不支持 --${key}。`);
   const crossHostCommands = ["members", "add-member", "remove-member", "switch-session", "room", "stop"];
-  if (crossHostCommands.includes(command)) {
+  if (command === "handoffs") {
+    if (!client.ready.serverCapabilities.includes(GROUP_HANDOFFS_CAPABILITY)) throw new Error("主机尚不支持群内 Bot 交接记录，请先更新主机。");
+  } else if (crossHostCommands.includes(command)) {
     if (!client.ready.serverCapabilities.includes(CROSS_HOST_GROUPS_CAPABILITY)) throw new Error("主机尚不支持跨主机与按会话群成员管理，请先更新主机。");
   } else if (!client.ready.serverCapabilities.includes(GROUP_DISCUSSION_CAPABILITY)) {
     throw new Error("主机尚不支持群讨论模式，请先更新主机。");
@@ -95,6 +98,7 @@ export async function runGroupsCommand(client: Client, command: string | undefin
     const conversations = z.array(conversationSchema).parse(await client.request(`/api/groups/${target}/settings`, "PUT", input));
     return { conversations, settings: groupSettingsSnapshotSchema.parse(await client.request(`/api/groups/${target}/settings`)) };
   }
+  if (command === "handoffs") return client.request(`/api/conversations/${target}/handoffs`);
   if (command === "status") return groupDiscussionViewSchema.parse(await client.request(`/api/conversations/${target}/discussion`));
   const requestId = idSchema.parse(options["request-id"] ?? randomUUID());
   const replyTo = options["reply-to"] ? idSchema.parse(options["reply-to"]) : undefined;

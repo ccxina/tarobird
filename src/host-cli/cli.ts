@@ -42,6 +42,7 @@ import { runChangesCommand } from "./changes.js";
 import { runAgentBusCommand } from "./agent-bus.js";
 import { runTeamworkCommand } from "./teamwork.js";
 import { runGroupsCommand } from "./groups.js";
+import { runGroupAssignCommand } from "./group-assign.js";
 import { executeNetworkTransfer, exportNetworkTransfer } from "./network-transfer.js";
 import { HostNetwork, verifyCliNetworkMembership, verifyCliNetworkProposal } from "./network-cli.js";
 import { formatLocalRoutes } from "./network-local.js";
@@ -245,6 +246,11 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   groups room GROUP [--title TITLE] [--request-id ID]
                                          新建讨论房间。重试同一次创建时沿用请求编号
   groups stop GROUP                       停止整群进行中的任务与讨论，并标记未回复跨主机提问
+  groups handoffs CONVERSATION            查看群或话题里 Bot 用 @ 交接与结果回传的记录（只读，最近 50 条）
+  groups assign [CONVERSATION] --to MEMBER (--text T | --text-file F) [--context-message ID] [--request-id ID]
+    仅限 Bot 在群/话题的当前回合内执行：立即把一项被追踪的任务派给成员（成员键、Bot ID 或显示名），
+    不用等本轮结束；可在同一回合先后派给不同成员。--context-message 用本轮指引给出的消息 ID；
+    同一 --request-id 重试不会重复派活。跨主机成员在自己的主机上同样可用，由群所在主机核对后派出。
   groups status CONVERSATION              查看群或话题当前/最近一次讨论（只读）
   groups start CONVERSATION --text-file FILE --revision REV [--file FILE]... [--request-id ID]
     [--participants BOT,BOT] [--supersedes RUN_ID]
@@ -414,7 +420,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     side: ["bot", "text", "text-file", "file", "timeout", "request-id"],
     changes: ["bot", "path", "preview", "message", "operation"],
     bus: ["from", "revision", "text-file", "request-id", "run", "yes", "coordinator", "members", "abandon"],
-    groups: ["from", "revision", "text-file", "file", "run", "request-id", "reply-to", "participants", "supersedes", "then", "if-running", "host", "bot", "session", "member", "history", "new-session", "title"],
+    groups: ["from", "revision", "text-file", "file", "run", "request-id", "reply-to", "participants", "supersedes", "then", "if-running", "host", "bot", "session", "member", "history", "new-session", "title", "to", "text", "context-message"],
   };
   for (const key of Object.keys(v)) if (!["state-dir", "json", "help", ...(allowed[command] ?? [])].includes(key)) throw new Error(`此命令不支持 --${key}。请执行 tarobot --help。`);
   let piSessionUpdate: Omit<PiSessionChange, "botId"> | undefined;
@@ -1005,6 +1011,13 @@ export async function runHostCli(argv: string[]): Promise<void> {
     }, id => console.error(`工单操作编号：${id}。结果未确认时保留原参数并用 --request-id ${id} 核对，不会自动重发。`))); return;
   }
   if (command === "workbench") { await output(await runWorkbenchCommand(directory, sub, argument, { from: v.from, requestId: v["request-id"], contextMessageId: v["context-message"], file: v.file })); return; }
+  if (command === "groups" && sub === "assign") {
+    const extra = (["from", "revision", "file", "run", "reply-to", "participants", "supersedes", "then", "if-running", "host", "bot", "session", "member", "history", "new-session", "title"] as const)
+      .find(key => v[key] !== undefined);
+    if (extra) throw new Error(`groups assign 不支持 --${extra}。`);
+    await output(await runGroupAssignCommand(directory, argument, { to: v.to, text: v.text, "text-file": v["text-file"], "request-id": v["request-id"], "context-message": v["context-message"] },
+      id => console.error(`群派活请求编号：${id}。结果未确认时用同一 --request-id 重试，不会重复派活。`))); return;
+  }
   await withHostManagement(directory, async management => {
     if (command === "changes") { await output(await runChangesCommand(management.client, sub, argument, { bot: v.bot, path: v.path, preview: v.preview, message: v.message, operation: v.operation })); return; }
     if (command === "teamwork") {

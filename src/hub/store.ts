@@ -1,3 +1,4 @@
+import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { cleanAntigravityGoalResult, isAntigravityGoalClear } from "./antigravity-goal-result.js";
 import { groupRecipientKeysSchema } from "../client-protocol/group-recipients.js";
 import { hostT } from "../locales/index.js";
@@ -33,6 +34,7 @@ import { MessageActivityIndex, readConversationActivity, type MessageActivity } 
 import { HubAudit } from "./audit.js";
 import { localDesktopControllersInTransaction } from "./local-controller.js";
 import { groupSettingsSchema, type GroupSettingsInput } from "../client-protocol/groups.js";
+import { legacyRoomJoinKey } from "./group-room-context.js";
 import { GROUP_AVATAR_LIMIT, makeGroupMemberKey, type RemoteGroupAvatarMember } from "../client-protocol/group-members.js";
 import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGroupDiscussion, defaultGroupDiscussionPolicy, groupDiscussionPolicySchema, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../client-protocol/group-discussion.js";
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
@@ -799,7 +801,13 @@ export class HubStore {
       await this.db.run("UPDATE conversations SET title=? WHERE id=?", [change.title, id]);
       for (const row of rows) {
         await this.db.run("DELETE FROM conversation_members WHERE conversation_id=? AND member_type='bot' AND member_id NOT IN (SELECT value FROM json_each(?))", [row.id, JSON.stringify(change.botIds)]);
-        for (const bot of change.botIds) await this.db.run("INSERT OR IGNORE INTO conversation_members VALUES(?,'bot',?,0)", [row.id, bot]);
+        for (const bot of change.botIds) {
+          const added = await this.db.run("INSERT OR IGNORE INTO conversation_members VALUES(?,'bot',?,0)", [row.id, bot]);
+          if (added.changes) await this.db.run(
+            "INSERT OR REPLACE INTO meta(key,value) SELECT ?,CAST(COALESCE(MAX(seq),0) AS TEXT) FROM events WHERE conversation_id=?",
+            [legacyRoomJoinKey(row.id, bot), row.id],
+          );
+        }
       }
       const removedBots = current.botIds.filter(bot => !change.botIds.includes(bot));
       if (removedBots.length) {
@@ -867,6 +875,19 @@ export class HubStore {
       status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
     await this.saveMessage(message);
     await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.botId, input.botId]);
+    return { message, event: await this.append(input.conversationId, "message.created", message) };
+  }
+  /** Caller holds db.transaction. A Hub-authored room line ("X asked Y"); it is
+   * the woken member's input, delivered here when that member is local. */
+  async insertGroupHandoffLineInTransaction(input: { conversationId: string; clientMsgId: string; text: string; mentions: string[]; recipientKeys: string[]; deliverTo?: string; roomPost: boolean }): Promise<{ message: Message; event: HubEvent }> {
+    if (await this.db.get("SELECT 1 FROM messages WHERE author_id='system' AND client_msg_id=?", [input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
+    const message: Message = { id: newId("msg"), conversationId: input.conversationId, authorId: "system", authorType: "system", blocks: [{ type: "text", text: input.text }], previewUrl: null,
+      status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(input.mentions.length ? { mentions: input.mentions } : {}),
+      ...(input.recipientKeys.length ? { groupRecipientKeys: input.recipientKeys } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
+    await this.saveMessage(message);
+    // The room context of a woken turn is read like a person's post's.
+    if (input.roomPost) await this.db.run("INSERT OR IGNORE INTO group_room_posts(message_id) VALUES(?)", [message.id]);
+    if (input.deliverTo) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.deliverTo, input.deliverTo]);
     return { message, event: await this.append(input.conversationId, "message.created", message) };
   }
   private async append(conversationId: string, kind: HubEvent["kind"], payload: unknown, notify = true, at = Date.now()): Promise<HubEvent> {
@@ -1095,6 +1116,9 @@ export class HubStore {
     // also makes default @-only workers and explicit retries use the same set.
     const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
     await this.saveMessage(message, input.teamworkTurn);
+    if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
+      await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
+    }
     let workbenchContextOmitted: "history_limit" | undefined;
     if (context) {
       const key = `workbench-context:${message.id}`, value = JSON.stringify(context);
@@ -2045,6 +2069,7 @@ export class HubStore {
         "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
         [encoded, id, botId],
       );
+      await retainGroupSettlement(this.db, id, `local:${botId}`);
       const settled = await this.sealEarlierSegments(delivery.conversation_id, id, botId);
       if (!outcome) return settled;
       // Settle any stale foreground run card whose terminal patch failed so conversation
@@ -2204,6 +2229,7 @@ export class HubStore {
       const message: Message = { id, conversationId: input.conversation_id, authorId: botId, authorType: "bot", replyTo: messageId, version: 1, status: "error", createdAt: await this.nextMessageCreatedAtInTransaction(input.conversation_id), blocks: [{ type: "text", text: recoveryText }] };
       await this.saveMessage(message); events.push(await this.append(message.conversationId, "message.created", message));
       await this.db.run("UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?", [messageId, botId]);
+      await retainGroupSettlement(this.db, messageId, `local:${botId}`);
       await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), botId, "delivery.failed", JSON.stringify({ messageId, reason, settled: events.length - 1 })]);
       return events;
     });

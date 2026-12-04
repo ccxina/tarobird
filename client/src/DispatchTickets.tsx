@@ -57,7 +57,7 @@ function engineNotice(health: EngineHealth, locale: string) {
 /** The dispatcher conversation's ticket list. Polls only while this conversation
  * and the window are visible, and shares each read with the list avatar; worker
  * conversations stay hidden and open from here. */
-export function DispatchTickets({ connection, botId, conversationId, botLabel, conversationTitles, active, online, open }: { connection: HubConnection; botId: string; conversationId: string; botLabel?: string; conversationTitles?: ReadonlyMap<string, string>; active: boolean; online: boolean; open: (conversationId: string) => void }) {
+export function DispatchTickets({ connection, botId, conversationId, botLabel, conversationTitles, active, online, open, openRequest, consumeOpenRequest }: { connection: HubConnection; botId: string; conversationId: string; botLabel?: string; conversationTitles?: ReadonlyMap<string, string>; active: boolean; online: boolean; open: (conversationId: string) => void; openRequest?: number; consumeOpenRequest?: (id: number) => void }) {
   const locale = localeIntlTag(useLocale());
   const ownHostId = (() => {
     const key = connection.identity?.hubPublicKey;
@@ -66,6 +66,12 @@ export function DispatchTickets({ connection, botId, conversationId, botLabel, c
   })();
   const [fetched, setFetched] = useState<{ scope: "conversation" | "all"; conversationId: string; data: TicketOverviewList }>(), [expanded, setExpanded] = useState(false);
   const [scope, setScope] = useState<"conversation" | "all">("conversation");
+  useEffect(() => {
+    if (openRequest === undefined || !active) return;
+    setScope("conversation");
+    setExpanded(true);
+    consumeOpenRequest?.(openRequest);
+  }, [active, openRequest, consumeOpenRequest]);
   const [busy, setBusy] = useState(""), [confirming, setConfirming] = useState<{ id: string; action: "cancel" | "remove" }>(), [confirmBulkCancel, setConfirmBulkCancel] = useState(false), [error, setError] = useState(""), [refresh, setRefresh] = useState(0);
   const [detailId, setDetailId] = useState(""), [details, setDetails] = useState<Record<string, DispatchTicket>>({});
   const [redirectId, setRedirectId] = useState(""), [redirectNodes, setRedirectNodes] = useState<DispatchNodeTarget[]>([]), [loadingNodes, setLoadingNodes] = useState(false);
