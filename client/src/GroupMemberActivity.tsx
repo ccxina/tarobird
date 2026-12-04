@@ -20,7 +20,7 @@ type RoomActivity = z.infer<typeof groupRoomActivitySchema>;
 const NO_BINDINGS: RoomActivity["bindings"] = [];
 const NO_QUESTIONS: GroupMembersState["questions"] = [];
 
-export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue }: {
+export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue, openWorkMessage }: {
   connection: HubConnection;
   group: Conversation;
   conversation: Conversation;
@@ -35,6 +35,7 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
   locate: (conversationId: string, messageId: string) => void;
   localConversations: readonly Conversation[];
   openLocalSession: (conversationId: string) => void;
+  openWorkMessage: (conversationId: string, messageId: string) => void;
   openWorkQueue: (conversationId: string, botId: string) => void;
   openRemoteSession?: (hostId: string, conversationId: string) => void;
 }) {
@@ -49,7 +50,7 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
   const [verifiedRemoteSessions, setVerifiedRemoteSessions] = useState<ReadonlyMap<string, HubConnection>>(() => new Map());
   const [snapshot, setSnapshot] = useState<GroupMembersState>();
   const [readError, setReadError] = useState(false);
-  const workItemsAllowed = connection.state.user?.role === "owner" && !connection.isReadOnly;
+  const workItemsAllowed = !!connection.state.user && !connection.isReadOnly;
   const membersView = view === "members" || !workItemsAllowed;
   const roomActivityAvailable = !!connection.state.hostCapabilities?.includes(GROUP_ROOM_ACTIVITY_CAPABILITY);
   const canReadRemote = live && (roomActivityAvailable || !!connection.state.crossHostGroupsAvailable);
@@ -148,6 +149,7 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
         </div>}
         {!membersView ? <GroupWorkItems connection={connection} group={group} conversations={localConversations}
           openSource={id => { setOpen(false); openLocalSession(id); }}
+          openMessage={(id, messageId) => { setOpen(false); openWorkMessage(id, messageId); }}
           openQueue={(id, botId) => { setOpen(false); openWorkQueue(id, botId); }}/> : <>
         <div className="group-activity-filters" role="group" aria-label={t("筛选群组活动")}>
           <ListFilter size={17} aria-hidden="true"/>

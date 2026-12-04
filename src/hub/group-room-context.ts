@@ -88,3 +88,33 @@ export async function unreadRoomContext(db: HubDatabase, room: string, userId: s
   }
   return lines.reverse();
 }
+
+/** Re-evaluate membership at the original post before scheduling or delivering
+ * derived work. A newly bound/rejoined session must not inherit a request
+ * made before it joined, including its attachments or quoted instructions. */
+export async function roomHandoffParticipants(db: HubDatabase, room: string, scope: string, rootId: string): Promise<Set<string>> {
+  const source = await db.get<{seq: number; at: number}>(`SELECT
+      COALESCE(a.first_seq, (SELECT e.seq FROM events e WHERE e.conversation_id=m.conversation_id
+        AND e.kind='message.created' AND json_extract(e.payload_json,'$.id')=m.id LIMIT 1)) seq, m.created_at at
+    FROM messages m LEFT JOIN message_activity a ON a.conversation_id=m.conversation_id AND a.message_id=m.id
+    WHERE m.id=? AND m.conversation_id=? AND m.author_type='user' AND m.status='complete'
+      AND EXISTS(SELECT 1 FROM conversation_members WHERE conversation_id=m.conversation_id AND member_id=m.author_id AND member_type='user')
+      AND NOT EXISTS(SELECT 1 FROM message_deletions WHERE message_id=m.id AND user_id=m.author_id)`, [rootId, room]);
+  if (!source?.seq) return new Set();
+  const rows = await db.all<{ key: string }>(`SELECT member_key AS key FROM group_session_members WHERE conversation_id=? AND active=1
+      AND (CASE WHEN ?=? THEN joined_after_seq<? ELSE joined_at<? END)
+    UNION ALL SELECT 'local:'||b.id FROM conversation_members cm JOIN bots b ON b.id=cm.member_id
+      WHERE cm.conversation_id=? AND cm.member_type='bot' AND b.deleted_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key='local:'||b.id)
+      AND COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?||b.id),0)<?`,
+    [scope, room, scope, source.seq, source.at, room, scope, legacyRoomJoinKey(room, ""), source.seq]);
+  return new Set(rows.map(row => row.key));
+}
+
+export async function mayDeliverRoomHandoff(db: HubDatabase, room: string, scope: string, sourceId: string, memberKey: string): Promise<boolean> {
+  const line = await db.get<{root_message_id: string; status: string}>(
+    "SELECT root_message_id,status FROM group_handoffs WHERE line_message_id=? AND to_key=?", [sourceId, memberKey]);
+  if (!line) return true;
+  return (line.status === "queued" || line.status === "admitted") &&
+    (await roomHandoffParticipants(db, room, scope, line.root_message_id)).has(memberKey);
+}

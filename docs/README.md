@@ -20,7 +20,7 @@
 | 理解产品流程和设置作用范围 | [产品指南（英文）](product-guide.md) · [逐屏使用指南](client/user-guide.md) |
 | 配对设备和加入电脑 | [远程配对](client/remote-pairing-2026-10-14.md) · [私有组网](client/private-network.md) |
 | 使用队列、回复标识与 Claude 过程详情 | [排队](client/prompt-queue-2026-10-14.md) · [回复状态](client/user-reply-status-2026-10-16.md) · [Claude 事件归属](client/claude-scoped-process-2026-10-15.md) |
-| 讨论、查看图形或审阅代码 | [群聊方式](client/group-discussion-2026-10-20.md) · [可视化回复](client/inline-widgets-2026-10-22.md) · [本轮改动](client/run-diff-2026-10-20.md) |
+| 讨论、查看图形或审阅代码 | [群组协作与交接](client/group-room-coordination.md) · [群聊方式](client/group-discussion-2026-10-20.md) · [可视化回复](client/inline-widgets-2026-10-22.md) · [本轮改动](client/run-diff-2026-10-20.md) |
 | 调整头像、密度和主题 | [对话头像](client/conversation-avatars-2026-10-13.md) · [界面密度](client/layout-density-2026-10-13.md) · [CLI/像素主题](client/cli-pixel-themes-2026-10-12.md) |
 | 配置通知、语音和搜索 | [语音路由设置](client/voice-transcription-settings-2026-10-21.md) · [通知前提](client/message-notifications-2026-10-14.md) · [集成说明](integrations.md) |
 | 比较引擎和信任边界 | [能力对照](client/capability-map.md) · [权限](permissions.md) · [安全模型](client/security.md) |

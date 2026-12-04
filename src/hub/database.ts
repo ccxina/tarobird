@@ -378,7 +378,7 @@ CREATE INDEX IF NOT EXISTS group_mail_nonces_expiry ON group_mail_nonces(expires
 -- row per woken turn; the turn marker makes a replayed settlement wake no one.
 CREATE TABLE IF NOT EXISTS group_handoffs (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK(kind IN ('asked','read')),
+  kind TEXT NOT NULL CHECK(kind IN ('asked','question','answer','told')),
   group_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   root_message_id TEXT NOT NULL,
@@ -390,9 +390,10 @@ CREATE TABLE IF NOT EXISTS group_handoffs (
   excerpt TEXT NOT NULL,
   line_message_id TEXT NOT NULL UNIQUE,
   question_id TEXT,
-  status TEXT NOT NULL CHECK(status IN ('queued','answered','progress','failed','stopped')),
+  status TEXT NOT NULL CHECK(status IN ('queued','admitted','answered','progress','failed','stopped','recorded')),
   progress_text TEXT,
   created_at INTEGER NOT NULL,
+  admitted_at INTEGER,
   settled_at INTEGER,
   UNIQUE(source_input_id, from_key, to_key, kind)
 );
@@ -553,6 +554,7 @@ CREATE INDEX IF NOT EXISTS attachments_conversation ON attachments(conversation_
 -- engine availability learned from worker failures and hidden engine workers.
 CREATE TABLE IF NOT EXISTS dispatcher_settings (bot_id TEXT PRIMARY KEY REFERENCES bots(id), settings_json TEXT NOT NULL, revision TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS dispatch_tickets (id TEXT PRIMARY KEY, dispatcher_bot_id TEXT NOT NULL REFERENCES bots(id), conversation_id TEXT NOT NULL REFERENCES conversations(id), request_id TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, attempts_json TEXT NOT NULL DEFAULT '[]', result TEXT, note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(dispatcher_bot_id,request_id));
+CREATE INDEX IF NOT EXISTS dispatch_tickets_room ON dispatch_tickets(conversation_id,status,updated_at);
 CREATE INDEX IF NOT EXISTS dispatch_tickets_status ON dispatch_tickets(dispatcher_bot_id,status);
 CREATE INDEX IF NOT EXISTS dispatch_tickets_sweep ON dispatch_tickets(status,id);
 -- Additive list visibility only; retained tickets keep execution history and request deduplication.

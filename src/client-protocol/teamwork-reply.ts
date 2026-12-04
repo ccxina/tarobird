@@ -4,7 +4,6 @@ import { isTeamworkAuditText } from "./teamwork-question.js";
 
 type Reply = { status: string; blocks: Message["blocks"] };
 
-
 export function teamworkReplyText(reply: Reply): string {
   if (reply.status !== "complete") return "";
   const body: Block[] = [];

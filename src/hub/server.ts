@@ -668,6 +668,7 @@ export class HubServer {
     this.groupHandoffs = new HubGroupHandoffs(store, {
       dispatch: (botId) => this.scheduleDispatch(botId),
       deliverRemote: (userId, questionIds) => this.crossHostGroups.deliverQueuedQuestions({ userId, questionIds }),
+      source: () => this.botMessages.ownSource(),
     });
     this.crossHostGroups.setHandoffs({
       roomMemberNames: (room, group, input) => this.groupHandoffs.roomMemberNamesInTransaction(room, group, input),
@@ -1801,7 +1802,8 @@ export class HubServer {
           if (!active()) { connection.replayQueue = true; break; }
           const localBinding = await this.crossHostGroups.localDispatchBinding(id, message, conversation, connection.groupHandoffs);
           if (localBinding.blocked) {
-            if (await queue.settleInaccessible(id, message.id)) continue;
+            await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
+            continue;
           }
           const agentBus = connection.agentBus ? await this.agentBuses.dispatch(id, message.id) : undefined;
           // Trusted turn metadata comes only from the Hub's own turn record.
@@ -2400,7 +2402,8 @@ export class HubServer {
         const conversation = await this.store.conversationForBot(botId, conversationId);
         const localBinding = await this.crossHostGroups.localDispatchBinding(botId, message, conversation, connection.groupHandoffs);
         if (localBinding.blocked) {
-          if (await queue.settleInaccessible(botId, message.id)) continue;
+          await this.crossHostGroups.cancelBlockedRoomDelivery(botId, message.id);
+          continue;
         }
         if (!active()) { connection.replayQueue = true; return null; }
         if (localBinding.blocked === false && localBinding.historyIncluded) {

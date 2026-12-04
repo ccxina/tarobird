@@ -253,6 +253,77 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     } finally { resume(); }
   });
 
+  it("queues successive inputs in the same topic without interrupting its active turn", async () => {
+    const { hub, stateDir } = await startHub("same-topic");
+    const seen: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const channel = await connectBot(hub, stateDir, "writer", "Writer", async turn => {
+      seen.push(turn.text);
+      if (turn.text.endsWith("paragraph one")) await held;
+      return { text: "Paragraph ready" };
+    });
+    const group = await hub.store.createConversation("owner", ["writer"], "Review", "review_queue", { type: "group" });
+    const { room } = await hub.crossHostGroups.createRoom("owner", group.id, { title: "Editing" });
+    const send = (clientMsgId: string, text: string) => hub.store.sendMessage("owner",
+      { conversationId: room.id, clientMsgId, text, attachments: [], mentions: ["writer"] });
+    try {
+      await send("first_paragraph", "paragraph one");
+      await waitFor(() => seen.length, count => count === 1);
+      const second = await send("second_paragraph", "paragraph two");
+      expect((await hub.store.db.get<{status:string}>("SELECT status FROM deliveries WHERE message_id=? AND bot_id='writer'", [second.message.id]))?.status).toBe("pending");
+      expect(seen).toEqual(["paragraph one"]);
+      release();
+      await waitFor(() => seen.length === 2 && !channel.isBusy(), Boolean);
+      expect(seen[1]).toMatch(/paragraph two$/u);
+    } finally { release(); }
+  });
+
+  it("lets an ordinary Bot hand independent work to four group members at once", async () => {
+    const { hub, stateDir } = await startHub("room-team");
+    const reviewers = ["Design", "Tests", "Docs", "Build"];
+    const received = new Set<string>();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await connectBot(hub, stateDir, "lead", "Lead", async () => ({ text: reviewers.map(name => `@${name} check your part.`).join("\n") }));
+    for (const name of reviewers) {
+      await connectBot(hub, stateDir, name, name, async turn => {
+        expect(turn.text).toContain("Review four parts");
+        received.add(name);
+        await held;
+        return { text: "My part is ready." };
+      });
+    }
+    const group = await hub.store.createConversation("owner", ["lead", ...reviewers], "Review", "fanout_review", { type: "group" });
+    try {
+      await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "ask_lead", text: "Review four parts",
+        attachments: [], mentions: ["lead"] });
+      await waitFor(() => received.size, count => count === 4);
+      expect([...received].sort()).toEqual(reviewers.toSorted());
+    } finally { release(); }
+  });
+
+  it("does not hand an old request to a newly joined member or a replacement session", async () => {
+    const { a, group, post } = await deliveryFixture();
+    await a.hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('reader','Reader','fixture'),('late','Late','fixture')");
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title, botIds: ["bot_local","reader"], expectedBotIds: group.botIds });
+    const input = await post("initial", "Read the original");
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title, botIds: ["bot_local","reader","late"], expectedBotIds: ["bot_local","reader"] });
+    await a.hub.store.publishBotMessage("bot_local", { conversationId: group.id, replyTo: input.message.id, blocks: [{ type:"text",text:"@Reader and @Late, check the draft." }], status:"complete" });
+    await a.hub.store.acknowledgeDelivery("bot_local", input.message.id, { outcome:"completed" });
+    await a.hub.groupHandoffs.localTurnSettled("bot_local", input.message.id, { outcome:"completed" });
+    const rows = await a.hub.store.db.all<{to_key:string;line_message_id:string}>("SELECT to_key,line_message_id FROM group_handoffs WHERE root_message_id=?", [input.message.id]);
+    expect(rows.map(row => row.to_key)).toEqual(["local:reader"]);
+    const nextSession = await a.hub.store.createConversation("owner", ["reader"], "Replacement", "replacement");
+    await a.hub.crossHostGroups.addMember("owner", group.id, {botId:"reader", sessionId:nextSession.id});
+    const message = await a.hub.store.messageForUser("owner", rows[0]!.line_message_id);
+    expect(await a.hub.crossHostGroups.localDispatchBinding("reader", message, group)).toEqual({ blocked:true });
+    const received: string[] = [];
+    await connectBot(a.hub, a.stateDir, "reader", "Reader", async turn => { received.push(turn.text); return { text: "Done" }; });
+    await waitFor(() => a.hub.store.db.get<{status:string}>("SELECT status FROM deliveries WHERE message_id=? AND bot_id='reader'", [message.id]), r => r?.status === "cancelled");
+    expect(received).toEqual([]);
+  });
+
   it("delivers to the other addressed member while a peer request is still blocked", async () => {
     const { a, b, group, post, addRemote } = await deliveryFixture();
     await addRemote();

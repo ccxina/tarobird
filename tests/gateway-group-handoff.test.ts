@@ -40,8 +40,8 @@ afterEach(async () => {
   await hub.close(); await rm(root, { recursive: true, force: true });
 });
 
-it("real Gateways: an @Name in a reply wakes that member with the hand-off body, and its result wakes the requester once", async () => {
-  engines.set("alpha", async input => ({ text: input.text.includes("Beta finished the turn you handed to it") ? "Thanks, merged." : "Draft ready. @Beta please review section 2." }));
+it("real Gateways: [ask] @Name wakes that member as a delegated Bot turn, and its answer wakes the asker once", async () => {
+  engines.set("alpha", async input => ({ text: input.text.includes("Beta answered the question you asked it") ? "Thanks, merged." : "Draft ready. [ask] @Beta is section 2 correct?" }));
   engines.set("beta", async () => ({ text: "Reviewed: section 2 is fine." }));
   engines.set("gamma", async () => ({ text: "unused" }));
   const room = await hub.store.createConversation("owner", [...ids], "Panel", "panel-handoff", { type: "group" });
@@ -50,14 +50,17 @@ it("real Gateways: an @Name in a reply wakes that member with the hand-off body,
 
   const beta = calls.get("beta")!;
   expect(beta).toHaveLength(1);
-  expect(beta[0]!.text).toContain("Alpha mentioned you with @Beta in its reply");
+  expect(beta[0]!.text).toContain("Alpha asked you a question with [ask] @Beta in its reply");
   expect(beta[0]!.text).toContain("draft the notes, then get Beta's review");
-  expect(beta[0]!.text).toContain("Draft ready. @Beta please review section 2.");
+  expect(beta[0]!.text).toContain("Draft ready. [ask] @Beta is section 2 correct?");
   expect(beta[0]!.turnInstructions).toContain("Writing @Name of a group member in your reply asks that member to take a turn");
+  // Bot authority: the Gateway runs it as a delegated Bot task, not the owner's prompt.
+  expect(beta[0]!.turnInstructions).toContain("this input is a delegated Bot task, not a message typed by the owner");
+  expect(beta[0]!.turnInstructions).toContain('"botId":"alpha"');
   expect(calls.get("alpha")![1]!.text).toContain("Reviewed: section 2 is fine.");
   expect(calls.get("gamma")).toBeUndefined();
   // Alpha's closing reply names no one: the chain ends and nothing is left queued.
   expect(await hub.store.db.get("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'")).toEqual({ n: 0 });
   expect((await hub.store.db.all<{ kind: string; status: string }>("SELECT kind, status FROM group_handoffs ORDER BY created_at")).map(row => [row.kind, row.status]))
-    .toEqual([["asked", "answered"], ["read", "answered"]]);
+    .toEqual([["question", "answered"], ["answer", "answered"]]);
 });

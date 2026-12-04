@@ -12,6 +12,23 @@ import { t } from "./i18n.js";
 const FIRST_PAGE = { running: 0, planned: 0, closed: 0 };
 
 function itemStatus(item: GroupWorkItem): string {
+  if (item.kind === "room") {
+    switch (item.status) {
+      case "queued": return t("排队");
+      case "paused": return t("已暂停");
+      case "running": return t("进行中");
+      case "progress": return t("已报告进度");
+      case "sending": return t("发送中");
+      case "delivered": return item.memberKey.startsWith("remote:") ? t("等待远端回复") : t("已交给 Bot");
+      case "answered": return t("已回复");
+      case "failed": return t("运行失败");
+      case "delivery_failed": return t("发送失败");
+      case "stopped": return t("已停止");
+      case "stopped_waiting": return t("已停止等待");
+      case "incomplete": return t("部分完成");
+      case "unknown": return t("活动状态待确认");
+    }
+  }
   if (item.paused && item.status !== "done" && item.status !== "cancelled") return t("已暂停");
   if (item.waitingFor) return item.waitingFor === "approval" ? t("等待审批") : t("待你回答");
   switch (item.status) {
@@ -25,26 +42,30 @@ function itemStatus(item: GroupWorkItem): string {
   }
 }
 
-export function GroupWorkItems({ connection, group, conversations, openSource, openQueue }: {
+export function GroupWorkItems({ connection, group, conversations, openSource, openMessage, openQueue }: {
   connection: HubConnection;
   group: Conversation;
   conversations: readonly Conversation[];
   openSource: (conversationId: string) => void;
+  openMessage: (conversationId: string, messageId: string) => void;
   openQueue: (conversationId: string, botId: string) => void;
 }) {
-  const online = connection.state.status === "online" && connection.state.user?.role === "owner" && !connection.isReadOnly;
+  const user = connection.state.user;
+  const online = connection.state.status === "online" && !!user && !connection.isReadOnly;
   const supported = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
   const [memberId, setMemberId] = useState("");
   const [pages, setPages] = useState(FIRST_PAGE);
   const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
-  const [view, setView] = useState<{ key: string; data: WorkItems }>();
+  const [view, setView] = useState<{ key: string; reader: string; data: WorkItems }>();
   const [error, setError] = useState("");
-  const [detailItem, setDetailItem] = useState<GroupWorkItem>();
+  const [detailItem, setDetailItem] = useState<Extract<GroupWorkItem, { kind: "ticket" }>>();
   const [detail, setDetail] = useState<{ ticket?: DispatchTicket; error?: boolean }>({});
   const params = new URLSearchParams({
     running: String(pages.running), planned: String(pages.planned), closed: String(pages.closed),
     ...(memberId ? { memberId } : {}),
   }).toString();
+  const reader = JSON.stringify([user?.id, user?.role]);
+  const readScope = JSON.stringify([reader, params]);
   useEffect(() => {
     if (!online || !supported) return;
     const controller = new AbortController();
@@ -55,11 +76,11 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         const response = await connection.http(`/api/groups/${group.id}/work-items?${params}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) });
         const data = groupWorkItemsSchema.parse(response);
         if (data.groupId !== group.id || (data.memberId ?? "") !== memberId) throw new Error("group_work_items_scope_mismatch");
-        if (!controller.signal.aborted) { setView({ key: params, data }); setError(""); }
+        if (!controller.signal.aborted) { setView({ key: readScope, reader, data }); setError(""); }
       } catch (cause) {
         if (!controller.signal.aborted) {
           if (cause instanceof HubHttpError && [401, 403, 404].includes(cause.status)) setView(undefined);
-          setError(params);
+          setError(readScope);
         }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(() => void read(), 5_000);
@@ -67,7 +88,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [connection, group.id, online, supported, params, memberId]);
+  }, [connection, group.id, online, supported, params, memberId, readScope, reader]);
 
   const detailId = detailItem?.id;
   const detailConversationId = detailItem?.conversationId;
@@ -84,9 +105,12 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
 
   if (!online) return <p className="group-activity-empty" role="status">{t("连接主机后可查看群组事项")}</p>;
   if (!supported) return <p className="group-activity-empty">{t("此主机暂不支持群组事项")}</p>;
-  const data = view?.key === params ? view.data : undefined;
+  const data = view?.key === readScope ? view.data : undefined;
+  const visibleMembers = view?.reader === reader ? view.data.members : [];
+  const memberNames = new Map(visibleMembers.map(member => [member.id, member.name]));
   const phases: Record<GroupWorkItemPhase, string> = { running: t("进行中"), planned: t("已计划"), closed: t("已关闭") };
   const selectItem = (item: GroupWorkItem) => {
+    if (item.kind === "room") { openMessage(item.conversationId, item.sourceMessageId); return; }
     setDetail({});
     setDetailItem(old => old?.id === item.id ? undefined : item);
   };
@@ -102,11 +126,11 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         setMemberId(event.target.value); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({});
       }}>
         <option value="">{t("全部成员")}</option>
-        {view?.data.members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+        {visibleMembers.map(member => <option key={member.id} value={member.id}>{member.hostName ? `${member.name} · ${member.hostName}` : member.name}</option>)}
       </select>
     </label>
-    {error === params && <p className="group-activity-empty" role="status">{t("群组事项暂时无法刷新")}</p>}
-    {!data && error !== params && <p className="group-activity-empty" role="status">{t("正在加载…")}</p>}
+    {error === readScope && <p className="group-activity-empty" role="status">{t("群组事项暂时无法刷新")}</p>}
+    {!data && error !== readScope && <p className="group-activity-empty" role="status">{t("正在加载…")}</p>}
     {data?.sections.map(({ phase, items, total, page }) => <section key={phase} aria-label={phases[phase]} className="group-work-section">
       <h3><button type="button" aria-expanded={sectionsOpen[phase]} onClick={() => setSectionsOpen(old => ({ ...old, [phase]: !old[phase] }))}>
         {sectionsOpen[phase] ? <ChevronDown size={16} aria-hidden="true"/> : <ChevronRight size={16} aria-hidden="true"/>}
@@ -116,14 +140,21 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         {!items.length && <p className="group-activity-empty">{t("暂无事项")}</p>}
         <ul>
           {items.map(item => {
-            const expanded = detailItem?.id === item.id;
+            const expanded = item.kind === "ticket" && detailItem?.id === item.id;
             const source = conversations.find(conversation => conversation.id === item.conversationId);
-            const queueAvailable = source && !source.archived && !group.archived && source.botIds.includes(item.dispatcherBotId) && connection.state.dispatchAvailable;
             const full = detail.ticket;
-            return <li key={item.id} data-status={item.status}>
-              <button className="group-work-row" type="button" aria-expanded={expanded} onClick={() => selectItem(item)}>
+            const title = item.kind === "room"
+              ? item.title.replace(/^(?:[@＠][^\s@＠]+(?:\s+|$))+/u, prefix => prefix.replace(/[@＠]([^\s@＠]+)/gu, (token, key: string) => {
+                const name = key === item.memberKey ? item.memberName : memberNames.get(key);
+                return name ? `@${name}` : token;
+              }))
+              : item.title;
+            const details = [item.memberName, item.hostName, item.conversationTitle, item.kind === "room" && item.handoffFrom ? item.handoffKind === "question" ? t("由 {0} 提问", item.handoffFrom) : item.handoffKind === "answer" ? t("由 {0} 回答", item.handoffFrom) : t("由 {0} 交接", item.handoffFrom) : ""].filter(Boolean);
+            return <li key={item.kind === "ticket" ? item.id : `${item.sourceMessageId}:${item.memberKey}`} data-status={item.status} data-kind={item.kind}>
+              <button className="group-work-row" type="button" aria-expanded={item.kind === "ticket" ? expanded : undefined}
+                title={item.kind === "room" ? t("打开事项来源") : undefined} onClick={() => selectItem(item)}>
                 <ClipboardList size={16} aria-hidden="true"/>
-                <span><strong>{item.title}</strong><small>{item.dispatcherName} · {item.conversationTitle}</small></span>
+                <span><strong>{title || t("附件消息")}</strong><small>{details.join(" · ")}</small></span>
                 <small>{itemStatus(item)}</small>
               </button>
               {expanded && <div className="group-work-detail">
@@ -133,7 +164,8 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
                 </> : <p role="status">{t("正在加载…")}</p>}
                 <div className="group-work-actions">
                   {source && <button type="button" onClick={() => openSource(source.id)}>{t("打开事项来源")}</button>}
-                  {queueAvailable && <button type="button" onClick={() => openQueue(source.id, item.dispatcherBotId)}>{t("打开工单队列")}</button>}
+                  {item.kind === "ticket" && source && !source.archived && !group.archived && source.botIds.includes(item.dispatcherBotId) && connection.state.dispatchAvailable
+                    && <button type="button" onClick={() => openQueue(source.id, item.dispatcherBotId)}>{t("打开工单队列")}</button>}
                 </div>
               </div>}
             </li>;

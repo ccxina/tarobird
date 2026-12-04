@@ -17,7 +17,22 @@ describe("group reply mentions (Orca inline hand-off rules)", () => {
     expect(keys("Done. @writer b please polish, then @QA verify; @Writer B again")).toEqual(["local:writer_b", "remote:host_x:qa"]);
     expect(keys("@Writer, take the intro")).toEqual(["local:writer"]);
     const [first] = groupReplyMentions("intro text @QA check", members, "local:speaker");
-    expect(first).toEqual({ key: "remote:host_x:qa", start: "intro text ".length });
+    expect(first).toEqual({ key: "remote:host_x:qa", start: "intro text ".length, mode: "handoff" });
+  });
+
+  it("selects tracked questions and FYI records with line markers", () => {
+    const modes = (reply: string) => groupReplyMentions(reply, members, "local:speaker").map(mention => [mention.key, mention.mode]);
+    expect(modes("[ask] @QA does it pass? @Writer B polish\n@GG1 merge")).toEqual([
+      ["remote:host_x:qa", "question"], ["local:writer_b", "question"], ["local:gg1", "handoff"]]);
+    expect(modes("【提问】@审稿助手 第二段对吗\n[提问]@QA 跑过吗")).toEqual([["local:reviewer", "question"], ["remote:host_x:qa", "question"]]);
+    expect(modes("[FYI] @QA build is green\n[告知] @GG1 已合并 [ask] @Writer 还缺什么")).toEqual([
+      ["remote:host_x:qa", "told"], ["local:gg1", "told"], ["local:writer", "question"]]);
+    // The strongest way a member is named wins, at that mention.
+    const [strongest] = groupReplyMentions("[FYI] @QA done.\nThen @QA please verify.", members, "local:speaker");
+    expect(strongest).toEqual({ key: "remote:host_x:qa", start: "[FYI] @QA done.\nThen ".length, mode: "handoff" });
+    // Markers inside code or quotes select nothing.
+    expect(modes("`[ask]` @QA go")).toEqual([["remote:host_x:qa", "handoff"]]);
+    expect(modes("```\n[ask]\n```\n@QA go")).toEqual([["remote:host_x:qa", "handoff"]]);
   });
 
   it("reads CJK prose like the App composer", () => {

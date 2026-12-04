@@ -1,4 +1,9 @@
 {
+  "由 {0} 提问": "Question from {0}",
+  "由 {0} 回答": "Answer from {0}",
+  "已报告进度": "Progress reported",
+  "已停止等待": "Stopped waiting",
+  "由 {0} 交接": "Handed off by {0}",
   "全群事项": "Group work items",
   "群组活动视图": "Group activity view",
   "已计划": "Planned",

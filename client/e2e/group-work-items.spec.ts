@@ -13,6 +13,7 @@ for (const phone of [false, true]) {
       const root = await mkdtemp(path.join(os.tmpdir(), "group-work-items-"));
       const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
       try {
+        await hub.profile.update({ name: "创作主机", revision: (await hub.profile.read()).revision });
         await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,role,online) VALUES('script','分镜统筹','fixture','dispatcher',1),('review','素材复核','fixture','dispatcher',1)");
         const group = await hub.store.createConversation("owner", ["script", "review"], "AI 剧情协作组", "group", { type: "group" });
         const topic = await hub.store.createConversation("owner", [], "分镜专项", "topic", { parentId: group.id });
@@ -27,6 +28,7 @@ for (const phone of [false, true]) {
         await hub.store.db.run("UPDATE dispatch_tickets SET status='done' WHERE id=?", [finished.id]);
 
         await page.goto(hub.url);
+        await page.getByLabel("主机名称", { exact: true }).fill("创作主机");
         await preparePairing(page, hub);
         await page.getByRole("button", { name: "配对此设备", exact: true }).click();
         await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
@@ -44,7 +46,7 @@ for (const phone of [false, true]) {
         if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
           await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-work-items-${phone ? "phone" : "desktop"}.png`) });
         }
-        await work.getByRole("combobox", { name: "负责成员" }).selectOption("review");
+        await work.getByRole("combobox", { name: "负责成员" }).selectOption("local:review");
         await expect(work.getByRole("button", { name: /整理配乐备选/ })).toBeVisible();
         await expect(work).not.toContainText("检查开场分镜");
         await expect(work).not.toContainText("交付片头字幕");

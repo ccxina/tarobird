@@ -13,6 +13,7 @@ for (const phone of [false, true]) {
       const root = await mkdtemp(path.join(os.tmpdir(), "group-isolated-topic-"));
       const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
       try {
+        await hub.profile.update({ name: "创作主机", revision: (await hub.profile.read()).revision });
         await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','故事编辑','fixture',1),('beta','素材审查','fixture',1)");
         const group = await hub.store.createConversation("owner", ["alpha", "beta"], "AI 剧情协作组", "group", { type: "group" });
         const url = `**/api/groups/${group.id}/rooms?requestId=*`;
@@ -27,6 +28,7 @@ for (const phone of [false, true]) {
           } else await route.continue();
         });
         await page.goto(hub.url);
+        await page.getByLabel("主机名称", { exact: true }).fill("创作主机");
         await preparePairing(page, hub);
         await page.getByRole("button", { name: "配对此设备", exact: true }).click();
         await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");

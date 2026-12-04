@@ -41,7 +41,7 @@ import {
   type RemoteGroupQuestionStatus,
   type SwitchGroupMemberSessionInput,
 } from "../client-protocol/group-members.js";
-import { fitRoomContext, legacyRoomJoinKey, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
+import { fitRoomContext, legacyRoomJoinKey, mayDeliverRoomHandoff, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { BOT_AVATAR_DEFAULT_PREFIX } from "./bot-avatar-default.js";
 import { certificateAuthority, loopback } from "./network-peer.js";
@@ -1779,6 +1779,9 @@ export class HubCrossHostGroups {
         "SELECT * FROM group_session_members WHERE conversation_id=? AND member_key=? AND active=1",
         [scopeConvId, memberKey],
       );
+      if (message.authorType === "system" && !await mayDeliverRoomHandoff(this.store.db, conversation.id, scopeConvId, message.id, memberKey)) {
+        return { blocked: true };
+      }
       const roomMembers = rosterCapable ? await this.handoffs?.roomMemberNames(conversation.id, conversation.parentId ?? conversation.id, message.id) : undefined;
       if (!row) {
         const former = await this.store.db.get<{ session_id: string }>(
@@ -1817,6 +1820,16 @@ export class HubCrossHostGroups {
           ? { historyIncluded: { scopeConversationId: scopeConvId, memberKey, sessionId: member.sessionId } }
           : {}),
       };
+    });
+  }
+
+  /** A room can outlive its binding to a Bot's old direct session. Once its
+   * delivery is rejected, it must never fall through to the default chat. */
+  async cancelBlockedRoomDelivery(botId: string, sourceId: string): Promise<void> {
+    await this.store.db.transaction(async () => {
+      await this.store.db.run("UPDATE deliveries SET status='cancelled' WHERE message_id=? AND bot_id=? AND status='pending'", [sourceId, botId]);
+      await this.store.db.run("UPDATE group_handoffs SET status='stopped',settled_at=? WHERE line_message_id=? AND to_key=? AND status IN ('queued','admitted')",
+        [Date.now(), sourceId, makeGroupMemberKey("local", "local", botId)]);
     });
   }
 
@@ -1999,8 +2012,7 @@ export class HubCrossHostGroups {
     const names = await this.handoffs?.roomMemberNames(question.conversationId, question.groupId, question.sourceMessageId);
     const body = handoff ?? text;
     if (!names?.length) return body;
-    const preamble = `Group member display names: ${JSON.stringify(names)}.
-${handoff ? "" : GROUP_ROOM_TURN_RULES + "\n"}\n`;
+    const preamble = `Group member display names: ${JSON.stringify(names)}.\n${handoff ? "" : GROUP_ROOM_TURN_RULES + "\n"}\n`;
     // Older peers expect the original text field. Preserve the entire human
     // task even if an unusually large message leaves no room for guidance.
     return Buffer.byteLength(preamble + body) <= MAX_TEXT_BYTES ? preamble + body : body;
@@ -2251,7 +2263,7 @@ ${handoff ? "" : GROUP_ROOM_TURN_RULES + "\n"}\n`;
         "SELECT 1 FROM group_session_members WHERE conversation_id=? AND member_key=? AND session_id=? AND active=1",
         [scopeConvId, current.memberKey, current.sessionId],
       );
-      if (!member) {
+      if (!member || !await mayDeliverRoomHandoff(this.store.db, current.conversationId, scopeConvId, current.sourceMessageId, current.memberKey)) {
         if (options?.manual) throw new HubError("group_session_revoked", 409);
         await this.store.db.run(
           "UPDATE group_remote_questions SET status='failed', error='group_session_revoked', updated_at=? WHERE id=?",
