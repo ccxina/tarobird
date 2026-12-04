@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
+import type { EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
 import {
   AntigravityAcpAdapter,
   type AgyAcpChildProcess,
@@ -119,6 +119,7 @@ class FakeAgyServer {
     toolCallId = "call_1",
     toolInput: Record<string, unknown> = { CommandLine: "touch x" },
     toolCallOverrides?: Record<string, unknown>,
+    options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
   ): string {
     const id = String(this.nextServerRequestId++);
     this.send({ jsonrpc: "2.0", id, method: "session/request_permission", params: {
@@ -133,7 +134,7 @@ class FakeAgyServer {
         rawInput: toolInput,
         ...toolCallOverrides,
       },
-      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      options,
     } });
     return id;
   }
@@ -640,6 +641,101 @@ describe("AntigravityAcpAdapter core", () => {
     server.text("done");
     server.respondPrompt();
     await settleWithin(reply);
+  });
+
+  it("keeps an ordinary approval when incidental tool input contains questions", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "normal" }));
+    const approve = vi.fn(async (): Promise<EngineApprovalDecision> => ({ behavior: "allow", scope: "once" }));
+    const turn = adapter.sendUserMessage("tarobot-review", { text: "Summarize a survey", files: [], onApprovalRequest: approve });
+    void turn.catch(() => undefined);
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    const rawInput = { questions: [{ question: "A survey question", options: [{ label: "Blue" }] }] };
+    const id = server.requestPermission("fixture-review", rawInput, { name: "summarize_survey", title: "AskUserQuestion" });
+    await waitFor(() => server.clientResponses.has(id));
+
+    expect(approve).toHaveBeenCalledWith(expect.objectContaining({ toolName: "summarize_survey", toolInput: rawInput }));
+    expect(server.clientResponses.get(id)?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    server.text("Summary ready.");
+    server.respondPrompt();
+    await settleWithin(turn);
+  });
+
+  it.each([
+    { name: "AskUserQuestion" },
+    { name: "ask_user_question" },
+    { name: "ask_question" },
+    { name: undefined, title: "AskUserQuestion" },
+  ])(
+    "submits a native questionnaire without interpreting answers as transport labels (%j)",
+    async tool => {
+      const harness = createHarness();
+      const adapter = track(await adapterFor(harness, { approvalMode: "normal" }));
+      const rawInput = { questions: [
+        { question: "Write a label", input: { kind: "text" }, allowFreeText: true },
+        { question: "Pick colors", multi_select: true, options: [{ label: "Blue" }, { label: "Green" }] },
+      ] };
+      const updatedInput = {
+        ...rawInput,
+        answers: { "Write a label": "Deny", "Pick colors": "Blue, Green" },
+        selections: [{ options: [], text: "Deny" }, { options: [0, 1] }],
+      };
+      const approve = vi.fn(async (): Promise<EngineApprovalDecision> => ({ behavior: "allow", updatedInput }));
+      const turn = adapter.sendUserMessage("tarobot-questionnaire", { text: "Ask for preferences", files: [], onApprovalRequest: approve });
+      void turn.catch(() => undefined);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0]!.server;
+      const id = server.requestPermission("fixture-survey", rawInput, tool);
+      await waitFor(() => server.clientResponses.has(id));
+
+      expect(approve).toHaveBeenCalledWith(expect.objectContaining({ toolName: "AskUserQuestion", toolInput: rawInput }));
+      expect(server.clientResponses.get(id)?.result).toEqual({
+        outcome: { outcome: "selected", optionId: "allow" },
+        _meta: { updatedInput },
+      });
+      server.text("Preferences received.");
+      server.respondPrompt();
+      await settleWithin(turn);
+    },
+  );
+
+  it.each([
+    ["Green", "green"],
+    ["Write a different color", "deny"],
+    ["Gray", "deny"],
+    [undefined, "deny"],
+  ])("returns only a matching allowed transport choice for a synthesized answer %s", async (answer, optionId) => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "normal" }));
+    const title = "Choose a color";
+    const updatedInput = { answers: { [title]: answer } };
+    const approve = vi.fn(async (): Promise<EngineApprovalDecision> => answer === undefined
+      ? { behavior: "deny" }
+      : { behavior: "allow", updatedInput });
+    const turn = adapter.sendUserMessage("tarobot-color", { text: "Pick a color", files: [], onApprovalRequest: approve });
+    void turn.catch(() => undefined);
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    const id = server.requestPermission("fixture-color", {}, { name: "AskUserQuestion", title }, [
+      { optionId: "gray", name: "Gray", kind: "reject_always" },
+      { optionId: "blue", name: "Blue", kind: "allow_once" },
+      { optionId: "green", name: "Green", kind: "allow_always" },
+      { optionId: "deny", name: "Decline", kind: "reject_once" },
+    ]);
+    await waitFor(() => server.clientResponses.has(id));
+
+    expect(server.clientResponses.get(id)?.result).toEqual({
+      outcome: { outcome: "selected", optionId },
+      ...(optionId === "green" ? { _meta: { updatedInput } } : {}),
+    });
+    expect(approve).toHaveBeenCalledWith(expect.objectContaining({
+      toolName: "AskUserQuestion",
+      toolInput: { questions: [{ question: title, header: "Question", multi_select: false, allowFreeText: false, options: [{ label: "Blue" }, { label: "Green" }] }] },
+    }));
+    server.text("Choice settled.");
+    server.respondPrompt();
+    await settleWithin(turn);
   });
 
   for (const locale of [undefined, "zh"] as const) it(`ends a turn normally when the user declined an action and agy stopped without text · ${locale ?? "default"}`, async () => {

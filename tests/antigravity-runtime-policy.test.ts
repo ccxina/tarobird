@@ -536,6 +536,145 @@ describe("Antigravity ACP default runtime policy (#371)", () => {
     expect(kills).toEqual([915]);
   });
 
+  const longWaitMs = 6 * 60 * 60_000;
+  const eightDaysMs = 8 * 24 * 60 * 60_000;
+
+  async function waitForSilentWaitFixture(predicate: () => boolean): Promise<void> {
+    // Startup performs real I/O even under fake timers.
+    const deadline = performance.now() + 2_000;
+    while (!predicate()) {
+      if (performance.now() >= deadline) throw new Error("silent_wait_fixture_timeout");
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+
+  async function startSilentWait(input: {
+    kind?: "background command" | "delegation" | "reactive wakeup";
+    onApprovalRequest?: Parameters<AntigravityAcpAdapter["sendUserMessage"]>[1]["onApprovalRequest"];
+    disableRuntimeTimeout?: boolean;
+    turnTimeoutMs?: number;
+    abortSignal?: AbortSignal;
+  } = {}) {
+    vi.useFakeTimers(FAKE_TIMERS);
+    const { dir, configPath } = await makeTempConfig("normal");
+    const child = new FakeAcpChild(919, SESSION_1);
+    const killed = vi.fn();
+    const adapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: dir,
+      configPath,
+      brainDir: path.join(dir, "brain"),
+      spawnFn: () => child,
+      killProcessTreeFn: killed,
+      turnTimeoutMs: input.turnTimeoutMs,
+      idleSweepIntervalMs: 0,
+      commandsAdvertiseTimeoutMs: 0,
+    });
+    adapters.push(adapter);
+    const turn = adapter.sendUserMessage("tarobot-fixture-silent-wait", {
+      text: "Check the background work",
+      files: [],
+      onApprovalRequest: input.onApprovalRequest ?? (async () => ({ behavior: "allow", scope: "once" })),
+      disableRuntimeTimeout: input.disableRuntimeTimeout,
+      abortSignal: input.abortSignal,
+    });
+    const settled = turn.then(response => ({ response }), error => ({ error }));
+    const server = child.server;
+    await waitForSilentWaitFixture(() => server.prompts.length === 1);
+    const start = {
+      sessionUpdate: "tool_call",
+      toolCallId: "fixture-delegation",
+      name: input.kind === "background command" ? "run_command" : "invoke_subagent",
+      kind: input.kind === "background command" ? "execute" : "other",
+      title: "Background fixture",
+      status: input.kind === "reactive wakeup" ? "completed" : "in_progress",
+      ...(input.kind === "background command" ? { rawInput: { CommandLine: "echo fixture", IsDaemon: true } } : {}),
+    };
+    server.sendUpdate(start);
+    const heartbeat = () => server.sendUpdate({ sessionUpdate: "usage_update", used: 10, size: 200 });
+    heartbeat();
+    await flushMicrotasks();
+    return { killed, server, settled, start, heartbeat };
+  }
+
+  it.each(["background command", "delegation", "reactive wakeup"] as const)(
+    "times out a silent %s despite duplicate parent notifications",
+    async kind => {
+      const { killed, server, settled, start, heartbeat } = await startSilentWait({ kind });
+      await vi.advanceTimersByTimeAsync(longWaitMs - 1);
+      expect(killed).not.toHaveBeenCalled();
+      server.sendUpdate(start);
+      heartbeat();
+      await vi.advanceTimersByTimeAsync(1);
+      await waitForSilentWaitFixture(() => killed.mock.calls.length === 1);
+      const outcome = await settled;
+      expect(outcome).toMatchObject({ error: { message: expect.stringContaining("360 minutes without progress during background or delegated work") } });
+      if ("error" in outcome) expect(classifyCoreTurnTermination(outcome.error, undefined)).toEqual({ kind: "idle_timeout", minutes: 360 });
+    },
+  );
+
+  it("restarts the silent-wait budget on real tool output across a long delegation", async () => {
+    const { killed, server, settled, start } = await startSilentWait();
+    for (let index = 1; index <= 4; index++) {
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+      server.sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: start.toolCallId,
+        status: "in_progress",
+        rawOutput: { output: `Completed fixture chunk ${index}` },
+      });
+      await flushMicrotasks();
+      expect(killed).not.toHaveBeenCalled();
+    }
+    await vi.advanceTimersByTimeAsync(longWaitMs - 1);
+    expect(killed).not.toHaveBeenCalled();
+    server.text("Completed the delegated work.");
+    server.respondPrompt();
+    await expect(settled).resolves.toMatchObject({ response: { text: "Completed the delegated work." } });
+  });
+
+  it("excludes time awaiting the owner and gives resumed silent work a fresh budget", async () => {
+    const approval = Promise.withResolvers<{ behavior: "allow"; scope: "once" }>();
+    const seen = vi.fn(() => approval.promise);
+    const { killed, server, settled } = await startSilentWait({ onApprovalRequest: seen });
+    await vi.advanceTimersByTimeAsync(longWaitMs - 10_000);
+    const permissionId = server.requestPermission("fixture-approval");
+    await waitForSilentWaitFixture(() => seen.mock.calls.length === 1);
+    await vi.advanceTimersByTimeAsync(eightDaysMs);
+    expect(killed).not.toHaveBeenCalled();
+    approval.resolve({ behavior: "allow", scope: "once" });
+    await waitForSilentWaitFixture(() => server.clientResponses.has(permissionId));
+    await vi.advanceTimersByTimeAsync(longWaitMs - 1);
+    expect(killed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(killed).toHaveBeenCalled());
+    await expect(settled).resolves.toMatchObject({ error: { message: expect.stringContaining("360 minutes without progress") } });
+  });
+
+  it("keeps timeout off and explicit total timeout semantics for delegated waits", async () => {
+    const disabled = await startSilentWait({ disableRuntimeTimeout: true });
+    await vi.advanceTimersByTimeAsync(eightDaysMs);
+    expect(disabled.killed).not.toHaveBeenCalled();
+    disabled.server.text("Finished with timeout off.");
+    disabled.server.respondPrompt();
+    await expect(disabled.settled).resolves.toMatchObject({ response: { text: "Finished with timeout off." } });
+
+    const explicit = await startSilentWait({ turnTimeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(explicit.killed).toHaveBeenCalled());
+    await expect(explicit.settled).resolves.toMatchObject({ error: { message: "Antigravity ACP turn timed out after 1 minutes" } });
+  });
+
+  it("clears the silent-wait watchdog when the user stops the delegated turn", async () => {
+    const stop = new AbortController();
+    const { killed, server, settled } = await startSilentWait({ abortSignal: stop.signal });
+    await vi.advanceTimersByTimeAsync(longWaitMs - 1);
+    stop.abort();
+    await expect(settled).resolves.toMatchObject({ error: { message: "Task was stopped by user" } });
+    expect(server.notifications.some(message => message.method === "session/cancel")).toBe(true);
+    await vi.advanceTimersByTimeAsync(eightDaysMs);
+    expect(killed).not.toHaveBeenCalled();
+  });
+
   it("isolates parallel sessions, preserves manual cancellation with session reuse, preserves approval & swarm lifetime, and detects disconnected workers", async () => {
     vi.useFakeTimers(FAKE_TIMERS);
     const { dir, configPath } = await makeTempConfig("normal");
