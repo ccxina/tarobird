@@ -49,7 +49,8 @@ export interface CoreRunState {
     | "error"
     | "delivery_error"
     | "interrupted"
-    | "idle_timeout";
+    | "idle_timeout"
+    | "runtime_limit";
   blocks: CoreRunBlock[];
   reasoning: { content: string; active: boolean };
   /** Latest TodoWrite/Codex plan (the `{ todos: [...] }` input); rendered as the plan panel. */
@@ -60,6 +61,7 @@ export interface CoreRunState {
   finalAnswerBlockStart?: number;
   errorText: string;
   idleTimeoutMinutes?: number;
+  runtimeLimitMinutes?: number;
   /**
    * When set, this run is an autonomous `/goal` pursuit; rendered as a 🎯 banner
    * so the card visibly signals "goal mode engaged" (parity with the Codex
@@ -377,6 +379,42 @@ function capBlocks(blocks: CoreRunBlock[]): CoreRunBlock[] {
   return blocks.length > MAX_BLOCKS ? blocks.slice(blocks.length - MAX_BLOCKS) : blocks;
 }
 
+function appRunOutcome(
+  state: CoreRunState,
+): { reason: "runtime_limit" | "inactivity_timeout" | "cancelled"; limitMinutes?: number } | undefined {
+  if (state.status === "runtime_limit") {
+    return {
+      reason: "runtime_limit",
+      ...(state.runtimeLimitMinutes && state.runtimeLimitMinutes > 0
+        ? { limitMinutes: Math.max(1, Math.round(state.runtimeLimitMinutes)) }
+        : {}),
+    };
+  }
+  if (state.status === "idle_timeout") {
+    return {
+      reason: "inactivity_timeout",
+      ...(state.idleTimeoutMinutes && state.idleTimeoutMinutes > 0
+        ? { limitMinutes: Math.max(1, Math.round(state.idleTimeoutMinutes)) }
+        : {}),
+    };
+  }
+  if (state.status === "interrupted") {
+    return { reason: "cancelled" };
+  }
+  return undefined;
+}
+
+function buildAppRunBundle(state: CoreRunState): Record<string, unknown> | undefined {
+  if (!state.nativeRun) return undefined;
+  const runOutcome = appRunOutcome(state);
+  return {
+    summary: summarizeRun(state.nativeRun, state.status),
+    ...(state.status === "done" && state.goalTurnEnded ? { goalTurnEnded: true } : {}),
+    ...(runOutcome ? { runOutcome } : {}),
+    entries: state.nativeRun.entries,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -450,7 +488,7 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     // Once engine output is final, condense: show the answer prominently and fold the
     // whole process (thinking + every tool call) into one collapsed panel, so
     // the card doesn't become a giant scroll of intermediate steps.
-    const answer = cleanCardText(finalAnswerText(state), locale, { sources: state.webSources });
+    const answer = terminalCardAnswerText(state, locale);
     if (answer) {
       const gateway = channelProfile() === "gateway";
       elements.push(markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
@@ -466,11 +504,14 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     }
   }
 
+  const hasPreservedProgress = state.status !== "running" && terminalCardAnswerText(state, locale).trim().length > 0;
   if (state.status === "interrupted") {
-    elements.push(noteElement(`_⏹ ${labels.interrupted}_`));
+    elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
+  } else if (state.status === "runtime_limit") {
+    elements.push({ ...noteElement(`_⏱ ${labels.runtimeLimit(state.runtimeLimitMinutes ?? 0, hasPreservedProgress)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "idle_timeout") {
     const mins = state.idleTimeoutMinutes ?? 0;
-    elements.push(noteElement(`_⏱ ${labels.idleTimeout(mins)}_`));
+    elements.push({ ...noteElement(`_⏱ ${labels.idleTimeout(mins, hasPreservedProgress)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (
     (state.status === "error" || state.status === "partial" || state.status === "delivery_error")
     && state.errorText.trim()
@@ -489,8 +530,9 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     elements.push(stopButtonElement(state, labels));
   }
 
+  const appRun = buildAppRunBundle(state);
   return constrainCoreCardTables({
-    ...(state.nativeRun ? { appRun: { summary: summarizeRun(state.nativeRun, state.status), ...(state.status === "done" && state.goalTurnEnded ? { goalTurnEnded: true } : {}), entries: state.nativeRun.entries } } : {}),
+    ...(appRun ? { appRun } : {}),
     schema: "2.0",
     config: {
       streaming_mode: state.status === "running",
@@ -1051,19 +1093,39 @@ export function renderCoreNotificationCard(
  * above the panel, so the matching text block is skipped here (no duplication);
  * any earlier narration is preserved (foldable) rather than dropped.
  */
+/** True when a non-final stop (`runtime_limit` / `idle_timeout` / `interrupted`) has no
+ * dedicated `resultText`, so all non-empty progress text blocks belong in the visible body. */
+function preservesAllProgressBlocks(state: CoreRunState): boolean {
+  return !state.resultText.trim()
+    && (state.status === "runtime_limit" || state.status === "idle_timeout" || state.status === "interrupted");
+}
+
+function terminalCardAnswerText(state: CoreRunState, locale: Locale): string {
+  if (preservesAllProgressBlocks(state)) {
+    const progressBlocks = state.blocks
+      .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, locale, { sources: state.webSources }).trim()] : []))
+      .filter((chunk) => chunk.length > 0);
+    if (progressBlocks.length > 0) {
+      return progressBlocks.join("\n\n");
+    }
+  }
+  return cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
+}
+
 function condensedProcessPanel(
   state: CoreRunState,
   labels: ReturnType<typeof runCardLabels>,
   locale: Locale,
 ): Record<string, unknown> | undefined {
-  const answer = cleanCardText(finalAnswerText(state), locale, { sources: state.webSources }).trim();
+  const allProgressInBody = preservesAllProgressBlocks(state);
+  const answer = terminalCardAnswerText(state, locale).trim();
   const parts: string[] = [];
   if (state.reasoning.content.trim()) {
     parts.push(`🧠 ${truncate(state.reasoning.content.trim(), 600)}`);
   }
   let toolCount = 0;
-  const answerBlocks = answerClosingBlocks(state, answer, locale);
-  const finalTextBlockIndex = answerBlocks.size ? -1 : findFinalAnswerBlockIndex(state, answer, locale);
+  const answerBlocks = allProgressInBody ? new Set<number>() : answerClosingBlocks(state, answer, locale);
+  const finalTextBlockIndex = allProgressInBody || answerBlocks.size ? -1 : findFinalAnswerBlockIndex(state, answer, locale);
   for (const [blockIndex, block] of state.blocks.entries()) {
     if (block.kind === "tool") {
       // TodoWrite shows as the dedicated plan panel, not in the process list.
@@ -1074,7 +1136,7 @@ function condensedProcessPanel(
       parts.push(`- ${toolHeaderText(block.tool)}`);
       continue;
     }
-    if (answerBlocks.has(blockIndex)) {
+    if (allProgressInBody || answerBlocks.has(blockIndex)) {
       continue;
     }
     const text = cleanCardText(block.content, locale, { sources: state.webSources }).trim();
@@ -1217,7 +1279,7 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
       "run_goal_banner",
     ));
   }
-  const answer = cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
+  const answer = terminalCardAnswerText(state, locale);
   if (answer) {
     // Degrade commonly hits MID-RUN on exactly the long, tool-heavy turns the
     // rolling tail shipped for (their full card breaches Feishu's 30KB
@@ -1234,10 +1296,13 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
     ));
   }
 
+  const hasPreservedProgress = state.status !== "running" && answer.trim().length > 0;
   if (state.status === "interrupted") {
-    elements.push(noteElement(`_⏹ ${labels.interrupted}_`));
+    elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
+  } else if (state.status === "runtime_limit") {
+    elements.push({ ...noteElement(`_⏱ ${labels.runtimeLimit(state.runtimeLimitMinutes ?? 0, hasPreservedProgress)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "idle_timeout") {
-    elements.push(noteElement(`_⏱ ${labels.idleTimeout(state.idleTimeoutMinutes ?? 0)}_`));
+    elements.push({ ...noteElement(`_⏱ ${labels.idleTimeout(state.idleTimeoutMinutes ?? 0, hasPreservedProgress)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (
     (state.status === "error" || state.status === "partial" || state.status === "delivery_error")
     && state.errorText.trim()
@@ -1255,8 +1320,9 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
     elements.push(stopButtonElement(state, labels));
   }
 
+  const appRun = buildAppRunBundle(state);
   return constrainCoreCardTables({
-    ...(state.nativeRun ? { appRun: { summary: summarizeRun(state.nativeRun, state.status), ...(state.status === "done" && state.goalTurnEnded ? { goalTurnEnded: true } : {}), entries: state.nativeRun.entries } } : {}),
+    ...(appRun ? { appRun } : {}),
     schema: "2.0",
     config: {
       streaming_mode: false,
@@ -1282,9 +1348,11 @@ export function renderCoreRunCardMinimal(state: CoreRunState, locale: Locale = "
   const labels = runCardLabels(locale);
   const elements: unknown[] = [markdownElement(`**${runCardStatusLabel(state.status, labels, state.goalTurnEnded)}**`)];
   if (state.status === "interrupted") {
-    elements.push(noteElement(`_⏹ ${labels.interrupted}_`));
+    elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
+  } else if (state.status === "runtime_limit") {
+    elements.push({ ...noteElement(`_⏱ ${labels.runtimeLimit(state.runtimeLimitMinutes ?? 0, false)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "idle_timeout") {
-    elements.push(noteElement(`_⏱ ${labels.idleTimeout(state.idleTimeoutMinutes ?? 0)}_`));
+    elements.push({ ...noteElement(`_⏱ ${labels.idleTimeout(state.idleTimeoutMinutes ?? 0, false)}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (
     (state.status === "error" || state.status === "partial" || state.status === "delivery_error")
     && state.errorText.trim()
@@ -1296,8 +1364,9 @@ export function renderCoreRunCardMinimal(state: CoreRunState, locale: Locale = "
   } else {
     elements.push(noteElement(hostT(locale, "_完整回复见下方消息。_")));
   }
+  const appRun = buildAppRunBundle(state);
   return {
-    ...(state.nativeRun ? { appRun: { summary: summarizeRun(state.nativeRun, state.status), ...(state.status === "done" && state.goalTurnEnded ? { goalTurnEnded: true } : {}), entries: state.nativeRun.entries } } : {}),
+    ...(appRun ? { appRun } : {}),
     schema: "2.0",
     config: {
       streaming_mode: false,
@@ -1886,6 +1955,7 @@ function runCardStatusLabel(
   if (status === "error") return labels.error;
   if (status === "delivery_error") return labels.deliveryError;
   if (status === "interrupted") return labels.interruptedTitle;
+  if (status === "runtime_limit") return labels.runtimeLimitTitle;
   if (status === "idle_timeout") return labels.idleTimeoutTitle;
   return goalTurnEnded ? labels.goalTurnEnded : labels.done;
 }
@@ -1943,8 +2013,10 @@ function runCardLabels(locale: Locale): {
   empty: string;
   interrupted: string;
   interruptedTitle: string;
+  runtimeLimitTitle: string;
+  runtimeLimit: (mins: number, hasProgress: boolean) => string;
   idleTimeoutTitle: string;
-  idleTimeout: (mins: number) => string;
+  idleTimeout: (mins: number, hasProgress?: boolean) => string;
   footerThinking: string;
   footerCompacting: string;
   footerCheckpointing: string;
@@ -1973,8 +2045,21 @@ function runCardLabels(locale: Locale): {
     empty: hostT(locale, "（未返回内容）"),
     interrupted: hostT(locale, "已被中断"),
     interruptedTitle: hostT(locale, "已中断"),
+    runtimeLimitTitle: hostT(locale, "已达运行时限"),
+    runtimeLimit: (mins, hasProgress) => {
+      if (mins > 0) {
+        return hasProgress
+          ? hostT(locale, "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。", mins)
+          : hostT(locale, "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。", mins);
+      }
+      return hasProgress
+        ? hostT(locale, "本轮达到配置的运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。")
+        : hostT(locale, "本轮达到配置的运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。");
+    },
     idleTimeoutTitle: hostT(locale, "无响应已自动终止"),
-    idleTimeout: (mins) => hostT(locale, "{0} 分钟无响应，已自动终止", mins),
+    idleTimeout: (mins, hasProgress = false) => hasProgress
+      ? hostT(locale, "{0} 分钟无响应，已自动终止（以上仅是停止前的最后进展，并非最终结果；原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作）", mins)
+      : hostT(locale, "{0} 分钟无响应，已自动终止", mins),
     footerThinking: hostT(locale, "🧠 正在思考"),
     footerCompacting: hostT(locale, "正在压缩上下文"),
     footerCheckpointing: hostT(locale, "正在整理上下文摘要"),
@@ -2523,6 +2608,9 @@ function cardSummary(state: CoreRunState, locale: Locale): string {
   }
   if (state.status === "interrupted") {
     return hostT(locale, "已中断");
+  }
+  if (state.status === "runtime_limit") {
+    return hostT(locale, "已达运行时限");
   }
   if (state.status === "idle_timeout") {
     return hostT(locale, "无响应已终止");

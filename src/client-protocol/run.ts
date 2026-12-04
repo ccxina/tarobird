@@ -63,6 +63,25 @@ export function isGoalTurnEnded(block: { extra?: Record<string, unknown> }, run:
   const marker = goalTurnEndedSchema.safeParse(block.extra?.goalTurnEnded);
   return marker.success && marker.data.runId === run.id && marker.data.revision === run.revision;
 }
+/** Structured terminal stop reason kept outside strict v1 nativeRun so older clients
+ * still parse the run summary while current clients and wait callers can distinguish
+ * elapsed runtime limits, inactivity stops, and manual cancellations without parsing prose. */
+export const runStopReasonSchema = z.enum(["runtime_limit", "inactivity_timeout", "cancelled"]);
+export type RunStopReason = z.infer<typeof runStopReasonSchema>;
+export const runOutcomeHintSchema = z.object({
+  runId: runSummarySchema.shape.id,
+  revision: runSummarySchema.shape.revision,
+  reason: runStopReasonSchema,
+  limitMinutes: z.number().int().positive().max(100_000).optional(),
+}).strict();
+export type RunOutcomeHint = z.infer<typeof runOutcomeHintSchema>;
+export function runOutcomeHint(block: { extra?: Record<string, unknown> }, run: RunSummary): RunOutcomeHint | undefined {
+  if (block.extra?.scopedRun !== undefined) return undefined;
+  const parsed = runOutcomeHintSchema.safeParse(block.extra?.runOutcome);
+  if (!parsed.success || parsed.data.runId !== run.id || parsed.data.revision !== run.revision) return undefined;
+  if (parsed.data.reason === "cancelled") return run.phase === "stopped" ? parsed.data : undefined;
+  return run.phase === "interrupted" ? parsed.data : undefined;
+}
 /** Explicitly opt in to read-only scoped reports for rendering and lifecycle. */
 export function anyRun(block: { extra?: Record<string, unknown> }): RunSummary | undefined {
   const scoped = runSummarySchema.safeParse(block.extra?.scopedRun);

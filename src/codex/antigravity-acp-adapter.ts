@@ -177,6 +177,7 @@ type ToolState = {
   /** Internal Antigravity brain/<sessionId>/task.md artifact surfaced as TodoWrite plan. */
   isTaskArtifact?: boolean;
   lastDiffNewText?: string;
+  lastOutput?: string;
 };
 
 type PromptOutcome = { result?: PromptResponse; error?: unknown };
@@ -211,6 +212,10 @@ type Turn = {
   hasAsyncSubagent: boolean;
   /** The model completed an LLM step (`usage_update`) with no active foreground tool and is waiting for reactive wakeup. */
   awaitingReactiveWake: boolean;
+  /** True after a real tool/message/thought/plan update occurred since the last usage_update in this turn. */
+  sawStepSinceUsage: boolean;
+  /** Last context usage observed in this turn so identical repeating usage_update heartbeats do not mark foreground tools background. */
+  lastUsage?: { used: number; size: number };
   locale?: CodexUserMessageInput["locale"];
   onProgress?: CodexUserMessageInput["onProgress"];
   onEngineEvent?: CodexUserMessageInput["onEngineEvent"];
@@ -275,6 +280,8 @@ type Worker = {
   wake: Wake | null;
   promptSeq: number;
   tools: Map<string, ToolState>;
+  /** Bounded set of finished toolCallIds so duplicate/late notifications cannot re-emit results or extend inactivity without retaining tool output bodies. */
+  finishedTools: Set<string>;
   lastTaskMarkdown?: string;
   pendingPermissions: number;
   contextUsage?: { used: number; size: number };
@@ -334,8 +341,20 @@ const STOPPED_BY_USER = "Task was stopped by user";
 const DEFAULT_STEER_ADMISSION_TIMEOUT_MS = 10_000;
 const DEFAULT_COMMANDS_ADVERTISE_TIMEOUT_MS = 750;
 const MAX_NATIVE_COMMANDS = 500;
+const MAX_FINISHED_TOOLS_PER_WORKER = 512;
 /** Orchestration tools whose child agents/workflows/timers run inside `agy` without emitting parent ACP updates. */
 const SILENT_LONG_RUNNING_TOOLS = new Set(["run_workflow", "invoke_subagent", "schedule"]);
+
+/** True only when a tool carries explicit async/background/delegation evidence so an ordinary
+ * foreground tool followed by the turn's first `usage_update` never pauses inactivity monitoring. */
+function isExplicitBackgroundTool(tool: ToolState): boolean {
+  const name = tool.name || tool.title || "";
+  if (SILENT_LONG_RUNNING_TOOLS.has(name)) return true;
+  const input = asRecord(tool.rawInput);
+  if (!input) return false;
+  if (input.IsDaemon === true || input.isDaemon === true || input.run_in_background === true || input.background === true) return true;
+  return typeof input.WaitMsBeforeAsync === "number" && Number.isFinite(input.WaitMsBeforeAsync) && input.WaitMsBeforeAsync > 0;
+}
 
 function spawnsReactiveSubagent(tool: ToolState): boolean {
   const name = tool.name || tool.title || "";
@@ -918,7 +937,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     this.steerAdmissionTimeoutMs = options.steerAdmissionTimeoutMs ?? DEFAULT_STEER_ADMISSION_TIMEOUT_MS;
     this.commandsAdvertiseTimeoutMs = options.commandsAdvertiseTimeoutMs ?? DEFAULT_COMMANDS_ADVERTISE_TIMEOUT_MS;
     this.idleWorkerTtlMs = options.idleWorkerTtlMs ?? DEFAULT_IDLE_WORKER_TTL_MS;
-    this.turnTimeoutMs = options.turnTimeoutMs === undefined ? ANTIGRAVITY_ACP_TURN_TIMEOUT_MS : options.turnTimeoutMs;
+    // Ordinary Antigravity turns have no elapsed wall-time ceiling by default;
+    // verifiable progress keeps active turns running while the inactivity watchdog
+    // catches stalled work. An explicit positive turnTimeoutMs is still enforced.
+    this.turnTimeoutMs = options.turnTimeoutMs === undefined ? null : options.turnTimeoutMs;
     this.inactivityTimeoutMs = options.inactivityTimeoutMs === undefined ? ANTIGRAVITY_ACP_INACTIVITY_TIMEOUT_MS : options.inactivityTimeoutMs;
     const explicitSwarmMax = options.swarmMaxDurationMs !== undefined && Number.isFinite(options.swarmMaxDurationMs) && options.swarmMaxDurationMs > 0
       ? options.swarmMaxDurationMs
@@ -1574,7 +1596,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       throw new Error("Antigravity ACP subprocess did not expose stdio pipes");
     }
     let worker!: Worker;
-    const stream = createAcpStream(child.stdout, child.stdin, () => { if (worker) this.markActivity(worker); }, (error) => this.failWorker(worker, error));
+    // Raw transport traffic (pings, whitespace, non-progress notifications) must not
+    // reset an active turn's inactivity watchdog; only track idle worker liveness here.
+    const stream = createAcpStream(child.stdout, child.stdin, () => {
+      if (worker && !worker.turn) worker.lastActivityAt = Date.now();
+    }, (error) => this.failWorker(worker, error));
     const connection = acpClient()
       .onNotification(acpMethods.client.session.update, ({ params }) => { this.handleUpdate(worker, params); })
       .onRequest(acpMethods.client.session.requestPermission, ({ params }) => this.handlePermission(worker, params))
@@ -1583,7 +1609,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     worker = {
       child, connection, sessionId: null, workspacePath: workspace, launchKey, configOptions: [], planModeRequested: false, announceSession: false, turn: null, reserved: false,
       commandCloseWaiters: new Set(), wake: null, promptSeq: 0,
-      tools: new Map(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
+      tools: new Map(), finishedTools: new Set(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
     };
     this.workers.set(requestedId, worker);
     const decoder = new TextDecoder();
@@ -1708,7 +1734,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     return new Promise<CodexAdapterResponse>((resolve, reject) => {
       const turn: Turn = {
         worker, wholeTurnApproval, prompts: [], text: "", usage: undefined, toolSeen: false, permissionTools: new Map(), compact: input.text.trim() === "/compact",
-        hasAsyncSubagent: false, awaitingReactiveWake: false, locale: input.locale,
+        hasAsyncSubagent: false, awaitingReactiveWake: false, sawStepSinceUsage: false, locale: input.locale,
         onProgress: input.onProgress, onEngineEvent: input.onEngineEvent, onApprovalRequest: wholeTurnApproval ? undefined : input.onApprovalRequest,
         approvals: new AbortController(), eventChain: Promise.resolve(), stopRequested: false,
         timeoutsDisabled: input.disableRuntimeTimeout === true, done: false, resolve, reject,
@@ -1762,7 +1788,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const entry: PromptEntry = { seq: ++worker.promptSeq, settled: false, ...(admission ? { admission, steer: true } : {}) };
     turn.prompts.push(entry);
     turn.awaitingReactiveWake = false;
-    this.markActivity(worker);
+    this.markTurnProgress(worker, turn);
     worker.connection.agent.request(acpMethods.agent.session.prompt, { sessionId: worker.sessionId!, prompt }).then(
       (result) => this.promptSettled(turn, entry, { result }),
       (error: unknown) => this.promptSettled(turn, entry, { error }),
@@ -2108,7 +2134,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private armTimers(turn: Turn): void {
     if (turn.timeoutsDisabled) return;
     this.armTotalTimeout(turn);
-    this.armInactivity(turn);
+    this.resetInactivity(turn);
   }
 
   private armTotalTimeout(turn: Turn): void {
@@ -2121,7 +2147,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     turn.totalTimer.unref?.();
   }
 
-  /** Hard total turn ceiling: never re-armed indefinitely, even while a swarm is active. */
+  /** Hard total turn ceiling when explicitly configured; never re-armed indefinitely. */
   private async onTotalTimeout(turn: Turn): Promise<void> {
     if (turn.done || turn.stopRequested || turn.worker.removed) return;
     if (turn.worker.swarm?.active && !turn.worker.swarm.stoppedByUser && !turn.worker.swarm.timedOut) {
@@ -2150,7 +2176,9 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     return !hasForegroundTool && turn.hasAsyncSubagent && turn.awaitingReactiveWake;
   }
-  private armInactivity(turn: Turn): void {
+
+  /** Start or restart the inactivity countdown from zero (only on verifiable turn progress or wait exit). */
+  private resetInactivity(turn: Turn): void {
     if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
     turn.inactivityTimer = undefined;
     if (turn.done || turn.timeoutsDisabled || !this.inactivityTimeoutMs || this.inactivityTimeoutMs <= 0) return;
@@ -2161,17 +2189,35 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     turn.inactivityTimer.unref?.();
   }
 
+  /** Pause inactivity during legitimate silent waits and resume when exiting one,
+   * without extending an already-running countdown on non-progress notifications. */
+  private syncInactivity(turn: Turn): void {
+    if (turn.done || turn.timeoutsDisabled || !this.inactivityTimeoutMs || this.inactivityTimeoutMs <= 0 || this.hasSilentLongRunningWait(turn)) {
+      if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
+      turn.inactivityTimer = undefined;
+      return;
+    }
+    if (!turn.inactivityTimer) {
+      this.resetInactivity(turn);
+    }
+  }
+
   /** Pause inactivity only while swarm work is genuinely executing and within the hard total ceiling.
    * Permanently `paused` (quota-exhausted) or all-`waiting` idle swarms do not bypass inactivity timeout. */
   private async onInactivityTimeout(turn: Turn): Promise<void> {
     if (turn.done || turn.stopRequested || turn.worker.removed) return;
     if (await this.hasGenuinelyActiveSwarmWithinCap(turn.worker)) {
-      this.armInactivity(turn);
+      this.resetInactivity(turn);
       return;
     }
     if (turn.worker.swarm?.active && !turn.worker.swarm.stoppedByUser && !turn.worker.swarm.timedOut) {
+      const exceededSwarmCap = !this.isSwarmWithinHardCap(turn.worker.swarm);
       this.markSwarmEnded(turn.worker.swarm, "timeout", turn.worker.sessionId);
       this.clearSwarmCeilingTimer(turn.worker);
+      if (exceededSwarmCap) {
+        await this.closeWorker(turn.worker, new Error(`Antigravity ACP swarm timed out after ${Math.max(1, Math.round(this.swarmMaxDurationMs / 60_000))} minutes`));
+        return;
+      }
     }
     await this.closeWorker(turn.worker, new Error(`Antigravity ACP turn became inactive after ${Math.max(1, Math.round(this.inactivityTimeoutMs! / 60_000))} minutes`));
   }
@@ -2181,9 +2227,9 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     turn.totalTimer = turn.inactivityTimer = turn.stopTimer = undefined;
   }
 
-  private markActivity(worker: Worker): void {
+  private markTurnProgress(worker: Worker, turn: Turn | null | undefined): void {
     worker.lastActivityAt = Date.now();
-    if (worker.turn) this.armInactivity(worker.turn);
+    if (turn && worker.turn === turn && !turn.done) this.resetInactivity(turn);
   }
 
   protected emit(turn: Turn, event: EngineStreamEvent): void {
@@ -2194,11 +2240,17 @@ export class AntigravityAcpAdapter implements CodexAdapter {
 
   private handleUpdate(worker: Worker, notification: SessionNotification): void {
     if (!worker || worker.removed || notification.sessionId !== worker.sessionId) return;
-    this.markActivity(worker);
     const update = notification.update as unknown as Record<string, unknown>;
     const kind = update.sessionUpdate;
+    const turn = worker.turn;
+    let usageChanged = false;
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && typeof update.size === "number") worker.contextUsage = { used: update.used, size: update.size };
+      if (typeof update.used === "number" && typeof update.size === "number") {
+        const prevUsage = turn ? turn.lastUsage : worker.contextUsage;
+        usageChanged = prevUsage?.used !== update.used || prevUsage?.size !== update.size;
+        worker.contextUsage = { used: update.used, size: update.size };
+        if (turn) turn.lastUsage = { used: update.used, size: update.size };
+      }
     } else if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
       worker.currentModeId = update.currentModeId;
       if (update.currentModeId === "default") worker.planModeRequested = false;
@@ -2215,13 +2267,14 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       for (const notify of this.commandWaiters) notify();
       this.commandWaiters.clear();
     }
-    const turn = worker.turn;
+    let madeProgress = false;
     if (kind === "tool_call" || kind === "tool_call_update") {
-      if (turn) turn.awaitingReactiveWake = false;
-      this.trackTool(worker, update, turn);
-    }
-    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
-      if (turn) turn.awaitingReactiveWake = false;
+      const toolProgressed = this.trackTool(worker, update, turn);
+      if (toolProgressed && turn) {
+        turn.awaitingReactiveWake = false;
+        turn.sawStepSinceUsage = true;
+        madeProgress = true;
+      }
     }
     const swarmToolAction = isSwarmToolName(update.name)
       ? (typeof asRecord(update.rawInput)?.action === "string" ? String(asRecord(update.rawInput)!.action).trim().toLowerCase() : undefined)
@@ -2261,32 +2314,75 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         applySwarmAcpUpdate(worker.swarm, updateWithWorker, Date.now(), { hasOtherOpenWorkerTools });
       }
     }
-    if (kind === "usage_update") {
-      // A model call after a still-running tool means the model left it running in the background.
-      for (const tool of worker.tools.values()) if (tool.status === "pending" || tool.status === "in_progress") tool.background = true;
+    if (kind === "usage_update" && (!turn || (turn.sawStepSinceUsage && usageChanged))) {
+      if (turn) turn.sawStepSinceUsage = false;
+      // During an active turn, only promote tools carrying explicit async/background/delegation evidence
+      // so a plain foreground tool followed by the turn's first usage_update never pauses inactivity.
+      for (const tool of worker.tools.values()) {
+        if ((tool.status === "pending" || tool.status === "in_progress") && (!turn || isExplicitBackgroundTool(tool))) {
+          tool.background = true;
+        }
+      }
       if (turn && turn.hasAsyncSubagent) turn.awaitingReactiveWake = true;
     }
-    if (!turn) this.trackWake(worker, kind, update);
-    // A finished call is no longer needed: its result and any wake-up owner were taken above.
+    if (!turn) {
+      worker.lastActivityAt = Date.now();
+      this.trackWake(worker, kind, update);
+    }
+    // A finished call is no longer active: retain only its bounded toolCallId so duplicate/late
+    // updates cannot recreate it, re-emit tool_result, or extend inactivity without retaining output payloads.
     if ((kind === "tool_call" || kind === "tool_call_update") && (update.status === "completed" || update.status === "failed") && typeof update.toolCallId === "string") {
+      if (worker.tools.has(update.toolCallId)) {
+        worker.finishedTools.delete(update.toolCallId);
+        worker.finishedTools.add(update.toolCallId);
+        while (worker.finishedTools.size > MAX_FINISHED_TOOLS_PER_WORKER) {
+          const oldest = worker.finishedTools.values().next().value;
+          if (oldest === undefined) break;
+          worker.finishedTools.delete(oldest);
+        }
+      }
       worker.tools.delete(update.toolCallId);
     }
-    // Re-sync the inactivity timer after worker.tools reflects newly started, backgrounded, or finished tools.
-    if (turn) this.armInactivity(turn);
-    if (!turn) return;
-    const sessionId = worker.sessionId!;
-    if (kind === "agent_message_chunk") {
-      const content = asRecord(update.content);
-      if (content?.type !== "text" || typeof content.text !== "string" || !content.text) return;
-      turn.text += content.text;
-      try { turn.onProgress?.(turn.text); } catch { /* Progress rendering cannot fail the turn. */ }
-      this.emit(turn, { type: "assistant_text", text: content.text, delta: true, sessionId });
-    } else if (kind === "agent_thought_chunk") {
-      const content = asRecord(update.content);
-      if (content?.type === "text" && typeof content.text === "string" && content.text) this.emit(turn, { type: "thinking", text: content.text, sessionId });
-    } else if (kind === "plan") {
-      const plan = parseAcpPlanSummary(update.entries);
-      if (plan.todos.length) this.emitPlan(turn, sessionId, plan);
+    if (turn) {
+      const sessionId = worker.sessionId!;
+      if (kind === "agent_message_chunk") {
+        const content = asRecord(update.content);
+        if (content?.type === "text" && typeof content.text === "string" && content.text) {
+          turn.text += content.text;
+          try { turn.onProgress?.(turn.text); } catch { /* Progress rendering cannot fail the turn. */ }
+          this.emit(turn, { type: "assistant_text", text: content.text, delta: true, sessionId });
+          if (content.text.trim().length > 0) {
+            turn.awaitingReactiveWake = false;
+            turn.sawStepSinceUsage = true;
+            madeProgress = true;
+          }
+        }
+      } else if (kind === "agent_thought_chunk") {
+        const content = asRecord(update.content);
+        if (content?.type === "text" && typeof content.text === "string" && content.text) {
+          this.emit(turn, { type: "thinking", text: content.text, sessionId });
+          if (content.text.trim().length > 0) {
+            turn.awaitingReactiveWake = false;
+            turn.sawStepSinceUsage = true;
+            madeProgress = true;
+          }
+        }
+      } else if (kind === "plan") {
+        const plan = parseAcpPlanSummary(update.entries);
+        if (plan.todos.length) {
+          const prevPlan = turn.lastPlanJson;
+          this.emitPlan(turn, sessionId, plan);
+          if (turn.lastPlanJson !== prevPlan) {
+            turn.awaitingReactiveWake = false;
+            turn.sawStepSinceUsage = true;
+            madeProgress = true;
+          }
+        }
+      }
+      // Only verifiable turn progress resets the inactivity countdown; non-progress
+      // notifications (e.g. heartbeats or unchanged status) only sync wait pauses.
+      if (madeProgress) this.markTurnProgress(worker, turn);
+      else this.syncInactivity(turn);
     }
   }
 
@@ -2355,15 +2451,24 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     try { void Promise.resolve(handler(event)).catch(() => undefined); } catch { /* Delivery is best-effort here; the Host ledgers it. */ }
   }
 
-  private trackTool(worker: Worker, update: Record<string, unknown>, turn: Turn | null): void {
+  private trackTool(worker: Worker, update: Record<string, unknown>, turn: Turn | null): boolean {
     const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-    if (!id) return;
+    if (!id) return false;
     const now = Date.now();
     let tool = worker.tools.get(id);
+    if (!tool && worker.finishedTools.has(id)) {
+      // Duplicate or late update for an already-finished tool call: ignore without re-emitting or extending inactivity.
+      return false;
+    }
+    const isNew = !tool;
     if (!tool) {
       tool = { id, token: randomUUID(), name: "", status: "pending", startedAt: now, updatedAt: now, ...(turn ? { turn } : {}), background: !turn, emittedUse: false, emittedResult: false, emittedPermission: false };
       worker.tools.set(id, tool);
     }
+    const prevStatus = tool.status;
+    const prevDiff = tool.lastDiffNewText;
+    const prevOutput = tool.lastOutput;
+    const prevTaskMd = worker.lastTaskMarkdown;
     const owner = tool.turn && !tool.turn.done ? tool.turn : undefined;
     const permissionMeta = owner?.permissionTools.get(id);
     if (permissionMeta) {
@@ -2387,6 +2492,9 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         if (rec?.type === "diff" && typeof rec.newText === "string") tool.lastDiffNewText = rec.newText;
       }
     }
+    const nextOutput = toolText(update);
+    const hasNewOutput = nextOutput !== undefined && nextOutput.trim().length > 0 && nextOutput !== prevOutput;
+    if (nextOutput !== undefined) tool.lastOutput = nextOutput;
     tool.updatedAt = now;
     const taskPlan = extractAntigravityTaskPlan(update, worker.sessionId ?? "", worker.lastTaskMarkdown, {
       toolKind: tool.kind,
@@ -2404,11 +2512,16 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (tool.status === "completed" || tool.status === "failed") {
       owner?.permissionTools.delete(id);
     }
-    if (!owner) return;
+    if (!owner) return false;
+    const isOwnerTurn = owner === turn;
+    const statusChanged = tool.status !== prevStatus;
+    const diffChanged = tool.lastDiffNewText !== prevDiff;
+    const taskPlanChanged = Boolean(taskPlan?.isTaskArtifact && taskPlan.markdown !== undefined && taskPlan.markdown !== prevTaskMd);
+    const substantive = isOwnerTurn && (isNew || statusChanged || hasNewOutput || diffChanged || taskPlanChanged);
     const sessionId = worker.sessionId!;
     if (tool.isTaskArtifact) {
       if (taskPlan?.todos.length) this.emitPlan(owner, sessionId, taskPlan);
-      if (!tool.emittedUse && !tool.emittedPermission) return;
+      if (!tool.emittedUse && !tool.emittedPermission) return substantive;
       owner.toolSeen = true;
       const toolName = tool.name || tool.title || "Antigravity tool";
       if (tool.emittedPermission && !tool.emittedUse && tool.status === "in_progress") {
@@ -2417,7 +2530,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       }
       if ((tool.status === "completed" || tool.status === "failed") && !tool.emittedResult) {
         tool.emittedResult = true;
-        const output = toolText(update);
+        const output = nextOutput;
         const exitCode = asRecord(update.rawOutput)?.exit_code;
         this.emit(owner, {
           type: "tool_result", toolName, toolUseId: id,
@@ -2426,7 +2539,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           isError: tool.status === "failed", sessionId,
         });
       }
-      return;
+      return substantive;
     }
     owner.toolSeen = true;
     const toolName = tool.name || tool.title || "Antigravity tool";
@@ -2439,7 +2552,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       if (tool.status === "completed" && spawnsReactiveSubagent(tool)) {
         owner.hasAsyncSubagent = true;
       }
-      const output = toolText(update);
+      const output = nextOutput;
       const exitCode = asRecord(update.rawOutput)?.exit_code;
       this.emit(owner, {
         type: "tool_result", toolName, toolUseId: id,
@@ -2448,11 +2561,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         isError: tool.status === "failed", sessionId,
       });
     }
+    return substantive;
   }
 
   private async handlePermission(worker: Worker, request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     if (!worker || worker.removed || request.sessionId !== worker.sessionId) return { outcome: { outcome: "cancelled" } };
-    this.markActivity(worker);
     const option = (kind: string) => request.options.find((candidate) => candidate.kind === kind)?.optionId;
     const reject = option("reject_once");
     const turn = worker.turn;
@@ -2462,6 +2575,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (!turn || turn.done || turn.stopRequested || !ask) {
       return reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } };
     }
+    worker.lastActivityAt = Date.now();
     const toolCall = request.toolCall as unknown as Record<string, unknown>;
     const trackedTool = typeof toolCall.toolCallId === "string" ? worker.tools.get(toolCall.toolCallId) : undefined;
     const workerName = extractWorkerAttribution(request, trackedTool?.workerName);
@@ -2512,7 +2626,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       this.emit(turn, { type: "permission_request", toolName, toolInput: approval.toolInput, toolUseId: toolCall.toolCallId, sessionId: worker.sessionId! });
     }
     worker.pendingPermissions += 1;
-    this.armInactivity(turn);
+    this.syncInactivity(turn);
     let decision: EngineApprovalDecision;
     try {
       decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
@@ -2520,7 +2634,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       decision = { behavior: "deny" };
     } finally {
       worker.pendingPermissions = Math.max(0, worker.pendingPermissions - 1);
-      if (worker.turn === turn && !turn.done) this.armInactivity(turn);
+      if (worker.turn === turn && !turn.done) this.markTurnProgress(worker, turn);
     }
     if (turn.done || turn.stopRequested || worker.removed || worker.closing) return { outcome: { outcome: "cancelled" } };
     if (decision.behavior === "allow") {
@@ -2542,12 +2656,12 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (!worker || worker.removed || !CreateElicitationRequestGuard.isForm(request) || !("sessionId" in request) || request.sessionId !== worker.sessionId) {
       return { action: "cancel" };
     }
-    this.markActivity(worker);
     const turn = worker.turn;
     // An elicitation request arriving while no turn owns this session has no
     // owner who could answer it: decline cleanly rather than borrowing a previous turn's handler.
     const ask = turn?.onApprovalRequest;
     if (!turn || turn.done || turn.stopRequested || !ask) return { action: "decline" };
+    worker.lastActivityAt = Date.now();
     const workerName = extractWorkerAttribution(request);
 
     const properties = request.requestedSchema.properties ?? {};
@@ -2700,7 +2814,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       abortSignal: turn.approvals.signal,
     };
     worker.pendingPermissions += 1;
-    this.armInactivity(turn);
+    this.syncInactivity(turn);
     let decision: EngineApprovalDecision;
     try {
       decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
@@ -2708,7 +2822,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       decision = { behavior: "deny" };
     } finally {
       worker.pendingPermissions = Math.max(0, worker.pendingPermissions - 1);
-      if (worker.turn === turn && !turn.done) this.armInactivity(turn);
+      if (worker.turn === turn && !turn.done) this.markTurnProgress(worker, turn);
     }
     if (turn.done || turn.stopRequested || worker.removed || worker.closing) return { action: "cancel" };
     if (decision.behavior !== "allow") return { action: "decline" };

@@ -413,10 +413,13 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     try {
       if (channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
       await handleCoreMessage({ channel, bridge: agentBus?.bridge ?? bridge, runtime: agentBus?.runtime ?? messageRuntime, stateDir: options.stateDir, instanceName: options.botId, message, requireMentionInGroup: options.requireMentionInGroup ?? true, ...(sessionWorkspaceOverride ? { workspaceOverride: sessionWorkspaceOverride } : {}) });
+      // Never infer success when a handled turn finishes without explicit terminal evidence.
+      if (!channel.hasRecordedTurnOutcome()) channel.recordTurnOutcome({ outcome: "incomplete" });
     }
     catch (error) {
       failure = error;
       if (!(error instanceof GatewaySessionBindingError)) throw error;
+      channel.recordTurnOutcome({ outcome: "failed" });
       await channel.transport.request("publish", { id: `msg_${randomUUID()}`, conversationId: message.chatId, replyTo: message.messageId, blocks: [{ type: "text", text: error.userMessage(await resolveCoreLocale(options.stateDir)) }], version: 1, status: "error" });
     } finally { if (!(failure instanceof ReceiptDeferredError)) await agentBus?.finish(failure); }
   });

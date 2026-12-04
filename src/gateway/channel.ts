@@ -13,7 +13,8 @@ import { transcriptionStateSchema } from "../client-protocol/voice-presentation.
 import { publicThinkingPreview } from "../client-protocol/run-thinking.js";
 import { publicPlanPreview, runPlanActivity } from "../client-protocol/run-plan.js";
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
-import { RUN_CAPABILITY, RUN_SCOPES_CAPABILITY, isRunActive, anyRun, nativeRun, runSummarySchema, scopedJournal, type RunEntry, type ScopedJournal } from "../client-protocol/run.js";
+import { RUN_CAPABILITY, RUN_SCOPES_CAPABILITY, isRunActive, anyRun, nativeRun, runOutcomeHintSchema, runSummarySchema, scopedJournal, type RunEntry, type ScopedJournal } from "../client-protocol/run.js";
+import { deliveryTurnOutcomeSchema, type DeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 import { routeAlertSchema } from "../hub/route-monitor.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { widgetBlock, type WidgetInput } from "../client-protocol/widget.js";
@@ -38,7 +39,7 @@ import type { AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { groupDiscussionPrompt } from "./group-discussion.js";
 import type { CronExecutor } from "../runtime/cron-scheduler.js";
 
-const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void; turnConfigReady?: () => void }>();
+const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; admit?: () => void; turnConfigReady?: () => void; turnOutcome?: DeliveryTurnOutcome }>();
 const inputSchema = z.object({ widget: z.unknown().optional(), text: z.string().optional(), markdown: z.string().optional(), card: z.unknown().optional(), post: z.unknown().optional(), image: z.unknown().optional(), file: z.unknown().optional(), audio: z.unknown().optional(), video: z.unknown().optional() });
 /** Upload failed before any publish request. Safe to repair with a new call ID. */
 export class GatewayArtifactUploadError extends Error {
@@ -72,6 +73,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     } catch { return undefined; }
   }
   isConversationProcessing(conversationId: string): boolean { return [...this.processingConversations.values()].includes(conversationId); }
+  recordTurnOutcome(outcome: DeliveryTurnOutcome): void {
+    const activeTurn = context.getStore();
+    if (!activeTurn) return;
+    const parsed = deliveryTurnOutcomeSchema.safeParse(outcome);
+    if (parsed.success) activeTurn.turnOutcome = parsed.data;
+  }
+  hasRecordedTurnOutcome(): boolean { return context.getStore()?.turnOutcome !== undefined; }
   private readonly processingAgentBus = new Map<string, string>();
   private readonly admissions = new Map<string, Promise<void>>();
   private readonly pendingTurnStartups = new Map<string, Promise<void>>();
@@ -128,7 +136,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       const resolvedTicketNotice = typeof ticketNotice === "boolean"
         ? ticketNotice
         : message.authorType === "user" && !!message.botSource && /^tn_/.test(message.clientMsgId ?? "") && /^tk_/.test(message.botSource.requestId);
-      const task = withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit, turnConfigReady }, async () => {
+      const turnContext = { conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), admit, turnConfigReady, turnOutcome: undefined as DeliveryTurnOutcome | undefined };
+      const task = withChannelProfile("gateway", () => context.run(turnContext, async () => {
         try {
           await previous;
           // If restart/drain paused admission while waiting behind an earlier
@@ -168,12 +177,15 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           // lookups, abort without side effects and restore the prior receipt state.
           if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
           for (const listener of this.events.listeners("message")) await (listener as (value: NormalizedMessage) => Promise<void>)(normalized);
-          return null;
+          return turnContext.turnOutcome ? { turnOutcome: turnContext.turnOutcome } : null;
           }, 0, assertAdmitted);
           if (!receipt.ok) {
             await transport.request("delivery.fail", { messageId: message.id, reason: receipt.error === "operation_interrupted" ? "interrupted" : "failed" });
           }
-          await transport.request("ack", { messageId: message.id });
+          const receiptOutcome = receipt.ok && receipt.result && typeof receipt.result === "object" && !Array.isArray(receipt.result)
+            ? deliveryTurnOutcomeSchema.safeParse((receipt.result as { turnOutcome?: unknown }).turnOutcome).data
+            : undefined;
+          await transport.request("ack", { messageId: message.id, ...(receiptOutcome ? { turnOutcome: receiptOutcome } : {}) });
           transport.deliverySettled();
           // The boot sweep deliberately skips pending inputs. A cached success
           // retires that fence without executing the turn, so sweep once more
@@ -528,7 +540,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const taskLabel = scopedTaskLabelSchema.safeParse(appScopedTask);
     if (taskLabel.success) translated = { ...translated, extra: { ...translated.extra, scopedTask: taskLabel.data } };
     if (!this.transport.capabilities?.includes(RUN_CAPABILITY) || !appRun) return { block: translated };
-    const bundle = appRun as { summary: unknown; entries: RunEntry[]; background?: boolean; goalTurnEnded?: boolean };
+    const bundle = appRun as {
+      summary: unknown;
+      entries: RunEntry[];
+      background?: boolean;
+      goalTurnEnded?: boolean;
+      runOutcome?: { reason?: unknown; limitMinutes?: unknown };
+    };
     const scopesSupported = this.transport.capabilities.includes(RUN_SCOPES_CAPABILITY);
     // Old clients must keep the static background report: nativeRun exposes
     // conversation-level stop controls that could cancel a newer foreground turn.
@@ -579,11 +597,23 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const plan = !bundle.background ? publicPlanPreview(bundle.entries, summary) : undefined;
     const goalTurnEnded = !bundle.background && bundle.goalTurnEnded === true && summary.phase === "done"
       ? { runId: summary.id, revision: summary.revision } : undefined;
+    const parsedOutcome = !bundle.background && bundle.runOutcome
+      ? runOutcomeHintSchema.safeParse({
+          runId: summary.id,
+          revision: summary.revision,
+          reason: bundle.runOutcome.reason,
+          ...(bundle.runOutcome.limitMinutes !== undefined ? { limitMinutes: bundle.runOutcome.limitMinutes } : {}),
+        })
+      : undefined;
+    const runOutcome = parsedOutcome?.success
+      && (parsedOutcome.data.reason === "cancelled" ? summary.phase === "stopped" : summary.phase === "interrupted")
+      ? parsedOutcome.data
+      : undefined;
     // A presentation hint for bound background reports only, bound to this
     // scoped summary. Each member keeps its own message, journal and status.
     const group = scopesSupported && bundle.background && background.success && background.data.origin === "bound" && this.transport.capabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY)
       ? backgroundTaskGroupSourceSchema.safeParse(appScopedGroup) : undefined;
-    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
+    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {

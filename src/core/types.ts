@@ -68,6 +68,9 @@ export interface CoreChannelLike {
   /** Prepare the authenticated session inside the queue. A group routed to a
    * member's conversation can return that conversation for engine workspace selection. */
   prepareConversation?(chatId: string): Promise<void | { boundConversationId: string; workspacePath?: string }>;
+  /** Record the authoritative terminal outcome for the current input turn so the
+   * Hub can persist it alongside the delivery ack even if run-card publishing failed. */
+  recordTurnOutcome?(outcome: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): void;
   canSteerConversation?(chatId: string): Promise<boolean>;
   conversationWorkspace?(conversationId: string): Promise<string | undefined>;
   profile?: import("./channel-profile.js").ChannelProfile;

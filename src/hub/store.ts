@@ -10,7 +10,7 @@ import { nativeInputProgressSchema } from "../client-protocol/native-input.js";
 import { steeringApplicationSchema } from "../client-protocol/steering-outcome.js";
 import { deletedMessage, deleteMessagesSchema, personalMessageEvent, messageEventId } from "../client-protocol/message-deletion.js";
 import { MAX_CLEAR_MESSAGES, MESSAGE_CLEAR_ACTIVE, clearMessagesInputSchema, hasPendingCardAction, type ClearMessagesInput, type ClearMessagesPlan, type ClearMessagesResult } from "../client-protocol/message-clear.js";
-import { isRunActive, anyRun, nativeRun, scopedJournal, runSummarySchema } from "../client-protocol/run.js";
+import { isGoalTurnEnded, isRunActive, anyRun, nativeRun, scopedJournal, runSummarySchema } from "../client-protocol/run.js";
 import { RUN_PLAN_ACTIVITY, runPlanActivity, runPlanPreview } from "../client-protocol/run-plan.js";
 import { runChangesSummarySchema } from "../client-protocol/run-changes.js";
 import { backgroundTaskGroup } from "../client-protocol/background-task-group.js";
@@ -1669,7 +1669,114 @@ export class HubStore {
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
   pendingForBot(botId: string): Promise<Message[]> { return this.db.serial(async () => (await this.db.all<MessageRow>("SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' ORDER BY m.created_at,m.rowid", [botId])).map((r) => this.decodeMessage(r))); }
-  async acknowledgeDelivery(botId: string, id: string): Promise<void> { await this.db.serial(() => this.db.run("UPDATE deliveries SET status='accepted' WHERE message_id=? AND bot_id=? AND status='pending'", [id, botId])); }
+  async acknowledgeDelivery(botId: string, id: string, outcome?: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Promise<void> {
+    const encoded = outcome ? JSON.stringify(outcome) : null;
+    const events = await this.db.transaction(async () => {
+      const delivery = await this.db.get<{ status: string; conversation_id: string }>(
+        "SELECT d.status, m.conversation_id FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.message_id=? AND d.bot_id=?",
+        [id, botId],
+      );
+      if (!delivery || delivery.status !== "pending") return [] as HubEvent[];
+      await this.db.run(
+        "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
+        [encoded, id, botId],
+      );
+      if (!outcome) return [] as HubEvent[];
+      // Settle any stale foreground run card whose terminal patch failed so conversation
+      // history does not stay frozen in an active phase (`answering`/`working`). Bound
+      // background (`scopedRun`) cards remain untouched while live subagents still run.
+      const rows = await this.db.all<MessageRow>(
+        "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted'",
+        [delivery.conversation_id, id, botId],
+      );
+      const settled: HubEvent[] = [];
+      for (const row of rows) {
+        const old = this.decodeMessage(row);
+        const hasStaleForeground = old.blocks.some((b) => {
+          if (b.type !== "card" || b.extra?.scopedRun !== undefined) return false;
+          const run = nativeRun(b);
+          return Boolean(run && isRunActive(run.phase));
+        });
+        if (!hasStaleForeground) continue;
+        const updated = this.settledForegroundRunMessage(old, outcome);
+        await this.saveMessage(updated);
+        settled.push(await this.append(updated.conversationId, "message.updated", updated));
+      }
+      return settled;
+    });
+    for (const event of events) this.emit(event);
+  }
+  private settledForegroundRunMessage(old: Message, outcome: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Message {
+    const now = Date.now();
+    const phase = outcome.outcome === "completed"
+      ? "done"
+      : outcome.outcome === "cancelled"
+        ? "stopped"
+        : outcome.outcome === "failed"
+          ? "error"
+          : "interrupted";
+    const summary = outcome.outcome === "runtime_limit"
+      ? "已达运行时限"
+      : outcome.outcome === "inactivity_timeout"
+        ? "无响应已自动停止"
+        : outcome.outcome === "cancelled"
+          ? "已停止"
+          : outcome.outcome === "failed"
+            ? "执行失败"
+            : outcome.outcome === "completed"
+              ? "已完成"
+              : "处理已中断";
+    const blocks = old.blocks.map((block): Block => {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) return block;
+      const run = nativeRun(block);
+      if (!run || !isRunActive(run.phase)) return block;
+      const nextRevision = run.revision + 1;
+      const nextRun: Record<string, Json> = {
+        ...(JSON.parse(JSON.stringify(run)) as Record<string, Json>),
+        phase,
+        revision: nextRevision,
+        updatedAt: now,
+        endedAt: now,
+      };
+      // Mirror summarizeRun: a settled terminal summary never retains stale active `current` metadata.
+      delete nextRun.current;
+      const runOutcome = outcome.outcome === "runtime_limit" || outcome.outcome === "inactivity_timeout" || outcome.outcome === "cancelled"
+        ? {
+            runId: run.id,
+            revision: nextRevision,
+            reason: outcome.outcome,
+            ...(outcome.limitMinutes !== undefined ? { limitMinutes: outcome.limitMinutes } : {}),
+          }
+        : undefined;
+      const extra: Record<string, Json> = { ...(block.extra ?? {}), nativeRun: nextRun };
+      if (runOutcome) extra.runOutcome = runOutcome;
+      else delete extra.runOutcome;
+      // Keep revision-bound sibling metadata coherent across the revision bump.
+      const existingPlan = runPlanPreview(block, run);
+      if (existingPlan) extra.nativeRunPlan = { ...existingPlan, revision: nextRevision };
+      else delete extra.nativeRunPlan;
+      // Live thinking preview is only valid while a run is active.
+      delete extra.nativeRunThinking;
+      if (phase === "done" && isGoalTurnEnded(block, run)) {
+        extra.goalTurnEnded = { runId: run.id, revision: nextRevision };
+      } else {
+        delete extra.goalTurnEnded;
+      }
+      const existingSync = scopedJournal(block, run);
+      if (existingSync) extra.scopedJournal = { ...existingSync, revision: nextRevision };
+      const existingChanges = runChangesSummarySchema.safeParse(block.extra?.runChanges);
+      if (existingChanges.success && existingChanges.data.runId === run.id && existingChanges.data.revision === run.revision) {
+        extra.runChanges = {
+          ...existingChanges.data,
+          revision: nextRevision,
+          ...(phase !== "done" ? { partial: true } : {}),
+        };
+      }
+      if (phase !== "done") delete extra[RUN_PLAN_ACTIVITY];
+      return { ...block, summary, extra };
+    });
+    return { ...old, version: old.version + 1, status: "complete", blocks };
+  }
   /** Close one failed input atomically. A disconnected socket alone is not a
    * failed turn: only its owning instance's durable receipt takes this path. */
   async failDelivery(botId: string, messageId: string, reason: "interrupted" | "failed"): Promise<void> {

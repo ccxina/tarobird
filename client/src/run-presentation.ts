@@ -1,4 +1,4 @@
-import type { RunEntry, RunScope, RunSummary } from "../../src/client-protocol/run.js";
+import type { RunEntry, RunOutcomeHint, RunScope, RunSummary } from "../../src/client-protocol/run.js";
 import { runToolAction, runToolLabels } from "../../src/client-protocol/run-tools.js";
 import { t } from "./i18n.js";
 import type { Block } from "../../src/client-protocol/index.js";
@@ -34,7 +34,8 @@ export function codexAgentStatus(status: string): string {
 export function runProse(block: Extract<Block, { type: "card" }>) {
   const background = backgroundTaskNotice(block);
   return block.elements.filter((entry, index) => index > 0 && entry.type === "markdown" && entry.text
-    && entry.id !== "run_legacy_footer" && entry.id !== "run_background_note" && !(background && entry.id === "background_context"));
+    && entry.id !== "run_legacy_footer" && entry.id !== "run_background_note" && entry.id !== "run_stop_notice"
+    && !(background && entry.id === "background_context"));
 }
 /** A literal preview, never an inferred result or a generated summary. */
 export function runReportExcerpt(text: string, latest = false): string {
@@ -157,6 +158,42 @@ export function runPhaseLabel(phase: RunSummary["phase"]): string {
     case "delivering": return t("正在交付结果"); case "done": return t("已完成"); case "partial": return t("部分完成");
     case "stopped": return t("已停止"); case "interrupted": return t("运行已中断"); case "error": return t("运行失败");
   }
+}
+export function runOutcomeLabel(phase: RunSummary["phase"], outcome?: RunOutcomeHint): string {
+  if (outcome?.reason === "runtime_limit") return t("已达运行时限");
+  if (outcome?.reason === "inactivity_timeout") return t("无响应已自动停止");
+  if (outcome?.reason === "cancelled") return t("已停止");
+  return runPhaseLabel(phase);
+}
+export function runProgressBanner(outcome: RunOutcomeHint | undefined, hasProgress: boolean): string | undefined {
+  if (!hasProgress || !outcome) return undefined;
+  return t("停止前的最后进展（非最终结果）");
+}
+export function runStopNoticeText(outcome: RunOutcomeHint | undefined, hasProgress: boolean): string | undefined {
+  if (!outcome) return undefined;
+  if (outcome.reason === "runtime_limit") {
+    if (outcome.limitMinutes) {
+      return hasProgress
+        ? t("本轮达到 {0} 分钟运行时限已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。", String(outcome.limitMinutes))
+        : t("本轮达到 {0} 分钟运行时限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。", String(outcome.limitMinutes));
+    }
+    return hasProgress
+      ? t("本轮达到配置的运行时限已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。")
+      : t("本轮达到配置的运行时限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。");
+  }
+  if (outcome.reason === "inactivity_timeout") {
+    if (outcome.limitMinutes) {
+      return hasProgress
+        ? t("本轮连续 {0} 分钟没有可验证的引擎进展，已由空闲看门狗自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。", String(outcome.limitMinutes))
+        : t("本轮连续 {0} 分钟没有可验证的引擎进展，已由空闲看门狗自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。", String(outcome.limitMinutes));
+    }
+    return hasProgress
+      ? t("本轮连续超过空闲时限没有可验证的引擎进展，已自动停止（非崩溃）。上方仅是停止前的最后进展，并非最终结果。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。")
+      : t("本轮连续超过空闲时限没有可验证的引擎进展，已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。");
+  }
+  return hasProgress
+    ? t("本轮已由你手动停止。上方仅是停止前的最后进展，并非最终结果；原会话和已完成工作已保留，可在本对话继续发送消息处理剩余工作。")
+    : t("本轮已由你手动停止。原会话已保留。");
 }
 export function entryStatus(entry: RunEntry): string {
   if (entry.kind === "text" && entry.name === "engine_retry" && entry.status === "waiting") return t("等待重试");

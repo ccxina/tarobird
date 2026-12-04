@@ -192,6 +192,9 @@ export class HubDatabase {
         if (!deliveryColumns.some(c => c.name === "queue_paused")) {
           await result.exec("ALTER TABLE deliveries ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0 CHECK(queue_paused IN (0,1))");
         }
+        if (!deliveryColumns.some(c => c.name === "outcome_json")) {
+          await result.exec("ALTER TABLE deliveries ADD COLUMN outcome_json TEXT");
+        }
         await result.exec("CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(bot_id,status,queue_position)");
         // Appending must not scan all historical deliveries of a long-lived
         // Bot just to find the last queue position (status is unconstrained).

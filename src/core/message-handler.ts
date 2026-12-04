@@ -241,24 +241,31 @@ function isWholeResponseFileBlockText(text: string): boolean {
 type CoreTurnTermination =
   | { kind: "interrupted" }
   | { kind: "idle_timeout"; minutes: number }
+  | { kind: "runtime_limit"; minutes: number }
   | { kind: "error" };
 
 /**
  * Classify why an engine turn ended in error so the run card can show the
  * right terminal marker: user/stop interruption, an idle-timeout auto-stop
- * (the adapter kills a turn that goes silent for N minutes), or a real error.
+ * (the adapter kills a turn that goes silent for N minutes), a configured
+ * elapsed runtime-limit stop, or a real error.
  */
 // Exported for focused testing: this predicate is what feeds the reaction layer's
-// `isFailure` gate. A turn ended by the user (/stop, abort) or by the idle watchdog
-// must classify as interrupted/idle_timeout — NOT "error" — so it is not stamped with
-// the failure reaction.
+// `isFailure` gate. A turn ended by the user (/stop, abort), the idle watchdog,
+// or an elapsed runtime limit must not classify as a crash ("error").
 export function classifyCoreTurnTermination(error: unknown, signal: AbortSignal | undefined): CoreTurnTermination {
   if (error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError || error instanceof EngineRecoveryTimeoutError) return { kind: "error" };
   if (error instanceof EngineTurnCancelledError) return { kind: "interrupted" };
   const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
-  const idleMatch = text.match(/inactive after (\d+)\s*minute/);
+  const idleMatch = text.match(/inactive after (\d+(?:\.\d+)?)\s*minute/);
   if (idleMatch) {
-    return { kind: "idle_timeout", minutes: Number.parseInt(idleMatch[1] ?? "0", 10) || 0 };
+    return { kind: "idle_timeout", minutes: Math.max(0, Math.round(Number.parseFloat(idleMatch[1] ?? "0")) || 0) };
+  }
+  const runtimeLimitMatch = !/waiting for office_(?:render|convert|recalculate);/i.test(text)
+    ? text.match(/\b(?:turn|swarm) timed out after\s+(\d+(?:\.\d+)?)\s*minute/)
+    : null;
+  if (runtimeLimitMatch) {
+    return { kind: "runtime_limit", minutes: Math.max(0, Math.round(Number.parseFloat(runtimeLimitMatch[1] ?? "0")) || 0) };
   }
   // "stopped by user" / "task was stopped" are our adapters' explicit user-stop
   // messages. A bare "aborted" also appears in engine-INTERNAL AbortErrors (e.g.
@@ -1007,6 +1014,7 @@ async function enqueueCoreTurn(
       // skip doesn't post a duplicate notice.
       if (input.runtime.cancelledQueueTaskIds.delete(normalized.messageId)) {
         input.runtime.queueCards.delete(normalized.messageId);
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "skipped",
@@ -1015,6 +1023,7 @@ async function enqueueCoreTurn(
         });
         return true;
       }
+      input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
       await appendCoreTimelineEvent(input.stateDir, normalized, {
         type: "turn.completed",
         outcome: "skipped",
@@ -1757,6 +1766,7 @@ async function runNormalizedCoreMessage(
     if (input.channel.shouldDeferNewInput?.()) {
       await deferCoreQueuedTurn(input, normalized);
     }
+    input.channel.recordTurnOutcome?.({ outcome: "failed" });
     await input.channel.send(normalized.chatId, { text: formatCoreDeniedAccessReply(accessDecision.text ?? renderCoreChatAccessDenied(locale), normalized, locale) }, {
       replyTo: normalized.messageId,
       replyInThread: Boolean(normalized.threadId),
@@ -1785,6 +1795,7 @@ async function runNormalizedCoreMessage(
     if (error instanceof ReceiptDeferredError) {
       await deferCoreQueuedTurn(input, normalized);
     }
+    input.channel.recordTurnOutcome?.({ outcome: "failed" });
     await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "error", detail: redactCoreErrorDetail(error), metadata: { phase: "conversation-prepare" } });
     const queued = input.runtime.queueCards.get(normalized.messageId);
     input.runtime.queueCards.delete(normalized.messageId);
@@ -1855,7 +1866,11 @@ async function runNormalizedCoreMessage(
 
   try {
     // Never falls through to slash commands or an ordinary chat turn.
-    if (normalized.agentBus) return await handleCoreAgentBusRun({ ...input, requestApproval: requestCoreApproval }, normalized, activateRun);
+    if (normalized.agentBus) {
+      const handled = await handleCoreAgentBusRun({ ...input, requestApproval: requestCoreApproval }, normalized, activateRun);
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
+      return handled;
+    }
     const simpleCommandController = isCoreLocalEngineCommand(commandText) ? activateRun() : undefined;
     if (!normalized.botSource && !normalized.groupDiscussion && await handleCoreSimpleCommand({
       ...input,
@@ -1866,6 +1881,7 @@ async function runNormalizedCoreMessage(
       abortSignal: simpleCommandController?.signal,
       createRunCard: createCoreRunCardController,
     }, normalized, commandText)) {
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
       return true;
     }
 
@@ -1881,6 +1897,7 @@ async function runNormalizedCoreMessage(
       requestApproval: requestCoreApproval,
       abortSignal: runController.signal,
     }, normalized, commandText)) {
+      input.channel.recordTurnOutcome?.({ outcome: "completed" });
       return true;
     }
 
@@ -2139,17 +2156,25 @@ async function runNormalizedCoreMessage(
           }
           await appendCoreTimelineEvent(input.stateDir, normalized, {
             type: "turn.completed",
-            outcome: "success",
+            outcome: workflowResult.status === "rejected" ? "denied" : "success",
             metadata: {
               responseChars: workflowResult.text.length,
               attachments: normalized.attachments.length,
               workflowRecordId: workflowResult.workflowRecordId,
               archiveCard: true,
+              ...(workflowResult.status ? { workflowStatus: workflowResult.status } : {}),
             },
+          });
+          input.channel.recordTurnOutcome?.({
+            outcome: workflowResult.status === "rejected"
+              ? "failed"
+              : workflowResult.status === "completed"
+                ? "completed"
+                : "incomplete",
           });
           return true;
         }
-        // Non-archive reply (e.g. "too many active file tasks"): plain markdown.
+        // Non-archive reply (e.g. capacity rejection or /continue validation): plain markdown.
         const deliveryText = workflowResult.workflowRecordId
           ? boundCoreArchiveSummary(workflowResult.text)
           : workflowResult.text;
@@ -2159,12 +2184,20 @@ async function runNormalizedCoreMessage(
         });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
-          outcome: "success",
+          outcome: workflowResult.status === "rejected" ? "denied" : "success",
           metadata: {
             responseChars: deliveryText.length,
             attachments: normalized.attachments.length,
             workflowRecordId: workflowResult.workflowRecordId,
+            ...(workflowResult.status ? { workflowStatus: workflowResult.status } : {}),
           },
+        });
+        input.channel.recordTurnOutcome?.({
+          outcome: workflowResult.status === "rejected"
+            ? "failed"
+            : workflowResult.status === "completed"
+              ? "completed"
+              : "incomplete",
         });
         return true;
       }
@@ -2178,6 +2211,7 @@ async function runNormalizedCoreMessage(
       runController.signal.throwIfAborted();
     } catch (error) {
       if (isCloudAsrCancelledError(error) || runController.signal.aborted) {
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "interrupted",
@@ -2196,6 +2230,7 @@ async function runNormalizedCoreMessage(
         }
         return true;
       }
+      input.channel.recordTurnOutcome?.({ outcome: "failed" });
       await appendCoreTimelineEvent(input.stateDir, normalized, {
         type: "turn.completed",
         outcome: "error",
@@ -2223,6 +2258,7 @@ async function runNormalizedCoreMessage(
     // configured budgetUsd. Slash commands (handled above) are not gated.
     const budgetExhausted = await checkBudgetAvailability(input.stateDir, cfg.budgetUsd, locale);
     if (budgetExhausted) {
+      input.channel.recordTurnOutcome?.({ outcome: "failed" });
       await input.channel.send(normalized.chatId, { text: budgetExhausted.message }, {
         replyTo: normalized.messageId,
         replyInThread: Boolean(normalized.threadId),
@@ -2271,6 +2307,7 @@ async function runNormalizedCoreMessage(
         locale,
         elementStream: cfg.elementStream !== false,
         abortSignal: runController.signal,
+        settledByDeliveryAck: Boolean(input.channel.recordTurnOutcome && normalized.messageId),
         ...(queuedRef ? { existingCard: queuedRef } : {}),
         ...(cfg.engine !== "claude" && normalized.goalObjective ? { goalObjective: normalized.goalObjective } : {}),
       });
@@ -3133,6 +3170,7 @@ async function runNormalizedCoreMessage(
           });
         }
         const recoveredPartial = recoveredEngineError !== undefined;
+        input.channel.recordTurnOutcome?.({ outcome: deliveryFailed || recoveredPartial ? "failed" : "completed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: deliveryFailed || recoveredPartial ? "partial" : "success",
@@ -3176,6 +3214,7 @@ async function runNormalizedCoreMessage(
           detail: redactCoreErrorDetail(error),
           metadata: { phase: "post-engine" },
         });
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "partial",
@@ -3191,6 +3230,7 @@ async function runNormalizedCoreMessage(
       }
       if (error instanceof EngineNativeInputUnsentError) {
         if (runCard?.discard) await runCard.discard(error.reason);
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         await appendCoreTimelineEvent(input.stateDir, normalized, { type: "turn.completed", outcome: "interrupted", detail: `native_input_${error.reason}` });
         return true;
       }
@@ -3218,6 +3258,7 @@ async function runNormalizedCoreMessage(
           detail: redactCoreErrorDetail(error),
           metadata: { phase: "post-engine" },
         });
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         await appendCoreTimelineEvent(input.stateDir, normalized, {
           type: "turn.completed",
           outcome: "partial",
@@ -3240,11 +3281,17 @@ async function runNormalizedCoreMessage(
       const stopNote = [goalStopNote, swarmStopNote].filter(Boolean).join("\n\n");
       let engineFailureOutcome: "error" | "partial" = "error";
       if (terminal.kind === "interrupted") {
+        input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
         const text = stopNote ? [runCard?.resolveFinalText("") ?? "", stopNote].filter((part) => part.trim()).join("\n\n") : undefined;
         await runCard?.interrupt(text);
+      } else if (terminal.kind === "runtime_limit") {
+        input.channel.recordTurnOutcome?.({ outcome: "runtime_limit", limitMinutes: terminal.minutes });
+        await runCard?.runtimeLimit(terminal.minutes);
       } else if (terminal.kind === "idle_timeout") {
+        input.channel.recordTurnOutcome?.({ outcome: "inactivity_timeout", limitMinutes: terminal.minutes });
         await runCard?.idleTimeout(terminal.minutes);
       } else {
+        input.channel.recordTurnOutcome?.({ outcome: "failed" });
         engineFailureOutcome = await runCard?.fail(renderCoreUserFacingError(error, "engine", locale)) ?? "error";
       }
       // The run card (or active transcription card) already surfaces the terminal state;
@@ -3254,7 +3301,7 @@ async function runNormalizedCoreMessage(
           text: terminal.kind === "interrupted"
             ? (stopNote || hostT(locale, "已停止。"))
             : terminal.kind === "idle_timeout"
-              ? hostT(locale, "{0} 分钟无响应，任务已自动终止。若反复出现，请重启实例。", terminal.minutes)
+              ? hostT(locale, "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。", terminal.minutes)
               : renderCoreUserFacingError(error, "engine", locale),
         }, {
           replyTo: normalized.messageId,
@@ -3265,9 +3312,11 @@ async function runNormalizedCoreMessage(
         type: "turn.completed",
         outcome: terminal.kind === "interrupted"
           ? "interrupted"
-          : terminal.kind === "idle_timeout"
-            ? "idle_timeout"
-            : engineFailureOutcome,
+          : terminal.kind === "runtime_limit"
+            ? "runtime_limit"
+            : terminal.kind === "idle_timeout"
+              ? "idle_timeout"
+              : engineFailureOutcome,
         detail: redactCoreErrorDetail(error),
       });
       return true;
@@ -3308,6 +3357,14 @@ export type CoreRunFinishReason =
 export interface CoreRunFinishResult {
   /** Whether the full answer is visible in a card (in place or a fresh one). */
   shown: boolean;
+  /** Whether the terminal status/stop notice itself landed on a card (including minimal fallback). */
+  noticeShown?: boolean;
+  /** Whether any displayed partial progress text is still preserved on the landed card. */
+  progressShown?: boolean;
+  /** Only the portion of partial progress not yet confirmed published on the preserved card. */
+  unpublishedProgress?: string;
+  /** True when finalize already attempted durable backup delivery (avoid duplicate retry on 503). */
+  backupAttempted?: boolean;
   reason: CoreRunFinishReason;
 }
 
@@ -3333,6 +3390,7 @@ export interface CoreRunCardController {
   setGoalObjective?(objective: string): void;
   discard?(reason: "not_admitted" | "withdrawn"): Promise<void>;
   idleTimeout(minutes: number): Promise<void>;
+  runtimeLimit(minutes: number): Promise<void>;
 }
 
 export async function createCoreRunCardController(input: {
@@ -3352,6 +3410,9 @@ export async function createCoreRunCardController(input: {
    * the instance config has elementStream === false (/stream off). */
   elementStream?: boolean;
   abortSignal?: AbortSignal;
+  /** True for Gateway user/delegated deliveries where Hub `acknowledgeDelivery` atomically
+   * settles any stale foreground card in-place while keeping its published progress intact. */
+  settledByDeliveryAck?: boolean;
 }): Promise<CoreRunCardController | undefined> {
   if (!input.channel.updateCard) {
     return undefined;
@@ -3491,7 +3552,90 @@ export async function createCoreRunCardController(input: {
       liveElementId !== null && element.element_id === liveElementId ? { ...element, content: "" } : element);
     return JSON.stringify({ ...card, body: { ...body, elements } });
   };
+  let lastPublishedProgress = "";
+  let lastPublishedSegments: string[] = [];
+  const visibleProgressSegments = (): string[] => state.blocks
+    .flatMap((block) => (block.kind === "text" ? [cleanCardText(block.content, input.locale).trim()] : []))
+    .filter((chunk) => chunk.length > 0);
+  const visiblePartialProgress = (): string => visibleProgressSegments().join("\n\n");
+  const collectCardText = (node: unknown): string => {
+    if (!node || typeof node !== "object") return "";
+    if (Array.isArray(node)) return node.map(collectCardText).filter(Boolean).join("\n");
+    const rec = node as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof rec.content === "string") parts.push(rec.content);
+    if (typeof rec.text === "string") parts.push(rec.text);
+    if (Array.isArray(rec.elements)) parts.push(collectCardText(rec.elements));
+    if (Array.isArray(rec.columns)) parts.push(collectCardText(rec.columns));
+    return parts.filter(Boolean).join("\n");
+  };
+  const cardPreservesSegments = (card: Record<string, unknown>, segments: readonly string[]): boolean => {
+    if (segments.length === 0) return true;
+    const text = collectCardText(card.body);
+    return segments.every((segment) => text.includes(segment));
+  };
+  const stripRollingPreviewBanner = (content: string): string =>
+    content.replace(/^_…[^_\n]*…_\n\n/, "").trim();
+  const extractRenderedProgressSegments = (
+    card: Record<string, unknown>,
+    segmentsAtRender: readonly string[],
+    errorTextAtRender: string,
+  ): string[] => {
+    if (segmentsAtRender.length === 0) return [];
+    const body = card.body as { elements?: Array<Record<string, unknown>> } | undefined;
+    const elements = body?.elements ?? [];
+    const skippedIds = new Set(["run_goal_banner", "run_background_note", "run_stop_notice", "run_legacy_footer"]);
+    const trimmedError = errorTextAtRender.trim();
+    const errorNeedle = trimmedError ? trimmedError.slice(0, 80) : "";
+    const rendered: string[] = [];
+    for (let index = 1; index < elements.length; index++) {
+      const el = elements[index];
+      if (!el || el.tag !== "markdown" || typeof el.content !== "string") continue;
+      // Footers (`正在输出`), stop notices, and delivery notes all render via `noteElement`
+      // (`text_size: "notation"`), never actual assistant progress prose.
+      if (el.text_size === "notation") continue;
+      if (typeof el.element_id === "string" && skippedIds.has(el.element_id)) continue;
+      const content = el.content.trim();
+      if (!content) continue;
+      if (errorNeedle && content.startsWith("⚠️ ") && content.includes(errorNeedle)) continue;
+      const cleaned = stripRollingPreviewBanner(content);
+      if (cleaned) rendered.push(cleaned);
+    }
+    return rendered;
+  };
+  const recordPublishedFromCard = (
+    card: Record<string, unknown>,
+    segmentsAtRender: readonly string[],
+    errorTextAtRender: string,
+  ): void => {
+    const rendered = extractRenderedProgressSegments(card, segmentsAtRender, errorTextAtRender);
+    lastPublishedSegments = rendered;
+    lastPublishedProgress = rendered.join("\n\n");
+  };
+  const unpublishedProgressDelta = (full: string, published: string): string => {
+    if (!full) return "";
+    if (!published) return full;
+    if (full === published) return "";
+    if (full.startsWith(published)) return full.slice(published.length).trim();
+    return full;
+  };
+  const sendPreservedProgressNotice = async (partialProgress: string, notice?: string): Promise<boolean> => {
+    const banner = hostT(input.locale, "停止前的最后进展（非最终结果）");
+    const body = notice
+      ? `**${banner}**\n\n${partialProgress}\n\n${notice}`
+      : `**${banner}**\n\n${partialProgress}`;
+    try {
+      await sendCoreMarkdown(input.channel, input.chatId, body, {
+        ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const update = async (): Promise<boolean> => {
+    const segmentsAtRender = visibleProgressSegments();
+    const errorTextAtRender = state.errorText;
     if (!degraded) {
       // Snapshot the live element from the SAME synchronous state the card was
       // rendered from, BEFORE the network await — deltas keep arriving during
@@ -3502,6 +3646,7 @@ export async function createCoreRunCardController(input: {
       const liveAtRender = elementStreamEnabled ? liveRunCardStreamElement(state, input.locale) : null;
       if (await tryUpdate(card)) {
         consecutiveFullUpdateFailures = 0;
+        recordPublishedFromCard(card, segmentsAtRender, errorTextAtRender);
         // Native App patches do not use CardKit element addresses. Avoid
         // serializing the complete process journal just to compare that path.
         if (elementStreamEnabled) {
@@ -3523,7 +3668,12 @@ export async function createCoreRunCardController(input: {
       }
       degraded = true;
     }
-    return await tryUpdate(renderCoreRunCardCompact(state, input.locale));
+    const compactCard = renderCoreRunCardCompact(state, input.locale);
+    if (await tryUpdate(compactCard)) {
+      recordPublishedFromCard(compactCard, segmentsAtRender, errorTextAtRender);
+      return true;
+    }
+    return false;
   };
   // Coalesce live updates to at most one patch per THROTTLE_MS, and run every
   // patch through a single serial chain so they never race — same idea as the
@@ -3621,9 +3771,22 @@ export async function createCoreRunCardController(input: {
       if (live.rolling ? trimmed === lastElementContentSent : trimmed.length <= lastElementContentSent.length) {
         return;
       }
+      const elementMatch = /^md_(\d+)$/.exec(live.elementId);
+      const elementIndex = elementMatch ? Number(elementMatch[1]) : -1;
+      const publishedSegmentAtSend = stripRollingPreviewBanner(trimmed);
       if (await updateManagedCardElement(input.channel, handle, live.elementId, trimmed)) {
         elementStreamRetryAt = 0;
         lastElementContentSent = trimmed;
+        if (publishedSegmentAtSend) {
+          const nextPublished = [...lastPublishedSegments];
+          if (elementIndex >= 0 && elementIndex < nextPublished.length) {
+            nextPublished[elementIndex] = publishedSegmentAtSend;
+          } else {
+            nextPublished.push(publishedSegmentAtSend);
+          }
+          lastPublishedSegments = nextPublished;
+          lastPublishedProgress = nextPublished.join("\n\n");
+        }
       } else {
         // Retry element streaming after a short cooldown. A single transient
         // failure must not disable native streaming for the rest of a long turn.
@@ -3719,7 +3882,10 @@ export async function createCoreRunCardController(input: {
   // Returns whether the full answer is visible in the rendered card. When it is
   // not (the card was truncated or fell back to the tiny terminal card), the
   // caller delivers the answer as a separate text message so nothing is lost.
-  const finalize = async (text?: string): Promise<CoreRunFinishResult> => {
+  const finalize = async (
+    text?: string,
+    options?: { fallbackNotice?: string; preserveProgress?: boolean },
+  ): Promise<CoreRunFinishResult> => {
     // Byte-aware, not just char-count: Feishu's element limit is in BYTES (CJK is
     // ~3 bytes/char), so a long Chinese answer can be byte-truncated in the card
     // while its char length is well under the cap. Checking chars alone reported
@@ -3729,32 +3895,53 @@ export async function createCoreRunCardController(input: {
     const answerFitsCard = nativeApp || !text
       || (text.length <= CORE_CARD_ANSWER_MAX && Buffer.byteLength(text, "utf8") <= ELEMENT_CONTENT_MAX_BYTES);
     const fitReason: CoreRunFinishReason = answerFitsCard ? "fit" : "too-big";
-    if ((nativeApp || !degraded) && await tryUpdate(renderCoreRunCard(state, input.locale))) {
+    const partialSegments = visibleProgressSegments();
+    const partialProgress = partialSegments.join("\n\n");
+    const isTerminalStopOrError = ["runtime_limit", "idle_timeout", "interrupted", "error", "partial"].includes(state.status);
+    const preserveProgress = options?.preserveProgress !== false;
+    const mustGuardPublished = isTerminalStopOrError && preserveProgress && lastPublishedSegments.length > 0;
+    const errorTextAtFinalize = state.errorText;
+    const evaluateLandedCard = (card: Record<string, unknown>, reason: CoreRunFinishReason): CoreRunFinishResult => {
+      recordPublishedFromCard(card, partialSegments, errorTextAtFinalize);
+      if (!isTerminalStopOrError || !preserveProgress) {
+        return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
+      }
+      const renderedText = collectCardText(card.body);
+      const missingSegments = partialSegments.filter((seg) => !renderedText.includes(seg));
+      if (missingSegments.length > 0) {
+        return {
+          shown: false,
+          noticeShown: true,
+          progressShown: false,
+          unpublishedProgress: missingSegments.join("\n\n"),
+          reason,
+        };
+      }
+      return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
+    };
+    const fullCard = renderCoreRunCard(state, input.locale);
+    const fullPreservesPublished = !mustGuardPublished || cardPreservesSegments(fullCard, lastPublishedSegments);
+    if ((nativeApp || !degraded) && fullPreservesPublished && await tryUpdate(fullCard)) {
       consecutiveFullUpdateFailures = 0;
-      return { shown: answerFitsCard, reason: fitReason };
+      return evaluateLandedCard(fullCard, fitReason);
     }
     degraded = true;
-    if (await tryUpdate(renderCoreRunCardCompact(state, input.locale))) {
-      return { shown: answerFitsCard, reason: fitReason };
+    const compactCard = renderCoreRunCardCompact(state, input.locale);
+    const compactPreservesPublished = !mustGuardPublished || cardPreservesSegments(compactCard, lastPublishedSegments);
+    if (compactPreservesPublished && await tryUpdate(compactCard)) {
+      return evaluateLandedCard(compactCard, fitReason);
     }
-    // Every in-place update was rejected. When the card is a fits-in-a-card answer,
-    // the usual cause is a post-interaction inline patch that Feishu reverts — but a
-    // fresh SEND is a new message, not a patch, so it lands where the update can't.
-    // Re-send the finished card (managed first, plain inline as a backstop) so the
-    // answer stays a card instead of spilling to plain text. (Skip when the answer is
-    // too big for a card — that genuinely needs the out-of-band text/doc path.)
-    if (answerFitsCard && text) {
-      // The stale in-place card (sent.messageId) can't be updated — that's exactly why
-      // we're re-sending — so best-effort RECALL it once the fresh card lands, otherwise it
-      // stays frozen in "running" next to the answer card. Recall is a different API from
-      // update, so it can succeed where the patch failed; if it can't, no worse than before.
+    // Every in-place update was rejected (or skipped because compact would drop already-published
+    // progress). When the card fits and preserves all published progress, a fresh SEND can land
+    // where an in-place patch couldn't.
+    if (answerFitsCard && (text || isTerminalStopOrError) && fullPreservesPublished) {
       const staleMessageId = sent.messageId;
       const recallStale = async (): Promise<void> => {
         if (input.channel.recallMessage && staleMessageId) {
           await input.channel.recallMessage(staleMessageId).catch(() => undefined);
         }
       };
-      const freshManaged = await sendManagedCard(input.channel, input.chatId, renderCoreRunCard(state, input.locale), {
+      const freshManaged = await sendManagedCard(input.channel, input.chatId, fullCard, {
         ...(input.replyTo ? { replyTo: input.replyTo } : {}),
         ...(input.replyInThread ? { replyInThread: true } : {}),
       });
@@ -3764,24 +3951,71 @@ export async function createCoreRunCardController(input: {
         sent = { messageId: freshManaged.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        return { shown: true, reason: "fresh-card" };
+        return evaluateLandedCard(fullCard, "fresh-card");
       }
-      const freshInline = await trySendFreshInlineCard(renderCoreRunCard(state, input.locale));
+      const freshInline = await trySendFreshInlineCard(fullCard);
       if (freshInline) {
         await recallStale();
         handle = undefined;
         sent = { messageId: freshInline.messageId, fallback: false };
         degraded = false;
         consecutiveFullUpdateFailures = 0;
-        return { shown: true, reason: "fresh-card" };
+        return evaluateLandedCard(fullCard, "fresh-card");
       }
     }
+    const unpublishedProgress = unpublishedProgressDelta(partialProgress, lastPublishedProgress);
+    if (mustGuardPublished) {
+      // Never destructively overwrite already-displayed progress on the existing card with a
+      // lossy compact or body-stripping minimal card before a durable copy exists.
+      if (input.settledByDeliveryAck) {
+        // Hub `acknowledgeDelivery` atomically settles this card in-place (preserving its
+        // published progress and nativeRunPlan while setting terminal phase + runOutcome), so
+        // keep the card body intact and only emit any unpublished delta + stop notice.
+        return {
+          shown: false,
+          noticeShown: false,
+          progressShown: unpublishedProgress.length === 0,
+          unpublishedProgress,
+          reason: answerFitsCard ? "update-failed" : "too-big",
+        };
+      }
+      // Without Hub delivery-ACK settlement (e.g. Feishu/cron/card-action), persist a durable
+      // backup copy BEFORE allowing a lossy compact or minimal card to overwrite the card body.
+      const backupPersisted = await sendPreservedProgressNotice(partialProgress, options?.fallbackNotice);
+      if (!backupPersisted) {
+        return {
+          shown: false,
+          noticeShown: false,
+          progressShown: unpublishedProgress.length === 0,
+          unpublishedProgress,
+          backupAttempted: true,
+          reason: answerFitsCard ? "update-failed" : "too-big",
+        };
+      }
+      const settledCard = (await tryUpdate(compactCard)) || (await tryUpdate(renderCoreRunCardMinimal(state, input.locale)));
+      return {
+        shown: true,
+        noticeShown: true,
+        progressShown: true,
+        backupAttempted: true,
+        reason: settledCard ? "fit" : "update-failed",
+      };
+    }
     // Both the full and compact cards can be rejected when a single element
-    // (e.g. a long CJK answer) exceeds Feishu's limit. Fall back to a guaranteed-
-    // tiny terminal card so the card never freezes in "running"; the caller then
-    // delivers the answer as text.
-    await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
-    return { shown: false, reason: answerFitsCard ? "update-failed" : "too-big" };
+    // (e.g. a long CJK answer) exceeds Feishu's limit. Here either no progress
+    // was yet published on the card (safe to overwrite with minimal) or this is
+    // a normal `done` delivery whose caller sends the full answer as text.
+    const minimalLanded = await tryUpdate(renderCoreRunCardMinimal(state, input.locale));
+    const noticeShown = isTerminalStopOrError && minimalLanded;
+    const progressShown = !preserveProgress || partialProgress.length === 0;
+    const shown = !text && noticeShown && progressShown;
+    return {
+      shown,
+      noticeShown,
+      progressShown,
+      unpublishedProgress: minimalLanded ? partialProgress : unpublishedProgress,
+      reason: answerFitsCard ? (shown ? "fit" : "update-failed") : "too-big",
+    };
   };
   const stopping = () => {
     if (state.nativeRun && !state.nativeRun.endedAt && ["running", "delivering"].includes(state.status)) {
@@ -3917,7 +4151,20 @@ export async function createCoreRunCardController(input: {
         footer: null,
       };
       cancelScheduledUpdate();
-      await enqueuePatch(() => finalize());
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: text || undefined }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(
+            delta,
+            !result.noticeShown || (text && text.trim().length > 400) ? text : undefined,
+          );
+        } else if (!result.noticeShown && text) {
+          await sendCoreMarkdown(input.channel, input.chatId, text, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
+      }
       return failureStatus;
     },
     setGoalObjective: (objective) => {
@@ -3926,10 +4173,25 @@ export async function createCoreRunCardController(input: {
     interrupt: async (text) => {
       state = { ...state, status: "interrupted", footer: null, ...(text ? { resultText: text } : {}) };
       cancelScheduledUpdate();
-      const result = await enqueuePatch(() => finalize(text));
-      if (text && !result.shown) await sendCoreMarkdown(input.channel, input.chatId, text, {
-        ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
-      });
+      const stopNotice = text || hostT(input.locale, "已停止。");
+      const result = await enqueuePatch(() => finalize(text, { fallbackNotice: stopNotice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(
+            delta,
+            text || (!result.noticeShown ? hostT(input.locale, "已停止。") : undefined),
+          );
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, stopNotice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        } else if (text && !result.shown) {
+          await sendCoreMarkdown(input.channel, input.chatId, text, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
+      }
     },
     discard: async (reason) => {
       state = {
@@ -3940,14 +4202,56 @@ export async function createCoreRunCardController(input: {
       };
       cancelScheduledUpdate();
       await enqueuePatch(async () => {
-        await finalize();
+        await finalize(undefined, { preserveProgress: false });
         if (sent.messageId && input.channel.recallMessage) await input.channel.recallMessage(sent.messageId);
       });
     },
     idleTimeout: async (minutes) => {
       state = { ...state, status: "idle_timeout", idleTimeoutMinutes: minutes, footer: null };
       cancelScheduledUpdate();
-      await enqueuePatch(() => finalize());
+      const notice = hostT(
+        input.locale,
+        "{0} 分钟无响应，任务已自动终止。原会话和已完成工作已保留，请先核对已完成步骤，再在本对话继续剩余工作。",
+        minutes,
+      );
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: notice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(delta, notice);
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, notice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
+      }
+    },
+    runtimeLimit: async (minutes) => {
+      state = { ...state, status: "runtime_limit", runtimeLimitMinutes: minutes, footer: null };
+      cancelScheduledUpdate();
+      const hasPartial = visiblePartialProgress().length > 0;
+      const notice = hasPartial
+        ? hostT(
+            input.locale,
+            "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。以上仅是停止前的最后进展，并非最终结果，其中提到的下一步并未继续执行。原会话和已完成工作已保留；请先核对已完成步骤，再在本对话发送消息继续剩余工作，无需盲目重跑已完成操作。",
+            minutes,
+          )
+        : hostT(
+            input.locale,
+            "本轮达到 {0} 分钟运行上限已自动停止（非崩溃）。原会话已保留；请在本对话发送消息继续处理剩余工作。",
+            minutes,
+          );
+      const result = await enqueuePatch(() => finalize(undefined, { fallbackNotice: notice }));
+      const delta = result.unpublishedProgress ?? visiblePartialProgress();
+      if (!result.backupAttempted) {
+        if (!result.progressShown && delta) {
+          await sendPreservedProgressNotice(delta, notice);
+        } else if (!result.noticeShown) {
+          await sendCoreMarkdown(input.channel, input.chatId, notice, {
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}), ...(input.replyInThread ? { replyInThread: true } : {}),
+          }).catch(() => undefined);
+        }
+      }
     },
   };
 }

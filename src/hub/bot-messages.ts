@@ -2,14 +2,14 @@ import { createHash, randomUUID, verify } from "node:crypto";
 import { open } from "node:fs/promises";
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, textSchema, uploadSchema, blocksText, type Block, type Conversation } from "../client-protocol/index.js";
-import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, parseAutoEngineTarget, resolveBotTarget, signedBotPassportSchema, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, deliveryTurnOutcomeSchema, isBotControl, parseAutoEngineTarget, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type DeliveryTurnOutcome, type SignedBotPassport } from "../client-protocol/bot-messages.js";
 import { createBotSchema } from "../client-protocol/bots.js";
 import type { QuotaDirectory } from "../client-protocol/engine-quota.js";
 import { hostBalanceResourcesSchema, type HostBalanceResources } from "../client-protocol/host-balance-resources.js";
 import { evaluateHostEngineCandidate, hostBalancePreferencesUpdateSchema, selectBalancedHost, type HostBalanceCandidate, type HostBalancePreference, type HostBalanceSelectionReason } from "../client-protocol/host-balancer.js";
 import { readHostBalanceResources } from "./host-balance-resources.js";
 import { networkCanonical, type NetworkHost } from "../client-protocol/private-network.js";
-import { isRunActive, runSummarySchema } from "../client-protocol/run.js";
+import { anyRun, isRunActive, nativeRun, runOutcomeHint, runSummarySchema } from "../client-protocol/run.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { HubError, type HubStore } from "./store.js";
 import type { HubAttachments } from "./attachments.js";
@@ -122,7 +122,16 @@ const resolutionCode = (error: TargetResolutionError): unknown => { try { return
 class SteerLimitReached extends Error { constructor(readonly reason: BotSteerFallbackReason) { super(reason); } }
 /** Attach-time reconciliation found the source may no longer deliver (review V3). */
 class NotDeliverable extends Error { constructor(readonly reason: string) { super(reason); } }
-type ReplyState = { status: string; activeReplies?: number; text: string; files: { id: string; name: string; size: number; mime: string; sha256: string }[]; truncated: boolean };
+type ReplyState = {
+  status: string;
+  activeReplies?: number;
+  replyReceived: boolean;
+  turnOutcome: BotMessageTurnOutcome;
+  limitMinutes?: number;
+  text: string;
+  files: { id: string; name: string; size: number; mime: string; sha256: string }[];
+  truncated: boolean;
+};
 type WaitResult = BotMessageTarget & { messageId: string } & ReplyState & { delivery?: BotMessageDeliveryReceipt; reply?: { kind: "merged_turn"; turnMessageId: string } };
 /** Everything receive() resolved for one send; the delivery paths share it. */
 type DeliveryContext = { p: BotPassport; bot: { id: string; name: string }; target: BotMessageTarget; input: { text: string; attachments: string[] }; delivery: BotMessageDelivery;
@@ -859,7 +868,7 @@ export class BotMessages {
           return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status),
             ...(reason ? { delivery: { requested: "steer" as const, actual: "fell_back_to_queue" as const, reason } } : {}) };
         });
-        if (path.endsWith("/wait")) { await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status }); await validate(); return result; }
+        if (path.endsWith("/wait")) { await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status, turnOutcome: result.turnOutcome }); await validate(); return result; }
         const id = idSchema.parse(data.attachmentId), file = result.files.find(f => f.id === id);
         if (!file) throw new HubError("bot_message_reply_file_forbidden", 403);
         const offset = z.number().int().min(0).parse(data.offset);
@@ -881,13 +890,149 @@ export class BotMessages {
     // An accepted delivery only ends the foreground turn. Bound background
     // work keeps replying to the same input; its process cards always carry
     // a complete envelope, so their run phase decides whether more may come.
-    const { active } = (await this.store.db.get<{ active: number }>(`SELECT COUNT(*) AS active FROM messages m WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted'
-      AND (m.status IN ('pending','streaming') OR EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card'
-        AND (json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams}) OR json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))))`,
-    [inputId, botId, conversationId, ...activeRunPhases, ...activeRunPhases]))!;
+    const { activeForeground, activeScoped } = (await this.store.db.get<{ activeForeground: number | null; activeScoped: number | null }>(`SELECT
+      SUM(CASE WHEN (m.status IN ('pending','streaming') OR EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams})))
+        AND NOT EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.scopedRun') IS NOT NULL)
+        THEN 1 ELSE 0 END) AS activeForeground,
+      SUM(CASE WHEN EXISTS (SELECT 1 FROM json_each(m.blocks_json) b WHERE json_extract(b.value,'$.type')='card' AND json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))
+        THEN 1 ELSE 0 END) AS activeScoped
+      FROM messages m WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted'`,
+    [...activeRunPhases, ...activeRunPhases, inputId, botId, conversationId]))!;
+    // Read authoritative terminal evidence independently of the 200-message preview cap:
+    // 1) delivery-bound structured outcome persisted on ack (survives card publish/update failure & truncation),
+    // 2) unbounded error-status count and run-card blocks across all replies to this input.
+    const deliveryMeta = await this.store.db.get<{ outcome_json: string | null }>(
+      "SELECT outcome_json FROM deliveries WHERE message_id=? AND bot_id=?",
+      [inputId, botId],
+    );
+    let deliveryOutcome: DeliveryTurnOutcome | undefined;
+    if (deliveryMeta?.outcome_json) {
+      try {
+        const parsedOutcome = deliveryTurnOutcomeSchema.safeParse(JSON.parse(deliveryMeta.outcome_json));
+        if (parsedOutcome.success) deliveryOutcome = parsedOutcome.data;
+      } catch { /* ignore malformed historical metadata */ }
+    }
+    const { errorCount } = (await this.store.db.get<{ errorCount: number }>(
+      "SELECT COUNT(*) AS errorCount FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status='error'",
+      [conversationId, botId, inputId],
+    ))!;
+    const runCardRows = await this.store.db.all<{ blocks_json: string }>(
+      `SELECT blocks_json FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted'
+        AND EXISTS (SELECT 1 FROM json_each(blocks_json) b WHERE json_extract(b.value,'$.type')='card'
+          AND (json_extract(b.value,'$.extra.nativeRun') IS NOT NULL OR json_extract(b.value,'$.extra.scopedRun') IS NOT NULL))
+        ORDER BY created_at,id`,
+      [conversationId, botId, inputId],
+    );
+    // Once the foreground turn persisted an authoritative deliveryOutcome, stale foreground cards
+    // whose terminal update failed must never trap `messages wait` in pending; keep waiting only
+    // for genuinely active bound background (`scopedRun`) tasks.
+    const foregroundActive = activeForeground ?? 0;
+    const scopedActive = activeScoped ?? 0;
+    const active = deliveryOutcome ? scopedActive : (foregroundActive + scopedActive);
     const replying = deliveryStatus === "accepted" && active > 0;
-    return { status: replying ? "pending" : deliveryStatus === "accepted" ? messages.some(m => m.status === "error") ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending",
-      ...(replying ? { activeReplies: active } : {}), text: messages.slice(0, 200).map(m => blocksText(JSON.parse(m.blocks_json) as Block[])).filter(Boolean).join("\n\n"), files, truncated: messages.length > 200 };
+    const status = replying ? "pending" : deliveryStatus === "accepted" ? errorCount > 0 ? "failed" : "completed" : deliveryStatus === "failed" ? "failed" : deliveryStatus === "cancelled" ? "cancelled" : "pending";
+    const parsed = messages.slice(0, 200).map(m => ({ status: m.status, blocks: JSON.parse(m.blocks_json) as Block[] }));
+    let runtimeLimit: { limitMinutes?: number } | undefined;
+    let inactivityTimeout: { limitMinutes?: number } | undefined;
+    let foregroundCancelled = false;
+    let foregroundFailed = errorCount > 0;
+    let foregroundCount = 0;
+    let foregroundAllDone = true;
+    let scopedCount = 0;
+    let scopedAllDone = true;
+    let scopedFailed = false;
+    let scopedCancelled = false;
+    for (const row of runCardRows) {
+      const blocks = JSON.parse(row.blocks_json) as Block[];
+      for (const block of blocks) {
+        if (block.type !== "card") continue;
+        const foreground = nativeRun(block);
+        if (foreground) {
+          foregroundCount += 1;
+          foregroundAllDone &&= foreground.phase === "done";
+          const hint = runOutcomeHint(block, foreground);
+          if (hint?.reason === "runtime_limit") {
+            runtimeLimit ??= { ...(hint.limitMinutes !== undefined ? { limitMinutes: hint.limitMinutes } : {}) };
+          } else if (hint?.reason === "inactivity_timeout") {
+            inactivityTimeout ??= { ...(hint.limitMinutes !== undefined ? { limitMinutes: hint.limitMinutes } : {}) };
+          } else if (hint?.reason === "cancelled" || foreground.phase === "stopped") {
+            foregroundCancelled = true;
+          } else if (["error", "partial", "interrupted"].includes(foreground.phase)) {
+            foregroundFailed = true;
+          }
+          continue;
+        }
+        const scoped = anyRun(block);
+        if (scoped) {
+          scopedCount += 1;
+          scopedAllDone &&= scoped.phase === "done";
+          if (scoped.phase === "stopped") scopedCancelled = true;
+          else if (["error", "partial", "interrupted"].includes(scoped.phase)) scopedFailed = true;
+        }
+      }
+    }
+    const hasReplies = messages.length > 0;
+    let replyReceived = false;
+    let turnOutcome: BotMessageTurnOutcome = "pending";
+    let limitMinutes: number | undefined;
+    if (status === "pending") {
+      replyReceived = false;
+      turnOutcome = "pending";
+    } else if (deliveryStatus === "cancelled") {
+      replyReceived = hasReplies;
+      turnOutcome = "cancelled";
+    } else if (deliveryStatus === "failed" || errorCount > 0) {
+      replyReceived = hasReplies;
+      turnOutcome = "failed";
+    } else if (deliveryOutcome?.outcome === "runtime_limit" || runtimeLimit) {
+      replyReceived = hasReplies;
+      turnOutcome = "runtime_limit";
+      limitMinutes = deliveryOutcome?.outcome === "runtime_limit"
+        ? (deliveryOutcome.limitMinutes ?? runtimeLimit?.limitMinutes)
+        : runtimeLimit?.limitMinutes;
+    } else if (deliveryOutcome?.outcome === "inactivity_timeout" || inactivityTimeout) {
+      replyReceived = hasReplies;
+      turnOutcome = "inactivity_timeout";
+      limitMinutes = deliveryOutcome?.outcome === "inactivity_timeout"
+        ? (deliveryOutcome.limitMinutes ?? inactivityTimeout?.limitMinutes)
+        : inactivityTimeout?.limitMinutes;
+    } else if (deliveryOutcome?.outcome === "cancelled" || foregroundCancelled) {
+      replyReceived = hasReplies;
+      turnOutcome = "cancelled";
+    } else if (deliveryOutcome?.outcome === "failed") {
+      replyReceived = hasReplies;
+      turnOutcome = "failed";
+    } else if (deliveryOutcome?.outcome === "incomplete") {
+      // Authoritative delivery-bound `incomplete` takes precedence over inferred failure
+      // from a stale foreground card that ACK itself settled to `phase: "interrupted"`.
+      replyReceived = hasReplies;
+      turnOutcome = "incomplete";
+    } else if (foregroundFailed) {
+      replyReceived = hasReplies;
+      turnOutcome = "failed";
+    } else if (foregroundCount > 0) {
+      replyReceived = true;
+      turnOutcome = foregroundAllDone ? "completed" : "incomplete";
+    } else if (scopedCount > 0) {
+      replyReceived = true;
+      turnOutcome = scopedFailed ? "failed" : scopedCancelled ? "cancelled" : scopedAllDone ? "completed" : "incomplete";
+    } else if (hasReplies) {
+      replyReceived = true;
+      turnOutcome = "completed";
+    } else {
+      replyReceived = false;
+      turnOutcome = "incomplete";
+    }
+    return {
+      status,
+      ...(replying ? { activeReplies: active } : {}),
+      replyReceived,
+      turnOutcome,
+      ...(limitMinutes !== undefined ? { limitMinutes } : {}),
+      text: parsed.map(m => blocksText(m.blocks)).filter(Boolean).join("\n\n"),
+      files,
+      truncated: messages.length > 200,
+    };
   }
   /** What actually happened to a request that asked to steer. The record's
    * steering block is authoritative; the memo carries the turn and reason. */
@@ -912,16 +1057,16 @@ export class BotMessages {
     if (!blocks.some(block => block.type === "steering" && block.botId === botId)) return undefined;
     const memo = await this.memo<IncomingMemo>(memoKey("incoming", p.sourceKey, p.source.botId, origin.requestId));
     const delivery = this.deliveryOf(blocks, memo), turn = memo?.steer?.turn, empty = { text: "", files: [], truncated: false };
-    if (delivery.actual === "pending") return { ...target, messageId, status: "pending", ...empty, delivery };
+    if (delivery.actual === "pending") return { ...target, messageId, status: "pending", replyReceived: false, turnOutcome: "pending", ...empty, delivery };
     // Unknown whether it joined: report that, not the turn's reply. delivery.turn names the sender's own turn input.
-    if (delivery.actual === "steer_uncertain") return { ...target, messageId, status: "uncertain", ...empty, delivery };
-    if (delivery.actual === "not_delivered") return { ...target, messageId, status: "failed", ...empty, delivery };
+    if (delivery.actual === "steer_uncertain") return { ...target, messageId, status: "uncertain", replyReceived: false, turnOutcome: "uncertain", ...empty, delivery };
+    if (delivery.actual === "not_delivered") return { ...target, messageId, status: "failed", replyReceived: false, turnOutcome: "failed", ...empty, delivery };
     // The joined turn, re-checked: only a turn this same sender started is readable.
     const turnRow = turn ? await this.store.db.get<{ bot_source_json: string | null; client_msg_id: string | null; status: string }>("SELECT m.bot_source_json,m.client_msg_id,d.status FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=?", [turn, target.conversationId, botId]) : undefined;
-    if (!turn || !turnRow || !await this.sendersOwnInput(p, turnRow)) return { ...target, messageId, status: "uncertain", ...empty, delivery };
+    if (!turn || !turnRow || !await this.sendersOwnInput(p, turnRow)) return { ...target, messageId, status: "uncertain", replyReceived: false, turnOutcome: "uncertain", ...empty, delivery };
     const state = await this.replyStateInTransaction(botId, target.conversationId, turn, turnRow.status);
     // Merged text the engine dropped will not be acted on: no need to wait for the turn.
-    return { ...target, messageId, ...state, ...(delivery.dropped ? { status: "failed" } : {}), delivery, reply: { kind: "merged_turn" as const, turnMessageId: turn } };
+    return { ...target, messageId, ...state, ...(delivery.dropped ? { status: "failed", turnOutcome: "failed" as const } : {}), delivery, reply: { kind: "merged_turn" as const, turnMessageId: turn } };
   }
   /** New input admission shared by queued and steered deliveries (the legacy path keeps its own copy). */
   private async admitNewInTransaction(c: DeliveryContext): Promise<void> {
@@ -1349,7 +1494,12 @@ export class BotMessages {
       if (!ref?.traceKey) return;
       const existing = await this.memo<OutgoingTrace>(ref.traceKey);
       if (!existing) return;
-      const status = typeof result.status === "string" ? result.status.slice(0, 32) : existing.remoteStatus;
+      const turnOutcome = typeof result.turnOutcome === "string" ? result.turnOutcome : undefined;
+      const status = turnOutcome === "cancelled"
+        ? "cancelled"
+        : turnOutcome === "failed" || turnOutcome === "runtime_limit" || turnOutcome === "inactivity_timeout" || turnOutcome === "incomplete"
+          ? "failed"
+          : typeof result.status === "string" ? result.status.slice(0, 32) : existing.remoteStatus;
       const text = typeof result.text === "string" ? trimExcerpt(result.text, 400) : undefined;
       const deliveryObj = result.delivery && typeof result.delivery === "object" ? result.delivery as Record<string, unknown> : undefined;
       const delivery = parseDeliveryActual(deliveryObj?.actual) ?? existing.delivery;
@@ -1447,9 +1597,9 @@ export class BotMessages {
       if (latestBot?.created_at) updatedAt = Math.max(updatedAt, latestBot.created_at);
       const replies = { botId, inputId: messageId };
       if (pendingApproval) return { status: "needs_approval", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, pendingApproval, updatedAt, replies };
+      if (reply.turnOutcome === "cancelled" || reply.status === "cancelled") return { status: "cancelled", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
+      if (reply.status === "failed" || reply.turnOutcome === "failed" || reply.turnOutcome === "runtime_limit" || reply.turnOutcome === "inactivity_timeout" || reply.turnOutcome === "incomplete") return { status: "failed", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
       if (reply.status === "completed") return { status: "replied", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
-      if (reply.status === "failed") return { status: "failed", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
-      if (reply.status === "cancelled") return { status: "cancelled", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
       const running = deliveryRow.dispatched === 1 || (reply.activeReplies ?? 0) > 0;
       return { status: running ? "running" : "queued", delivery: delivery ?? "queued", deliveryReason, replyExcerpt, updatedAt };
     }
@@ -1488,9 +1638,9 @@ export class BotMessages {
             if (latestBot?.created_at) updatedAt = Math.max(updatedAt, latestBot.created_at);
             const turnApproval = await this.findPendingApprovalInTransaction(conversationId, steerBotId, turnId, msgRow.created_at - 1000) ?? pendingApproval;
             if (turnApproval) return { status: "needs_approval", delivery: "steered", deliveryReason, replyExcerpt, pendingApproval: turnApproval, updatedAt, replies };
+            if (reply.turnOutcome === "cancelled" || reply.status === "cancelled") return { status: "cancelled", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
+            if (reply.status === "failed" || reply.turnOutcome === "failed" || reply.turnOutcome === "runtime_limit" || reply.turnOutcome === "inactivity_timeout" || reply.turnOutcome === "incomplete") return { status: "failed", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
             if (reply.status === "completed") return { status: "replied", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
-            if (reply.status === "failed") return { status: "failed", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
-            if (reply.status === "cancelled") return { status: "cancelled", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, finishedAt: updatedAt, replies };
             return { status: "steered", delivery: "steered", deliveryReason, replyExcerpt, updatedAt, replies };
           }
           // No recorded turn (its input list keeps only the latest few): replies after the steer, as before.

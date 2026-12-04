@@ -54,7 +54,7 @@ function plain(value: string, copy: Copy = COPY.zh): string {
     .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ")
     .replace(/\s+/g, " ").trim();
 }
-const statusOnly = /^(?:已完成|部分完成|执行失败|已被中断|已中断|已停止|无响应已自动终止|交付未完成|Done|Completed|Partially completed|Failed|Interrupted|Stopped|Auto-stopped \(no response\)|Delivery incomplete|完了|一部完了|失敗|中断|停止|応答なしのため自動停止|配信未確認)$/i;
+const statusOnly = /^(?:已完成|部分完成|执行失败|已被中断|已中断|已停止|已达运行时限|无响应已自动终止|交付未完成|Done|Completed|Partially completed|Failed|Interrupted|Stopped|Stopped at runtime limit|Auto-stopped \(no response\)|Delivery incomplete|完了|一部完了|失敗|中断|停止|実行時間上限で停止|応答なしのため自動停止|配信未確認)$/i;
 
 type Copy = {
   image: string; code: string; untitled: string; open: (name: string, bot: string) => string;

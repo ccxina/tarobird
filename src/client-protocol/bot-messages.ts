@@ -57,6 +57,27 @@ export function parseAutoEngineTarget(host: string, bot: string): { engine: stri
   if (model && (model.length > 128 || !/^(?!-)[A-Za-z0-9._:/@+[\]-]+$/.test(model))) return undefined;
   return { engine, ...(model ? { model } : {}) };
 }
+/** Structured terminal/live outcome of the underlying delegated turn, separate from
+ * whether `messages wait` received a reply or hit its caller-side polling deadline. */
+export const botMessageTurnOutcomeSchema = z.enum([
+  "completed",
+  "runtime_limit",
+  "inactivity_timeout",
+  "cancelled",
+  "failed",
+  "incomplete",
+  "pending",
+  "uncertain",
+]);
+export type BotMessageTurnOutcome = z.infer<typeof botMessageTurnOutcomeSchema>;
+/** Authoritative delivery-bound terminal outcome persisted on the input delivery
+ * record so `messages wait` remains accurate even across 200+ reply truncation or
+ * when a run card fails to publish and falls back to plain text. */
+export const deliveryTurnOutcomeSchema = z.object({
+  outcome: z.enum(["completed", "runtime_limit", "inactivity_timeout", "cancelled", "failed", "incomplete"]),
+  limitMinutes: z.number().int().positive().max(10080).optional(),
+}).strict();
+export type DeliveryTurnOutcome = z.infer<typeof deliveryTurnOutcomeSchema>;
 export function isBotControl(text: string): boolean { return /^\s*\/[a-z][\w.-]*(?:@[\w-]+)?(?=\s|$)/iu.test(text); }
 /** IDs take precedence; a name never picks the first result. */
 export class TargetResolutionError extends Error {}
