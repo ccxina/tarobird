@@ -1,39 +1,11 @@
-import { preparePairing } from "./fixtures/pairing-invite.js";
+import { composerModelFixture as fixture } from "./fixtures/composer-model.js";
 import { test, expect, type Page } from "@playwright/test";
-import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { HubServer } from "../../src/hub/server.js";
-import { hashSecret } from "../../src/hub/auth.js";
-import { attachGateway } from "../../src/gateway/service.js";
-import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
-import type { InstanceEngine } from "../../src/state/instance-config.js";
 import { DEFAULT_PALETTE } from "../src/palettes.js";
 
 test.use({ serviceWorkers: "block" });
-async function fixture(page: Page, alpha: { engine: InstanceEngine; model: string; effort: string } = { engine: "codex", model: "gpt-6.1-sol", effort: "high" }) {
-  const root=await mkdtemp(path.join(os.tmpdir(),"composer-model-"));
-  const hub=await HubServer.start({stateDir:path.join(root,"hub"),clientDir:path.resolve("dist")});
-  await hub.profile.update({name:"测试主机",revision:(await hub.profile.read()).revision});
-  const gateways=[];let calls=0;
-  for(const [id,engine,model,effort] of [["alpha",alpha.engine,alpha.model,alpha.effort],["beta","claude","opus","high"]] as const) {
-    const stateDir=path.join(root,id),secret=randomBytes(32).toString("base64url");await mkdir(stateDir);
-    await writeFile(path.join(stateDir,"config.json"),JSON.stringify({engine,model,...(effort ? {effort} : {}),locale:"zh"}));
-    await writeFile(path.join(stateDir,"session.json"),"preserved-session");
-    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)",[id,id,hashSecret(secret)]);
-    gateways.push(await attachGateway({stateDir,url:hub.instanceUrl.replace("http","ws")+"/instance",secret,botId:id,engine,model,effort,runtime:createCoreServiceRuntime(),bridge:{handleAuthorizedMessage:async()=>{calls++;return{text:"unused"};}}}));
-  }
-  const direct=await hub.store.createConversation("owner",["alpha"],"模型快捷选择","direct");
-  const other=await hub.store.createConversation("owner",["beta"],"另一个 Bot","other");
-  const group=await hub.store.createConversation("owner",["alpha","beta"],"指定回复对象","group",{type:"group"});
-  await page.goto(hub.url);await preparePairing(page, hub); await page.getByRole("button",{name:"配对此设备",exact:true}).click();
-  await hub.auth.approve(await page.getByLabel("配对码",{exact:true}).innerText(),"local-owner");
-  await page.getByLabel("配对码",{exact:true}).waitFor({state:"hidden"});await waitForClientOnline(page);
-  return {root,hub,direct,other,group,gateways,calls:()=>calls,config:async(id:string)=>JSON.parse(await readFile(path.join(root,id,"config.json"),"utf8")),
-    dispose:async()=>{await page.close();for(const gateway of gateways)await gateway.disconnect();await hub.close();await rm(root,{recursive:true,force:true});}};
-}
 const controls=(page:Page)=>page.locator(".host-workspace:not([hidden]) .composer-model-controls");
 
 async function expectControlsBesideSend(page: Page) {
@@ -186,9 +158,11 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
     await model.click();
     const menu=page.getByRole("group",{name:"选择模型（全局修改）",exact:true});
     await expect(menu.getByRole("button",{name:/^gpt-6-astra\b/})).toBeFocused();
-    const bounds=await menu.boundingBox();
-    expect(bounds!.x).toBeGreaterThanOrEqual(8);expect(bounds!.y).toBeGreaterThanOrEqual(8);
-    expect(bounds!.x+bounds!.width).toBeLessThanOrEqual(892);expect(bounds!.y+bounds!.height).toBeLessThanOrEqual(492);
+    // ResizeObserver positions the populated menu after its layout changes.
+    await expect.poll(async () => {
+      const bounds = await menu.boundingBox();
+      return !!bounds && bounds.x >= 8 && bounds.y >= 8 && bounds.x + bounds.width <= 892 && bounds.y + bounds.height <= 492;
+    }).toBe(true);
     await page.keyboard.press("Escape");await expect(menu).toHaveCount(0);await expect(model).toBeFocused();
     await model.click();
     await menu.getByRole("button",{name:/^gpt-6-luna\b/}).click();
@@ -223,7 +197,7 @@ test("quick settings hold saves, block uncertain retries, and recover on reload"
     const menu=page.getByRole("group",{name:"此对话模型",exact:true});
     let writes=0, release: (()=>void)|undefined;
     const held=new Promise<void>(resolve=>{release=resolve;});
-    await page.route(`**/api/conversations/${f.direct.id}/model`,async route=>{
+    await page.route(`**/api/conversations/${f.direct.id}/codex-model*`,async route=>{
       if(route.request().method()==="PUT") {writes++;await held;await route.abort("failed");} else await route.continue();
     });
     await model.click();await menu.getByRole("button",{name:/^gpt-6-luna\b/}).click();
@@ -260,7 +234,7 @@ for (const spec of [
       process.env.DSH_EXECUTABLE = path.resolve("../tests/fixtures/deepseek-models.mjs");
       process.env.DSH_HOME = path.join(f.root, "dsh");
       process.env.DSH_FIXTURE_CATALOG = path.join(f.root, "catalog.json");
-      await mkdir(process.env.DSH_HOME); await mkdir(path.join(f.root, "alpha", "workspace"));
+      await mkdir(process.env.DSH_HOME); await mkdir(path.join(f.root, "alpha", "workspace"), {recursive:true});
       await writeFile(process.env.DSH_FIXTURE_CATALOG, JSON.stringify({ default: { provider: "fixture", model: "deepseek-v4-pro", reasoningEffort: "high" }, groups: [{ id: "fixture", models: [{ id: "deepseek-v4-pro", name: "DeepSeek fixture", reasoning: { efforts: ["off", "low", "medium", "high"].map(id => ({ id })) } }] }], routableProviders: ["fixture"], failures: [] }));
     }
     await selectConversation(page,f.direct.title);

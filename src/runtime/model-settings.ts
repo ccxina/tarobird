@@ -7,17 +7,18 @@ import { withFileMutex } from "../state/file-mutex.js";
 import { normalizeModelCommandInput, type InstanceEngine } from "../state/instance-config.js";
 import { readModelCatalog, modelEffortChoices } from "./model-catalog.js";
 import { decodePiModel } from "../codex/pi-models.js";
+import type { CodexPickerCatalogRead } from "./codex-picker-catalog.js";
 import { findDeepSeekModel } from "../codex/deepseek-models.js";
 
 async function readConfig(file: string): Promise<ConfigFile> {
   try { return ConfigFileSchema.parse(JSON.parse(await readFile(file, "utf8"))); }
   catch { throw new Error("model_config_unreadable"); }
 }
-function snapshot(config: ConfigFile, engine: InstanceEngine, activeTurns: number, choices: ModelSettings["choices"]): ModelSettings {
+function snapshot(config: ConfigFile, engine: InstanceEngine, activeTurns: number, choices: ModelSettings["choices"], catalogRevision?: string): ModelSettings {
   if ((config.engine ?? "codex") !== engine) throw new Error("model_engine_changed");
   const model = config.model?.trim() ?? "";
-  const revision = createHash("sha256").update(JSON.stringify([engine, model, config.effort ?? null, config._clientEffortRevision ?? null])).digest("hex");
-  const visible = choices.some(choice => choice.id === model) ? choices : [...choices, { id: model, efforts: modelEffortChoices(engine, model, choices) }];
+  const revision = createHash("sha256").update(JSON.stringify([engine, model, config.effort ?? null, config._clientEffortRevision ?? null, ...(catalogRevision ? [catalogRevision] : [])])).digest("hex");
+  const visible = catalogRevision || choices.some(choice => choice.id === model) ? choices : [...choices, { id: model, efforts: modelEffortChoices(engine, model, choices) }];
   return { scope: "bot", revision, engine, model, effort: config.effort ?? "", choices: visible, customEfforts: modelEffortChoices(engine, ""), activeTurns };
 }
 /** Same config/mutex as /model. Persist model and its compatible effort together;
@@ -27,10 +28,11 @@ export async function modelSettings(
   engine: InstanceEngine,
   activeTurns: number | (() => number),
   patch?: unknown,
-  cancelOrRefresh?: boolean | { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+  cancelOrRefresh?: boolean | CodexPickerCatalogRead | { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
   refresh = false,
 ) {
-  const cancel = typeof cancelOrRefresh === "object" ? cancelOrRefresh : undefined;
+  const verifiedCatalog = typeof cancelOrRefresh === "object" && "current" in cancelOrRefresh ? cancelOrRefresh : undefined;
+  const cancel = typeof cancelOrRefresh === "object" && !("current" in cancelOrRefresh) ? cancelOrRefresh : undefined;
   if (typeof cancelOrRefresh === "boolean") refresh = cancelOrRefresh;
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   const assertNotCancelled = () => {
@@ -50,20 +52,33 @@ export async function modelSettings(
       && normalizeModelCommandInput(engine, update.model) === currentModel
       && (update.effort ?? currentEffort) === currentEffort;
     const fresh = (engine === "deepseek" && refresh) || (update !== undefined && !unchangedDeepSeek);
-    const catalog = await readModelCatalog(engine, process.env, workspace, fresh, { deepseekConfigSource: initial?.deepseekConfigSource }), choices = catalog.choices;
+    const catalog = verifiedCatalog
+      ? {
+        // The empty ID follows the configured model. Keep its Bot-wide effort policy
+        // even when a saved catalog only carries a placeholder for this choice.
+        choices: verifiedCatalog.choices.map(choice => choice.id === ""
+          ? { ...choice, efforts: modelEffortChoices("codex", "") }
+          : choice),
+        status: "ready" as const,
+      }
+      : await readModelCatalog(engine, process.env, workspace, fresh, { deepseekConfigSource: initial?.deepseekConfigSource });
+    const choices = catalog.choices;
     assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
       assertNotCancelled();
       const config = await readConfig(file);
       if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("model_conflict");
-      const before = snapshot(config, engine, activeCount(), choices);
+      const before = snapshot(config, engine, activeCount(), choices, verifiedCatalog?.revision);
+      if (verifiedCatalog && !await verifiedCatalog.current()) throw new Error("model_conflict");
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
+      if (verifiedCatalog?.needsRefresh) before.catalogNeedsRefresh = true;
       if (!update) return before;
       if (engine !== "pi" && engine !== "omp" && engine !== "deepseek") modelValueSchema.max(128).parse(update.model);
       if (update.revision !== before.revision) throw new Error("model_conflict");
       let model = normalizeModelCommandInput(engine, update.model);
       const effort = update.effort ?? before.effort;
+      if (verifiedCatalog && !choices.some(choice => choice.id === model)) throw new Error("model_unavailable");
       if (engine === "deepseek" && model === before.model && effort === before.effort) return before;
       if (engine === "deepseek") {
         if (catalog.status === "unavailable") throw new Error("model_catalog_unavailable");
@@ -96,6 +111,8 @@ export async function modelSettings(
           await handle.close();
         }
         assertNotCancelled();
+        if (verifiedCatalog && !await verifiedCatalog.current()) throw new Error("model_conflict");
+        assertNotCancelled();
         const endCommit = cancel?.onCommitStart?.();
         try {
           await rename(temporary, file);
@@ -103,7 +120,7 @@ export async function modelSettings(
           endCommit?.();
         }
       } finally { await unlink(temporary).catch(() => undefined); }
-      return { ...snapshot(await readConfig(file), engine, activeCount(), choices), ...(catalog.status ? { catalogStatus: catalog.status } : {}) };
+      return { ...snapshot(await readConfig(file), engine, activeCount(), choices, verifiedCatalog?.revision), ...(catalog.status ? { catalogStatus: catalog.status } : {}) };
     }, cancel?.signal ? { signal: cancel.signal } : undefined);
     return { ok: true as const, settings };
   } catch (error) {

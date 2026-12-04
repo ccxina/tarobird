@@ -1293,6 +1293,8 @@
   "跟随默认": "Use defaults",
   "重新读取": "Refresh setting",
   "保存到此 Bot": "Save for this Bot",
+  "此主机或 Bot 尚不支持读取 Codex CLI 模型目录。": "This Host or Bot does not yet support reading the Codex CLI model catalog.",
+  "未能完整读取主机的 Codex CLI 模型目录。请检查 Codex 配置后重试。": "The Host did not return a complete Codex CLI model catalog. Check its Codex configuration and try again.",
   "正在读取…": "Loading…",
   "搜索定时任务": "Search scheduled tasks",
   "名称、内容、任务 ID 或会话": "Name, content, task ID or conversation",

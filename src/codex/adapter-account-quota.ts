@@ -276,13 +276,43 @@ function loadOrCreateScopeKey(configPath: string | undefined): LoadedScopeKey {
   }
 }
 
+/** Scope saved picker results to configuration and observable credentials.
+ * Opaque credential sources still allow a fresh session-local CLI read. */
+export function codexCatalogCredentialLayers(files: readonly string[], env: NodeJS.ProcessEnv) {
+  const material: unknown[] = [], catalogs: string[] = [];
+  let reusable = true;
+  const visit = (table: Record<string, unknown>, file: string) => {
+    for (const [key, value] of Object.entries(table)) {
+      if (["auth_command", "credential_helper", "include", "gateway_oauth", "credential_file",
+        "env_http_headers", "aws", "auth", "profile"].includes(key) ||
+        key === "cli_auth_credentials_store" && value !== "file") reusable = false;
+      if (key === "env_key" && typeof value === "string") {
+        const credential = readPlatformEnv(env, value);
+        reusable &&= !!credential;
+        material.push([value, credential]);
+      }
+      if (key === "model_catalog_json" && typeof value === "string" && value) {
+        catalogs.push(path.resolve(path.dirname(file), value));
+      }
+      if (value && typeof value === "object" && !Array.isArray(value)) visit(value as Record<string, unknown>, file);
+    }
+  };
+  for (const file of files) {
+    try {
+      const source = readBounded(file);
+      material.push(source);
+      visit(parseToml(source), file);
+    } catch { reusable = false; }
+  }
+  return { material, catalogs, reusable };
+}
+
 /** Private in-memory scope guard. No credential values, hashes or file paths are emitted to logs/public DTOs. */
 export class AdapterQuotaCache {
-  readonly proofKey = randomBytes(32);
   private scopeKey: Buffer;
   private scopeKeyPersisted: boolean;
   private cached?: { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof; proofKeyHex?: string };
-  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform) {
+  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform, readonly proofKey: Buffer = randomBytes(32)) {
     const loaded = loadOrCreateScopeKey(configPath);
     this.scopeKey = loaded.key;
     this.scopeKeyPersisted = loaded.persisted;

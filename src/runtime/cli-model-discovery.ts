@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { spawnEngine } from "./engine-process.js";
 import { EFFORT_LEVELS } from "../state/config-file-schema.js";
 
@@ -188,9 +189,10 @@ export function parseCodexModels(rows: unknown[], configuredServiceTier?: string
  * child is killed as soon as the answer (or a failure) arrives. */
 function exchange<T>(executable: string, args: string[], env: NodeJS.ProcessEnv,
   start: (write: (message: unknown) => void) => void,
-  receive: (message: Record<string, unknown>, write: (message: unknown) => void) => T | undefined): Promise<T> {
+  receive: (message: Record<string, unknown>, write: (message: unknown) => void) => T | undefined, cwd = os.tmpdir()): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const child = spawnEngine(executable, args, { env, cwd: os.tmpdir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const child = spawnEngine(executable, args, { env, cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const decoder = new StringDecoder("utf8");
     let buffer = "", length = 0, settled = false;
     const finish = (error: Error | undefined, value?: T) => {
       if (settled) return;
@@ -206,7 +208,7 @@ function exchange<T>(executable: string, args: string[], env: NodeJS.ProcessEnv,
     child.stdout?.on("data", (chunk: Buffer) => {
       length += chunk.length;
       if (length > OUTPUT_LIMIT) { finish(new Error("model_output_limit")); return; }
-      buffer += chunk.toString("utf8");
+      buffer += decoder.write(chunk);
       for (let index = buffer.indexOf("\n"); index >= 0 && !settled; index = buffer.indexOf("\n")) {
         const line = buffer.slice(0, index).trim(); buffer = buffer.slice(index + 1);
         if (!line.startsWith("{")) continue;
@@ -236,26 +238,34 @@ function discoverClaude(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
     });
 }
 
-function discoverCodex(env: NodeJS.ProcessEnv): Promise<DiscoveredModels> {
-  const rows: unknown[] = [];
+export function discoverCodex(env: NodeJS.ProcessEnv, cwd?: string): Promise<DiscoveredModels> {
+  const rows: unknown[] = [], cursors = new Set<string>();
+  let expected = 1;
+  const list = (write: (message: unknown) => void, cursor?: string) =>
+    write({ jsonrpc: "2.0", id: ++expected, method: "model/list", params: cursor === undefined ? {} : { cursor } });
   return exchange(executable("codex", env), ["app-server"], env,
     write => write({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "tarocub", title: "TaroCub", version: "0.1.0" }, capabilities: { experimentalApi: true } } }),
     (message, write) => {
-      if (typeof message.id !== "number") return undefined;
-      if (message.error) throw new Error("model_list_failed");
-      if (message.id === 1) {
+      if (message.id !== expected) return undefined;
+      if (message.error || !message.result || typeof message.result !== "object") throw new Error("model_list_failed");
+      if (expected === 1) {
         write({ jsonrpc: "2.0", method: "initialized" });
-        write({ jsonrpc: "2.0", id: 2, method: "model/list", params: {} });
+        list(write);
         return undefined;
       }
-      const result = message.result as { data?: unknown; nextCursor?: unknown } | undefined;
-      if (Array.isArray(result?.data)) rows.push(...result.data);
-      if (typeof result?.nextCursor === "string" && result.nextCursor && message.id < 12) {
-        write({ jsonrpc: "2.0", id: message.id + 1, method: "model/list", params: { cursor: result.nextCursor } });
+      const { data, nextCursor } = message.result as { data?: unknown; nextCursor?: unknown };
+      if (!Array.isArray(data) || data.some(row => !row || typeof row !== "object" || !validId(row.model ?? row.id)) ||
+        (nextCursor != null && (typeof nextCursor !== "string" || !nextCursor))) throw new Error("model_list_failed");
+      if (rows.length + data.length > 512) throw new Error("model_list_incomplete");
+      rows.push(...data);
+      if (typeof nextCursor === "string") {
+        if (expected >= 12 || cursors.has(nextCursor)) throw new Error("model_list_incomplete");
+        cursors.add(nextCursor);
+        list(write, nextCursor);
         return undefined;
       }
       return parseCodexModels(rows);
-    });
+    }, cwd);
 }
 
 function executable(engine: DiscoveryEngine, env: NodeJS.ProcessEnv): string {

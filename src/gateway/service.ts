@@ -52,6 +52,8 @@ import { createAppPlatformTools } from "./app-tools.js";
 import { GatewayReceipts } from "./receipts.js";
 import { gatewayActiveWorkCount } from "./activity.js";
 import { effortSettings } from "../runtime/effort-settings.js";
+import { CODEX_PICKER_CATALOG_CAPABILITY, modelPatchSchema } from "../client-protocol/model.js";
+import { CodexPickerCatalog } from "../runtime/codex-picker-catalog.js";
 import { modelSettings } from "../runtime/model-settings.js";
 import { runWithTurnConfigContext } from "../runtime/turn-config-context.js";
 import { speedSettings } from "../runtime/speed-settings.js";
@@ -110,6 +112,12 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   }
   const quotaEngine = quotaEngineSchema.safeParse(options.engine);
   const channel = new GatewayChannel(new GatewayTransport({ ...options, engineQuotaAccountMatch: quotaEngine.success, externalRouteAlertUnconfigured: !options.notifyRouteAlert }));
+  const codexCatalog = options.engine === "codex" ? new CodexPickerCatalog(options.stateDir, options.secret,
+    () => buildEngineEnvironment(process.env, "gateway"), () => {
+      if (channel.transport.capabilities.includes(CODEX_PICKER_CATALOG_CAPABILITY)) {
+        void channel.transport.requestLive("model.codexCatalogChanged", {}).catch(() => undefined);
+      }
+    }) : undefined;
   let disconnecting = false;
   let queueAdmissionPaused = false;
   const admissionPaused = () => queueAdmissionPaused || options.isQueueAdmissionPaused?.() === true;
@@ -127,7 +135,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   };
   channel.shouldDeferNewInput = () => disconnecting || admissionPaused();
   channel.beforeDisconnect = async () => {
-    disconnecting = true; for (const timer of blockedPulls.values()) clearTimeout(timer); blockedPulls.clear();
+    disconnecting = true; codexCatalog?.dispose(); for (const timer of blockedPulls.values()) clearTimeout(timer); blockedPulls.clear();
     options.runtime.chatQueue.abortPauses(key => typeof key === "string" && key.startsWith("lark:gw_"));
     for (const [key, run] of options.runtime.activeRuns) if (key.startsWith("lark:gw_")) run.abortController.abort();
     for (const [key, runs] of options.runtime.concurrentRuns) if (key.startsWith("lark:gw_")) for (const run of runs) run.abortController.abort();
@@ -470,6 +478,16 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "chrome.get" || method === "chrome.set") {
       if (method === "chrome.get") z.object({}).strict().parse(raw);
       return z.json().parse(await chromeSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "chrome.set" ? raw : undefined));
+    }
+    if (method === "model.codexCatalog.get" || method === "model.codexCatalog.set") {
+      if (!codexCatalog) return { ok: false, error: "model_engine_changed" };
+      const input = z.object({ owner: idSchema, view: z.string().regex(/^[a-f0-9]{64}$/).optional(), refresh: z.boolean().optional(), patch: modelPatchSchema.optional() }).strict().parse(raw);
+      const write = method === "model.codexCatalog.set";
+      if (write && !input.patch) return { ok: false, error: "model_conflict" };
+      const catalog = await codexCatalog.get(input.owner, { write, view: input.view, refresh: !write && input.refresh });
+      if (!catalog) return write ? { ok: false, error: "model_conflict" }
+        : input.refresh ? { ok: false, error: "model_catalog_unavailable" } : { ok: true, settings: null };
+      return z.json().parse(await modelSettings(options.stateDir, "codex", activeWorkCount, write ? input.patch : undefined, catalog));
     }
     if (method === "model.get" || method === "model.set") {
       const refresh = method === "model.get" ? z.object({ refresh: z.boolean().optional() }).strict().parse(raw).refresh : false;
