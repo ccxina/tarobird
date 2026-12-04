@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { HOST_PROFILE_KEY } from '../../src/hub/host-profile.js';
 import { HubServer } from '../../src/hub/server.js';
+import type { BotManager } from '../../src/hub/bot-manager.js';
 import { ConversationFolders } from '../../src/hub/conversation-folders.js';
 import { preparePairing } from './fixtures/pairing-invite.js';
 import { clickAppAction } from './fixtures/desktop-actions.js';
@@ -234,5 +235,136 @@ test('combined sidebar and manager address only the selected Host and retain the
     await hubB.close();
     await rm(rootA, { recursive: true, force: true });
     await rm(rootB, { recursive: true, force: true });
+  }
+});
+
+test('deleting Bots hides their renamed folder only after the last conversation is archived', async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folder-bot-removal-'));
+  const primary = await HubServer.start({
+    stateDir: path.join(root, 'primary'), clientDir: path.resolve('dist'),
+    managedBots: { entrypoint: path.resolve('../tests/fixtures/managed-bot-worker.mjs'), env: { ...process.env, CODEX_EXECUTABLE: process.execPath } },
+  });
+  const peer = await HubServer.start({ stateDir: path.join(root, 'peer'), origins: [primary.url] });
+  const folders = new ConversationFolders(primary.store.db);
+  try {
+    const manager = (primary as unknown as { botManager: BotManager }).botManager;
+    const botA = await manager.create('owner', { requestId: 'folder-a', name: '助手甲', engine: 'codex', model: '', effort: '', workspace: '' });
+    const botB = await manager.create('owner', { requestId: 'folder-b', name: '助手乙', engine: 'codex', model: '', effort: '', workspace: '' });
+    const a = await primary.store.createConversation('owner', [botA.id], '甲对话', 'chat-a');
+    const b = await primary.store.createConversation('owner', [botB.id], '乙对话', 'chat-b');
+    await peer.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('peer','远端助手','fixture')");
+    const other = await peer.store.createConversation('owner', ['peer'], '远端对话', 'peer-chat');
+    await new ConversationFolders(peer.store.db).change('owner', { type: 'create', id: 'remote', name: '远端项目', conversationId: other.id, revision: 0 });
+    await pair(page, primary, '本地示例主机');
+    await pair(page, peer, '远端示例主机', true);
+    await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
+    await openDesktopRename(page, unfiled(sidebar(page)));
+    await submitName(page, '项目组');
+    const projects = namedFolder(sidebar(page), '项目组');
+    await expect(projects.locator('.folder-count')).toHaveText('2');
+    const filed = await folders.read('owner');
+
+    const deleteBot = async (conversationId: string) => {
+      await row(projects, conversationId).click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Bot 设置', exact: true }).click();
+      await dialog(page, 'Bot 设置').getByRole('button', { name: '删除 Bot', exact: true }).click();
+      const confirmation = dialog(page, '删除 Bot');
+      await confirmation.getByRole('button', { name: '确认删除 Bot', exact: true }).click();
+      await expect(confirmation).toHaveCount(0);
+    };
+    await deleteBot(a.id);
+    await expect(projects.locator('.folder-count')).toHaveText('1');
+    await expect(row(projects, b.id)).toBeVisible();
+    expect((await primary.store.conversation('owner', a.id)).archived).toBe(true);
+    expect((await primary.store.conversation('owner', b.id)).archived).toBe(false);
+
+    await deleteBot(b.id);
+    await expect(projects).toHaveCount(0);
+    await expect(row(namedFolder(sidebar(page), '远端项目'), other.id)).toBeVisible();
+    expect((await primary.store.conversation('owner', b.id)).archived).toBe(true);
+    expect(await folders.read('owner')).toEqual(filed);
+    await page.reload();
+    await waitForClientOnline(page);
+    await expect(row(namedFolder(sidebar(page), '远端项目'), other.id)).toBeVisible();
+    await expect(projects).toHaveCount(0);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openMobileHome(page);
+    await expect(row(namedFolder(mobileHome(page), '远端项目'), other.id)).toBeVisible();
+    await expect(namedFolder(mobileHome(page), '项目组')).toHaveCount(0);
+  } finally {
+    await primary.close();
+    await peer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('removing the last conversation hides a named folder but keeps empty-folder creation and manual deletion available', async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folder-chat-removal-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  const folders = new ConversationFolders(hub.store.db);
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
+    const chat = await hub.store.createConversation('owner', ['bot'], '可归档对话', 'chat');
+    await pair(page, hub, '示例主机');
+    await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
+    const manager = dialog(page, '管理分组');
+    const create = dialog(page, '新建分组');
+    await openFolderManager(page);
+    for (const name of ['待归档', '暂未使用']) {
+      await manager.getByRole('button', { name: '新建分组', exact: true }).click();
+      await create.getByLabel('分组名称').fill(name);
+      await create.getByRole('button', { name: '保存', exact: true }).click();
+      await expect(manager).toBeVisible();
+    }
+    await manager.getByRole('button', { name: '关闭分组', exact: true }).click();
+    const activeFolder = namedFolder(sidebar(page), '待归档');
+    const emptyFolder = namedFolder(sidebar(page), '暂未使用');
+    await expect(activeFolder.locator('.folder-count')).toHaveText('0');
+    await expect(emptyFolder.locator('.folder-count')).toHaveText('0');
+    await row(unfiled(sidebar(page)), chat.id).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '移至分组', exact: true }).click();
+    await dialog(page, '移至分组').getByRole('button', { name: '待归档', exact: true }).click();
+    await expect(row(activeFolder, chat.id)).toBeVisible();
+    const filed = await folders.read('owner');
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openMobileHome(page);
+    const home = mobileHome(page);
+    const phoneFolder = namedFolder(home, '待归档');
+    const phoneEmpty = namedFolder(home, '暂未使用');
+    await openMobileSearch(page);
+    await home.getByRole('searchbox', { name: '查找会话或 Bot' }).fill('无匹配的搜索');
+    await expect(phoneFolder).toHaveCount(0);
+    expect(await folders.read('owner')).toEqual(filed);
+    await home.getByRole('button', { name: '关闭搜索', exact: true }).click();
+    const target = row(phoneFolder, chat.id);
+    await expect(target).toBeVisible();
+    await target.press('Shift+F10');
+    await dialog(page, '对话操作').getByRole('button', { name: '删除对话', exact: true }).click();
+    const removal = dialog(page, '删除对话');
+    await removal.getByRole('button', { name: '删除对话', exact: true }).click();
+    await expect(removal).toHaveCount(0);
+    await expect(phoneFolder).toHaveCount(0);
+    await expect(phoneEmpty.locator('.folder-count')).toHaveText('0');
+    expect((await hub.store.conversation('owner', chat.id)).archived).toBe(true);
+    expect((await hub.store.bots('owner')).map(bot => bot.id)).toEqual(['bot']);
+    expect(await folders.read('owner')).toEqual(filed);
+
+    await page.reload();
+    await waitForClientOnline(page);
+    await openMobileHome(page);
+    await expect(phoneEmpty).toBeVisible();
+    await expect(phoneFolder).toHaveCount(0);
+    await openFolderManager(page);
+    await manager.getByRole('button', { name: '分组操作：待归档', exact: true }).click();
+    await manager.getByRole('button', { name: '删除分组「待归档」', exact: true }).click();
+    await dialog(page, '删除分组').getByRole('button', { name: '删除分组', exact: true }).click();
+    await expect(manager.locator('.folder-order-name')).toHaveText(['暂未使用', '未分组']);
+    expect((await folders.read('owner')).folders.map(folder => folder.name)).toEqual(['暂未使用']);
+    expect((await hub.store.conversation('owner', chat.id)).archived).toBe(true);
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

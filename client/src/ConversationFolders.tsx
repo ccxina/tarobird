@@ -5,6 +5,7 @@ import { conversationFolderOrder, emptyConversationFolders, isFolderPinned, type
 import { RENAME_UNFILED_CAPABILITY, type Conversation } from '../../src/client-protocol/index.js';
 import type { ConnectionState, HubConnection } from './connection.js';
 import type { InboxRow } from './conversation-inbox.js';
+import { archivedOnlyFolderIds, showsFolderSection } from './conversation-folder-visibility.js';
 import {
   applyCrossHostFolderMove,
   applyCrossHostFolderPin,
@@ -162,8 +163,8 @@ function setFolderCollapsed(host: string, key: string, folded: boolean): void {
 const subscribeCollapsedFolders = (notify: () => void) => { collapseListeners.add(notify); return () => { collapseListeners.delete(notify); }; };
 /** Both layouts share membership/order. Collapsing affects presentation only;
  * active search and unread/attention filters always reveal matching rows. */
-export function FolderSections({ connection, hostId, rows, renderRow, filtered = false, holdActions = false, visible, hostName, showHostBadge = false, folderFilter, crossHost }: {
-  connection: HubConnection; hostId?: string; rows: InboxRow[]; renderRow: (row: InboxRow) => ReactNode; filtered?: boolean; holdActions?: boolean; visible: boolean; hostName?: string; showHostBadge?: boolean; folderFilter?: string | null; crossHost?: CrossHostFolderActionsContext;
+export function FolderSections({ connection, hostId, conversations, rows, renderRow, filtered = false, holdActions = false, visible, hostName, showHostBadge = false, folderFilter, crossHost }: {
+  connection: HubConnection; hostId?: string; conversations?: readonly Conversation[]; rows: InboxRow[]; renderRow: (row: InboxRow) => ReactNode; filtered?: boolean; holdActions?: boolean; visible: boolean; hostName?: string; showHostBadge?: boolean; folderFilter?: string | null; crossHost?: CrossHostFolderActionsContext;
 }) {
   useLocale(); const bulk = useConversationBulk(); const state = useFolders(connection), prefix = useId();
   const collapseHost = connection.identity.hubPublicKey ?? "";
@@ -194,6 +195,7 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
   if (!state.foldersAvailable && !folders.length && !showHostBadge && folderFilter === undefined) return <>{rows.map(row => <div key={row.key}>{renderRow(row)}</div>)}</>;
   const assignments = new Map(state.conversationFolders?.assignments.map(a => [a.conversationId, a.folderId]));
   const known = new Set(folders.map(f => f.id));
+  const archivedOnly = conversations && archivedOnlyFolderIds(state.conversationFolders?.assignments, conversations);
   const ids = folderFilter !== undefined
     ? (folderFilter === null || known.has(folderFilter) ? [folderFilter] : [])
     : conversationFolderOrder(state.conversationFolders ?? emptyConversationFolders());
@@ -201,7 +203,7 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
     const folder = id === null ? { id: '', name: t('未分组') } : folders.find(item => item.id === id);
     if (!folder) return null;
     const children = rows.filter(row => (known.has(assignments.get(row.conversation.id) ?? '') ? assignments.get(row.conversation.id) : '') === folder.id);
-    if (!children.length && (id === null || filtered)) return null;
+    if (!showsFolderSection(id, children.length, filtered, archivedOnly)) return null;
     const collapseKey = id === null ? 'unfiled' : folder.id === 'unfiled' ? 'folder:unfiled' : folder.id;
     const sectionKey = id === null ? '__system_unfiled__' : `folder:${folder.id}`;
     const folded = !filtered && !!collapsed[collapseKey];

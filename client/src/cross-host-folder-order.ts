@@ -1,5 +1,6 @@
 import { openDB, type DBSchema } from 'idb';
 import { conversationFolderOrder, isFolderPinned, type ConversationFoldersState } from '../../src/client-protocol/conversation-folders.js';
+import { showsFolderSection } from './conversation-folder-visibility.js';
 
 export const CROSS_HOST_FOLDER_ORDER_KEY = 'tarobird-cross-host-folder-order-v1';
 const REGISTRY_DATABASE = 'tarocub-hosts-v1';
@@ -430,16 +431,16 @@ export function pruneCrossHostFolderOrderHost(
 /** Filter resolved cross-host folder items down to the ones that should render
  * in the sidebar or mobile inbox, matching existing single-host rules:
  * - Unfiled appears only when it has a matching conversation row.
- * - Custom folders also appear empty in the unfiltered list. */
+ * - Other than archive-only folders, custom folders can appear empty in the unfiltered list. */
 export function visibleCrossHostFolders(
   items: readonly CrossHostFolderItem[],
   rowCountFor: (hostId: string, folderId: string | null) => number,
   filtered: boolean,
+  archivedOnlyByHost?: ReadonlyMap<string, ReadonlySet<string>>,
 ): CrossHostFolderItem[] {
-  return items.filter(item => {
-    const count = rowCountFor(item.hostId, item.folderId);
-    return count > 0 || item.folderId !== null && !filtered;
-  });
+  return items.filter(item =>
+    showsFolderSection(item.folderId, rowCountFor(item.hostId, item.folderId), filtered, archivedOnlyByHost?.get(item.hostId)),
+  );
 }
 
 // --- Hybrid storage store (localStorage + IndexedDB tarocub-hosts-v1 meta + in-memory cache) ---

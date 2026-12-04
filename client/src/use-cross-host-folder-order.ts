@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { emptyConversationFolders } from '../../src/client-protocol/conversation-folders.js';
 import type { HubConnection } from './connection.js';
-import type { InboxRow } from './conversation-inbox.js';
+import type { InboxHost, InboxRow } from './conversation-inbox.js';
+import { archivedOnlyFolderIds } from './conversation-folder-visibility.js';
 import {
   crossHostFolderOrderWriteError,
   folderHostIdentity,
@@ -112,6 +113,12 @@ export function buildCrossHostFolderSources(hosts: readonly CrossHostFolderHost[
       foldersAuthoritative: online && state.foldersAvailable === true && state.conversationFolders !== undefined,
     };
   });
+}
+
+export function buildHostArchivedOnlyFolders(hosts: readonly Pick<InboxHost, 'id' | 'connection' | 'conversations'>[]) {
+  return new Map(hosts.map(host => [host.id,
+    archivedOnlyFolderIds(host.connection.state.conversationFolders?.assignments, host.conversations),
+  ]));
 }
 
 /** Match the exact folder assignment rules used by FolderSections so visibility

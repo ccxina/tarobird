@@ -5,7 +5,7 @@ import { emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { buildBotRows, buildConversationRows, isTicketConversation, navigationItems, folderSectionHosts, type InboxHost } from "./conversation-inbox.js";
 import { filterUnreadHostItems, type InboxFilter, type UnreadHostMatch } from "./conversation-unread.js";
 import { resolveCrossHostFolderOrder, visibleCrossHostFolders } from "./cross-host-folder-order.js";
-import { buildCrossHostFolderSources, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
+import { buildCrossHostFolderSources, buildHostArchivedOnlyFolders, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
 import type { SidebarSlice } from "./ConversationList.js";
 import type { SidebarLayout } from "./storage.js";
 import { t } from "./i18n.js";
@@ -60,7 +60,7 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
     const folderSources = buildCrossHostFolderSources(folderHosts);
     const orderedFolders = folderHosts.length ? resolveCrossHostFolderOrder(folderSources, crossHostOrder) : [];
     const visibleFolders = orderedFolders.length
-      ? visibleCrossHostFolders(orderedFolders, buildHostFolderRowCounts(folderHosts, rows), effectiveFiltered)
+      ? visibleCrossHostFolders(orderedFolders, buildHostFolderRowCounts(folderHosts, rows), effectiveFiltered, buildHostArchivedOnlyFolders(folderHosts))
       : [];
     const visibleKeys = visibleFolders.map(item => item.key);
     const hasAnyPinned = visibleFolders.some(item => item.pinned);
@@ -70,7 +70,7 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
           order across hosts; identify each folder once and omit child badges. */}
       {visibleFolders.map(item => <Fragment key={item.key}>{render(item.hostId, { kind: "folder", folderId: item.folderId, crossHost: { sources: allSources, visibleKeys, itemKey: item.key, hasAnyPinned } }, false)}</Fragment>)}
       {rows.filter(row => !folderHostIds.has(row.hostId)).map(row => <Fragment key={row.key}>{render(row.hostId, { kind: "conversation", id: row.conversation.id, inbox: row }, true)}</Fragment>)}
-      {!allRows.length && (filterActive || !folderHosts.length || hiddenItems) && <p className="empty-sidebar">{emptyText}</p>}
+      {!allRows.length && (filterActive || !visibleFolders.length || hiddenItems) && <p className="empty-sidebar">{emptyText}</p>}
     </nav>;
   }
   const bots = buildBotRows(listed).filter(bot => !filterActive || matchByHost.get(bot.hostId)!.botIds.has(bot.id));
