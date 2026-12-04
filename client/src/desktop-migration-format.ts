@@ -45,7 +45,7 @@ export class MigrationValueError extends Error {
   constructor(readonly reason: MigrationValueReason, detail: string) { super(`migration_value_${reason}:${detail}`); }
 }
 export type BlobWriter = (bytes: Uint8Array) => Promise<string>;
-export type BlobReader = (sha256: string) => Promise<Uint8Array>;
+export type BlobReader = (sha256: string, bytes: number) => Promise<Uint8Array>;
 export type EncodeReport = { unexportable: string[] };
 
 const BYTE_KINDS = ["ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
@@ -129,7 +129,7 @@ async function bytesOf(field: Record<string, unknown>, getBlob: BlobReader): Pro
   if (!Number.isSafeInteger(size) || (size as number) < 0 || (size as number) > MIGRATION_LIMITS.blob) invalid();
   let bytes: Uint8Array;
   if (typeof field.b64 === "string" && !("ref" in field)) bytes = fromBase64(field.b64);
-  else if (typeof field.ref === "string" && SHA.test(field.ref) && !("b64" in field)) bytes = await getBlob(field.ref);
+  else if (typeof field.ref === "string" && SHA.test(field.ref) && !("b64" in field)) bytes = await getBlob(field.ref, size as number);
   else invalid();
   if (bytes.length !== size) invalid();
   return bytes;
