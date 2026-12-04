@@ -24,6 +24,8 @@ const CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const ARTIFACT_FETCH_TIMEOUT_MS = 90_000;
 const MAX_ROLLING_SNAPSHOTS = 20;
 const MAX_VERIFIED_MANIFESTS_RESPONSE = 2000;
+const MAX_VERIFIED_FILES = 128;
+const MAX_VERIFIED_FILE_BYTES = 64 * 1024 * 1024;
 const GITHUB_RELEASE_DOWNLOAD_PREFIX = `https://github.com/${OFFICIAL_PLUGIN_REPOSITORY}/releases/download/`;
 const DEFAULT_REDIRECT_ORIGINS = [
   "https://release-assets.githubusercontent.com",
@@ -58,6 +60,8 @@ type VerifiedCatalogSnapshot = {
   keyIdHex: string;
   verifiedAt: number;
 };
+
+type VerifiedFileContents = { snapshot: VerifiedCatalogSnapshot; proof: PluginManifest };
 
 type PersistedSnapshotEnvelope = {
   schemaVersion: 1;
@@ -290,7 +294,9 @@ export class OfficialPluginCatalogService {
   private readonly allowedOrigins: ReadonlySet<string>;
   private readonly fetchImpl: typeof fetch;
   private readonly renameImpl: (oldPath: string, newPath: string) => Promise<void>;
-  private inFlightRefresh: Promise<OfficialPluginCatalogResponse> | undefined;
+  private inFlightRefresh?: { publicKey: string; work: Promise<OfficialPluginCatalogResponse> };
+  private readonly verifiedFiles = new Map<string, { bytes: number; result: VerifiedFileContents[keyof VerifiedFileContents] }>();
+  private verifiedFileBytes = 0;
   private inFlightArtifacts = new Map<string, Promise<Buffer>>();
 
   constructor(params: {
@@ -422,10 +428,41 @@ export class OfficialPluginCatalogService {
     return { catalog, keyIdHex: verified.keyIdHex };
   }
 
-  private async readVerifiedSnapshotFile(filePath: string, publicKey: string): Promise<VerifiedCatalogSnapshot | undefined> {
+  private async readVerifiedFile<Kind extends keyof VerifiedFileContents>(
+    kind: Kind,
+    filePath: string,
+    publicKey: string,
+    verify: (contents: Buffer) => VerifiedFileContents[Kind] | undefined,
+  ): Promise<VerifiedFileContents[Kind] | undefined> {
     try {
-      const raw = await readFile(filePath, "utf8");
-      const envelope = JSON.parse(raw) as Partial<PersistedSnapshotEnvelope>;
+      // Read and hash the exact envelope on every use. Filesystem timestamps and
+      // size cannot attest to the signed bytes or the proof's manifest selector.
+      const contents = await readFile(filePath);
+      const key = JSON.stringify([kind, publicKey, createHash("sha256").update(contents).digest("hex")]);
+      const cached = this.verifiedFiles.get(key);
+      if (cached) {
+        this.verifiedFiles.delete(key);
+        this.verifiedFiles.set(key, cached);
+        return cached.result as VerifiedFileContents[Kind];
+      }
+      const result = verify(contents);
+      if (!result || contents.length > MAX_VERIFIED_FILE_BYTES) return result;
+      this.verifiedFiles.set(key, { bytes: contents.length, result });
+      this.verifiedFileBytes += contents.length;
+      for (const [oldKey, entry] of this.verifiedFiles) {
+        if (this.verifiedFiles.size <= MAX_VERIFIED_FILES && this.verifiedFileBytes <= MAX_VERIFIED_FILE_BYTES) break;
+        this.verifiedFiles.delete(oldKey);
+        this.verifiedFileBytes -= entry.bytes;
+      }
+      return result;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readVerifiedSnapshotFile(filePath: string, publicKey: string): Promise<VerifiedCatalogSnapshot | undefined> {
+    return this.readVerifiedFile("snapshot", filePath, publicKey, raw => {
+      const envelope = JSON.parse(raw.toString("utf8")) as Partial<PersistedSnapshotEnvelope>;
       if (
         envelope.schemaVersion !== 1
         || typeof envelope.rawJsonBase64 !== "string"
@@ -448,9 +485,7 @@ export class OfficialPluginCatalogService {
         keyIdHex,
         verifiedAt,
       };
-    } catch {
-      return undefined;
-    }
+    });
   }
 
   private async listSnapshotFilesDescending(): Promise<string[]> {
@@ -616,8 +651,8 @@ export class OfficialPluginCatalogService {
     await this.collectProofFiles(this.proofsDir(), proofFiles);
     proofFiles.sort();
     for (const filePath of proofFiles) {
-      try {
-        const parsed = JSON.parse(await readFile(filePath, "utf8")) as Partial<PersistedArtifactProof>;
+      const manifest = await this.readVerifiedFile("proof", filePath, publicKey, raw => {
+        const parsed = JSON.parse(raw.toString("utf8")) as Partial<PersistedArtifactProof>;
         if (
           parsed.schemaVersion !== 1
           || typeof parsed.pluginId !== "string"
@@ -626,7 +661,7 @@ export class OfficialPluginCatalogService {
           || typeof parsed.rawJsonBase64 !== "string"
           || typeof parsed.signatureText !== "string"
         ) {
-          continue;
+          return undefined;
         }
         const rawJson = Buffer.from(parsed.rawJsonBase64, "base64");
         const { catalog } = this.verifyCatalogPayload(rawJson, parsed.signatureText, publicKey);
@@ -641,10 +676,9 @@ export class OfficialPluginCatalogService {
             && entry.manifest.artifact.sha256.toLowerCase() === expectedSha
             && (!expectedManifestSha || manifestDigestHex(entry.manifest) === expectedManifestSha),
         );
-        if (match) addManifest(match.manifest);
-      } catch {
-        // Ignore corrupted or unverified proof files (fail closed).
-      }
+        return match?.manifest;
+      });
+      if (manifest) addManifest(manifest);
     }
 
     // 2. Rolling verified catalog snapshots fill remaining history entries.
@@ -675,12 +709,12 @@ export class OfficialPluginCatalogService {
         verifiedAt: params.snapshot.verifiedAt,
         catalogVersion: params.snapshot.catalog.catalogVersion,
         publishedAt: params.snapshot.catalog.publishedAt,
-        entries: params.snapshot.catalog.entries,
+        entries: structuredClone(params.snapshot.catalog.entries),
       } : {
         catalogVersion: 0,
         entries: [],
       }),
-      ...(verifiedManifests.length > 0 ? { verifiedManifests } : {}),
+      ...(verifiedManifests.length > 0 ? { verifiedManifests: structuredClone(verifiedManifests) } : {}),
       hostVersion,
       hostCapabilities: [...this.hostCapabilities],
       ...(params.refreshError ? { refreshError: params.refreshError } : {}),
@@ -722,6 +756,9 @@ export class OfficialPluginCatalogService {
         throw new HubError("catalog_rollback_rejected", 502);
       }
 
+      if (await this.resolveTrustedPublicKey() !== publicKey) {
+        return await this.buildResponse({ source: "bundled", refreshError: "catalog_public_key_changed" });
+      }
       const snapshot: VerifiedCatalogSnapshot = {
         catalog,
         rawJson,
@@ -737,6 +774,9 @@ export class OfficialPluginCatalogService {
         : error instanceof Error
           ? error.message
           : "catalog_unreachable";
+      if (await this.resolveTrustedPublicKey() !== publicKey) {
+        return await this.buildResponse({ source: "bundled", refreshError: "catalog_public_key_changed" });
+      }
       if (existing) {
         return await this.buildResponse({ source: "cached", snapshot: existing, publicKey, refreshError: code });
       }
@@ -764,12 +804,12 @@ export class OfficialPluginCatalogService {
       return await this.buildResponse({ source: "bundled", publicKey });
     }
 
-    if (!this.inFlightRefresh) {
-      this.inFlightRefresh = this.fetchAndVerifyRemote(publicKey).finally(() => {
-        this.inFlightRefresh = undefined;
-      });
-    }
-    return this.inFlightRefresh;
+    if (this.inFlightRefresh?.publicKey === publicKey) return this.inFlightRefresh.work;
+    const work = this.fetchAndVerifyRemote(publicKey).finally(() => {
+      if (this.inFlightRefresh?.work === work) this.inFlightRefresh = undefined;
+    });
+    this.inFlightRefresh = { publicKey, work };
+    return work;
   }
 
   private async resolveVerifiedCatalogEntry(
