@@ -176,7 +176,7 @@ describe("Agent Bus reports through the durable Gateway outbox", () => {
         const state = (transport as unknown as { state: { write: (value: { requests: Entry[] }) => Promise<void> } }).state;
         const write = state.write.bind(state);
         vi.spyOn(state, "write").mockImplementation(async value => {
-          if (!injected && value.requests.at(-1)?.params.type === eventType) { injected = true; throw new Error("injected_outbox_write_failure"); }
+          if (!injected && value.requests.some(entry => entry.params.type === eventType)) { injected = true; throw new Error("injected_outbox_write_failure"); }
           return write(value);
         });
       } else {

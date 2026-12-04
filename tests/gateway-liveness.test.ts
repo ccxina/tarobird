@@ -225,3 +225,73 @@ it("does not retain a phantom boot blocker when reusing a stopped transport", as
     expect(boot).toHaveBeenCalledTimes(1);
   } finally { await transport.disconnect(); for (const ws of server.clients) ws.terminate(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }); }
 });
+
+it("persists concurrent outbox updates once, then replays them in order", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "gateway-journal-batch-"));
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const observed: number[] = [];
+  server.on("connection", ws => ws.on("message", raw => {
+    const frame = JSON.parse(raw.toString());
+    if (frame.type === "instance.hello") ws.send(JSON.stringify({ v: 1, type: "instance.ready", capabilities: [] }));
+    if (frame.type === "instance.request") {
+      observed.push(frame.params.position);
+      ws.send(JSON.stringify({ v: 1, type: "instance.result", id: frame.id, result: null }));
+    }
+  }));
+  const transport = new GatewayTransport({ stateDir: root, botId: "bot", secret: "fixture", url: `ws://127.0.0.1:${(server.address() as { port: number }).port}/instance` });
+  const state = Reflect.get(transport, "state");
+  const write = state.write.bind(state);
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; }), writing = new Promise<void>(resolve => { started = resolve; });
+  const writes = vi.spyOn(state, "write").mockImplementationOnce(async value => { started(); await held; await write(value); });
+  try {
+    const sequence = Array.from({ length: 40 }, (_, position) => position);
+    const sends = sequence.map(position => transport.enqueue("publish", { position }));
+    sends.forEach(send => { void send.response.catch(() => undefined); });
+    const settled = vi.fn();
+    const allAccepted = Promise.all(sends.map(send => send.persisted)).then(settled);
+    await writing;
+    expect(settled).not.toHaveBeenCalled();
+    expect(Reflect.get(transport, "journal")).toHaveLength(0);
+    release();
+    await allAccepted;
+    expect(writes).toHaveBeenCalledTimes(1);
+    const file = path.join(root, "gateway-outbox.json");
+    expect(JSON.parse(await readFile(file, "utf8")).requests.map((request: { params: { position: number } }) => request.params.position)).toEqual(sequence);
+    await transport.connect();
+    await Promise.all(sends.map(send => send.response));
+    expect(observed).toEqual(sequence);
+    expect(JSON.parse(await readFile(file, "utf8")).requests).toEqual([]);
+  } finally {
+    release(); await transport.disconnect(); writes.mockRestore();
+    for (const ws of server.clients) ws.terminate();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("rejects every admission in a failed write and preserves a prior committed journal", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "gateway-journal-batch-failure-"));
+  const transport = new GatewayTransport({ stateDir: root, botId: "bot", secret: "fixture", url: "ws://127.0.0.1:1/instance" });
+  const state = Reflect.get(transport, "state");
+  const write = vi.spyOn(state, "write");
+  const admissions = (length: number) => Array.from({ length }, (_, index) => {
+    const queued = transport.enqueue("publish", { index });
+    void queued.response.catch(() => undefined);
+    return queued.persisted;
+  });
+  try {
+    await Promise.all(admissions(1));
+    const file = path.join(root, "gateway-outbox.json");
+    const before = await readFile(file, "utf8");
+    write.mockRejectedValueOnce(new Error("injected store failure"));
+    const failed = await Promise.allSettled(admissions(3));
+    expect(failed.map(value => value.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(await readFile(file, "utf8")).toBe(before);
+    expect(Reflect.get(transport, "journal")).toHaveLength(1);
+    await Promise.all(admissions(2));
+    expect(JSON.parse(await readFile(file, "utf8")).requests).toHaveLength(3);
+    expect(write).toHaveBeenCalledTimes(3);
+  } finally { await transport.disconnect(); write.mockRestore(); await rm(root, { recursive: true, force: true }); }
+});
