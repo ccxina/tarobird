@@ -73,6 +73,24 @@ it("Stop aborts waiting without claiming that the native command stopped", async
   const reads = f.read.mock.calls.length; await vi.advanceTimersByTimeAsync(60_000);
   expect(f.read).toHaveBeenCalledTimes(reads); expect(f.settled).not.toHaveBeenCalled();
 });
+it.each(["waiting", "settled"] as const)("Stop releases a stalled %s observer without fabricating a native result", async observer => {
+  const f = fixture(), controller = new AbortController();
+  f[observer].mockImplementation(() => new Promise<void>(() => undefined));
+  const terminalItems = observer === "settled" ? [item("command", "completed")] : [];
+  const finished = vi.fn();
+  const active = reconcileCodexRetryCommands({ ...f, terminalItems, signal: controller.signal });
+  void active.catch(finished);
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f[observer]).toHaveBeenCalledTimes(1);
+  controller.abort();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(finished).toHaveBeenCalledWith(expect.objectContaining({ name: "EngineCancellationUnconfirmedError", reason: "tool-recovery" }));
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f[observer === "waiting" ? "settled" : "waiting"]).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("a runtime deadline preserves command uncertainty but does not claim the user pressed Stop", async () => {
   const f = fixture();
   const execute = vi.fn().mockRejectedValue(new EngineRetryableError("busy", { sessionId: "native", reason: "capacity", mode: "continue" }));
