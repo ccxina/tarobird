@@ -23,7 +23,7 @@ const choices: ModelSettings["choices"] = [
   { id: "fixture:provider%2Fteam/model%25with%2Fslash", provider: "provider/team", modelId: "model%with/slash", label: "Other model", efforts: ["", "off", "low"] },
 ];
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-async function fixture(page: Page, english: boolean, initialModel = "alpha/org/shared") {
+async function fixture(page: Page, english: boolean, initialModel = "alpha/org/shared", withSource = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "tarobird-deepseek-model-ui-")), stateDir = path.join(root, "bot");
   await mkdir(stateDir);
   const config = { engine: "deepseek", model: initialModel, effort: "high", locale: "zh" };
@@ -33,6 +33,7 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
   await hub.profile.update({ name: "Model fixture Host", revision: (await hub.profile.read()).revision });
   const secret = randomBytes(32).toString("base64url");
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", ["deepseek_fixture", "DeepSeek fixture", hashSecret(secret)]);
+  if (withSource) await hub.store.db.run("INSERT INTO managed_bots VALUES(?,?,?,?)", ["deepseek_fixture", "owner", "source_fixture", "{}"]);
   let engineCalls = 0;
   const gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "deepseek_fixture", engine: "deepseek", model: config.model, effort: config.effort, runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async () => { engineCalls++; throw new Error("fixture_model_call_forbidden"); } } });
   const conversation = await hub.store.createConversation("owner", ["deepseek_fixture"], "DeepSeek model fixture", "fixture");
@@ -41,6 +42,7 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
     settings: { scope: "bot", revision: "a".repeat(64), engine: "deepseek", model: config.model, effort: "high", choices, customEfforts: [""], activeTurns: 0, catalogStatus: "ready" } as ModelSettings,
     modelReads: [] as string[], catalogRequests: [] as string[], writes: [] as Record<string, unknown>[], creates: [] as Record<string, unknown>[], failure: false, writeFailure: "",
     hold: undefined as Promise<void> | undefined,
+    source: "web", sourceWrites: [] as unknown[], restartCalls: 0, desktopUnavailable: false,
     text: (key: string) => english ? (en as Record<string, string>)[key] || key : key,
     async readConfig() { return JSON.parse(await readFile(configPath, "utf8")); },
     async close() {
@@ -85,7 +87,35 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
     } else { f.modelReads.push(route.request().url()); await f.hold; }
     await route.fulfill(f.failure ? { status: 503, json: { error: "model_catalog_unavailable" } } : { json: f.settings });
   });
-  await page.route("**/api/bots/catalog*", async route => { f.catalogRequests.push(route.request().url()); await f.hold; await route.fulfill(f.failure ? { status: 503, json: { error: "unavailable" } } : { json: { engines: [{ id: "deepseek", available: true, models: f.settings.choices, defaultModel: "", defaultEffort: "", catalogStatus: f.settings.catalogStatus }] } }); });
+  await page.route("**/api/bots/catalog*", async route => {
+    const url = route.request().url();
+    f.catalogRequests.push(url); await f.hold;
+    const source = new URL(url).searchParams.get("deepseekConfigSource") ?? "web";
+    const desktop = withSource && source === "desktop";
+    const modelId = "desktop/model", models = desktop
+      ? [{ id: "", label: "desktop / Desktop fixture", provider: "desktop", modelId, efforts: [""] }, { id: "desktop/desktop/model", label: "Desktop fixture", provider: "desktop", modelId, efforts: [""] }]
+      : f.settings.choices;
+    await route.fulfill(f.failure ? { status: 503, json: { error: "unavailable" } } : { json: {
+      ...(withSource ? { deepseekConfigSource: source } : {}),
+      engines: [{ id: "deepseek", available: true, models, defaultModel: "", defaultEffort: "",
+        ...(desktop && f.desktopUnavailable ? { catalogStatus: "unavailable", deepseekSourceUnavailable: true } : { catalogStatus: f.settings.catalogStatus }) }],
+    } });
+  });
+  if (!withSource) await page.route("**/api/bots/deepseek_fixture/deepseek-source", route => route.fulfill({ status: 404, json: { error: "not_found" } }));
+  if (withSource) {
+    await page.route("**/api/bots/deepseek_fixture/deepseek-source", async route => {
+      if (route.request().method() === "PUT") {
+        const input = route.request().postDataJSON();
+        f.sourceWrites.push(input);
+        f.source = input.source;
+      }
+      await route.fulfill({ json: { source: f.source, available: true, revision: (f.source === "web" ? "a" : "b").repeat(64) } });
+    });
+    await page.route("**/api/bots/deepseek_fixture/restart", async route => {
+      f.restartCalls++;
+      await route.fulfill({ json: { ok: true, result: { text: "fixture" } } });
+    });
+  }
   await page.route("**/api/bots", async route => {
     if (route.request().method() !== "POST") return route.continue();
     f.creates.push(route.request().postDataJSON());
@@ -368,5 +398,44 @@ test("DeepSeek refresh keeps manual draft through loading, failure and an empty 
     f.settings = { ...f.settings, catalogStatus: "ready", choices };
     await page.getByRole("button", { name: "重新读取", exact: true }).click(); await expect(input).toHaveValue(manual); await expect(save).toBeEnabled();
     expect(f.writes).toEqual([]);
+  } finally { await f.close(); }
+});
+
+for (const width of [1360, 390]) test(`DeepSeek source in create and edit · ${width}`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  const f = await fixture(page, false, "alpha/org/shared", true);
+  try {
+    await newBot(page, f);
+    const source = page.getByRole("combobox", { name: "DeepSeek 配置来源", exact: true });
+    const models = page.getByLabel("模型", { exact: true });
+    await expect(source).toHaveValue("web");
+    await models.selectOption("alpha/org/shared");
+    f.desktopUnavailable = true;
+    await source.selectOption("desktop");
+    await expect(page.getByText(/主机上找不到可用的 DeepSeek Desktop 配置/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "创建 Bot", exact: true })).toBeDisabled();
+    f.desktopUnavailable = false;
+    await page.getByRole("button", { name: "重新读取模型", exact: true }).click();
+    await expect(models).toHaveValue("");
+    await expect(models.locator('option[value="alpha/org/shared"]')).toHaveCount(0);
+    await models.selectOption("desktop/desktop/model");
+    await page.getByLabel("Bot 名称", { exact: true }).fill("Desktop fixture");
+    await page.getByRole("button", { name: "创建 Bot", exact: true }).click();
+    await expect.poll(() => f.creates).toContainEqual(expect.objectContaining({ deepseekConfigSource: "desktop", model: "desktop/desktop/model" }));
+    await page.getByRole("button", { name: "关闭新建对话", exact: true }).click();
+
+    await page.locator(width <= 760 ? ".mobile-home:visible .mh-row" : ".conversation-row")
+      .filter({ has: page.getByText("DeepSeek model fixture", { exact: true }) }).click();
+    await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
+    await page.getByRole("button", { name: "Bot 设置", exact: true }).click();
+    await expect(source).toHaveValue("web");
+    await source.selectOption("desktop");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByText("配置来源已保存。", { exact: true })).toBeVisible();
+    expect(f.sourceWrites).toEqual([{ source: "desktop", revision: "a".repeat(64) }]);
+    await page.getByRole("button", { name: "空闲后重启并应用", exact: true }).click();
+    await expect(page.getByText("已安排空闲后重启", { exact: true })).toBeVisible();
+    expect(f.restartCalls).toBe(1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally { await f.close(); }
 });

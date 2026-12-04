@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnEngine as spawnChild } from "../runtime/engine-process.js";
 import {
   chmod,
@@ -6,6 +6,7 @@ import {
   mkdir,
   readFile,
   readlink,
+  realpath,
   rename,
   rm,
   symlink,
@@ -19,6 +20,8 @@ import { killProcessTree } from "./process-tree.js";
 import { deepseekParentGuardEnvironment } from "./deepseek-parent-guard.js";
 import { createDeepSeekOfficeFontPatch, deepSeekOfficeToolTimeout, DEEPSEEK_OFFICE_TOOL_TIMEOUT_MS, macOfficeFontDirectories, readDeepSeekOfficeConfig } from "./deepseek-office-fonts.js";
 import { DeepSeekAppTools, type DeepSeekAppToolBinding } from "./deepseek-app-tools.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
+import { DeepSeekDesktopSourceError } from "../runtime/deepseek-config-source.js";
 import { prepareDeepSeekHarnessPrivateProfile } from "./deepseek-harness-profile.js";
 
 import {
@@ -82,7 +85,8 @@ interface DeepSeekHarnessProtocol {
 
 export interface DeepSeekHarnessHostOptions {
   executable: string;
-  sharedHome: string;
+  sharedHome: string | (() => Promise<string>);
+  source?: DeepSeekConfigSource;
   stateDir: string;
   workspacePath: string;
   searchMcp?: DeepSeekHarnessSearchMcp;
@@ -246,7 +250,8 @@ export class DeepSeekHarnessHost {
 
   private async startGeneration(generation: number, isRestart: boolean): Promise<void> {
     const prepared = await prepareDeepSeekHarnessHome({
-      sharedHome: this.options.sharedHome,
+      sharedHome: typeof this.options.sharedHome === "string" ? this.options.sharedHome : await this.options.sharedHome(),
+      source: this.options.source,
       stateDir: this.options.stateDir,
       instructionsPath: this.options.instructionsPath,
       searchMcp: this.options.searchMcp,
@@ -427,6 +432,7 @@ export class DeepSeekHarnessHost {
 
 export interface PrepareDeepSeekHarnessHomeOptions {
   sharedHome: string;
+  source?: DeepSeekConfigSource;
   stateDir: string;
   instructionsPath?: string;
   searchMcp?: DeepSeekHarnessSearchMcp;
@@ -513,27 +519,48 @@ function renderSearchMcpPatch(searchMcp: DeepSeekHarnessSearchMcp): string {
 export async function prepareDeepSeekHarnessHome(
   options: PrepareDeepSeekHarnessHomeOptions,
 ): Promise<PreparedDeepSeekHarnessHome> {
-  const sharedHome = path.resolve(options.sharedHome);
-  const searchMcpOwner = await detectSearchMcpOwner(sharedHome, options.onDiagnostic);
-  const home = path.resolve(options.stateDir, "dsh-home");
-  if (home === sharedHome || home.startsWith(`${sharedHome}${path.sep}`)) {
-    throw new Error("DeepSeek Harness private home must not be inside the shared DSH_HOME");
+  const source = options.source ?? "web";
+  const sharedHome = await realpath(options.sharedHome).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") throw new Error(`DeepSeek Harness ${source} configuration is missing on this Host`);
+    throw error;
+  });
+  const searchMcpOwner = await detectSearchMcpOwner(sharedHome, source, options.onDiagnostic);
+  await mkdir(options.stateDir, { recursive: true, mode: 0o700 });
+  const stateDir = await realpath(options.stateDir);
+  const webHome = path.join(stateDir, "dsh-home");
+  const home = source === "web" ? webHome : path.join(stateDir,
+    `dsh-desktop-home-${createHash("sha256").update(sharedHome).digest("hex").slice(0, 16)}`);
+  for (const directory of new Set([webHome, home])) {
+    if (pathsOverlap(directory, sharedHome)) {
+      throw new Error("DeepSeek Harness private home must be separate from the shared DSH_HOME");
+    }
+    await ensureRealPrivateDirectory(directory);
   }
-
-  await mkdir(home, { recursive: true, mode: 0o700 });
-  await chmod(home, 0o700).catch(() => {});
+  if (source === "desktop") {
+    await linkBotDataDirectory(webHome, home, "sessions");
+    await linkBotDataDirectory(webHome, home, "attachments");
+  }
   // dsh saves model/effort choices into the profile patch; keep this Bot's
   // writes in a private copy that each start refreshes from the shared profile.
-  await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home, onDiagnostic: options.onDiagnostic });
+  await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home, source, onDiagnostic: options.onDiagnostic });
+  if (source === "desktop") {
+    // A profile removed between source resolution and preparation cannot boot as Web.
+    const manifest = await lstat(path.join(home, "profiles", "web", "package.json")).catch(() => undefined);
+    if (!manifest?.isFile()) throw new DeepSeekDesktopSourceError();
+  }
   // Current dsh no longer writes settings.yaml: it imports a leftover one at
   // startup and renames it to settings.yaml.imported. A fresh install, or a
-  // shared home the desktop dsh has migrated, has none; credentials still link.
-  await copyOptionalFile(path.join(sharedHome, "settings.yaml"), path.join(home, "settings.yaml"));
-  await linkRequired(
-    path.join(sharedHome, ".credentials.yaml"),
-    path.join(home, ".credentials.yaml"),
-    "file",
-  );
+  // shared home the desktop dsh has migrated, has none.
+  for (const name of ["settings.yaml", ".env"] as const) {
+    await copyOptionalFile(path.join(sharedHome, name), path.join(home, name));
+  }
+  const credentials = ".credentials.yaml";
+  if (source === "web") {
+    // POSIX follows changes to the configured shared path. Windows refreshes its copy at startup.
+    await linkRequired(path.resolve(options.sharedHome, credentials), path.join(home, credentials), "file");
+  } else {
+    await copyOptionalFile(path.join(sharedHome, credentials), path.join(home, credentials));
+  }
 
   const agentsPath = path.join(home, "AGENTS.md");
   if (options.instructionsPath) {
@@ -573,12 +600,37 @@ export async function prepareDeepSeekHarnessHome(
   return { home, patchPath, searchMcpOwner, officeToolTimeoutMs };
 }
 
+function pathsOverlap(first: string, second: string): boolean {
+  if (process.platform === "win32") { first = first.toLowerCase(); second = second.toLowerCase(); }
+  const within = (base: string, candidate: string) => candidate === base || candidate.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
+  return within(first, second) || within(second, first);
+}
+
+async function ensureRealPrivateDirectory(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!(await lstat(directory)).isDirectory()) throw new Error("DeepSeek Harness private directory is invalid");
+  await chmod(directory, 0o700).catch(() => {});
+}
+
+async function linkBotDataDirectory(webHome: string, desktopHome: string, name: "sessions" | "attachments"): Promise<void> {
+  // Keep the established Bot session store, including attachments and writer locks.
+  // Everything else in the Desktop runtime home is local to that source.
+  const data = path.join(webHome, name), target = path.join(desktopHome, name);
+  await ensureRealPrivateDirectory(data);
+  try { await symlink(data, target, process.platform === "win32" ? "junction" : "dir"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !(await lstat(target)).isSymbolicLink()
+      || await realpath(target) !== await realpath(data)) throw error;
+  }
+}
+
 async function detectSearchMcpOwner(
   sharedHome: string,
+  source: DeepSeekConfigSource,
   onDiagnostic?: (message: string) => void,
 ): Promise<DeepSeekHarnessSearchMcpOwner> {
   for (const packageName of SEARCH_PLUGIN_NAMES) {
-    const owner = await detectInstalledSearchMcpPlugin(sharedHome, packageName, onDiagnostic);
+    const owner = await detectInstalledSearchMcpPlugin(sharedHome, source, packageName, onDiagnostic);
     if (owner !== "absent") {
       return owner;
     }
@@ -588,13 +640,14 @@ async function detectSearchMcpOwner(
 
 async function detectInstalledSearchMcpPlugin(
   sharedHome: string,
+  source: DeepSeekConfigSource,
   packageName: string,
   onDiagnostic?: (message: string) => void,
 ): Promise<DeepSeekHarnessSearchMcpOwner | "absent"> {
   const packageRoot = path.join(
     sharedHome,
     "profiles",
-    "web",
+    source,
     "node_modules",
     packageName,
   );

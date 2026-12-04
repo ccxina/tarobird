@@ -127,3 +127,38 @@ it("keeps the Hub's model/effort RPC budget above the explicit DeepSeek refresh 
   const { BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS } = await import("../src/hub/server.js");
   expect(BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS - DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS).toBeGreaterThanOrEqual(2000);
 });
+
+
+it("keeps Web and Desktop catalogs separate and refuses an uninitialized Desktop home", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "dsh-profile-catalog-")); dirs.push(root);
+  const web = path.join(root, "web-home");
+  const fallbackDesktop = path.join(root, ".dsh");
+  const otherDesktop = path.join(root, "desktop-home");
+  const trace = path.join(root, "trace.jsonl");
+  const catalogHome = path.join(root, "catalog");
+  for (const [home, source, provider] of [[web, "web", "web"], [fallbackDesktop, "desktop", "desktop"], [otherDesktop, "desktop", "custom"]]) {
+    const profile = path.join(home!, "profiles", source!);
+    await mkdir(profile, { recursive: true });
+    await writeFile(path.join(profile, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] } } }));
+    await writeFile(path.join(profile, "cordis.patch.yml"), provider!);
+    await writeFile(path.join(profile, "catalog.fixture.json"), JSON.stringify({ default: { provider, model: "fixture" }, routableProviders: [provider], failures: [], groups: [{ id: provider, models: [{ id: "fixture", name: "fixture" }] }] }));
+  }
+  const env = { ...process.env, HOME: root, USERPROFILE: root, TAROBOT_MODEL_DISCOVERY: "1", DSH_EXECUTABLE: path.resolve("tests/fixtures/deepseek-models.mjs"), DSH_HOME: web, DSH_FIXTURE_TRACE: trace };
+  delete (env as NodeJS.ProcessEnv).TAROBOT_DSH_DESKTOP_HOME;
+  delete (env as NodeJS.ProcessEnv).DSH_FIXTURE_CATALOG;
+  const [a, b] = await Promise.all([
+    discoverDeepSeekModels(env, root, false, { catalogHome }),
+    discoverDeepSeekModels(env, root, false, { source: "desktop", catalogHome }),
+  ]);
+  expect(a.models.map(model => model.provider)).toEqual(["web"]);
+  expect(b.models.map(model => model.provider)).toEqual(["desktop"]);
+  expect((await discoverDeepSeekModels({ ...env, TAROBOT_DSH_DESKTOP_HOME: otherDesktop }, root, false, { source: "desktop", catalogHome })).models.map(model => model.provider)).toEqual(["custom"]);
+  await mkdir(path.join(web, "profiles", "desktop"));
+  await writeFile(path.join(web, "profiles", "desktop", "package.json"), "{}");
+  expect(await discoverDeepSeekModels({ ...env, TAROBOT_DSH_DESKTOP_HOME: web }, root, false, { source: "desktop", catalogHome }))
+    .toEqual({ status: "unavailable", models: [], sourceUnavailable: true });
+  const starts = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line)).filter(event => event.kind === "start");
+  expect(starts.map(event => event.patchSeen).sort()).toEqual(["custom", "desktop", "web"]);
+  expect(new Set(starts.map(event => event.home)).size).toBe(3);
+  expect(await readFile(path.join(fallbackDesktop, "profiles/desktop/cordis.patch.yml"), "utf8")).toBe("desktop");
+});

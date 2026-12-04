@@ -56,6 +56,7 @@ import { modelSettings } from "../runtime/model-settings.js";
 import { runWithTurnConfigContext } from "../runtime/turn-config-context.js";
 import { speedSettings } from "../runtime/speed-settings.js";
 import { speedPatchSchema } from "../client-protocol/speed.js";
+import { deepseekSourceSettings } from "../runtime/deepseek-source-settings.js";
 import { workspaceSettings } from "../runtime/workspace-settings.js";
 import { appTurnInstructions, botMessageQuestionInstructions, dispatcherExecutionInstructions, dispatcherInstructions, workerExecutionInstructions, type AppInstructionOptions } from "./agent-instructions.js";
 import { mergeTurnInstructions } from "../core/agent-instructions.js";
@@ -444,6 +445,10 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "context.usage") return z.json().parse(await contextUsage(raw));
     if (method === "pi.session.get" || method === "pi.session.set") return z.json().parse(await piSession(method, raw));
     if (["side.status", "side.open", "side.read", "side.ask", "side.stop", "side.close"].includes(method)) return z.json().parse(await sideSessions!.call(method, raw));
+    if (method === "deepseekSource.get" || method === "deepseekSource.set") {
+      if (method === "deepseekSource.get") z.object({}).strict().parse(raw);
+      return z.json().parse(await deepseekSourceSettings(options.stateDir, process.env, method === "deepseekSource.set" ? raw : undefined));
+    }
     if (method === "workspace.get" || method === "workspace.set") {
       if (method === "workspace.get") z.object({}).strict().parse(raw);
       return z.json().parse(await workspaceSettings(options.stateDir, activeWorkCount, method === "workspace.set" ? raw : undefined));

@@ -361,7 +361,7 @@ tarobot bus prepare --coordinator COORDINATOR_BOT_ID --members MEMBER_ID,OTHER_M
 
 Windows 的 DeepSeek 自动检测保留显式路径和 npm CLI 的优先级，接着使用已有 PATH；都未找到时，再检查 `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`。不需要自己创建 npm 转发脚本。自定义安装位置可在「引擎程序」设置中手动指定，或使用 `DSH_EXECUTABLE`；保存的主机设置优先于环境变量，路径失效不会自动换成另一份 CLI。
 
-检测只确认 CLI 文件存在。TaroBird 使用 `dsh web`：CLI 已找到但 web profile 缺失或损坏，属于运行环境未就绪，不能据此改报“CLI 未安装”。自动发现不会创建或修复 profile。
+检测只确认 CLI 文件存在。TaroBird 使用 `dsh web` 提供 Bot 的本机 RPC。配置来源缺失或损坏时，请在运行主机上初始化所选的 Web 或 Desktop 配置。自动发现不会创建或修复用户的 profile。
 
 ```sh
 tarobot bots catalog
@@ -396,6 +396,20 @@ effort 为空，执行时跟随所选模型的原生默认值（目前 K3 为 hi
 
 此入口和手机、桌面 Bot 设置使用同一个拥有者权限 API，模型与强度一起保存，
 不发送聊天消息、不清空会话。正在执行的任务不打断，原生引擎在后续安全边界读取。
+
+DeepSeek Bot 可从运行主机的 Web 或原生 Desktop 配置读取模型、提供商和插件。
+省略来源的 Bot 使用 Web。来源切换后会使用新来源的模型和推理默认值，
+原会话仍保存在 Bot 的私有目录。在 Desktop 使用独立 `DSH_HOME` 时，
+可为 TaroBird 主机设置 `TAROBOT_DSH_DESKTOP_HOME`。
+详情见 [DeepSeek Harness 配置来源](deepseek-harness-engine.md)。
+
+```sh
+tarobot bots catalog --deepseek-source desktop
+tarobot bots create --name "DeepSeek assistant" --engine deepseek --deepseek-source desktop
+tarobot bots deepseek-source BOT_ID
+tarobot bots deepseek-source BOT_ID --deepseek-source web --revision REV
+tarobot bots restart BOT_ID
+```
 
 Claude Bot 的浏览器联动使用 `bots chrome BOT_ID` 读取当前开关和专属
 `revision`，再用 `--enabled on|off --revision REV` 保存。只影响这个 Bot，

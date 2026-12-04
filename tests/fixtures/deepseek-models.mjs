@@ -25,7 +25,7 @@ const server = http.createServer((request, response) => {
     const frame = JSON.parse(bytes);
     if (trace) appendFileSync(trace, JSON.stringify({ kind: 'request', method: frame.method, payload: frame.payload }) + '\n');
     const result = frame.method === 'session/modelCatalog'
-      ? { ok: true, value: JSON.parse(readFileSync(process.env.DSH_FIXTURE_CATALOG, 'utf8')) }
+      ? { ok: true, value: JSON.parse(readFileSync(process.env.DSH_FIXTURE_CATALOG ?? path.join(path.dirname(patchFile), "catalog.fixture.json"), 'utf8')) }
       : { ok: false, error: { code: 'unexpected_method', message: 'unexpected native mutation' } };
     response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ type: 'server-response', rpcId: frame.rpcId, result }));
   });

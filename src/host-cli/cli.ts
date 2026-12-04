@@ -51,6 +51,7 @@ import { localRoutesSchema, routesSchema, routeUrlSchema, type Route } from "../
 import { isLoopbackOrUnspecified } from "../client-protocol/loopback-address.js";
 import { readHubConfig } from "../hub/config.js";
 import { selectPairingInviteRoutes, type NetworkCandidateMeta, type WindowsFirewallStatus } from "../client-protocol/network-candidates.js";
+import { deepseekConfigSourceSchema } from "../state/deepseek-config-source.js";
 import { createBotSchema } from "../client-protocol/bots.js";
 import { piSessionThinkingSchema, type PiSessionChange } from "../client-protocol/pi-session.js";
 import { effortArgumentError, explainPiModelRejection, piLevelArgumentError, piSessionRejectionNote } from "./pi-rejections.js";
@@ -87,10 +88,15 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   service install | uninstall | status
   bots list | catalog | create --name N --engine E [--model M --effort E]
     [--workspace DIRECTORY] [--permission CHOICE] [--request-id ID]
+    DeepSeek 可用 --deepseek-source web|desktop，省略时沿用 Web。
     权限选项以 bots catalog 为准；Claude 还支持 claude-auto / claude-accept-edits。
     [--role dispatcher [--dispatch-mode ask|auto] [--max-concurrent N] [--allow ENGINE,ENGINE|all]]
     --role dispatcher 创建幕僚长（Superagent）：支持多个对话、群组和 Bot 消息，把任务拆成工单交给本机已装的 CLI 执行；只能在创建时选择。
   bots status ID | restart ID | rename ID --name N --expected-name OLD
+  bots catalog --deepseek-source desktop  读取 Desktop 模型目录
+  bots deepseek-source ID                 读取 DeepSeek 配置来源和 revision
+  bots deepseek-source ID --deepseek-source web|desktop --revision REV
+    保存后用 bots restart ID 在空闲时应用。
   bots chrome ID                        读取 Claude 浏览器联动开关和 revision
   bots chrome ID --enabled on|off --revision REV
   bots model ID                         读取当前模型、可选模型和 revision
@@ -355,7 +361,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     protocol: { type: "string" }, origins: { type: "string" }, "clear-origins": { type: "boolean" },
     role: { type: "string" }, "dispatch-mode": { type: "string" }, "max-concurrent": { type: "string" }, allow: { type: "string" }, assist: { type: "string" }, status: { type: "string" }, note: { type: "string" }, open: { type: "boolean" }, match: { type: "string" }, offset: { type: "string" },
     total: { type: "string" }, "per-node": { type: "string" }, create: { type: "boolean" }, dispatch: { type: "boolean" }, batch: { type: "string" }, allowed: { type: "string" },
-    folder: { type: "string" }, "new-folder": { type: "string" }, unfiled: { type: "boolean" }, global: { type: "boolean" }, "dry-run": { type: "boolean" }, revision: { type: "string" }, receipt: { type: "string" },
+    folder: { type: "string" }, "new-folder": { type: "string" }, unfiled: { type: "boolean" }, global: { type: "boolean" }, "dry-run": { type: "boolean" }, revision: { type: "string" }, "deepseek-source": { type: "string" }, receipt: { type: "string" },
     "html-file": { type: "string" }, "report-file": { type: "string" }, title: { type: "string" }, summary: { type: "string" },
     token: { type: "string" }, session: { type: "string" }, thinking: { type: "string" }, target: { type: "string" }, task: { type: "string" }, bot: { type: "string" }, message: { type: "string" }, before: { type: "string" }, through: { type: "string" }, last: { type: "boolean" },
     refresh: { type: "boolean" }, path: { type: "string" }, operation: { type: "string" }, preview: { type: "boolean" },
@@ -386,7 +392,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     engines: ["engine", "path", "revision", "request-id", "bot", "refresh"],
     backups: ["days", "revision", "request-id"],
     integrations: ["yes", "request-id", "mode", "enabled", "adapter", "threshold-seconds", "revision"], directory: ["from"], init: ["name"], stop: ["wait", "force"], restart: ["wait", "force"], enroll: ["reset", "yes"], name: ["name"], drain: ["wait"],
-    service: ["yes"], bots: ["name", "engine", "model", "effort", "workspace", "permission", "request-id", "expected-name", "yes", "revision", "enabled", "role", "dispatch-mode", "max-concurrent", "allow", "from"],
+    service: ["yes"], bots: ["name", "engine", "model", "effort", "deepseek-source", "workspace", "permission", "request-id", "expected-name", "yes", "revision", "enabled", "role", "dispatch-mode", "max-concurrent", "allow", "from"],
     tickets: ["bot", "conversation", "match", "offset", "assist", "engine", "title", "text", "text-file", "model", "effort", "force", "status", "note", "open", "request-id", "context-message", "dispatch-mode", "max-concurrent", "allow", "revision", "host", "total", "per-node", "create", "dispatch", "action", "batch", "from", "allowed"],
     devices: ["yes", "name"], pair: ["lan", "tailscale", "cloudflare", "browser", "url", "address", "v2", "routes", "out", "wait"], network: ["name", "from", "out", "yes", "tailscale", "recover"], update: ["from", "yes", "wait", "dry-run", "revision", "receipt"],
     folders: ["enabled", "revision", "unfiled"],
@@ -1065,10 +1071,13 @@ export async function runHostCli(argv: string[]): Promise<void> {
     if (command === "name") { const profile = await management.profile(); await output(await management.renameHost(required(sub ?? v.name, "缺少主机名称。"), profile.revision)); return; }
     if (command === "bots") {
       if (v.from !== undefined && sub !== "persona") throw new Error("bots --from 仅支持 persona。");
+      if (v["deepseek-source"] !== undefined && !["catalog", "create", "deepseek-source"].includes(sub ?? "")) throw new Error("此命令不支持 --deepseek-source。");
+      const deepseekConfigSource = deepseekConfigSourceSchema.optional().parse(v["deepseek-source"]);
       if (sub === "list") await output(management.bots());
-      else if (sub === "catalog") await output(await management.catalog(v.workspace ? path.resolve(v.workspace) : undefined));
+      else if (sub === "catalog") await output(await management.catalog(v.workspace ? path.resolve(v.workspace) : undefined, deepseekConfigSource));
       else if (sub === "create") {
         const input = createBotSchema.parse({ requestId: v["request-id"] ?? randomUUID(), name: required(v.name, "缺少 --name。"), engine: required(v.engine, "缺少 --engine。"), model: v.model ?? "", effort: v.effort ?? "", workspace: v.workspace ? path.resolve(v.workspace) : "", ...(v.permission ? { permission: v.permission } : {}),
+          ...(deepseekConfigSource ? { deepseekConfigSource } : {}),
           ...(v.role ? { role: v.role } : {}), ...(v.role && (v["dispatch-mode"] !== undefined || v["max-concurrent"] !== undefined || v.allow !== undefined) ? { dispatcher: {
             ...(v["dispatch-mode"] !== undefined ? { mode: v["dispatch-mode"] } : {}), ...(v["max-concurrent"] !== undefined ? { maxConcurrent: Number(v["max-concurrent"]) } : {}),
             ...(Array.isArray(allowedEnginesOption(v.allow)) ? { allowedEngines: allowedEnginesOption(v.allow) } : {}) } } : {}) });
@@ -1079,6 +1088,13 @@ export async function runHostCli(argv: string[]): Promise<void> {
       else if (sub === "rename") await output(await management.renameBot(required(argument, "缺少 Bot ID。"), { name: required(v.name, "缺少 --name。"), expectedName: required(v["expected-name"], "缺少 --expected-name。") }));
       else if (sub === "restart") await output(await management.restartBot(required(argument, "缺少 Bot ID。"), v["request-id"]));
       else if (sub === "status") await output(await management.botStatus(required(argument, "缺少 Bot ID。")));
+      else if (sub === "deepseek-source") {
+        const id = required(argument, "缺少 Bot ID。");
+        if (!deepseekConfigSource && v.revision !== undefined) throw new Error("修改配置来源需填写 --deepseek-source web|desktop 和 --revision。");
+        await output(await management.deepseekSource(id, deepseekConfigSource ? {
+          source: deepseekConfigSource, revision: required(v.revision, "请先读取配置来源的 revision。"),
+        } : undefined));
+      }
       else if (sub === "chrome") {
         const id = required(argument, "缺少 Bot ID。");
         if (v.enabled === undefined) {

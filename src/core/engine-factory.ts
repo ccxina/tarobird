@@ -20,6 +20,7 @@ import { readCustomAgentById } from "../runtime/custom-acp-agents.js";
 import { CodexAppServerAdapter } from "../codex/app-server-adapter.js";
 import { decodeDeepSeekModel } from "../codex/deepseek-models.js";
 import { DeepSeekHarnessAdapter, type DeepSeekHarnessModelSelection } from "../codex/deepseek-harness-adapter.js";
+import { resolveDeepSeekConfigHome } from "../runtime/deepseek-config-source.js";
 import { DeepSeekHarnessHost } from "../codex/deepseek-harness-host.js";
 import { createNativeSearchMcpPlanner } from "../runtime/native-search-mcp.js";
 import { resolveSearchRouting } from "../runtime/search-routing.js";
@@ -489,6 +490,7 @@ export function buildEngineEnvironment(env: EnvSource, transport: BridgeDependen
     ["CLAUDE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"],
     ["KIMI_CODE_HOME", "KIMI_CODE_HOME"],
     ["DSH_HOME", "DSH_HOME"],
+    ["TAROBOT_DSH_DESKTOP_HOME", "TAROBOT_DSH_DESKTOP_HOME"],
     ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"],
     ["PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_SESSION_DIR"],
     ["PI_CONFIG_DIR", "PI_CONFIG_DIR"],
@@ -667,9 +669,12 @@ async function createAdapter(
       try { searchMcpInvocation = resolveSearchMcpServerInvocation(); }
       catch { console.error("[search] Managed Search MCP entrypoint unavailable; keeping native search."); }
     }
+    const source = instanceConfig.deepseekConfigSource ?? "web";
+    const sharedHome = source === "desktop" ? () => resolveDeepSeekConfigHome(searchRouting.env, source) : config.deepseekHome;
     const host = new DeepSeekHarnessHost({
       executable: config.deepseekExecutable,
-      sharedHome: config.deepseekHome,
+      sharedHome,
+      source,
       stateDir: config.stateDir,
       workspacePath,
       searchMcp: searchMcpInvocation ? { ...searchMcpInvocation, cwd: workspacePath } : undefined,
@@ -680,7 +685,8 @@ async function createAdapter(
       gateway: host,
       searchMcpEnabled: searchRouting.enabled && Boolean(searchMcpInvocation),
       workspacePath,
-      sharedHome: config.deepseekHome,
+      sharedHome,
+      source,
       childEnv: searchRouting.env,
       configPath,
       goalStatePath: path.join(config.stateDir, "deepseek-goals.json"),

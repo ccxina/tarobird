@@ -1,3 +1,6 @@
+import { DEEPSEEK_DESKTOP_SOURCE_UNAVAILABLE } from "../runtime/deepseek-config-source.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
+import { deepseekSourceSettings } from "../runtime/deepseek-source-settings.js";
 import { resolvePiExecutable } from "../runtime/pi-executable.js";
 import { resolveOmpExecutable } from "../runtime/omp-executable.js";
 import { HubEngineSettings } from "./engine-settings.js";
@@ -195,11 +198,11 @@ export class BotManager {
     if (this.agyAcp?.executable !== resolved || now - this.agyAcp.at >= 60_000) this.agyAcp = { executable: resolved, at: now, supported: antigravitySupportsAcp(resolved, env) };
     return this.agyAcp.supported;
   }
-  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status">, runtime?: "acp"): CatalogEngine {
+  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status" | "deepseekSourceUnavailable">, runtime?: "acp"): CatalogEngine {
     const models = catalog.choices;
     const defaults: Record<string, unknown> = {}; applyEngineSelection(defaults, id);
     if (id === "antigravity") defaults.model = preferredAntigravityModel(models);
-    return { id, available, models, ...(catalog.status ? { catalogStatus: catalog.status } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
+    return { id, available, models, ...(catalog.deepseekSourceUnavailable ? { deepseekSourceUnavailable: true } : {}), ...(catalog.status ? { catalogStatus: catalog.status } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
   }
   /** One engine's catalog entry, read through the Hub cache. */
   async engineCatalog(id: Exclude<InstanceEngine, "custom-acp">, workspace?: string, request: ModelCatalogRequest = {}, discoveryReady = false): Promise<EngineRead> {
@@ -218,15 +221,15 @@ export class BotManager {
     return { ...this.engineEntry(id, available, result, runtime), readAt: result.readAt, ...(result.stale ? { stale: true as const } : {}) };
   }
   /** The complete catalog the App, the CLI and dispatch read: every engine. */
-  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean } = {}): Promise<BotCatalog> {
+  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource } = {}): Promise<BotCatalog> {
     const forceRefresh = !!freshEngine || !!options.forceRefresh;
     await this.refreshEnvironment(forceRefresh);
     void this.env;
     // refreshEnvironment() just did the one registry query this re-detect needs.
     await this.ensureDiscovery({ forceRefresh, registryRefreshed: true, allowStale: true });
     const ids = Object.keys(this.engineBinaries()) as Exclude<InstanceEngine, "custom-acp">[];
-    const engines = await Promise.all(ids.map(async id => {
-      const { readAt: _readAt, stale: _stale, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id }, true);
+    const deepseekConfigSource: options.deepseekConfigSource ?? "web", engines = await Promise.all(ids.map(async id => {
+      const { readAt: _readAt, stale: _stale, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource }, true);
       return entry;
     }));
     if (options.includeCustomAgents) {
@@ -281,11 +284,12 @@ export class BotManager {
         // other CLIs are never started to create a Bot.
         if (spec.engine !== "custom-acp" && (spec.engine === "deepseek" || (spec.engine === "pi" || spec.engine === "omp") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "antigravity"))) {
           const workspace = spec.engine === "pi" || spec.engine === "omp" || spec.engine === "deepseek" ? spec.workspace || undefined : undefined;
-          let engine = await this.engineCatalog(spec.engine, workspace, { refresh: spec.engine === "deepseek" }, true);
+          let engine = await this.engineCatalog(spec.engine, workspace, { refresh: spec.engine === "deepseek", deepseekConfigSource: spec.deepseekConfigSource }, true);
           // A stale list is fine to show, not to validate against: wait for its replacement.
-          if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt }, true);
+          if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt, deepseekConfigSource: spec.deepseekConfigSource }, true);
           if (!engine.available) throw new HubError("bot_engine_unavailable", 409);
           if (spec.engine === "deepseek") {
+            if (engine.deepseekSourceUnavailable) throw new HubError(DEEPSEEK_DESKTOP_SOURCE_UNAVAILABLE, 409);
             if (engine.catalogStatus === "unavailable") throw new HubError("model_catalog_unavailable", 409);
             const selected = findDeepSeekModel(engine.models, spec.model);
             if (!selected?.provider || !selected.modelId) throw new HubError("model_unavailable", 409);
@@ -470,6 +474,7 @@ export class BotManager {
     if (fresh) await updateInstanceConfig(stateDir, (config) => {
       applyEngineSelection(config, spec.engine); config.model = spec.model || undefined; config.effort = spec.effort || undefined; config.workspacePath = workspace; config.locale = "zh";
       if (spec.engine === "custom-acp" && spec.customAgentId) config.customAgentId = spec.customAgentId;
+      if (spec.deepseekConfigSource) config.deepseekConfigSource = spec.deepseekConfigSource;
       if (acp) config.antigravityRuntime = "acp";
       if (spec.permission) applyPermission(config, spec.engine, spec.permission);
       // The Gateway reads the role to add the host-owned dispatcher contract.
@@ -588,6 +593,21 @@ export class BotManager {
     });
     child.once("exit", (code) => exit(code));
     return child;
+  }
+  deepseekSource(userId: string, botId: string, patch?: unknown, validate?: TransactionGuard) {
+    const work = this.tail.then(async () => {
+      const authorize = async () => {
+        await this.store.db.serial(async () => { await validate?.(); await this.store.requireOwner(userId); });
+        if (!await this.owns(botId)) throw new HubError("bot_forbidden", 403);
+      };
+      await authorize();
+      await this.refreshEnvironment();
+      const result = await deepseekSourceSettings(path.join(this.directory, "bots", botId), this.env, patch, authorize);
+      if (!result.ok) throw new HubError(result.error, 409);
+      return result.settings;
+    });
+    this.tail = work.then(() => undefined, () => undefined);
+    return work;
   }
   async owns(botId: string): Promise<boolean> { return !!await this.store.db.serial(() => this.store.db.get("SELECT 1 FROM managed_bots m JOIN bots b ON b.id=m.bot_id WHERE bot_id=? AND b.deleted_at IS NULL", [botId])); }
   childPids(): Map<string, number> {

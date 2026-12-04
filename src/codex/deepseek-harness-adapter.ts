@@ -1,3 +1,4 @@
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { decodeDeepSeekModel, encodeDeepSeekModel } from "./deepseek-models.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -104,7 +105,8 @@ export interface DeepSeekHarnessAdapterOptions {
   gateway: DeepSeekHarnessGateway;
   searchMcpEnabled?: boolean;
   workspacePath: string;
-  sharedHome?: string;
+  sharedHome?: string | (() => Promise<string>);
+  source?: DeepSeekConfigSource;
   childEnv?: NodeJS.ProcessEnv;
   permissionPreset?: DeepSeekHarnessPermissionPreset;
   model?: DeepSeekHarnessModelSelection;
@@ -332,7 +334,8 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
 
   private readonly gateway: DeepSeekHarnessGateway;
   private readonly workspacePath: string;
-  private readonly sharedHome?: string;
+  private readonly sharedHome?: DeepSeekHarnessAdapterOptions["sharedHome"];
+  private readonly source: DeepSeekConfigSource;
   private readonly childEnv?: NodeJS.ProcessEnv;
   private readonly permissionPreset: DeepSeekHarnessPermissionPreset;
   private readonly model?: DeepSeekHarnessModelSelection;
@@ -385,7 +388,8 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
     this.searchMcpEnabled = options.searchMcpEnabled ?? false;
     this.gateway = options.gateway;
     this.workspacePath = path.resolve(options.workspacePath);
-    this.sharedHome = options.sharedHome ? path.resolve(options.sharedHome) : undefined;
+    this.sharedHome = typeof options.sharedHome === "string" ? path.resolve(options.sharedHome) : options.sharedHome;
+    this.source = options.source ?? "web";
     this.childEnv = options.childEnv ? { ...options.childEnv } : undefined;
     this.permissionPreset = options.permissionPreset ?? "workspace-write";
     this.model = options.model;
@@ -1033,13 +1037,15 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
   private quotaHostGeneration = 0;
   private readonly quotaAborts = new Set<AbortController>();
 
-  private captureQuotaScope(): { revision: string; hasApiKey: boolean } {
+  private async captureQuotaScope(): Promise<{ revision: string; hasApiKey: boolean }> {
     const env = this.childEnv ?? process.env;
     const home = env.HOME || env.USERPROFILE || homedir();
-    const dshHome = this.sharedHome ?? (env.DSH_HOME ? path.resolve(env.DSH_HOME) : path.join(home, ".dsh"));
-    const credentials = readBoundedQuotaFile(path.join(dshHome, ".credentials.yaml"));
-    const settings = readBoundedQuotaFile(path.join(dshHome, "settings.yaml"));
-    const patch = readBoundedQuotaFile(path.join(dshHome, "cordis.patch.yml"));
+    const dshHome = typeof this.sharedHome === "function"
+      ? await this.sharedHome().catch(() => undefined)
+      : this.sharedHome ?? (env.DSH_HOME ? path.resolve(env.DSH_HOME) : path.join(home, ".dsh"));
+    const credentials = dshHome && readBoundedQuotaFile(path.join(dshHome, ".credentials.yaml"));
+    const settings = dshHome && readBoundedQuotaFile(path.join(dshHome, "settings.yaml"));
+    const patch = dshHome && readBoundedQuotaFile(path.join(dshHome, "cordis.patch.yml"));
     const configured = this.configPath ? readBoundedQuotaFile(this.configPath) : "";
     const relevantEnv = Object.fromEntries(
       Object.entries(env)
@@ -1084,7 +1090,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
   /** Query DeepSeek Platform recharge and bonus wallet balances via the existing private `dsh web`
    * service (`account.getBalance`). Never reads credentials directly or sends model messages. */
   async getAccountQuota(options: EngineQuotaReadOptions): Promise<EngineQuotaReadResult> {
-    const scope = this.captureQuotaScope();
+    const scope = await this.captureQuotaScope();
     if (this.destroyed) {
       return { revision: scope.revision, snapshot: unavailableQuota("deepseek", "cancelled") };
     }
@@ -1135,7 +1141,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
           ? this.storeQuota(scope.revision, unavailableQuota("deepseek", "timeout"))
           : { revision: scope.revision, snapshot: unavailableQuota("deepseek", "cancelled") };
       }
-      const beforeReq = this.captureQuotaScope();
+      const beforeReq = await this.captureQuotaScope();
       if (beforeReq.revision !== scope.revision) {
         this.cachedQuota = undefined;
         return { revision: beforeReq.revision, snapshot: unavailableQuota("deepseek", "auth_changed") };
@@ -1158,7 +1164,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
           ? this.storeQuota(scope.revision, unavailableQuota("deepseek", "timeout"))
           : { revision: scope.revision, snapshot: unavailableQuota("deepseek", "cancelled") };
       }
-      const after = this.captureQuotaScope();
+      const after = await this.captureQuotaScope();
       if (after.revision !== scope.revision) {
         this.cachedQuota = undefined;
         return { revision: after.revision, snapshot: unavailableQuota("deepseek", "auth_changed") };
@@ -1169,7 +1175,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       if (this.destroyed) {
         return { revision: scope.revision, snapshot: unavailableQuota("deepseek", "cancelled") };
       }
-      const after = this.captureQuotaScope();
+      const after = await this.captureQuotaScope();
       if (after.revision !== scope.revision) {
         this.cachedQuota = undefined;
         return { revision: after.revision, snapshot: unavailableQuota("deepseek", "auth_changed") };
@@ -4332,9 +4338,12 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
     }
     const parsed = await readValidatedConfigFile(this.configPath, { forExecution: true });
     const approvalMode = normalizeApprovalMode(parsed.approvalMode) ?? DEFAULT_APPROVAL_MODE;
+    // A saved source takes effect on restart. A draining adapter still owns the
+    // old profile and must not apply preferences from the newly saved source.
+    const currentSource = (parsed.deepseekConfigSource ?? "web") === this.source;
     const selected = resolveEngineOverride("deepseek", {
-      model: typeof parsed.model === "string" ? parsed.model : undefined,
-      effort: typeof parsed.effort === "string" ? parsed.effort : undefined,
+      model: currentSource ? parsed.model : this.model?.model && (this.model.provider ? encodeDeepSeekModel(this.model.provider, this.model.model) : this.model.model),
+      effort: currentSource ? parsed.effort : this.model?.reasoningEffort,
     }, override);
     const model = deepSeekModelSelection(selected.model, selected.effort);
     return {

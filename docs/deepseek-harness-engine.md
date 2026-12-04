@@ -103,40 +103,53 @@ TaroCub instance
   -> DeepSeek provider selected by the Harness profile
 ```
 
-`DSH_EXECUTABLE` overrides the executable; otherwise TaroCub uses `dsh` from
-`PATH`. `DSH_HOME` points at the user's authenticated Harness home (default
-`~/.dsh`). TaroCub creates `<stateDir>/dsh-home` with mode `0700`, gives it the
-shared credentials, copies mutable `settings.yaml` when the shared
-home has one (current dsh no longer writes it), and installs
-the bridge `AGENTS.md` plus permission presets. dsh saves every model and
-reasoning selection (and other settings edits) as the default in
-`profiles/web/cordis.patch.yml`, so each Bot gets a private `profiles/web`: a
-real copy of the shared profile, its files and its package directories alike.
-dsh routes a plugin by the real path of its modules. A copied plugin lies inside
-the Bot's active profile and resolves the Harness runtime packages exactly as it
-does for the user's own dsh, whether or not it declares them as peers; a plugin
-reached through a link into the shared home would only receive declared peers.
-A link inside the shared profile is recreated inside the copy, and a package the
-user linked from another directory stays a link. Every Host start refreshes the
-private profile one-way from the shared profile; nothing is written back, so a
-Bot's selection never changes another Bot's or the user's own `dsh web` default.
-Changes made in the user's DSH, including installed or updated plugins, reach a
-Bot at its next Host start; an unchanged package file is not copied again. Each
-Bot therefore holds its own copy of the installed plugins on disk: on the
-Windows machine measured when the catalog home was added the shared profile
-was about 17,700 files and 511 MB, and each DeepSeek Bot plus the Host's model
-catalog home holds a copy of that size.
+Choose **Web** or **Desktop** under **DeepSeek configuration source** when
+creating a Bot or editing its settings on desktop or mobile. A Bot with no saved
+choice uses Web. Save a change, then restart the Bot when idle. Switching clears
+the Bot's model and reasoning overrides so the new source supplies both defaults.
 
-The credentials file is shared differently by platform. On macOS and Linux
-`.credentials.yaml` in the Bot's home is a symbolic link to the shared file,
-so every Bot and the user's own `dsh` read the same credentials. dsh writing
-that file in place changes the shared file; replacing it leaves the Bot its own
-file until its next Host start, which links it again. On Windows, where a file
-link needs elevation or Developer Mode, it is a private copy refreshed from the
-shared file at every Host start; nothing is copied back, so a credential
-changed under a Bot's home lasts until that Bot's next Host start. The bridge
-`AGENTS.md` follows the same rule. Model catalog reads always copy the
-credentials and remove the copy after the read.
+- **Web** uses `profiles/web` from the Host's `DSH_HOME` (normally `~/.dsh`).
+- **Desktop** uses the initialized native `profiles/desktop`. TaroBird checks the
+  Host's `DSH_HOME` and then the standard `~/.dsh` home for a Desktop profile
+  manifest. When Desktop was launched with a separate home, set
+  `TAROBOT_DSH_DESKTOP_HOME` to its absolute Harness home on the TaroBird Host.
+  An explicit missing or uninitialized directory is reported without a fallback.
+  Electron's `userData` stores Desktop shell preferences. See the
+  [upstream Desktop ownership and CLI documentation](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#installation-ownership).
+
+Both choices use the configured DSH CLI and the same loopback RPC transport.
+The native Desktop profile name is reserved for Electron, so TaroBird
+projects its bundles, plugins and patch into a private `profiles/web`.
+It uses the same source when discovering models. The executable is selected
+by the Host engine settings or `DSH_EXECUTABLE`, with the usual discovery
+fallbacks.
+
+The Web runtime lives in `<stateDir>/dsh-home`. Desktop has a separate
+private runtime home for its config, packages and caches. Standard Harness
+session logs and attachments stay in the Bot's existing
+`<stateDir>/dsh-home/{sessions,attachments}` directories across switches.
+TaroBird does not import sessions from the native Web or Desktop apps.
+Plugins that require Electron-only services or an incompatible DSH runtime
+need a compatible CLI or plugin configuration on the Host.
+
+TaroBird refreshes the selected profile one way at startup. It copies the
+home patch, legacy settings and environment file when present into the private
+home. Bot model choices are written to the private profile. The Bot's App
+instructions and permission presets apply in its private home.
+
+Web retains its existing credential behavior. On macOS and Linux the Bot's
+`.credentials.yaml` is a symbolic link to the configured shared file.
+Replacing that shared file is visible on the Bot's next read. An in-place
+write through the link updates the shared file. If DSH replaces the Bot-side
+file, the next Bot start restores the link. On Windows, Web refreshes its
+private credential copy at each start. Desktop uses a private copy on every
+platform and never copies its changes back. Model catalog reads use temporary
+credential copies for both sources and remove them after the read finishes.
+
+Copied package modules resolve within the active profile. Links within the
+profile are rebased to that copy. A package deliberately linked from a
+development directory retains its link. A Bot sees source plugin changes
+when its runtime next starts. Unchanged package files are reused.
 
 If a refresh fails partway through, completed file records are retained so a
 retry does not copy unchanged package files again. Replacing a file with a link

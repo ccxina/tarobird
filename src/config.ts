@@ -34,6 +34,7 @@ export interface EnvSource {
   CLAUDE_EXECUTABLE?: string;
   DSH_EXECUTABLE?: string;
   DSH_HOME?: string;
+  TAROBOT_DSH_DESKTOP_HOME?: string;
   PI_EXECUTABLE?: string;
   PI_CODING_AGENT_DIR?: string;
   PI_CODING_AGENT_SESSION_DIR?: string;

@@ -3,7 +3,8 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { resolveDeepSeekHome } from "../config.js";
+import { DeepSeekDesktopSourceError, resolveDeepSeekConfigHome } from "./deepseek-config-source.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { parseDeepSeekModelCatalog, type DeepSeekModelCatalog } from "../codex/deepseek-models.js";
 import { DEEPSEEK_HARNESS_PROFILE, prepareDeepSeekHarnessPrivateProfile, syncDeepSeekHarnessProfileRootFiles } from "../codex/deepseek-harness-profile.js";
 import { withFileMutex } from "../state/file-mutex.js";
@@ -29,6 +30,7 @@ type Entry = {
 };
 const cache = new Map<string, Entry>();
 export type DeepSeekDiscoveryTiming = {
+  source?: DeepSeekConfigSource;
   deadlineMs?: number; refreshDeadlineMs?: number; reclaimWaitMs?: number;
   /** A persistent private home for catalog reads, shared by every process of one Host and used one read at a
    * time. Its profile mirror is kept between reads, so an unchanged shared profile is not copied again.
@@ -59,19 +61,23 @@ export async function readDeepSeekCatalogConfig(file: string): Promise<Buffer> {
   } finally { await handle.close(); }
 }
 
-/** Catalog reads use the same selected CLI, web profile and environment as
+/** Catalog reads use the same selected CLI, source profile and environment as
  * native turns, but a disposable private home. No session/create, prompt,
  * model selection or settings write is sent. Shared credentials are copied,
  * never linked, because even CLI boot/migration must not write through them. */
 export async function discoverDeepSeekModels(env: NodeJS.ProcessEnv = process.env, cwd?: string, fresh = false, timing: DeepSeekDiscoveryTiming = {}): Promise<DeepSeekModelCatalog> {
   if (!modelDiscoveryEnabled(env)) return unavailable();
   try {
-    const home = resolveDeepSeekHome(env), executable = resolveDeepSeekExecutable(env);
-    const signatures = await Promise.all(["cordis.patch.yml", "settings.yaml", ".credentials.yaml", "profiles/web/cordis.patch.yml", "profiles/web/package.json"].map(async name => {
+    const source = timing.source ?? "web";
+    const home = await resolveDeepSeekConfigHome(env, source), executable = resolveDeepSeekExecutable(env);
+    const catalogHome = timing.catalogHome && source === "desktop"
+      ? path.join(timing.catalogHome, "desktop", createHash("sha256").update(home).digest("hex").slice(0, 16))
+      : timing.catalogHome;
+    const signatures = await Promise.all([...CONFIG_FILES, `profiles/${source}/cordis.patch.yml`, `profiles/${source}/package.json`].map(async name => {
       try { const info = await stat(path.join(home, name)); return [name, info.size, info.mtimeMs, info.ino]; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return [name, null]; throw error; }
     }));
-    const key = createHash("sha256").update(JSON.stringify([executable, home, env, cwd, signatures, timing.catalogHome])).digest("hex");
+    const key = createHash("sha256").update(JSON.stringify([executable, source, home, env, cwd, signatures, catalogHome])).digest("hex");
     const current = cache.get(key);
     // One read per configuration at a time: a read that has not answered yet is joined, refreshes included.
     if (current && !current.answered) return current.promise;
@@ -93,17 +99,19 @@ export async function discoverDeepSeekModels(env: NodeJS.ProcessEnv = process.en
       if (current && !current.reclaimed && !await settledWithin(current.whenReclaimed, Math.min(timing.reclaimWaitMs ?? RECLAIM_WAIT_MS, deadline - Date.now()))) {
         void current.whenReclaimed.then(reclaim); return unavailable();
       }
-      return await readCatalog(executable, home, env, cwd, deadline, reclaim, timing.catalogHome);
+      return await readCatalog(executable, home, source, env, cwd, deadline, reclaim, catalogHome);
     })().catch(() => { reclaim(); return unavailable(); }).then(result => {
       entry.answered = true; entry.status = result.status; entry.expires = Date.now() + (result.status === "ready" ? 30_000 : 1000);
       return result;
     });
     cache.set(key, entry);
     return await entry.promise;
-  } catch { return unavailable(); }
+  } catch (error) {
+    return error instanceof DeepSeekDesktopSourceError ? { ...unavailable(), sourceUnavailable: true } : unavailable();
+  }
 }
 
-const CONFIG_FILES = ["cordis.patch.yml", "settings.yaml", ".credentials.yaml"] as const;
+const CONFIG_FILES = ["cordis.patch.yml", "settings.yaml", ".env", ".credentials.yaml"] as const;
 /** Written last, removed as soon as the read's child has exited. */
 const CREDENTIALS = ".credentials.yaml";
 const MIRROR_MARK = ".tarobird-catalog-mirror.json";
@@ -111,7 +119,7 @@ const TEMPORARY_PREFIX = "tarobird-dsh-catalog-";
 /** A temporary home this old is no read's any more: the longest read ends within seconds. */
 const ABANDONED_TEMPORARY_MS = 60 * 60_000;
 
-async function readCatalog(executable: string, sharedHome: string, env: NodeJS.ProcessEnv, cwd: string | undefined, deadline: number, closed: () => void, catalogHome?: string): Promise<DeepSeekModelCatalog> {
+async function readCatalog(executable: string, sharedHome: string, source: DeepSeekConfigSource, env: NodeJS.ProcessEnv, cwd: string | undefined, deadline: number, closed: () => void, catalogHome?: string): Promise<DeepSeekModelCatalog> {
   const abort = new AbortController();
   let child: DeepSeekHarnessChildProcess | undefined, protocol: DeepSeekHarnessProtocolClient | undefined;
   let finished: Promise<void> | undefined, timer: ReturnType<typeof setTimeout> | undefined;
@@ -122,6 +130,9 @@ async function readCatalog(executable: string, sharedHome: string, env: NodeJS.P
   const delivered = new Promise<DeepSeekModelCatalog>(resolve => { deliver = resolve; });
   const query = async (home: string, workspace: string) => {
     if (abort.signal.aborted) throw new Error("catalog_timeout");
+    if (source === "desktop" && !(await lstat(path.join(home, "profiles", "web", "package.json")).catch(() => undefined))?.isFile()) {
+      throw new DeepSeekDesktopSourceError();
+    }
     child = spawnEngine(executable, ["web", "--no-open", "--host", "127.0.0.1", "--port", "0"], {
       cwd: workspace, env: deepseekParentGuardEnvironment({ ...env, DSH_HOME: home }), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     }) as unknown as DeepSeekHarnessChildProcess;
@@ -135,16 +146,16 @@ async function readCatalog(executable: string, sharedHome: string, env: NodeJS.P
   };
   // Cleanup waits for preparation too; a timed-out profile copy must never
   // recreate files after its home has already been cleaned.
-  const work = (catalogHome ? persistentRead(catalogHome, sharedHome, cwd, deadline, abort.signal, query, stop) : temporaryRead(sharedHome, cwd, abort.signal, query, stop))
+  const work = (catalogHome ? persistentRead(catalogHome, sharedHome, source, cwd, deadline, abort.signal, query, stop) : temporaryRead(sharedHome, source, cwd, abort.signal, query, stop))
     .finally(() => { clearTimeout(timer); closed(); });
   const timeout = new Promise<DeepSeekModelCatalog>(resolve => { timer = setTimeout(() => { abort.abort(); if (child) void stop(); resolve(unavailable()); }, Math.max(1, deadline - Date.now())); });
-  return await Promise.race([delivered, work.then(unavailable, unavailable), timeout]);
+  return await Promise.race([delivered, work.then(unavailable, error => error instanceof DeepSeekDesktopSourceError ? { ...unavailable(), sourceUnavailable: true as const } : unavailable()), timeout]);
 }
 
 type Query = (home: string, workspace: string) => Promise<void>;
 
 /** The original layout: a new temporary home per read, removed afterwards. */
-async function temporaryRead(sharedHome: string, cwd: string | undefined, signal: AbortSignal, query: Query, stop: () => Promise<void>): Promise<void> {
+async function temporaryRead(sharedHome: string, source: DeepSeekConfigSource, cwd: string | undefined, signal: AbortSignal, query: Query, stop: () => Promise<void>): Promise<void> {
   const root = await mkdtemp(path.join(os.tmpdir(), TEMPORARY_PREFIX));
   const home = path.join(root, "home"), workspace = cwd ?? path.join(root, "workspace");
   try {
@@ -153,7 +164,7 @@ async function temporaryRead(sharedHome: string, cwd: string | undefined, signal
     const profiles = await stat(path.join(sharedHome, "profiles")).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error;
     });
-    if (profiles) await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home });
+    if (profiles || source === "desktop") await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home, source });
     else await mkdir(path.join(home, "profiles", "web"), { recursive: true, mode: 0o700 });
     await copyConfigFiles(sharedHome, home);
     if (signal.aborted) throw new Error("catalog_timeout");
@@ -174,7 +185,7 @@ async function temporaryRead(sharedHome: string, cwd: string | undefined, signal
  * and removed as soon as its child has exited; a read interrupted by the Host
  * exiting leaves them only in this owner-only directory, replaced next time.
  */
-async function persistentRead(catalogHome: string, sharedHome: string, cwd: string | undefined, deadline: number, signal: AbortSignal, query: Query, stop: () => Promise<void>): Promise<void> {
+async function persistentRead(catalogHome: string, sharedHome: string, source: DeepSeekConfigSource, cwd: string | undefined, deadline: number, signal: AbortSignal, query: Query, stop: () => Promise<void>): Promise<void> {
   sweepAbandonedTemporaryHomes();
   await mkdir(catalogHome, { recursive: true, mode: 0o700 });
   await withFileMutex(path.join(catalogHome, "catalog"), async () => {
@@ -184,7 +195,7 @@ async function persistentRead(catalogHome: string, sharedHome: string, cwd: stri
       // What an interrupted read left goes before this one starts.
       await scrubCatalogHome(home);
       if (!cwd) await ensureDirectory(workspace);
-      await mirrorProfile(sharedHome, home);
+      await mirrorProfile(sharedHome, home, source);
       await copyConfigFiles(sharedHome, home);
       if (signal.aborted) throw new Error("catalog_timeout");
       await query(home, workspace);
@@ -221,11 +232,12 @@ async function ensureDirectory(directory: string): Promise<void> {
 }
 
 /** Mirror the shared profile into `home`, or only its root files when its packages have not changed since the last complete mirror. */
-async function mirrorProfile(sharedHome: string, home: string): Promise<void> {
+async function mirrorProfile(sharedHome: string, home: string, source: DeepSeekConfigSource): Promise<void> {
   const profiles = await stat(path.join(sharedHome, "profiles")).catch(error => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error;
   });
   if (!profiles) {
+    if (source === "desktop") throw new DeepSeekDesktopSourceError();
     // A mirror of another DeepSeek home (DSH_HOME moved) would still load its plugins here. It is emptied
     // the way a full mirror removes what it made (recorded entries only, a link as a link), against an
     // empty profile; the mark goes once that is done.
@@ -238,11 +250,11 @@ async function mirrorProfile(sharedHome: string, home: string): Promise<void> {
     await mkdir(path.join(home, "profiles", DEEPSEEK_HARNESS_PROFILE), { recursive: true, mode: 0o700 });
     return;
   }
-  const mark = path.join(home, MIRROR_MARK), signature = await sharedPackagesSignature(sharedHome);
+  const mark = path.join(home, MIRROR_MARK), signature = await sharedPackagesSignature(sharedHome, source);
   const previous = await readFile(mark, "utf8").then(text => (JSON.parse(text) as { signature?: unknown }).signature, () => undefined);
-  if (previous === signature) { await syncDeepSeekHarnessProfileRootFiles({ sharedHome, privateHome: home }); return; }
+  if (previous === signature) { await syncDeepSeekHarnessProfileRootFiles({ sharedHome, privateHome: home, source }); return; }
   await rm(mark, { force: true });
-  await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home });
+  await prepareDeepSeekHarnessPrivateProfile({ sharedHome, privateHome: home, source });
   // Signed before the mirror began: a change made meanwhile is mirrored next time.
   await writeFile(mark, JSON.stringify({ signature }), { mode: 0o600 });
 }
@@ -253,8 +265,8 @@ async function mirrorProfile(sharedHome: string, home: string): Promise<void> {
  * package directory and its manifest, and the package managers' own records.
  * One stat per package, not per file. Root file contents are compared on every read instead.
  */
-export async function sharedPackagesSignature(sharedHome: string): Promise<string> {
-  const profile = path.join(sharedHome, "profiles", DEEPSEEK_HARNESS_PROFILE);
+export async function sharedPackagesSignature(sharedHome: string, source: DeepSeekConfigSource = "web"): Promise<string> {
+  const profile = path.join(sharedHome, "profiles", source);
   const sign = async (file: string) => { try { const info = await stat(file); return [info.isDirectory() ? "d" : "f", info.size, info.mtimeMs, info.ctimeMs]; } catch { return null; } };
   const names = async (directory: string) => (await readdir(directory).catch(() => [] as string[])).sort();
   const parts: unknown[] = [];

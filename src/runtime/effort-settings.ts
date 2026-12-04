@@ -40,11 +40,13 @@ export async function effortSettings(
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
-    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), models = catalog.choices;
+    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined, { deepseekConfigSource: initial?.deepseekConfigSource }), models = catalog.choices;
     assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
       assertNotCancelled();
-      const config = await readConfig(file), before = snapshot(config, engine, activeCount(), models);
+      const config = await readConfig(file);
+      if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("effort_conflict");
+      const before = snapshot(config, engine, activeCount(), models);
       if (engine === "deepseek") before.catalogStatus = catalog.status;
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("effort_conflict");
       if (patch === undefined) return before;

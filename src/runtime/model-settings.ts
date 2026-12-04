@@ -50,11 +50,13 @@ export async function modelSettings(
       && normalizeModelCommandInput(engine, update.model) === currentModel
       && (update.effort ?? currentEffort) === currentEffort;
     const fresh = (engine === "deepseek" && refresh) || (update !== undefined && !unchangedDeepSeek);
-    const catalog = await readModelCatalog(engine, process.env, workspace, fresh), choices = catalog.choices;
+    const catalog = await readModelCatalog(engine, process.env, workspace, fresh, { deepseekConfigSource: initial?.deepseekConfigSource }), choices = catalog.choices;
     assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
       assertNotCancelled();
-      const config = await readConfig(file), before = snapshot(config, engine, activeCount(), choices);
+      const config = await readConfig(file);
+      if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("model_conflict");
+      const before = snapshot(config, engine, activeCount(), choices);
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
       if (!update) return before;

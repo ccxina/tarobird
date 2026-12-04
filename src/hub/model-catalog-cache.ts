@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveDeepSeekConfigHome } from "../runtime/deepseek-config-source.js";
+import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { resolveDeepSeekHome } from "../config.js";
 import { piAgentDir } from "../codex/pi-session-store.js";
 import { ompAgentDir } from "../runtime/omp-executable.js";
@@ -27,6 +29,7 @@ export type ModelCatalogRequest = {
   refresh?: boolean;
   /** Return an answer read after this time: creation waits for a stale answer's replacement. */
   after?: number;
+  deepseekConfigSource?: DeepSeekConfigSource;
 };
 type Reader = (engine: InstanceEngine, env: NodeJS.ProcessEnv, cwd: string | undefined, fresh: boolean, options: ModelCatalogOptions) => Promise<ModelCatalogRead>;
 type Entry = { value?: ModelCatalogRead; readAt: number; retryAt: number; inflight?: Promise<ModelCatalogRead> };
@@ -45,7 +48,7 @@ const claudeManagedSettings = () => process.platform === "darwin" ? "/Library/Ap
  * Logins kept in a system keychain (Claude on macOS, a Codex keyring) have no
  * file; they are seen through the fresh window, the stale re-read and the
  * explicit reread. */
-export function engineStateFiles(engine: InstanceEngine, env: NodeJS.ProcessEnv, cwd?: string): string[] {
+export function engineStateFiles(engine: InstanceEngine, env: NodeJS.ProcessEnv, cwd?: string, source: DeepSeekConfigSource = "web", resolvedHome?: string): string[] {
   const home = homeOf(env), within = (dir: string, names: string[]) => names.map(name => path.join(dir, name));
   switch (engine) {
     case "codex": return within(env.CODEX_HOME?.trim() || path.join(home, ".codex"), ["auth.json", "config.toml"]);
@@ -55,8 +58,8 @@ export function engineStateFiles(engine: InstanceEngine, env: NodeJS.ProcessEnv,
     case "pi": return [...within(piAgentDir(env, home, cwd), ["auth.json", "settings.json", "models.json"]), ...cwd ? within(path.join(cwd, ".pi"), ["settings.json", "models.json"]) : []];
     case "omp": return [...within(ompAgentDir(env, home, cwd), ["auth.json", "settings.json", "models.json", "models.yml", "config.yml"]), ...cwd ? within(path.join(cwd, ".omp"), ["settings.json", "models.yml", "config.yml"]) : []];
     case "deepseek": {
-      let dsh: string; try { dsh = resolveDeepSeekHome(env); } catch { return []; }
-      return within(dsh, ["cordis.patch.yml", "settings.yaml", ".credentials.yaml", "profiles/web/cordis.patch.yml", "profiles/web/package.json"]);
+      let dsh: string; try { dsh = resolvedHome ?? resolveDeepSeekHome(env); } catch { return []; }
+      return within(dsh, ["cordis.patch.yml", "settings.yaml", ".env", ".credentials.yaml", `profiles/${source}/cordis.patch.yml`, `profiles/${source}/package.json`]);
     }
     case "kimi":
     case "custom-acp": return [];
@@ -89,16 +92,22 @@ export class ModelCatalogCache {
   private pending = new Map<string, Entry>();
   constructor(private readonly options: { deepseekCatalogHome?: string } = {}, private readonly read: Reader = readModelCatalogAnswer, private readonly now: () => number = Date.now) {}
 
-  key(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd?: string): string {
+  key(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd?: string, source?: DeepSeekConfigSource, deepseekHome?: string): string {
     // Only Pi, omp, and DeepSeek read a workspace.
     const workspace = engine === "pi" || engine === "omp" || engine === "deepseek" ? cwd : undefined;
-    return createHash("sha256").update(JSON.stringify([engine, workspace, sortedEnv(env), executableSignature(executable, env), engineStateFiles(engine, env, workspace).map(fileSignature)])).digest("hex");
+    return createHash("sha256").update(JSON.stringify([engine, workspace, source, sortedEnv(env), executableSignature(executable, env), engineStateFiles(engine, env, workspace, source, deepseekHome).map(fileSignature)])).digest("hex");
   }
 
   async get(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, request: ModelCatalogRequest = {}): Promise<CachedModelCatalog> {
     // Kimi reads one local file and starts no process: nothing to save.
     if (engine === "kimi") return { ...await this.read(engine, env, cwd, false, {}), readAt: this.now() };
-    const key = this.key(engine, env, executable, cwd), entry = this.pending.get(key) ?? this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
+    const source = engine === "deepseek" ? request.deepseekConfigSource ?? "web" : undefined;
+    let deepseekHome: string | undefined;
+    if (source === "desktop") {
+      try { deepseekHome = await resolveDeepSeekConfigHome(env, source); }
+      catch { return { ...fallbackModelCatalog(engine), deepseekSourceUnavailable: true, readAt: this.now() }; }
+    }
+    const key = this.key(engine, env, executable, cwd, source, deepseekHome), entry = this.pending.get(key) ?? this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
     const now = this.now(), answer = (): CachedModelCatalog => ({ ...entry.value!, readAt: entry.readAt });
     if (entry.value && !request.refresh) {
       if (request.after !== undefined) {
@@ -108,11 +117,11 @@ export class ModelCatalogCache {
       } else if (entry.value.answered ? now - entry.readAt < MODEL_CATALOG_FRESH_MS : now < entry.retryAt) return answer();
       else if (entry.value.answered && now - entry.readAt < MODEL_CATALOG_STALE_MS) {
         // An earlier answer stays usable while one replacement is read.
-        if (!entry.inflight && now >= entry.retryAt) void this.start(key, entry, engine, env, executable, cwd, false);
+        if (!entry.inflight && now >= entry.retryAt) void this.start(key, entry, engine, env, executable, cwd, false, source, deepseekHome);
         return { ...answer(), stale: true };
       }
     }
-    const pending = entry.inflight ?? this.start(key, entry, engine, env, executable, cwd, !!request.refresh);
+    const pending = entry.inflight ?? this.start(key, entry, engine, env, executable, cwd, !!request.refresh, source, deepseekHome);
     const result = await pending;
     // An explicit reread reports what this read found; others what the cache now holds.
     return request.refresh || !entry.value ? { ...result, readAt: entry.readAt || this.now() } : answer();
@@ -125,9 +134,9 @@ export class ModelCatalogCache {
     this.entries.set(key, entry);
   }
 
-  private start(key: string, entry: Entry, engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, explicit: boolean): Promise<ModelCatalogRead> {
+  private start(key: string, entry: Entry, engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, explicit: boolean, source?: DeepSeekConfigSource, deepseekHome?: string): Promise<ModelCatalogRead> {
     this.file(key, entry);
-    const options: ModelCatalogOptions = { reread: true, ...this.options.deepseekCatalogHome ? { deepseekCatalogHome: this.options.deepseekCatalogHome } : {} };
+    const options: ModelCatalogOptions = { reread: true, ...(source ? { deepseekConfigSource: source } : {}), ...this.options.deepseekCatalogHome ? { deepseekCatalogHome: this.options.deepseekCatalogHome } : {} };
     const promise = this.read(engine, env, cwd, explicit, options).catch(() => fallbackModelCatalog(engine)).then(result => {
       if (entry.inflight === promise) entry.inflight = undefined;
       // An explicit reread reports what the engine says now. A passive read
@@ -138,7 +147,7 @@ export class ModelCatalogCache {
       // answer under the state it left too, so the next request still finds it.
       if (this.pending.get(key) === entry) {
         this.pending.delete(key);
-        const after = this.key(engine, env, executable, cwd);
+        const after = this.key(engine, env, executable, cwd, source, deepseekHome);
         if (after !== key && !this.entries.has(after) && !this.pending.has(after)) this.file(after, entry);
       }
       return result;
