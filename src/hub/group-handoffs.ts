@@ -358,7 +358,7 @@ export class HubGroupHandoffs {
         if (to.key === asker?.key && mention.mode !== "question" && mention.mode !== "task") continue;
         if (mention.mode === "told") told.push({ kind: "told", to, excerpt });
         else if (mention.mode === "task") {
-          const brief = reply.slice(mention.start + 1 + to.name.length).split("\n", 1)[0]!.trim();
+          const brief = reply.slice(mention.start + 1 + to.name.trim().length).split("\n", 1)[0]!.trim();
           if (brief && !sent.some(task => task.worker_key === to.key && task.brief === brief)) {
             sent.push({ worker_key: to.key, brief });
             wakes.push({ kind: "question", to, excerpt: groupHandoffResult(brief), requestId: "inline:" + mention.start });
@@ -437,21 +437,16 @@ export class HubGroupHandoffs {
   }
 
   /** The room's current members as hand-offs see them: local Bots that are
-   * still members and not retired, plus active remote member sessions. */
+   * still members, plus active remote member sessions. */
   private async members(conversationId: string, groupId: string): Promise<Member[]> {
     const scope = await this.store.groupMemberScopeInTransaction(conversationId, groupId);
     const local = await this.store.db.all<{ id: string; name: string }>(
       `SELECT b.id, b.name FROM conversation_members cm JOIN bots b ON b.id=cm.member_id
        WHERE cm.conversation_id=? AND cm.member_type='bot' AND b.deleted_at IS NULL AND COALESCE(b.role,'') NOT IN ('dispatcher','worker')
        ORDER BY b.id`, [conversationId]);
-    const members: Member[] = [];
-    for (const bot of local) {
-      const key = makeGroupMemberKey("local", "local", bot.id);
-      const active = await this.store.db.get("SELECT 1 FROM group_session_members WHERE conversation_id=? AND member_key=? AND active=1", [scope, key]);
-      // A Bot whose room session was retired is no longer a member there.
-      if (!active && await this.store.db.get("SELECT 1 FROM group_former_sessions WHERE conversation_id=? AND member_key=? LIMIT 1", [scope, key])) continue;
-      members.push({ key, kind: "local", botId: bot.id, name: bot.name });
-    }
+    const members: Member[] = local.map(bot => ({
+      key: makeGroupMemberKey("local", "local", bot.id), kind: "local", botId: bot.id, name: bot.name,
+    }));
     for (const remote of await this.store.db.all<RemoteMember>(
       "SELECT member_key, host_id, host_name, host_public_key, bot_id, session_id, name_snapshot FROM group_session_members WHERE conversation_id=? AND kind='remote' AND active=1 ORDER BY joined_at, member_key",
       [scope])) {

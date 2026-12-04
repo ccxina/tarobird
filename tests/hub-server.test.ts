@@ -725,6 +725,13 @@ describe("Hub real transport", () => {
     expect(beta.frames.some((f) => f.type === "instance.call")).toBe(false);
     peer.send({ type: "turn.stop", conversationId: conversation.id, botId: "beta" });
     const targeted = await beta.next("instance.call"); beta.send({ type: "instance.result", id: targeted.id, result: { stopped: false } });
+    const hold = vi.spyOn(hub.groupHandoffs, "stop").mockRejectedValueOnce(new Error("storage unavailable"));
+    peer.send({ type: "turn.stop", conversationId: conversation.id, botId: "beta" });
+    const stillStopped = await beta.next("instance.call");
+    expect(stillStopped.method).toBe("stop");
+    beta.send({ type: "instance.result", id: stillStopped.id, result: { stopped: true } });
+    expect((await peer.next("error")).code).toBe("stop_incomplete");
+    hold.mockRestore();
     peer.send({ type: "ping" }); await peer.next("pong");
     expect(peer.frames.some((f) => f.type === "error")).toBe(false);
   });

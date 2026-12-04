@@ -105,7 +105,7 @@ export async function roomHandoffParticipants(db: HubDatabase, room: string, sco
       AND (CASE WHEN ?=? THEN joined_after_seq<? ELSE joined_at<? END)
     UNION ALL SELECT 'local:'||b.id FROM conversation_members cm JOIN bots b ON b.id=cm.member_id
       WHERE cm.conversation_id=? AND cm.member_type='bot' AND b.deleted_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key='local:'||b.id)
+      AND NOT EXISTS(SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key='local:'||b.id AND s.active=1)
       AND COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?||b.id),0)<?`,
     [scope, room, scope, source.seq, source.at, room, scope, legacyRoomJoinKey(room, ""), source.seq]);
   return new Set(rows.map(row => row.key));

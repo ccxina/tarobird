@@ -1666,10 +1666,12 @@ export class HubServer {
         if (ids.some((botId) => !conversation.botIds.includes(botId))) throw new HubError("bot_forbidden", 403);
         await this.store.db.serial(async () => { await validate(); await this.store.requireMember(userId, frame.conversationId); });
         // A person's Stop also holds the room's hand-off chains started before it.
-        if (conversation.type === "group") await this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*");
+        const stoppedHandoffs = conversation.type === "group"
+          ? this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*")
+          : Promise.resolve();
         // One offline/unresponsive member must not delay stopping the others.
         // Stops are ephemeral controls: never queue them for reconnect replay.
-        const results = await Promise.allSettled(ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId }))));
+        const results = await Promise.allSettled([stoppedHandoffs, ...ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId })))]);
         if (results.some((result) => result.status === "rejected")) throw new HubError("stop_incomplete", 503);
         break;
       }

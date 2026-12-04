@@ -1896,15 +1896,22 @@ export class HubCrossHostGroups {
       const taskScope = projectTasksCapable && task ? { taskId: task.taskId } : undefined;
       const roomMembers = rosterCapable ? await this.handoffs?.roomMemberNames(conversation.id, conversation.parentId ?? conversation.id, message.id) : undefined;
       if (!row) {
-        const former = await this.store.db.get<{ session_id: string }>(
-          "SELECT session_id FROM group_former_sessions WHERE conversation_id=? AND member_key=? LIMIT 1",
-          [scopeConvId, memberKey],
+        // A former binding revokes that direct session. A later ordinary
+        // membership uses the room itself and starts at its own join boundary.
+        const member = await this.store.db.get<{ joined: number }>(
+          `SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?),0) joined
+           FROM conversation_members WHERE conversation_id=? AND member_type='bot' AND member_id=?`,
+          [legacyRoomJoinKey(conversation.id, botId), conversation.id, botId],
         );
-        if (former || !conversation.botIds.includes(botId)) return { blocked: true };
-        const membership = await this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [legacyRoomJoinKey(conversation.id, botId)]);
+        if (!member) return { blocked: true };
+        if (member.joined && !await this.store.db.get(
+          `SELECT 1 WHERE COALESCE((SELECT first_seq FROM message_activity WHERE conversation_id=? AND message_id=?),
+            (SELECT seq FROM events WHERE conversation_id=? AND kind='message.created' AND json_extract(payload_json,'$.id')=? LIMIT 1))>?`,
+          [conversation.id, message.id, conversation.id, message.id, member.joined],
+        )) return { blocked: true };
         const reader = message.authorType === "system" ? await this.roomContextReader(conversation.id, message.id, message.authorId) : message.authorId;
         const contextMessages = includeRoomHistory && reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
-          { kind: "local", botId, memberKey, sessionId: conversation.id }, Number(membership?.value ?? 0))) : [];
+          { kind: "local", botId, memberKey, sessionId: conversation.id }, member.joined)) : [];
         return contextMessages.length || roomMembers || taskScope ? { blocked: false, groupSession: {
           sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: conversation.title,
           ...taskScope, ...(roomMembers ? { roomMembers } : {}), ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}), ...(contextMessages.length ? { contextMessages } : {}),

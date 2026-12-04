@@ -9,6 +9,7 @@ import { MAX_FRAME_BYTES, MAX_TEXT_BYTES, blocksText, conversationSchema, idSche
 import { groupDiscussionRunSchema, groupDiscussionViewSchema } from "../src/client-protocol/group-discussion.js";
 import { GROUP_PROJECT_TASKS_CAPABILITY } from "../src/client-protocol/group-handoff.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, groupMembersStateSchema } from "../src/client-protocol/group-members.js";
+import { roomHandoffParticipants } from "../src/hub/group-room-context.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
@@ -468,6 +469,48 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       await waitFor(() => received.size, count => count === 4);
       expect([...received].sort()).toEqual(reviewers.toSorted());
     } finally { release(); }
+  });
+
+  it("delivers fresh work to a re-added ordinary member without reviving its old session", async () => {
+    const { a, group, post } = await deliveryFixture();
+    await connectBot(a.hub, a.stateDir, "reader", "Reader", async () => ({ text: "Rejoined" }));
+    const oldSession = await a.hub.store.createConversation("owner", ["reader"], "Private work", "old_session");
+    await a.hub.crossHostGroups.addMember("owner", group.id, { botId: "reader", sessionId: oldSession.id });
+    const before = await post("before_removal", "Earlier request");
+    const edit = (botIds: string[], expectedBotIds: string[]) => a.hub.store.updateGroup("owner", group.id, {
+      title: group.title, expectedTitle: group.title, botIds, expectedBotIds,
+    });
+    await edit(["bot_local"], ["bot_local", "reader"]);
+    await edit(["bot_local", "reader"], ["bot_local"]);
+    const room = await a.hub.store.conversation("owner", group.id);
+    const next = await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "after_rejoin",
+      text: "@Reader fresh request", attachments: [], mentions: ["reader"] });
+    const binding = await a.hub.crossHostGroups.localDispatchBinding("reader", next.message, room, true);
+    expect(binding).toMatchObject({ blocked: false, groupSession: { sessionId: group.id, roomMembers: expect.arrayContaining(["Reader"]) } });
+    expect(JSON.stringify(binding)).not.toContain("Earlier request");
+    expect(await a.hub.crossHostGroups.canSessionAccessGroup(group.id, oldSession.id)).toBe(false);
+    expect(await a.hub.crossHostGroups.localDispatchBinding("reader", before.message, room)).toEqual({ blocked: true });
+    expect(await roomHandoffParticipants(a.hub.store.db, group.id, group.id, before.message.id)).not.toContain("local:reader");
+    expect(await roomHandoffParticipants(a.hub.store.db, group.id, group.id, next.message.id)).toContain("local:reader");
+    await waitFor(() => a.hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE bot_id=? AND message_id=?", ["reader", next.message.id]), row => row?.status === "accepted");
+  });
+
+  it("starts a previously re-added member at upgrade when the old database has no join boundary", async () => {
+    const { a, group, post } = await deliveryFixture();
+    await a.hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('reader','Reader','fixture')");
+    const old = await a.hub.store.createConversation("owner", ["reader"], "Old session", "old_session");
+    await a.hub.crossHostGroups.addMember("owner", group.id, { botId: "reader", sessionId: old.id });
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title, botIds: ["bot_local"], expectedBotIds: ["bot_local", "reader"] });
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title, botIds: ["bot_local", "reader"], expectedBotIds: ["bot_local"] });
+    const previous = await post("previous", "Before upgrade");
+    await a.hub.store.db.run("DELETE FROM meta WHERE key IN (?,?)", ["group_room_rejoin_floors_v1", `group-room-joined:${group.id}:reader`]);
+    await a.hub.close();
+    hubs.splice(hubs.indexOf(a.hub), 1);
+    const { hub } = await startHub("reopened", a.stateDir);
+    const next = await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "after_upgrade", text: "After upgrade", attachments: [], mentions: ["bot_local"] });
+    expect(await roomHandoffParticipants(hub.store.db, group.id, group.id, previous.message.id)).not.toContain("local:reader");
+    expect(await roomHandoffParticipants(hub.store.db, group.id, group.id, next.message.id)).toContain("local:reader");
+    expect(await hub.crossHostGroups.canSessionAccessGroup(group.id, old.id)).toBe(false);
   });
 
   it("does not hand an old request to a newly joined member or a replacement session", async () => {

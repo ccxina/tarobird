@@ -237,6 +237,19 @@ export class HubDatabase {
         // 26: native history operations keep durable admission fences that old Hosts must not ignore.
         // 27: designated group reply mode and cross-host per-session group tables.
         // 28: cross-host Superagent dispatch writes per-node settings and remote attempt fields into strict JSON columns, plus durable remote stop intents.
+        // Existing databases did not record when a Bot rejoined through
+        // ordinary group settings. Start its room context at upgrade, keeping
+        // revoked direct sessions and their history separate.
+        if (!await result.get("SELECT 1 FROM meta WHERE key='group_room_rejoin_floors_v1'")) {
+          await result.exec(`INSERT OR IGNORE INTO meta(key,value)
+            SELECT 'group-room-joined:'||c.id||':'||cm.member_id,
+              CAST(COALESCE((SELECT MAX(seq) FROM events WHERE conversation_id=c.id),0) AS TEXT)
+            FROM conversation_members cm JOIN conversations c ON c.id=cm.conversation_id
+            WHERE cm.member_type='bot' AND c.type='group' AND EXISTS (
+              SELECT 1 FROM group_former_sessions f WHERE f.group_id=COALESCE(c.parent_id,c.id)
+                AND f.member_key='local:'||cm.member_id);
+            INSERT INTO meta VALUES('group_room_rejoin_floors_v1','1')`);
+        }
         await result.run("INSERT OR REPLACE INTO meta VALUES('schema_version','28')");
       });
       return result;
