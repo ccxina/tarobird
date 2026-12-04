@@ -600,6 +600,172 @@ function matchElicitationOption(options: ElicitationOption[], raw: string): Elic
     ?? options.find((opt) => opt.value.toLowerCase() === lower);
 }
 
+const AGY_COMPANION_OTHER_DESC = /^optional free-form answer to:\s*([\s\S]+)$/i;
+const AGY_ASK_QUESTION_KEY = /^q([1-9]\d*)$/;
+const AGY_ASK_QUESTION_OTHER_KEY = /^q([1-9]\d*)_other$/;
+
+type AskQuestionToolEntry = { question: string; isMultiSelect: boolean };
+
+function extractAskQuestionToolEntries(tool: ToolState | undefined): AskQuestionToolEntry[] | undefined {
+  if (!tool || tool.name !== "ask_question") return undefined;
+  const rawQuestions = asRecord(tool.rawInput)?.questions;
+  if (!Array.isArray(rawQuestions) || !rawQuestions.length) return undefined;
+  const parsed: AskQuestionToolEntry[] = [];
+  for (const item of rawQuestions) {
+    const rec = asRecord(item);
+    const question = typeof rec?.question === "string" ? rec.question.trim() : "";
+    if (!question) return undefined;
+    parsed.push({ question, isMultiSelect: rec?.is_multi_select === true || rec?.isMultiSelect === true });
+  }
+  return parsed;
+}
+
+function isConstrainedChoiceSchema(schema: ElicitationPropertySchema): boolean {
+  if (schema.type === "string") {
+    return (Array.isArray(schema.oneOf) && schema.oneOf.length > 0)
+      || (Array.isArray(schema.enum) && schema.enum.length > 0);
+  }
+  if (schema.type === "array" && schema.items && typeof schema.items === "object") {
+    const hasChoices = ("anyOf" in schema.items && Array.isArray(schema.items.anyOf) && schema.items.anyOf.length > 0)
+      || ("enum" in schema.items && Array.isArray(schema.items.enum) && schema.items.enum.length > 0);
+    // Keep array schemas with explicit minItems/maxItems separate from any companion text field:
+    // UI minSelections/maxSelections counts options + free text together, whereas JSON Schema bounds apply only to the array.
+    const hasBounds = (typeof schema.minItems === "number" && Number.isFinite(schema.minItems))
+      || (typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems));
+    return hasChoices && !hasBounds;
+  }
+  return false;
+}
+
+function isPlainOptionalOtherStringSchema(
+  key: string,
+  schema: ElicitationPropertySchema | undefined,
+  required: Set<string>,
+): schema is Extract<ElicitationPropertySchema, { type: "string" }> {
+  if (!schema || typeof schema !== "object" || schema.type !== "string") return false;
+  if (required.has(key)) return false;
+  if (Array.isArray(schema.enum) || Array.isArray(schema.oneOf)) return false;
+  const extra = schema as { format?: unknown; pattern?: unknown; minLength?: unknown };
+  if (extra.format || extra.pattern || typeof extra.minLength === "number") return false;
+  const title = typeof schema.title === "string" ? schema.title.trim().toLowerCase() : "";
+  return title === "other" || title === "";
+}
+
+/**
+ * Identify optional custom-answer (`<choiceKey>_other`) fields that the protocol
+ * explicitly attributes to a specific choice field. Never groups by title or
+ * adjacency alone, so standalone fields titled "Other" remain separate.
+ */
+function resolveElicitationCompanionOtherFields(
+  entries: Array<[string, ElicitationPropertySchema]>,
+  required: Set<string>,
+  trackedTool: ToolState | undefined,
+): { companionByChoice: Map<string, string>; consumedOtherKeys: Set<string> } {
+  const byKey = new Map<string, ElicitationPropertySchema>(entries);
+  const companionByChoice = new Map<string, string>();
+  const consumedOtherKeys = new Set<string>();
+  const askEntries = extractAskQuestionToolEntries(trackedTool);
+  const allKeysBelongToAskTool = Boolean(askEntries) && entries.every(([key]) => {
+    const qMatch = key.match(AGY_ASK_QUESTION_KEY) ?? key.match(AGY_ASK_QUESTION_OTHER_KEY);
+    if (!qMatch) return false;
+    const index = Number(qMatch[1]);
+    return Number.isInteger(index) && index >= 1 && index <= askEntries!.length;
+  });
+
+  for (const [choiceKey, choiceSchema] of entries) {
+    if (!choiceSchema || typeof choiceSchema !== "object") continue;
+    if (required.has(choiceKey) || !isConstrainedChoiceSchema(choiceSchema)) continue;
+    const otherKey = `${choiceKey}_other`;
+    if (consumedOtherKeys.has(otherKey) || otherKey === choiceKey) continue;
+    const otherSchema = byKey.get(otherKey);
+    if (!isPlainOptionalOtherStringSchema(otherKey, otherSchema, required)) continue;
+    const choiceTitle = typeof choiceSchema.title === "string" ? choiceSchema.title.trim() : "";
+    if (!choiceTitle) continue;
+
+    const otherDesc = typeof otherSchema.description === "string" ? otherSchema.description.trim() : "";
+    const descMatch = otherDesc.match(AGY_COMPANION_OTHER_DESC);
+    const descTargetsChoice = Boolean(descMatch && descMatch[1]!.trim() === choiceTitle);
+
+    let toolMatchesChoice = false;
+    // Tool-call correlation only applies when description is omitted; any independent
+    // description (not explicitly targeting this choice title) must remain a separate question.
+    if (allKeysBelongToAskTool && askEntries && !otherDesc) {
+      const qMatch = choiceKey.match(AGY_ASK_QUESTION_KEY);
+      if (qMatch) {
+        const expected = askEntries[Number(qMatch[1]) - 1];
+        if (expected && expected.question === choiceTitle && expected.isMultiSelect === (choiceSchema.type === "array")) {
+          toolMatchesChoice = true;
+        }
+      }
+    }
+
+    if (descTargetsChoice || toolMatchesChoice) {
+      companionByChoice.set(choiceKey, otherKey);
+      consumedOtherKeys.add(otherKey);
+    }
+  }
+  return { companionByChoice, consumedOtherKeys };
+}
+
+function parseMultiSelectElicitationWithOther(
+  raw: unknown,
+  options: ElicitationOption[],
+): { selected: string[]; other?: string } | undefined {
+  if (Array.isArray(raw)) {
+    const selected: string[] = [];
+    const unmatched: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") return undefined;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const matched = matchElicitationOption(options, trimmed);
+      if (matched) selected.push(matched.value);
+      else unmatched.push(trimmed);
+    }
+    const other = unmatched.join(", ");
+    return { selected, ...(other ? { other } : {}) };
+  }
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return { selected: [] };
+  if (options.length) {
+    const exact = parseMultiSelectElicitationAnswer(trimmed, options);
+    if (exact) return { selected: exact };
+    // Match known option labels from left to right and route any trailing free text to `other`.
+    let best: { selected: string[]; other?: string } | undefined;
+    const visit = (offset: number, acc: string[]): void => {
+      if (offset === trimmed.length) {
+        if (!best || acc.length > best.selected.length) best = { selected: acc };
+        return;
+      }
+      for (const opt of options) {
+        for (const candidateText of [opt.label, opt.value]) {
+          if (trimmed.slice(offset, offset + candidateText.length).toLowerCase() !== candidateText.toLowerCase()) continue;
+          const end = offset + candidateText.length;
+          if (end === trimmed.length) {
+            const next = [...acc, opt.value];
+            if (!best || next.length > best.selected.length) best = { selected: next };
+            continue;
+          }
+          const sep = trimmed.slice(end).match(/^,\s*/);
+          if (sep) {
+            const nextOffset = end + sep[0].length;
+            const next = [...acc, opt.value];
+            const rest = trimmed.slice(nextOffset).trim();
+            if (rest && (!best || next.length > best.selected.length)) {
+              best = { selected: next, other: rest };
+            }
+            visit(nextOffset, next);
+          }
+        }
+      }
+    };
+    visit(0, []);
+    if (best) return best;
+  }
+  return { selected: [], other: trimmed };
+}
+
 function parseMultiSelectElicitationAnswer(raw: unknown, options: ElicitationOption[]): string[] | undefined {
   const mapEntry = (entry: string): string | undefined => {
     const trimmed = entry.trim();
@@ -2399,14 +2565,28 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const workerName = extractWorkerAttribution(request);
 
     const properties = request.requestedSchema.properties ?? {};
-    const entries = Object.entries(properties);
+    const entries = Object.entries(properties) as Array<[string, ElicitationPropertySchema]>;
     if (!entries.length) return { action: "decline" };
+    for (const [, schema] of entries) {
+      if (!schema || typeof schema !== "object") return { action: "decline" };
+      const schemaType = (schema as { type?: unknown }).type;
+      if (schemaType !== "string" && schemaType !== "number" && schemaType !== "integer" && schemaType !== "boolean" && schemaType !== "array") {
+        return { action: "decline" };
+      }
+    }
     const required = new Set(request.requestedSchema.required ?? []);
+    const requestToolCallId = typeof (request as { toolCallId?: unknown }).toolCallId === "string"
+      ? (request as { toolCallId: string }).toolCallId
+      : undefined;
+    const trackedTool = requestToolCallId ? worker.tools.get(requestToolCallId) : undefined;
+    const { companionByChoice, consumedOtherKeys } = resolveElicitationCompanionOtherFields(entries, required, trackedTool);
     const isZh = turn.locale === "zh";
     const answerKeys = new Set<string>();
     const fieldMap: Array<{
       key: string;
+      otherKey?: string;
       answerKey: string;
+      renderedQuestionIndex?: number;
       type: "string" | "number" | "integer" | "boolean" | "array";
       required: boolean;
       constrained: boolean;
@@ -2415,7 +2595,9 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       minItems?: number;
       maxItems?: number;
       options: ElicitationOption[];
+      renderedOptions: ElicitationOption[];
     }> = [];
+    let nextRenderedQuestionIndex = 0;
     const questions: Array<{
       question: string;
       header: string;
@@ -2427,17 +2609,21 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       options: Array<{ label: string; description?: string }>;
     }> = [];
     for (let index = 0; index < entries.length; index++) {
-      const [key, schema] = entries[index]! as [string, ElicitationPropertySchema];
-      if (!schema || typeof schema !== "object") return { action: "decline" };
+      const [key, schema] = entries[index]!;
+      if (consumedOtherKeys.has(key)) continue;
       const schemaType = (schema as { type?: unknown }).type;
       if (schemaType !== "string" && schemaType !== "number" && schemaType !== "integer" && schemaType !== "boolean" && schemaType !== "array") {
         return { action: "decline" };
       }
-      const header = (typeof schema.title === "string" && schema.title.trim()) || request.requestedSchema.title?.trim() || `Question ${index + 1}`;
-      const baseQuestion = (typeof schema.description === "string" && schema.description.trim()) || (entries.length === 1 ? request.message.trim() : "") || header;
+      const otherKey = companionByChoice.get(key);
+      const questionIndex = questions.length;
+      const header = (typeof schema.title === "string" && schema.title.trim()) || request.requestedSchema.title?.trim() || `Question ${questionIndex + 1}`;
+      const baseQuestion = (typeof schema.description === "string" && schema.description.trim())
+        || (!otherKey && entries.length === 1 ? request.message.trim() : "")
+        || header;
       let answerKey = baseQuestion;
       if (answerKeys.has(answerKey)) {
-        answerKey = `${baseQuestion} (${index + 1})`;
+        answerKey = `${baseQuestion} (${questionIndex + 1})`;
       }
       while (answerKeys.has(answerKey)) {
         answerKey = `${answerKey} (${key})`;
@@ -2482,9 +2668,20 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         if (typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems)) maxItems = schema.maxItems;
       }
       const multiSelect = schemaType === "array";
+      const allowFreeText = !constrained || Boolean(otherKey);
+      // Mirror card-actions.ts normalizeAskUserQuestions: blank option labels are
+      // dropped before rendering, and a constrained question with zero non-blank
+      // options is omitted from the rendered card. Track the exact rendered option
+      // list and rendered question index so structured selection indices stay aligned.
+      const renderedOptions = options.filter((opt) => opt.label.trim().length > 0);
+      const renderedQuestionIndex = Boolean(answerKey.trim()) && (renderedOptions.length > 0 || allowFreeText)
+        ? nextRenderedQuestionIndex++
+        : undefined;
       fieldMap.push({
         key,
+        ...(otherKey ? { otherKey } : {}),
         answerKey,
+        ...(renderedQuestionIndex !== undefined ? { renderedQuestionIndex } : {}),
         type: schemaType,
         required: required.has(key),
         constrained,
@@ -2493,16 +2690,17 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         ...(minItems !== undefined ? { minItems } : {}),
         ...(maxItems !== undefined ? { maxItems } : {}),
         options,
+        renderedOptions,
       });
       questions.push({
         question: answerKey,
         header,
         multi_select: multiSelect,
         required: required.has(key),
-        allowFreeText: !constrained,
+        allowFreeText,
         ...(multiSelect && minItems !== undefined ? { min_selections: minItems } : {}),
         ...(multiSelect && maxItems !== undefined ? { max_selections: maxItems } : {}),
-        options: options.map(({ label, description }) => ({ label, ...(description ? { description } : {}) })),
+        options: renderedOptions.map(({ label, description }) => ({ label, ...(description ? { description } : {}) })),
       });
     }
 
@@ -2528,10 +2726,138 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     if (turn.done || turn.stopRequested || worker.removed || worker.closing) return { action: "cancel" };
     if (decision.behavior !== "allow") return { action: "decline" };
-    const answers = asRecord(asRecord(decision.updatedInput)?.answers) ?? {};
+    const updatedInput = asRecord(decision.updatedInput);
+    const answers = asRecord(updatedInput?.answers) ?? {};
+    const rawSelections = Array.isArray(updatedInput?.selections) ? updatedInput.selections : undefined;
     const content: Record<string, ElicitationContentValue> = {};
+    const displayAnswerKeys = new Set(fieldMap.map((f) => f.answerKey));
+    const readFallbackRaw = (rawKey: string, ownAnswerKey: string): unknown => {
+      if (Object.prototype.hasOwnProperty.call(answers, ownAnswerKey)) {
+        return answers[ownAnswerKey];
+      }
+      if (rawKey !== ownAnswerKey && !displayAnswerKeys.has(rawKey) && Object.prototype.hasOwnProperty.call(answers, rawKey)) {
+        return answers[rawKey];
+      }
+      return undefined;
+    };
+    const readFallbackOther = (otherKey: string): string => {
+      if (displayAnswerKeys.has(otherKey)) return "";
+      const explicitOtherRaw = answers[otherKey];
+      return typeof explicitOtherRaw === "string" ? explicitOtherRaw.trim() : "";
+    };
+    const selectionsByQuestion = new Map<string, Record<string, unknown>>();
+    if (rawSelections) {
+      for (const entry of rawSelections) {
+        const rec = asRecord(entry);
+        const qKey = typeof rec?.question === "string" ? rec.question : "";
+        if (qKey && !selectionsByQuestion.has(qKey)) selectionsByQuestion.set(qKey, rec!);
+      }
+    }
     for (const field of fieldMap) {
-      const raw = answers[field.answerKey] ?? answers[field.key];
+      const selObj = selectionsByQuestion.size > 0
+        ? selectionsByQuestion.get(field.answerKey) ?? null
+        : rawSelections && field.renderedQuestionIndex !== undefined
+          ? asRecord(rawSelections[field.renderedQuestionIndex])
+          : null;
+      const selOptionsRaw = selObj && Array.isArray(selObj.options) ? selObj.options : undefined;
+      const selText = typeof selObj?.text === "string" ? selObj.text.trim() : "";
+      const hasStructuredEntry = Boolean(selOptionsRaw);
+      let structuredOptionValues: string[] | undefined;
+      if (hasStructuredEntry && selOptionsRaw) {
+        structuredOptionValues = [];
+        for (const pos of selOptionsRaw) {
+          if (typeof pos !== "number" || !Number.isInteger(pos) || pos < 0 || pos >= field.renderedOptions.length) {
+            return { action: "decline" };
+          }
+          structuredOptionValues.push(field.renderedOptions[pos]!.value);
+        }
+      }
+
+      if (field.otherKey) {
+        if (hasStructuredEntry) {
+          const picked = structuredOptionValues ?? [];
+          if (field.type === "string") {
+            if (picked.length > 1) return { action: "decline" };
+            if (picked.length === 1) {
+              content[field.key] = picked[0]!;
+            } else if (selText) {
+              content[field.otherKey] = selText;
+            }
+          } else {
+            if (picked.length > 0) content[field.key] = picked;
+            if (selText) content[field.otherKey] = selText;
+          }
+          continue;
+        }
+        const raw = readFallbackRaw(field.key, field.answerKey);
+        const explicitOther = readFallbackOther(field.otherKey);
+        const missing = raw === undefined || raw === null || (typeof raw === "string" && !raw.trim());
+        if (missing) {
+          if (explicitOther) content[field.otherKey] = explicitOther;
+          continue;
+        }
+        if (field.type === "array") {
+          const parsed = parseMultiSelectElicitationWithOther(raw, field.options);
+          if (!parsed) return { action: "decline" };
+          if (parsed.selected.length > 0) content[field.key] = parsed.selected;
+          const otherText = parsed.other || explicitOther;
+          if (otherText) content[field.otherKey] = otherText;
+        } else {
+          if (typeof raw !== "string") return { action: "decline" };
+          const trimmed = raw.trim();
+          const matched = matchElicitationOption(field.options, trimmed);
+          if (matched) {
+            content[field.key] = matched.value;
+            if (explicitOther) content[field.otherKey] = explicitOther;
+          } else {
+            content[field.otherKey] = trimmed;
+          }
+        }
+        continue;
+      }
+
+      if (hasStructuredEntry) {
+        const picked = structuredOptionValues ?? [];
+        if (field.constrained) {
+          if (picked.length === 0) {
+            if (field.required) return { action: "decline" };
+            continue;
+          }
+          if (field.type === "boolean") {
+            if (picked.length > 1) return { action: "decline" };
+            const parsed = parseBooleanElicitationAnswer(picked[0]);
+            if (parsed === undefined) return { action: "decline" };
+            content[field.key] = parsed;
+            continue;
+          }
+          if (field.type === "array") {
+            if (field.minItems !== undefined && picked.length < field.minItems) return { action: "decline" };
+            if (field.maxItems !== undefined && picked.length > field.maxItems) return { action: "decline" };
+            content[field.key] = picked;
+            continue;
+          }
+          if (field.type === "string") {
+            if (picked.length > 1) return { action: "decline" };
+            content[field.key] = picked[0]!;
+            continue;
+          }
+        } else {
+          if (!selText) {
+            if (field.required) return { action: "decline" };
+            continue;
+          }
+          if (field.type === "number" || field.type === "integer") {
+            const parsed = parseNumberElicitationAnswer(selText, field.type === "integer", field.minimum, field.maximum);
+            if (parsed === undefined) return { action: "decline" };
+            content[field.key] = parsed;
+            continue;
+          }
+          content[field.key] = selText;
+          continue;
+        }
+      }
+
+      const raw = readFallbackRaw(field.key, field.answerKey);
       const missing = raw === undefined || raw === null || (typeof raw === "string" && !raw.trim());
       if (missing) {
         if (field.required) return { action: "decline" };

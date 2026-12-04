@@ -364,6 +364,52 @@ function askFormPiSelections(questions: AskUserQuestionCardQuestion[], formValue
   });
 }
 
+/**
+ * Antigravity elicitation selections: preserves explicit empty skips (`{ options: [] }`)
+ * while resolving both modern index values (`"0"`, `"1"`) and legacy label values (`"Blue"`, `"Yes"`).
+ * Non-empty values that match neither an index nor a unique option label yield `null` so the
+ * adapter can parse them via its collision-safe `answers` compatibility path.
+ */
+function askFormAntigravitySelections(
+  questions: AskUserQuestionCardQuestion[],
+  formValue: Record<string, unknown>,
+): Array<{ question: string; options: number[]; text?: string } | null> {
+  return questions.map((question, index) => {
+    const selectedRaw = askFormSelectedValues(formValue[askFormFieldName(index)])
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const positions: number[] = [];
+    for (const value of selectedRaw) {
+      if (/^\d+$/.test(value)) {
+        const position = Number(value);
+        if (position >= 0 && position < question.options.length) {
+          positions.push(position);
+          continue;
+        }
+      }
+      const exactMatches = question.options
+        .map((option, optionIdx) => (option.label.trim() === value ? optionIdx : -1))
+        .filter((optionIdx) => optionIdx >= 0);
+      if (exactMatches.length === 1) {
+        positions.push(exactMatches[0]!);
+        continue;
+      }
+      const lower = value.toLowerCase();
+      const ciMatches = question.options
+        .map((option, optionIdx) => (option.label.trim().toLowerCase() === lower ? optionIdx : -1))
+        .filter((optionIdx) => optionIdx >= 0);
+      if (ciMatches.length === 1) {
+        positions.push(ciMatches[0]!);
+        continue;
+      }
+      return null;
+    }
+    const raw = formValue[askFormOtherFieldName(index)];
+    const text = !question.allowFreeText ? undefined : question.input && typeof raw === "string" ? raw : stringValue(raw);
+    return { question: question.question, options: [...new Set(positions)], ...(text !== undefined ? { text } : {}) };
+  });
+}
+
 function renderCoreAskUserQuestionCard(input: {
   requestId: string;
   toolInput: unknown;
@@ -407,9 +453,12 @@ function renderCoreAskUserQuestionCard(input: {
     const multiHint = question.multiSelect
       ? (limitHint ? hostT(locale, "（多选；{0}）", limitHint) : hostT(locale, "（多选）"))
       : "";
+    const sameHeader = question.header.trim() === question.question.trim();
     formElements.push({
       tag: "markdown",
-      content: `**${question.header}${multiHint}**\n${question.question}`,
+      content: sameHeader
+        ? `**${question.question}${multiHint}**`
+        : `**${question.header}${multiHint}**\n${question.question}`,
     });
     const lines = question.options
       .map((option, optionIndex) => {
@@ -675,7 +724,8 @@ function renderCoreAskUserQuestionFallbackText(
   const header = workerName?.trim() && !question.header.toLowerCase().includes(workerName.trim().toLowerCase())
     ? `@${workerName.trim()} · ${question.header}`
     : question.header;
-  return [`**${header}**`, question.question, options].filter(Boolean).join("\n");
+  const sameHeader = header.trim() === question.question.trim();
+  return [sameHeader ? `**${question.question}**` : `**${header}**`, sameHeader ? "" : question.question, options].filter(Boolean).join("\n");
 }
 
 function normalizeAskUserQuestions(toolInput: unknown): AskUserQuestionCardQuestion[] {
@@ -1758,7 +1808,11 @@ export async function handleCoreCardAction(input: {
         ...root,
         questions: Array.isArray(root.questions) ? root.questions : questions,
         answers,
-        ...(pending.approvalEngine === "pi" || pending.approvalEngine === "omp" ? { selections: askFormPiSelections(questions, formValue) } : {}),
+        ...(pending.approvalEngine === "pi" || pending.approvalEngine === "omp"
+          ? { selections: askFormPiSelections(questions, formValue) }
+          : pending.approvalEngine === "antigravity"
+            ? { selections: askFormAntigravitySelections(questions, formValue) }
+            : {}),
       },
       ...(onAnswerProgress ? { onAnswerProgress } : {}),
     };
