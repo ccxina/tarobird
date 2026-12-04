@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseClaudeModels, parseCodexModels, resetModelDiscoveryCacheForTest } from "../src/runtime/cli-model-discovery.js";
-import { modelCatalog } from "../src/runtime/model-catalog.js";
+import { fallbackModelCatalog, modelCatalog, readModelCatalogAnswer } from "../src/runtime/model-catalog.js";
+
+const extendedCodexModels = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"] as const;
 
 describe("installed CLI model discovery", () => {
   let root: string;
@@ -33,20 +35,39 @@ describe("installed CLI model discovery", () => {
   });
 
   it("adds Codex models the CLI gained, offering only efforts TaroBird will run", async () => {
-    const choices = await modelCatalog("codex", env({ CODEX_EXECUTABLE: path.resolve("tests/fixtures/codex-models.mjs") }));
-    const fixed = (await builtIn("codex")).map(choice => choice.id).filter(id => id && !["gpt-6.1-sol", "gpt-6-luna"].includes(id));
-    expect(choices.map(choice => choice.id)).toEqual(["", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna", ...fixed]);
-    expect(choices.find(choice => choice.id === "gpt-6.2-sol")).toEqual({ id: "gpt-6.2-sol", label: "GPT-6.2-Sol", efforts: ["", "low", "medium", "high", "xhigh"] });
+    const { choices, answered } = await readModelCatalogAnswer("codex", env({ CODEX_EXECUTABLE: path.resolve("tests/fixtures/codex-models.mjs") }));
+    const discovered = ["", "gpt-6.1-sol", ...extendedCodexModels, "gpt-6-luna", "gpt-6.2-fixture-sol"];
+    const fixed = (await builtIn("codex")).map(choice => choice.id).filter(id => !discovered.includes(id));
+    expect(answered).toBe(true);
+    expect(choices.map(choice => choice.id)).toEqual([...discovered, ...fixed]);
+    expect(choices.find(choice => choice.id === "gpt-6.2-sol")?.label).toBe("GPT-6.2-Sol");
     expect(choices.find(choice => choice.id === "gpt-6.1-sol")?.efforts).toEqual([...all, "ultra"]);
     expect(choices.find(choice => choice.id === "gpt-6-luna")?.efforts).toEqual(all);
+    expect(choices.find(choice => choice.id === "gpt-6.2-fixture-sol")?.efforts).toEqual(["", "low", "medium", "high", "xhigh"]);
     expect(choices.some(choice => choice.id === "gpt-internal")).toBe(false);
     expect(JSON.parse(await readFile(path.join(root, "args.json"), "utf8"))).toEqual(["app-server"]);
+    for (const model of extendedCodexModels) {
+      expect.soft(choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra"]);
+    }
   });
 
   it("keeps the built-in list when the CLI is missing or discovery is off", async () => {
     expect(await modelCatalog("claude", env({ CLAUDE_EXECUTABLE: path.join(root, "missing-claude") }))).toEqual(await builtIn("claude"));
     expect(await modelCatalog("codex", { ...env({ CODEX_EXECUTABLE: path.resolve("tests/fixtures/codex-models.mjs") }), TAROBOT_MODEL_DISCOVERY: "0" })).toEqual(await builtIn("codex"));
     await expect(readFile(path.join(root, "args.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("includes the verified Codex efforts in the unavailable and disabled discovery fallbacks", async () => {
+    const fallback = fallbackModelCatalog("codex");
+    expect(await readModelCatalogAnswer("codex", env({ CODEX_EXECUTABLE: path.join(root, "missing-codex") }))).toEqual(fallback);
+    expect(await readModelCatalogAnswer("codex", env({ TAROBOT_MODEL_DISCOVERY: "0" }))).toEqual(fallback);
+    expect(fallback.answered).toBe(false);
+    expect(fallback.choices[0]).toEqual({ id: "", efforts: ["", "low", "medium", "high", "xhigh"] });
+    expect(fallback.choices.find(choice => choice.id === "gpt-6-luna")?.efforts).toEqual(all);
+    expect(fallback.choices.some(choice => choice.id === "gpt-6.2-fixture-sol")).toBe(false);
+    for (const model of extendedCodexModels) {
+      expect.soft(fallback.choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra"]);
+    }
   });
 
   it("ignores malformed rows", () => {

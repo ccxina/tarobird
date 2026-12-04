@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetModelDiscoveryCacheForTest } from "../src/runtime/cli-model-discovery.js";
 import { modelSettings } from "../src/runtime/model-settings.js";
 import { effortSettings } from "../src/runtime/effort-settings.js";
+import { loadInstanceConfig } from "../src/state/instance-config.js";
 
 describe("discovered model settings", () => {
   let root: string;
@@ -67,5 +68,33 @@ describe("discovered model settings", () => {
     expect(await effortSettings(dir, engine, 0, { revision: effort.settings.revision, effort: invalid })).toEqual({ ok: false, error: "effort_incompatible" });
     const accepted = allowed.at(-1)!;
     expect(await effortSettings(dir, engine, 0, { revision: effort.settings.revision, effort: accepted })).toMatchObject({ ok: true, settings: { effort: accepted, choices: allowed } });
+  });
+
+  it.each(["1", "0"] as const)("persists only supported Codex efforts with discovery set to %s", async discovery => {
+    vi.stubEnv("TAROBOT_MODEL_DISCOVERY", discovery);
+    vi.stubEnv("CODEX_EXECUTABLE", path.resolve("tests/fixtures/codex-models.mjs"));
+    const model = "gpt-6.2-sol";
+    const dir = await state("bot", { engine: "codex", codexServiceTier: "fast" });
+    const file = path.join(dir, "config.json");
+    const initial = await modelSettings(dir, "codex", 0);
+    if (!initial.ok) throw new Error(initial.error);
+    const updated = await modelSettings(dir, "codex", 0, { revision: initial.settings.revision, model, effort: "max" });
+    expect(updated).toMatchObject({ ok: true, settings: { model, effort: "max" } });
+    if (!updated.ok) throw new Error(updated.error);
+    const effort = await effortSettings(dir, "codex", 0, { revision: updated.settings.revision, effort: "ultra" });
+    expect(effort).toMatchObject({ ok: true, settings: { model, effort: "ultra" } });
+    if (!effort.ok) throw new Error(effort.error);
+    expect(await loadInstanceConfig(dir)).toMatchObject({ model, effort: "ultra", codexServiceTier: "fast" });
+    const saved = await readFile(file, "utf8");
+    for (const unsupported of ["gpt-6-luna", "gpt-6.2-fixture-sol", ""]) {
+      expect(await modelSettings(dir, "codex", 0, { revision: effort.settings.revision, model: unsupported, effort: "ultra" })).toEqual({ ok: false, error: "model_effort_incompatible" });
+    }
+    expect(await readFile(file, "utf8")).toBe(saved);
+    const luna = await modelSettings(dir, "codex", 0, { revision: effort.settings.revision, model: "gpt-6-luna", effort: "max" });
+    if (!luna.ok) throw new Error(luna.error);
+    expect(await effortSettings(dir, "codex", 0, { revision: luna.settings.revision, effort: "ultra" })).toEqual({ ok: false, error: "effort_incompatible" });
+    expect(await loadInstanceConfig(dir)).toMatchObject({ model: "gpt-6-luna", effort: "max", codexServiceTier: "fast" });
+    expect(await effortSettings(dir, "codex", 0, { revision: luna.settings.revision, effort: "" })).toMatchObject({ ok: true, settings: { effort: "" } });
+    expect(JSON.parse(await readFile(file, "utf8"))).not.toHaveProperty("effort");
   });
 });

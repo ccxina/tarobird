@@ -124,18 +124,18 @@ test("existing Bot model saves across phone and desktop without messages or sess
     expect(await hub.store.db.get("SELECT COUNT(*) AS count FROM messages")).toEqual({ count: 0 });
     expect(engineCalls).toBe(0); expect(errors).toEqual([]);
 
-    // The new Sol preset persists its exact ID and extended effort across reopening.
+    // The new Astra preset persists its exact ID and extended effort across reopening.
     await phone!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
-    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.1-sol");
+    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.2-astra");
     await phone!.getByLabel("模型思考强度", { exact: true }).selectOption("ultra");
     await phone!.getByRole("button", { name: "保存到此 Bot", exact: true }).click();
-    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.1-sol");
+    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.2-astra");
     await phone!.getByRole("button", { name: "关闭模型设置", exact: true }).click();
     await phone!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
-    await expect(phone!.getByLabel("选择模型", { exact: true })).toHaveValue("gpt-6.1-sol");
+    await expect(phone!.getByLabel("选择模型", { exact: true })).toHaveValue("gpt-6.2-astra");
     await expect(phone!.getByLabel("模型思考强度", { exact: true })).toHaveValue("ultra");
-    await phone!.screenshot({ path: info.outputPath("codex61-model-phone.png"), animations: "disabled" });
-    expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toMatchObject({ ...config, model: "gpt-6.1-sol", effort: "ultra" });
+    await phone!.screenshot({ path: info.outputPath("codex62-astra-settings-phone.png"), animations: "disabled" });
+    expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toMatchObject({ ...config, model: "gpt-6.2-astra", effort: "ultra" });
     expect(await readFile(path.join(stateDir, "session.json"), "utf8")).toBe("preserved-session");
     expect(engineCalls).toBe(0);
     await phone!.getByRole("button", { name: "关闭模型设置", exact: true }).click();

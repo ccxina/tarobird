@@ -126,7 +126,7 @@ for (const { engine, mobile } of [{ engine: "codex", mobile: false }, { engine: 
   test(`create a named ${engine} Bot using TaroCub model and effort choices, then enter its first session (${mobile ? "mobile" : "desktop"})`, async ({ page }, info) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "new-bot-ui-"));
     const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve(process.env.TAROBOT_E2E_CLIENT_DIR ?? "dist"), managedBots: { entrypoint: path.resolve("../tests/fixtures/managed-bot-worker.mjs"), env: { ...process.env, CODEX_EXECUTABLE: process.execPath, CLAUDE_EXECUTABLE: process.execPath, ANTIGRAVITY_EXECUTABLE: path.resolve("../tests/fixtures/agy-models.mjs") } } });
-    const selectedModel = engine === "claude" ? "claude-opus-5-5[1m]" : engine === "antigravity" ? "gemini-4-argon-high" : "gpt-6.1-sol";
+    const selectedModel = engine === "claude" ? "claude-opus-5-5[1m]" : engine === "antigravity" ? "gemini-4-argon-high" : "gpt-6.2-sol";
     const selectedEffort = engine === "claude" ? "xhigh" : engine === "antigravity" ? "high" : "ultra";
     try {
       if (mobile) await page.setViewportSize({ width: 390, height: 844 });
@@ -154,7 +154,7 @@ for (const { engine, mobile } of [{ engine: "codex", mobile: false }, { engine: 
         await expect(page.getByLabel("推理强度（effort）").locator("option")).toHaveText(["low", "medium", "high"]);
       } else {
         await expect(page.getByLabel("模型", { exact: true })).toHaveValue("gpt-6-astra");
-        for (const model of ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
+        for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
           await page.getByLabel("模型", { exact: true }).selectOption(model);
           const options = page.getByLabel("推理强度（effort）").locator("option");
           expect(await options.evaluateAll(nodes => nodes.map(node => (node as HTMLOptionElement).value))).toEqual(["", "low", "medium", "high", "xhigh", "max", ...(model === "gpt-6-luna" ? [] : ["ultra"])]);

@@ -76,7 +76,8 @@ describe("shared engine command rules", () => {
     await withCommandInstance({ engine: "codex" }, async (send) => {
       expect((await send("/model")).join("\n")).toBe([
         "Current model: default", "Choose a model with /model <name>:",
-        "/model gpt-6-astra", "/model gpt-6.1-sol", "/model gpt-6-sol", "/model gpt-6-luna",
+        "/model gpt-6-astra", "/model gpt-6.2-sol", "/model gpt-6.2-astra", "/model gpt-6.1-terra",
+        "/model gpt-6.1-sol", "/model gpt-6-sol", "/model gpt-6-luna",
         "/model gpt-5.6-sol", "/model gpt-5.6-terra", "/model gpt-5.6-luna", "/model gpt-5.5", "/model off",
         "Astra/Sol/Terra support max and ultra; Luna supports max but not ultra.",
       ].join("\n"));
@@ -86,6 +87,20 @@ describe("shared engine command rules", () => {
     await withCommandInstance({ engine: "codex", model: "gpt-6.1-sol", effort: "ultra" }, async (send, stateDir) => {
       expect((await send("/model gpt-6-luna")).join("\n")).toContain("ultra");
       expect(await readConfig(stateDir)).toMatchObject({ model: "gpt-6.1-sol", effort: "ultra" });
+    });
+  });
+
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"])("sets max and ultra for %s through slash commands", async model => {
+    await withCommandInstance({ engine: "codex", codexServiceTier: "fast" }, async (send, stateDir) => {
+      await send(`/model ${model}`);
+      await send("/effort max");
+      expect.soft(await readConfig(stateDir)).toMatchObject({ model, effort: "max", codexServiceTier: "fast" });
+      await send("/effort ultra");
+      const saved = await readConfig(stateDir);
+      expect(saved).toMatchObject({ model, effort: "ultra", codexServiceTier: "fast" });
+      await send("/model gpt-6-luna");
+      await send("/model gpt-6.2-fixture-sol");
+      expect(await readConfig(stateDir)).toEqual(saved);
     });
   });
 
