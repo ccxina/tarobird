@@ -9,7 +9,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { ProcessAntigravityAdapter } from "../src/codex/antigravity-adapter.js";
-import { EngineIncompleteResponseError } from "../src/codex/adapter.js";
+import { EngineIncompleteResponseError, failedTurnUsage } from "../src/codex/adapter.js";
 import { classifyFailure, getBusErrorSemantics } from "../src/runtime/error-classification.js";
 import * as processTree from "../src/codex/process-tree.js";
 import { APP_USER_STOP_REASON, APP_STOP_PROCESS_GRACE_MS } from "../src/runtime/turn-cancellation.js";
@@ -18,6 +18,29 @@ import { removeTempRoot } from "./helpers/temp-files.js";
 const CONVERSATION_ID = "11111111-2222-4333-8444-555555555555";
 
 describe("ProcessAntigravityAdapter", () => {
+  it.each([false, true])("retains confirmed per-step usage on print failure (one-shot goal=%s)", async goal => {
+    const { spawnAntigravity, child, calls } = createSpawnHarness();
+    const adapter = new ProcessAntigravityAdapter("agy", { HOME: "/tmp/home" }, spawnAntigravity);
+    try {
+      const turn = adapter.sendUserMessage("tarobot-print-usage", { text: goal ? "/goal inspect" : "inspect", files: [] });
+      const failure = turn.catch(error => error);
+      await vi.waitFor(() => expect(calls).toHaveLength(1));
+      child.stdout.emitData(jsonLine({ event: "init", conversation_id: CONVERSATION_ID, init: {} }));
+      const step = (index: number, tokens: number) => child.stdout.emitData(jsonLine({
+        event: "step_update", step_update: { conversation_id: CONVERSATION_ID, step_index: index, step_type: "agent_response",
+          state: "DONE", usage: { input_tokens: tokens, output_tokens: 2, cache_read_tokens: 3 } },
+      }));
+      step(1, 20); step(1, 30); step(2, 10);
+      child.stdout.emitData(jsonLine({ event: "result", result: { conversation_id: CONVERSATION_ID, status: "ERROR",
+        response: "", error: "synthetic failure", usage: { input_tokens: 999, output_tokens: 999 } } }));
+      child.close(1);
+      const error = await failure;
+      expect(error).toBeInstanceOf(Error);
+      expect(failedTurnUsage(error)).toEqual({ inputTokens: 40, outputTokens: 4, cachedTokens: 6 });
+      expect(calls).toHaveLength(1);
+    } finally { await adapter.destroy(); }
+  });
+
   it.each([false, true].flatMap(goal => [false, true].flatMap(tools => ["text", "nested"].map(shape => ({ goal, tools, shape })))))("keeps native invalid-argument provenance without replay ($goal/$tools/$shape)", async ({ goal, tools, shape }) => {
     const { spawnAntigravity, child, calls } = createSpawnHarness();
     const adapter = new ProcessAntigravityAdapter("agy", { HOME: "/tmp/home" }, spawnAntigravity);
