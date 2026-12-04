@@ -86,6 +86,7 @@ test('pinned folders sync desktop and phone, survive reload and stay above ordin
   try {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
     const chat = await hub.store.createConversation('owner', ['bot'], '项目设计', 'chat');
+    await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chat.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: 1 });
     await folders.change('owner', { type: 'create', id: 'learn', name: '学习', revision: 2 });
@@ -160,6 +161,7 @@ for (const width of [390, 1360]) test(`unpin restores the ordinary position and 
   try {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
     const chat = await hub.store.createConversation('owner', ['bot'], '项目设计', 'chat');
+    await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chat.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: 1 });
     await folders.change('owner', { type: 'create', id: 'learn', name: '学习', revision: 2 });
@@ -250,6 +252,7 @@ for (const width of [320, 390, 1360]) test(`one folder manager combines creation
   try {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
     const chat = await hub.store.createConversation('owner', ['bot'], '项目设计', 'chat');
+    await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chat.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: 1 });
     await pair(page, hub);
@@ -278,7 +281,8 @@ for (const width of [320, 390, 1360]) test(`one folder manager combines creation
     await expect(manager.locator('.folder-order-name')).toHaveText(['生活', '项目', '未分组']);
     await expect(manager.getByRole('button', { name: '保存', exact: true })).toBeEnabled();
     await folderOptions(page, '未分组');
-    await expect(manager.getByRole('button', { name: /(?:重命名|删除)分组「未分组」/ })).toHaveCount(0);
+    await expect(manager.getByRole('button', { name: '重命名分组「未分组」', exact: true })).toBeVisible();
+    await expect(manager.getByRole('button', { name: '删除分组「未分组」', exact: true })).toHaveCount(0);
     await manager.getByRole('button', { name: '分组操作：未分组', exact: true }).click();
     await page.evaluate(async () => { await document.fonts.load('12px "Sarasa Term SC"'); await document.fonts.load('600 12px "Sarasa Term SC"'); });
     await page.mouse.move(2, 2);
@@ -361,6 +365,7 @@ test('folder order supports phone touch, desktop mouse and keyboard, Unfiled, sy
   try {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
     const chat = await hub.store.createConversation('owner', ['bot'], '项目设计', 'chat');
+    await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chat.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: 1 });
     await pair(page, hub); await pair(phone, hub);
@@ -425,6 +430,7 @@ test('move the whole 禅修 folder above 项目 from its phone and desktop headi
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
     const project = await hub.store.createConversation('owner', ['bot'], '项目内容', 'project');
     const zen = await hub.store.createConversation('owner', ['bot'], '禅修内容', 'zen');
+    await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     await folders.change('owner', { type: 'create', id: 'project', name: '项目', conversationId: project.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'zen', name: '禅修', conversationId: zen.id, revision: 1 });
     const assignments = (await folders.read('owner')).assignments;
@@ -689,7 +695,7 @@ test('phone folder actions rename, synchronizes and preserves tap and scroll beh
     const unfiled = mobileHome(phone).locator('.folder-heading').filter({ hasText: '未分组' });
     await unfiled.scrollIntoViewIfNeeded(); await down(unfiled);
     await expect(actions).toBeVisible(); await up(unfiled);
-    await expect(actions.getByRole('button', { name: '重命名分组', exact: true })).toHaveCount(0);
+    await expect(actions.getByRole('button', { name: '重命名分组', exact: true })).toBeVisible();
     await actions.getByRole('button', { name: '关闭分组', exact: true }).tap();
     await renamed.scrollIntoViewIfNeeded(); await down(renamed); await expect(actions).toBeVisible(); await up(renamed);
     await actions.getByRole('button', { name: '重命名分组', exact: true }).tap();

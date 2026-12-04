@@ -2412,7 +2412,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     }
     actions.setPreferences({ ...actions.preferences, showDisconnectedBots });
   }, []);
-  const standaloneSidebarHosts = useMemo(() => [{ id: "local", name: hostName ?? "", connection }], [hostName, connection]);
+  const standaloneSidebarHosts = useMemo(() => [{ id: "local", name: hostName ?? "", connection, conversations }], [hostName, connection, conversations]);
   const standaloneSidebarOptions = useMemo(() => <DisconnectedBotsSwitch menu checked={preferences.showDisconnectedBots} change={setStandaloneDisconnectedBots}/>, [preferences.showDisconnectedBots, locale, setStandaloneDisconnectedBots]);
   const phoneTurnActions = chatActions && (
     <div className="mobile-chat-action-list">

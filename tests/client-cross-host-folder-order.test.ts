@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationFoldersState } from '../src/client-protocol/conversation-folders.js';
 import type { HubConnection } from '../client/src/connection.js';
+import { archivedOnlyFolderIds, showsFolderSection } from '../client/src/conversation-folder-visibility.js';
 import {
   CROSS_HOST_FOLDER_ORDER_KEY,
   applyCrossHostFolderMove,
@@ -368,6 +369,38 @@ describe('cross-host folder order resolution and merging', () => {
     ]);
   });
 
+  it('hides only folders with confirmed archives and scopes the projection to the owning Host', () => {
+    const folders = [{ id: 'project', name: 'Project' }, { id: 'new', name: 'New folder' }];
+    const source = makeSource('a', 'keyA', 'Host Alpha', folders);
+    const peer = makeSource('b', 'keyB', 'Host Beta', [folders[0]!]);
+    const assignments = [
+      { folderId: 'project', conversationId: 'a' },
+      { folderId: 'project', conversationId: 'b' },
+    ];
+    source.folders.assignments = assignments;
+    const items = resolveCrossHostFolderOrder([source, peer], emptyCrossHostFolderOrder());
+    const archivedA = { id: 'a', archived: true };
+    const archivedB = { id: 'b', archived: true };
+    const activeB = { id: 'b', archived: false };
+
+    for (const conversations of [[archivedA], [archivedA, activeB]]) {
+      const archivedOnly = archivedOnlyFolderIds(assignments, conversations);
+      expect(showsFolderSection('project', 0, false, archivedOnly)).toBe(true);
+      expect(showsFolderSection('project', 0, true, archivedOnly)).toBe(false);
+    }
+    const archivedOnly = archivedOnlyFolderIds(assignments, [archivedA, archivedB]);
+    expect(showsFolderSection('project', 0, false, archivedOnly)).toBe(false);
+    expect(showsFolderSection('new', 0, false, archivedOnly)).toBe(true);
+    expect(visibleCrossHostFolders(items, () => 0, false, new Map([['a', archivedOnly]])).map(item => item.key))
+      .toEqual([k('keyA', 'new'), k('keyB', 'project')]);
+    expect(resolveCrossHostFolderOrder([source, peer], emptyCrossHostFolderOrder()).map(item => item.key))
+      .toContain(k('keyA', 'project'));
+    expect(source.folders.assignments).toEqual([
+      { folderId: 'project', conversationId: 'a' },
+      { folderId: 'project', conversationId: 'b' },
+    ]);
+  });
+
   it('filters visible folders consistently for foldered and folder-free hosts', () => {
     const hostA = makeSource('a', 'keyA', 'Host Alpha', [{ id: 'a1', name: 'A1' }]);
     const hostB = makeSource('b', 'keyB', 'Host Beta', []); // folder-free
@@ -382,12 +415,11 @@ describe('cross-host folder order resolution and merging', () => {
     expect(visibleCrossHostFolders(items, counts, true).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
       .toEqual(['a/unfiled']);
 
-    // When all Unfiled conversations on a foldered host move into a custom folder (count=0 for Unfiled),
-    // Unfiled stays visible in unfiltered lists and hides only while filtered (#332).
+    // Moving the last conversation hides its Unfiled section even with no filter (#332).
     const emptyUnfiledCounts = (hostId: string, folderId: string | null) =>
       hostId === 'a' && folderId === 'a1' ? 2 : hostId === 'a' && folderId === null ? 0 : 1;
     expect(visibleCrossHostFolders(items, emptyUnfiledCounts, false).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
-      .toEqual(['a/a1', 'a/unfiled', 'b/unfiled']);
+      .toEqual(['a/a1', 'b/unfiled']);
     expect(visibleCrossHostFolders(items, emptyUnfiledCounts, true).map(i => `${i.hostId}/${i.folderId ?? 'unfiled'}`))
       .toEqual(['a/a1', 'b/unfiled']);
   });

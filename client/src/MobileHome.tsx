@@ -7,9 +7,9 @@ import { GlobalPinSection } from "./GlobalPinSection.js";
 import { ConversationBulkProvider, ConversationBulkToolbar, ConversationBulkActions, ConversationBulkCheck, useConversationBulk } from './ConversationBulkSelection.js';
 import { useSceneMotion } from "./use-scene-motion.js";
 import { DraftPreviewText, useDraftPreviewText } from "./DraftPreview.js";
-import { FolderSections } from "./ConversationFolders.js";
+import { FolderSections, UnfiledRenameProvider } from "./ConversationFolders.js";
 import { resolveCrossHostFolderOrder, visibleCrossHostFolders } from "./cross-host-folder-order.js";
-import { buildCrossHostFolderSources, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
+import { buildCrossHostFolderSources, buildHostArchivedOnlyFolders, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
 import { DisconnectedBotsSwitch, emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { isWorkingConversation } from './conversation-unread.js';
 import { botAgentSignal, buildConversationRows as buildMobileRows, folderSectionHosts, navigationItems, retainsOfflineNavigation, unreadFor, formatRowTime, type InboxHost as MobileHost, type InboxRow as MobileConversationRow } from './conversation-inbox.js';
@@ -334,7 +334,9 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
             bodyRef={body}
             onSelectFilter={setFilter}
             renderPane={(paneFilter, active) => (
-              <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+              <UnfiledRenameProvider hosts={hosts} visible={visible && active} scope={`${paneFilter}:${scrollKey}:${props.groupByHost}`}>
+                <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+              </UnfiledRenameProvider>
             )}
           />
         )}
@@ -435,6 +437,7 @@ function MessagesPane({
   const folderHostIds = new Set(folderHosts.map(host => host.id));
   const sectionHosts = grouped ? scopedHosts : folderHosts;
   const filtered = !!needle || filter !== 'all' || !!botScope;
+  const archivedOnlyByHost = buildHostArchivedOnlyFolders(sectionHosts);
   const combinedMultiHostFolders = multiHost && !grouped && !botScope && folderHosts.length > 0;
   const allFolderSources = combinedMultiHostFolders ? buildCrossHostFolderSources(scopedHosts) : [];
   const crossHostFolders = combinedMultiHostFolders
@@ -442,17 +445,19 @@ function MessagesPane({
       resolveCrossHostFolderOrder(buildCrossHostFolderSources(folderHosts), crossHostOrder),
       buildHostFolderRowCounts(folderHosts, ordinary),
       filtered,
+      archivedOnlyByHost,
     )
     : [];
   const crossHostVisibleKeys = crossHostFolders.map(item => item.key);
   const crossHostHasPinned = crossHostFolders.some(item => item.pinned);
-  const hasVisibleRows = (host: MobileHost) => ordinary.some(row => row.hostId === host.id) || !filtered && !!host.connection.state.conversationFolders?.folders.length;
+  const hasVisibleRows = (host: MobileHost) => ordinary.some(row => row.hostId === host.id)
+    || !filtered && host.connection.state.conversationFolders?.folders.some(folder => !archivedOnlyByHost.get(host.id)?.has(folder.id));
   const renderRow = (row: MobileConversationRow, showHost: boolean) => {
     const host = hostById.get(row.hostId); if (!host) return null;
     const dispatcherBotIds = row.conversation.botIds.filter(id => isDispatcher(host.bots.find(bot => bot.id === id)));
     return <AvatarProvider connection={host.connection} conversations={host.conversations} directory={host.bots}><BotReferences bots={host.bots}><ConversationRow row={row} connection={host.connection} conversations={host.conversations} dispatcher={row.conversation.type === 'direct' && !row.conversation.parentId && dispatcherBotIds.length > 0} dispatcherBotIds={dispatcherBotIds} multiHost={showHost} locale={locale} attentionOnly={filter === 'attention'} preview={preview} onSelect={select} onActions={openActions}/></BotReferences></AvatarProvider>;
   };
-  const renderFolders = (host: MobileHost, showHostBadge: boolean) => <FolderSections connection={host.connection} hostId={host.id} hostName={host.name} showHostBadge={showHostBadge} visible={paneVisible} holdActions={!preview} rows={ordinary.filter(row => row.hostId === host.id)} filtered={!!needle || filter !== 'all' || !!botScope} renderRow={row => renderRow(row, false)}/>;
+  const renderFolders = (host: MobileHost, showHostBadge: boolean) => <FolderSections connection={host.connection} hostId={host.id} conversations={host.conversations} hostName={host.name} showHostBadge={showHostBadge} visible={paneVisible} holdActions={!preview} rows={ordinary.filter(row => row.hostId === host.id)} filtered={!!needle || filter !== 'all' || !!botScope} renderRow={row => renderRow(row, false)}/>;
   const renderList = (items: MobileConversationRow[], showHost: boolean) => <ul className="mh-list">{items.map(row => <li key={row.key}>{renderRow(row, showHost)}</li>)}</ul>;
   const emptyText = rows.length === 0
     ? hiddenConversations ? t('未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。') : !scopeAvailable ? t('此 Bot 已不可用，请选择其他 Bot') : botScope ? t('还没有与此 Bot 的会话') : t('还没有会话')

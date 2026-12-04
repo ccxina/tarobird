@@ -103,6 +103,7 @@ test('combined sidebar and manager share local order when only one registered ho
   try {
     await a.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bot','助手','fixture',1)");
     const chat = await a.store.createConversation('owner', ['bot'], '分组对话', 'chat');
+    await a.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
     const folders = new ConversationFolders(a.store.db);
     await folders.change('owner', { type: 'create', id: 'f1', name: '分组 1', conversationId: chat.id, revision: 0 });
     await folders.change('owner', { type: 'create', id: 'f2', name: '分组 2', revision: 1 });
@@ -562,6 +563,7 @@ test('offline/reconnect, folder creation/deletion, and host removal merge stably
     for (const [hub, id, fname] of [[a, 'fa', '甲分组'], [b, 'fb', '乙分组'], [c, 'fc', '丙分组']] as const) {
       await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bot','助手','fixture',1)");
       const chat = await hub.store.createConversation('owner', ['bot'], `${fname}对话`, 'chat');
+      await hub.store.createConversation('owner', ['bot'], '待整理对话', 'unfiled');
       await new ConversationFolders(hub.store.db).change('owner', { type: 'create', id, name: fname, conversationId: chat.id, revision: 0 });
     }
     await pair(page, a, '主机 A');
@@ -680,6 +682,8 @@ for (const locale of ['zh', 'en'] as const) test(`narrow desktop and mobile layo
     await b.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bot','Assistant','fixture',1)");
     const ca = await a.store.createConversation('owner', ['bot'], 'Chat A', 'ca');
     const cb = await b.store.createConversation('owner', ['bot'], 'Chat B', 'cb');
+    await a.store.createConversation('owner', ['bot'], 'Unfiled A', 'unfiled');
+    await b.store.createConversation('owner', ['bot'], 'Unfiled B', 'unfiled');
     await new ConversationFolders(a.store.db).change('owner', { type: 'create', id: 'fa', name: names.folderA, conversationId: ca.id, revision: 0 });
     await new ConversationFolders(b.store.db).change('owner', { type: 'create', id: 'fb', name: names.folderB, conversationId: cb.id, revision: 0 });
 

@@ -41,14 +41,13 @@ export function navigationItems(host: Pick<InboxHost, 'connection' | 'bots' | 'c
   };
 }
 
-/** Once custom folders are visible, every populated host uses folder headings
- * (including its implicit Unfiled section). Mixing headings with standalone
- * host-badged rows would put the same source information at two levels. */
+/** Give populated Hosts an Unfiled heading even before a custom folder is
+ * created. Older Hosts without folder support can still show standalone rows. */
 export function folderSectionHosts(hosts: InboxHost[], rows: InboxRow[]): InboxHost[] {
   const hasFolders = (host: InboxHost) => !!host.connection.state.conversationFolders?.folders.length;
-  if (!hosts.some(hasFolders)) return [];
   const populated = new Set(rows.map(row => row.hostId));
-  return hosts.filter(host => hasFolders(host) || populated.has(host.id));
+  const organizeByFolder = hosts.some(hasFolders);
+  return hosts.filter(host => hasFolders(host) || populated.has(host.id) && (organizeByFolder || host.connection.state.foldersAvailable));
 }
 
 /** Message creation ranks rows. Stream progress still updates the activity shown on a row. */

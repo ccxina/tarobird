@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { conversationIdsSchema } from '../client-protocol/conversation-batch.js';
 import { conversationFolderOrder, conversationFoldersSchema, emptyConversationFolders, folderChangeSchema, folderCreateSchema, folderMoveSchema, type ConversationFoldersState } from '../client-protocol/conversation-folders.js';
 import type { HubDatabase } from './database.js';
-import { HubError } from './store.js';
+import { HubError, USER_CONVERSATION_ROWS } from './store.js';
 
 export const BOT_COMMS_SHARED_FOLDER_NAME = 'Bot 协作';
 export const botCommsSharedFolderKey = (userId: string) => `bot-comms-shared-folder:${userId}`;
@@ -42,7 +42,7 @@ export class ConversationFolders {
   /** Shared atomic primitive for individual edits and a receipted batch. */
   async changeInTransaction(userId: string, value: unknown): Promise<ConversationFoldersState> {
       const input = atomicFolderChangeSchema.parse(value);
-      const isCreate = input.type === 'create' || input.type === 'create-many';
+      const isCreate = input.type === 'create' || input.type === 'create-many' || input.type === 'rename-unfiled';
       const { state, unpinnedOrder: savedOrder } = await this.load(userId);
       if (input.revision !== state.revision) throw new HubError('folders_changed', 409);
       const beforeOrder = conversationFolderOrder(state), beforePins = new Set(state.pinnedFolderIds);
@@ -50,7 +50,7 @@ export class ConversationFolders {
       // folders in place and return those pins to the end of that section.
       let unpinnedOrder = savedOrder ?? [...beforeOrder.filter(id => !beforePins.has(id)), ...beforeOrder.filter(id => beforePins.has(id))];
       const pinChanged = input.type === 'pin' && (state.pinnedFolderIds?.includes(input.id) ?? false) !== input.pinned;
-      const conversationIds = 'conversationIds' in input ? input.conversationIds : 'conversationId' in input && input.conversationId ? [input.conversationId] : [];
+      let conversationIds = 'conversationIds' in input ? input.conversationIds : 'conversationId' in input && input.conversationId ? [input.conversationId] : [];
       for (const conversationId of conversationIds) {
         const chat = await this.db.get('SELECT c.id FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id WHERE c.id=? AND c.archived=0 AND c.parent_id IS NULL AND m.member_type=\'user\' AND m.member_id=?', [conversationId, userId]);
         if (!chat) throw new HubError('conversation_not_available', 404);
@@ -61,6 +61,17 @@ export class ConversationFolders {
       if (isCreate) {
         if (state.folders.some(f => f.id === input.id)) throw new HubError('folder_exists', 409);
         if (state.folders.length >= 64) throw new HubError('folder_limit', 409);
+        if (input.type === 'rename-unfiled') {
+          // Resolve the full membership on the owning Host in the same write
+          // transaction. Filters and cached pages are only presentation.
+          const known = new Set(state.folders.map(folder => folder.id));
+          const assigned = new Set(state.assignments.filter(item => known.has(item.folderId)).map(item => item.conversationId));
+          const chats = await this.db.all<{ id: string }>(
+            `SELECT c.id ${USER_CONVERSATION_ROWS} AND c.archived=0 AND c.parent_id IS NULL`, [userId],
+          );
+          conversationIds = chats.filter(chat => !assigned.has(chat.id)).map(chat => chat.id);
+          if (!conversationIds.length) throw new HubError('unfiled_empty', 409);
+        }
         state.folders.push({ id: input.id, name: input.name });
         // A pinned folder's hidden restoration slot must not move the visible
         // trailing Unfiled boundary that the editor uses for new folders.
@@ -108,7 +119,8 @@ export class ConversationFolders {
       if (input.type === 'move' || input.type === 'move-many' || isCreate && conversationIds.length) {
         const folderId = input.type === 'move' || input.type === 'move-many' ? input.folderId : input.id;
         if (folderId && !state.folders.some(f => f.id === folderId)) throw new HubError('folder_not_found', 404);
-        state.assignments = state.assignments.filter(a => !conversationIds.includes(a.conversationId));
+        const moving = new Set(conversationIds);
+        state.assignments = state.assignments.filter(a => !moving.has(a.conversationId));
         if (folderId) state.assignments.push(...conversationIds.map(conversationId => ({ conversationId, folderId })));
       }
       if (state.assignments.length > 2048) throw new HubError('folder_assignment_limit', 409);

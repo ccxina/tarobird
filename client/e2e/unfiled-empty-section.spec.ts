@@ -35,7 +35,7 @@ async function desktopMove(page: Page, id: string, folderName: string) {
   await expect(dialog(page, '移至分组')).toHaveCount(0);
 }
 
-test('single-host desktop keeps empty Unfiled visible across individual/bulk moves, collapse, filters and reload (#332)', async ({ page }) => {
+test('single-host desktop hides empty Unfiled after individual and bulk moves, including after reload (#332)', async ({ page }) => {
   await page.setViewportSize({ width: 1360, height: 900 });
   const root = await mkdtemp(path.join(os.tmpdir(), 'unfiled-single-'));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
@@ -54,31 +54,19 @@ test('single-host desktop keeps empty Unfiled visible across individual/bulk mov
     await expect(unfiledHeading.locator('.folder-name')).toHaveText('未分组');
     await expect(unfiledHeading.locator('.folder-count')).toHaveText('2');
 
-    // Move remaining conversations out individually until Unfiled is empty.
     await desktopMove(page, c1.id, '工作');
+    await expect(unfiledHeading.locator('.folder-count')).toHaveText('1');
     await desktopMove(page, c2.id, '工作');
     await expect(workSection.locator('.folder-count')).toHaveText('2');
-    await expect(unfiledSection).toBeVisible();
-    await expect(unfiledHeading.locator('.folder-count')).toHaveText('0');
-    await expect(unfiledSection.locator('.folder-empty')).toHaveText('暂无对话');
-
-    // Collapse empty Unfiled, reload, verify collapsed empty state persists, then expand.
-    await unfiledHeading.click();
-    await expect(unfiledHeading).toHaveAttribute('aria-expanded', 'false');
+    await expect(unfiledSection).toHaveCount(0);
     await page.reload();
     await waitForClientOnline(page);
-    await expect(unfiledSection).toBeVisible();
-    await expect(unfiledHeading).toHaveAttribute('aria-expanded', 'false');
-    await expect(unfiledHeading.locator('.folder-count')).toHaveText('0');
-    await unfiledHeading.click();
-    await expect(unfiledSection.locator('.folder-empty')).toHaveText('暂无对话');
+    await expect(unfiledSection).toHaveCount(0);
 
-    // Unread filter hides empty Unfiled while active; returning to All restores empty Unfiled.
     await sidebar(page).getByRole('button', { name: /未读/ }).click();
     await expect(unfiledSection).toHaveCount(0);
     await sidebar(page).getByRole('button', { name: '全部', exact: true }).click();
-    await expect(unfiledSection).toBeVisible();
-    await expect(unfiledSection.locator('.folder-empty')).toHaveText('暂无对话');
+    await expect(unfiledSection).toHaveCount(0);
 
     // Move one conversation back to Unfiled via menu.
     await desktopMove(page, c1.id, '未分组');
@@ -98,15 +86,10 @@ test('single-host desktop keeps empty Unfiled visible across individual/bulk mov
     await bulkDialog.getByRole('button', { name: '移动 2 个对话', exact: true }).click();
     await expect(bulkDialog).toHaveCount(0);
 
-    // After bulk-emptying Unfiled, it stays visible with 0 / 暂无对话 and survives reload.
-    await expect(unfiledSection).toBeVisible();
-    await expect(unfiledHeading.locator('.folder-count')).toHaveText('0');
-    await expect(unfiledSection.locator('.folder-empty')).toHaveText('暂无对话');
+    await expect(unfiledSection).toHaveCount(0);
     await page.reload();
     await waitForClientOnline(page);
-    await expect(unfiledSection).toBeVisible();
-    await expect(unfiledHeading.locator('.folder-count')).toHaveText('0');
-    await expect(unfiledSection.locator('.folder-empty')).toHaveText('暂无对话');
+    await expect(unfiledSection).toHaveCount(0);
 
     // Bulk-move back into Unfiled restores membership.
     await sidebar(page).locator(`[data-conversation-id="${c1.id}"]`).click({ button: 'right' });
@@ -123,7 +106,7 @@ test('single-host desktop keeps empty Unfiled visible across individual/bulk mov
   }
 });
 
-test('multi-host desktop and mobile portrait retain empty Unfiled after last item moves out (#332)', async ({ page, browser }) => {
+test('multi-host desktop and mobile portrait hide empty Unfiled after the last item moves out (#332)', async ({ page, browser }) => {
   await page.setViewportSize({ width: 1360, height: 900 });
   const rootA = await mkdtemp(path.join(os.tmpdir(), 'unfiled-host-a-'));
   const rootB = await mkdtemp(path.join(os.tmpdir(), 'unfiled-host-b-'));
@@ -146,20 +129,16 @@ test('multi-host desktop and mobile portrait retain empty Unfiled after last ite
     // Move Host A's only Unfiled conversation into its custom folder.
     await desktopMove(page, chatA.id, '项目');
     const hostAUnfiled = sidebar(page).locator('.conversation-folder[data-folder-id=""]').filter({ has: page.locator('.host-source-badge', { hasText: '示例主机甲' }) });
-    await expect(hostAUnfiled).toBeVisible();
-    await expect(hostAUnfiled.locator('.folder-count')).toHaveText('0');
-    await expect(hostAUnfiled.locator('.folder-empty')).toHaveText('暂无对话');
+    const hostBUnfiled = sidebar(page).locator('.conversation-folder[data-folder-id=""]').filter({ has: page.locator('.host-source-badge', { hasText: '示例主机乙' }) });
+    await expect(hostAUnfiled).toHaveCount(0);
+    await expect(hostBUnfiled.locator('.folder-count')).toHaveText('1');
     await page.reload();
     await waitForClientOnline(page);
-    await expect(hostAUnfiled).toBeVisible();
-    await expect(hostAUnfiled.locator('.folder-count')).toHaveText('0');
+    await expect(hostAUnfiled).toHaveCount(0);
 
-    // Mobile portrait paired with Host A also displays empty Unfiled and allows moving back via Hub.
     await pair(phone, hubA, '示例主机甲');
     const mobileUnfiled = mobileHome(phone).locator('.conversation-folder[data-folder-id=""]');
-    await expect(mobileUnfiled).toBeVisible();
-    await expect(mobileUnfiled.locator('.folder-count')).toHaveText('0');
-    await expect(mobileUnfiled.locator('.folder-empty')).toHaveText('暂无对话');
+    await expect(mobileUnfiled).toHaveCount(0);
 
     // Move back to Unfiled on desktop and confirm both desktop and phone reflect count 1.
     await desktopMove(page, chatA.id, '未分组');

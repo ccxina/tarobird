@@ -1235,8 +1235,15 @@ and the existing network/run/delete suites listed in that audit.
   Phone folder headings reuse `useConversationHold` for an action sheet with
   move-up/down, move-to-top and rename; desktop headings expose the same actions
   through right-click or Shift+F10. Ordinary taps still collapse/expand; system
-  “未分组” can move but cannot be renamed. The folder
-  browser journey covers release-click suppression, scroll/cancel, sync/reload
+  “未分组” appears in the conversation list only while it has rows. Renaming
+  a populated Unfiled section uses `conversation-folders.rename-unfiled.v1` to
+  create a normal folder and assign the owning Host's current unfiled
+  conversations in one revision-checked transaction. The Unfiled order/pin
+  slot remains available in the manager. A named folder whose assigned
+  conversations are all confirmed archived is hidden from the conversation
+  list after conversation removal or Bot deletion. Its assignments and
+  manager entry are retained, and newly created empty folders remain visible.
+  The folder browser journey covers release-click suppression, scroll/cancel, sync/reload
   and cleanup when navigating or changing layouts.
   Desktop folder/section context menus expose “管理分组”, including through
   an empty-directory context menu; phones retain their list-options entry. `FolderOrderEditor.tsx` / `folder-order-drag.ts` combine touch,
@@ -3259,8 +3266,8 @@ and the existing network/run/delete suites listed in that audit.
   `MobileHome.tsx` shares the optional `sidebarGroupByHost` preference (default
   false), retaining host-scoped custom folders and labeling each branch once.
   `conversation-inbox.ts:folderSectionHosts` keeps phone and desktop combined
-  lists consistent when only some hosts have folders: other populated hosts get
-  an implicit Unfiled heading rather than source labels on individual rows.
+  lists consistent: populated Hosts with folder support get an Unfiled heading
+  even before they have custom folders.
   Regressions: `sidebar-layout`, `mobile-im`, `conversation-folders`,
   `host-source-badges`. [Phone host grouping](client/mobile-host-grouping-2026-10-16.md).
   `cross-host-folder-order.ts` and `use-cross-host-folder-order.ts` keep the

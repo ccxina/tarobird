@@ -392,7 +392,7 @@ test('phone host grouping defaults off, labels each branch once and retains host
   } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('phone hosts without custom folders combine by recency and group without duplicate source labels', async ({ page }) => {
+test('phone Hosts without custom folders get host-scoped Unfiled headings without duplicate source labels', async ({ page }) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'phone-hosts-flat-'));
   const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
   const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
@@ -400,19 +400,17 @@ test('phone hosts without custom folders combine by recency and group without du
   try {
     for (const hub of [a, b]) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bot','助手','fixture',1)");
     const old = await a.store.createConversation('owner', ['bot'], '旧对话', 'old');
-    const newer = await b.store.createConversation('owner', ['bot'], '新对话', 'new');
-    // Independent Hosts can create both fixtures in the same millisecond. Give the recency assertion a real ordering.
-    await a.store.db.run('UPDATE conversations SET created_at=? WHERE id=?', [newer.createdAt - 60_000, old.id]);
+    await b.store.createConversation('owner', ['bot'], '新对话', 'new');
     await pair(page, a, 'example-mac'); await pair(page, b, '笔记本', true);
     await page.setViewportSize({ width: 390, height: 844 }); await openMobileHome(page);
-    await expect(home().locator('.mh-row-title')).toHaveText(['新对话', '旧对话']);
-    await expect(home().locator('.mh-row .host-source-badge')).toHaveCount(2);
+    const folder = (name: string) => home().locator('.conversation-folder[data-folder-id=""]').filter({ has: page.locator('.host-source-badge', { hasText: name }) });
+    await expect(folder('example-mac').locator('.mh-row-title')).toHaveText('旧对话');
+    await expect(folder('笔记本').locator('.mh-row-title')).toHaveText('新对话');
+    await expect(home().locator('.mh-row .host-source-badge')).toHaveCount(0);
     await a.store.publishBotMessage('bot', { conversationId: old.id, blocks: [{ type: 'text', text: '最新进展' }] });
-    await expect(home().locator('.mh-row-title')).toHaveText(['旧对话', '新对话']);
     await setListOption(page, '按主机分组', true);
     await expect(home().locator('.mh-folder-host-title')).toHaveText(['example-mac', '笔记本']);
     await expect(home().locator('.mh-row')).toHaveCount(2);
-    await expect(home().getByRole('listitem')).toHaveCount(2);
     await expect(home().locator('.host-source-badge')).toHaveCount(0);
     await home().getByRole('button', { name: '未读', exact: true }).click();
     await expect(home().locator('.mh-row')).toHaveCount(1);
@@ -423,7 +421,8 @@ test('phone hosts without custom folders combine by recency and group without du
     await expect(home().locator('.mh-folder-host-title')).toHaveCount(0);
     await expect(home().locator('.mh-row')).toHaveCount(1);
     await home().getByRole('button', { name: '全部', exact: true }).click();
-    await expect(home().locator('.mh-row-title')).toHaveText(['旧对话', '新对话']);
+    await expect(folder('example-mac').locator('.mh-row-title')).toHaveText('旧对话');
+    await expect(folder('笔记本').locator('.mh-row-title')).toHaveText('新对话');
   } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -751,9 +750,9 @@ test('host grouping defaults off, removes redundant badges and preserves same-ID
     await expect(hostA().locator('.host-source-badge')).toHaveCount(1);
     await expect(hostB().locator('.host-source-badge')).toHaveCount(1);
     await b.store.publishBotMessage('bot', { conversationId: 'same', blocks: [{ type: 'text', text: 'B 最新消息' }], status: 'complete' });
-    await expect(sidebar(page).locator('.conversation-row').first()).toContainText('B 最新消息');
+    await expect(hostB().locator('.conversation-row')).toContainText('B 最新消息');
     await a.store.publishBotMessage('bot', { conversationId: 'same', blocks: [{ type: 'text', text: 'A 最新消息' }], status: 'complete' });
-    await expect(sidebar(page).locator('.conversation-row').first()).toContainText('A 最新消息');
+    await expect(hostA().locator('.conversation-row')).toContainText('A 最新消息');
     await page.screenshot({ path: info.outputPath('combined-conversations.png') });
     await hostA().locator('[data-conversation-id="same"]').click({ button: 'right' });
     await page.getByRole('menu', { name: '对话操作', exact: true }).getByRole('menuitem', { name: '重命名', exact: false }).click();
@@ -863,7 +862,8 @@ test('inbox titles keep their width ahead of Bot names and host labels at every 
     await sidebar(page).locator(`[data-conversation-id="${short.id}"]`).click();
     await a.store.publishBotMessage('kimi', { conversationId: long.id, blocks: [{ type: 'text', text: '新的回复' }], status: 'complete' });
     await expect(sidebar(page).locator(`[data-conversation-id="${long.id}"] .unread-badge`)).toBeVisible();
-    await expect(sidebar(page).locator('.conversation-inbox .host-source-badge')).toHaveCount(6);
+    await expect(sidebar(page).locator('.folder-heading .host-source-badge')).toHaveCount(2);
+    await expect(sidebar(page).locator('.conversation-row .host-source-badge')).toHaveCount(0);
     const width = (value: number) => page.evaluate(value => document.documentElement.style.setProperty('--desktop-sidebar-width', `${value}px`), value);
     const titled = (rows: InboxGeometry[], title: string) => rows.find(row => row.title === title)!;
     for (const palette of ['default', 'cli', 'white-teal']) {
