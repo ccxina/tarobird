@@ -43,7 +43,7 @@
   .adhd-picker-row .adhd-picker-attention{width:6px;height:6px;font-size:0;border-radius:50%;background:currentColor}
   @media(forced-colors:active){.adhd-picker-row .adhd-picker-attention{background:CanvasText;forced-color-adjust:none}}
 }
-@media(max-width:760px){.sidebar-layout-switch,.sidebar-unread-filter{display:none}}
+@media(max-width:760px){.sidebar-layout-switch,.sidebar-unread-filter,.sidebar-filter-measure{display:none}}
 
 /* The filters sit in one track like the layout switch above, a size smaller (owner, 2026-12-04, option C).
    In very narrow or multi-host sidebars the chips still wrap onto a second line instead of overflowing. */
@@ -56,6 +56,14 @@
 .sidebar-filter-chip:focus-visible{outline:none}
 :root:not([data-focus-intent=pointer]) .sidebar-filter-chip:focus-visible{color:var(--text);text-decoration:underline;text-decoration-color:var(--focus);text-decoration-thickness:1px;text-underline-offset:4px}
 :root:not([data-focus-intent=pointer]) .sidebar-filter-chip[aria-pressed=false]:focus-visible{background:var(--canvas-hover)}
+/* 「···」 holds the filters that do not fit (owner, 2026-12-04, option 2); it shows the selected one's name when that one is folded. */
+.sidebar-filter-more{flex:0 0 auto}
+.sidebar-filter-more>svg{flex:none;opacity:.7}
+.sidebar-filter-measure{position:absolute;top:0;left:0;display:flex;flex-wrap:nowrap;gap:2px;width:max-content;height:0;overflow:hidden;visibility:hidden;pointer-events:none}
+.sidebar-filter-measure .sidebar-filter-chip{flex:none}
+.sidebar-filter-measure.has-host-scope .sidebar-filter-chip{padding-inline:4px}
+.sidebar-filter-menu{min-width:150px}
+.sidebar-filter-menu .sidebar-filter-menu-check{margin-left:auto;color:var(--accent)}
 .sidebar-unread-total,.sidebar-pending-total,.sidebar-working-total{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:#d13e42;color:#fff;font-size:10px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
 /* Same amber as the Workspace's 「等你确认」, so "waiting for you" reads alike everywhere. */
 .sidebar-pending-total{background:var(--orange);color:var(--bg)}
