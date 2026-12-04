@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyDesignFiles, decodeDesignFile, designTextFile, emptyDesign, validateDesignDocument } from '../src/workbench-design.js';
+import { applyDesignFiles, createDesignEditValidator, decodeDesignFile, designTextFile, emptyDesign, emptySlides, encodeDesignFile, validateDesignDocument } from '../src/workbench-design.js';
 import { DesignSession } from '../src/workbench-design-session.js';
 import { designPath, workbenchDesignError } from '../../src/client-protocol/workbench-design.js';
 const text = (file: {base64:string}) => new TextDecoder().decode(decodeDesignFile(file));
@@ -93,4 +93,29 @@ describe('Design bounded file/session contract',()=>{
     expect(await f.session.read({path:'project/note.txt',offset:4,limit:1})).toMatchObject({result:{content:'中',offset:5,nextOffset:null,eof:true}});
     expect(text(f.disk().files['project/note.txt'])).toBe('😀A😀中');
   });
+});
+
+it("reuses only byte-identical validated assets for slide edits after a reload", () => {
+  const document = emptySlides("validated-assets");
+  const asset = encodeDesignFile(new Uint8Array([11, 22, 33]));
+  const path = `project/assets/${asset.sha256.slice(0, 32)}`;
+  document.files[path] = asset;
+  const edit = createDesignEditValidator();
+  const decode = vi.spyOn(globalThis, "atob");
+  const pageEdit = (response: typeof document, value: string) => {
+    const page = "project/slides/cover.html";
+    const { base64, contentType } = designTextFile(value, "text/html");
+    return { [page]: { base64, contentType, ifMatch: response.files[page]!.sha256 } };
+  };
+  try {
+    const first = edit(document, pageEdit(document, "First"));
+    expect(decode.mock.calls.filter(([text]) => text === asset.base64)).toHaveLength(1);
+    const reloaded = JSON.parse(JSON.stringify(first)) as typeof document;
+    const second = edit(reloaded, pageEdit(reloaded, "Second"));
+    expect(second.revision).toBe(2);
+    expect(decode.mock.calls.filter(([text]) => text === asset.base64)).toHaveLength(1);
+    const changed = { ...second, files: { ...second.files, [path]: { ...asset, base64: btoa("xyz") } } };
+    expect(() => edit(changed, pageEdit(changed, "Third"))).toThrow("design_file_corrupt");
+    expect(() => validateDesignDocument(changed)).toThrow("design_file_corrupt");
+  } finally { decode.mockRestore(); }
 });

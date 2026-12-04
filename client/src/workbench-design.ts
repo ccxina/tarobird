@@ -30,10 +30,20 @@ export function encodeDesignFile(bytes: Uint8Array, contentType = "text/plain"):
 export const designTextFile = (text: string, contentType = "text/plain") => encodeDesignFile(new TextEncoder().encode(text), contentType);
 export const decodeDesignFile = (file: { base64: string }) => decodeBase64(file.base64);
 export function validateDesignDocument(input: unknown): DesignDocument {
+  return validateDesignContents(input);
+}
+
+type VerifiedAsset = Pick<DesignFile, "base64" | "sha256" | "size">;
+
+function validateDesignContents(input: unknown, verifiedAssets?: ReadonlyMap<string, VerifiedAsset>): DesignDocument {
   const document = designDocumentSchema.parse(input);
   for (const [path, file] of Object.entries(document.files)) {
+    if (path.startsWith("project/assets/")) {
+      if (path !== `project/assets/${file.sha256.slice(0, 32)}`) throw new Error("design_asset_corrupt");
+      const previous = verifiedAssets?.get(path);
+      if (previous && previous.base64 === file.base64 && previous.sha256 === file.sha256 && previous.size === file.size) continue;
+    }
     const bytes = decodeDesignFile(file);
-    if (path.startsWith("project/assets/") && path !== `project/assets/${file.sha256.slice(0, 32)}`) throw new Error("design_asset_corrupt");
     if (bytes.length !== file.size || bytesToHex(sha256(bytes)) !== file.sha256) throw new Error("design_file_corrupt");
   }
   for (const [path,file] of Object.entries(document.files)) if (path.startsWith("project/db/")) {
@@ -107,6 +117,24 @@ export function designFilePage(document: DesignDocument, input: { afterPath?: st
 /** Full-batch validation before persistence. File CAS protects edits from other
  * editor windows; document revision additionally fences Bot writes. */
 export function applyDesignFiles(old: DesignDocument, input: unknown): DesignDocument {
+  return applyDesignEdit(old, input);
+}
+
+/** One session retains only the last successfully validated asset set. A
+ * reload may produce new objects; bytes, size and digest must match exactly. */
+export function createDesignEditValidator() {
+  let verifiedAssets = new Map<string, VerifiedAsset>();
+  return (old: DesignDocument, input: unknown): DesignDocument => {
+    const next = applyDesignEdit(old, input, verifiedAssets);
+    verifiedAssets = new Map();
+    for (const [path, { base64, sha256, size }] of Object.entries(next.files)) {
+      if (path.startsWith("project/assets/")) verifiedAssets.set(path, { base64, sha256, size });
+    }
+    return next;
+  };
+}
+
+function applyDesignEdit(old: DesignDocument, input: unknown, verifiedAssets?: ReadonlyMap<string, VerifiedAsset>): DesignDocument {
   const batch = batchSchema.parse(input), files = { ...old.files };
   for (const [path, entry] of Object.entries(batch)) {
     if (path.startsWith("project/assets/")) throw new Error("design_read_only_path");
@@ -116,5 +144,5 @@ export function applyDesignFiles(old: DesignDocument, input: unknown): DesignDoc
     if (!entry || "delete" in entry) delete files[path];
     else files[path] = encodeDesignFile(decodeDesignFile(entry), entry.contentType);
   }
-  return validateDesignDocument({ ...old, revision: old.revision + 1, files });
+  return validateDesignContents({ ...old, revision: old.revision + 1, files }, verifiedAssets);
 }
