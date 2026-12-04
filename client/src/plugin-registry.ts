@@ -954,7 +954,8 @@ export class PluginRegistry {
     const effectivePlatform = platform ?? current.manifest.platforms[0] ?? "desktop";
     const entry = this.catalogForPlatform(effectivePlatform, overrides).find((item) => item.manifest.id === pluginId);
     if (!entry) return undefined;
-    const cmp = comparePluginVersions(entry.manifest.version, current.manifest.version);
+    const compareVersions = current.fileSignature ? compareLocalPluginVersions : comparePluginVersions;
+    const cmp = compareVersions(entry.manifest.version, current.manifest.version);
     if (cmp > 0) return entry;
     if (
       cmp === 0

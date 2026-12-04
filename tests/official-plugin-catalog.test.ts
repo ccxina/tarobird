@@ -1141,6 +1141,25 @@ describe("local file installation", () => {
     expect(restored.getPlugin(manifest.id)).toBeUndefined();
   });
 
+  it("offers the published stable release for a signed preview even when the HTML is identical", async () => {
+    const registry = new PluginRegistry({ storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
+    const previewFile = file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "1.0.0-beta.2" }) });
+    const preview = await registry.prepareFilePackage(previewFile, verified, options);
+    await registry.installFilePackage(preview, options, verified);
+    const published = makeTestPluginEntry({
+      id: manifest.id, version: "1.0.0", name: "Sample", html,
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/sample-v1.0.0/sample.html",
+    });
+    registry.applyOfficialCatalogResponse({
+      schemaVersion: 1, source: "remote", catalogVersion: 1, hostVersion: "1.7.0", hostCapabilities: [], entries: [published],
+    });
+    const update = registry.hasUpdate(manifest.id, "desktop", options.compatibilityContext);
+    expect(update?.manifest.version).toBe("1.0.0");
+    const installed = await registry.install(update!, { ...options, loadArtifact: async () => html });
+    expect(installed.fileSignature).toBeUndefined();
+    expect(registry.hasUpdate(manifest.id, "desktop", options.compatibilityContext)).toBeUndefined();
+  });
+
   it("preserves the reserved canvas integration and blocks unsupported runtimes", async () => {
     const registry = new PluginRegistry({ storage: createMemoryStorage() });
     await expect(registry.prepareFilePackage(file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, id: "tarobird.infinite-canvas" }) }), verified, options)).rejects.toThrow("plugin_catalog_mismatch");
