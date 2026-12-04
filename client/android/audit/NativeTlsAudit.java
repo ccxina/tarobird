@@ -67,6 +67,12 @@ public final class NativeTlsAudit {
     }
     static String command(BufferedWriter input,BufferedReader output,String text) throws Exception { input.write(text+"\n"); input.flush(); return output.readLine(); }
     public static void main(String[] args) throws Exception {
+        okhttp3.HttpUrl catalog = okhttp3.HttpUrl.get("https://example.invalid/api/bots/catalog?includeCatalogFailureReason=1");
+        check(HubTransport.waitsForDeepSeekCatalog("GET", catalog), "coldCatalogGetsLongRead");
+        check(!HubTransport.waitsForDeepSeekCatalog("GET", catalog.newBuilder().addQueryParameter("deferDeepseek", "1").build()), "deferredCatalogKeepsNormalRead");
+        okhttp3.HttpUrl create = okhttp3.HttpUrl.get("https://example.invalid/api/bots");
+        check(!HubTransport.waitsForDeepSeekCatalog("POST", create), "ordinaryCreateKeepsNormalRead");
+        check(HubTransport.waitsForDeepSeekCatalog("POST", create.newBuilder().addQueryParameter("includeCatalogFailureReason", "1").build()), "deepSeekCreateGetsLongRead");
         Path repo=Paths.get(args[0]),scratch=Paths.get(args[1]),receipt=Paths.get(args[2]);
         Process fixture=null; ExecutorService worker=Executors.newFixedThreadPool(6); boolean ok=false;
         try {

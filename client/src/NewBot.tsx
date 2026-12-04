@@ -1,5 +1,5 @@
 import { PiModelSelect, PiModelCatalogNotice } from "./PiModelSelect.js";
-import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked, deepSeekSettingsErrorText, deepSeekDesktopSourceUnavailableText } from "./DeepSeekModelCatalog.js";
+import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked, deepSeekCreationCatalogUnavailableText, deepSeekCreationErrorText, deepSeekDesktopSourceUnavailableText } from "./DeepSeekModelCatalog.js";
 import { ENGINE_SETTINGS_REPAIR_HINT } from "../../src/client-protocol/engine-settings.js";
 import { deepSeekDefaultUnavailable } from "../../src/client-protocol/model.js";
 import { DeepSeekSourceSelect } from "./DeepSeekSourceControl.js";
@@ -10,7 +10,7 @@ import { PermissionSelect } from "./PermissionSelect.js";
 import { permissionOptions, type PermissionChoice } from "../../src/state/permission-options.js";
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { Bot as BotIcon, Folder, LoaderCircle, SquareTerminal } from "lucide-react";
-import type { BotCatalog, CreateBotInput } from "../../src/client-protocol/bots.js";
+import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, type BotCatalog, type CreateBotInput } from "../../src/client-protocol/bots.js";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import { useSavedWorkspaces } from "./WorkspacePicker.js";
 import type { Bot, HubConnection } from "./connection.js";
@@ -55,6 +55,8 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const sourcePending = engine === "deepseek" && (catalog?.deepseekConfigSource ?? "web") !== deepseekSource;
   const customAgents = catalog?.customAgents ?? [];
   const selectedCustomAgent = engine === "custom-acp" ? customAgents.find((agent) => agent.id === customAgentId) : undefined;
+  const builtIn = catalog?.engines.find(e => e.id === engine);
+  const deepseekCatalogPending = engine === "deepseek" && builtIn?.catalogDeferred === true;
   const options = engine === "custom-acp"
     ? selectedCustomAgent
       ? {
@@ -67,11 +69,12 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
           defaultModel: "",
           defaultEffort: "",
           catalogStatus: undefined,
+          catalogFailureReason: undefined,
           deepseekSourceUnavailable: false,
           permissions: { defaultChoice: "normal" as PermissionChoice, choices: permissionOptions("custom-acp") },
         }
       : undefined
-    : sourcePending ? undefined : catalog?.engines.find((e) => e.id === engine);
+    : sourcePending || deepseekCatalogPending ? undefined : builtIn;
   const baseAvailability = unavailableEngines(catalog);
   const availability = {
     ...baseAvailability,
@@ -114,11 +117,22 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const [catalogAttempt, setCatalogAttempt] = useState(0), [pathsOpen, setPathsOpen] = useState(false), [pathsBusy, setPathsBusy] = useState(false), [pathsDirty, setPathsDirty] = useState(false), online = state.status === "online";
   const savedWorkspaces = useSavedWorkspaces(connection, online && !!state.savedWorkspacesAvailable && state.user?.role === "owner");
   useEffect(() => {
-    if (catalog && loadedCatalog.current?.connection === connection && loadedCatalog.current.attempt === catalogAttempt && loadedCatalog.current.source === deepseekSource) return;
+    if (!deepseekCatalogPending && catalog && loadedCatalog.current?.connection === connection && loadedCatalog.current.attempt === catalogAttempt && loadedCatalog.current.source === deepseekSource) {
+      // Switching away from a deferred DeepSeek read can reuse the catalog on screen.
+      setCatalogError(undefined);
+      setCatalogLoading(false);
+      return;
+    }
     let alive = true; setCatalogError(undefined); setCatalogLoading(true);
     const refresh = refreshEngine.current; refreshEngine.current = undefined;
     const redetect = redetectEngines.current; redetectEngines.current = false;
-    void connection.http<BotCatalog>(`/api/bots/catalog?includePi=1&includeOmp=1&includeCustomAgents=1${deepseekSource === "desktop" ? "&deepseekConfigSource=desktop" : ""}${workspace.trim() ? `&workspace=${encodeURIComponent(workspace.trim())}` : ""}${refresh ? `&refresh=${refresh}` : ""}${redetect ? "&redetect=1" : ""}`).then((value) => { if (alive) {
+    const query = new URLSearchParams({ includePi: "1", includeOmp: "1", includeCustomAgents: "1", [BOT_CATALOG_FAILURE_REASON_QUERY]: "1" });
+    if (engine !== "deepseek" && refresh !== "deepseek") query.set(BOT_CATALOG_DEFER_DEEPSEEK_QUERY, "1");
+    if (deepseekSource === "desktop") query.set("deepseekConfigSource", "desktop");
+    if (workspace.trim()) query.set("workspace", workspace.trim());
+    if (refresh) query.set("refresh", refresh);
+    if (redetect) query.set("redetect", "1");
+    void connection.http<BotCatalog>(`/api/bots/catalog?${query}`).then((value) => { if (alive) {
       if (deepseekSource === "desktop" && value.deepseekConfigSource !== "desktop") throw new HubHttpError(404, "deepseek_source_unsupported");
       setCatalog(value);
       const keep = selectionOnRefresh.current ?? (catalog && loadedCatalog.current?.connection === connection ? { connection, engine, customAgentId } : undefined);
@@ -142,9 +156,9 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       setCatalogError(e instanceof HubHttpError && e.code === "engine_settings_unavailable" ? "settingsUnavailable" : e instanceof HubHttpError && e.status === 403 ? "forbidden" : unsupported ? "unsupported" : offline ? "offline" : "failed");
     }).finally(() => { if (alive) setCatalogLoading(false); });
     return () => { alive = false; };
-  }, [connection, catalogAttempt, online, deepseekSource]);
+  }, [connection, catalogAttempt, online, deepseekSource, deepseekCatalogPending]);
   const catalogMessage = catalogError === "settingsUnavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : catalogError === "forbidden" ? t("只有管理员可以创建 Bot。") : catalogError === "unsupported" ? t("此 Hub 暂未启用 Bot 创建，请更新 Hub 后重试。") : catalogError === "offline" ? t("连接中断，恢复后会自动重新读取可用引擎。") : catalogError === "failed" ? t("暂时无法读取可用引擎，请重试。") : "";
-  const creationBlocked = busy || pathsBusy || pathsDirty || catalogLoading || !!catalogError || deepSeekCatalogBlocked(engine, options?.catalogStatus) || !name.trim() || !options?.available || !validSelection || !online;
+  const creationBlocked = busy || pathsBusy || pathsDirty || catalogLoading || deepseekCatalogPending || !!catalogError || deepSeekCatalogBlocked(engine, options?.catalogStatus) || !name.trim() || !options?.available || !validSelection || !online;
   // Path reads finish asynchronously; decide from the catalog and choice shown now.
   const shown = useRef({ catalog, catalogError, engine, customAgentId }); shown.current = { catalog, catalogError, engine, customAgentId };
   const reloadCatalog = () => {
@@ -182,7 +196,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     catch (e) {
       if (e instanceof HubHttpError && e.status >= 400 && e.status < 500) pending.current = undefined;
       const code = e instanceof Error ? e.message : "";
-      setError(deepSeekSettingsErrorText(e) ?? (code === "engine_settings_unavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : code === "bot_engine_unavailable" ? t("运行主机未检测到所选引擎的 CLI。请在该主机安装并完成登录或 API 密钥配置后重试。") : code === "bot_workspace_unavailable" ? t("工作区不存在，请填写运行 Bot 的主机上的文件夹路径。") : code === "permissions_incompatible" ? t("当前引擎不支持此权限模式，请重新读取可用选项。") : code === "bot_effort_incompatible" ? t("所选模型不支持这个 effort，请重新选择。") : t("暂未收到创建结果，请重试。重试会继续同一次创建。")));
+      setError(deepSeekCreationErrorText(e) ?? (code === "engine_settings_unavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : code === "bot_engine_unavailable" ? t("运行主机未检测到所选引擎的 CLI。请在该主机安装并完成登录或 API 密钥配置后重试。") : code === "bot_workspace_unavailable" ? t("工作区不存在，请填写运行 Bot 的主机上的文件夹路径。") : code === "permissions_incompatible" ? t("当前引擎不支持此权限模式，请重新读取可用选项。") : code === "bot_effort_incompatible" ? t("所选模型不支持这个 effort，请重新选择。") : t("暂未收到创建结果，请重试。重试会继续同一次创建。")));
     } finally { setBusy(false); }
   };
   const bot = state.bots.find((b) => b.id === created?.id) ?? created;
@@ -200,7 +214,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     </div>
     <div className="new-bot-block" role="group" aria-labelledby={`${cliHelp}-model`}>
       <h3 id={`${cliHelp}-model`} className="new-bot-heading">{t("模型配置")}</h3>
-      <label>{t("引擎")}<select aria-label={t("引擎")} aria-describedby={cliHelp} value={engine === "custom-acp" && customAgentId ? `custom-acp:${customAgentId}` : engine} disabled={catalogLoading} onChange={(e) => {
+      <label>{t("引擎")}<select aria-label={t("引擎")} aria-describedby={cliHelp} value={engine === "custom-acp" && customAgentId ? `custom-acp:${customAgentId}` : engine} disabled={catalogLoading && !deepseekCatalogPending} onChange={(e) => {
         const raw = e.target.value;
         if (raw.startsWith("custom-acp:")) changeEngine("custom-acp", catalog, raw.slice("custom-acp:".length));
         else changeEngine(raw as CreateBotInput["engine"]);
@@ -219,7 +233,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       </div>
       {(engine === "pi" || engine === "omp" || engine === "deepseek") && options?.available && <>{engine === "pi" || engine === "omp" ? <PiModelCatalogNotice engine={engine} status={options.catalogStatus}/> : options.deepseekSourceUnavailable
         ? <p role="status" className="dashboard-notice">{deepSeekDesktopSourceUnavailableText()}</p>
-        : <DeepSeekModelCatalogNotice status={options.catalogStatus} defaultUnavailable={defaultUnavailable}/>}<button type="button" disabled={busy || catalogLoading || !online || !!pending.current} onClick={() => { refreshEngine.current = engine; reloadCatalog(); }}>{t("重新读取模型")}</button></>}
+        : <DeepSeekModelCatalogNotice status={options.catalogStatus} defaultUnavailable={defaultUnavailable} unavailableText={deepSeekCreationCatalogUnavailableText(options.catalogFailureReason)}/>}<button type="button" disabled={busy || catalogLoading || !online || !!pending.current} onClick={() => { refreshEngine.current = engine; if (engine === "deepseek") setError(""); reloadCatalog(); }}>{t("重新读取模型")}</button></>}
       {options?.available && !validSelection && !followsUnavailableDefault && !deepSeekCatalogBlocked(engine, options.catalogStatus) && <p role="alert" className="dashboard-notice">{t("此前选择的模型或推理强度已不可用，请重新选择。")}</p>}
       {effortAdjusted && <p className="dashboard-notice">{t("已调整为此模型支持的思考强度，请确认。")}</p>}
       {engine === "antigravity" && !model && <p className="new-bot-hint">{t("跟随默认模型时也跟随默认强度；选择具体模型后可调整其支持的档位。")}</p>}

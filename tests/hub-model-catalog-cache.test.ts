@@ -139,3 +139,57 @@ it("joins the oldest in-flight probe after more than 64 distinct keys", async ()
   expect(probeCount).toBe(65);
   expect(results.at(-1)?.choices).toEqual(results[0]?.choices);
 });
+
+it("joins an in-flight DeepSeek refresh for creation and returns its failure even with a recent ready answer", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock);
+  const picker = cache.get("deepseek", env, "dsh", root);
+  calls[0]!.resolve({ ...answer("web/model"), status: "ready" });
+  await picker;
+
+  const refresh = cache.get("deepseek", env, "dsh", root, { refresh: true });
+  const create = cache.get("deepseek", env, "dsh", root, { validateDeepSeekCreation: true });
+  expect(calls).toHaveLength(2);
+  calls[1]!.resolve({ ...unanswered, status: "unavailable" });
+  expect(await refresh).toMatchObject({ status: "unavailable" });
+  expect(await create).toMatchObject({ status: "unavailable" });
+  expect(calls).toHaveLength(2);
+});
+
+it("invalidates DeepSeek creation when the source configuration changes during a picker probe", async () => {
+  const home = path.join(root, ".dsh"), settings = path.join(home, "settings.yaml");
+  await mkdir(home);
+  await writeFile(settings, "model: old");
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock);
+  const picker = cache.get("deepseek", env, "dsh", root);
+  const create = cache.get("deepseek", env, "dsh", root, { validateDeepSeekCreation: true });
+  expect(calls).toHaveLength(1);
+
+  await writeFile(settings, "model: updated");
+  calls[0]!.resolve({ ...answer("web/old"), status: "ready" });
+  expect(await picker).toMatchObject({ status: "unavailable" });
+  expect(await create).toMatchObject({ status: "unavailable" });
+
+  const retry = cache.get("deepseek", env, "dsh", root, { validateDeepSeekCreation: true });
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.fresh).toBe(true);
+  calls[1]!.resolve({ ...answer("web/updated"), status: "ready" });
+  expect(await retry).toMatchObject({ choices: [{}, { id: "web/updated" }] });
+});
+
+it("checks DeepSeek creation with the requested workspace and executable metadata", async () => {
+  const dsh = path.join(root, process.platform === "win32" ? "dsh.exe" : "dsh");
+  await writeFile(dsh, "first version", { mode: 0o700 });
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock);
+  const initial = cache.get("deepseek", env, dsh, undefined);
+  calls[0]!.resolve({ ...answer("web/default"), status: "ready" });
+  await initial;
+
+  const workspace = cache.get("deepseek", env, dsh, root, { validateDeepSeekCreation: true });
+  calls[1]!.resolve({ ...answer("web/project"), status: "ready" });
+  expect(await workspace).toMatchObject({ choices: [{}, { id: "web/project" }] });
+
+  await writeFile(dsh, "updated version");
+  const updated = cache.get("deepseek", env, dsh, root, { validateDeepSeekCreation: true });
+  calls[2]!.resolve({ ...answer("web/updated"), status: "ready" });
+  expect(await updated).toMatchObject({ choices: [{}, { id: "web/updated" }] });
+});

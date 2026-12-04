@@ -1,5 +1,5 @@
 import { spawn, type SpawnOptions, type ChildProcess } from "node:child_process";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 
@@ -19,6 +19,27 @@ export function resolveEngineExecutable(command: string, env: NodeJS.ProcessEnv 
   return executableCandidates(command, env, platform).find(file => {
     try { accessSync(file, platform === "win32" ? constants.F_OK : constants.X_OK); return statSync(file).isFile(); } catch { return false; }
   });
+}
+
+/** The executable that would run, through symlinks, so an upgrade or a moved
+ * install is a new entry. A Windows wrapper (npm's, DeepSeek Desktop's) does
+ * not change on upgrade; what it starts does. */
+export function executableSignature(command: string, env: NodeJS.ProcessEnv): unknown {
+  const resolved = resolveEngineExecutable(command, env);
+  if (!resolved) return [command, null];
+  let real = resolved; try { real = realpathSync(resolved); } catch { /* keep the resolved path */ }
+  const signature = (file: string) => {
+    try { const info = statSync(file); return [file, info.size, info.mtimeMs, info.ctimeMs, info.ino]; }
+    catch { return [file, null]; }
+  };
+  const started: string[] = [];
+  if (process.platform === "win32" && /\.cmd$/i.test(resolved)) {
+    const desktop = deepseekDesktopLauncher(resolved), entry = desktop ? undefined : npmShimEntrypoint(resolved);
+    // DeepSeek Desktop: its runtime and the archive holding the CLI.
+    if (desktop) started.push(desktop.executable, desktop.entrypoint.slice(0, desktop.entrypoint.indexOf("app.asar") + "app.asar".length));
+    if (entry) started.push(entry);
+  }
+  return [signature(real), ...started.map(signature)];
 }
 
 /** PATHEXT, npm shims, spaces and shell metacharacters use cross-spawn's

@@ -12,6 +12,8 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
+import okhttp3.HttpUrl;
+import okhttp3.OkHttpClient;
 import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -25,6 +27,12 @@ import org.json.JSONObject;
 final class HubTransport implements AutoCloseable {
     interface Events { void send(JSONObject event) throws org.json.JSONException; }
     private static final int BODY_LIMIT = 8 * 1024 * 1024, READ_BYTES = 256 * 1024, CREDITS = 8;
+    // The Windows Host can mirror its DSH profile before the 30-second CLI lookup.
+    static boolean waitsForDeepSeekCatalog(String method, HttpUrl url) {
+        if (!"1".equals(url.queryParameter("includeCatalogFailureReason"))) return false;
+        return ("GET".equals(method) && "/api/bots/catalog".equals(url.encodedPath()) && !"1".equals(url.queryParameter("deferDeepseek")))
+            || ("POST".equals(method) && "/api/bots".equals(url.encodedPath()));
+    }
     private final HubTls network;
     private final Events events;
     private final java.util.function.BooleanSupplier screenActive;
@@ -142,7 +150,10 @@ final class HubTransport implements AutoCloseable {
                 request.addHeader((String)name,(String)value);
             }
             payload=bytes!=null?new UploadBody(bytes):Arrays.asList("POST","PUT","PATCH").contains(method)?new UploadBody(new byte[0]):null;
-            Call call=route.client.newCall(request.method(method,payload).build()); call.timeout().timeout(300,TimeUnit.SECONDS); track(slot,call);
+            Request httpRequest = request.method(method, payload).build();
+            OkHttpClient client = waitsForDeepSeekCatalog(method, httpRequest.url())
+                ? route.client.newBuilder().readTimeout(100, TimeUnit.SECONDS).build() : route.client;
+            Call call=client.newCall(httpRequest); call.timeout().timeout(300,TimeUnit.SECONDS); track(slot,call);
             Response response=call.execute();
             boolean accepted=false;
             try { synchronized(this) {
