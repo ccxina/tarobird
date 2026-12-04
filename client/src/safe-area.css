@@ -48,6 +48,18 @@
       padding-bottom: max(8px, min(var(--app-safe-bottom), max(20px, calc(var(--app-safe-bottom) - 14px))));
     }
   }
+  @media (min-width: 761px) {
+    :root .app-shell > .conversation-main > :is(.message-scroll, .composer-wrap) {
+      padding-left: max(24px, var(--app-safe-left));
+      padding-right: max(24px, var(--app-safe-right));
+    }
+    :root .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > :is(.message-scroll, .composer-wrap) {
+      padding-left: 24px;
+    }
+    :root .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > .conversation-header {
+      padding-left: 16px;
+    }
+  }
 
   :root .pairing-page {
     padding-left: max(24px, var(--app-safe-left));

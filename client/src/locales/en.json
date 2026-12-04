@@ -7461,5 +7461,7 @@
   "缓存快照": "Cached sample",
   "当前环境回退到 ps 进程生命期平均 CPU，仅供参考": "Fell back to lifetime-average ps CPU%; approximate only",
   "进程表暂不可用，仅显示主机自身内存估算": "OS process table unavailable; showing Host self-memory fallback only",
-  "估算值": "Estimated"
+  "估算值": "Estimated",
+  "收起侧栏": "Hide sidebar",
+  "展开侧栏": "Show sidebar"
 }

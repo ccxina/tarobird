@@ -8,9 +8,11 @@ const minimum = 200;
 
 /** Width belongs to this window, not a host or persisted preference. The root
  * custom property shares it across mounted hosts and resets on a fresh launch. */
-export function Sidebar({ shown, active, children }: { shown: boolean; active: boolean; children: ReactNode }) {
+export function Sidebar({ shown, active, collapsed = false, children }: { shown: boolean; active: boolean; collapsed?: boolean; children: ReactNode }) {
   useLocale();
   const id = useId(), sidebar = useRef<HTMLElement>(null), handle = useRef<HTMLDivElement>(null);
+  const savedScrollTops = useRef<Map<string, number>>(new Map());
+  const wasCollapsed = useRef(collapsed);
   const drag = useRef<{ id: number; x: number; width: number; pendingWidth?: number; frame?: number } | undefined>(undefined);
   const [size, setSize] = useState({ width: 272, max: 480 });
   const bounds = useCallback(() => {
@@ -82,7 +84,33 @@ export function Sidebar({ shown, active, children }: { shown: boolean; active: b
     const stopResize = addGlobalListener(window, "resize", () => stop(true));
     return () => { cancelAnimationFrame(measureFrame); observer.disconnect(); layout.disconnect(); stopBlur(); stopResize(); stop(true); };
   }, [active, measureNow, stop]);
-  return <aside ref={sidebar} id={id} className={`sidebar ${shown ? "shown" : ""}`}>
+  useLayoutEffect(() => {
+    const root = sidebar.current;
+    if (!root) return;
+    const selectors = [".host-directory", ".conversation-list"];
+    const recordScroll = () => {
+      for (const sel of selectors) {
+        root.querySelectorAll<HTMLElement>(sel).forEach((el, index) => {
+          savedScrollTops.current.set(`${sel}:${index}`, el.scrollTop);
+        });
+      }
+    };
+    if (!collapsed) {
+      if (wasCollapsed.current) {
+        for (const sel of selectors) {
+          root.querySelectorAll<HTMLElement>(sel).forEach((el, index) => {
+            const top = savedScrollTops.current.get(`${sel}:${index}`);
+            if (top !== undefined && top > 0) el.scrollTop = top;
+          });
+        }
+      }
+      wasCollapsed.current = false;
+      root.addEventListener("scroll", recordScroll, { capture: true, passive: true });
+      return () => { recordScroll(); root.removeEventListener("scroll", recordScroll, true); };
+    }
+    wasCollapsed.current = true;
+  }, [collapsed]);
+  return <aside ref={sidebar} id={id} className={`sidebar ${shown ? "shown" : ""}`} hidden={collapsed}>
     {children}
     <div ref={handle} className="sidebar-resize-handle" role="separator" aria-orientation="vertical" aria-controls={id}
       aria-label={t("调整侧栏宽度")} title={t("拖动调整侧栏宽度，双击恢复默认")}

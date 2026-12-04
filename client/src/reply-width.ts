@@ -1,8 +1,8 @@
 import { createContext, useSyncExternalStore } from "react";
 import { observeElementRect, type Virtualizer } from "@tanstack/react-virtual";
 
-/** Desktop rows read at 760px. A reply can only be widened while its chat
- * area offers this much real extra room beyond that. */
+/** Default rows read at 760px. A reply can only be widened while its actual
+ * main chat pane offers this much real extra room beyond that. */
 export const REPLY_READING_WIDTH = 760;
 export const REPLY_WIDTH_ROOM = REPLY_READING_WIDTH + 96;
 
@@ -26,15 +26,30 @@ export function useReplyWide(key: string | undefined): boolean {
   return useSyncExternalStore(subscribe, () => key !== undefined && widened.has(key));
 }
 
-/** The same desktop test as the side conversation and image actions: native
- * phones and tablets, mobile browsers and iPad's desktop-class browser are out,
- * whatever their window width. */
-export function desktopReplyWidth(platform: string, device: Pick<Navigator, "userAgent" | "platform" | "maxTouchPoints"> = navigator): boolean {
-  return !["ios", "android"].includes(platform) && !/Android|iPhone|iPad|iPod/.test(device.userAgent) && !(device.platform === "MacIntel" && device.maxTouchPoints > 1);
+/** Measure the usable content width inside a chat scroll container, excluding
+ * horizontal padding and any classic scrollbar gutter. */
+export function replyWidthAvailableWidth(rectWidth: number, clientWidth: number, paddingLeft: number, paddingRight: number): number {
+  const outer = Number.isFinite(rectWidth) ? rectWidth : 0;
+  const inner = Number.isFinite(clientWidth) && clientWidth > 0 ? Math.min(outer, clientWidth) : outer;
+  const left = Number.isFinite(paddingLeft) ? paddingLeft : 0;
+  const right = Number.isFinite(paddingRight) ? paddingRight : 0;
+  return Math.max(0, inner - left - right);
 }
 
-/** Provided by the desktop main message list only. `measure` hands a row's new
- * height to the virtual list once its new width has been committed. */
+/** Whether the actual chat pane offers enough extra room beyond the reading
+ * width for widening a reply to have a visible effect. */
+export function hasReplyWidthRoom(availableWidth: number): boolean {
+  return Number.isFinite(availableWidth) && availableWidth >= REPLY_WIDTH_ROOM;
+}
+
+/** Eligibility depends on the actual main chat pane width (never an ADHD pane),
+ * regardless of whether the device is a desktop, iPad or large touchscreen. */
+export function canOfferReplyWidth(pane: boolean, availableWidth: number): boolean {
+  return !pane && hasReplyWidthRoom(availableWidth);
+}
+
+/** Provided by the main message list only. `measure` hands a row's new height
+ * to the virtual list once its new width has been committed. */
 export type ReplyWidth = { measure(row: Element | null | undefined): void };
 export const ReplyWidthContext = createContext<ReplyWidth | undefined>(undefined);
 
@@ -46,7 +61,8 @@ export function observeReplyWidthRoom(instance: Virtualizer<HTMLDivElement, HTML
   const stop = observeElementRect(instance, rect => {
     if (node) {
       const style = getComputedStyle(node);
-      node.toggleAttribute("data-reply-width-room", rect.width - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0) >= REPLY_WIDTH_ROOM);
+      const available = replyWidthAvailableWidth(rect.width, node.clientWidth, parseFloat(style.paddingLeft) || 0, parseFloat(style.paddingRight) || 0);
+      node.toggleAttribute("data-reply-width-room", hasReplyWidthRoom(available));
     }
     callback(rect);
   });
