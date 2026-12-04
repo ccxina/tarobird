@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveDeepSeekConfigHome } from "../runtime/deepseek-config-source.js";
@@ -7,12 +7,14 @@ import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { resolveDeepSeekHome } from "../config.js";
 import { piAgentDir } from "../codex/pi-session-store.js";
 import { ompAgentDir } from "../runtime/omp-executable.js";
-import { deepseekDesktopLauncher, npmShimEntrypoint, resolveEngineExecutable } from "../runtime/engine-process.js";
+import { executableSignature } from "../runtime/engine-process.js";
 import { fallbackModelCatalog, readModelCatalogAnswer, type ModelCatalogOptions, type ModelCatalogRead } from "../runtime/model-catalog.js";
 import type { InstanceEngine } from "../state/instance-config.js";
 
 /** An answer this recent is served as is. */
 export const MODEL_CATALOG_FRESH_MS = 5 * 60_000;
+/** Creation may reuse a recent complete DeepSeek answer from the same scope. */
+export const DEEPSEEK_CREATION_CATALOG_MAX_AGE_MS = 2 * 60_000;
 /** An older answer is still served at once, marked stale, while one background read replaces it. */
 export const MODEL_CATALOG_STALE_MS = 24 * 60 * 60_000;
 /** An unanswered read (signed out, too slow, missing) is retried this soon. */
@@ -25,10 +27,12 @@ export type CachedModelCatalog = ModelCatalogRead & {
   stale?: true;
 };
 export type ModelCatalogRequest = {
-  /** A new read is required (DeepSeek's validation at creation): never serve a settled answer. */
+  /** A new read is required: never serve a settled answer. */
   refresh?: boolean;
   /** Return an answer read after this time: creation waits for a stale answer's replacement. */
   after?: number;
+  /** Require a recent complete answer or the actual result of one new or pending read. */
+  validateDeepSeekCreation?: boolean;
   deepseekConfigSource?: DeepSeekConfigSource;
 };
 type Reader = (engine: InstanceEngine, env: NodeJS.ProcessEnv, cwd: string | undefined, fresh: boolean, options: ModelCatalogOptions) => Promise<ModelCatalogRead>;
@@ -66,23 +70,6 @@ export function engineStateFiles(engine: InstanceEngine, env: NodeJS.ProcessEnv,
   }
 }
 
-/** The executable that would run, through symlinks, so an upgrade or a moved
- * install is a new entry. A Windows wrapper (npm's, DeepSeek Desktop's) does
- * not change on upgrade; what it starts does. */
-export function executableSignature(command: string, env: NodeJS.ProcessEnv): unknown {
-  const resolved = resolveEngineExecutable(command, env);
-  if (!resolved) return [command, null];
-  let real = resolved; try { real = realpathSync(resolved); } catch { /* keep the resolved path */ }
-  const started: string[] = [];
-  if (process.platform === "win32" && /\.cmd$/i.test(resolved)) {
-    const desktop = deepseekDesktopLauncher(resolved), entry = desktop ? undefined : npmShimEntrypoint(resolved);
-    // DeepSeek Desktop: its runtime and the archive holding the CLI.
-    if (desktop) started.push(desktop.executable, desktop.entrypoint.slice(0, desktop.entrypoint.indexOf("app.asar") + "app.asar".length));
-    if (entry) started.push(entry);
-  }
-  return [fileSignature(real), ...started.map(fileSignature)];
-}
-
 const sortedEnv = (env: NodeJS.ProcessEnv) => Object.keys(env).sort().map(key => [key, env[key]]);
 
 /** Hub-wide engine model catalogs. Every read here bypasses the per-engine
@@ -109,6 +96,12 @@ export class ModelCatalogCache {
     }
     const key = this.key(engine, env, executable, cwd, source, deepseekHome), entry = this.pending.get(key) ?? this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
     const now = this.now(), answer = (): CachedModelCatalog => ({ ...entry.value!, readAt: entry.readAt });
+    if (engine === "deepseek" && request.validateDeepSeekCreation) {
+      if (!request.refresh && !entry.inflight && entry.value?.answered && entry.value.status === "ready"
+        && now - entry.readAt < DEEPSEEK_CREATION_CATALOG_MAX_AGE_MS) return answer();
+      const result = await (entry.inflight ?? this.start(key, entry, engine, env, executable, cwd, true, source, deepseekHome));
+      return { ...result, readAt: this.now() };
+    }
     if (entry.value && !request.refresh) {
       if (request.after !== undefined) {
         // A follow-up waits for the replacement once; a replacement that went
@@ -137,7 +130,16 @@ export class ModelCatalogCache {
   private start(key: string, entry: Entry, engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, explicit: boolean, source?: DeepSeekConfigSource, deepseekHome?: string): Promise<ModelCatalogRead> {
     this.file(key, entry);
     const options: ModelCatalogOptions = { reread: true, ...(source ? { deepseekConfigSource: source } : {}), ...this.options.deepseekCatalogHome ? { deepseekCatalogHome: this.options.deepseekCatalogHome } : {} };
-    const promise = this.read(engine, env, cwd, explicit, options).catch(() => fallbackModelCatalog(engine)).then(result => {
+    const promise = this.read(engine, env, cwd, explicit, options).catch(() => fallbackModelCatalog(engine)).then(async result => {
+      const after = source === "desktop"
+        ? await resolveDeepSeekConfigHome(env, source).then(home => this.key(engine, env, executable, cwd, source, home), () => undefined)
+        : this.key(engine, env, executable, cwd, source, deepseekHome);
+      // DeepSeek's private mirror cannot refresh shared inputs. A change
+      // during discovery invalidates the result even for joined requests.
+      if (engine === "deepseek" && after !== key) {
+        entry.value = undefined;
+        result = { ...fallbackModelCatalog(engine), ...(after === undefined ? { deepseekSourceUnavailable: true } : {}) };
+      }
       if (entry.inflight === promise) entry.inflight = undefined;
       // An explicit reread reports what the engine says now. A passive read
       // that went unanswered keeps an earlier answer and is retried later.
@@ -147,8 +149,7 @@ export class ModelCatalogCache {
       // answer under the state it left too, so the next request still finds it.
       if (this.pending.get(key) === entry) {
         this.pending.delete(key);
-        const after = this.key(engine, env, executable, cwd, source, deepseekHome);
-        if (after !== key && !this.entries.has(after) && !this.pending.has(after)) this.file(after, entry);
+        if (engine !== "deepseek" && after && after !== key && !this.entries.has(after) && !this.pending.has(after)) this.file(after, entry);
       }
       return result;
     });

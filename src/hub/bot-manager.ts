@@ -198,11 +198,11 @@ export class BotManager {
     if (this.agyAcp?.executable !== resolved || now - this.agyAcp.at >= 60_000) this.agyAcp = { executable: resolved, at: now, supported: antigravitySupportsAcp(resolved, env) };
     return this.agyAcp.supported;
   }
-  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status" | "deepseekSourceUnavailable">, runtime?: "acp"): CatalogEngine {
+  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status" | "deepseekSourceUnavailable" | "failureReason">, runtime?: "acp"): CatalogEngine {
     const models = catalog.choices;
     const defaults: Record<string, unknown> = {}; applyEngineSelection(defaults, id);
     if (id === "antigravity") defaults.model = preferredAntigravityModel(models);
-    return { id, available, models, ...(catalog.deepseekSourceUnavailable ? { deepseekSourceUnavailable: true } : {}), ...(catalog.status ? { catalogStatus: catalog.status } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
+    return { id, available, models, ...(catalog.deepseekSourceUnavailable ? { deepseekSourceUnavailable: true } : {}), ...(catalog.status ? { catalogStatus: catalog.status } : {}), ...(catalog.failureReason ? { catalogFailureReason: catalog.failureReason } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
   }
   /** One engine's catalog entry, read through the Hub cache. */
   async engineCatalog(id: Exclude<InstanceEngine, "custom-acp">, workspace?: string, request: ModelCatalogRequest = {}, discoveryReady = false): Promise<EngineRead> {
@@ -220,8 +220,8 @@ export class BotManager {
     const runtime = id === "antigravity" && await this.antigravityAcp(env) ? "acp" as const : undefined;
     return { ...this.engineEntry(id, available, result, runtime), readAt: result.readAt, ...(result.stale ? { stale: true as const } : {}) };
   }
-  /** The complete catalog the App, the CLI and dispatch read: every engine. */
-  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource } = {}): Promise<BotCatalog> {
+  /** Shared catalog for the App, CLI, and dispatch. New Bot may defer the DeepSeek model probe. */
+  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource; includeCatalogFailureReason?: boolean; deferDeepseek?: boolean } = {}): Promise<BotCatalog> {
     const forceRefresh = !!freshEngine || !!options.forceRefresh;
     await this.refreshEnvironment(forceRefresh);
     void this.env;
@@ -230,8 +230,13 @@ export class BotManager {
     const ids = Object.keys(this.engineBinaries()) as Exclude<InstanceEngine, "custom-acp">[];
     const deepseekConfigSource = options.deepseekConfigSource ?? "web";
     const engines = await Promise.all(ids.map(async id => {
-      const { readAt: _readAt, stale: _stale, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource }, true);
-      return entry;
+      if (id === "deepseek" && options.deferDeepseek && freshEngine !== id) {
+        const available = this.engineAvailable(id);
+        const entry = this.engineEntry(id, available, { choices: [{ id: "", efforts: [""] }] });
+        return available ? { ...entry, catalogDeferred: true as const } : entry;
+      }
+      const { readAt: _readAt, stale: _stale, catalogFailureReason, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource }, true);
+      return options.includeCatalogFailureReason && catalogFailureReason ? { ...entry, catalogFailureReason } : entry;
     }));
     if (options.includeCustomAgents) {
       const customAgents = this.customAgents.list().agents;
@@ -254,7 +259,7 @@ export class BotManager {
       } catch { await this.store.audit("bot.start_failed", null, { botId: row.bot_id }); }
     }
   }
-  create(userId: string, input: CreateBotInput, validate?: TransactionGuard, options: { internal?: true; dispatcherId?: string } = {}) {
+  create(userId: string, input: CreateBotInput, validate?: TransactionGuard, options: { internal?: true; dispatcherId?: string; includeCatalogFailureReason?: boolean } = {}) {
     const authorize = async () => { await validate?.(); await this.store.requireOwner(userId); };
     const work = this.tail.then(async () => {
       if (this.stopping || this.draining) throw new HubError("hub_draining", 503);
@@ -285,14 +290,17 @@ export class BotManager {
         // other CLIs are never started to create a Bot.
         if (spec.engine !== "custom-acp" && (spec.engine === "deepseek" || (spec.engine === "pi" || spec.engine === "omp") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "antigravity"))) {
           const workspace = spec.engine === "pi" || spec.engine === "omp" || spec.engine === "deepseek" ? spec.workspace || undefined : undefined;
-          let engine = await this.engineCatalog(spec.engine, workspace, { refresh: spec.engine === "deepseek", deepseekConfigSource: spec.deepseekConfigSource }, true);
+          let engine = await this.engineCatalog(spec.engine, workspace, { validateDeepSeekCreation: spec.engine === "deepseek", deepseekConfigSource: spec.deepseekConfigSource }, true);
           // A stale list is fine to show, not to validate against: wait for its replacement.
           if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt, deepseekConfigSource: spec.deepseekConfigSource }, true);
           if (!engine.available) throw new HubError("bot_engine_unavailable", 409);
           if (spec.engine === "deepseek") {
             if (engine.deepseekSourceUnavailable) throw new HubError(DEEPSEEK_DESKTOP_SOURCE_UNAVAILABLE, 409);
-            if (engine.catalogStatus === "unavailable") throw new HubError("model_catalog_unavailable", 409);
-            const selected = findDeepSeekModel(engine.models, spec.model);
+            if (engine.catalogStatus !== "ready" && engine.catalogStatus !== "no-models") {
+              const reason = options.includeCatalogFailureReason ? engine.catalogFailureReason : undefined;
+              throw new HubError(reason === "timeout" ? "model_catalog_timeout" : reason === "provider_failure" ? "model_catalog_provider_failure" : "model_catalog_unavailable", 409);
+            }
+            const selected = engine.catalogStatus === "ready" ? findDeepSeekModel(engine.models, spec.model) : undefined;
             if (!selected?.provider || !selected.modelId) throw new HubError("model_unavailable", 409);
             if (!selected.efforts.includes(spec.effort)) throw new HubError("bot_effort_incompatible");
           }

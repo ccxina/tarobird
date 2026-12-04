@@ -7,6 +7,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
+import type { BotCatalogFailureReason } from "../../src/client-protocol/bots.js";
 import { modelPatchSchema, type ModelPatch, type ModelSettings } from "../../src/client-protocol/model.js";
 import { fixtureInvitation } from "./fixtures/pairing-invite.js";
 import { pairingLink } from "../src/pairing-link.js";
@@ -42,6 +43,8 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
     settings: { scope: "bot", revision: "a".repeat(64), engine: "deepseek", model: config.model, effort: "high", choices, customEfforts: [""], activeTurns: 0, catalogStatus: "ready" } as ModelSettings,
     modelReads: [] as string[], catalogRequests: [] as string[], writes: [] as Record<string, unknown>[], creates: [] as Record<string, unknown>[], failure: false, writeFailure: "",
     hold: undefined as Promise<void> | undefined,
+    deepseekCatalogHold: undefined as Promise<void> | undefined,
+    withCodex: false, honorsDefer: false, catalogFailureReason: undefined as BotCatalogFailureReason | undefined, createFailure: "model_unavailable",
     source: "web", sourceWrites: [] as unknown[], restartCalls: 0, desktopUnavailable: false,
     text: (key: string) => english ? (en as Record<string, string>)[key] || key : key,
     async readConfig() { return JSON.parse(await readFile(configPath, "utf8")); },
@@ -90,15 +93,25 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
   await page.route("**/api/bots/catalog*", async route => {
     const url = route.request().url();
     f.catalogRequests.push(url); await f.hold;
-    const source = new URL(url).searchParams.get("deepseekConfigSource") ?? "web";
+    const query = new URL(url).searchParams;
+    const source = query.get("deepseekConfigSource") ?? "web";
+    const deferred = f.honorsDefer && query.get("deferDeepseek") === "1";
+    if (!deferred) await f.deepseekCatalogHold;
     const desktop = withSource && source === "desktop";
     const modelId = "desktop/model", models = desktop
       ? [{ id: "", label: "desktop / Desktop fixture", provider: "desktop", modelId, efforts: [""] }, { id: "desktop/desktop/model", label: "Desktop fixture", provider: "desktop", modelId, efforts: [""] }]
       : f.settings.choices;
     await route.fulfill(f.failure ? { status: 503, json: { error: "unavailable" } } : { json: {
       ...(withSource ? { deepseekConfigSource: source } : {}),
-      engines: [{ id: "deepseek", available: true, models, defaultModel: "", defaultEffort: "",
-        ...(desktop && f.desktopUnavailable ? { catalogStatus: "unavailable", deepseekSourceUnavailable: true } : { catalogStatus: f.settings.catalogStatus }) }],
+      engines: [
+        ...(f.withCodex ? [{ id: "codex", available: true, models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "" }] : []),
+        deferred
+          ? { id: "deepseek", available: true, models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "", catalogDeferred: true }
+          : { id: "deepseek", available: true, models, defaultModel: "", defaultEffort: "",
+              ...(desktop && f.desktopUnavailable
+                ? { catalogStatus: "unavailable", deepseekSourceUnavailable: true }
+                : { catalogStatus: f.settings.catalogStatus, catalogFailureReason: f.catalogFailureReason }) },
+      ],
     } });
   });
   if (!withSource) await page.route("**/api/bots/deepseek_fixture/deepseek-source", route => route.fulfill({ status: 404, json: { error: "not_found" } }));
@@ -116,11 +129,11 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
       await route.fulfill({ json: { ok: true, result: { text: "fixture" } } });
     });
   }
-  await page.route("**/api/bots", async route => {
+  await page.route(/\/api\/bots(?:\?.*)?$/, async route => {
     if (route.request().method() !== "POST") return route.continue();
     f.creates.push(route.request().postDataJSON());
     // Definite refusal permits checking the exact request without any worker.
-    await route.fulfill({ status: 422, json: { error: "model_unavailable" } });
+    await route.fulfill({ status: 422, json: { error: f.createFailure } });
   });
   await page.goto(hub.url);
   const invitation = await fixtureInvitation(hub);
@@ -331,6 +344,76 @@ test("DeepSeek without a usable default lets an existing Bot be corrected in qui
     await expect(existing).toHaveValue(""); await expect(existing.locator('option[value=""]')).toBeDisabled(); await expect(save).toBeDisabled();
     await existing.selectOption(choices[3]!.id); await expect(save).toBeEnabled(); await save.click();
     await expect.poll(() => f.writes.length).toBe(1); expect(f.writes[0]).toEqual({ revision: "c".repeat(64), model: choices[3]!.id, effort: "" });
+  } finally { await f.close(); }
+});
+
+test("New Bot defers DeepSeek until selection and displays specific catalog and creation failures", async ({ page }) => {
+  const f = await fixture(page, false);
+  let releaseCatalog!: () => void;
+  f.withCodex = true;
+  f.honorsDefer = true;
+  f.deepseekCatalogHold = new Promise<void>(resolve => { releaseCatalog = resolve; });
+  f.settings = { ...f.settings, catalogStatus: "unavailable" };
+  f.catalogFailureReason = "timeout";
+  try {
+    await newBot(page, f);
+    const name = page.getByLabel("Bot 名称", { exact: true });
+    const engine = page.getByRole("combobox", { name: "引擎", exact: true });
+    const create = page.getByRole("button", { name: "创建 Bot", exact: true });
+    const reread = page.getByRole("button", { name: "重新读取模型", exact: true });
+    await name.fill("Draft kept");
+    await expect(engine).toHaveValue("codex");
+    await expect(create).toBeEnabled();
+    expect(f.catalogRequests).toHaveLength(1);
+    expect(new URL(f.catalogRequests[0]!).searchParams.get("deferDeepseek")).toBe("1");
+    await engine.selectOption("deepseek");
+    await expect.poll(() => f.catalogRequests.length).toBe(2);
+    expect(new URL(f.catalogRequests[1]!).searchParams.has("deferDeepseek")).toBe(false);
+    await expect(create).toBeDisabled();
+    await engine.selectOption("codex");
+    await expect(create).toBeEnabled();
+    expect(f.catalogRequests).toHaveLength(2);
+    await engine.selectOption("deepseek");
+    await expect.poll(() => f.catalogRequests.length).toBe(3);
+    releaseCatalog();
+    await expect(page.getByText("读取 DeepSeek 模型目录超时。请重新读取模型。", { exact: true })).toBeVisible();
+    await expect(name).toHaveValue("Draft kept");
+    await expect(create).toBeDisabled();
+
+    f.catalogFailureReason = undefined;
+    await reread.click();
+    await expect(page.getByText("暂未完整读取 DeepSeek 模型目录。请重新读取模型。", { exact: true })).toBeVisible();
+    f.catalogFailureReason = "provider_failure";
+    await reread.click();
+    await expect(page.getByText(/DeepSeek 提供商未能返回模型目录/)).toBeVisible();
+
+    f.settings = { ...f.settings, catalogStatus: "ready" };
+    f.catalogFailureReason = undefined;
+    await reread.click();
+    f.createFailure = "model_catalog_provider_failure";
+    await create.click();
+    await expect(page.getByRole("alert")).toContainText("DeepSeek 提供商未能返回模型目录");
+    f.createFailure = "model_catalog_timeout";
+    await create.click();
+    await expect(page.getByRole("alert")).toContainText("读取 DeepSeek 模型目录超时");
+    f.createFailure = "model_catalog_unavailable";
+    await create.click();
+    await expect(page.getByRole("alert")).toContainText("暂未完整读取 DeepSeek 模型目录。请重新读取模型。");
+    await expect(name).toHaveValue("Draft kept");
+    expect(f.creates).toHaveLength(3);
+  } finally { releaseCatalog(); await f.close(); }
+});
+
+test("New Bot loads the deferred catalog when DeepSeek is the only available engine", async ({ page }) => {
+  const f = await fixture(page, false);
+  f.honorsDefer = true;
+  try {
+    await newBot(page, f);
+    await page.getByLabel("Bot 名称", { exact: true }).fill("Only engine");
+    await expect(page.getByRole("combobox", { name: "引擎", exact: true })).toHaveValue("deepseek");
+    await expect(page.getByLabel("模型", { exact: true }).locator('option[value="alpha/org/shared"]')).toBeAttached();
+    await expect(page.getByRole("button", { name: "创建 Bot", exact: true })).toBeEnabled();
+    expect(f.catalogRequests.map(url => new URL(url).searchParams.get("deferDeepseek"))).toEqual(["1", null]);
   } finally { await f.close(); }
 });
 

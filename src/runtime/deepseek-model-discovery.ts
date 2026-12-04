@@ -7,23 +7,23 @@ import { DeepSeekDesktopSourceError, resolveDeepSeekConfigHome } from "./deepsee
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { parseDeepSeekModelCatalog, type DeepSeekModelCatalog } from "../codex/deepseek-models.js";
 import { DEEPSEEK_HARNESS_PROFILE, prepareDeepSeekHarnessPrivateProfile, syncDeepSeekHarnessProfileRootFiles } from "../codex/deepseek-harness-profile.js";
-import { withFileMutex } from "../state/file-mutex.js";
+import { DEEPSEEK_CATALOG_PREPARATION_MS, DEEPSEEK_CATALOG_QUERY_MS } from "../client-protocol/deepseek-catalog-timing.js";
+import { FileMutexTimeoutError, withFileMutex } from "../state/file-mutex.js";
 import { DeepSeekHarnessProtocolClient } from "../codex/deepseek-harness-protocol.js";
 import { stopChild, waitForStartupUrl, type DeepSeekHarnessChildProcess } from "../codex/deepseek-harness-host.js";
 import { deepseekParentGuardEnvironment } from "../codex/deepseek-parent-guard.js";
-import { spawnEngine } from "./engine-process.js";
+import { executableSignature, spawnEngine } from "./engine-process.js";
 import { resolveDeepSeekExecutable } from "./deepseek-executable.js";
 import { modelDiscoveryEnabled } from "./cli-model-discovery.js";
 
-// Each read copies a private home and cold-starts `dsh web`. A passive read keeps the original budget,
-// inside the 10 s Bot RPC. An explicit refresh, or any read after a failed one, gets a longer budget
-// (REFRESH_DEADLINE_MS, chosen from measured cold starts; see docs/client/deepseek-model-settings.md).
+// Existing Bot settings run inside a short Gateway RPC. New Bot reads go directly to the Hub.
 const PASSIVE_DEADLINE_MS = 7000;
 export const DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS = 12_000;
 const REFRESH_DEADLINE_MS = DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS;
 // A replacing read first waits this long for the previous child to exit and its private home to go.
 const RECLAIM_WAIT_MS = 3000;
 const unavailable = (): DeepSeekModelCatalog => ({ status: "unavailable", models: [] });
+const timedOut = (): DeepSeekModelCatalog => ({ status: "unavailable", models: [], failureReason: "timeout" });
 type Entry = {
   promise: Promise<DeepSeekModelCatalog>; answered: boolean; status?: DeepSeekModelCatalog["status"]; expires: number;
   reclaimed: boolean; whenReclaimed: Promise<void>;
@@ -31,12 +31,20 @@ type Entry = {
 const cache = new Map<string, Entry>();
 export type DeepSeekDiscoveryTiming = {
   source?: DeepSeekConfigSource;
+  /** Hub freshness owns settled results while ongoing reads are shared. */
+  reread?: boolean;
   deadlineMs?: number; refreshDeadlineMs?: number; reclaimWaitMs?: number;
+  /** When set, lock and profile preparation have a separate deadline before the CLI query starts. */
+  preparationDeadlineMs?: number;
   /** A persistent private home for catalog reads, shared by every process of one Host and used one read at a
    * time. Its profile mirror is kept between reads, so an unchanged shared profile is not copied again.
    * Without it each read copies the profile into a new temporary home, as before. */
   catalogHome?: string;
 };
+export function windowsDeepSeekCreationTiming(platform: NodeJS.Platform): DeepSeekDiscoveryTiming {
+  if (platform !== "win32") return {};
+  return { preparationDeadlineMs: DEEPSEEK_CATALOG_PREPARATION_MS, deadlineMs: DEEPSEEK_CATALOG_QUERY_MS, refreshDeadlineMs: DEEPSEEK_CATALOG_QUERY_MS };
+}
 const settledWithin = (promise: Promise<void>, ms: number) => new Promise<boolean>(resolve => {
   const timer = setTimeout(() => resolve(false), Math.max(0, ms)); timer.unref?.();
   void promise.then(() => { clearTimeout(timer); resolve(true); });
@@ -74,22 +82,23 @@ export async function discoverDeepSeekModels(env: NodeJS.ProcessEnv = process.en
       ? path.join(timing.catalogHome, "desktop", createHash("sha256").update(home).digest("hex").slice(0, 16))
       : timing.catalogHome;
     const signatures = await Promise.all([...CONFIG_FILES, `profiles/${source}/cordis.patch.yml`, `profiles/${source}/package.json`].map(async name => {
-      try { const info = await stat(path.join(home, name)); return [name, info.size, info.mtimeMs, info.ino]; }
+      try { const info = await stat(path.join(home, name)); return [name, info.size, info.mtimeMs, info.ctimeMs, info.ino]; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return [name, null]; throw error; }
     }));
-    const key = createHash("sha256").update(JSON.stringify([executable, source, home, env, cwd, signatures, catalogHome])).digest("hex");
+    const key = createHash("sha256").update(JSON.stringify([executableSignature(executable, env), source, home, env, cwd, signatures, catalogHome])).digest("hex");
     const current = cache.get(key);
     // One read per configuration at a time: a read that has not answered yet is joined, refreshes included.
     if (current && !current.answered) return current.promise;
     // A passive read may reuse a recent answer. An explicit refresh never does, and a failure is never
     // reused: the next read (typically the user's "reload") is a real, new read.
     const failed = current?.status === "unavailable";
-    if (current && !fresh && !failed && current.expires > Date.now()) return current.promise;
+    if (current && !fresh && !timing.reread && !failed && current.expires > Date.now()) return current.promise;
     if (!current && cache.size >= 16) {
       const reclaimed = [...cache].find(([, entry]) => entry.answered && entry.reclaimed);
       if (reclaimed) cache.delete(reclaimed[0]); else return unavailable();
     }
-    const deadline = Date.now() + (fresh || failed ? timing.refreshDeadlineMs ?? REFRESH_DEADLINE_MS : timing.deadlineMs ?? PASSIVE_DEADLINE_MS);
+    const queryBudget = fresh || failed ? timing.refreshDeadlineMs ?? REFRESH_DEADLINE_MS : timing.deadlineMs ?? PASSIVE_DEADLINE_MS;
+    const deadline = Date.now() + (timing.preparationDeadlineMs ?? queryBudget);
     let reclaim!: () => void;
     const entry: Entry = { promise: Promise.resolve(unavailable()), answered: false, expires: 0, reclaimed: false,
       whenReclaimed: new Promise<void>(resolve => { reclaim = () => { entry.reclaimed = true; resolve(); }; }) };
@@ -97,9 +106,9 @@ export async function discoverDeepSeekModels(env: NodeJS.ProcessEnv = process.en
       // Never overlap a replaced read's child or private home. If it does not finish exiting within the
       // bounded wait, answer unavailable without starting another; this entry is reclaimed with it.
       if (current && !current.reclaimed && !await settledWithin(current.whenReclaimed, Math.min(timing.reclaimWaitMs ?? RECLAIM_WAIT_MS, deadline - Date.now()))) {
-        void current.whenReclaimed.then(reclaim); return unavailable();
+        void current.whenReclaimed.then(reclaim); return timedOut();
       }
-      return await readCatalog(executable, home, source, env, cwd, deadline, reclaim, catalogHome);
+      return await readCatalog(executable, home, source, env, cwd, deadline, reclaim, catalogHome, timing.preparationDeadlineMs !== undefined ? queryBudget : undefined);
     })().catch(() => { reclaim(); return unavailable(); }).then(result => {
       entry.answered = true; entry.status = result.status; entry.expires = Date.now() + (result.status === "ready" ? 30_000 : 1000);
       return result;
@@ -119,7 +128,7 @@ const TEMPORARY_PREFIX = "tarobird-dsh-catalog-";
 /** A temporary home this old is no read's any more: the longest read ends within seconds. */
 const ABANDONED_TEMPORARY_MS = 60 * 60_000;
 
-async function readCatalog(executable: string, sharedHome: string, source: DeepSeekConfigSource, env: NodeJS.ProcessEnv, cwd: string | undefined, deadline: number, closed: () => void, catalogHome?: string): Promise<DeepSeekModelCatalog> {
+async function readCatalog(executable: string, sharedHome: string, source: DeepSeekConfigSource, env: NodeJS.ProcessEnv, cwd: string | undefined, preparationDeadline: number, closed: () => void, catalogHome?: string, queryBudget?: number): Promise<DeepSeekModelCatalog> {
   const abort = new AbortController();
   let child: DeepSeekHarnessChildProcess | undefined, protocol: DeepSeekHarnessProtocolClient | undefined;
   let finished: Promise<void> | undefined, timer: ReturnType<typeof setTimeout> | undefined;
@@ -128,11 +137,26 @@ async function readCatalog(executable: string, sharedHome: string, source: DeepS
   // cleaning up continue afterwards, and only then is this read reclaimed.
   let deliver!: (catalog: DeepSeekModelCatalog) => void;
   const delivered = new Promise<DeepSeekModelCatalog>(resolve => { deliver = resolve; });
+  let deadline = preparationDeadline;
+  const armTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      deliver(timedOut());
+      abort.abort();
+      if (child) void stop();
+    }, Math.max(1, deadline - Date.now()));
+  };
+  armTimer();
   const query = async (home: string, workspace: string) => {
-    if (abort.signal.aborted) throw new Error("catalog_timeout");
+    if (abort.signal.aborted || Date.now() >= preparationDeadline) throw new Error("catalog_timeout");
+    if (queryBudget !== undefined) {
+      deadline = Date.now() + queryBudget;
+      armTimer();
+    }
     if (source === "desktop" && !(await lstat(path.join(home, "profiles", "web", "package.json")).catch(() => undefined))?.isFile()) {
       throw new DeepSeekDesktopSourceError();
     }
+    if (abort.signal.aborted) throw new Error("catalog_timeout");
     child = spawnEngine(executable, ["web", "--no-open", "--host", "127.0.0.1", "--port", "0"], {
       cwd: workspace, env: deepseekParentGuardEnvironment({ ...env, DSH_HOME: home }), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     }) as unknown as DeepSeekHarnessChildProcess;
@@ -146,10 +170,12 @@ async function readCatalog(executable: string, sharedHome: string, source: DeepS
   };
   // Cleanup waits for preparation too; a timed-out profile copy must never
   // recreate files after its home has already been cleaned.
-  const work = (catalogHome ? persistentRead(catalogHome, sharedHome, source, cwd, deadline, abort.signal, query, stop) : temporaryRead(sharedHome, source, cwd, abort.signal, query, stop))
+  const work = (catalogHome ? persistentRead(catalogHome, sharedHome, source, cwd, preparationDeadline, abort.signal, query, stop) : temporaryRead(sharedHome, source, cwd, abort.signal, query, stop))
     .finally(() => { clearTimeout(timer); closed(); });
-  const timeout = new Promise<DeepSeekModelCatalog>(resolve => { timer = setTimeout(() => { abort.abort(); if (child) void stop(); resolve(unavailable()); }, Math.max(1, deadline - Date.now())); });
-  return await Promise.race([delivered, work.then(unavailable, error => error instanceof DeepSeekDesktopSourceError ? { ...unavailable(), sourceUnavailable: true as const } : unavailable()), timeout]);
+  return await Promise.race([delivered, work.then(unavailable, error => {
+    if (abort.signal.aborted || Date.now() >= deadline || error instanceof FileMutexTimeoutError || (error instanceof Error && error.message === "catalog_timeout")) return timedOut();
+    return error instanceof DeepSeekDesktopSourceError ? { ...unavailable(), sourceUnavailable: true as const } : unavailable();
+  })]);
 }
 
 type Query = (home: string, workspace: string) => Promise<void>;
@@ -203,7 +229,7 @@ async function persistentRead(catalogHome: string, sharedHome: string, source: D
       await stop();
       await scrubCatalogHome(home).catch(() => {});
     }
-  }, { waitTimeoutMs: Math.max(1, deadline - Date.now()) });
+  }, { signal, waitTimeoutMs: Math.max(1, deadline - Date.now()) });
 }
 
 /** Keep only the package mirror between reads: credentials, configuration,

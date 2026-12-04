@@ -28,7 +28,7 @@ it("keeps exact provider/model identities and never conflates off with default o
 it("distinguishes no models from provider failure and omits failure details", () => {
   expect(parseDeepSeekModelCatalog({ ...catalog, groups: [], routableProviders: [] }).status).toBe("no-models");
   const failed = parseDeepSeekModelCatalog({ ...catalog, failures: [{ id: "other", name: "Other", message: "private credential/path" }] });
-  expect(failed.status).toBe("unavailable"); expect(failed.models).toHaveLength(2);
+  expect(failed).toMatchObject({ status: "unavailable", failureReason: "provider_failure" }); expect(failed.models).toHaveLength(2);
   expect(JSON.stringify(failed)).not.toMatch(/credential|path|secretMapping|apiKey/);
   expect(parseDeepSeekModelCatalog({ groups: [] }).status).toBe("unavailable");
 });
@@ -55,7 +55,7 @@ it('bounds native startup and closes the temporary child/home without a fallback
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-catalog-timeout-')); dirs.push(root);
   const trace = path.join(root, 'trace.jsonl');
   const result = await discoverDeepSeekModels({ ...process.env, TAROBOT_MODEL_DISCOVERY: '1', DSH_EXECUTABLE: path.resolve('tests/fixtures/deepseek-models.mjs'), DSH_HOME: path.join(root, 'shared'), DSH_FIXTURE_STARTUP: 'hang', DSH_FIXTURE_TRACE: trace }, root);
-  expect(result).toEqual({ status: 'unavailable', models: [] });
+  expect(result).toEqual({ status: 'unavailable', models: [], failureReason: 'timeout' });
   const events = (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   expect(events).toHaveLength(1);
   await expect.poll(() => { try { process.kill(events[0].pid, 0); return true; } catch { return false; } }, { timeout: 1500 }).toBe(false);
@@ -77,7 +77,7 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 it.each([false, true])("a reload right after a timed-out read really reads again once the old child is reclaimed (refresh=%s)", async fresh => {
   const f = await rereadFixture();
   await f.setMode("hang");
-  expect(await f.read(false, { deadlineMs: 300 })).toEqual({ status: "unavailable", models: [] });
+  expect(await f.read(false, { deadlineMs: 300 })).toEqual({ status: "unavailable", models: [], failureReason: "timeout" });
   await f.setMode("");
   // Immediately, while the timed-out child may still be stopping: no reuse of the failure, no overlap.
   expect((await f.read(fresh)).status).toBe("ready");
@@ -106,7 +106,7 @@ it("does not start another child while the old one is still exiting past the bou
   const f = await rereadFixture();
   await f.setMode("hang slow-exit"); await f.read(false, { deadlineMs: 300 }); await f.setMode("");
   // The old child ignores SIGTERM until the kill grace ends; a 20 ms wait cannot see it reclaimed.
-  expect(await f.read(true, { reclaimWaitMs: 20 })).toEqual({ status: "unavailable", models: [] });
+  expect(await f.read(true, { reclaimWaitMs: 20 })).toEqual({ status: "unavailable", models: [], failureReason: "timeout" });
   expect(await f.starts()).toHaveLength(1);
   await expect.poll(async () => (await f.read(true)).status, { timeout: 8000 }).toBe("ready");
   const starts = await f.starts();
@@ -121,6 +121,27 @@ it("gives an explicit refresh, and a reload after a failure, the longer startup 
   resetDeepSeekModelDiscoveryForTest();
   expect((await f.read(true, timing)).status).toBe("ready");
 }, 20_000);
+
+it("lets Windows New Bot finish a cold CLI launch after spending its preparation budget on the mirror lock", async () => {
+  const { windowsDeepSeekCreationTiming } = await import("../src/runtime/deepseek-model-discovery.js");
+  const { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } = await import("../src/client-protocol/deepseek-catalog-timing.js");
+  const { withFileMutex } = await import("../src/state/file-mutex.js");
+  const budgets = windowsDeepSeekCreationTiming("win32");
+  expect(budgets.deadlineMs).toBeGreaterThanOrEqual(25_000);
+  expect(budgets.refreshDeadlineMs).toBeGreaterThanOrEqual(30_000);
+  expect(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS).toBeGreaterThan(budgets.preparationDeadlineMs! + budgets.refreshDeadlineMs!);
+  expect(windowsDeepSeekCreationTiming("darwin")).toEqual({});
+  const f = await rereadFixture(), catalogHome = path.join(f.workspace, "mirror");
+  await mkdir(catalogHome);
+  await f.setMode("delay-600");
+  let read!: Promise<Awaited<ReturnType<typeof f.read>>>;
+  await withFileMutex(path.join(catalogHome, "catalog"), async () => {
+    read = f.read(true, { catalogHome, preparationDeadlineMs: 5_000, refreshDeadlineMs: 1_250 });
+    await new Promise(resolve => setTimeout(resolve, 1_300));
+  });
+  expect((await read).status).toBe("ready");
+  expect(await f.starts()).toHaveLength(1);
+}, 10_000);
 
 it("keeps the Hub's model/effort RPC budget above the explicit DeepSeek refresh budget", async () => {
   const { DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS } = await import("../src/runtime/deepseek-model-discovery.js");

@@ -79,7 +79,8 @@ import { runtimeHostId } from "./host-registry.js";
 import { isEdgeTlsRoute, isRelayRoute, orderedRoutes, localRoutesSchema, deploymentSchema, deploymentMatchesRoutes, type Deployment, type RouteHealth } from "../../src/client-protocol/routes.js";
 import { HOST_CLOUDFLARE_CAPABILITY, HOST_CLOUDFLARE_PATH, HOST_CLOUDFLARE_QUICK_PATH, cloudflareQuickActionProofText, cloudflareQuickActionSchema, cloudflareUpdateProofText, cloudflareUpdateSchema, cloudflareViewSchema, type CloudflareQuickAction, type CloudflareUpdate, type CloudflareView } from "../../src/client-protocol/cloudflare.js";
 import { avatarSchema, avatarKey, profileUserSchema, type ProfileAvatar, type ProfileCache, type AvatarTarget } from "../../src/client-protocol/avatars.js";
-import type { CreateBotInput } from "../../src/client-protocol/bots.js";
+import { BOT_CATALOG_FAILURE_REASON_QUERY, type CreateBotInput } from "../../src/client-protocol/bots.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../../src/client-protocol/deepseek-catalog-timing.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { FrameReader } from "../../src/client-protocol/fragments.js";
@@ -1434,7 +1435,9 @@ export class HubConnection {
     return value;
   }
   async createBot(input: CreateBotInput): Promise<Bot> {
-    const bot = botSchema.parse(await this.http("/api/bots", { method: "POST", body: JSON.stringify(input), signal: timeoutSignal(20_000) }));
+    const deepseek = input.engine === "deepseek";
+    const route = deepseek ? `/api/bots?${BOT_CATALOG_FAILURE_REASON_QUERY}=1` : "/api/bots";
+    const bot = botSchema.parse(await this.http(route, { method: "POST", body: JSON.stringify(input), signal: timeoutSignal(deepseek ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : 20_000) }));
     // A newer online status may arrive before this HTTP response.
     if (!this.state.deletedBots?.some(b => b.id === bot.id) && !this.state.bots.some((b) => b.id === bot.id)) this.update({ bots: [...this.state.bots, bot] });
     return this.state.bots.find((b) => b.id === bot.id) ?? bot;

@@ -8,9 +8,9 @@ import type { ModelSettings } from "../client-protocol/model.js";
 import { discoverCliModels } from "./cli-model-discovery.js";
 import { discoverPiModels } from "./pi-model-discovery.js";
 import { discoverOmpModels } from "./omp-model-discovery.js";
-import { discoverDeepSeekModels } from "./deepseek-model-discovery.js";
+import { discoverDeepSeekModels, windowsDeepSeekCreationTiming } from "./deepseek-model-discovery.js";
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
-import { findDeepSeekModel } from "../codex/deepseek-models.js";
+import { findDeepSeekModel, type DeepSeekCatalogFailure } from "../codex/deepseek-models.js";
 
 export function modelEffortChoices(engine: InstanceEngine, model: string, discovered: ModelSettings["choices"] = []): ModelSettings["customEfforts"] {
   if (engine === "deepseek") return findDeepSeekModel(discovered, model)?.efforts ?? [""];
@@ -28,10 +28,11 @@ export type ModelCatalogRead = {
   /** False when the engine did not answer and the choices are this release's fallback. */
   answered: boolean;
   deepseekSourceUnavailable?: true;
+  failureReason?: DeepSeekCatalogFailure;
 };
 export type ModelCatalogOptions = {
-  /** Skip the other engines' short-lived discovery caches, joining a read in
-   * progress; the Hub's catalog cache owns their freshness. */
+  /** Skip settled results in short-lived discovery caches while joining an
+   * in-progress read. The Hub catalog owns freshness for these requests. */
   reread?: boolean;
   /** DeepSeek's persistent catalog home. A managed Bot shares its Host's. */
   deepseekCatalogHome?: string;
@@ -50,8 +51,9 @@ export async function readModelCatalogAnswer(engine: InstanceEngine, env = proce
   const reread = options.reread ?? false;
   if (engine === "deepseek") {
     const catalogHome = options.deepseekCatalogHome ?? (env.TAROBOT_HOST_DIR?.trim() ? deepseekCatalogHome(env.TAROBOT_HOST_DIR.trim()) : undefined);
-    const result = await discoverDeepSeekModels(env, cwd, fresh, { catalogHome, source: options.deepseekConfigSource }), selected = result.models.find(model => model.id === result.defaultModel);
-    return { choices: [{ id: "", ...(selected ? { label: `${selected.provider} / ${selected.label}`, provider: selected.provider, modelId: selected.modelId } : {}), efforts: selected?.efforts ?? [""] }, ...result.models], status: result.status, answered: result.status !== "unavailable", ...(result.sourceUnavailable ? { deepseekSourceUnavailable: true } : {}) };
+    const timing = reread ? windowsDeepSeekCreationTiming(process.platform) : {};
+    const result = await discoverDeepSeekModels(env, cwd, fresh, { ...timing, catalogHome, source: options.deepseekConfigSource, reread }), selected = result.models.find(model => model.id === result.defaultModel);
+    return { choices: [{ id: "", ...(selected ? { label: `${selected.provider} / ${selected.label}`, provider: selected.provider, modelId: selected.modelId } : {}), efforts: selected?.efforts ?? [""] }, ...result.models], status: result.status, answered: result.status !== "unavailable", ...(result.failureReason ? { failureReason: result.failureReason } : {}), ...(result.sourceUnavailable ? { deepseekSourceUnavailable: true } : {}) };
   }
   if (engine === "pi") {
     const result = await (reread ? discoverPiModels(env, cwd, true) : discoverPiModels(env, cwd)), selected = result.models.find(model => model.id === result.defaultModel);

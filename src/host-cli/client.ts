@@ -8,6 +8,7 @@ import { botRoleSchema } from "../client-protocol/dispatch.js";
 import { CHUNK_BYTES, idSchema, MAX_FRAME_BYTES, pairingSchema } from "../client-protocol/index.js";
 import { CROSS_HOST_GROUPS_CAPABILITY } from "../client-protocol/group-members.js";
 import { nodeFrameReader } from "../client-protocol/fragments-node.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../client-protocol/deepseek-catalog-timing.js";
 import { BOT_LOCAL_REQUEST_TIMEOUT_MS } from "../client-protocol/bot-messages.js";
 import { boundDeviceActionStatement, deviceActionProofText, type DeviceAction, type DeviceActionProof } from "../client-protocol/device-actions.js";
 import { deviceProof, hashSecret, parsePublicKey, serverProof } from "../hub/auth.js";
@@ -180,14 +181,19 @@ export class LocalHostClient {
   async request<T = unknown>(route: string, method = "GET", body?: unknown): Promise<T> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload && Buffer.byteLength(payload) > (route === "/api/bot-messages/local" ? 12 * 1024 * 1024 : MAX_REPLY_BYTES)) throw new HostCliError("cli_request_too_large");
-    return this.exchange<T>(route, method, payload === undefined ? undefined : Buffer.from(payload), "application/json");
+    const windowsCatalog = process.platform === "win32" && (
+      (method === "GET" && route.split("?", 1)[0] === "/api/bots/catalog") ||
+      (method === "POST" && route === "/api/bots" && body !== null && typeof body === "object" && "engine" in body && body.engine === "deepseek")
+    );
+    const timeoutMs = route === "/api/bot-messages/local" ? BOT_LOCAL_REQUEST_TIMEOUT_MS : windowsCatalog ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : TIMEOUT_MS;
+    return this.exchange<T>(route, method, payload === undefined ? undefined : Buffer.from(payload), "application/json", timeoutMs);
   }
   /** One upload chunk to the same authenticated upload API the App uses. */
   async putChunk<T = unknown>(route: string, bytes: Buffer): Promise<T> {
     if (!/^\/api\/uploads\/[A-Za-z0-9_-]+\/\d+$/.test(route) || bytes.length > CHUNK_BYTES) throw new HostCliError("cli_request_too_large");
     return this.exchange<T>(route, "PUT", bytes, "application/octet-stream");
   }
-  private async exchange<T>(route: string, method: string, payload: Buffer | undefined, contentType: string): Promise<T> {
+  private async exchange<T>(route: string, method: string, payload: Buffer | undefined, contentType: string, timeoutMs = TIMEOUT_MS): Promise<T> {
     if (this.closed) throw new HostCliError("cli_client_closed");
     if (Date.now() >= this.ready.expiresAt) throw new HostCliError("session_expired");
     if (!/^\/api\/[A-Za-z0-9_/?=&.%+-]+$/.test(route) || route.includes("..")) throw new HostCliError("cli_invalid_api_path");
@@ -207,7 +213,7 @@ export class LocalHostClient {
           } catch (error) { reject(error); }
         });
       });
-      const timer = setTimeout(() => request.destroy(new HostCliError("cli_request_timeout")), route === "/api/bot-messages/local" ? BOT_LOCAL_REQUEST_TIMEOUT_MS : TIMEOUT_MS);
+      const timer = setTimeout(() => request.destroy(new HostCliError("cli_request_timeout")), timeoutMs);
       request.on("close", () => clearTimeout(timer)); request.on("error", reject); request.end(payload);
     });
   }

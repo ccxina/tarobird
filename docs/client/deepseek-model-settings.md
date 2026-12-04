@@ -25,9 +25,8 @@ Discovery uses the configured executable, environment, workspace and web
 profile. A Host (and every managed Bot, through `TAROBOT_HOST_DIR`) reads in one
 persistent private home, `<host directory>/deepseek-catalog/home`, one read at a
 time across processes (a file mutex). The first read mirrors the whole shared
-web profile into it, as a Bot's own start does (about 40 s and 514 MB on the
-Windows machine measured with a 511 MB shared profile; DeepSeek shows as
-unavailable until it is done). Later reads compare a signature of the
+web profile into it, as a Bot's own start does. A 511 MB shared profile took
+about 40 seconds and 514 MB to mirror on a previously measured Windows host. Later reads compare a signature of the
 shared packages (root entry names, each package directory and manifest, the
 package managers' records) and, while it is unchanged, only refresh the
 profile's root files; a package file edited in place without any of those
@@ -44,22 +43,34 @@ The Hub keeps each engine's list for five minutes and then serves it, marked
 stale, while one replacement is read; an unanswered read is retried no sooner
 than 15 seconds later, so opening New Bot again does not start dsh each time.
 "Refresh models" asks the Hub for a new read of that engine (`refresh=<engine>`
-on `/api/bots/catalog`), and creating a DeepSeek Bot always reads again.
+on `/api/bots/catalog`). DeepSeek Bot creation reuses a complete catalog that
+answered within two minutes for the same executable, environment, workspace
+and source configuration. If another read for that configuration is already
+in progress, creation waits for it. An expired, incomplete or missing catalog
+requires a new read. A provider, model or effort that the resulting catalog
+cannot verify prevents registration.
 
 Reads of one configuration never overlap: a read that has not answered is
 joined, including by a refresh. A passive read may reuse a ready answer for 30
 seconds. Bot model settings and the composer send an explicit refresh when the
 user clicks Reload. The Hub passes the refresh flag to Gateways that advertise
 support for it. An older connected Gateway still rereads settings through its
-ordinary catalog path. Explicit refresh on a capable Gateway, changing model
-settings and creating a Bot perform a native read. Sending unchanged model settings uses the passive catalog and
+ordinary catalog path. Explicit refresh on a capable Gateway and changing model
+settings perform a native read. Sending unchanged model settings uses the passive catalog and
 leaves the stored settings intact. Failed answers are retried on the next read. A replacing read first waits up to three seconds for the previous child to
 exit and its private home to be removed; if that does not happen, it answers
-unavailable without starting another child. Passive reads keep a seven-second
-startup budget. Explicit refreshes and reads after a failure get twelve seconds,
-counted from the request and including that wait; the Hub gives model and
-effort RPCs fifteen seconds so such a refresh is not reported as an unconfirmed
-save.
+unavailable without starting another child.
+
+For New Bot on Windows, the lock wait and private profile preparation share a
+60-second budget. Once the mirror is ready, DSH gets a separate 30 seconds to
+start and return the catalog, on both first open and explicit reload. A New Bot
+form on an updated Host defers the initial DSH probe until DeepSeek is selected.
+A deadline expiry prompts a retry. A provider-reported failure prompts the user
+to check that provider. Unknown errors retain neutral guidance.
+
+Existing Bot settings read through the Gateway RPC. Passive reads keep a
+seven-second budget and explicit refreshes or retries get twelve seconds.
+The Hub gives model and effort RPCs eighteen seconds.
 
 The twelve-second budget comes from cold reads of DSH 0.2.2-rc.5 with synthetic
 providers on a 10-core Apple Silicon Mac (2026-11-21), all under other load:

@@ -35,6 +35,10 @@ export type CreateBotInput = z.infer<typeof createBotSchema>;
 export const botNameSchema = z.object({ name: z.string() }).strict();
 export const renameBotSchema = z.object({ name: z.string().trim().min(1).max(100) }).extend({ expectedName: z.string() }).strict();
 export type RenameBotInput = z.infer<typeof renameBotSchema>;
+// GET and POST opt in so earlier clients retain their catalog and error contracts.
+export const BOT_CATALOG_FAILURE_REASON_QUERY = "includeCatalogFailureReason";
+export const BOT_CATALOG_DEFER_DEEPSEEK_QUERY = "deferDeepseek";
+export type BotCatalogFailureReason = "timeout" | "provider_failure";
 export type BotCatalog = {
   deepseekConfigSource?: z.infer<typeof deepseekConfigSourceSchema>;
   engines: {
@@ -45,6 +49,9 @@ export type BotCatalog = {
     defaultEffort: string;
     deepseekSourceUnavailable?: true;
     catalogStatus?: "ready" | "no-models" | "unavailable";
+    catalogFailureReason?: BotCatalogFailureReason;
+    /** Availability was checked; read this engine’s models before enabling creation. */
+    catalogDeferred?: true;
     permissions?: { defaultChoice: PermissionChoice; choices: PermissionOption[] };
   }[];
   customAgents?: CustomAgentEntry[];
