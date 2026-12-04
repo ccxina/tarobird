@@ -91,7 +91,7 @@ export function shareMessages(previous: readonly Message[], next: Message[]): Me
 /** Coalesce updates and reuse the read slot when returning to a conversation. */
 export function useConversationMessages(connection: HubConnection, conversationId: string, visible: boolean, scoped = false) {
   const [view, setView] = useState<View>();
-  const pending = useRef(new WeakMap<HubConnection, Map<string, Promise<Message[]>>>());
+  const pending = useRef(new WeakMap<HubConnection, Map<string, Promise<readonly Message[]>>>());
   const request = useRef<() => void>(() => {});
   const retry = useCallback(() => request.current(), []);
   useEffect(() => {
@@ -140,11 +140,14 @@ export function useConversationMessages(connection: HubConnection, conversationI
           }
           immediate = false;
           dirty = false;
-          let reading: Promise<Message[]> | undefined;
+          let reading: Promise<readonly Message[]> | undefined;
           const started = performance.now();
           try {
             const readRevision = connection.state.cacheRevision;
-            reading = connection.cache.messages(conversationId);
+            const snapshot = peekCachedMessages(connection, conversationId);
+            // The cache replaces snapshots on mutation. Reading that immutable
+            // snapshot lets the filter reuse work across views and revisions.
+            reading = snapshot ? Promise.resolve(snapshot) : connection.cache.messages(conversationId);
             inFlight.set(conversationId, reading);
             const messages = await reading;
             const lineage = messageHistoryLineage(messages);
