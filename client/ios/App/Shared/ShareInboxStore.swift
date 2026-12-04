@@ -101,8 +101,29 @@ final class ShareInboxStore {
         #if os(iOS)
         try fm.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: target.path)
         #endif
-        let safeName = String(name.replacingOccurrences(of: "[\\\\/\\p{Cc}]", with: "_", options: .regularExpression).prefix(255))
-        return ["name": safeName.isEmpty || safeName == "." || safeName == ".." ? "shared-file" : safeName, "type": String(mime.prefix(200)), "size": size]
+        let safeName = name.replacingOccurrences(of: "[\\\\/\\p{Cc}]", with: "_", options: .regularExpression)
+        return ["name": Self.fitFileName(safeName), "type": String(mime.prefix(200)), "size": size]
+    }
+    private static func fitFileName(_ name: String) -> String {
+        if name.isEmpty || name == "." || name == ".." { return "shared-file" }
+        // The JavaScript share reader and the Hub upload schema count Unicode scalars.
+        let limit = 255
+        if name.unicodeScalars.count <= limit { return name }
+        var stem = name, suffix = ""
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex,
+           name[dot...].unicodeScalars.count < limit {
+            stem = String(name[..<dot])
+            suffix = String(name[dot...])
+        }
+        let available = limit - suffix.unicodeScalars.count
+        var prefix = "", length = 0
+        for character in stem {
+            length += character.unicodeScalars.count
+            if length > available { break }
+            prefix.append(character)
+        }
+        if prefix.isEmpty { prefix = String("shared-file".prefix(available)) }
+        return prefix + suffix
     }
     func chunk(_ id: String, index: Int, offset: Int, length: Int) throws -> String {
         let item = try read(id)

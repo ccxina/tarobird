@@ -4,11 +4,34 @@ import { assertMessageTextSize } from "./message-validation.js";
 import { idSchema, textSchema, fileSizeSchema, type ClientFrame } from "../../src/client-protocol/index.js";
 import type { UploadSource } from "./files.js";
 
+const SHARE_FILENAME_LIMIT = 255;
+
+function fitShareFileName(name: string): string {
+  // Older iOS writers capped Swift Characters. One Character can contain
+  // several Unicode scalars, which the Client and upload schemas count separately.
+  if ([...name].length <= SHARE_FILENAME_LIMIT) return name;
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot) : "";
+  const extensionLength = [...extension].length;
+  const suffix = extensionLength < SHARE_FILENAME_LIMIT ? extension : "";
+  const stem = suffix ? name.slice(0, dot) : name;
+  const limit = SHARE_FILENAME_LIMIT - [...suffix].length;
+  // Older WebViews can still truncate safely at a Unicode scalar boundary.
+  if (typeof Intl.Segmenter !== "function") return [...stem].slice(0, limit).join("") + suffix;
+  let prefix = "", length = 0;
+  for (const { segment } of new Intl.Segmenter().segment(stem)) {
+    length += [...segment].length;
+    if (length > limit) break;
+    prefix += segment;
+  }
+  return (prefix || "shared-file".slice(0, limit)) + suffix;
+}
+
 // mentions is optional: group/topic shares pin the chosen reply Bots, direct and legacy pins carry none.
 export const shareDeliverySchema = z.object({ hubKey: z.string().min(1).max(512), deviceId: idSchema, conversationId: idSchema, text: textSchema, mentions: z.array(idSchema).min(1).max(64).optional() });
 export const sharedItemSchema = z.object({
   id: z.string().uuid(), createdAt: z.number().finite(), text: textSchema,
-  files: z.array(z.object({ name: z.string().min(1).max(255), type: z.string().max(200), size: fileSizeSchema })).max(64),
+  files: z.array(z.object({ name: z.string().min(1).transform(fitShareFileName).pipe(z.string().max(SHARE_FILENAME_LIMIT)), type: z.string().max(200), size: fileSizeSchema })).max(64),
   error: z.string().max(500).optional(), delivery: shareDeliverySchema.optional(),
 });
 export type SharedItem = z.infer<typeof sharedItemSchema>;
