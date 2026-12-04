@@ -1,3 +1,4 @@
+import { failedTurnUsage } from "../src/codex/adapter.js";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -251,6 +252,25 @@ describe("ClaudeStreamAdapter durable cost baselines", () => {
     restarted.children[0]!.send(ok(0.0135));
     await expect(resumed).resolves.toMatchObject({ usage: { inputTokens: 1000, costUsd: 0.0045 } });
     await restarted.adapter.destroy();
+  });
+
+  it("charges a nonretryable Claude failure once and leaves the next result only its delta", async () => {
+    const { adapter, children } = boot();
+    try {
+      const result = adapter.sendUserMessage("tarobot-503", { text: "sample", files: [] });
+      const failure = result.catch(error => error);
+      await waitFor(() => children[0]?.stdin.lines.length === 1);
+      children[0]!.send({ type: "system", subtype: "init" });
+      children[0]!.send({ ...ok(0.02), uuid: "failed-result", is_error: true, result: "Synthetic nonretryable error" });
+      const error = await failure;
+      expect(error).toMatchObject({ message: "Synthetic nonretryable error" });
+      expect(failedTurnUsage(error)).toMatchObject({ inputTokens: 1000, outputTokens: 100, costUsd: 0.02 });
+
+      const next = adapter.sendUserMessage("native-1", { text: "next", files: [] });
+      await waitFor(() => children[0]?.stdin.lines.length === 2);
+      children[0]!.send({ ...ok(0.03), uuid: "successful-result" });
+      await expect(next).resolves.toMatchObject({ usage: { costUsd: 0.01 } });
+    } finally { await adapter.destroy(); }
   });
 
   it("publishes no cost when the baseline cannot be saved, then charges that interval once", async () => {
