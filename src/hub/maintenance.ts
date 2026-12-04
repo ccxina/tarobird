@@ -138,42 +138,68 @@ export class HubMaintenance {
       const rows = await this.store.db.all<{ id: string }>("SELECT id FROM attachments a WHERE created_at<? AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=a.id)", [olderThan]);
       // Persist retirement before touching files. New messages/uploads cannot
       // acquire these IDs; a failed unlink retains the row for the next pass.
-      for (const { id } of rows) await this.store.db.run("INSERT OR IGNORE INTO retired_attachments VALUES(?)", [id]);
+      if (rows.length) await this.store.db.run(
+        "INSERT OR IGNORE INTO retired_attachments SELECT id FROM attachments a WHERE created_at<? AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=a.id)",
+        [olderThan],
+      );
       return rows.map((r) => r.id);
     });
     const directory = path.join(this.directory, "attachments");
     const files = await readdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
-    const fileId = attachmentFileId;
+    const filesById = new Map<string, string[]>();
+    for (const file of files) {
+      const id = attachmentFileId(file);
+      if (!id) continue;
+      const group = filesById.get(id);
+      if (group) group.push(file);
+      else filesById.set(id, [file]);
+    }
     let removed = 0;
     for (const id of ids) {
       try {
-        for (const file of files) if (fileId(file) === id) await rm(path.join(directory, file), { force: true });
+        for (const file of filesById.get(id) ?? []) await rm(path.join(directory, file), { force: true });
         await this.store.db.transaction(async () => {
           await this.store.db.run("DELETE FROM upload_chunks WHERE attachment_id=?", [id]);
           await this.store.db.run("DELETE FROM attachments WHERE id=? AND EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=attachments.id) AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=attachments.id)", [id]);
         });
+        filesById.delete(id);
         removed++;
       } catch (error) { await this.store.audit("attachment.gc_retry", "system", { id, code: (error as NodeJS.ErrnoException).code ?? "file_cleanup_failed" }); }
     }
-    // Owner-deleted attachments keep their row (messages show 附件已删除) but
-    // never their bytes: finish any purge that failed or was interrupted.
-    const deleted = new Set((await this.store.db.serial(() => this.store.db.all<{ attachment_id: string }>("SELECT attachment_id FROM retired_attachments"))).map(row => row.attachment_id));
-    for (const file of files) { const id = fileId(file); if (id && deleted.has(id)) await rm(path.join(directory, file), { force: true }).catch(() => undefined); }
-    // A crash after complete=1 but before unlinking upload chunks must not
-    // retain a second copy forever. Only exact complete attachment IDs qualify;
-    // incomplete/resumable uploads and final blobs are deliberately excluded.
-    const complete = new Set((await this.store.db.serial(() => this.store.db.all<{ id: string }>("SELECT id FROM attachments WHERE complete=1"))).map(row => row.id));
-    for (const file of files) {
-      const match = /^(att_[A-Za-z0-9_-]+)\.[0-9]+\.chunk$/.exec(file);
-      if (match && complete.has(match[1]!)) await rm(path.join(directory, file), { force: true }).catch(() => undefined);
-      const id = fileId(file);
-      if (id) await this.store.db.serial(async () => {
-        // Recover old installations' DB-first leftovers. New uploads insert
-        // their row before writing; recheck age and ownership under the guard.
-        if (await this.store.db.get("SELECT 1 FROM attachments WHERE id=?", [id])) return;
-        const target = path.join(directory, file), metadata = await lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
-        if (metadata?.isFile() && metadata.mtimeMs < olderThan) await rm(target, { force: true }).catch(() => undefined);
-      });
+    const observed = [...filesById.keys()];
+    for (let offset = 0; offset < observed.length; offset += 400) {
+      const batch = observed.slice(offset, offset + 400);
+      const membership = await this.store.db.serial(() => this.store.db.all<{
+        id: string; present: number; complete: number | null; retired: number;
+      }>(`WITH observed(id) AS (VALUES ${batch.map(() => "(?)").join(",")})
+        SELECT observed.id, a.id IS NOT NULL AS present, a.complete, r.attachment_id IS NOT NULL AS retired
+        FROM observed LEFT JOIN attachments a ON a.id=observed.id
+        LEFT JOIN retired_attachments r ON r.attachment_id=observed.id`, batch));
+      for (const { id, present, complete, retired } of membership) {
+        const group = filesById.get(id)!;
+        if (retired) {
+          // Owner-deleted attachments keep metadata for the message, but their
+          // bytes may remain after an interrupted purge.
+          for (const file of group) await rm(path.join(directory, file), { force: true }).catch(() => undefined);
+        } else if (complete) {
+          // A crash after complete=1 can leave redundant chunks, never the
+          // final blob or ordinary resumable chunks.
+          for (const file of group) {
+            if (/\.[0-9]+\.chunk$/.test(file)) await rm(path.join(directory, file), { force: true }).catch(() => undefined);
+          }
+        } else if (!present) {
+          await this.store.db.serial(async () => {
+            // A snapshot miss does not authorize removing bytes. New uploads
+            // insert their row first; recheck once per ID under the write guard.
+            if (await this.store.db.get("SELECT 1 FROM attachments WHERE id=?", [id])) return;
+            for (const file of group) {
+              const target = path.join(directory, file);
+              const metadata = await lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+              if (metadata?.isFile() && metadata.mtimeMs < olderThan) await rm(target, { force: true }).catch(() => undefined);
+            }
+          });
+        }
+      }
     }
     // Only new permits explicitly known never to have admitted a message can
     // expire with a physically removed upload. A used permit is still checked
