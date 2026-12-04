@@ -24,7 +24,7 @@
 .screen-rtc-video-active{display:block}
 .screen-viewport canvas:focus-visible{outline:2px solid var(--accent)}.screen-stale{opacity:.55}
 /* Controlling a computer whose picture shows its own pointer: one pointer only. */
-.screen-viewport canvas.screen-pointer-hidden{cursor:none}
+.screen-viewport canvas.screen-pointer-aim{cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13'%3E%3Ccircle cx='6.5' cy='6.5' r='4' fill='none' stroke='white' stroke-width='3'/%3E%3Ccircle cx='6.5' cy='6.5' r='4' fill='none' stroke='black'/%3E%3C/svg%3E") 6 6,crosshair}
 .screen-settings button,.remote-screen-panel button:not(.icon-button),.remote-screen-panel select,.screen-settings select{border:1px solid var(--border);border-radius:6px;background-color:var(--surface);color:var(--text);padding:5px 8px;font-size:12px}
 .remote-screen-panel button:disabled{opacity:.45}
 /* Retain the select chevron gutter across theme/panel stylesheet load order. */

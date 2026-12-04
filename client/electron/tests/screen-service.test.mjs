@@ -21,7 +21,7 @@ function sockets() {
   }
   return { FakeSocket, all, find: suffix => all.filter(s => s.url.endsWith(suffix)) };
 }
-async function lab(t, { startCapture, updating = () => false, attachTimeoutMs } = {}) {
+async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, cursor } = {}) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'screen-service-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   let hooks;
@@ -29,19 +29,19 @@ async function lab(t, { startCapture, updating = () => false, attachTimeoutMs } 
   const display = { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, rotation: 0, label: 'Display' };
   const electron = { screen: Object.assign(new EventEmitter(), { getAllDisplays: () => [display] }), powerMonitor: new EventEmitter(),
     systemPreferences: { getMediaAccessStatus: () => 'granted', isTrustedAccessibilityClient: () => true }, shell: {} };
-  const addon = { screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001' }), screenDisplayUuid: () => 'display',
+  const addon = { ...(cursor ? { screenCursorShape: () => cursor.shape } : {}), screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001' }), screenDisplayUuid: () => 'display',
     screenMouse() {}, screenReleaseAll: () => 0, screenMonitorStop() {}, screenMonitorPoll: () => ({ alive: false, foreign: 0, interrupted: 0 }) };
   const service = new ScreenService({ electron, addon, stateDir, platform: 'darwin', WebSocketClass: ws.FakeSocket, isUpdating: () => updating(), ...(attachTimeoutMs ? { attachTimeoutMs } : {}),
-    hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1234 }) },
+    hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1234, ...(cursor ? { capabilities: ['screen-quality-v1', 'screen-cursor-v1'] } : {}) }) },
     captureHost: callbacks => (hooks = callbacks, { start: async s => { capture.starts.push(s.sessionId); return startCapture?.(s); }, stop: id => capture.stops.push(id),
-      reset() {}, pause() {}, credit() {}, keyframe() {}, close() {} }) });
+      ...(cursor ? { cursorCapture: (...args) => { cursor.requests.push(args); return true; } } : {}), reset() {}, pause() {}, credit() {}, keyframe() {}, close() {} }) });
   t.after(() => service.dispose());
   await service.start(); await tick();
   const [control] = ws.find('/screen/v1/target');
   control.open(); control.receive({ type: 'registered', epoch: 'desktop_epoch', serverTime: Date.now() });
   const session = { id: 'screen_1', desktopId: service.desktopId, deviceId: 'viewer', deviceName: 'Viewer', generation: 'generation_1',
     display: service.status().desktop.displays[0], controlAllowed: true, state: 'connecting', createdAt: Date.now() };
-  control.receive({ type: 'start', session, mediaTicket: 'M'.repeat(43), streamGeneration: 1, codecs: ['h264'] });
+  control.receive({ type: 'start', session, mediaTicket: 'M'.repeat(43), streamGeneration: 1, codecs: ['h264'], ...(cursor ? { localCursor: true } : {}) });
   const [media] = ws.find('/screen/v1/target-media');
   return { service, control, media, capture, session, addon, hooks: () => hooks };
 }
@@ -105,10 +105,11 @@ test('an `attached` that arrives after an App update began ends the session inst
 });
 
 /** Attach, confirm one fresh frame and receive a Host lease with `poll` as the monitor. */
-async function leased(t, poll) {
-  const f = await lab(t);
+async function leased(t, poll, options) {
+  const f = await lab(t, options);
   f.addon.screenMonitorStart = () => {}; f.addon.screenMonitorPoll = poll;
   f.media.open(); f.media.receive({ type: 'attached', sessionId: f.session.id }); await tick();
+  if (options?.cursor) f.hooks().onMessage({ type: 'started', sessionId: f.session.id, canSeparateCursor: true });
   const captureMs = Date.now();
   f.hooks().onMessage({ type: 'frame', sessionId: f.session.id, sequence: 1, streamGeneration: 1, captureMs, geometryRevision: 1, bytes: new Uint8Array([1]) });
   f.control.receive({ type: 'ack', sessionId: f.session.id, frameSequence: 1, streamGeneration: 1 });
@@ -496,4 +497,22 @@ test('an install that begins before the socket opens sends no hello and backs of
   assert.ok(await waitFor(() => ws.all.length === 2));
   ws.all[1].open(); ws.all[1].receive({ type: 'registered', epoch: 'e', serverTime: Date.now() });
   assert.equal(service.status().registered, true);
+});
+
+test('a desktop lease switches to a separate cursor only on capture acknowledgement and restores it on release', async t => {
+  const cursor = { shape: 'text', requests: [] };
+  const f = await leased(t, () => ({ alive: true, foreign: 0, interrupted: 0 }), { cursor });
+  await settled(f.control);
+  const leaseId = 'L'.repeat(43);
+  assert.deepEqual(cursor.requests, [[f.session.id, leaseId, true]]);
+  const seen = () => f.control.sent.filter(event => event.type === 'cursor').map(event => event.shape);
+  assert.deepEqual(seen(), ['embedded']);
+  f.hooks().onMessage({ type: 'cursor-capture', sessionId: f.session.id, leaseId: 'old', separate: true });
+  assert.deepEqual(seen(), ['embedded']);
+  f.hooks().onMessage({ type: 'cursor-capture', sessionId: f.session.id, leaseId, separate: true });
+  assert.deepEqual(seen(), ['embedded', 'text']);
+  f.control.receive({ type: 'release', sessionId: f.session.id, reason: 'screen_control_stopped' });
+  assert.deepEqual(cursor.requests.at(-1), [f.session.id, leaseId, false]);
+  f.hooks().onMessage({ type: 'cursor-capture', sessionId: f.session.id, leaseId, separate: true });
+  assert.deepEqual(seen(), ['embedded', 'text']);
 });

@@ -5080,6 +5080,7 @@
   "未开启 · 当前使用 TCP": "Off · using TCP",
   "已连通": "Connected",
   "已开启 · 尚无查看会话": "On · no viewing session",
+  "本轮控制使用 TCP": "This control session uses TCP",
   "已开启 · 等待画面": "On · waiting for video",
   "连接屏幕后，可在查看器的性能数据覆盖层查看实际链路。": "Once connected, open the performance overlay in the viewer to see the active route.",
   "当前有查看会话正在使用 UDP。可在查看器的性能数据覆盖层查看本次会话的实际链路。": "A viewing session is using UDP. Open the performance overlay in the viewer to see its active route.",

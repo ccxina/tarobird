@@ -212,6 +212,11 @@ export class ScreenCaptureHost {
     return Promise.race([run, cancelled]);
   }
   /** True if the command reached the page (only once its start was sent). */
+  cursorCapture(sessionId, leaseId, enable) {
+    if (!this.#sessions.has(sessionId)) return false;
+    this.#send({ type: 'cursor-capture', sessionId, leaseId, enable });
+    return true;
+  }
   reset(sessionId, streamGeneration, geometryRevision) { if (!this.#sessions.has(sessionId)) return false; this.#send({ type: 'reset', sessionId, streamGeneration, geometryRevision }); return true; }
   pause(sessionId, paused, streamGeneration) { if (!this.#sessions.has(sessionId)) return false; this.#send({ type: 'pause', sessionId, paused, streamGeneration }); return true; }
   credit(sessionId, frameSequence, streamGeneration, heldMs) { if (this.#sessions.has(sessionId)) this.#send({ type: 'credit', sessionId, frameSequence, streamGeneration, ...(heldMs !== undefined ? { heldMs } : {}) }); }

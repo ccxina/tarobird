@@ -72,9 +72,10 @@ function resolveScreenRoute(routeName?: "Direct" | "Tailscale" | "VPS" | "Cloudf
   return tcpRouteFromConnectionRoute(routeName === "Cloudflare" ? undefined : routeName);
 }
 
-function ScreenMetricsOverlay({ metrics, activeRoute, udpStatus, fallbackWidth, fallbackHeight }: {
+function ScreenMetricsOverlay({ metrics, activeRoute, inputTransport, udpStatus, fallbackWidth, fallbackHeight }: {
   metrics?: ScreenPerformanceSnapshot;
   activeRoute: ScreenRouteKind;
+  inputTransport?: ScreenPerformanceSnapshot["inputTransport"];
   udpStatus?: string;
   fallbackWidth?: number;
   fallbackHeight?: number;
@@ -90,9 +91,7 @@ function ScreenMetricsOverlay({ metrics, activeRoute, udpStatus, fallbackWidth, 
     ? (metrics.decoderImplementation ? `${metrics.encoderImplementation} / ${metrics.decoderImplementation}` : metrics.encoderImplementation)
     : metrics?.decoderImplementation ?? "";
   const codecLabel = codec ? (impl ? `${codec} (${impl})` : codec) : impl;
-  const inputLabel = metrics?.udpConnected && metrics?.inputTransport
-    ? (metrics.inputTransport === "udp_datachannel" ? "UDP DataChannel" : "TCP")
-    : "";
+  const inputLabel = inputTransport === "udp_datachannel" ? "UDP DataChannel" : inputTransport === "tcp" ? "TCP" : "";
   const dropped = metrics?.droppedFrames ?? 0;
   const skipped = metrics?.skippedFrames ?? 0;
   const route = metrics?.route ?? activeRoute;
@@ -260,7 +259,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
       const flight=connection.state.screenFlightAvailable?await screenViewerFlight():undefined;if(n!==attempt.current)return;
       const openStartMs = Date.now(), openMonoStart = performance.now();
       const adaptiveResolution = connection.state.screenAdaptiveAvailable && !mobile ? true : undefined;
-      const result=await connection.screenOpen({desktopId:s.desktop.desktopId,displayId:d.id,displayRevision:d.revision,requestId:crypto.randomUUID(),codecs,...(explicit?{quality:requested}:{}),...(flight?{flight}:{}),...(adaptiveResolution?{adaptiveResolution}:{})});
+      const result=await connection.screenOpen({desktopId:s.desktop.desktopId,displayId:d.id,displayRevision:d.revision,requestId:crypto.randomUUID(),codecs,...(explicit?{quality:requested}:{}),...(flight?{flight}:{}),...(adaptiveResolution?{adaptiveResolution}:{})}, !mobile);
       const openEndMs = Date.now(), openMonoRtt = Math.max(0, performance.now() - openMonoStart);
       const serverTimeOffsetMs = typeof (result as { serverTimeOffsetMs?: number }).serverTimeOffsetMs === "number"
         ? (result as { serverTimeOffsetMs: number }).serverTimeOffsetMs
@@ -296,13 +295,10 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
   // Keys and shortcuts follow the controlled computer; mobile hardware keys
   // use the controller platform instead of the browser user-agent brand.
   const target = status?.desktop?.platform ?? "macos", remap = screenModifierModeApplies(controller, target);
-  // Desktop control: the picture carries the target's own pointer, so the local
-  // one is hidden over the picture only (toolbar, menus and the letterbox keep
-  // it). It returns the moment input stops: stale picture, control withdrawn,
-  // window blur (which releases control) or the end of the session. Both kinds
-  // of target capture their own pointer into the picture (Mac verified
-  // 2026-11-21; Windows 2026-11-22, the ordinary arrow in a captured frame).
-  const hideLocalPointer = !mobile && state.controlling && state.fresh;
+  // Legacy and touch sessions retain the captured pointer. On a negotiated
+  // desktop, a small local aim point distinguishes feedback from the remote
+  // arrow when the capturer cannot separate it or the app uses a custom shape.
+  const pointer = !mobile && state.controlling && state.fresh ? state.pointer ?? "none" : undefined;
   // Reasons name the computer last read for this Host: once a session ends its
   // desktop service may be gone (sleep, App quit), leaving no platform to read.
   if(status?.desktop?.platform)knownTarget.current={connection,platform:status.desktop.platform};
@@ -349,6 +345,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
     : state.rtcHdDecoderUnavailable ? t("此查看端未确认当前尺寸的高清 UDP 解码")
     : hdNotNegotiated ? t("本次会话未协商高清 UDP")
     : udpConnected ? t("已连通")
+    : state.controlling && state.inputTransport === "tcp" && state.rtcProgress === "waiting" ? t("本轮控制使用 TCP")
     : udpProgressLabel(state.rtcProgress);
   useEffect(() => {
     viewer.current?.setRoute(activeRoute, { udpRequested: udpEnabled });
@@ -397,7 +394,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
             :<button key="control-start" data-screen-control="start" className="screen-rail-labeled screen-rail-control" aria-label={t("开始控制")} disabled={!state.fresh} onMouseDown={onControlStartMouseDown} onKeyDown={()=>{syntheticStartMouseDown.current=false;}} onClick={e=>activateControlStart(e,wakeLabel)}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.control}</span></button>)}
       </div>
     </div>}
-    <p className={landscape?"screen-state screen-status-label":"screen-state"} role="status" data-faded={landscape&&calm&&!labelAwake?"":undefined} data-alert={landscape&&attention?"":undefined}>{landscape?statusLabel:<>{fullscreen.error??stateText}{!error&&!statusError&&!state.reason&&state.fresh&&state.width&&<span className="screen-resolution"> · {state.width} × {state.height}</span>}{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}</>}</p>
+    <p className={landscape?"screen-state screen-status-label":"screen-state"} role="status" data-faded={landscape&&calm&&!labelAwake?"":undefined} data-alert={landscape&&attention?"":undefined}>{landscape?statusLabel:<>{fullscreen.error??stateText}{!mobile&&state.controlling&&state.inputTransport&&<span className="screen-resolution"> · {state.inputTransport==="udp_datachannel"?"UDP":"TCP"}</span>}{!error&&!statusError&&!state.reason&&state.fresh&&state.width&&<span className="screen-resolution"> · {state.width} × {state.height}</span>}{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}</>}</p>
     {!landscape&&settingsShown&&<p className="screen-state"><button onClick={openSettings}>{t("屏幕控制设置")}</button></p>}
     {landscape&&(error==="screen_quality_unsupported"||settingsShown)&&<div className="screen-status-actions">{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}{settingsShown&&<button onClick={openSettings}>{t("屏幕控制设置")}</button>}</div>}
     {tools&&<div className="screen-tools-popover" role="region" aria-label={t("屏幕更多操作")}>
@@ -423,7 +420,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
     <div className="screen-stage">
     <div ref={viewport} className={`screen-viewport${!mobile&&scale==="fit"?" screen-fit":""}`} onPointerDown={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();canvas.current?.focus({preventScroll:true});e.currentTarget.setPointerCapture(e.pointerId);touch.current?.down(e.pointerId,touchPoint(e),performance.now());clearTimeout(holdTimer.current);holdTimer.current=setTimeout(()=>touch.current?.hold(performance.now()),SCREEN_TOUCH_HOLD_MS);}} onPointerMove={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();touch.current?.move(e.pointerId,touchPoint(e));if(!touchFrame.current)touchFrame.current=requestAnimationFrame(()=>{touchFrame.current=0;touch.current?.flush();});}} onPointerUp={e=>{if(!mobile||e.pointerType==="mouse")return;e.preventDefault();clearTimeout(holdTimer.current);touch.current?.up(e.pointerId);if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}} onPointerCancel={()=>{if(mobile)clearTouch();}} onLostPointerCapture={e=>{if(mobile&&touch.current?.hasPointer(e.pointerId))clearTouch();}}>
       <div className="screen-surface" style={mobile?{width:fitSize.width,height:fitSize.height,transform:`translate(-50%,-50%) translate(${transform.x}px,${transform.y}px) scale(${transform.zoom})`}:scale==="fit"?(state.width&&state.height?{aspectRatio:`${state.width}/${state.height}`,width:`min(100cqw, calc(100cqh * ${state.width/state.height}))`}:undefined):{width:(state.width??640)*Number(scale),height:(state.height??360)*Number(scale)}}>
-      <canvas ref={canvas} tabIndex={0} aria-label={t("{0}的远程屏幕",hostName)} className={[state.fresh?"":"screen-stale",hideLocalPointer?"screen-pointer-hidden":""].filter(Boolean).join(" ")}
+      <canvas ref={canvas} tabIndex={0} style={{cursor:pointer==="embedded"?undefined:pointer}} aria-label={t("{0}的远程屏幕",hostName)} className={[state.fresh?"":"screen-stale",pointer==="embedded"?"screen-pointer-aim":""].filter(Boolean).join(" ")}
         onBlur={e=>{if(!mobile||!panel.current?.contains(e.relatedTarget as Node|null))viewer.current?.release();}} onContextMenu={e=>{if(state.controlling||mobile)e.preventDefault();}}
         onPointerDown={e=>{if(mobile&&e.pointerType!=="mouse"||!state.controlling)return;e.preventDefault();e.currentTarget.focus();e.currentTarget.setPointerCapture(e.pointerId);if(e.button>=0&&e.button<=2){const at=performance.now(),last=lastClick.current;const count=last&&last.button===e.button&&at-last.at<=450&&Math.hypot(e.clientX-last.x,e.clientY-last.y)<=4&&last.count<3?(last.count+1) as 2|3:1;lastClick.current={button:e.button,x:e.clientX,y:e.clientY,at,count};viewer.current?.input({kind:"button",...point(e),button:e.button as 0|1|2,down:true,clicks:count});}}}
         onPointerUp={e=>{if(mobile&&e.pointerType!=="mouse"||!state.controlling)return;e.preventDefault();if(e.button<=2)viewer.current?.input({kind:"button",...point(e),button:e.button as 0|1|2,down:false,clicks:lastClick.current?.button===e.button?lastClick.current.count:1});if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}
@@ -434,7 +431,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
       <video ref={video} muted playsInline autoPlay aria-hidden="true" tabIndex={-1} className={["screen-rtc-video",state.rtcVideoActive?"screen-rtc-video-active":"",state.fresh?"":"screen-stale"].filter(Boolean).join(" ")}/>
       </div>
     </div>
-    {showMetrics&&<ScreenMetricsOverlay metrics={state.metrics} activeRoute={activeRoute} udpStatus={udpRequested && state.state !== "closed" && !udpConnected ? udpSessionStatus : undefined} fallbackWidth={state.width} fallbackHeight={state.height}/>}
+    {showMetrics&&<ScreenMetricsOverlay metrics={state.metrics} activeRoute={activeRoute} inputTransport={state.controlling ? state.inputTransport : undefined} udpStatus={udpRequested && state.state !== "closed" && !udpConnected ? udpSessionStatus : undefined} fallbackWidth={state.width} fallbackHeight={state.height}/>}
     </div>
 
   </aside>;

@@ -533,6 +533,47 @@ mod os {
         Ok((point.x, point.y))
     }
 
+    #[cfg(feature = "addon")]
+    pub fn cursor_shape() -> &'static str {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED,
+            IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+            IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+        };
+
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut info) }.is_err() {
+            return "unknown";
+        }
+        if (info.flags.0 & CURSOR_SUPPRESSED.0 != 0) || (info.flags.0 & CURSOR_SHOWING.0 == 0) {
+            return "none";
+        }
+
+        // Shared system handles follow the active Windows pointer scheme.
+        // An application-owned handle can describe a custom cursor.
+        let standard = [
+            (IDC_ARROW, "default"),
+            (IDC_IBEAM, "text"),
+            (IDC_HAND, "pointer"),
+            (IDC_CROSS, "crosshair"),
+            (IDC_SIZEALL, "move"),
+            (IDC_SIZEWE, "ew-resize"),
+            (IDC_SIZENS, "ns-resize"),
+            (IDC_SIZENWSE, "nwse-resize"),
+            (IDC_SIZENESW, "nesw-resize"),
+            (IDC_WAIT, "wait"),
+            (IDC_APPSTARTING, "progress"),
+            (IDC_NO, "not-allowed"),
+        ];
+        standard
+            .into_iter()
+            .find(|(name, _)| unsafe { LoadCursorW(None, *name) }.ok() == Some(info.hCursor))
+            .map_or("unknown", |(_, shape)| shape)
+    }
+
     // ---- session ----
     struct Token(HANDLE);
     impl Drop for Token { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }

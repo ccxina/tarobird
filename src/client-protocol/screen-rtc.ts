@@ -22,6 +22,13 @@ const signature = z.string().regex(/^[A-Za-z0-9+/]{86}==$/);
 const timestamp = z.number().int().nonnegative().safe();
 const revision = z.number().int().min(1).max(0xffffffff);
 const implName = z.string().regex(/^[A-Za-z0-9 ._:/-]{1,64}$/);
+
+/** Keep optional browser diagnostics compatible with already deployed Hosts. */
+export function screenRtcEncoderName(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 64) return undefined;
+  const result = implName.safeParse(value.replace(/[()]/g, " ").replace(/ +/g, " ").trim());
+  return result.success ? result.data : undefined;
+}
 export const screenRtcModeSchema = z.enum(["lan", "tailscale", "p2p", "relay"]);
 export type ScreenRtcMode = z.infer<typeof screenRtcModeSchema>;
 

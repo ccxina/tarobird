@@ -208,6 +208,7 @@ test("missing quality confirmation retires the returned session instead of silen
 test("fullscreen fills the display, hides idle controls, keeps focusable tools visible, and exits on pane hide",async({page},info)=>{
  await page.getByRole("button",{name:"全屏",exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>!!document.fullscreenElement)).toBe(true);
+ await expect(page.locator(".remote-screen-panel")).toHaveClass(/screen-fullscreen/);
  const size=await page.evaluate(()=>{const v=document.querySelector(".screen-viewport")!.getBoundingClientRect();return{w:v.width,h:v.height,iw:innerWidth,ih:innerHeight};});expect(size.w).toBeCloseTo(size.iw,0);expect(size.h).toBeCloseTo(size.ih,0);
  await page.mouse.move(500,400);await expect(page.getByRole("button",{name:"显示屏幕工具栏",exact:true})).toBeVisible({timeout:6000});
  await page.screenshot({path:info.outputPath("fullscreen-canvas.png")});
@@ -666,6 +667,21 @@ test("viewer distinguishes an enabled UDP policy from an idle or TCP-only qualit
   await expect(overlay).not.toContainText("UDP 未连通");
 });
 
+test("early control over TCP shows its transport even with the overlay closed", async ({ page }) => {
+  await page.getByRole("button", { name: "断开", exact: true }).click();
+  await page.evaluate(() => {
+    const fixture = (window as any).screenFixture;
+    fixture.hostUdpStatus = { enabled: true, state: "fallback_tcp", route: "tcp_vps_relay" };
+    fixture.holdRelayLease = true;
+  });
+  await page.getByRole("button", { name: "连接屏幕", exact: true }).click();
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+  await expect(page.locator(".screen-state[role=status]")).toContainText("TCP");
+  await page.getByRole("button", { name: "屏幕更多操作", exact: true }).click();
+  await expect(page.getByText("本轮控制使用 TCP", { exact: true })).toBeVisible();
+});
+
 for (const quality of ["balanced", "qhd", "sharp"]) {
 test(`watching at ${quality} distinguishes UDP negotiation in progress from a relay lease rejection`, async ({ page }) => {
   await page.getByRole("button", { name: "断开", exact: true }).click();
@@ -850,3 +866,28 @@ test("pressing Stop control cannot turn into Start control if the lease ends and
   await expect(stopBtn).toBeVisible({ timeout: 4500 });
   expect(await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "control").length)).toBe(controlsBefore + 1);
 });
+
+for (const target of ["macos", "windows"]) {
+  test(`desktop local cursor responds independently of new video frames on ${target}`, async ({ page }) => {
+    await page.goto(server.resolvedUrls!.local[0] + `e2e/fixtures/remote-screen.html?cursor&target=${target}`);
+    await page.getByRole("button", { name: "连接屏幕", exact: true }).click();
+    await page.getByRole("button", { name: "显示性能数据", exact: true }).click();
+    await page.getByRole("button", { name: "开始控制", exact: true }).click();
+    const inputRow = page.getByText("输入通道", { exact: true }).locator("..");
+    await expect(inputRow).toContainText("TCP");
+    const canvas = page.locator(".screen-viewport canvas");
+    await expect(canvas).toHaveClass(/screen-pointer-aim/);
+    await page.evaluate(() => {
+      const f = (window as any).screenFixture;
+      clearInterval(f.timer);
+      f.port.postMessage({ type: "cursor", sessionId: "screen_fixture", leaseId: "l".repeat(43), shape: "text" });
+    });
+    await expect(canvas).toHaveCSS("cursor", "text");
+    await page.evaluate(() => {
+      (window as any).screenFixture.port.postMessage({ type: "cursor", sessionId: "screen_fixture", leaseId: "x".repeat(43), shape: "wait" });
+    });
+    await expect(canvas).toHaveCSS("cursor", "text");
+    await page.getByRole("button", { name: "停止控制", exact: true }).click();
+    await expect(canvas).not.toHaveCSS("cursor", "text");
+  });
+}

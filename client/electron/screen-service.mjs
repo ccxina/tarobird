@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import { SCREEN_CONTROL_ADAPTIVE_CAPABILITY, SCREEN_CONTROL_QHD_CAPABILITY, SCREEN_CONTROL_QUALITY_CAPABILITY, SCREEN_CONTROL_RATE_CAPABILITY, SCREEN_CONTROL_WINDOWS_CAPABILITY, SCREEN_MAX_CONTROL_BYTES, SCREEN_MAX_VIEWERS, SCREEN_SERVICE_ADAPTIVE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE, SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_QHD_FEATURE, SCREEN_SERVICE_QUALITY_FEATURE, screenDesktopSchema, screenInputSchema, screenServiceCommandSchema, screenServiceEventSchema } from '../../src/client-protocol/remote-screen.ts';
+import { SCREEN_CONTROL_CURSOR_CAPABILITY, SCREEN_SERVICE_CURSOR_FEATURE, screenPointerShapeSchema, SCREEN_CONTROL_ADAPTIVE_CAPABILITY, SCREEN_CONTROL_QHD_CAPABILITY, SCREEN_CONTROL_QUALITY_CAPABILITY, SCREEN_CONTROL_RATE_CAPABILITY, SCREEN_CONTROL_WINDOWS_CAPABILITY, SCREEN_MAX_CONTROL_BYTES, SCREEN_MAX_VIEWERS, SCREEN_SERVICE_ADAPTIVE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE, SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_QHD_FEATURE, SCREEN_SERVICE_QUALITY_FEATURE, screenDesktopSchema, screenInputSchema, screenServiceCommandSchema, screenServiceEventSchema } from '../../src/client-protocol/remote-screen.ts';
 import { SCREEN_RTC_CONTROL_CAPABILITY, SCREEN_RTC_FEATURE, SCREEN_RTC_H264_CONTROL_CAPABILITY, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_HD_CONTROL_CAPABILITY, SCREEN_RTC_HD_FEATURE, SCREEN_RTC_INPUT_CONTROL_CAPABILITY, SCREEN_RTC_INPUT_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../src/client-protocol/screen-rtc.ts';
 import { SCREEN_DEFAULT_QUALITY, SCREEN_LEGACY_FPS, screenQualityProfile } from '../../src/client-protocol/screen-quality.ts';
 import { ScreenGeometry, encodeSize } from './screen-geometry.mjs';
@@ -246,6 +246,7 @@ export class ScreenService {
         SCREEN_SERVICE_QUALITY_FEATURE,
         ...(capabilities.includes(SCREEN_CONTROL_QHD_CAPABILITY) ? [SCREEN_SERVICE_QHD_FEATURE] : []),
         ...(this.#hostRate ? [SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE] : []),
+        ...(capabilities.includes(SCREEN_CONTROL_CURSOR_CAPABILITY) && this.capture.cursorCapture && this.addon?.screenCursorShape ? [SCREEN_SERVICE_CURSOR_FEATURE] : []),
         ...(capabilities.includes(SCREEN_CONTROL_ADAPTIVE_CAPABILITY) ? [SCREEN_SERVICE_ADAPTIVE_FEATURE] : []),
         ...(rtc ? [SCREEN_RTC_FEATURE] : []),
         ...(rtc && capabilities.includes(SCREEN_RTC_HD_CONTROL_CAPABILITY) ? [SCREEN_RTC_HD_FEATURE] : []),
@@ -370,7 +371,7 @@ export class ScreenService {
       default: return;
     }
   }
-  #startSession({ session, mediaTicket, streamGeneration, codecs, quality, mediaBytesPerMs, flight, adaptiveResolution }) {
+  #startSession({ session, mediaTicket, streamGeneration, codecs, quality, mediaBytesPerMs, flight, adaptiveResolution, localCursor }) {
     if (this.#sessions.has(session.id)) return;
     const fail = reason => this.#emit({ type: 'stop', sessionId: session.id, reason });
     // An App update replaces this process: no new sessions while it installs.
@@ -381,7 +382,7 @@ export class ScreenService {
     if (!display || display.revision !== session.display.revision) return fail('screen_geometry_changed');
     const media = new this.WebSocketClass(`ws://127.0.0.1:${this.#instancePort}/screen/v1/target-media`, { perMessageDeflate: false, maxPayload: SCREEN_MAX_CONTROL_BYTES, handshakeTimeout: 5000 });
     // `sent*` = what the capture page has actually been told (generation/paused).
-    const record = { session, display, media, streamGeneration, ledger: new Map(), lastCaptureMs: 0, lastCaptureMono: 0, paused: false, cursor: 'unknown',
+    const record = { session, display, media, streamGeneration, ledger: new Map(), lastCaptureMs: 0, lastCaptureMono: 0, paused: false, localCursor,
       sentGeneration: 0, sentPaused: false, started: false };
     this.#sessions.set(session.id, record);
     this.#sharing();
@@ -492,7 +493,13 @@ export class ScreenService {
       case 'stream':
         if (message.stream?.streamGeneration !== record.streamGeneration) return;
         this.#send(record.media, message.stream, record.fail); return;
-      case 'started': record.cursor = message.cursor === 'always' ? 'always' : 'unknown'; return;
+      case 'started': record.canSeparateCursor = message.canSeparateCursor === true; return;
+      case 'cursor-capture':
+        if (record.pointer?.leaseId === message.leaseId && this.#leaseReady === message.leaseId) {
+          record.pointer.mode = message.separate ? 'separate' : 'embedded';
+          this.#syncPointer(record);
+        }
+        return;
       case 'captured': record.lastCaptureMs = message.captureMs; record.lastCaptureMono = this.monotonic() - Math.max(0, this.wall() - message.captureMs); return;
       case 'frame': {
         if (message.streamGeneration !== record.streamGeneration || record.paused) return;
@@ -554,10 +561,42 @@ export class ScreenService {
       this.#watchTakeover();
       this.#sharing();
       this.#emit({ type: 'lease-ready', sessionId: c.sessionId, leaseId: c.leaseId });
+      if (record.localCursor) {
+        record.pointer = { leaseId: c.leaseId, mode: record.canSeparateCursor ? 'initial' : 'embedded' };
+        this.#syncPointer(record);
+      }
     });
+  }
+  #syncPointer(record) {
+    const pointer = record?.pointer;
+    if (!pointer || this.#leaseReady !== pointer.leaseId || pointer.mode === 'pending') return;
+    let shape = 'embedded';
+    if (pointer.mode !== 'embedded') {
+      let native;
+      try { native = screenPointerShapeSchema.safeParse(this.addon.screenCursorShape()); } catch { /* native cursor unavailable */ }
+      if (native?.success) {
+        if (pointer.mode === 'initial') {
+          pointer.mode = this.capture.cursorCapture(record.session.id, pointer.leaseId, true) ? 'pending' : 'embedded';
+        } else shape = native.data;
+      } else if (pointer.mode === 'separate') {
+        // Restore the captured cursor so custom shapes remain visible.
+        pointer.mode = 'pending';
+        this.capture.cursorCapture(record.session.id, pointer.leaseId, false);
+      }
+    }
+    if (pointer.lastShape !== shape) {
+      pointer.lastShape = shape;
+      this.#emit({ type: 'cursor', sessionId: record.session.id, leaseId: pointer.leaseId, shape });
+    }
   }
   #releaseFor(record, reason) { if (this.input.lease?.sessionId === record.session.id) this.input.release(reason); }
   #released(lease, reason) {
+    const record = this.#sessions.get(lease.sessionId);
+    if (record?.pointer?.leaseId === lease.leaseId) {
+      const restore = ['pending', 'separate'].includes(record.pointer.mode);
+      record.pointer = undefined;
+      if (restore) this.capture.cursorCapture(record.session.id, lease.leaseId, false);
+    }
     clearInterval(this.#takeover); this.#takeover = undefined;
     try { this.addon.screenMonitorStop(); } catch { /* already stopped */ }
     if (this.#leaseReady === lease.leaseId) { this.#leaseReady = undefined; this.#leaseInputChannel = undefined; }
@@ -660,6 +699,7 @@ export class ScreenService {
     if (this.#takeover) return;
     this.#takeover = setInterval(() => {
       if (!this.input.lease || this.#localTakeover()) return;
+      this.#syncPointer(this.#sessions.get(this.input.lease.sessionId));
       const pointer = this.input.pointer;
       if (!pointer || this.monotonic() - pointer.at < 300) return;
       let cursor; try { cursor = this.addon.screenCursor(); } catch { return; }

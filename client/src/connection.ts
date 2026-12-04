@@ -1940,7 +1940,7 @@ export class HubConnection {
     });
   }
   /** Send `quality` only when `screenQualityAvailable`, `flight` only when `screenFlightAvailable`, and `adaptiveResolution` only when `screenAdaptiveAvailable`; an older Host rejects unknown fields. */
-  async screenOpen(input: { desktopId: string; displayId: string; displayRevision: number; requestId: string; codecs: ("h264" | "vp8")[]; quality?: ScreenQuality; flight?: number; adaptiveResolution?: true }) {
+  async screenOpen(input: { desktopId: string; displayId: string; displayRevision: number; requestId: string; codecs: ("h264" | "vp8")[]; quality?: ScreenQuality; flight?: number; adaptiveResolution?: true }, localCursor = false) {
     const route = this.state.route, epoch = this.httpEpoch;
     if (!route || !this.identity.hubPublicKey) throw new Error("screen_host_offline");
     const openStartMs = Date.now(), openMonoStart = performance.now();
@@ -1950,7 +1950,7 @@ export class HubConnection {
     // the actual dimensions after the first TCP picture, and only if the
     // Host enabled UDP for this session. Old Hosts ignore the query flag.
     const join = screenJoinSchema.parse(await this.screenRequest(
-      `/api/screens/sessions?includeWindows=1${rtcHd ? "&screenRtcHd=1" : ""}${rtc ? "&screenRtc=1&screenRtcRelayFirst=1&screenRtcH264=1&screenRtcInput=1" : ""}`,
+      `/api/screens/sessions?includeWindows=1${localCursor ? "&screenCursor=1" : ""}${rtcHd ? "&screenRtcHd=1" : ""}${rtc ? "&screenRtc=1&screenRtcRelayFirst=1&screenRtcH264=1&screenRtcInput=1" : ""}`,
       { method: "POST", body: JSON.stringify(input) }));
     const openEndMs = Date.now(), openMonoRtt = Math.max(0, performance.now() - openMonoStart);
     const serverTimeOffsetMs = estimateServerTimeOffset(join.serverTime, openStartMs, openEndMs, openMonoRtt);

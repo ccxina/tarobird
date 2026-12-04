@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createCaptureCore, CAPTURE_CREDITS } from '../screen-capture-core.mjs';
 import { ScreenRtcSender } from '../screen-rtc-sender.mjs';
+import { SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../../src/client-protocol/screen-rtc.ts';
 import { SCREEN_RTC_HD_PROBE_MS } from '../../../src/client-protocol/screen-rtc-browser.ts';
 import { ScreenCaptureHost, CAPTURE_PORT_CHANNEL, captureAsset } from '../screen-capture-host.mjs';
 import { readScreenFrame, writeScreenFrame } from '../../../src/client-protocol/screen-wire.ts';
@@ -948,9 +949,9 @@ test('adaptive resolution: syncs pacing cadence to negotiated lower fps on step-
 });
 
 test('ScreenRtcSender zero-copy VideoFrame clone, 90 kHz interval proof (no delayed-keyframe re-stamping), and DataChannel input', async t => {
-  const makeFixture = async () => {
+  const makeFixture = async (encoderImplementation = 'VideoToolbox') => {
     const sent = [];
-    let seq = 1_000_000_000;
+    let seq = SCREEN_RTC_SEQUENCE_START;
     let wallMs = 10_000;
     let perfMs = 100;
     let createdCanvas = 0;
@@ -982,7 +983,7 @@ test('ScreenRtcSender zero-copy VideoFrame clone, 90 kHz interval proof (no dela
       }
       async setLocalDescription(desc) { this.localDescription = desc; }
       async getStats() {
-        return new Map([['out', { type: 'outbound-rtp', kind: 'video', encoderImplementation: 'VideoToolbox', powerEfficientEncoder: true, framesEncoded: 60, totalEncodeTime: 0.42 }]]);
+        return new Map([['out', { type: 'outbound-rtp', kind: 'video', encoderImplementation, powerEfficientEncoder: true, framesEncoded: 60, totalEncodeTime: 0.42 }]]);
       }
       close() { this.closed = true; }
     }
@@ -1038,6 +1039,25 @@ test('ScreenRtcSender zero-copy VideoFrame clone, 90 kHz interval proof (no dela
       sample(gen) { sender.sample({ visibleRect: { width: 1920, height: 1080 } }, wallMs, gen); },
     };
   };
+
+  // Chromium encoder diagnostics are optional. Vendor punctuation, unknown
+  // strings or oversized names must never invalidate the media frame receipt.
+  for (const [reported, expected] of [
+    ['VideoToolbox', 'VideoToolbox'], ['ExternalEncoder (AMD)', 'ExternalEncoder AMD'],
+    ['bad\nlabel', undefined], ['x'.repeat(65), undefined],
+  ]) {
+    const f = await makeFixture(reported);
+    f.peerRef.onconnectionstatechange();
+    await tick();
+    f.sample(1);
+    await tick();
+    f.advance(10);
+    f.transformFn({ type: 'key', getMetadata: () => ({ rtpTimestamp: 1000 }) }, { enqueue() {} });
+    const frame = f.sent.find(message => message.type === 'rtc-frame');
+    assert.ok(screenRtcFrameSchema.safeParse(frame).success, 'the deployed Host schema must accept the complete stamp');
+    assert.equal(frame.encoder, expected);
+    assert.equal(frame.powerEfficient, true);
+  }
 
   // Case 1 (calibrated): Gen 1 encodes frame 0, then a Gen 1 keyframe is delayed 2.05s across onGeneration(2).
   // Must NOT re-stamp the delayed Gen 1 keyframe as Gen 2 or fresh captureMs!
@@ -1212,4 +1232,55 @@ test('ScreenService rtc-input enforces leaseReady, nonce, single-transport per l
   captureCb({ type: 'rtc-input-closed', sessionId: session.id, nonce });
   assert.equal(service.input.lease, undefined, 'DC close settles active DC-pinned lease');
   assert.ok(releaseAllCount > releasesBeforeClose || posted.at(-1)?.[0] === 'key', 'held key lifted on DC close');
+});
+
+test('desktop cursor switches only on confirmed capture settings and restores the original constraints', async () => {
+  const b = browser();
+  await start(b);
+  const video = { width: { max: 1280 }, frameRate: { max: 60 }, cursor: 'always' };
+  b.track.getConstraints = () => ({ ...video });
+  b.track.getSettings = () => ({ cursor: video.cursor });
+  b.track.getCapabilities = () => ({ cursor: ['always', 'never'] });
+  b.track.applyConstraints = async constraints => {
+    assert.deepEqual(constraints.width, video.width);
+    assert.deepEqual(constraints.frameRate, video.frameRate);
+    video.cursor = constraints.cursor;
+  };
+  const change = enable => b.core.handle({ type: 'cursor-capture', sessionId: 's1', leaseId: 'lease-a', enable });
+  await change(true);
+  assert.equal(video.cursor, 'never');
+  assert.equal(b.sent.at(-1).separate, true);
+  await change(false);
+  assert.equal(video.cursor, 'always');
+  b.track.applyConstraints = async () => {};
+  await change(true);
+  assert.equal(b.sent.at(-1).separate, false);
+  assert.equal(b.track.stopped, false);
+});
+
+for (const [sourceName, sampleCount, arrivalMs] of [
+  ['75 Hz', 75, i => i * 1000 / 75],
+  ['59.94 Hz with alternating 0.85 ms jitter', 60, i => i * 1001 / 60 + (i % 2 ? -0.85 : 0.85)],
+]) test(`HD pacing preserves sixty updates from ${sourceName} without a catch-up burst`, async () => {
+  let now = 0, frames = 0;
+  const sender = new ScreenRtcSender({
+    command: {}, encode: { width: 2560, height: 1440 }, profile: { h264Only: true, fps: 60 },
+    VideoFrame: class { close() {} }, perf: () => now,
+  });
+  sender.peer = { connectionState: 'connected' };
+  sender.writer = { write: async () => { frames++; } };
+  const source = { visibleRect: sender.encode };
+  for (let i = 0; i < sampleCount; i++) {
+    now = arrivalMs(i);
+    sender.sample(source, now, 1);
+    await tick();
+  }
+  assert.equal(frames, 60);
+  now += 2000;
+  sender.sample(source, now, 1);
+  await tick();
+  now += 1;
+  sender.sample(source, now, 1);
+  await tick();
+  assert.equal(frames, 61);
 });

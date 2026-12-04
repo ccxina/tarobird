@@ -1,10 +1,11 @@
 import { screenRtcApplyStartBitrate, screenRtcCodecs, screenRtcConfiguration, screenRtcGather, screenRtcHdSupported } from '../../src/client-protocol/screen-rtc-browser.ts';
 import { SCREEN_MAX_CONTROL_BYTES } from '../../src/client-protocol/remote-screen.ts';
-import { SCREEN_RTC_HD_H264_MAX_FPS, SCREEN_RTC_HD_MAX_FPS, SCREEN_RTC_INPUT_CHANNEL } from '../../src/client-protocol/screen-rtc.ts';
+import { SCREEN_RTC_HD_H264_MAX_FPS, SCREEN_RTC_HD_MAX_FPS, SCREEN_RTC_INPUT_CHANNEL, screenRtcEncoderName } from '../../src/client-protocol/screen-rtc.ts';
 import { screenRtcBitrateBudget } from '../../src/client-protocol/screen-quality.ts';
 
 const SEND_META_EVERY_MS = 40;
 const STATS_POLL_MS = 1000;
+const HD_SAMPLE_EARLY_MS = 2;
 const MAX_DC_INPUT_BYTES = SCREEN_MAX_CONTROL_BYTES;
 const MAX_CLOCK_UNCERTAINTY_MS = 500;
 const MAX_RTP_GAP_MS = 10_000;
@@ -251,9 +252,7 @@ export class ScreenRtcSender {
       if (this.abort.signal.aborted) return;
       for (const stat of report.values()) {
         if (stat.type === 'outbound-rtp' && stat.kind === 'video') {
-          if (typeof stat.encoderImplementation === 'string' && stat.encoderImplementation.length > 0 && stat.encoderImplementation.length <= 64) {
-            this.encoderImpl = stat.encoderImplementation;
-          }
+          this.encoderImpl = screenRtcEncoderName(stat.encoderImplementation);
           if (typeof stat.powerEfficientEncoder === 'boolean') {
             this.powerEfficient = stat.powerEfficientEncoder;
           }
@@ -272,8 +271,12 @@ export class ScreenRtcSender {
     const rect = frame?.visibleRect;
     if (this.hd && rect) {
       if (rect.width < this.encode.width || rect.height < this.encode.height) { this.fail(); return; }
-      if (perfMs - (this.lastSampleAt ?? -Infinity) < 1000 / this.maxFps - 2) return;
-      this.lastSampleAt = perfMs;
+      // Anchor the cadence to the encoder clock. Restarting the interval at
+      // each accepted frame silently halves a 75 Hz source targeting 60 fps.
+      const interval = 1000 / this.maxFps;
+      const due = this.nextSampleAt ?? perfMs;
+      if (perfMs + HD_SAMPLE_EARLY_MS < due) return;
+      this.nextSampleAt = perfMs - due >= interval ? perfMs + interval : due + interval;
     }
     if (this.firstWrittenPerf === undefined) {
       this.firstWrittenPerf = perfMs;

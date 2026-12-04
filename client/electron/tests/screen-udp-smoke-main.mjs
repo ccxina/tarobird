@@ -15,6 +15,9 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 protocol.registerSchemesAsPrivileged(SCHEMES);
 app.setPath('userData', path.join(dir, 'profile.noindex'));
 app.dock?.hide();
+// This test's TURN server is on the loopback interface. Electron on Windows
+// omits that interface from ICE unless the isolated fixture opts in.
+if (process.argv.includes('--fixture-loopback-turn')) app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 
 app.whenReady().then(async () => {
   const [width, height] = process.argv[3] === 'qhd' ? [2560, 1440] : process.argv[3] === 'sharp' ? [3072, 1920] : [640, 360];
@@ -25,12 +28,17 @@ app.whenReady().then(async () => {
   setInterval(()=>{
     ctx.fillStyle=n%2 ? '#294968' : '#5c7140';ctx.fillRect(0,0,${width},${height});
     ctx.fillStyle='#fcffef';ctx.fillRect(40+n%450,70,120,80);
+    ctx.fillStyle=window.inputMarker || '#000000'; ctx.fillRect(12,12,24,24);
     ctx.font='24px sans-serif';ctx.fillText('Synthetic screen '+n++,32,200);
   },45);
   </script>`)}`);
 
   let monitor = false, cursor = { x: 0, y: 0 };
+  // Only this hidden fixture changes in response to input. No OS event is posted.
+  const mark = color => void synthetic.webContents.executeJavaScript('window.inputMarker=' + JSON.stringify(color));
   const native = {
+    screenCursorShape: () => 'default',
+    screenScroll: () => mark('#00ff00'),
     screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001', audit: 1 }),
     screenDisplayUuid: () => 'fixture-display', screenCursor: () => cursor,
     screenCaptureAccess: () => true,
@@ -38,7 +46,7 @@ app.whenReady().then(async () => {
     screenMonitorPoll: () => ({ alive: monitor, failed: false, foreign: 0, interrupted: 0 }),
     screenMonitorStop: () => { monitor = false; },
     screenReleaseAll: () => 0, screenReleaseStale: () => 0,
-    screenMouse: (_kind, _button, x, y) => { cursor = { x, y }; writeFileSync(path.join(dir, 'synthetic-input'), 'received\n'); },
+    screenMouse: (kind, _button, x, y) => { cursor = { x, y }; if (kind === 'drag') mark('#ff0000'); writeFileSync(path.join(dir, 'synthetic-input'), 'received\n'); },
   };
   const screen = Object.assign(new EventEmitter(), {
     getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width, height }, scaleFactor: 1, rotation: 0, label: 'Synthetic' }],
