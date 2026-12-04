@@ -37,9 +37,8 @@ async function readConfig(file: string): Promise<ConfigFile> {
   catch { throw new Error("speed_config_unreadable"); }
 }
 
-async function observeSpeed(
+async function observeSpeedForWrite(
   bridge: SpeedSessionBridge | undefined,
-  isWrite: boolean,
   cancel?: SettingsWriteCancellation,
 ): Promise<EngineObservedSpeedState | null> {
   if (!bridge?.getSpeedState) return null;
@@ -59,8 +58,7 @@ async function observeSpeed(
     return observed;
   } catch {
     assertSettingsWriteActive(cancel);
-    if (isWrite) throw new Error("speed_session_unavailable");
-    return null;
+    throw new Error("speed_session_unavailable");
   } finally {
     if (timer) clearTimeout(timer);
     if (onAbort) cancel?.signal?.removeEventListener("abort", onAbort);
@@ -657,10 +655,7 @@ export async function speedSettings(
       engine === "omp" ? discoverOmpModels(env, workspace, isWrite) : Promise.resolve(undefined),
     ]);
 
-    assertSettingsWriteActive(cancel);
-    const observed = await observeSpeed(options.sessionBridge, isWrite, cancel);
-    const observedAt = Date.now();
-    const snapshot = (config: ConfigFile, live = observed): SpeedSettings => {
+    const snapshot = (config: ConfigFile, live: EngineObservedSpeedState | null): SpeedSettings => {
       if ((config.engine ?? "codex") !== engine) throw new Error("speed_engine_changed");
       const settings = engine === "codex"
         ? buildCodexSnapshot({
@@ -690,6 +685,16 @@ export async function speedSettings(
         revision: makeRevision([settings.revision, settings.supported, settings.tiers.map(tier => [tier.id, tier.eligible])]),
       };
     };
+    if (!isWrite) {
+      const config = await readConfig(file);
+      const observed = await options.sessionBridge?.getSpeedState?.().catch(() => null);
+      return { ok: true, settings: snapshot(config, observed ?? null) };
+    }
+
+    const update = speedPatchSchema.parse(options.patch);
+    assertSettingsWriteActive(cancel);
+    const observed = await observeSpeedForWrite(options.sessionBridge, cancel);
+    const observedAt = Date.now();
     const verifyConfig = (config: ConfigFile) => {
       assertSettingsWriteActive(cancel);
       if ((config.engine ?? "codex") !== engine) throw new Error("speed_engine_changed");
@@ -699,17 +704,13 @@ export async function speedSettings(
       if (options.sessionBridge?.getSpeedState && Date.now() - observedAt >= SPEED_OBSERVATION_MS) throw new Error("speed_conflict");
     };
 
-    if (!isWrite) return { ok: true, settings: snapshot(await readConfig(file)) };
-
-    const update = speedPatchSchema.parse(options.patch);
-
     // Conversation-scoped OMP speed applies through the session bridge (live RPC + per-session store)
     // without touching Bot-wide config.json.
     if (engine === "omp" && options.conversationScoped) {
       const config = await readConfig(file);
       verifyConfig(config);
       assertFreshObservation();
-      const before = snapshot(config);
+      const before = snapshot(config, observed);
       if (update.revision !== before.revision) return { ok: false, error: "speed_conflict" };
       const targetTier = update.tier === "fast" ? "priority" : update.tier;
       if (targetTier !== "" && targetTier !== "default") {
@@ -738,7 +739,7 @@ export async function speedSettings(
       const config = await readConfig(file);
       verifyConfig(config);
       assertFreshObservation();
-      const before = snapshot(config);
+      const before = snapshot(config, observed);
       if (update.revision !== before.revision) {
         failure = { ok: false, error: "speed_conflict" };
         return undefined;
@@ -824,7 +825,7 @@ export async function speedSettings(
 
       config._clientSpeedRevision = randomUUID();
       await writeSettingsJsonAtomically(file, config, cancel, assertFreshObservation);
-      return snapshot(config);
+      return snapshot(config, observed);
     }, cancel?.signal ? { signal: cancel.signal } : undefined);
 
     if (failure) return failure;

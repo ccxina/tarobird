@@ -795,6 +795,28 @@ describe("OMP adapter native speed tiers, conversation isolation, and session re
 });
 
 describe("speedSettings runtime with mocked Codex/Claude/OMP CLI catalogs", () => {
+  it("retains the native observation on GET past the write-only deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const dir = await makeTempDir("speed-read-observation-");
+      await writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "codex", model: "gpt-6.2-sol", codexServiceTier: "priority" }));
+      const ready = Promise.withResolvers<void>();
+      const live = Promise.withResolvers<{
+        live: true; model: string; configured: "priority"; effective: "priority"; effectiveStatus: "active";
+      }>();
+      const read = speedSettings(dir, "codex", 0, {
+        env: { TAROBOT_MODEL_DISCOVERY: "0", CODEX_HOME: dir },
+        sessionBridge: { getSpeedState: () => { ready.resolve(); return live.promise; } },
+      });
+      await ready.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      live.resolve({ live: true, model: "gpt-6.2-sol", configured: "priority", effective: "priority", effectiveStatus: "active" });
+      await expect(read).resolves.toMatchObject({ ok: true, settings: { liveObserved: true, effectiveStatus: "active" } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects a model edit made during observation and drops cancelled observations", async () => {
     const dir = await makeTempDir("speed-observation-conflict-");
     const file = path.join(dir, "config.json");
