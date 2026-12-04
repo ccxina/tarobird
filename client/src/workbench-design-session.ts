@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { DESIGN_DOCUMENT_BYTES, DESIGN_FILE_BYTES, designPath, designPublishSchema, designReadSchema } from "../../src/client-protocol/workbench-design.js";
 import { DESIGN_SHARE_LIMITS, designShareCommitEntrySchema } from "../../src/client-protocol/workbench-design-sharing.js";
-import { applyDesignFiles, decodeDesignFile, designListing, designTextFile, encodeDesignFile, type DesignDocument, type DesignFile } from "./workbench-design.js";
+import { applyDesignFiles, decodeDesignFile, designListing, designTextFile, encodeDesignFile, validateDesignDocument, type DesignDocument, type DesignFile } from "./workbench-design.js";
 import { DesignCommentsError, agentViews, applyDesignComment, botDraft, commentsSnapshot, commentsViewer, designCommentsReadSchema, designCommentsReplySchema, designCommentsResolveSchema, designCommentsSchema, emptyDesignComments, locateComment,
   type DesignActor, type DesignBotDraft, type DesignCommentMutation, type DesignCommentsDoc, type DesignRole } from "./workbench-design-comments.js";
 import { DesignHistoryError, designAtVersion, designHistoryDiff, designHistoryDiffSchema, designHistoryListSchema, designHistoryRows, designHistorySchema, designRestoreSchema, planDesignHistory, planDesignRestore,
@@ -431,9 +431,16 @@ export class DesignSession {
         if (ctx.remote && Object.keys(changes).some(path => { const owner = personalOwner(path); return owner !== undefined && owner !== (ctx.actor as { id?: string } | undefined)?.id; })) throw new Error("design_db_forbidden");
         const paths = Object.keys(changes);
         if (!paths.length) return { revision: document.revision, changed: [], replayed: false };
-        const files = Object.fromEntries(paths.map(path => [path, changes[path] ? { base64: changes[path]!.base64, contentType: changes[path]!.contentType, ifMatch: document.files[path]?.sha256 ?? null } : { delete: true, ifMatch: document.files[path]?.sha256 ?? null }]));
-        // Restoring keeps the document's format: validation rejects a cross-format index.
-        const next = applyDesignFiles(document, files); next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
+        // Two valid snapshots may differ by more paths than a single edit
+        // request accepts. The planner verified restored bytes; validate and
+        // commit the final snapshot once under the original revision fence.
+        const files = { ...document.files };
+        for (const [path, file] of Object.entries(changes)) {
+          if (file === null) delete files[path];
+          else files[path] = file;
+        }
+        const next = validateDesignDocument({ ...document, files, revision: document.revision + 1 });
+        next.receipts = [...document.receipts.slice(-127), { id: requestId, fingerprint, revision: next.revision }];
         await this.save(next, { author: this.historyAuthor(ctx.actor, requestId, fallback), restoredFrom: payload.version, restoredPart: !!payload.paths, source, guard: ctx.guard });
         return { revision: next.revision, changed: paths, replayed: false };
       });

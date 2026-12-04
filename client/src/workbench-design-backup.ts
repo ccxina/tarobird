@@ -52,11 +52,19 @@ function verifyContent(input: z.infer<typeof envelopeV2>): DesignBackupContent {
     boundedJson(input.history, HISTORY_METADATA_BYTES, "design_backup_history_limit");
     history = designHistorySchema.parse(input.history);
     if (history.versions.length > DESIGN_HISTORY_BUDGET.maxVersions || Object.keys(history.base).length > DESIGN_FILE_COUNT) fail("design_backup_history_limit");
+    const manifest = new Map(Object.entries(history.base));
     let n = 0, revision = history.baseRevision;
     if (revision > document.revision) fail("design_backup_history_invalid");
     for (const version of history.versions) {
       if (version.n <= n || version.n >= history.next || version.revision < revision || version.revision > document.revision || !Number.isFinite(Date.parse(version.first)) || !Number.isFinite(Date.parse(version.at)) || Date.parse(version.first) > Date.parse(version.at) || version.restoredFrom !== undefined && version.restoredFrom >= version.n) fail("design_backup_history_invalid");
-      if (Object.keys(version.changes).length > DESIGN_FILE_COUNT) fail("design_backup_history_limit");
+      // Older editors kept full merged deltas. Validate each historical
+      // snapshot, which can be valid even when it replaces every live file.
+      for (const [path, hash] of Object.entries(version.changes)) {
+        if (manifest.get(path) === (hash ?? undefined)) delete version.changes[path];
+        else if (hash === null) manifest.delete(path);
+        else manifest.set(path, hash);
+      }
+      if (manifest.size > DESIGN_FILE_COUNT) fail("design_backup_history_limit");
       n = version.n; revision = version.revision;
     }
     const total = Object.values(history.objects).reduce((sum, size) => sum + size, 0);
@@ -75,8 +83,8 @@ function verifyContent(input: z.infer<typeof envelopeV2>): DesignBackupContent {
     if (missing && revision === document.revision && !history.versions.some(version => version.gap || version.objectsOmitted)) fail("design_backup_object_missing");
     // A newer live revision can follow the documented history-quota fallback.
     // Equal revisions with different manifests instead indicate a broken index.
-    if (revision === document.revision && Object.keys(manifestChanges(historyHead(history), liveManifest(document))).length) fail("design_backup_history_invalid");
-    const tail = manifestChanges(historyHead(history), liveManifest(document));
+    const tail = manifestChanges(manifest, liveManifest(document));
+    if (revision === document.revision && Object.keys(tail).length) fail("design_backup_history_invalid");
     if (Object.keys(tail).length) {
       // The latest committed files can be newer after history quota fallback.
       // Make that gap explicit in the backup, without claiming lost bytes exist.
