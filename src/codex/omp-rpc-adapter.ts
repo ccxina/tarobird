@@ -1,3 +1,4 @@
+import { assertSettingsWriteActive, type SettingsWriteCancellation } from "../runtime/settings-write.js";
 import { literalCommandOutput } from "./literal-command-output.js";
 import type { RunPlanItem } from "../client-protocol/run-plan.js";
 import { hostT } from "../locales/index.js";
@@ -14,7 +15,7 @@ import {
   type ExternalSessionInfo, type NativeHistoryAnchor, type NativeHistoryRejection, type NativeHistoryResult,
   type NativeHistoryState, type SideCapability,
 } from "./adapter.js";
-import { normalizeOmpServiceTier, type SpeedError, type SpeedTierId } from "../client-protocol/speed.js";
+import { normalizeOmpServiceTier, speedErrorSchema, type SpeedError, type SpeedTierId } from "../client-protocol/speed.js";
 import { encodePiModel } from "./pi-models.js";
 import { ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS } from "./engine-timeouts.js";
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
@@ -1662,7 +1663,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     };
   }
 
-  private async runLocalBuiltinSpeedCommand(worker: OmpWorker, commandText: string): Promise<{ ok: true; output: string } | { ok: false; error: SpeedError; detail: string }> {
+  private async runLocalBuiltinSpeedCommand(worker: OmpWorker, commandText: string, timeoutMs: number): Promise<{ ok: true; output: string } | { ok: false; error: SpeedError; detail: string }> {
     const commandOutputs: string[] = [];
     const notices: string[] = [];
     const offEvent = worker.client.onEvent((event) => {
@@ -1671,7 +1672,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       else if (event.type === "notice" && typeof event.message === "string") notices.push(event.message);
     });
     try {
-      const { data } = await worker.client.prompt(commandText);
+      const { data } = await worker.client.command<{ agentInvoked?: boolean }>({ type: "prompt", message: commandText }, timeoutMs);
       const combined = [...commandOutputs, ...notices].join(" ").trim();
       if (data?.agentInvoked !== false) {
         return { ok: false, error: "speed_apply_failed", detail: combined || "OMP did not execute the speed command locally." };
@@ -1690,21 +1691,23 @@ export class OmpRpcAdapter implements CodexAdapter {
 
   async setSpeedState(
     sessionId: string | undefined,
-    input: { conversationKey?: string; tier: SpeedTierId },
+    input: { conversationKey?: string; tier: SpeedTierId; cancel?: SettingsWriteCancellation; expectedModel?: string },
   ): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }> {
+    const { cancel } = input;
+    const commandBudget = () => {
+      assertSettingsWriteActive(cancel);
+      return Math.min(30_000, cancel?.deadlineAt === undefined ? 30_000 : Math.max(1, cancel.deadlineAt - Date.now()));
+    };
+    assertSettingsWriteActive(cancel);
     if (this.destroyed) return { ok: false, error: "speed_session_unavailable" };
     const normalized = input.tier === "" ? "" : normalizeOmpServiceTier(input.tier);
     if (normalized === undefined) return { ok: false, error: "speed_tier_unsupported" };
     const persistKeys = [...new Set([sessionId, input.conversationKey].filter((k): k is string => Boolean(k)))];
-    const persist = async (tier: "default" | "priority" | "ultrafast" | "flex" | undefined) => {
-      for (const key of persistKeys) {
-        await this.store.setRecord(key, { serviceTier: tier });
-      }
-    };
+    const persist = () => this.store.setServiceTier(persistKeys, normalized === "" ? undefined : normalized, cancel);
 
     const worker = sessionId ? this.workers.get(sessionId) : undefined;
     if (!worker || worker.closed || !worker.client.alive) {
-      await persist(normalized === "" ? undefined : normalized);
+      await persist();
       return { ok: true, state: { live: false, configured: normalized } };
     }
 
@@ -1713,18 +1716,40 @@ export class OmpRpcAdapter implements CodexAdapter {
     }
 
     try {
-      worker.state = await worker.client.getState();
+      worker.state = await worker.client.getState(commandBudget());
     } catch {
+      assertSettingsWriteActive(cancel);
       return { ok: false, error: "speed_session_unavailable" };
     }
+    assertSettingsWriteActive(cancel);
     if (worker.activeTurn || isOmpStateBusy(worker.state)) {
       return { ok: false, error: "speed_session_busy" };
     }
+
+    if (this.workers.get(sessionId!) !== worker || worker.closed || !worker.client.alive) {
+      return { ok: false, error: "speed_session_unavailable" };
+    }
+    const modelMatches = () => {
+      const model = this.buildObservedSpeedState(worker).model;
+      return !input.expectedModel || !model || input.expectedModel === model;
+    };
+    if (!modelMatches()) return { ok: false, error: "speed_conflict" };
 
     const modelTiers = Array.isArray(worker.state.model?.serviceTiers)
       ? worker.state.model!.serviceTiers.map(t => t.trim().toLowerCase())
       : [];
 
+    let endLiveCommit: (() => void) | undefined;
+    const beginLiveCommit = () => {
+      const budget = commandBudget();
+      if (worker.activeTurn || isOmpStateBusy(worker.state)) throw new Error("speed_session_busy");
+      if (worker.closed || !worker.client.alive) throw new Error("speed_session_unavailable");
+      if (!modelMatches()) throw new Error("speed_conflict");
+      // Native commands cannot be recalled after submission. The gateway must
+      // distinguish losing that acknowledgement from a pre-commit timeout.
+      endLiveCommit ??= cancel?.onCommitStart?.();
+      return budget;
+    };
     try {
       if (normalized === "priority") {
         if (modelTiers.length === 0 && worker.state.fastModeEnabled !== undefined) {
@@ -1733,8 +1758,7 @@ export class OmpRpcAdapter implements CodexAdapter {
         if (modelTiers.length > 0 && !modelTiers.includes("priority")) {
           return { ok: false, error: "speed_tier_unsupported", detail: "Fast mode is unavailable for the current model." };
         }
-        await worker.client.setFastMode(true);
-        worker.activeSpeedTier = "priority";
+        await worker.client.setFastMode(true, beginLiveCommit());
       } else if (normalized === "ultrafast") {
         if (modelTiers.length === 0) {
           return { ok: false, error: "speed_model_unsupported", detail: "The current model does not offer the Ultrafast service tier." };
@@ -1742,34 +1766,39 @@ export class OmpRpcAdapter implements CodexAdapter {
         if (!modelTiers.includes("ultrafast")) {
           return { ok: false, error: "speed_tier_unsupported", detail: "The current model does not offer the Ultrafast service tier." };
         }
-        const { commands } = await worker.client.getAvailableCommands();
+        const { commands } = await worker.client.getAvailableCommands(commandBudget());
         worker.builtinCommands = new Set(commands.filter(c => c.source === "builtin").map(c => c.name.toLowerCase()));
         if (!worker.builtinCommands.has("ultrafast")) {
           return { ok: false, error: "speed_unsupported", detail: "This OMP version does not offer the /ultrafast command." };
         }
-        const applied = await this.runLocalBuiltinSpeedCommand(worker, "/ultrafast on");
+        const applied = await this.runLocalBuiltinSpeedCommand(worker, "/ultrafast on", beginLiveCommit());
+        assertSettingsWriteActive(cancel);
         if (!applied.ok) return applied;
-        worker.activeSpeedTier = "ultrafast";
       } else if (normalized === "flex") {
         if (worker.state.slowModeSupported === false) {
           return { ok: false, error: "speed_model_unsupported", detail: "Slow mode is unavailable for the current model." };
         }
-        await worker.client.setSlowMode(true);
-        worker.activeSpeedTier = "flex";
+        await worker.client.setSlowMode(true, beginLiveCommit());
       } else {
         // Explicit off ("default") or follow default (""): turn off both fast and slow cleanly.
         if (worker.state.fastModeEnabled) {
-          await worker.client.setFastMode(false).catch(() => undefined);
+          await worker.client.setFastMode(false, beginLiveCommit()).catch(() => undefined);
         }
         if (worker.state.slowModeEnabled) {
-          await worker.client.setSlowMode(false).catch(() => undefined);
+          await worker.client.setSlowMode(false, beginLiveCommit()).catch(() => undefined);
         }
-        worker.activeSpeedTier = normalized === "default" ? "default" : undefined;
       }
-      worker.state = await worker.client.getState();
-      await persist(normalized === "" ? undefined : normalized);
+      assertSettingsWriteActive(cancel);
+      worker.activeSpeedTier = normalized || undefined;
+      worker.state = await worker.client.getState(commandBudget());
+      await persist();
       return { ok: true, state: this.buildObservedSpeedState(worker) };
     } catch (error) {
+      assertSettingsWriteActive(cancel);
+      if (error instanceof Error) {
+        const code = speedErrorSchema.safeParse(error.message);
+        if (code.success) return { ok: false, error: code.data };
+      }
       if (error instanceof OmpRpcCommandError) {
         if (/unknown command/i.test(error.message)) {
           return { ok: false, error: "speed_unsupported", detail: error.message };
@@ -1780,6 +1809,8 @@ export class OmpRpcAdapter implements CodexAdapter {
         return { ok: false, error: "speed_apply_failed", detail: error.message };
       }
       return { ok: false, error: "speed_apply_failed", detail: error instanceof Error ? error.message : String(error) };
+    } finally {
+      endLiveCommit?.();
     }
   }
 

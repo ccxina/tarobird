@@ -1066,13 +1066,13 @@ export class Bridge {
     return await this.adapter.getSpeedState(session?.sessionId, { conversationKey: input.conversationKey });
   }
 
-  async setSpeedState(input: { chatId: number; conversationKey: string; tier: import("../client-protocol/speed.js").SpeedTierId }): Promise<{ ok: true; state: import("../codex/adapter.js").EngineObservedSpeedState } | { ok: false; error: import("../client-protocol/speed.js").SpeedError; detail?: string }> {
+  async setSpeedState(input: { chatId: number; conversationKey: string; tier: import("../client-protocol/speed.js").SpeedTierId; cancel?: import("./settings-write.js").SettingsWriteCancellation; expectedModel?: string }): Promise<{ ok: true; state: import("../codex/adapter.js").EngineObservedSpeedState } | { ok: false; error: import("../client-protocol/speed.js").SpeedError; detail?: string }> {
     if (!this.adapter.setSpeedState) return { ok: false, error: "speed_unsupported" };
     const scope = this.conversationScope(input);
     const session = this.sessionManager.getExistingSession
       ? await this.sessionManager.getExistingSession(scope).catch(() => null)
       : null;
-    return await this.adapter.setSpeedState(session?.sessionId, { conversationKey: input.conversationKey, tier: input.tier });
+    return await this.adapter.setSpeedState(session?.sessionId, { conversationKey: input.conversationKey, tier: input.tier, cancel: input.cancel, expectedModel: input.expectedModel });
   }
 
   async getPiSession(input: PiSessionScope): Promise<PiSessionSnapshot> {

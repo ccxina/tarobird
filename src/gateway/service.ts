@@ -525,6 +525,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "speed.get" || method === "speed.set") {
       const readInput = method === "speed.get" ? z.object({ conversationId: idSchema.optional() }).strict().parse(raw) : undefined;
       const writeInput = method === "speed.set" ? speedPatchSchema.parse(raw) : undefined;
+      if (writeInput) await channel.waitForPendingTurnStartups(meta);
       const conversationId = method === "speed.set" ? writeInput!.conversationId : readInput!.conversationId;
       const conversationKey = conversationId ? buildCoreConversationKey(conversationId) : undefined;
       const chatId = conversationKey ? stableCoreNumericId(conversationKey) : undefined;
@@ -534,12 +535,13 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
               ? () => bridge.getSpeedState!({ chatId, conversationKey })
               : undefined,
             setSpeedState: bridge.setSpeedState
-              ? (tier: import("../client-protocol/speed.js").SpeedTierId) => bridge.setSpeedState!({ chatId, conversationKey, tier })
+              ? (tier: import("../client-protocol/speed.js").SpeedTierId, cancel?: import("../runtime/settings-write.js").SettingsWriteCancellation, expectedModel?: string) =>
+                  bridge.setSpeedState!({ chatId, conversationKey, tier, cancel, expectedModel })
               : undefined,
           }
         : undefined;
       return z.json().parse(await speedSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, {
-        ...(method === "speed.set" ? { patch: writeInput } : {}),
+        ...(method === "speed.set" ? { patch: writeInput, cancel: meta } : {}),
         ...(sessionBridge ? { sessionBridge, conversationScoped: true } : {}),
       }));
     }

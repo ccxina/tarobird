@@ -1,7 +1,8 @@
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { assertSettingsWriteActive, writeSettingsJsonAtomically, type SettingsWriteCancellation } from "../runtime/settings-write.js";
 import { ompNativeSessionsDir } from "../runtime/omp-executable.js";
 import { samePiWorkspace } from "./pi-session-store.js";
 
@@ -157,20 +158,35 @@ export class OmpSessionStore {
     return loading;
   }
 
-  private save(): Promise<void> {
+  private updateRecords(
+    keys: readonly string[],
+    patch: Partial<OmpSessionRecord>,
+    cancel?: SettingsWriteCancellation,
+  ): Promise<Record<string, OmpSessionRecord>> {
     const next = this.writeChain.then(async () => {
-      const state = await this.load();
-      const ids = Object.keys(state.sessions);
+      assertSettingsWriteActive(cancel);
+      const previous = await this.load();
+      const sessions: Record<string, OmpSessionRecord> = Object.assign(Object.create(null), previous.sessions);
+      const updated: Record<string, OmpSessionRecord> = Object.create(null);
+      for (const key of keys) {
+        const merged = { ...sessions[key], ...patch, touchedAt: Date.now() };
+        for (const field of Object.keys(merged) as Array<keyof OmpSessionRecord>) {
+          if (merged[field] === undefined) delete merged[field];
+        }
+        updated[key] = sessions[key] = merged;
+      }
+      const ids = Object.keys(sessions);
       if (ids.length > MAX_SESSION_RECORDS) {
-        ids.sort((a, b) => (state.sessions[a]?.touchedAt ?? 0) - (state.sessions[b]?.touchedAt ?? 0));
-        for (const id of ids.slice(0, ids.length - MAX_SESSION_RECORDS)) delete state.sessions[id];
+        ids.sort((left, right) => (sessions[left]?.touchedAt ?? 0) - (sessions[right]?.touchedAt ?? 0));
+        for (const id of ids.slice(0, ids.length - MAX_SESSION_RECORDS)) delete sessions[id];
       }
       await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
-      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-      await rename(tmp, this.statePath);
+      const state: OmpStateFile = { version: 1, sessions };
+      await writeSettingsJsonAtomically(this.statePath, state, cancel);
+      this.state = state;
+      return updated;
     });
-    this.writeChain = next.catch(() => {});
+    this.writeChain = next.then(() => undefined, () => undefined);
     return next;
   }
 
@@ -181,14 +197,12 @@ export class OmpSessionStore {
   }
 
   async setRecord(sessionKey: string, patch: Partial<OmpSessionRecord>): Promise<OmpSessionRecord> {
-    const state = await this.load();
-    const merged: OmpSessionRecord = { ...(state.sessions[sessionKey] ?? {}), ...patch, touchedAt: Date.now() };
-    for (const key of Object.keys(merged) as Array<keyof OmpSessionRecord>) {
-      if (merged[key] === undefined) delete merged[key];
-    }
-    state.sessions[sessionKey] = merged;
-    await this.save();
-    return { ...merged };
+    const updated = await this.updateRecords([sessionKey], patch);
+    return { ...updated[sessionKey] };
+  }
+
+  async setServiceTier(keys: readonly string[], serviceTier: OmpSessionRecord["serviceTier"], cancel?: SettingsWriteCancellation): Promise<void> {
+    if (keys.length) await this.updateRecords(keys, { serviceTier }, cancel);
   }
 
   async resolvePersistedSessionFile(sessionKey: string): Promise<string | undefined> {

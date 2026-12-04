@@ -760,6 +760,6 @@ export interface CodexAdapter {
   /** Passive read of live/persisted speed state for a session or conversation key. Never spawns a worker. */
   getSpeedState?(sessionId: string | undefined, input?: { conversationKey?: string }): Promise<EngineObservedSpeedState | null>;
   /** Apply a native speed tier to a conversation/session (e.g. OMP live RPC + persisted launch tier). */
-  setSpeedState?(sessionId: string | undefined, input: { conversationKey?: string; tier: SpeedTierId }): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }>;
+  setSpeedState?(sessionId: string | undefined, input: { conversationKey?: string; tier: SpeedTierId; cancel?: import("../runtime/settings-write.js").SettingsWriteCancellation; expectedModel?: string }): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }>;
   destroy?(): void | Promise<void>;
 }

@@ -2,11 +2,12 @@ import { readModelCatalog, modelEffortChoices } from "./model-catalog.js";
 import { findDeepSeekModel } from "../codex/deepseek-models.js";
 import type { ModelSettings } from "../client-protocol/model.js";
 import { createHash, randomUUID } from "node:crypto";
-import { open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { effortErrorSchema, effortPatchSchema, type EffortSettings } from "../client-protocol/effort.js";
 import { ConfigFileSchema, type ConfigFile } from "../state/config-file-schema.js";
 import { withFileMutex } from "../state/file-mutex.js";
+import { assertSettingsWriteActive, writeSettingsJsonAtomically, type SettingsWriteCancellation } from "./settings-write.js";
 import type { InstanceEngine } from "../state/instance-config.js";
 
 async function readConfig(file: string): Promise<ConfigFile> {
@@ -28,22 +29,18 @@ export async function effortSettings(
   engine: InstanceEngine,
   activeTurns: number | (() => number),
   patch?: unknown,
-  cancel?: { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+  cancel?: SettingsWriteCancellation,
 ) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
-  const assertNotCancelled = () => {
-    if (cancel?.signal?.aborted) throw (cancel.signal.reason instanceof Error ? cancel.signal.reason : new Error("gateway_call_timeout"));
-    if (cancel?.deadlineAt !== undefined && Date.now() >= cancel.deadlineAt) throw new Error("gateway_call_timeout");
-  };
   try {
-    assertNotCancelled();
+    assertSettingsWriteActive(cancel);
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
     const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined, { deepseekConfigSource: initial?.deepseekConfigSource }), models = catalog.choices;
-    assertNotCancelled();
+    assertSettingsWriteActive(cancel);
     const settings = await withFileMutex(file, async () => {
-      assertNotCancelled();
+      assertSettingsWriteActive(cancel);
       const config = await readConfig(file);
       if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("effort_conflict");
       const before = snapshot(config, engine, activeCount(), models);
@@ -62,26 +59,7 @@ export async function effortSettings(
       if (update.effort === before.effort) return before;
       if (update.effort) config.effort = update.effort; else delete config.effort;
       config._clientEffortRevision = randomUUID();
-      assertNotCancelled();
-      const temporary = `${file}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-        assertNotCancelled();
-        const handle = await open(temporary, "r+");
-        try {
-          assertNotCancelled();
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        assertNotCancelled();
-        const endCommit = cancel?.onCommitStart?.();
-        try {
-          await rename(temporary, file);
-        } finally {
-          endCommit?.();
-        }
-      } finally { await unlink(temporary).catch(() => undefined); }
+      await writeSettingsJsonAtomically(file, config, cancel);
       return { ...snapshot(await readConfig(file), engine, activeCount(), models), ...(engine === "deepseek" ? { catalogStatus: catalog.status } : {}) };
     }, cancel?.signal ? { signal: cancel.signal } : undefined);
     return { ok: true as const, settings };
