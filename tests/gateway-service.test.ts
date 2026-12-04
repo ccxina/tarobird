@@ -22,6 +22,19 @@ import { SessionManager } from "../src/runtime/session-manager.js";
 import type { CodexAdapter } from "../src/codex/adapter.js";
 import type { CoreChannelLike } from "../src/core/types.js";
 
+const sessionLockFault = vi.hoisted(() => ({ directory: undefined as string | undefined, writes: [] as string[] }));
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
+    const file = String(args[0]), name = path.basename(file);
+    if (sessionLockFault.directory && path.dirname(path.dirname(file)) === sessionLockFault.directory && (name === "number.tmp" || name === "released")) {
+      sessionLockFault.writes.push(name);
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    }
+    return fs.writeFile(...args);
+  } };
+});
+
 async function until(check: () => Promise<boolean>, milliseconds = 12_000): Promise<void> { const end = Date.now() + milliseconds; while (!await check()) { if (Date.now() > end) throw new Error("condition_timeout"); await new Promise((resolve) => setTimeout(resolve, 20)); } }
 describe("Gateway shared-runtime contracts", () => {
   let root: string; let stateDir: string; let hub: HubServer; let channel: GatewayChannel | undefined;
@@ -118,6 +131,55 @@ describe("Gateway shared-runtime contracts", () => {
       stopSpy?.mockRestore(); admission.mockRestore(); readSpy.mockRestore();
     }
   });
+  it("resumes the existing Claude queue in order after the session lock runs out of space", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
+    await hub.store.db.run("UPDATE bots SET engine='claude' WHERE id='alpha'");
+    const adapter: CodexAdapter = {
+      createSession: vi.fn(),
+      sendUserMessage: vi.fn(async (sessionId: string) => ({ text: "Done", sessionId })),
+    };
+    const sessionFile = path.join(stateDir, "session.json"), sessions = new SessionStore(sessionFile);
+    const access: AccessStoreLike = { load: async () => ({ multiChat: true, policy: "allowlist", allowlist: [], pairedUsers: [], pendingPairs: [] }), issuePairingCode: async () => { throw new Error("unused"); } };
+    const warnings = vi.fn();
+    channel = await attachGateway({
+      stateDir, url: hub.url.replace("http", "ws") + "/instance", botId: "alpha", secret, engine: "claude",
+      bridge: new Bridge(access, new SessionManager(sessions, adapter), adapter), runtime: createCoreServiceRuntime(),
+      onWarning: warnings,
+    });
+    await until(async () => (await hub.store.bots("owner"))[0]?.online === 1);
+    const c = await hub.store.createConversation("owner", ["alpha"], "Disk full", "disk-full");
+    const queued = ["first", "second", "third"];
+    const deliveries = () => hub.store.db.all<{ status: string; dispatched: number }>(
+      "SELECT status, dispatched FROM deliveries WHERE bot_id='alpha' ORDER BY queue_position",
+    );
+    const dispatched = vi.mocked(adapter.sendUserMessage);
+    let drained = false;
+    sessionLockFault.directory = sessionFile + ".mutex.lock";
+    try {
+      for (const text of queued) {
+        await hub.store.sendMessage("owner", { conversationId: c.id, clientMsgId: text, text, attachments: [] });
+      }
+      await until(async () => sessionLockFault.writes.includes("released"), 3_000);
+      expect(sessionLockFault.writes).toContain("number.tmp");
+      expect(await deliveries()).toEqual(queued.map(() => ({ status: "pending", dispatched: 0 })));
+      expect(dispatched).not.toHaveBeenCalled();
+
+      sessionLockFault.directory = undefined;
+      await until(async () => {
+        const rows = await deliveries();
+        return rows.length === queued.length && rows.every(row => row.status === "accepted" && row.dispatched === 1);
+      }, 6_000);
+      drained = true;
+      expect(dispatched.mock.calls.map(([, input]) => input.text)).toEqual(queued);
+      expect(warnings).toHaveBeenCalledWith("gateway_queue_disk_full_free_host_disk_space");
+    } finally {
+      sessionLockFault.directory = undefined;
+      sessionLockFault.writes.length = 0;
+      // Prevent the unfixed implementation's stranded ticket from delaying
+      // teardown after a failed assertion. The fixture has its own state root.
+      if (!drained) await rm(sessionFile + ".mutex.lock", { recursive: true, force: true });
+    }
+  }, 12_000);
   it("cancels an active pull RPC before draining the Gateway-owned queue job", async () => {
     const runtime = createCoreServiceRuntime(), engine = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>();
     const gateway = await attach({ handleAuthorizedMessage: engine }, runtime);
