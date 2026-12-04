@@ -34,6 +34,7 @@ import { GatewaySessionBindingError, gatewaySessionBindingAllowsSteering, prepar
 import { gatewayOperation } from "./operations.js";
 import { gatewaySchedules } from "./schedules.js";
 import { GatewayChannel } from "./channel.js";
+import { ReceiptDeferredError } from "./receipts.js";
 import { GatewayTransport, type GatewayTransportOptions } from "./transport.js";
 import { buildCoreCronExecutor } from "../core/cron.js";
 import { deliverCoreResponse } from "../core/delivery.js";
@@ -60,7 +61,7 @@ import { boundedReportText, groupDiscussionInstructions, groupDiscussionReferenc
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
-export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number }
+export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; assertCliReadyForChildSpawn?: () => boolean; confirmEngineInputCommitted?: () => void }
 /** A surface adapter, not another engine/runtime. All maps, the queue, session
  * store, usage ledger, cron runtime and native session lock stay shared. */
 const SWARM_PROBE_NEGATIVE_TTL_MS = 60_000;
@@ -106,10 +107,21 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   const quotaEngine = quotaEngineSchema.safeParse(options.engine);
   const channel = new GatewayChannel(new GatewayTransport({ ...options, engineQuotaAccountMatch: quotaEngine.success }));
   let disconnecting = false;
+  let queueAdmissionPaused = false;
+  const admissionPaused = () => queueAdmissionPaused || options.isQueueAdmissionPaused?.() === true;
   const blockedPulls = new Map<string, ReturnType<typeof setTimeout>>();
   const activePulls = new Set<Promise<void>>();
   let sideSessions: ReturnType<typeof gatewaySideSessions> | undefined;
   const activeWorkCount = () => Math.max(gatewayActiveWorkCount(options.runtime), options.getActiveWorkCount?.() ?? 0) + (sideSessions?.activeCount() ?? 0);
+  channel.pauseQueueAdmission = () => {
+    queueAdmissionPaused = true;
+    for (const timer of blockedPulls.values()) clearTimeout(timer);
+    blockedPulls.clear();
+  };
+  channel.resumeQueueAdmission = () => {
+    queueAdmissionPaused = false;
+  };
+  channel.shouldDeferNewInput = () => disconnecting || admissionPaused();
   channel.beforeDisconnect = async () => {
     disconnecting = true; for (const timer of blockedPulls.values()) clearTimeout(timer); blockedPulls.clear();
     options.runtime.chatQueue.abortPauses(key => typeof key === "string" && key.startsWith("lark:gw_"));
@@ -126,14 +138,14 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   const runtime = Object.assign(Object.create(options.runtime) as CoreServiceRuntime, { queuePolicy: { ...options.runtime.queuePolicy, preempt: false }, appInfo: undefined, commentClient: undefined, meetingSupport: undefined, detectLarkCli: async () => ({ available: false, error: "Gateway uses native operations" }), createChat: unavailable, createDocument: unavailable });
   const pulls = new Map<string, { dirty: boolean }>();
   channel.transport.onQueue = conversationId => {
-    if (disconnecting) return;
+    if (disconnecting || admissionPaused()) return;
     clearTimeout(blockedPulls.get(conversationId)); blockedPulls.delete(conversationId);
     const existing = pulls.get(conversationId);
     if (existing) { existing.dirty = true; return; }
     const pull = { dirty: false }; pulls.set(conversationId, pull);
     let again = false, blocked = false;
     const execute = async () => {
-      if (disconnecting) return;
+      if (disconnecting || admissionPaused()) return;
       const work = (async () => {
         channel.transport.throwIfStopped();
         const conversationKey = buildCoreConversationKey(conversationId);
@@ -143,7 +155,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         // A newly selected session must reach normal binding preparation instead
         // of waiting indefinitely on the superseded session's fence.
         blocked = inputBlocked && await channel.canSteerConversation?.(conversationId) !== false;
-        if (!blocked && !disconnecting) again = await channel.takeQueued(conversationId);
+        if (!blocked && !disconnecting && !admissionPaused()) again = await channel.takeQueued(conversationId);
       })();
       activePulls.add(work);
       try { await work; } finally { activePulls.delete(work); }
@@ -155,7 +167,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       .catch(() => { again = false; pull.dirty = false; channel.transport.reconnectAfterDeliveryFailure(); })
       .finally(() => {
         pulls.delete(conversationId);
-        if (disconnecting) return;
+        if (disconnecting || admissionPaused()) return;
         if (blocked) {
           const timer = setTimeout(() => { blockedPulls.delete(conversationId); channel.transport.onQueue?.(conversationId); }, 2000);
           timer.unref(); blockedPulls.set(conversationId, timer);
@@ -271,10 +283,41 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
           onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
       try {
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
+        // Only primary Hub message turns with rollbackable receipts opt into
+        // pre-engine deferral; already-claimed cron jobs, card actions, and
+        // post-attempt repair turns never defer via ReceiptDeferredError.
+        const canDeferBeforeEngine = input.allowPreEngineDefer === true && Boolean(channel.currentMessageId());
+        const assertBeforeEngineStart = canDeferBeforeEngine
+          ? () => {
+            if (channel.shouldDeferNewInput?.()) {
+              throw new ReceiptDeferredError();
+            }
+          }
+          : undefined;
+        const assertBeforeInputCommit = assertBeforeEngineStart;
+        const assertBeforeChildSpawn = canDeferBeforeEngine
+          ? () => {
+            if (channel.shouldDeferNewInput?.() || (options.assertCliReadyForChildSpawn && !options.assertCliReadyForChildSpawn())) {
+              throw new ReceiptDeferredError();
+            }
+          }
+          : undefined;
+        const onPreInputStartupFailure = canDeferBeforeEngine
+          ? () => {
+            if (channel.shouldDeferNewInput?.() || (options.assertCliReadyForChildSpawn && !options.assertCliReadyForChildSpawn())) {
+              throw new ReceiptDeferredError();
+            }
+          }
+          : undefined;
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
         let response = await target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+          ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
+          ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
+          ...(assertBeforeInputCommit ? { assertBeforeInputCommit } : {}),
+          ...(onPreInputStartupFailure ? { onPreInputStartupFailure } : {}),
+          ...(options.confirmEngineInputCommitted ? { onEngineInputCommitted: options.confirmEngineInputCommitted } : {}),
           onHistoryAnchor: input.historyInputMessageId && conversationId && channel.transport.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)
             ? async evidence => {
               const record = historyAnchorEvidenceSchema.parse({ ...evidence, conversationId });
@@ -322,6 +365,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       ? channel.currentGroupSession() : undefined;
     const targetId = groupSession?.sessionId ?? conversationId;
     const conversation = conversationSchema.parse(await channel.transport.request("conversation", { conversationId: targetId }));
+    if (channel.currentMessageId() && channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
     await prepareGatewaySessionBinding(options.stateDir, conversation);
     if (groupSession) return {
       boundConversationId: targetId,
@@ -352,12 +396,15 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       }
     }
     let failure: unknown;
-    try { await handleCoreMessage({ channel, bridge: agentBus?.bridge ?? bridge, runtime: agentBus?.runtime ?? messageRuntime, stateDir: options.stateDir, instanceName: options.botId, message, requireMentionInGroup: options.requireMentionInGroup ?? true, ...(sessionWorkspaceOverride ? { workspaceOverride: sessionWorkspaceOverride } : {}) }); }
+    try {
+      if (channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+      await handleCoreMessage({ channel, bridge: agentBus?.bridge ?? bridge, runtime: agentBus?.runtime ?? messageRuntime, stateDir: options.stateDir, instanceName: options.botId, message, requireMentionInGroup: options.requireMentionInGroup ?? true, ...(sessionWorkspaceOverride ? { workspaceOverride: sessionWorkspaceOverride } : {}) });
+    }
     catch (error) {
       failure = error;
       if (!(error instanceof GatewaySessionBindingError)) throw error;
       await channel.transport.request("publish", { id: `msg_${randomUUID()}`, conversationId: message.chatId, replyTo: message.messageId, blocks: [{ type: "text", text: error.userMessage(await resolveCoreLocale(options.stateDir)) }], version: 1, status: "error" });
-    } finally { await agentBus?.finish(failure); }
+    } finally { if (!(failure instanceof ReceiptDeferredError)) await agentBus?.finish(failure); }
   });
   channel.on("cardAction", async (event) => { await handleCoreCardAction({ channel, bridge, runtime, stateDir: options.stateDir, instanceName: options.botId, event, createRunCard: createCoreRunCardController }); });
   channel.on("error", () => options.onWarning?.("gateway_dispatch_failed"));

@@ -8,7 +8,7 @@ import type { Locale } from "../runtime/locale.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
 import { ClaudeScopedEvents, type ClaudeScope } from "./claude-scoped-events.js";
 import { spawnEngine } from "../runtime/engine-process.js";
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
@@ -112,6 +112,31 @@ type ClaudeChildProcess = {
 };
 
 type SpawnClaude = (command: string, args: string[], options: SpawnOptions) => ClaudeChildProcess;
+
+function waitForClaudeChildSpawn(child: ChildProcess): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      child.off("spawn", onSpawn);
+      child.off("error", onError);
+      child.off("close", onClose);
+    };
+    const onSpawn = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = (code: number | null) => {
+      cleanup();
+      reject(claudeError(renderClaudeStreamExitError(code, "")));
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+    child.once("close", onClose);
+  });
+}
 
 const claudePartialEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("content_block_start"), index: z.number().int().nonnegative(), content_block: z.object({ type: z.enum(["text", "thinking"]), text: z.string().optional(), thinking: z.string().optional() }) }),
@@ -1558,7 +1583,16 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         this.advanceTaskNotificationQueue(existingWorker);
       }
     }
-    let worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools);
+    input.assertBeforeInputCommit?.();
+    let worker: ClaudeWorker;
+    try {
+      worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
+    } catch (error) {
+      if ((error as { name?: string })?.name !== "ReceiptDeferredError") {
+        input.onPreInputStartupFailure?.(error);
+      }
+      throw error;
+    }
     // Tool configuration can be deferred while background work owns a worker.
     // Use only the contract actually installed on this worker. Claude may keep
     // a system-prompt snapshot on resume, so refresh the short App contract in
@@ -1572,9 +1606,16 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const goalCommand = input.engineRecoveryContinuation ? null : parseClaudeGoalCommand(input.text);
     // One evidence record per written attempt; only the last one is this turn's.
     const goalEvidence: ClaudeGoalTurnEvidence[] = [];
+    let inputCommitted = false;
     const sendOwnTurn = (target: ClaudeWorker, turn: CodexUserMessageInput): Promise<CodexAdapterResponse> => {
       goalEvidence.push(goalTurnEvidence(false, goalCommand?.kind, input.onNativeGoal));
-      return this.sendTurn(target, this.buildTurnContent(turn, goalCommand), turn, { goalEvidence: goalEvidence.at(-1) });
+      return this.sendTurn(target, this.buildTurnContent(turn, goalCommand), turn, {
+        goalEvidence: goalEvidence.at(-1),
+        onPromptCommit: () => {
+          inputCommitted = true;
+          input.onEngineInputCommitted?.();
+        },
+      });
     };
 
     let response: CodexAdapterResponse;
@@ -1587,10 +1628,21 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           try { response = await sendOwnTurn(worker, turnInput); break; }
           catch (error) {
             if (!(error instanceof ClaudeWorkerReplacedBeforeWriteError) || replaced >= 2 || input.abortSignal?.aborted || this.destroyPromise) throw error;
-            worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools);
+            input.assertBeforeInputCommit?.();
+            try {
+              worker = await this.getOrCreateWorker(sessionId, agentInstructions, bridgeInstructions, approvalMode, effectiveWorkspace, engineOptions, requestedTools, { assertBeforeChildSpawn: input.assertBeforeChildSpawn });
+            } catch (spawnError) {
+              if ((spawnError as { name?: string })?.name !== "ReceiptDeferredError") {
+                input.onPreInputStartupFailure?.(spawnError);
+              }
+              throw spawnError;
+            }
           }
         }
       } catch (error) {
+        if (!inputCommitted && !input.abortSignal?.aborted && !this.destroyPromise && (error as { name?: string })?.name !== "ReceiptDeferredError") {
+          input.onPreInputStartupFailure?.(error);
+        }
         // Only this typed pre-prompt handshake failure is safe to retry. Never
         // replay a model turn after an engine/tool/publish failure or user stop.
         if (!(error instanceof ClaudeAppMcpInitializationError) || input.abortSignal?.aborted || this.destroyPromise) throw error;
@@ -1600,7 +1652,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         // A deterministic rejection disables only this fallback worker. A slow
         // initialization can retry next turn, and healthy sessions stay native.
         if (error.reason === "rejected") this.appMcpUnavailable.add(worker);
-        const fallback = { ...input, appPlatformTools: undefined, turnInstructions: [input.instructions, input.turnInstructions, recoveryInstructions].filter(Boolean).join("\n\n") };
+        const fallback = {
+          ...input,
+          assertBeforeInputCommit: undefined,
+          assertBeforeChildSpawn: undefined,
+          onPreInputStartupFailure: undefined,
+          appPlatformTools: undefined,
+          turnInstructions: [input.instructions, input.turnInstructions, recoveryInstructions].filter(Boolean).join("\n\n"),
+        };
         response = await sendOwnTurn(worker, fallback);
       }
       nativeGoal = await this.settleGoalTurn(worker, goalCommand, goalEvidence.at(-1)!);
@@ -1898,7 +1957,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     return { ...base, ...rejection, state: "unverified", ...named, ...(turn.lastReason ? { lastReason: turn.lastReason } : {}), ...(turn.capped ? { capped: true } : {}), verifiedBy };
   }
 
-  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean }, appTools?: AppPlatformTools): Promise<ClaudeWorker> {
+  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean }, appTools?: AppPlatformTools, hooks?: { assertBeforeChildSpawn?: () => void }): Promise<ClaudeWorker> {
     if (this.destroyPromise) {
       throw new Error("Adapter destroyed");
     }
@@ -2029,6 +2088,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const quotaCredentialAtSpawn = this.quotaCache.capture("spawn").credentialRevision;
     let child: ClaudeChildProcess;
     try {
+      hooks?.assertBeforeChildSpawn?.();
       child = this.spawnClaude(invocation.command, invocation.args, {
         stdio: ["pipe", "pipe", "pipe"],
         shell: invocation.shell,
@@ -2038,6 +2098,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         cwd: workspacePath,
         windowsHide: true,
       });
+      if (child instanceof ChildProcess) {
+        await waitForClaudeChildSpawn(child);
+      }
+      if (this.destroyPromise) {
+        child.once("error", () => {});
+        killProcessTree(child.pid);
+        throw new Error("Adapter destroyed");
+      }
     } catch (error) {
       await instructionsFile?.cleanup().catch(() => {});
       await appMcpConfigFile?.cleanup().catch(() => {});
@@ -3706,7 +3774,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
   }
 
-  private async sendTurn(worker: ClaudeWorker, content: ClaudeTextBlock[], input: CodexUserMessageInput, options: { internal?: boolean; goalEvidence?: ClaudeGoalTurnEvidence } = {}): Promise<CodexAdapterResponse> {
+  private async sendTurn(worker: ClaudeWorker, content: ClaudeTextBlock[], input: CodexUserMessageInput, options: { internal?: boolean; goalEvidence?: ClaudeGoalTurnEvidence; onPromptCommit?: () => void } = {}): Promise<CodexAdapterResponse> {
     if (options.internal) {
       // The host's own query never waits behind a stop, a review or queued
       // work: it claims the idle worker in this same tick, or is not asked.
@@ -3725,6 +3793,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (input.reviewAdmission === "native" && !this.canAdmitReviewInput(worker, input)) this.rejectReviewInput(input);
     // The host's own goal command is not a user turn: later background output
     // keeps reporting to the last real turn's observer.
+    const previousEngineEvent = worker.onEngineEvent;
     if (input.reviewAdmission !== "native" && !options.internal) worker.onEngineEvent = input.onEngineEvent;
 
     if (worker.pendingTurn || worker.continuationTurn) {
@@ -3789,10 +3858,21 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         if (pendingTurn.nativeAdmission && !this.canAdmitReviewInput(worker, input, pendingTurn)) {
           worker.pendingTurn = null;
           this.clearPendingTurnTimeout(pendingTurn);
+          if (input.reviewAdmission !== "native" && !options.internal) worker.onEngineEvent = previousEngineEvent;
           try { this.rejectReviewInput(input); } catch (error) { pendingTurn.reject(error as Error); }
           return;
         }
+        try {
+          input.assertBeforeInputCommit?.();
+        } catch (error) {
+          worker.pendingTurn = null;
+          this.clearPendingTurnTimeout(pendingTurn);
+          if (input.reviewAdmission !== "native" && !options.internal) worker.onEngineEvent = previousEngineEvent;
+          pendingTurn.reject(error as Error);
+          return;
+        }
         pendingTurn.promptWritten = true;
+        options.onPromptCommit?.();
         if (pendingTurn.goalEvidence) {
           // From here on, what Claude says about `/goal` belongs to this turn.
           pendingTurn.goalEvidence.armedAtStart = worker.goal.armed;

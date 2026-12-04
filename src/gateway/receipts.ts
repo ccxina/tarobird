@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { jsonSchema, type Json } from "../client-protocol/index.js";
+import { ReceiptDeferredError } from "../core/types.js";
 import { JsonStore } from "../state/json-store.js";
+
+export { ReceiptDeferredError };
 
 const resultSchema = z.object({ ok: z.boolean(), result: jsonSchema.optional(), error: z.enum(["operation_failed", "operation_interrupted"]).optional() });
 const receiptSchema = z.object({ state: z.enum(["running", "complete"]), result: resultSchema.optional(), retryUntil: z.number().optional() });
@@ -64,7 +67,15 @@ export class GatewayReceipts {
     }
     let result: ReceiptResult;
     try { result = { ok: true, result: await operation() }; }
-    catch { result = { ok: false, error: "operation_failed" }; }
+    catch (error) {
+      if (error instanceof ReceiptDeferredError) {
+        // Pre-side-effect deferral: restore the previous receipt state so the
+        // message remains replayable on the replacement worker.
+        await file.write(old);
+        throw error;
+      }
+      result = { ok: false, error: "operation_failed" };
+    }
     await file.write({ state: "complete", result, retryUntil }); return result;
   }
 }

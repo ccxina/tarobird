@@ -163,6 +163,16 @@ export interface BridgeAuthorizedMessageInput {
   onTurnLockAcquired?: (event: { waitedMs: number }) => void | Promise<void>;
   turnPoolWaitNotifyAfterMs?: number;
   onTurnPoolWait?: (event: TurnPoolWaitEvent) => void | Promise<void>;
+  /** Runs synchronously immediately before the initial engine adapter call starts. */
+  assertBeforeEngineStart?: () => void;
+  /** Runs synchronously right before an adapter spawns a fresh native CLI child process. */
+  assertBeforeChildSpawn?: () => void;
+  /** Runs synchronously right before an adapter commits user input to a native engine process. */
+  assertBeforeInputCommit?: () => void;
+  /** Called if launching/initializing the native CLI fails provably before any user input is submitted. */
+  onPreInputStartupFailure?: (error: unknown) => void;
+  /** Called once user input is being committed to an initialized native engine process. */
+  onEngineInputCommitted?: () => void;
 }
 
 export interface BridgeGroupJoinInput {
@@ -699,6 +709,9 @@ export class Bridge {
           signal?.throwIfAborted();
           if (receipt) await this.options.beforeRetry?.(input.locale ?? "en");
           signal?.throwIfAborted();
+          if (!receipt && !continuation) {
+            input.assertBeforeEngineStart?.();
+          }
           nativeStartedAt ??= performance.now();
           const botGuidance = this.options.botInstructionsPath ? botInstructionsGuidance(this.options.botInstructionsPath) : undefined;
           const anchorAttempt = ++historyAttempt; historyObserverOpen = true;
@@ -718,7 +731,18 @@ export class Bridge {
             ...(input.appPlatformTools ? { appPlatformTools: botGuidance ? withBotFileGuidance(input.appPlatformTools, botGuidance) : input.appPlatformTools } : {}),
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
-            onEngineEvent: event => handleEngineEvent(event, anchorAttempt),
+            onEngineEvent: event => {
+              if (
+                event.type !== "engine_retry"
+                && event.type !== "session"
+                && event.type !== "background_review_wait"
+                && event.type !== "native_input_wait"
+                && event.type !== "context_compaction"
+              ) {
+                input.onEngineInputCommitted?.();
+              }
+              return handleEngineEvent(event, anchorAttempt);
+            },
             onNativeGoal: input.onNativeGoal,
             requestOutputDir: input.requestOutputDir,
             workspaceOverride: input.workspaceOverride,
@@ -726,11 +750,16 @@ export class Bridge {
             abortSignal: signal,
             disableRuntimeTimeout: disableRuntimeTimeout || undefined,
             ...(continuation ? { engineRecoveryContinuation: true } : {}),
+            ...(!receipt && !continuation && input.assertBeforeChildSpawn ? { assertBeforeChildSpawn: input.assertBeforeChildSpawn } : {}),
+            ...(!receipt && !continuation && input.assertBeforeInputCommit ? { assertBeforeInputCommit: input.assertBeforeInputCommit } : {}),
+            ...(!receipt && !continuation && input.onPreInputStartupFailure ? { onPreInputStartupFailure: input.onPreInputStartupFailure } : {}),
+            ...(input.onEngineInputCommitted ? { onEngineInputCommitted: input.onEngineInputCommitted } : {}),
             ...(input.engineOverride ? { engineOverride: input.engineOverride } : {}),
           }).finally(async () => {
             if (anchorAttempt === historyAttempt) historyObserverOpen = false;
             await Promise.all(historyPublications.values());
           });
+          input.onEngineInputCommitted?.();
 
           if (
             !input.sessionIdOverride &&
@@ -798,11 +827,13 @@ export class Bridge {
       });
       return response;
     } catch (error) {
-      await this.recordTurnErrorTelemetry(error, turnStartedAt, {
-        outcome: "error",
-        phase: "turn",
-        chatType: input.chatType,
-      });
+      if ((error as { name?: string })?.name !== "ReceiptDeferredError") {
+        await this.recordTurnErrorTelemetry(error, turnStartedAt, {
+          outcome: "error",
+          phase: "turn",
+          chatType: input.chatType,
+        });
+      }
       throw error;
     }
   }

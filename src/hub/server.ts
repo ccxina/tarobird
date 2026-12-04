@@ -364,6 +364,8 @@ export class HubServer {
   cancelHostDrain(drainId?: string): Promise<void> { return this.transitionHostDrain(async () => {
     await this.botManager?.cancelDrain(drainId);
     if (this.hostDrainLease) clearTimeout(this.hostDrainLease.timer); this.hostDrainLease = undefined;
+    // Replay any in-flight fenced input that a worker deferred while drain was active.
+    for (const connection of this.bots.values()) connection.replayQueue = true;
     await this.dispatchPending();
   }); }
   private pushWorker: PushWorker;
@@ -819,7 +821,7 @@ export class HubServer {
       }, 30_000); retryListeners.unref(); hub.disposers.push(() => clearInterval(retryListeners));
       if (options.managedBots) {
         const running = hub;
-        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
+        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings, onRestartAdmissionResumed: id => { const connection = running.bots.get(id); if (connection) connection.replayQueue = true; running.scheduleDispatch(id); } }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
         hub.dispatch.workers = hub.botManager;
         await hub.botManager.restore();
       }
@@ -1591,10 +1593,10 @@ export class HubServer {
     // One slow socket must not block other Bots. Each Bot still claims/sends in
     // order, and every accepted dispatch remains part of shutdown's task set.
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
-      if (this.stopping || this.hostDrainStatus().draining) return;
+      if (this.stopping || this.hostDrainStatus().draining || this.botManager?.isRestartPending(id)) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store);
-      const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(id) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
+      const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(id) && this.bots.get(id) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       let messages: Message[];
       const pull = connection.queuePull && connection.queueCapable ? { ready: new Set<string>() } : undefined;
       // An older worker fails each Agent Bus input in the claim transaction
@@ -1632,6 +1634,7 @@ export class HubServer {
           const groupDiscussion = connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id) : undefined;
           if (!active()) { connection.replayQueue = true; break; }
           const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
+          if (!active()) { connection.replayQueue = true; break; }
           await this.send(connection.ws, { v: 1, type: "instance.message", message, conversation, ...workbenchMetadata, ...(!agentBus && !groupDiscussion && this.canvasTurnHint(connection, message, workbenchMetadata)), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(agentBus ? { agentBus } : {}), ...(groupDiscussion ? { groupDiscussion } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) });
           if (localBinding.blocked === false && localBinding.historyIncluded) {
             const { scopeConversationId, memberKey, sessionId } = localBinding.historyIncluded;
@@ -1929,7 +1932,7 @@ export class HubServer {
       const { conversationId } = z.object({ conversationId: idSchema }).strict().parse(params);
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
-      const active = () => !this.stopping && !this.hostDrainStatus().draining && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
+      const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(botId) && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       const queue = new HubPromptQueue(this.store);
       for (;;) {
         const message = await queue.take(botId, conversationId, active, connection.botMessages);
@@ -1939,11 +1942,13 @@ export class HubServer {
         if (localBinding.blocked) {
           if (await queue.settleInaccessible(botId, message.id)) continue;
         }
+        if (!active()) { connection.replayQueue = true; return null; }
         if (localBinding.blocked === false && localBinding.historyIncluded) {
           const { scopeConversationId, memberKey, sessionId } = localBinding.historyIncluded;
           this.trackTask(this.crossHostGroups.markLocalHistoryBackfilled(scopeConversationId, memberKey, sessionId).catch(() => undefined));
         }
         const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
+        if (!active()) { connection.replayQueue = true; return null; }
         return { message, conversation, ...workbenchMetadata, ...this.canvasTurnHint(connection, message, workbenchMetadata), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) };
       }
     }
