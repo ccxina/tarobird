@@ -78,6 +78,7 @@ vi.mock("idb", () => {
         put: async (store: string, value: unknown, key?: unknown) => { stores!.get(store)?.set(String(key), value); return key; },
         delete: async (store: string, key: unknown) => { stores!.get(store)?.delete(String(key)); },
         getAll: async (store: string) => [...(stores!.get(store)?.values() ?? [])],
+        count: async (store: string) => stores!.get(store)?.size ?? 0,
         getAllKeys: async (store: string) => [...(stores!.get(store)?.keys() ?? [])],
         transaction: (names: string | string[]) => {
           const list = Array.isArray(names) ? names : [names];

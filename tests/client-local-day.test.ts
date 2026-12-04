@@ -178,7 +178,13 @@ describe("shared local-day source", () => {
     leaveSecond();
     expect(vi.getTimerCount()).toBe(0);
     expect(names(removed)).toEqual(["focus", "pageshow", "resume", "visibilitychange"]);
-    for (const [index, spy] of added.entries()) for (const call of spy.mock.calls) expect(removed[index]!.mock.calls).toContainEqual(call.slice(0, 2));
+    const capture = (options?: boolean | EventListenerOptions) => typeof options === "boolean" ? options : !!options?.capture;
+    for (const [index, spy] of added.entries()) {
+      for (const [name, listener, options] of spy.mock.calls) {
+        expect(removed[index]!.mock.calls.some(([other, callback, removal]) =>
+          other === name && callback === listener && capture(options) === capture(removal))).toBe(true);
+      }
+    }
     // Unmounted components hear nothing, whatever happens next.
     vi.setSystemTime(local(2026, 11, 18, 8, 0));
     for (const [owner, signal] of wakeSignals) target(owner).dispatchEvent(new Event(signal));

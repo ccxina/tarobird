@@ -21,7 +21,7 @@ import { DesignShareBroker, metaDesignShareRepository, type DesignSharePeer } fr
 import { buildDesignSandbox } from "../client/design-assets.js";
 import { WorkbenchController } from "../client/src/workbench-controller.js";
 import { emptyDesign, emptySlides, type DesignDocument } from "../client/src/workbench-design.js";
-import { createDesignBackup, parseDesignBackup } from "../client/src/workbench-design-backup.js";
+import { parseDesignBackup } from "../client/src/workbench-design-backup.js";
 import { exportStoredDesign } from "../client/src/workbench-library.js";
 import { emptyWorkbench, workbenchScope, type WorkbenchLayout } from "../client/src/workbench-model.js";
 import type { HubConnection } from "../client/src/connection.js";
@@ -270,9 +270,9 @@ describe("Remove Baoyu Design canvas from Workbench (#89)", () => {
         createWorkbenchDesignAndLayout: createDesign,
         hasWorkbenchItem: async (_scope: string, _kind: string, id: string) => designs.has(id),
         // As the App's store does: one verified backup of the stored project.
-        readWorkbenchDesignBackup: async (_scope: string, id: string, title: string) => {
+        readWorkbenchDesignBackupContent: async (_scope: string, id: string, title: string) => {
           const document = designs.get(id); if (!document) throw new Error("design_not_found");
-          return createDesignBackup({ title, document: structuredClone(document) });
+          return { title, document: structuredClone(document) };
         },
       },
       subscribe: () => () => undefined,
