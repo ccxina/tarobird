@@ -10,6 +10,7 @@ import {
   teamworkUpdateSchema,
   teamworkWorkflowConfigSchema,
   type TeamworkDetail,
+  type TeamworkNode,
   type TeamworkRun,
   type TeamworkWorkflow,
 } from "../client-protocol/teamwork.js";
@@ -128,6 +129,30 @@ export class HubTeamworkWorkflows {
         [next.revision, next.config_json, next.updated_at, id, userId],
       );
       return this.toWorkflow(next);
+    });
+  }
+
+  bindNodeConversation(
+    userId: string,
+    workflowId: string,
+    original: Pick<TeamworkNode, "id" | "hostPublicKey" | "botId" | "conversationId" | "conversationTitle">,
+    binding: Pick<TeamworkNode, "conversationId" | "conversationTitle">,
+  ): Promise<void> {
+    return this.db.transaction(async () => {
+      await this.store.requireOwner(userId);
+      const row = await this.findRow(userId, workflowId);
+      const config = teamworkWorkflowConfigSchema.parse(JSON.parse(row.config_json));
+      const node = config.nodes.find(candidate => candidate.id === original.id);
+      // The admitted run may still use its own conversation after an editor
+      // changes the target or explicitly binds a different conversation.
+      if (!node || node.hostPublicKey !== original.hostPublicKey || node.botId !== original.botId
+        || node.conversationId !== original.conversationId || node.conversationTitle !== original.conversationTitle) return;
+      Object.assign(node, binding);
+      const updated = teamworkWorkflowConfigSchema.parse(config);
+      await this.db.run(
+        "UPDATE teamwork_workflows SET revision=?,config_json=?,updated_at=? WHERE id=? AND owner_id=?",
+        [newId("rev"), JSON.stringify(updated), Date.now(), workflowId, userId],
+      );
     });
   }
 

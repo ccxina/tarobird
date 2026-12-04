@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TEAMWORK_AUTONOMOUS_MARKER,
   composeTeamworkNodePrompt,
@@ -433,6 +433,107 @@ describe("Team work headless CLI and Hub runner", () => {
     }
   });
 
+  it.each(["parallel", "layout", "explicit", "target"])("durably binds headless nodes against the latest config (%s)", async (scenario) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-bind-"));
+    tempDirs.push(dir);
+    const store = await HubStore.open(dir);
+    const workflows = new HubTeamworkWorkflows(store);
+    const detail = workflows.detail.bind(workflows);
+    const createConversation = store.createConversation.bind(store);
+    const releaseCreates = Promise.withResolvers<void>();
+    const releaseReads = Promise.withResolvers<void>();
+    const work: Promise<void>[] = [];
+    const conversationIds = new Map<string, string>();
+    const runner = new HubTeamworkRunner(store, workflows, {
+      localPublicKey: "pk_mac_alpha",
+      pollMs: 10,
+      trackRun: promise => work.push(promise),
+      onConversationsCreated: (_, [conversation]) => {
+        conversationIds.set(conversation!.botIds[0]!, conversation!.id);
+      },
+      onBotDispatchNeeded: botId => {
+        void (async () => {
+          const input = await store.db.get<{ id: string; conversation_id: string }>(
+            "SELECT m.id,m.conversation_id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE d.bot_id=? ORDER BY m.rowid DESC LIMIT 1",
+            [botId],
+          );
+          if (!input) return;
+          await store.db.run("UPDATE deliveries SET status='accepted' WHERE message_id=? AND bot_id=?", [input.id, botId]);
+          await store.db.run(
+            "INSERT INTO messages (id,conversation_id,author_id,author_type,blocks_json,status,version,reply_to,created_at) VALUES (?,?,?,?,?,?,1,?,?)",
+            [`reply_${input.id}`, input.conversation_id, botId, "bot", '[{"type":"text","text":"Fixture reply"}]', "complete", input.id, Date.now()],
+          );
+        })();
+      },
+    });
+    try {
+      const edit = scenario !== "parallel";
+      const nodes = (edit ? sampleNodes().slice(0, 1) : sampleNodes()).map(node => ({
+        ...node, kind: "bot" as const, hostId: "host_mac", hostPublicKey: "pk_mac_alpha",
+        conversationId: undefined, conversationTitle: "",
+      }));
+      for (const node of nodes) {
+        await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [node.botId, node.botName, "fixture"]);
+      }
+      const manual = await createConversation("owner", [nodes[0]!.botId], "Manual selection", "manual_selection", { type: "direct" });
+      const original = await workflows.create("owner", { config: { name: "Binding fixture", nodes, edges: [] } });
+      const creates = vi.spyOn(store, "createConversation").mockImplementation(async (...args) => {
+        await releaseCreates.promise;
+        return createConversation(...args);
+      });
+      if (!edit) {
+        // Let the old implementation's parallel read/replace writers observe the same revision.
+        let reads = 0;
+        vi.spyOn(workflows, "detail").mockImplementation(async (...args) => {
+          const snapshot = await detail(...args);
+          if (++reads === nodes.length) releaseReads.resolve();
+          await releaseReads.promise;
+          return snapshot;
+        });
+      }
+      const first = await runner.start("owner", original.id, { goal: "First run" });
+      await vi.waitFor(() => expect(creates).toHaveBeenCalledTimes(nodes.length));
+      if (edit) {
+        const node: TeamworkNode = { ...nodes[0]!, x: 415, role: "Keep this note" };
+        if (scenario === "explicit") {
+          node.conversationId = manual.id;
+          node.conversationTitle = manual.title;
+        }
+        if (scenario === "target") {
+          node.hostId = "replacement";
+          node.hostPublicKey = "pk_replacement";
+          node.botId = "bot_replacement";
+        }
+        await workflows.update("owner", original.id, { revision: original.revision, config: {
+          name: "Edited workflow", nodes: [node], edges: [],
+        } });
+      }
+      releaseCreates.resolve();
+      await work[0];
+      const firstDetail = await detail("owner", original.id);
+      expect(firstDetail.runs.find(run => run.id === first.id)?.status).toBe("completed");
+      expect(firstDetail.workflow.name).toBe(edit ? "Edited workflow" : "Binding fixture");
+      expect(firstDetail.workflow.nodes.map(node => node.conversationId)).toEqual(nodes.map(node =>
+        scenario === "explicit" ? manual.id : scenario === "target" ? undefined : conversationIds.get(node.botId),
+      ));
+      if (edit) expect(firstDetail.workflow.nodes[0]).toMatchObject({ x: 415, role: "Keep this note" });
+      if (scenario === "target") {
+        expect(firstDetail.workflow.nodes[0]).toMatchObject({ hostPublicKey: "pk_replacement", botId: "bot_replacement" });
+      } else {
+        const second = await runner.start("owner", original.id, { goal: "Reuse conversations" });
+        await work[1];
+        expect((await detail("owner", original.id)).runs.find(run => run.id === second.id)?.status).toBe("completed");
+        expect(creates).toHaveBeenCalledTimes(nodes.length);
+      }
+    } finally {
+      releaseCreates.resolve();
+      releaseReads.resolve();
+      runner.close();
+      await Promise.allSettled(work);
+      await store.db.close();
+    }
+  });
+
   it("executes Hub-to-Hub cross-host handoff with attachment transfer via signed BotMessages and exits review_loop on LGTM", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-xhost-"));
     tempDirs.push(dir);
@@ -630,6 +731,7 @@ describe("Team work headless CLI and Hub runner", () => {
       expect(ops[4]?.sourceBot).toBe("bot_codex");
       expect(ops[4]?.targetBot).toBe("bot_claude");
       expect(ops[4]?.attachments).toEqual(["remote_att_1"]);
+      expect((await workflows.detail("owner", created.id)).workflow.nodes[1]?.conversationId).toBe("remote_conv_1");
       runner.close();
     } finally {
       await store.db.close();

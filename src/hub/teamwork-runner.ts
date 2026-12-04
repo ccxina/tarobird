@@ -114,35 +114,6 @@ export class HubTeamworkRunner {
     return run;
   }
 
-  private async persistBoundNodeConversation(
-    userId: string,
-    workflowId: string,
-    nodeId: string,
-    conversationId: string,
-    conversationTitle: string,
-  ): Promise<void> {
-    try {
-      const latest = await this.workflows.detail(userId, workflowId);
-      const wf = latest.workflow;
-      const existing = wf.nodes.find(n => n.id === nodeId);
-      if (!existing || existing.conversationId === conversationId) return;
-      await this.workflows.update(userId, wf.id, {
-        revision: wf.revision,
-        config: {
-          name: wf.name,
-          description: wf.description,
-          triggerMode: wf.triggerMode,
-          questionPolicy: wf.questionPolicy,
-          layoutPreset: wf.layoutPreset,
-          edges: wf.edges,
-          nodes: wf.nodes.map(n => (n.id === nodeId ? { ...n, conversationId, conversationTitle } : n)),
-        },
-      });
-    } catch {
-      /* Best-effort persistence: never fail a running workflow on concurrent revision updates. */
-    }
-  }
-
   private async ensureLocalConversation(userId: string, workflow: TeamworkWorkflow, node: TeamworkNode): Promise<string> {
     if (node.conversationId) {
       const existing = await this.store.db.get<{ id: string }>(
@@ -159,10 +130,10 @@ export class HubTeamworkRunner {
       newId("twconv"),
       { type: "direct" },
     );
+    const binding = { conversationId: created.id, conversationTitle: created.title };
+    await this.workflows.bindNodeConversation(userId, workflow.id, node, binding);
+    Object.assign(node, binding);
     this.hooks.onConversationsCreated(userId, [created]);
-    node.conversationId = created.id;
-    node.conversationTitle = created.title;
-    void this.persistBoundNodeConversation(userId, workflow.id, node.id, created.id, created.title);
     return created.id;
   }
 
@@ -428,9 +399,9 @@ export class HubTeamworkRunner {
         throw new Error("cross_host_conversation_resolve_failed");
       }
       targetConversationId = resolved.conversationId;
-      node.conversationId = targetConversationId;
-      node.conversationTitle = resolved.conversationName || title;
-      void this.persistBoundNodeConversation(userId, workflow.id, node.id, targetConversationId, node.conversationTitle);
+      const binding = { conversationId: targetConversationId, conversationTitle: resolved.conversationName || title };
+      await this.workflows.bindNodeConversation(userId, workflow.id, node, binding);
+      Object.assign(node, binding);
     }
 
     const remoteAttachments = await this.transferLocalAttachmentsToRemote(
