@@ -5,6 +5,7 @@ import { screenRtcBitrateBudget } from '../../src/client-protocol/screen-quality
 
 const SEND_META_EVERY_MS = 40;
 const STATS_POLL_MS = 1000;
+const HD_SAMPLE_EARLY_MS = 2;
 const MAX_DC_INPUT_BYTES = SCREEN_MAX_CONTROL_BYTES;
 const MAX_CLOCK_UNCERTAINTY_MS = 500;
 const MAX_RTP_GAP_MS = 10_000;
@@ -274,7 +275,7 @@ export class ScreenRtcSender {
       // each accepted frame silently halves a 75 Hz source targeting 60 fps.
       const interval = 1000 / this.maxFps;
       const due = this.nextSampleAt ?? perfMs;
-      if (perfMs + 0.5 < due) return;
+      if (perfMs + HD_SAMPLE_EARLY_MS < due) return;
       this.nextSampleAt = perfMs - due >= interval ? perfMs + interval : due + interval;
     }
     if (this.firstWrittenPerf === undefined) {

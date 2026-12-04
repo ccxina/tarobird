@@ -1258,7 +1258,10 @@ test('desktop cursor switches only on confirmed capture settings and restores th
   assert.equal(b.track.stopped, false);
 });
 
-test('HD pacing preserves sixty updates per second from a 75 Hz display without a catch-up burst', async () => {
+for (const [sourceName, sampleCount, arrivalMs] of [
+  ['75 Hz', 75, i => i * 1000 / 75],
+  ['59.94 Hz with alternating 0.85 ms jitter', 60, i => i * 1001 / 60 + (i % 2 ? -0.85 : 0.85)],
+]) test(`HD pacing preserves sixty updates from ${sourceName} without a catch-up burst`, async () => {
   let now = 0, frames = 0;
   const sender = new ScreenRtcSender({
     command: {}, encode: { width: 2560, height: 1440 }, profile: { h264Only: true, fps: 60 },
@@ -1267,8 +1270,8 @@ test('HD pacing preserves sixty updates per second from a 75 Hz display without 
   sender.peer = { connectionState: 'connected' };
   sender.writer = { write: async () => { frames++; } };
   const source = { visibleRect: sender.encode };
-  for (let i = 0; i < 75; i++) {
-    now = i * 1000 / 75;
+  for (let i = 0; i < sampleCount; i++) {
+    now = arrivalMs(i);
     sender.sample(source, now, 1);
     await tick();
   }
