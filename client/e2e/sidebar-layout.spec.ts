@@ -167,6 +167,93 @@ test('disconnected Bots default hidden across hosts, layouts and phone; presence
     expect((await a.store.bots('owner')).map(bot => bot.id).sort()).toEqual(['off', 'same']);
   } finally { await page.close(); await a.close(); if (!bClosed) await b.close(); await rm(root, { recursive: true, force: true }); }
 });
+for (const outage of ["Bot", "host"] as const) {
+  test(`host-grouped desktop unread conversations recover after a background ${outage} disconnects`, async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.clock.install();
+    const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-presence-"));
+    const a = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
+    const b = await HubServer.start({ stateDir: path.join(root, "b"), origins: [a.url] });
+    let hostUnreachable = false;
+    let disconnectHost: (() => Promise<void>) | undefined;
+    const presence = async (online: number) => {
+      await b.store.botStatus("helper", { online });
+      await (b as unknown as { broadcastBotStatus(id: string): Promise<void> }).broadcastBotStatus("helper");
+    };
+    try {
+      if (outage === "host") {
+        await page.route(`${b.url}/health`, route => hostUnreachable ? route.abort("internetdisconnected") : route.continue());
+        await page.routeWebSocket(`${b.url.replace(/^http/, "ws")}/ws`, socket => {
+          if (hostUnreachable) { void socket.close(); return; }
+          socket.connectToServer();
+          disconnectHost = () => socket.close({ code: 1012, reason: "fixture link interrupted" });
+        });
+      }
+      for (const hub of [a, b]) {
+        await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('helper','示例助手','fixture',1)");
+      }
+      const local = await a.store.createConversation("owner", ["helper"], "主机 A 对话", "local-chat");
+      const first = await b.store.createConversation("owner", ["helper"], "主机 B 对话一", "remote-chat-1");
+      const second = await b.store.createConversation("owner", ["helper"], "主机 B 对话二", "remote-chat-2");
+      await pair(page, a, "主机 A");
+      await pair(page, b, "主机 B", true);
+      await mode(page, "按对话").click();
+      await setListOption(page, "按主机分组", true);
+      const localRow = sidebar(page).locator(`[data-conversation-id="${local.id}"]`);
+      await localRow.click();
+      await expect(workspace(page).getByRole("heading", { name: local.title, exact: true })).toBeVisible();
+      await expectListOption(page, "显示未连接 Bot", false);
+      const remote = sidebar(page).getByRole("region", { name: "主机：主机 B", exact: true });
+      const rows = remote.locator(".conversation-row");
+      const greenDots = rows.locator(".avatar i.online");
+      await expect(rows).toHaveCount(2);
+      await expect(greenDots).toHaveCount(2);
+      for (const chat of [first, second]) {
+        await b.store.publishBotMessage("helper", { conversationId: chat.id, blocks: [{ type: "text", text: "测试消息" }] });
+      }
+      const unread = sidebar(page).getByRole("button", { name: /^未读/ });
+      await expect(unread.locator(".sidebar-unread-total")).toHaveText("2");
+      await unread.click();
+      await expect(rows).toHaveCount(2);
+
+      if (outage === "host") {
+        hostUnreachable = true;
+        await disconnectHost!();
+        await expect(remote.getByRole("button", { name: "主机 B，离线", exact: true })).toBeVisible();
+        await expect(greenDots).toHaveCount(0);
+        await page.clock.fastForward(295_000);
+        await expect(rows).toHaveCount(2);
+        await page.clock.fastForward(6_000);
+      } else {
+        await presence(0);
+        await expect(remote.getByRole("button", { name: "主机 B，已连接", exact: true })).toBeVisible();
+      }
+      await expect(greenDots).toHaveCount(0);
+      await expect(rows).toHaveCount(0);
+      await expect(unread.locator(".sidebar-unread-total")).toHaveText("2");
+      await setListOption(page, "按主机分组", false);
+      await expect(sidebar(page).getByText("没有未读会话", { exact: true })).toBeVisible();
+      await setListOption(page, "按主机分组", true);
+
+      await setListOption(page, "显示未连接 Bot", true);
+      await expect(rows).toHaveCount(2);
+      await expect(greenDots).toHaveCount(0);
+      await setListOption(page, "显示未连接 Bot", false);
+      await expect(rows).toHaveCount(0);
+
+      if (outage === "host") {
+        hostUnreachable = false;
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      } else {
+        await presence(1);
+      }
+      await expect(greenDots).toHaveCount(2);
+      await expect(rows).toHaveCount(2);
+      await expect(workspace(page).getByRole("heading", { name: local.title, exact: true })).toBeVisible();
+    } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
+  });
+}
+
 async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await hub.store.db.run("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [HOST_PROFILE_KEY, JSON.stringify({ name, revision: 1 })]);
   if (add) await clickAppAction(page, "连接另一台主机", workspace(page).getByRole("button", { name: "连接另一台主机", exact: true }));

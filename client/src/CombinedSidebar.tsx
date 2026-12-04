@@ -33,11 +33,7 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
       ? filterUnreadHostItems(host.conversations, host.activity, host.globalPins, retainedOpen?.hostId === host.id ? retainedOpen.conversationId : undefined, inboxFilter)
       : undefined;
     if (match) matchByHost.set(host.id, match);
-    const hostRetained = retained?.(host.id);
-    const retainedIds = match && inboxFilter !== "working"
-      ? (hostRetained ? new Set([...hostRetained, ...match.matchingIds]) : match.matchingIds)
-      : hostRetained;
-    return { ...host, ...navigationItems(match ? { ...host, conversations: match.conversations } : host, showDisconnectedBots, retainedIds) };
+    return { ...host, ...navigationItems(match ? { ...host, conversations: match.conversations } : host, showDisconnectedBots, retained?.(host.id)) };
   });
   const visibleHosts = hosts.map((host, i) => ({ ...host, conversations: listed[i]!.conversations }));
   const hiddenBots = listed.some((host, i) => host.bots.length < hosts[i]!.bots.length);

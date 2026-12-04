@@ -171,17 +171,12 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     () => inboxFilter ? filterUnreadHostItems(conversations, activity, globalPins, retainedConversationId, inboxFilter) : undefined,
     [inboxFilter, conversations, activity, globalPins, retainedConversationId, showTickets],
   );
-  const retainedIds = useMemo(
-    () => unreadMatch && inboxFilter !== "working"
-      ? (selection?.selected ? new Set([...selection.selected, ...unreadMatch.matchingIds]) : unreadMatch.matchingIds)
-      : selection?.selected,
-    [unreadMatch, inboxFilter, selection?.selected],
-  );
+  const boardSelection = selection?.selected;
   // A selected topic may remain in a manually folded group. Mode changes and
   // mounted hidden sidebars must not overwrite the owner's disclosure choice.
   const listed = useMemo(
-    () => navigationItems({ connection, bots, conversations: unreadMatch ? unreadMatch.conversations : conversations, activity }, showDisconnectedBots, retainedIds),
-    [connection, bots, conversations, activity, unreadMatch, showDisconnectedBots, retainedIds, showTickets, state.status, state.navigationGraceUntil, state.readOnly, state.closed],
+    () => navigationItems({ connection, bots, conversations: unreadMatch ? unreadMatch.conversations : conversations, activity }, showDisconnectedBots, boardSelection),
+    [connection, bots, conversations, activity, unreadMatch, showDisconnectedBots, boardSelection, showTickets, state.status, state.navigationGraceUntil, state.readOnly, state.closed],
   );
   const hiddenBots = listed.bots.length < bots.length;
   const listedIds = useMemo(() => new Set(listed.conversations.map(chat => chat.id)), [listed.conversations]);
