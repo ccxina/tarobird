@@ -467,9 +467,9 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       return z.json().parse(await chromeSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "chrome.set" ? raw : undefined));
     }
     if (method === "model.get" || method === "model.set") {
-      if (method === "model.get") z.object({}).strict().parse(raw);
-      else await channel.waitForPendingTurnStartups(meta);
-      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined, method === "model.set" ? meta : undefined));
+      const refresh = method === "model.get" ? z.object({ refresh: z.boolean().optional() }).strict().parse(raw).refresh : false;
+      if (method === "model.set") await channel.waitForPendingTurnStartups(meta);
+      return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined, method === "model.set" ? meta : undefined, refresh));
     }
     if (method === "speed.get" || method === "speed.set") {
       const readInput = method === "speed.get" ? z.object({ conversationId: idSchema.optional() }).strict().parse(raw) : undefined;

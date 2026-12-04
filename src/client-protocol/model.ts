@@ -3,6 +3,8 @@ import { conversationSettingScopeSchema, effortValueSchema } from "./effort.js";
 
 export const CONVERSATION_MODEL_CAPABILITY = "conversations.model.v1";
 
+export const MODEL_REFRESH_CAPABILITY = "bot.model-refresh.v1";
+
 // Provider IDs may contain '/', ':' or '[1m]', but never whitespace or controls.
 export const modelValueSchema = z.string().trim().max(512).refine(value => !/[\s\p{Cc}]/u.test(value));
 export const conversationModelPatchSchema = z.object({

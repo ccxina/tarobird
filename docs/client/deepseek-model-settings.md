@@ -48,9 +48,12 @@ on `/api/bots/catalog`), and creating a DeepSeek Bot always reads again.
 
 Reads of one configuration never overlap: a read that has not answered is
 joined, including by a refresh. A passive read may reuse a ready answer for 30
-seconds; an explicit refresh (saving, creating a Bot) never reuses one, and a
-failed answer is never reused, so the user's "reload" after a timeout is a new
-read. A replacing read first waits up to three seconds for the previous child to
+seconds. Bot model settings and the composer send an explicit refresh when the
+user clicks Reload. The Hub passes the refresh flag to Gateways that advertise
+support for it. An older connected Gateway still rereads settings through its
+ordinary catalog path. Explicit refresh on a capable Gateway, changing model
+settings and creating a Bot perform a native read. Sending unchanged model settings uses the passive catalog and
+leaves the stored settings intact. Failed answers are retried on the next read. A replacing read first waits up to three seconds for the previous child to
 exit and its private home to be removed; if that does not happen, it answers
 unavailable without starting another child. Passive reads keep a seven-second
 startup budget. Explicit refreshes and reads after a failure get twelve seconds,

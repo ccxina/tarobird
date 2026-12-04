@@ -27,8 +27,11 @@ export async function modelSettings(
   engine: InstanceEngine,
   activeTurns: number | (() => number),
   patch?: unknown,
-  cancel?: { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+  cancelOrRefresh?: boolean | { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+  refresh = false,
 ) {
+  const cancel = typeof cancelOrRefresh === "object" ? cancelOrRefresh : undefined;
+  if (typeof cancelOrRefresh === "boolean") refresh = cancelOrRefresh;
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   const assertNotCancelled = () => {
     if (cancel?.signal?.aborted) throw (cancel.signal.reason instanceof Error ? cancel.signal.reason : new Error("gateway_call_timeout"));
@@ -39,15 +42,22 @@ export async function modelSettings(
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
-    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), choices = catalog.choices;
+    const update = patch === undefined ? undefined : modelPatchSchema.parse(patch);
+    // An unchanged DeepSeek save can use the passive catalog. Changed settings
+    // still require a native read, including when the picker showed a ready list.
+    const currentModel = initial?.model?.trim() ?? "", currentEffort = initial?.effort ?? "";
+    const unchangedDeepSeek = engine === "deepseek" && update !== undefined
+      && normalizeModelCommandInput(engine, update.model) === currentModel
+      && (update.effort ?? currentEffort) === currentEffort;
+    const fresh = (engine === "deepseek" && refresh) || (update !== undefined && !unchangedDeepSeek);
+    const catalog = await readModelCatalog(engine, process.env, workspace, fresh), choices = catalog.choices;
     assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
       assertNotCancelled();
       const config = await readConfig(file), before = snapshot(config, engine, activeCount(), choices);
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
-      if (patch === undefined) return before;
-      const update = modelPatchSchema.parse(patch);
+      if (!update) return before;
       if (engine !== "pi" && engine !== "omp" && engine !== "deepseek") modelValueSchema.max(128).parse(update.model);
       if (update.revision !== before.revision) throw new Error("model_conflict");
       let model = normalizeModelCommandInput(engine, update.model);

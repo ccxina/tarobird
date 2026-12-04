@@ -39,7 +39,7 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
   const f = {
     hub, conversation, gatewayWrites: [] as ModelPatch[],
     settings: { scope: "bot", revision: "a".repeat(64), engine: "deepseek", model: config.model, effort: "high", choices, customEfforts: [""], activeTurns: 0, catalogStatus: "ready" } as ModelSettings,
-    reads: 0, catalogRequests: [] as string[], writes: [] as Record<string, unknown>[], creates: [] as Record<string, unknown>[], failure: false, writeFailure: "",
+    modelReads: [] as string[], catalogRequests: [] as string[], writes: [] as Record<string, unknown>[], creates: [] as Record<string, unknown>[], failure: false, writeFailure: "",
     hold: undefined as Promise<void> | undefined,
     text: (key: string) => english ? (en as Record<string, string>)[key] || key : key,
     async readConfig() { return JSON.parse(await readFile(configPath, "utf8")); },
@@ -77,12 +77,12 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
     }
     return gatewayCall?.(method, params, meta) ?? null;
   };
-  await page.route("**/api/bots/deepseek_fixture/model", async route => {
+  await page.route(/\/api\/bots\/deepseek_fixture\/model(?:\?.*)?$/, async route => {
     if (route.request().method() === "PUT") {
       const input = route.request().postDataJSON(); f.writes.push(input);
       if (f.writeFailure) return route.fulfill({ status: 409, json: { error: f.writeFailure } });
       f.settings = { ...f.settings, model: input.model, effort: input.effort, revision: "b".repeat(64) };
-    } else { f.reads++; await f.hold; }
+    } else { f.modelReads.push(route.request().url()); await f.hold; }
     await route.fulfill(f.failure ? { status: 503, json: { error: "model_catalog_unavailable" } } : { json: f.settings });
   });
   await page.route("**/api/bots/catalog*", async route => { f.catalogRequests.push(route.request().url()); await f.hold; await route.fulfill(f.failure ? { status: 503, json: { error: "unavailable" } } : { json: { engines: [{ id: "deepseek", available: true, models: f.settings.choices, defaultModel: "", defaultEffort: "", catalogStatus: f.settings.catalogStatus }] } }); });
@@ -213,6 +213,7 @@ test("DeepSeek quick menus block incomplete catalogs and preserve opaque IDs", a
     await expect(menu.getByRole("button", { name: /provider\/team \/ Other model/ })).toHaveCount(0);
     f.settings = { ...f.settings, catalogStatus: "ready" };
     await menu.getByRole("button", { name: "重新读取", exact: true }).click();
+    await expect.poll(() => new URL(f.modelReads.at(-1)!).searchParams.get("refresh")).toBe("1");
     await menu.getByRole("button", { name: /provider\/team \/ Other model/ }).click();
     await expect(menu).toHaveCount(0);
     await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();
