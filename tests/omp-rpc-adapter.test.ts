@@ -334,6 +334,55 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
     }
   });
 
+  it.each([
+    { count: 100, mode: "delta" }, { count: 1000, mode: "delta" }, { count: 10000, mode: "delta" },
+    { count: 100, mode: "legacy" }, { count: 100, mode: "stale" },
+  ])("keeps the same OMP history anchor with $count old entries ($mode)", async ({ count, mode }) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-incremental-history-"));
+    dirs.push(dir);
+    const entries: Array<{ id: string; parentId: string | null; type: string; message?: { role: string; content: string } }> =
+      Array.from({ length: count }, (_, i) => ({ id: `h${i}`, parentId: i ? `h${i - 1}` : null, type: "marker" }));
+    const active = entries.at(-1)!.id;
+    entries.push({ id: "inactive-sibling", parentId: "h0", type: "marker" });
+    let leafId = active;
+    const reads: Array<{ since: unknown; rows: number }> = [];
+    const events: EngineStreamEvent[] = [];
+    const adapter = launchScriptedOmp(dir, (cmd, rpc) => {
+      const reply = (data?: unknown) => rpc.send({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
+      if (cmd.type === "get_entries") {
+        if (cmd.since && mode === "stale") {
+          reads.push({ since: cmd.since, rows: 0 });
+          rpc.send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "unknown cursor", code: "unknown_since" });
+          return true;
+        }
+        const slice = cmd.since && mode === "delta" ? entries.slice(entries.findIndex(entry => entry.id === cmd.since) + 1) : entries;
+        reads.push({ since: cmd.since, rows: slice.length });
+        reply({ entries: slice, leafId });
+        return true;
+      }
+      if (cmd.type !== "prompt") return false;
+      reply({ agentInvoked: true });
+      const user = { role: "user", content: "Synthetic main", timestamp: 1000 }, assistant = { role: "assistant", content: "Answer" };
+      entries.push({ id: "main", parentId: active, type: "message", message: user }, { id: "answer", parentId: "main", type: "message", message: assistant });
+      leafId = "answer";
+      rpc.send({ type: "agent_start" });
+      rpc.send({ type: "message_start", messageId: "user-event", message: user });
+      rpc.send({ type: "message_end", messageId: "answer-event", message: assistant });
+      rpc.send({ type: "prompt_result", id: cmd.id, agentInvoked: true, status: "completed", sessionSettled: true });
+      return true;
+    });
+    try {
+      await expect(adapter.sendUserMessage("history-range", { text: "Synthetic main", files: [], onEngineEvent: event => { events.push(event); } }))
+        .resolves.toMatchObject({ text: "Answer" });
+      expect(events).toContainEqual(expect.objectContaining({ type: "history_anchor", anchor: expect.objectContaining({ inputId: "main", data: { forkLeafId: "answer" } }) }));
+      expect(reads).toEqual([
+        { since: undefined, rows: count + 1 },
+        { since: "inactive-sibling", rows: mode === "delta" ? 2 : mode === "legacy" ? count + 3 : 0 },
+        ...(mode === "stale" ? [{ since: undefined, rows: count + 3 }] : []),
+      ]);
+    } finally { await adapter.destroy(); }
+  });
+
   it("finishes a native compact no-op without reporting a failed or completed compaction", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "omp-compact-noop-"));
     dirs.push(dir);

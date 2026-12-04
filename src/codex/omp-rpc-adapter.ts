@@ -103,6 +103,7 @@ interface OmpUserMessageStart {
 interface OmpHistoryInput {
   previousLeaf: string | null;
   previousIds: ReadonlySet<string>;
+  priorOrder?: OmpSessionEntry[];
   userEvent?: OmpUserMessageStart | null;
 }
 
@@ -1454,7 +1455,12 @@ export class OmpRpcAdapter implements CodexAdapter {
       const before = await worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>({ type: "get_entries" }, 1500)
         .then(r => r.data).catch(() => undefined);
       if (Array.isArray(before?.entries) && (before.leafId === null || activeEntryBranch(before.entries, before.leafId).length > 0)) {
-        historyInput = { previousLeaf: before.leafId, previousIds: new Set(before.entries.map(entry => entry.id)) };
+        historyInput = {
+          previousLeaf: before.leafId,
+          previousIds: new Set(before.entries.map(entry => entry.id)),
+          // The earlier records only contribute branch structure and IDs.
+          priorOrder: before.entries.map(({ id, parentId, type }) => ({ id, parentId, type })),
+        };
       }
     }
     if (this.destroyed || worker.closed) throw destroyedError();
@@ -2791,7 +2797,7 @@ export class OmpRpcAdapter implements CodexAdapter {
         if (worker.client.alive) {
           const [state, entriesRes] = await Promise.all([
             worker.client.command<OmpSessionState>({ type: "get_state" }, 1500).then(r => r.data).catch(() => worker.state),
-            worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>({ type: "get_entries" }, 1500).then(r => r.data).catch(() => null),
+            this.completionEntries(worker, turn.historyInput),
           ]);
           worker.state = state;
           if (state.sessionFile) {
@@ -2801,7 +2807,7 @@ export class OmpRpcAdapter implements CodexAdapter {
             await this.syncObservedSpeedAfterCommand(worker, text, turn.input.conversationKey);
           }
           if (entriesRes?.leafId) {
-            const branch = activeEntryBranch(entriesRes.entries, entriesRes.leafId);
+            const { branch } = entriesRes;
             this.reconcileSteersFromHistory(turn, branch);
             const inputId = matchHistoryInput(turn.historyInput, branch);
             const inputIndex = branch.findIndex(entry => entry.id === inputId && isUserMessageEntry(entry));
@@ -2839,6 +2845,34 @@ export class OmpRpcAdapter implements CodexAdapter {
       });
     };
     void finalizeAsync();
+  }
+
+  private async completionEntries(worker: OmpWorker, history: OmpHistoryInput | undefined) {
+    const deadline = performance.now() + 1500;
+    const read = async (since?: string) => {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) return null;
+      return worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>(
+        { type: "get_entries", ...(since ? { since } : {}) }, remaining,
+      ).then(reply => reply.data).catch(() => null);
+    };
+    // The cursor is the last append, even when the active leaf is elsewhere.
+    const cursor = history?.priorOrder?.at(-1)?.id;
+    if (cursor && history?.priorOrder) {
+      const tail = await read(cursor);
+      if (tail && Array.isArray(tail.entries)) {
+        // Older runtimes may ignore since and return the entire history.
+        if (tail.entries.some(entry => entry.id === cursor)) {
+          return { leafId: tail.leafId, branch: activeEntryBranch(tail.entries, tail.leafId) };
+        }
+        if (!tail.entries.some(entry => history.previousIds.has(entry.id))) {
+          const branch = activeEntryBranch([...history.priorOrder, ...tail.entries], tail.leafId);
+          if (tail.leafId === null || branch.length > 0) return { leafId: tail.leafId, branch };
+        }
+      }
+    }
+    const full = await read();
+    return full && { leafId: full.leafId, branch: activeEntryBranch(full.entries, full.leafId) };
   }
 
   private ensureSubagent(
