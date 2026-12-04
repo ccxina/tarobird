@@ -385,6 +385,91 @@ describe("Team work headless CLI and Hub runner", () => {
     }
   });
 
+  it.each(["completed", "failed", "stopped"] as const)(
+    "keeps a local Teamwork turn alive while its reply changes, then becomes %s",
+    async terminal => {
+      const dir = mkdtempSync(path.join(tmpdir(), "teamwork-inactivity-"));
+      tempDirs.push(dir);
+      const store = await HubStore.open(dir);
+      const workflows = new HubTeamworkWorkflows(store);
+      const node = sampleNodes()[0]!;
+      let work: Promise<void> | undefined;
+      const runner = new HubTeamworkRunner(store, workflows, {
+        localPublicKey: node.hostPublicKey,
+        pollMs: 10,
+        onConversationsCreated: () => {},
+        onBotDispatchNeeded: () => {},
+        trackRun: task => { work = task; },
+      });
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [node.botId, "Bot", "fixture"]);
+        const conversation = await store.createConversation("owner", [node.botId], "Work", "create_work", { type: "direct" });
+        const workflow = await workflows.create("owner", {
+          config: { name: "Work", nodes: [{ ...node, conversationId: conversation.id }], edges: [] },
+        });
+        const query = vi.spyOn(store.db, "all");
+        const readCount = () => query.mock.calls.filter(([sql]) => sql.startsWith("SELECT id,version,blocks_json,status FROM messages")).length;
+        const observe = async () => {
+          const before = readCount();
+          await expect.poll(readCount, { interval: 10 }).toBeGreaterThan(before + 1);
+        };
+        const readInput = () => store.db.get<{ id: string }>("SELECT id FROM messages WHERE client_msg_id LIKE 'twmsg%'");
+        const run = await runner.start("owner", workflow.id, { goal: "Work" });
+        const current = async () => (await workflows.detail("owner", workflow.id)).runs.find(item => item.id === run.id);
+        await expect.poll(readInput, { interval: 10 }).toBeDefined();
+        const input = (await readInput())!;
+        await observe();
+        for (let step = 1; step <= 4; step++) {
+          now += 4 * 60_000;
+          await store.publishBotMessage(node.botId, {
+            id: "stream", conversationId: conversation.id, replyTo: input.id, status: "streaming",
+            blocks: [{ type: "text", text: `Progress ${step}` }],
+          });
+          await observe();
+        }
+        expect((await current())?.status).toBe("running");
+
+        if (terminal === "completed") {
+          await store.publishBotMessage(node.botId, {
+            id: "stream", conversationId: conversation.id, replyTo: input.id, status: "complete",
+            blocks: [{ type: "text", text: "Finished after sixteen minutes" }],
+          });
+          await store.acknowledgeDelivery(node.botId, input.id);
+        } else if (terminal === "failed") {
+          now += 14 * 60_000;
+          const otherInput = await store.sendMessage("owner", {
+            conversationId: conversation.id, clientMsgId: "ordinary_message", text: "Unrelated turn", attachments: [],
+          });
+          await store.publishBotMessage(node.botId, {
+            conversationId: conversation.id, replyTo: otherInput.message.id, status: "streaming",
+            blocks: [{ type: "text", text: "Reply to the other input" }],
+          });
+          await store.publishBotMessage(node.botId, {
+            id: "stream", conversationId: conversation.id, replyTo: input.id, status: "streaming",
+            blocks: [{ type: "text", text: "Progress 4" }],
+          });
+          await observe();
+          now += 60_000 - 1;
+          await observe();
+          expect((await current())?.status).toBe("running");
+          now++;
+        } else {
+          await runner.stop("owner", workflow.id, run.id, {});
+        }
+        await expect.poll(async () => (await current())?.status, { interval: 10 }).toBe(terminal);
+        if (terminal === "failed") expect((await current())?.nodeStates[node.id]?.error).toBe("node_reply_timeout");
+        expect(await store.db.all("SELECT id FROM messages WHERE client_msg_id LIKE 'twmsg%'")).toHaveLength(1);
+      } finally {
+        runner.close();
+        await work;
+        clock.mockRestore();
+        await store.db.close();
+      }
+    },
+  );
+
   it("executes list/show/create/run/stop/delete through LocalHostClient contract", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-cli-"));
     tempDirs.push(dir);

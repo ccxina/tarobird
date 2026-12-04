@@ -21,6 +21,7 @@ import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, mes
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
   type BotMessageDelivery, type BotMessageDeliveryReceipt, type BotMessageSteeringSnapshot, type BotSteerFallbackReason } from "../client-protocol/bot-message-delivery.js";
 import { botSteerCallSchema, botSteerStatusSchema, steerResultSchema, type SteerResult } from "../client-protocol/steering.js";
+import { teamworkReplyContent } from "../client-protocol/teamwork-progress.js";
 import { teamworkReplyText } from "../client-protocol/teamwork-reply.js";
 import type { TeamworkPendingApproval } from "../client-protocol/teamwork.js";
 import { hasPendingCardAction } from "../client-protocol/message-clear.js";
@@ -128,12 +129,20 @@ const resolutionCode = (error: TargetResolutionError): unknown => { try { return
 class SteerLimitReached extends Error { constructor(readonly reason: BotSteerFallbackReason) { super(reason); } }
 /** Attach-time reconciliation found the source may no longer deliver (review V3). */
 class NotDeliverable extends Error { constructor(readonly reason: string) { super(reason); } }
+const TEAMWORK_PROGRESS_LIMIT = 200;
+export const teamworkProgressSchema = z.array(z.object({
+  id: idSchema,
+  version: z.number().int().nonnegative(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+})).max(TEAMWORK_PROGRESS_LIMIT);
+
 type ReplyState = {
   status: string;
   activeReplies?: number;
   pendingApproval?: TeamworkPendingApproval;
   teamworkText?: string;
   teamworkFailed?: boolean;
+  teamworkProgress?: z.infer<typeof teamworkProgressSchema>;
   replyReceived: boolean;
   turnOutcome: BotMessageTurnOutcome;
   limitMinutes?: number;
@@ -922,8 +931,10 @@ export class BotMessages {
         const messageId = idSchema.parse(data.messageId);
         const isWait = path.endsWith("/wait");
         const waitMs = isWait ? z.number().int().min(0).max(8_000).optional().parse(data.waitMs) ?? 0 : 0;
+        const teamwork = isWait && data.teamworkReply === true;
+        const includeProgress = teamwork && data.teamworkProgress === true;
         if (isWait) await this.reconcileSteer(p, bot.id, target, messageId);
-        const readReply = () => this.store.db.serial(async (): Promise<WaitResult> => {
+        const readReply = (withProgress = false) => this.store.db.serial(async (): Promise<WaitResult> => {
           await scope();
           const row = await this.store.db.get<{ bot_source_json: string; status: string }>("SELECT m.bot_source_json,d.status FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=?", [messageId, target.conversationId, bot.id]);
           // A steered message has no delivery of its own: it reports the turn it joined.
@@ -931,10 +942,10 @@ export class BotMessages {
           const origin = row?.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)) : undefined;
           if (!row || !origin || origin.hostId !== passport.source.hostId || origin.botId !== passport.source.botId) throw new HubError("bot_message_reply_forbidden", 403);
           const reason = (await this.memo<IncomingMemo>(memoKey("incoming", passport.sourceKey, passport.source.botId, origin.requestId)))?.steer?.reason;
-          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status, isWait && data.teamworkReply === true),
+          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status, teamwork, withProgress),
             ...(reason ? { delivery: { requested: "steer" as const, actual: "fell_back_to_queue" as const, reason } } : {}) };
         });
-        let result = await readReply();
+        let result = await readReply(includeProgress && waitMs === 0);
         if (isWait) {
           // Leave the DB queue free while the remote Bot is working. Every
           // read rechecks the same grant and source binding in the queue.
@@ -943,6 +954,9 @@ export class BotMessages {
             await sleep(Math.min(1_000, deadline - Date.now()));
             await validate();
             result = await readReply();
+          }
+          if (includeProgress && result.status === "pending" && !result.pendingApproval && result.teamworkProgress === undefined) {
+            result = await readReply(true);
           }
           await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status, turnOutcome: result.turnOutcome });
           await validate();
@@ -964,7 +978,7 @@ export class BotMessages {
   }
 
   /** The replies to one input message, as `messages wait` reports them. */
-  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string, teamwork = false): Promise<ReplyState> {
+  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string, teamwork = false, includeProgress = false): Promise<ReplyState> {
     const messages = await this.store.db.all<{ id: string; blocks_json: string; status: string }>("SELECT id,blocks_json,status FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted' ORDER BY created_at,id LIMIT 201", [conversationId, botId, inputId]);
     const files = await this.store.db.all<{ id: string; name: string; size: number; mime: string; sha256: string }>(`SELECT DISTINCT a.id,a.name,a.size,a.mime,a.sha256 FROM attachments a JOIN message_attachments ma ON ma.attachment_id=a.id JOIN messages m ON m.id=ma.message_id WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted' AND a.complete=1`, [inputId, botId, conversationId]);
     // An accepted delivery only ends the foreground turn. Bound background
@@ -1112,6 +1126,24 @@ export class BotMessages {
     };
     if (!teamwork) return result;
 
+    if (includeProgress && status === "pending") {
+      // The answer preview is capped at the first 200 messages. Track the
+      // newest replies and active cards independently of that preview.
+      const progressRows = await this.store.db.all<{ id: string; version: number; blocks_json: string }>(
+        `SELECT id,version,blocks_json FROM messages
+         WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted'
+         ORDER BY CASE WHEN status IN ('pending','streaming') OR EXISTS (
+           SELECT 1 FROM json_each(blocks_json) b WHERE json_extract(b.value,'$.type')='card'
+             AND (json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams})
+               OR json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}))
+         ) THEN 0 ELSE 1 END, created_at DESC,id DESC LIMIT ?`,
+        [conversationId, botId, inputId, ...activeRunPhases, ...activeRunPhases, TEAMWORK_PROGRESS_LIMIT],
+      );
+      result.teamworkProgress = progressRows.flatMap(row => {
+        const content = teamworkReplyContent(JSON.parse(row.blocks_json) as Block[]);
+        return content === undefined ? [] : [{ id: row.id, version: row.version, digest: createHash("sha256").update(content).digest("hex") }];
+      });
+    }
     if (status === "pending" || (!deliveryOutcome && status === "completed")) {
       const approval = replies
         .filter(message => message.status !== "error")

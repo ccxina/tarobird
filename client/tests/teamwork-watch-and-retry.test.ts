@@ -2,9 +2,9 @@ import type { TeamworkRun } from "../../src/client-protocol/teamwork.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { type Message } from "../../src/client-protocol/index.js";
 import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
-import { initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
+import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
 import { withChannelProfile } from "../../src/core/channel-profile.js";
-import { createRunRecord } from "../../src/core/run-record.js";
+import { createRunRecord, recordRunEvent } from "../../src/core/run-record.js";
 import { translateCard } from "../../src/gateway/card-translator.js";
 import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
 
@@ -50,6 +50,14 @@ function message(id: string, conversationId: string, overrides: Partial<Message>
 
 function input(id: string, clientMsgId: string): Message {
   return message(id, "conv_a", { authorType: "user", authorId: "owner", clientMsgId });
+}
+
+function nativeReplyCard(state: ReturnType<typeof initialCoreRunState>, render = renderCoreRunCard) {
+  const source = withChannelProfile("gateway", () => render(state, "en"));
+  const { appRun, ...fallback } = JSON.parse(JSON.stringify(source)) as Record<string, unknown>;
+  const card = translateCard(fallback);
+  card.extra = { ...card.extra, nativeRun: (appRun as { summary: unknown }).summary };
+  return card;
 }
 
 afterEach(() => vi.useRealTimers());
@@ -110,12 +118,8 @@ it.each([
   state.resultText = "canonical native answer";
   state.goalObjective = "native goal banner";
   state.reasoning = { active: false, content: "private intermediate thinking" };
-  const source = withChannelProfile("gateway", () => render(state, "en"));
-  const { appRun, ...fallback } = JSON.parse(JSON.stringify(source)) as Record<string, unknown>;
-  const card = translateCard(fallback);
-  card.extra = { ...card.extra, nativeRun: (appRun as { summary: unknown }).summary };
   messages.conv_a!.push(input("request_native", "native"), message("reply_native", "conv_a", {
-    replyTo: "request_native", blocks: [card],
+    replyTo: "request_native", blocks: [nativeReplyCard(state, render)],
   }), message("native-intermediate-last-in-cache", "conv_a", { replyTo: "request_native" }));
   await vi.advanceTimersByTimeAsync(2500);
   expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -127,6 +131,100 @@ it.each([
   orchestrator.stop();
 });
 
+it.each(["text", "tool output"] as const)("keeps a node streaming %s alive past fifteen minutes", async activity => {
+  const { workflow, messages, send, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const started = start("initial task");
+  const finished = vi.fn();
+  void started.then(finished);
+  await vi.advanceTimersByTimeAsync(0);
+  const reply = message("live_reply", "conv_a", { replyTo: messages.conv_a![0]!.id, status: "streaming" });
+  messages.conv_a!.push(reply);
+  const nativeRun = createRunRecord();
+  const tool = { type: "tool_use", toolUseId: "tool", toolName: "Agent" } as const;
+  let nativeState = applyCoreEngineEvent({ ...initialCoreRunState("conv_a"), nativeRun }, tool);
+  recordRunEvent(nativeRun, tool);
+
+  for (let minute = 1; minute <= 16; minute++) {
+    reply.version++;
+    const text = `Progress ${minute}`;
+    if (activity === "text") {
+      reply.blocks = [{ type: "text", text }];
+    } else {
+      const update = { type: "tool_progress", toolUseId: tool.toolUseId, text, delta: false } as const;
+      recordRunEvent(nativeRun, update);
+      nativeState = applyCoreEngineEvent(nativeState, update);
+      reply.blocks = [nativeReplyCard(nativeState)];
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+  }
+  expect(finished).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledTimes(1);
+
+  reply.version++;
+  reply.status = "complete";
+  reply.blocks = [{ type: "text", text: "Final answer" }];
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(await started).toMatchObject({
+    status: "completed",
+    nodeStates: { a: { status: "completed", outputExcerpt: "Final answer" } },
+  });
+});
+
+it("accepts a final status with unchanged text on the inactivity deadline", async () => {
+  const { workflow, messages, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const started = start("initial task");
+  await vi.advanceTimersByTimeAsync(0);
+  const reply = message("last_reply", "conv_a", {
+    replyTo: messages.conv_a![0]!.id, status: "streaming", blocks: [{ type: "text", text: "Final answer" }],
+  });
+  messages.conv_a!.push(reply);
+  await vi.advanceTimersByTimeAsync(1200);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+  reply.version++;
+  reply.status = "complete";
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await started).toMatchObject({
+    status: "completed",
+    nodeStates: { a: { status: "completed", outputExcerpt: "Final answer" } },
+  });
+});
+
+it.each(["before", "during", "stalled"] as const)("settles the deadline with a slow cache read (%s)", async timing => {
+  const { workflow, messages, start, callbacks, send } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const cache = callbacks.getHosts()[0]!.connection!.cache;
+  const read = cache.messages.bind(cache);
+  let slow = false;
+  vi.spyOn(cache, "messages").mockImplementation(async id => {
+    const snapshot = structuredClone(await read(id));
+    if (slow) {
+      if (timing === "stalled") return new Promise<Message[]>(() => {});
+      await new Promise(resolve => setTimeout(resolve, 1600));
+    }
+    return snapshot;
+  });
+  const started = start("initial task");
+  await vi.advanceTimersByTimeAsync(0);
+  const reply = message("slow_reply", "conv_a", { replyTo: messages.conv_a![0]!.id, status: "streaming" });
+  messages.conv_a!.push(reply);
+  await vi.advanceTimersByTimeAsync(1200);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 2400);
+  slow = true;
+  if (timing === "during") await vi.advanceTimersByTimeAsync(1400);
+  reply.status = "complete";
+  reply.version++;
+  await vi.advanceTimersByTimeAsync(timing === "stalled" ? 20_000 : 6000);
+  const node = (await started).nodeStates.a;
+  if (timing === "stalled") expect(node?.error).toBe("node_reply_timeout");
+  else expect(node?.status).toBe("completed");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it("does not resend the timed-out turn while it is active and admits one retry after terminal evidence", async () => {
   const { orchestrator, workflow, messages, send, callbacks, start } = fixture("manual");
   const started = start("initial task");
@@ -135,7 +233,24 @@ it("does not resend the timed-out turn while it is active and admits one retry a
   const original = messages.conv_a![0]!;
   const reply = message("prior_reply", "conv_a", { replyTo: original.id, status: "streaming" });
   messages.conv_a!.push(reply);
-  await vi.advanceTimersByTimeAsync(15 * 60_000 + 1200);
+  const finished = vi.fn();
+  void started.then(finished);
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  reply.version++;
+  reply.blocks = [{ type: "text", text: "New progress" }];
+  await vi.advanceTimersByTimeAsync(1200);
+  for (let minute = 0; minute < 14; minute++) {
+    reply.version++;
+    reply.createdAt = Date.now();
+    const otherTurn = input(`other_${minute}`, `outside_${minute}`);
+    messages.conv_a!.push(otherTurn,
+      message(`wrong_input_${minute}`, "conv_a", { replyTo: otherTurn.id }),
+      message(`wrong_bot_${minute}`, "conv_a", { authorId: "other_bot", replyTo: original.id }));
+    await vi.advanceTimersByTimeAsync(60_000);
+  }
+  await vi.advanceTimersByTimeAsync(60_000 - 1);
+  expect(finished).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
   const run = await started;
   expect(run.nodeStates.a?.error).toBe("node_reply_timeout");
   const receipt = Promise.withResolvers<TeamworkRun | undefined>();
