@@ -7,7 +7,7 @@ import { ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_HUB_REFRESH_MS } from "../client-
 import { ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY, quotaAccountProofReplySchema } from "../runtime/engine-quota-scope.js";
 import { DesignShareBroker, metaDesignShareRepository, type DesignSharePeer } from "./workbench-design-sharing.js";
 import { DESIGN_SHARE_CLIENT_CAPABILITY } from "../client-protocol/workbench-design-sharing.js";
-import { readCanvasArtifact } from "./canvas-artifact.js";
+import { OfficialPluginCatalogService, type OfficialPluginCatalogOptions } from "./official-plugin-catalog.js";
 import { CanvasAgentBroker } from "./canvas-agent.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentTokenRequestSchema } from "../client-protocol/infinite-canvas.js";
 import { HubRemoteScreen } from "./remote-screen.js";
@@ -188,7 +188,7 @@ function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(me
 type BotConnection = { canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
 type Rpc = { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
 export interface HubTlsListener { exposure?: ListenerExposure; host: string; port: number; tls: TlsOptions; managed?: boolean }
-export interface HubServerOptions { pluginArtifactsDir?: string; voiceSettings?: HubVoiceSettings; asrSetup?: QwenAsrSetup; /** Internal lease duration override for isolated tests. */ drainLeaseMs?: number; /** Max silence before a foreground client socket stops suppressing pushes. */ foregroundTimeoutMs?: number; relaySources?: RelaySources; screenUdpRelay?: ConstructorParameters<typeof HubRemoteScreen>[4]; exposure?: ListenerExposure; maxFileBytes?: number; managedBots?: BotManagerOptions; hostResourcesSampler?: () => Promise<OsProcessSample[]>; hostResourcesBotPids?: () => Map<string, number>; hostResourcesTurnPids?: (botId: string) => ReadonlyMap<string, readonly number[]> | undefined; hostResourcesKillPid?: (pid: number) => Promise<void>; hostResourcesStopBotTurn?: (botId: string, conversationId: string, userId: string) => Promise<boolean>; hostResourcesDesktopAppPid?: number | (() => number | undefined); hostResourcesSampleCacheTtlMs?: number; hostResourcesNow?: () => number; hostTerminalSpawner?: (options: { cwd: string; cols: number; rows: number }) => Promise<TerminalProcessHandle>; hostTerminalDefaultWorkspace?: string; hostTerminalIdleTimeoutMs?: number; stateDir: string; host?: string; port?: number; tls?: TlsOptions; instancePort?: number; edgePort?: number; tlsListeners?: HubTlsListener[]; push?: PushConfig; origins?: string[]; clientDir?: string; googleDocs?: () => Promise<GoogleDocs>; onWarning?: (code: string) => void; networkExchange?: typeof exchangeNetworkPeer }
+export interface HubServerOptions { pluginArtifactsDir?: string; officialPluginCatalog?: OfficialPluginCatalogOptions; voiceSettings?: HubVoiceSettings; asrSetup?: QwenAsrSetup; /** Internal lease duration override for isolated tests. */ drainLeaseMs?: number; /** Max silence before a foreground client socket stops suppressing pushes. */ foregroundTimeoutMs?: number; relaySources?: RelaySources; screenUdpRelay?: ConstructorParameters<typeof HubRemoteScreen>[4]; exposure?: ListenerExposure; maxFileBytes?: number; managedBots?: BotManagerOptions; hostResourcesSampler?: () => Promise<OsProcessSample[]>; hostResourcesBotPids?: () => Map<string, number>; hostResourcesTurnPids?: (botId: string) => ReadonlyMap<string, readonly number[]> | undefined; hostResourcesKillPid?: (pid: number) => Promise<void>; hostResourcesStopBotTurn?: (botId: string, conversationId: string, userId: string) => Promise<boolean>; hostResourcesDesktopAppPid?: number | (() => number | undefined); hostResourcesSampleCacheTtlMs?: number; hostResourcesNow?: () => number; hostTerminalSpawner?: (options: { cwd: string; cols: number; rows: number }) => Promise<TerminalProcessHandle>; hostTerminalDefaultWorkspace?: string; hostTerminalIdleTimeoutMs?: number; stateDir: string; host?: string; port?: number; tls?: TlsOptions; instancePort?: number; edgePort?: number; tlsListeners?: HubTlsListener[]; push?: PushConfig; origins?: string[]; clientDir?: string; googleDocs?: () => Promise<GoogleDocs>; onWarning?: (code: string) => void; networkExchange?: typeof exchangeNetworkPeer }
 export class HubServer {
   private readonly relaySources: RelaySources;
   private readonly fragmentSockets = new WeakSet<WebSocket>();
@@ -248,6 +248,7 @@ export class HubServer {
   private readonly workbench: WorkbenchBroker;
   private readonly designSharing: DesignShareBroker;
   readonly canvasAgent: CanvasAgentBroker;
+  readonly officialPluginCatalog: OfficialPluginCatalogService;
   /** /steer calls awaiting their Bot, by steering record. A review turn may
    * begin once, only while its own call is in flight on the same socket. */
   private readonly steersInFlight = new Map<string, { botId: string; conversationId: string; connection: BotConnection; calls: number; begun: boolean; ended: boolean; openWorkbench?: boolean }>();
@@ -426,6 +427,12 @@ export class HubServer {
     this.workbench = new WorkbenchBroker(store);
     this.designSharing = new DesignShareBroker({repository:metaDesignShareRepository(store.db),requireMember:(userId,conversationId)=>store.db.serial(()=>store.requireMember(userId,conversationId)),userName:async userId=>(await store.user(userId))?.name});
     this.canvasAgent = new CanvasAgentBroker(store);
+    this.officialPluginCatalog = new OfficialPluginCatalogService({
+      stateDir: options.stateDir,
+      pluginArtifactsDir: options.pluginArtifactsDir ?? path.resolve("dist/plugins"),
+      hostCapabilities: SERVER_CAPABILITIES,
+      options: options.officialPluginCatalog,
+    });
     this.disposers.push(() => this.canvasAgent.dispose());
     this.runChanges = new HubRunChanges(store);
     this.relaySources = options.relaySources ?? new RelaySources();
@@ -2539,10 +2546,29 @@ export class HubServer {
     const reply = async (status: number, value: unknown) => { await validate(); this.json(res, status, value); };
     this.requestGuards.set(req, validate);
     try {
-      if (route.startsWith("/api/plugins/artifacts/")) {
-        if (req.method !== "GET" || url.search || route !== "/api/plugins/artifacts/tarobird.infinite-canvas/1.0.0/bundle.html") throw new HubError("not_found", 404);
+      if (route === "/api/plugins/official-catalog") {
+        if (req.method !== "GET") throw new HubError("method_not_allowed", 405);
         await requireOwner();
-        const data = await readCanvasArtifact(this.options.pluginArtifactsDir ?? path.resolve("dist/plugins"));
+        const refreshParam = url.searchParams.get("refresh");
+        if ([...url.searchParams.keys()].some((key) => key !== "refresh") || (refreshParam !== null && refreshParam !== "0" && refreshParam !== "1")) {
+          throw new HubError("invalid_query", 400);
+        }
+        const result = await this.officialPluginCatalog.getCatalog({ refresh: refreshParam !== "0" });
+        await reply(200, result); return;
+      }
+      if (route.startsWith("/api/plugins/artifacts/")) {
+        const artifactMatch = route.match(/^\/api\/plugins\/artifacts\/([a-z0-9][a-z0-9._-]{1,78}[a-z0-9])\/([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\/bundle\.html$/);
+        if (req.method !== "GET" || !artifactMatch) throw new HubError("not_found", 404);
+        let expectedSha256: string | undefined;
+        if (url.search) {
+          const entries = [...url.searchParams.entries()];
+          if (entries.length !== 1 || entries[0]![0] !== "sha256" || !/^[a-f0-9]{64}$/i.test(entries[0]![1])) {
+            throw new HubError("not_found", 404);
+          }
+          expectedSha256 = entries[0]![1].toLowerCase();
+        }
+        await requireOwner();
+        const data = await this.officialPluginCatalog.readArtifact(artifactMatch[1]!, artifactMatch[2]!, expectedSha256);
         await validate();
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Content-Disposition": 'attachment; filename="bundle.html"',
           "Content-Length": data.byteLength, "Content-Security-Policy": "default-src 'none'; sandbox",

@@ -7719,5 +7719,22 @@
   "速度模式：{0}": "Speed mode: {0}",
   "快捷选择速度模式": "Quick select speed mode",
   "关闭速度模式": "Close speed mode",
-  "调整 Bot 速度模式": "Adjust Bot speed mode"
+  "调整 Bot 速度模式": "Adjust Bot speed mode",
+  "刷新目录": "Refresh catalog",
+  "主机离线，当前显示已校验缓存或内置插件目录。": "Host is offline. Showing the last verified cache or built-in plugin catalog.",
+  "当前主机未配置官方目录签名公钥，已使用内置目录。": "No official catalog public key is configured on this Host. Using the built-in catalog.",
+  "官方插件目录签名校验未通过，已拒绝更新并保留上次已校验目录；已安装插件不受影响。": "Official plugin catalog signature verification failed. The update was rejected and the last verified catalog was kept; installed plugins are unaffected.",
+  "官方插件目录签名校验未通过，已回退到内置目录；已安装插件不受影响。": "Official plugin catalog signature verification failed. Fell back to the built-in catalog; installed plugins are unaffected.",
+  "无法连接官方插件目录，已继续使用上次已校验目录；已安装插件不受影响。": "Could not reach the official plugin catalog. Continuing with the last verified catalog; installed plugins are unaffected.",
+  "无法连接官方插件目录，已继续使用内置目录；已安装插件不受影响。": "Could not reach the official plugin catalog. Continuing with the built-in catalog; installed plugins are unaffected.",
+  "已刷新官方插件目录（v{0}）": "Refreshed official plugin catalog (v{0})",
+  "已刷新官方插件目录": "Refreshed official plugin catalog",
+  "更新前权限确认": "Review permissions before updating",
+  "确认更新「{0}」v{1} → v{2}": "Update “{0}” v{1} → v{2}",
+  "确认并更新": "Confirm & Update",
+  "已更新插件「{0}」至 v{1}": "Updated plugin “{0}” to v{1}",
+  "当前客户端、主机或运行环境不兼容此插件版本，已阻止安装。": "This plugin version is incompatible with the current client, Host, or runtime. Installation was blocked.",
+  "官方插件目录尚未通过签名校验，请刷新目录后重试。": "The official plugin catalog has not passed signature verification yet. Refresh the catalog and try again.",
+  "无法下载官方插件构建产物，请稍后重试；已安装插件不受影响。": "Could not download the official plugin bundle. Try again later; installed plugins are unaffected.",
+  "请更新主机以使用官方在线插件目录。": "Update the Host to use the official online plugin catalog."
 }

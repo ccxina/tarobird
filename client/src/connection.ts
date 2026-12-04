@@ -51,6 +51,7 @@ import { PAIRING_INVITES_CAPABILITY } from "../../src/client-protocol/pairing-in
 import { SAVED_WORKSPACES_CAPABILITY } from "../../src/client-protocol/saved-workspaces.js";
 import { WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_CAPABILITY, workbenchCommandFrameSchema, workbenchCancelFrameSchema, type WorkbenchCommandFrame, type WorkbenchCancelFrame } from "../../src/client-protocol/workbench.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentEventFrameSchema, type CanvasAgentEventFrame } from "../../src/client-protocol/infinite-canvas.js";
+import { OFFICIAL_PLUGIN_CATALOG_CAPABILITY, officialPluginCatalogResponseSchema, type OfficialPluginCatalogResponse } from "../../src/client-protocol/plugin-catalog.js";
 import { CONVERSATION_BATCH_CAPABILITY, conversationBatchResultSchema, type ConversationBatch } from '../../src/client-protocol/conversation-batch.js';
 import { groupReplyWireFrame, changedGroupReply } from "./group-reply-guard.js";
 import { rememberGroupReplyCapabilities } from "./group-reply-mode-cache.js";
@@ -121,7 +122,7 @@ const botSchema = z.object({ id: z.string(), name: z.string(), engine: z.string(
 const readySchema = z.object({ serverCapabilities: z.array(z.string()).default([]), conversationFolders: conversationFoldersSchema.optional(), conversationPins: conversationPinsSchema.optional(), crossHostFolderOrder: crossHostFolderOrderSchema.optional(), uploadLimits: uploadLimitsSchema.optional(), user: profileUserSchema, avatars: z.array(avatarSchema).default([]), sessionToken: z.string(), expiresAt: z.number(), serverTime: z.number().optional(), bots: z.array(botSchema), conversations: z.array(conversationSchema) });
 export type RouteSyncSource = "host" | "network";
 export type RouteSyncResult = { limited: boolean };
-export type ConnectionState = ProfileCache & { canvasAgentAvailable?: boolean; /** Host accepts UI locales other than "zh"/"en" in requests. */ requestLocalesAvailable?: boolean; customAgentsAvailable?: boolean; hostResourcesAvailable?: boolean;hostTerminalAvailable?: boolean; savedWorkspacesAvailable?: boolean; audioRecordingMarkerAvailable?: boolean; dispatchAvailable?: boolean; crossHostDispatchAvailable?: boolean; screenAvailable?: boolean; /** Host accepts `screenOpen({ flight })` and an `ack` with `heldMs`. */ screenFlightAvailable?: boolean; /** Host accepts `screenOpen({ quality })`; the target may still refuse (`screen_quality_unsupported`). */ screenQualityAvailable?: boolean; screenQhdAvailable?: boolean; /** Host accepts `screenConfigure({ udpBoost })` and `includeUdpStatus=1`. */ screenUdpBoostAvailable?: boolean; /** Host accepts `screenOpen({ adaptiveResolution: true })` for resolution-first TCP fallback. */ screenAdaptiveAvailable?: boolean; workbenchAvailable?: boolean; workbenchMarkdownAvailable?: boolean; workbenchDesignAvailable?: boolean; workbenchDesignOpenAvailable?: boolean; steeringWorkbenchAvailable?: boolean; workbenchSlidesAvailable?: boolean; workbenchDesignCommentsAvailable?: boolean; workbenchDesignHistoryAvailable?: boolean; workbenchDesignShareAvailable?:boolean; pairingInvitesAvailable?: boolean; conversationBatchAvailable?: boolean; routeSync?: Partial<Record<RouteSyncSource, RouteSyncResult>>; engineTasksAvailable?: boolean; botCommsAvailable?: boolean; conversationEffortAvailable?: boolean; conversationModelAvailable?: boolean; historyAvailable?: boolean; piSessionAvailable?: boolean; speedSettingsAvailable?: boolean; sideAvailable?: boolean; syncProgress?: { completed: number; total: number; indeterminate?: boolean }; groupDiscussionAvailable?: boolean; groupDiscussionComposerAvailable?: boolean; groupDiscussionRecoveryAvailable?: boolean; groupReplyGuardAvailable?: boolean; groupParallelAvailable?: boolean; crossHostGroupsAvailable?: boolean; groupRecipientKeysAvailable?: boolean; groupRecipientRetryAvailable?: boolean; voiceSettingsAvailable?: boolean; widgetSettingsAvailable?: boolean; engineSettingsAvailable?: boolean; engineQuotaAvailable?: boolean; engineQuotaCurrencyAvailable?: boolean; /** Host serves a conversation's context usage. */ contextUsageAvailable?: boolean; backupSettingsAvailable?: boolean; routeSelection?: { reason: "initial" | "reconnected" | "failover" | "quality"; changedAt: number }; hostRoutesAvailable?: boolean; hostBalanceResourcesAvailable?: boolean; hostLanSelectionAvailable?: boolean; hostSharedDirectAvailable?: boolean; cloudflareRoutesAvailable?: boolean; /** Host serves owner File Center › 附件管理 (`attachments.admin.v1`). */ attachmentAdminAvailable?: boolean; /** Bumped when this device deleted host attachments. */ attachmentDeletions?: number; workspaceDiffAvailable?: boolean; workspaceFilesAvailable?: boolean; workspaceFilesDisplayPathAvailable?: boolean; workspaceFilesDownloadAvailable?: boolean; runChangesAvailable?: boolean; asrSetupAvailable?: boolean; navigationGraceUntil?: number; serverTimeOffset?: number; network?: NetworkView; networkChange?: NetworkView; networkAvailable?: boolean; networkRecoveryAvailable?: boolean; hostProfile?: HostProfileState; conversationFolders?: ConversationFoldersState; foldersAvailable?: boolean; conversationPins?: ConversationPinsState; pinsAvailable?: boolean; crossHostFolderOrder?: CrossHostFolderOrderState; crossHostFolderOrderAvailable?: boolean; runScopesAvailable?: boolean; runGroupsAvailable?: boolean; runTailAvailable?: boolean; folderReorderAvailable?: boolean; folderPinAvailable?: boolean; conversationAvatarsAvailable?: boolean; cacheRevision: number; notifications?: NotificationState; routeHealth?: RouteHealth[]; routeDiagnosis?: RouteDiagnosis; maxFileBytes?: number; status: "offline" | "connecting" | "online"; route?: Route; latency?: number; error?: string; awaitingApproval?: boolean; bots: Bot[]; deletedBots?: Bot[]; /** A dispatcher's hidden engine workers: named in their ticket chats, never listed. */ dispatchWorkers?: Bot[]; botDeletionAvailable?: boolean; promptQueueAvailable?: boolean; messageDeletionAvailable?: boolean; messageClearAvailable?: boolean; outbox: number };
+export type ConnectionState = ProfileCache & { canvasAgentAvailable?: boolean; officialPluginCatalogAvailable?: boolean; hostCapabilities?: string[]; /** Host accepts UI locales other than "zh"/"en" in requests. */ requestLocalesAvailable?: boolean; customAgentsAvailable?: boolean; hostResourcesAvailable?: boolean;hostTerminalAvailable?: boolean; savedWorkspacesAvailable?: boolean; audioRecordingMarkerAvailable?: boolean; dispatchAvailable?: boolean; crossHostDispatchAvailable?: boolean; screenAvailable?: boolean; /** Host accepts `screenOpen({ flight })` and an `ack` with `heldMs`. */ screenFlightAvailable?: boolean; /** Host accepts `screenOpen({ quality })`; the target may still refuse (`screen_quality_unsupported`). */ screenQualityAvailable?: boolean; screenQhdAvailable?: boolean; /** Host accepts `screenConfigure({ udpBoost })` and `includeUdpStatus=1`. */ screenUdpBoostAvailable?: boolean; /** Host accepts `screenOpen({ adaptiveResolution: true })` for resolution-first TCP fallback. */ screenAdaptiveAvailable?: boolean; workbenchAvailable?: boolean; workbenchMarkdownAvailable?: boolean; workbenchDesignAvailable?: boolean; workbenchDesignOpenAvailable?: boolean; steeringWorkbenchAvailable?: boolean; workbenchSlidesAvailable?: boolean; workbenchDesignCommentsAvailable?: boolean; workbenchDesignHistoryAvailable?: boolean; workbenchDesignShareAvailable?:boolean; pairingInvitesAvailable?: boolean; conversationBatchAvailable?: boolean; routeSync?: Partial<Record<RouteSyncSource, RouteSyncResult>>; engineTasksAvailable?: boolean; botCommsAvailable?: boolean; conversationEffortAvailable?: boolean; conversationModelAvailable?: boolean; historyAvailable?: boolean; piSessionAvailable?: boolean; speedSettingsAvailable?: boolean; sideAvailable?: boolean; syncProgress?: { completed: number; total: number; indeterminate?: boolean }; groupDiscussionAvailable?: boolean; groupDiscussionComposerAvailable?: boolean; groupDiscussionRecoveryAvailable?: boolean; groupReplyGuardAvailable?: boolean; groupParallelAvailable?: boolean; crossHostGroupsAvailable?: boolean; groupRecipientKeysAvailable?: boolean; groupRecipientRetryAvailable?: boolean; voiceSettingsAvailable?: boolean; widgetSettingsAvailable?: boolean; engineSettingsAvailable?: boolean; engineQuotaAvailable?: boolean; engineQuotaCurrencyAvailable?: boolean; /** Host serves a conversation's context usage. */ contextUsageAvailable?: boolean; backupSettingsAvailable?: boolean; routeSelection?: { reason: "initial" | "reconnected" | "failover" | "quality"; changedAt: number }; hostRoutesAvailable?: boolean; hostBalanceResourcesAvailable?: boolean; hostLanSelectionAvailable?: boolean; hostSharedDirectAvailable?: boolean; cloudflareRoutesAvailable?: boolean; /** Host serves owner File Center › 附件管理 (`attachments.admin.v1`). */ attachmentAdminAvailable?: boolean; /** Bumped when this device deleted host attachments. */ attachmentDeletions?: number; workspaceDiffAvailable?: boolean; workspaceFilesAvailable?: boolean; workspaceFilesDisplayPathAvailable?: boolean; workspaceFilesDownloadAvailable?: boolean; runChangesAvailable?: boolean; asrSetupAvailable?: boolean; navigationGraceUntil?: number; serverTimeOffset?: number; network?: NetworkView; networkChange?: NetworkView; networkAvailable?: boolean; networkRecoveryAvailable?: boolean; hostProfile?: HostProfileState; conversationFolders?: ConversationFoldersState; foldersAvailable?: boolean; conversationPins?: ConversationPinsState; pinsAvailable?: boolean; crossHostFolderOrder?: CrossHostFolderOrderState; crossHostFolderOrderAvailable?: boolean; runScopesAvailable?: boolean; runGroupsAvailable?: boolean; runTailAvailable?: boolean; folderReorderAvailable?: boolean; folderPinAvailable?: boolean; conversationAvatarsAvailable?: boolean; cacheRevision: number; notifications?: NotificationState; routeHealth?: RouteHealth[]; routeDiagnosis?: RouteDiagnosis; maxFileBytes?: number; status: "offline" | "connecting" | "online"; route?: Route; latency?: number; error?: string; awaitingApproval?: boolean; bots: Bot[]; deletedBots?: Bot[]; /** A dispatcher's hidden engine workers: named in their ticket chats, never listed. */ dispatchWorkers?: Bot[]; botDeletionAvailable?: boolean; promptQueueAvailable?: boolean; messageDeletionAvailable?: boolean; messageClearAvailable?: boolean; outbox: number };
 class RouteDiagnosisError extends Error {
   constructor(readonly diagnosis: RouteDiagnosis) {
     super(diagnosis.message);
@@ -749,7 +750,8 @@ export class HubConnection {
           if (this.handshake) clearTimeout(this.handshake);
           const ready = readySchema.parse(frame);
           const canvasAgentAvailable = ready.serverCapabilities.includes(CANVAS_AGENT_HOST_CAPABILITY);
-          this.update({ canvasAgentAvailable });
+          const officialPluginCatalogAvailable = ready.serverCapabilities.includes(OFFICIAL_PLUGIN_CATALOG_CAPABILITY);
+          this.update({ canvasAgentAvailable, officialPluginCatalogAvailable, hostCapabilities: [...ready.serverCapabilities] });
           if (!canvasAgentAvailable) this.closeCanvasAgentSessions("canvas_agent_unavailable");
           this.independentSync = ready.serverCapabilities.includes(CONVERSATION_SYNC_CAPABILITY);
           lineageCapable = ready.serverCapabilities.includes(SYNC_LINEAGE_CAPABILITY);
@@ -2199,20 +2201,49 @@ export class HubConnection {
     return source;
   }
   get downloadCheckpoints() { return this.cache.downloadCheckpoints(this.identity); }
-  async fetchInfiniteCanvasArtifact(): Promise<string> {
+  async fetchOfficialPluginCatalog(refresh = true): Promise<OfficialPluginCatalogResponse> {
+    if (!this.state.officialPluginCatalogAvailable) throw new Error("official_plugin_catalog_unavailable");
+    const raw = await this.httpRequest<unknown>(`/api/plugins/official-catalog?refresh=${refresh ? "1" : "0"}`, {
+      cache: "no-store",
+    });
+    return officialPluginCatalogResponseSchema.parse(raw);
+  }
+  async fetchOfficialPluginArtifact(
+    pluginId: string,
+    version: string,
+    expectedSizeBytes: number,
+    expectedSha256?: string,
+  ): Promise<string> {
     const { route } = this.state;
     const token = this.token;
     if (!route || !token || this.closed) throw new Error("plugin_download_failed");
-    if (!this.state.canvasAgentAvailable) throw new Error("canvas_agent_unavailable");
-    const response = await hubFetch(route.url, "/api/plugins/artifacts/tarobird.infinite-canvas/1.0.0/bundle.html", this.identity.hubPublicKey, {
+    const isBundledCanvas = pluginId === "tarobird.infinite-canvas"
+      && version === "1.0.0"
+      && (!expectedSha256 || expectedSha256.toLowerCase() === canvasArtifact.sha256.toLowerCase());
+    if (isBundledCanvas && !this.state.canvasAgentAvailable) throw new Error("canvas_agent_unavailable");
+    if (!isBundledCanvas && !this.state.officialPluginCatalogAvailable) throw new Error("official_plugin_catalog_unavailable");
+    const query = !isBundledCanvas && expectedSha256 && this.state.officialPluginCatalogAvailable
+      ? `?sha256=${encodeURIComponent(expectedSha256.toLowerCase())}`
+      : "";
+    const path = `/api/plugins/artifacts/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/bundle.html${query}`;
+    const response = await hubFetch(route.url, path, this.identity.hubPublicKey, {
       headers: { Authorization: `Bearer ${token}` }, signal: this.httpEpoch.signal, cache: "no-store",
     });
-    const reader = response.body?.getReader();
-    if (!response.ok || !reader) {
-      await reader?.cancel();
-      throw new Error(response.status === 404 ? "canvas_agent_unavailable" : "plugin_download_failed");
+    if (!response.ok) {
+      let code: string | undefined;
+      try {
+        const body = await response.json() as { error?: unknown };
+        if (typeof body?.error === "string" && body.error.trim()) code = body.error.trim();
+      } catch {
+        // Non-JSON error body; fall back to status mapping.
+      }
+      if (code === "plugin_size_mismatch" || code === "plugin_hash_mismatch" || code === "plugin_artifact_unavailable" || code === "canvas_agent_unavailable") {
+        throw new Error(code);
+      }
+      throw new Error(response.status === 404 && isBundledCanvas ? "canvas_agent_unavailable" : "plugin_download_failed");
     }
-    const { size } = canvasArtifact;
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("plugin_download_failed");
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const chunks: string[] = [];
     let bytes = 0;
@@ -2221,13 +2252,16 @@ export class HubConnection {
         const { value, done } = await reader.read();
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > size) throw new Error("plugin_size_mismatch");
+        if (bytes > expectedSizeBytes) throw new Error("plugin_size_mismatch");
         chunks.push(decoder.decode(value, { stream: true }));
       }
-      if (bytes !== size) throw new Error("plugin_size_mismatch");
+      if (bytes !== expectedSizeBytes) throw new Error("plugin_size_mismatch");
       chunks.push(decoder.decode());
       return chunks.join("");
     } finally { await reader.cancel().catch(() => undefined); }
+  }
+  async fetchInfiniteCanvasArtifact(): Promise<string> {
+    return this.fetchOfficialPluginArtifact("tarobird.infinite-canvas", "1.0.0", canvasArtifact.size, canvasArtifact.sha256);
   }
   issueCanvasAgentToken(conversationId: string, windowId: string, tabId: string, clientId: string, renewToken?: string): Promise<{ token: string; expiresAt: number; protocolVersion: number; clientId: string; conversationId: string; windowId: string; tabId: string }> {
     return this.httpRequest("/api/canvas-agent/token", {

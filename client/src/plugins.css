@@ -65,6 +65,23 @@ dialog.plugins-modal-dialog::backdrop {
   gap: 10px;
 }
 
+.plugins-refresh-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.plugins-refresh-button svg.is-spinning {
+  animation: plugins-spin 0.9s linear infinite;
+}
+
+@keyframes plugins-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .plugins-tabs {
   display: inline-flex;
   align-items: center;
@@ -645,6 +662,11 @@ dialog.plugins-modal-dialog::backdrop {
   z-index: 2;
   flex-shrink: 0;
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .plugin-card-attribution {

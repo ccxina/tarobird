@@ -73,7 +73,7 @@ function memoryBundleStore(): PluginBundleStore & {
     },
     async deleteBundle(scopeId, pluginId) {
       const key = `${scopeId}\0${pluginId}`;
-      for (const candidate of bundles.keys()) {
+      for (const candidate of [...bundles.keys()]) {
         if (candidate === key || candidate.startsWith(`${key}\0`)) bundles.delete(candidate);
       }
     },
