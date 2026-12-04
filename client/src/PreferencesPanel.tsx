@@ -515,6 +515,23 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
           </div>
           <p id="link-preview-style-note" className="settings-note muted">{t("卡片显示标题、摘要和封面（网页提供时）；标题仅显示标题和域名。")}</p>
           <p id="link-preview-style-scope" className="settings-note muted">{t("用于此设备新发送的链接，已发送消息保持原样。")}</p>
+          <div className="settings-group">
+            <div className="settings-row">
+              <span id="global-model-changes-setting">{t("全局修改")}</span>
+              <button
+                type="button"
+                className="model-brand-toggle"
+                role="switch"
+                aria-labelledby="global-model-changes-setting"
+                aria-describedby="global-model-changes-note"
+                aria-checked={preferences.globalModelChanges === true}
+                onClick={() => update({ ...preferences, globalModelChanges: preferences.globalModelChanges !== true })}
+              >
+                <span className="model-brand-toggle-track" aria-hidden="true"/>
+              </button>
+            </div>
+          </div>
+          <p id="global-model-changes-note" className="settings-note muted">{t("关闭（默认）时，在对话中修改模型或思考强度仅影响当前对话；开启后，修改模型或思考强度会同步更新该 Bot 默认值并应用到该 Bot 的所有对话（按字段独立生效）。仅切换此开关不会修改已有设置。")}</p>
           {state.dispatchAvailable && <><div className="settings-group"><div className="settings-row"><span id="ticket-conversations-setting">{t("在列表里显示工单对话")}</span><button type="button" className="model-brand-toggle" role="switch" aria-labelledby="ticket-conversations-setting" aria-describedby="ticket-conversations-note" aria-checked={preferences.showTicketConversations === true} onClick={() => update({ ...preferences, showTicketConversations: preferences.showTicketConversations !== true })}><span className="model-brand-toggle-track" aria-hidden="true"/></button></div></div>
           <p id="ticket-conversations-note" className="settings-note muted">{t("在接收主机开启此选项，然后从会话列表打开同名工单，在互动卡片上处理审批或回答问题。")}</p></>}
           <SettingsGroupHeading scope="device">{t("外观")}</SettingsGroupHeading>

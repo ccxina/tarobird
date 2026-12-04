@@ -19,12 +19,13 @@ export const DesktopMenuPortalContext = createContext(false);
 export function DesktopMenu({ id, label, open, close, trigger, placement, point, portalTarget, restoreFocusOnSelect = true, onDismiss, className = "", children }: { id: string; label: string; open: boolean; close: () => void; trigger: RefObject<HTMLElement | null>; placement: "down-start" | "down-end" | "up-start" | "up-end"; point?: { x: number; y: number }; portalTarget?: Element | null; restoreFocusOnSelect?: boolean; onDismiss?(): void; className?: string; children: ReactNode }) {
   const floating = useContext(DesktopMenuPortalContext) && !point;
   const panel = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<(() => void) | null>(null);
   const [position, setPosition] = useState<{ x: number; y: number; maxHeight?: number } | undefined>(point);
   const closeRef = useRef(close); closeRef.current = close;
   const dismiss = () => { trigger.current?.focus({ preventScroll: true }); closeRef.current(); onDismiss?.(); };
   useBackAction(panel, () => { if (!open) return false; dismiss(); });
   useLayoutEffect(() => {
-    if (!open || !panel.current || !point && !floating) return;
+    if (!open || !panel.current || !point && !floating) { measureRef.current = null; return; }
     const node = panel.current;
     const measure = () => {
       if (point) { setPosition({ x: Math.max(8, Math.min(point.x, innerWidth - node.offsetWidth - 8)), y: Math.max(8, Math.min(point.y, innerHeight - node.offsetHeight - 8)) }); return; }
@@ -37,6 +38,7 @@ export function DesktopMenu({ id, label, open, close, trigger, placement, point,
       const y = Math.max(8, Math.min(up ? anchor.top - height - 6 : anchor.bottom + 6, innerHeight - height - 8));
       setPosition(old => old?.x === x && old.y === y && old.maxHeight === maxHeight ? old : { x, y, maxHeight });
     };
+    measureRef.current = measure;
     measure();
     const observer = new ResizeObserver(measure); observer.observe(node);
     // Focus/right-click can enqueue an ancestor scroll before this menu opens.
@@ -60,8 +62,13 @@ export function DesktopMenu({ id, label, open, close, trigger, placement, point,
       addGlobalListener(window, "resize", moved),
       addGlobalListener(document, "scroll", moved, { capture: true }),
     ];
-    return () => { observer.disconnect(); for (const cleanup of cleanups) cleanup(); };
+    return () => { measureRef.current = null; observer.disconnect(); for (const cleanup of cleanups) cleanup(); };
   }, [open, point, floating, placement, trigger]);
+  // Re-clamp synchronously before paint when async menu content changes height
+  // (e.g. model catalog finishes loading) so the popover never flashes off-screen.
+  useLayoutEffect(() => {
+    if (open && (point || floating)) measureRef.current?.();
+  }, [open, point, floating, children]);
   useEffect(() => {
     if (!open) return;
     panel.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus({ preventScroll: true });

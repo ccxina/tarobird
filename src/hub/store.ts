@@ -36,6 +36,8 @@ import { groupSettingsSchema, type GroupSettingsInput } from "../client-protocol
 import { GROUP_AVATAR_LIMIT, makeGroupMemberKey, type RemoteGroupAvatarMember } from "../client-protocol/group-members.js";
 import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGroupDiscussion, defaultGroupDiscussionPolicy, groupDiscussionPolicySchema, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../client-protocol/group-discussion.js";
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
+import { effortValueSchema, type EffortValue } from "../client-protocol/effort.js";
+import { modelValueSchema } from "../client-protocol/model.js";
 
 import { HubError } from "./errors.js";
 export { HubError } from "./errors.js";
@@ -43,7 +45,35 @@ export type User = { id: string; name: string; role: "owner" | "member" };
 export type Device = { id: string; user_id: string; name: string; platform: string; public_key: string; revoked: number; created_at: number; last_seen: number };
 export type DeviceSummary = Omit<Device, "public_key"> & { nameSource?: "host" };
 export type Bot = { id: string; name: string; engine: string; model: string; effort: string; online: number; managed?: number; deletedAt?: number; defaultAvatar?: string; role?: BotRole; workspacePath?: string };
-type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; model_overrides_json?: string | null; effort_overrides_json?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+function parseConversationModelOverrides(raw: string | null | undefined): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!idSchema.safeParse(key).success) continue;
+      const model = modelValueSchema.safeParse(value);
+      if (model.success && model.data) out[key] = model.data;
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch { return undefined; }
+}
+function parseConversationEffortOverrides(raw: string | null | undefined): Record<string, Exclude<z.infer<typeof effortValueSchema>, "">> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const out: Record<string, Exclude<z.infer<typeof effortValueSchema>, "">> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!idSchema.safeParse(key).success) continue;
+      const effort = effortValueSchema.safeParse(value);
+      if (effort.success && effort.data) out[key] = effort.data;
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch { return undefined; }
+}
 const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id
   WHERE m.member_type='user' AND m.member_id=?
   AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
@@ -342,8 +372,218 @@ export class HubStore {
     const bots = await this.db.all<{ member_id: string }>("SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_type='bot' ORDER BY member_id", [id]);
     const remoteAvatarMembers = row.type === "group" && !row.parent_id && bots.length < GROUP_AVATAR_LIMIT
       ? await this.remoteGroupAvatarMembers(id, GROUP_AVATAR_LIMIT - bots.length) : undefined;
-    return conversationSchema.parse({ ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), createdAt: row.created_at,
+    const modelOverrides = parseConversationModelOverrides(row.model_overrides_json);
+    const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json);
+    return conversationSchema.parse({ ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), ...(modelOverrides ? { modelOverrides } : {}), ...(effortOverrides ? { effortOverrides } : {}), createdAt: row.created_at,
       ...(row.hidden ? { hidden: true } : {}), ...(row.ticket_json ? { ticket: conversationTicketSchema.parse(JSON.parse(row.ticket_json)) } : {}) });
+  }
+  /** Persist or clear a single Bot's model override on one conversation (#343).
+   * Preserves the conversation's effort override when `isEffortSupported` approves it;
+   * otherwise clears an incompatible effort override in the same transaction. */
+  async updateConversationModel(
+    userId: string,
+    conversationId: string,
+    botId: string,
+    model: string,
+    options: { isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean } = {},
+    validate?: TransactionGuard,
+  ): Promise<Conversation> {
+    const parsedModel = modelValueSchema.parse(model);
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      await this.requireMember(userId, conversationId);
+      await this.requireBot(botId, conversationId);
+      const row = await this.db.get<{ archived: number; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+        "SELECT archived,model_overrides_json,effort_overrides_json FROM conversations WHERE id=?",
+        [conversationId],
+      );
+      if (!row) throw new HubError("conversation_not_found", 404);
+      if (row.archived) throw new HubError("conversation_archived", 409);
+      const modelOverrides = parseConversationModelOverrides(row.model_overrides_json) ?? {};
+      if (parsedModel) modelOverrides[botId] = parsedModel;
+      else delete modelOverrides[botId];
+      const nextModelJson = Object.keys(modelOverrides).length ? JSON.stringify(modelOverrides) : null;
+
+      const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+      const existingEffort = effortOverrides[botId];
+      let nextEffortJson = row.effort_overrides_json ?? null;
+      if (existingEffort && options.isEffortSupported && !options.isEffortSupported(existingEffort)) {
+        delete effortOverrides[botId];
+        nextEffortJson = Object.keys(effortOverrides).length ? JSON.stringify(effortOverrides) : null;
+      }
+      await this.db.run(
+        "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
+        [nextModelJson, nextEffortJson, conversationId],
+      );
+      return this.conversationRow(conversationId);
+    });
+  }
+  /** Clear a single field's per-conversation overrides for one Bot across ALL of its
+   * conversations (including archived conversations) when "Global changes" is enabled (#343).
+   * Never modifies other Bots' overrides, even inside shared group conversations. */
+  async clearBotConversationOverrides(
+    userId: string,
+    botId: string,
+    field: "model" | "effort",
+    options: { isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean } = {},
+    validate?: TransactionGuard,
+  ): Promise<Conversation[]> {
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      const rows = await this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+        `SELECT c.id, c.model_overrides_json, c.effort_overrides_json
+         FROM conversations c
+         INNER JOIN conversation_members m ON m.conversation_id = c.id
+         WHERE m.member_type = 'bot' AND m.member_id = ?`,
+        [botId],
+      );
+      const changedIds: string[] = [];
+      for (const row of rows) {
+        const modelOverrides = parseConversationModelOverrides(row.model_overrides_json) ?? {};
+        const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+        let modified = false;
+        if (field === "model") {
+          if (botId in modelOverrides) {
+            delete modelOverrides[botId];
+            modified = true;
+          }
+          const existingEffort = effortOverrides[botId];
+          if (existingEffort && options.isEffortSupported && !options.isEffortSupported(existingEffort)) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        } else {
+          if (botId in effortOverrides) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        }
+        if (!modified) continue;
+        const nextModelJson = Object.keys(modelOverrides).length ? JSON.stringify(modelOverrides) : null;
+        const nextEffortJson = Object.keys(effortOverrides).length ? JSON.stringify(effortOverrides) : null;
+        await this.db.run(
+          "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
+          [nextModelJson, nextEffortJson, row.id],
+        );
+        changedIds.push(row.id);
+      }
+      const updated: Conversation[] = [];
+      for (const id of changedIds) {
+        updated.push(await this.conversationRow(id));
+      }
+      return updated;
+    });
+  }
+  /** List all conversations (including archived) for a Bot that hold an explicit model override (#343). */
+  async botConversationModelOverrides(botId: string): Promise<Array<{ conversationId: string; model: string }>> {
+    return this.db.serial(async () => {
+      const rows = await this.db.all<{ id: string; model_overrides_json: string | null }>(
+        `SELECT c.id, c.model_overrides_json
+         FROM conversations c
+         INNER JOIN conversation_members m ON m.conversation_id = c.id
+         WHERE m.member_type = 'bot' AND m.member_id = ? AND c.model_overrides_json IS NOT NULL`,
+        [botId],
+      );
+      const result: Array<{ conversationId: string; model: string }> = [];
+      for (const row of rows) {
+        const overrides = parseConversationModelOverrides(row.model_overrides_json);
+        const model = overrides?.[botId];
+        if (model) result.push({ conversationId: row.id, model });
+      }
+      return result;
+    });
+  }
+  /** Atomically update a Bot's Hub defaults AND clear matching per-conversation overrides in ONE
+   * SQLite transaction after Gateway persistence succeeds (#343). */
+  async updateBotAndClearConversationOverrides(
+    userId: string,
+    botId: string,
+    botPatch: { engine: string; model: string; effort: string },
+    field: "model" | "effort",
+    options: { isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean } = {},
+    validate?: TransactionGuard,
+  ): Promise<{
+    priorBot: { engine: string; model: string; effort: string };
+    cleared: Conversation[];
+  }> {
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      const botRow = await this.db.get<{ engine: string; model: string; effort: string }>(
+        "SELECT engine, model, effort FROM bots WHERE id=?",
+        [botId],
+      );
+      if (!botRow) throw new HubError("bot_forbidden", 403);
+      const priorBot = { engine: botRow.engine, model: botRow.model, effort: botRow.effort };
+      await this.db.run(
+        "UPDATE bots SET engine=?, model=?, effort=? WHERE id=?",
+        [botPatch.engine, botPatch.model, botPatch.effort, botId],
+      );
+      const rows = await this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+        `SELECT c.id, c.model_overrides_json, c.effort_overrides_json
+         FROM conversations c
+         INNER JOIN conversation_members m ON m.conversation_id = c.id
+         WHERE m.member_type = 'bot' AND m.member_id = ?`,
+        [botId],
+      );
+      const changedIds: string[] = [];
+      for (const row of rows) {
+        const modelOverrides = parseConversationModelOverrides(row.model_overrides_json) ?? {};
+        const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+        let modified = false;
+        if (field === "model") {
+          if (botId in modelOverrides) {
+            delete modelOverrides[botId];
+            modified = true;
+          }
+          const existingEffort = effortOverrides[botId];
+          if (existingEffort && options.isEffortSupported && !options.isEffortSupported(existingEffort)) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        } else {
+          if (botId in effortOverrides) {
+            delete effortOverrides[botId];
+            modified = true;
+          }
+        }
+        if (!modified) continue;
+        const nextModelJson = Object.keys(modelOverrides).length ? JSON.stringify(modelOverrides) : null;
+        const nextEffortJson = Object.keys(effortOverrides).length ? JSON.stringify(effortOverrides) : null;
+        await this.db.run(
+          "UPDATE conversations SET model_overrides_json=?, effort_overrides_json=? WHERE id=?",
+          [nextModelJson, nextEffortJson, row.id],
+        );
+        changedIds.push(row.id);
+      }
+      const cleared: Conversation[] = [];
+      for (const id of changedIds) {
+        cleared.push(await this.conversationRow(id));
+      }
+      return { priorBot, cleared };
+    });
+  }
+  /** Persist or clear a single Bot's reasoning-effort override on one conversation (#343).
+   * Never mutates Bot defaults or any other conversation. */
+  async updateConversationEffort(userId: string, conversationId: string, botId: string, effort: string, validate?: TransactionGuard): Promise<Conversation> {
+    const parsedEffort = effortValueSchema.parse(effort);
+    return this.db.transaction(async () => {
+      await validate?.();
+      await this.requireOwner(userId);
+      await this.requireMember(userId, conversationId);
+      await this.requireBot(botId, conversationId);
+      const row = await this.db.get<{ archived: number; effort_overrides_json: string | null }>("SELECT archived,effort_overrides_json FROM conversations WHERE id=?", [conversationId]);
+      if (!row) throw new HubError("conversation_not_found", 404);
+      if (row.archived) throw new HubError("conversation_archived", 409);
+      const overrides = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+      if (parsedEffort) overrides[botId] = parsedEffort;
+      else delete overrides[botId];
+      const serialized = Object.keys(overrides).length ? JSON.stringify(overrides) : null;
+      await this.db.run("UPDATE conversations SET effort_overrides_json=? WHERE id=?", [serialized, conversationId]);
+      return this.conversationRow(conversationId);
+    });
   }
   conversationWorkspacePath(conversationId: string): Promise<string | undefined> {
     return this.db.serial(async () => {
@@ -387,6 +627,12 @@ export class HubStore {
     return this.db.serial(async () => {
       const visible = await this.db.get(`SELECT c.id ${USER_CONVERSATION_ROWS} AND c.id=?`, [userId, conversationId]);
       if (!visible) return undefined;
+      return this.conversationRow(conversationId, await this.isOwnerInTransaction(userId));
+    });
+  }
+  conversation(userId: string, conversationId: string): Promise<Conversation> {
+    return this.db.serial(async () => {
+      await this.requireMember(userId, conversationId);
       return this.conversationRow(conversationId, await this.isOwnerInTransaction(userId));
     });
   }

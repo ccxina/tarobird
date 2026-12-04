@@ -530,7 +530,12 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       files: input.files,
     });
     // The override joins the session worker's settings key: only this session gets its --model/--effort.
-    const runtimeConfig = resolveEngineOverride("antigravity", await this.loadRuntimeConfig(), input.engineOverride);
+    const loadedConfig = await this.loadRuntimeConfig();
+    const committedBase = input.committedConfig !== undefined
+      ? { ...loadedConfig, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof loadedConfig.effort }
+      : loadedConfig;
+    const runtimeConfig = resolveEngineOverride("antigravity", committedBase, input.engineOverride);
+    input.onTurnConfigCaptured?.();
     if (runtimeConfig.approvalMode === "normal" && this.configPath && !input.onApprovalRequest) throw new Error("Antigravity normal mode requires a whole-turn approval handler");
     let permissionFlags = permissionFlagsForApprovalMode(runtimeConfig.approvalMode);
     if (runtimeConfig.approvalMode === "normal" && input.onApprovalRequest) {

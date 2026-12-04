@@ -154,6 +154,8 @@ export interface BridgeAuthorizedMessageInput {
   sideChannelCommand?: string;
   extraEnv?: Record<string, string>;
   engineOverride?: EngineOverride;
+  committedConfig?: { model?: string; effort?: string };
+  onTurnConfigCaptured?: () => void;
   abortSignal?: AbortSignal;
   disableRuntimeTimeout?: boolean;
   sessionIdOverride?: string;
@@ -757,6 +759,8 @@ export class Bridge {
             ...(!receipt && !continuation && input.onPreInputStartupFailure ? { onPreInputStartupFailure: input.onPreInputStartupFailure } : {}),
             ...(input.onEngineInputCommitted ? { onEngineInputCommitted: input.onEngineInputCommitted } : {}),
             ...(input.engineOverride ? { engineOverride: input.engineOverride } : {}),
+            ...(input.committedConfig ? { committedConfig: input.committedConfig } : {}),
+            ...(input.onTurnConfigCaptured ? { onTurnConfigCaptured: input.onTurnConfigCaptured } : {}),
           }).finally(async () => {
             if (anchorAttempt === historyAttempt) historyObserverOpen = false;
             await Promise.all(historyPublications.values());

@@ -591,6 +591,10 @@ export interface CodexUserMessageInput {
   /** Hub-owned model/effort for this session only (a dispatcher ticket), in
    * place of config.json. An effort the engine rejects fails the turn. */
   engineOverride?: EngineOverride;
+  /** Committed Bot model/effort snapshot captured before any concurrent global settings write (#343). */
+  committedConfig?: { model?: string; effort?: string };
+  /** Called once the adapter has locked this turn's effective model/effort so global settings writes may proceed. */
+  onTurnConfigCaptured?: () => void;
 }
 
 export interface EngineSessionRestartResult { outcome: "closed" | "not_running" | "exit_unconfirmed" | "busy" }

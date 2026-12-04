@@ -22,14 +22,27 @@ function snapshot(config: ConfigFile, engine: InstanceEngine, activeTurns: numbe
 }
 /** Same config/mutex as /model. Persist model and its compatible effort together;
  * leave sessions and active workers intact for the next native task boundary. */
-export async function modelSettings(stateDir: string, engine: InstanceEngine, activeTurns: number | (() => number), patch?: unknown) {
+export async function modelSettings(
+  stateDir: string,
+  engine: InstanceEngine,
+  activeTurns: number | (() => number),
+  patch?: unknown,
+  cancel?: { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
+  const assertNotCancelled = () => {
+    if (cancel?.signal?.aborted) throw (cancel.signal.reason instanceof Error ? cancel.signal.reason : new Error("gateway_call_timeout"));
+    if (cancel?.deadlineAt !== undefined && Date.now() >= cancel.deadlineAt) throw new Error("gateway_call_timeout");
+  };
   try {
+    assertNotCancelled();
     const file = path.join(stateDir, "config.json");
     const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
     const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined), choices = catalog.choices;
+    assertNotCancelled();
     const settings = await withFileMutex(file, async () => {
+      assertNotCancelled();
       const config = await readConfig(file), before = snapshot(config, engine, activeCount(), choices);
       if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("model_conflict");
       if (catalog.status) before.catalogStatus = catalog.status;
@@ -47,10 +60,10 @@ export async function modelSettings(stateDir: string, engine: InstanceEngine, ac
         if (model) model = selected.id;
       }
       if ((engine === "pi" || engine === "omp") && model && !decodePiModel(model)) throw new Error("model_id_invalid");
-      // A Pi/OMP model a complete catalog does not list is the problem, whatever effort it was asked with
+      // A Pi/OMP/Codex model an answered complete catalog does not list is the problem, whatever effort it was asked with
       // (an unlisted model's only effort is the native default, so "" alone would let it through).
       // The saved model is shown even when no longer listed; keeping it is not choosing it.
-      if ((engine === "pi" || engine === "omp") && model && model !== before.model && catalog.status === "ready" && !choices.some(choice => choice.id === model)) throw new Error("model_unavailable");
+      if ((engine === "pi" || engine === "omp" || engine === "codex") && model && model !== before.model && catalog.status === "ready" && !choices.some(choice => choice.id === model)) throw new Error("model_unavailable");
       const efforts = choices.find(choice => choice.id === model)?.efforts ?? modelEffortChoices(engine, model, choices);
       if (!efforts.includes(effort)) throw new Error("model_effort_incompatible");
       if (model === before.model && effort === before.effort) return before;
@@ -58,14 +71,28 @@ export async function modelSettings(stateDir: string, engine: InstanceEngine, ac
       if (effort) config.effort = effort; else delete config.effort;
       // Shared revision nonce also invalidates an already-open effort picker.
       config._clientEffortRevision = randomUUID();
+      assertNotCancelled();
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-        const handle = await open(temporary, "r+"); try { await handle.sync(); } finally { await handle.close(); }
-        await rename(temporary, file);
+        assertNotCancelled();
+        const handle = await open(temporary, "r+");
+        try {
+          assertNotCancelled();
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        assertNotCancelled();
+        const endCommit = cancel?.onCommitStart?.();
+        try {
+          await rename(temporary, file);
+        } finally {
+          endCommit?.();
+        }
       } finally { await unlink(temporary).catch(() => undefined); }
       return { ...snapshot(await readConfig(file), engine, activeCount(), choices), ...(catalog.status ? { catalogStatus: catalog.status } : {}) };
-    });
+    }, cancel?.signal ? { signal: cancel.signal } : undefined);
     return { ok: true as const, settings };
   } catch (error) {
     const code = modelErrorSchema.safeParse(error instanceof Error ? error.message : "");

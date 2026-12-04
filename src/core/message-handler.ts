@@ -877,6 +877,7 @@ async function runAcceptedCoreMessage(
       handleConversationQueueWait,
     );
     input.channel.releaseMessageAdmission?.();
+    input.channel.markTurnConfigReady?.();
     return await pending;
   }
 
@@ -885,6 +886,7 @@ async function runAcceptedCoreMessage(
   }
 
   if (!queueEscape && await trySteerActiveCoreTurn(input, effectiveNormalized, commandText, messageLocale)) {
+    input.channel.markTurnConfigReady?.();
     return true;
   }
 
@@ -986,6 +988,7 @@ async function enqueueCoreTurn(
     }
     return runNormalizedCoreMessage(input, normalized);
   }
+  const alreadyBusy = input.runtime.chatQueue.isBusy(normalized.conversationKey);
   const pending = input.runtime.chatQueue.enqueue(normalized.conversationKey, async () => {
     if (input.channel.shouldDeferNewInput?.()) {
       await deferCoreQueuedTurn(input, normalized);
@@ -1043,6 +1046,7 @@ async function enqueueCoreTurn(
     },
   });
   input.channel.releaseMessageAdmission?.();
+  if (alreadyBusy) input.channel.markTurnConfigReady?.();
   return await pending;
 }
 

@@ -1567,7 +1567,12 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const requestedTools = existingWorker && this.appMcpUnavailable.has(existingWorker) ? undefined : input.appPlatformTools;
     const bridgeInstructions = requestedTools ? claudeAppInstructions(requestedTools.instructions) : input.instructions ?? null;
     // An override changes the worker's options key, so that session gets its own --model/--effort.
-    const engineOptions = resolveEngineOverride("claude", await this.loadEngineOptions(), input.engineOverride);
+    const loadedOptions = await this.loadEngineOptions();
+    const committedBase = input.committedConfig !== undefined
+      ? { ...loadedOptions, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof loadedOptions.effort }
+      : loadedOptions;
+    const engineOptions = resolveEngineOverride("claude", committedBase, input.engineOverride);
+    input.onTurnConfigCaptured?.();
     const approvalMode = engineOptions.approvalMode;
     const effectiveWorkspace = input.workspaceOverride ?? this.workspacePath;
     // The interrupted-turn note tells the model not to resume on its own. The

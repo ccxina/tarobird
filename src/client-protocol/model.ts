@@ -1,8 +1,15 @@
 import { z } from "zod";
-import { effortValueSchema } from "./effort.js";
+import { conversationSettingScopeSchema, effortValueSchema } from "./effort.js";
+
+export const CONVERSATION_MODEL_CAPABILITY = "conversations.model.v1";
 
 // Provider IDs may contain '/', ':' or '[1m]', but never whitespace or controls.
 export const modelValueSchema = z.string().trim().max(512).refine(value => !/[\s\p{Cc}]/u.test(value));
+export const conversationModelPatchSchema = z.object({
+  botId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/).optional(),
+  model: modelValueSchema,
+  scope: conversationSettingScopeSchema.optional(),
+}).strict();
 export const modelChoiceSchema = z.object({ id: z.string(), label: z.string().optional(),
   provider: z.string().optional(), modelId: z.string().optional(), efforts: z.array(effortValueSchema) }).strict();
 export const modelSettingsSchema = z.object({

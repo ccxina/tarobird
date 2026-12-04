@@ -59,6 +59,8 @@ export interface CoreChannelLike {
   supportsScopedRunPresentation?(): boolean;
   /** Release ordered ingress once a message has reserved its queue/batch slot. */
   releaseMessageAdmission?(): void;
+  /** Signal that this turn has either captured initial config or been deferred behind active work. */
+  markTurnConfigReady?(): void;
   /** A Gateway pull may already own this exact message's execution slot. */
   ownsMessageQueueSlot?(chatId: string, messageId: string): boolean;
   /** True when the worker is retiring/draining and must defer unstarted inputs for replay. */
@@ -185,6 +187,10 @@ export interface CoreBridgeLike {
     appDeliveryCache?: AppDeliveryCache;
     extraEnv?: Record<string, string>;
     engineOverride?: import("../state/instance-config.js").EngineOverride;
+    /** Committed Bot model/effort snapshot captured under the Gateway startup barrier (#343). */
+    committedConfig?: { model?: string; effort?: string };
+    /** Signals that the engine adapter has locked this turn's config so subsequent global edits may proceed. */
+    onTurnConfigCaptured?: () => void;
     sessionIdOverride?: string;
     abortSignal?: AbortSignal;
     disableRuntimeTimeout?: boolean;

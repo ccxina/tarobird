@@ -427,6 +427,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       const workspace = path.resolve(input.workspaceOverride ?? this.workspacePath);
       await this.createOrAttachSession(sessionId, workspace, input.abortSignal);
       await this.configureSession(sessionId, input.abortSignal, input.engineOverride);
+      input.onTurnConfigCaptured?.();
       if (input.files.length === 0 && input.text.trim() === "/compact") {
         return {
           sessionId,
