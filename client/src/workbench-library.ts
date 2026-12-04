@@ -77,7 +77,7 @@ export async function exportStoredDesign(connection: HubConnection, scope: strin
   const owner = ownerOf(connection);
   if (!owner || !ownedWorkbenchConversation(scope, owner)) throw new Error("workbench_scope_unavailable");
   if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error("design_not_found");
-  const backup = await connection.cache.readWorkbenchDesignBackup(scope, id, title.trim().slice(0, 128).replace(/[\uD800-\uDBFF]$/, "") || id);
+  const backup = await connection.cache.readWorkbenchDesignBackupContent(scope, id, title.trim().slice(0, 128).replace(/[\uD800-\uDBFF]$/, "") || id);
   // A project read for a previous user is never handed to the next one.
   if (connection.isClosed || connection.state.user?.id !== owner.user) throw new Error("workbench_scope_unavailable");
   return serializeDesignBackup(backup);

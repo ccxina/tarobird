@@ -559,8 +559,13 @@ export class ClientCache {
       await store.put(next, key); await tx.done;
     } catch(error) { try{tx.abort();}catch{}await tx.done.catch(()=>undefined);throw error; }
   }
-  /** One read transaction: a backup cannot pair one revision with another's history. */
-  async readWorkbenchDesignBackup(scope:string,id:string,title:string):Promise<DesignBackupContent> {
+  async readWorkbenchDesignBackup(scope: string, id: string, title: string): Promise<DesignBackupContent> {
+    return createDesignBackup(await this.readWorkbenchDesignBackupContent(scope, id, title));
+  }
+
+  /** Storage snapshot for serialization. The encoder validates the bytes.
+   * One read transaction keeps the document, comments and history together. */
+  async readWorkbenchDesignBackupContent(scope:string,id:string,title:string):Promise<DesignBackupContent> {
     if(this.closed)throw new Error("local_cache_closed");
     const tx=(await this.db).transaction(["workbenchDesign","workbenchDesignMeta","workbenchDesignObjects"]);
     const document=await tx.objectStore("workbenchDesign").get([scope,id]);
@@ -572,7 +577,7 @@ export class ClientCache {
     let size=0,count=0;
     while(cursor){ const file=cursor.value;size+=file.size;if(size>64*1024*1024 || ++count>102400)throw new Error("design_backup_history_limit");objects[cursor.key[2]]=file;cursor=await cursor.continue(); }
     await tx.done;
-    return createDesignBackup({title,document,comments,history,objects} as DesignBackupContent);
+    return {title,document,comments,history,objects} as DesignBackupContent;
   }
   async readWorkbenchDesignMeta<T = unknown>(scope:string,id:string,kind:"comments"|"history"):Promise<T|undefined> {
     if(this.closed)throw new Error("local_cache_closed");

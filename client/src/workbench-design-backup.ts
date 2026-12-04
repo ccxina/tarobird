@@ -104,15 +104,20 @@ function verifyContent(input: z.infer<typeof envelopeV2>): DesignBackupContent {
   return { title: input.title, document, ...(comments ? { comments } : {}), ...(history ? { history, objects } : {}) };
 }
 
+function verifiedDesignBackup(content: DesignBackupContent): DesignBackup {
+  const envelope = envelopeV2.parse({ format: "tarobot-design", version: 2, ...content });
+  return { format: "tarobot-design", version: 2, ...verifyContent(envelope) };
+}
+
 /** Returns a detached, verified export. No storage or editor side effects. */
 export function createDesignBackup(content: DesignBackupContent): DesignBackup {
-  const envelope = envelopeV2.parse({ format: "tarobot-design", version: 2, ...content });
-  const result: DesignBackup = { format: "tarobot-design", version: 2, ...verifyContent(envelope) };
+  const result = verifiedDesignBackup(content);
   boundedJson(result, DESIGN_BACKUP_MAX_BYTES, "design_backup_too_large");
   return result;
 }
+
 export function serializeDesignBackup(content: DesignBackupContent): string {
-  return boundedJson(createDesignBackup(content), DESIGN_BACKUP_MAX_BYTES, "design_backup_too_large");
+  return boundedJson(verifiedDesignBackup(content), DESIGN_BACKUP_MAX_BYTES, "design_backup_too_large");
 }
 
 /** Import never trusts saved user/Bot identities or command receipts. The caller
