@@ -1737,7 +1737,7 @@ export class HubConnection {
     return this.httpRequest<T>(route, init, { ms: SCREEN_REQUEST_TIMEOUT_MS, code: "screen_request_timeout" });
   }
   async hostResources(options?: { force?: boolean; signal?: AbortSignal }) {
-    const query = options?.force ? "?force=1" : "";
+    const query = options?.force ? "?force=1&meta=1" : "?meta=1";
     return hostResourcesSnapshotSchema.parse(await this.httpRequest(HOST_RESOURCES_PATH + query, { signal: options?.signal }, { ms: 10_000, code: "host_resources_timeout" }));
   }
   async stopHostResource(raw: HostResourceStopRequest) {

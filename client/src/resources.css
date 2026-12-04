@@ -254,6 +254,39 @@
   color: var(--text);
 }
 
+.resources-pill-note {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--muted);
+}
+
+.resources-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.resources-meta-item {
+  font-variant-numeric: tabular-nums;
+}
+
+.resources-meta-badge {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--grey);
+}
+
+.resources-meta-badge.is-warn {
+  color: var(--amber, var(--orange, #b45309));
+  border-color: color-mix(in srgb, var(--amber, var(--orange, #b45309)) 40%, var(--border));
+}
+
 .resources-sparkline-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

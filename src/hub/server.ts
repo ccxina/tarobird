@@ -2546,7 +2546,8 @@ export class HubServer {
         await validate();
         const user = await this.store.user(userId);
         const force = url.searchParams.get("force") === "1";
-        await reply(200, await this.hostResources.snapshot(userId, user?.role === "owner", force));
+        const includeMeta = url.searchParams.get("meta") === "1";
+        await reply(200, await this.hostResources.snapshot(userId, user?.role === "owner", force, { includeMeta }));
         return;
       }
       if (route === HOST_RESOURCES_STOP_PATH && req.method === "POST") {
@@ -2562,7 +2563,8 @@ export class HubServer {
         return;
       }
       if (route === HOST_BALANCE_RESOURCES_PATH && req.method === "GET") {
-        await reply(200, await readHostBalanceResources(this.store));
+        const includeMeta = url.searchParams.get("meta") === "1";
+        await reply(200, await readHostBalanceResources(this.store, { includeMeta }));
         return;
       }
       if (route === "/api/network" && req.method === "GET") {

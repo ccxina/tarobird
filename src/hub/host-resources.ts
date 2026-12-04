@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import os from "node:os";
 import { promisify } from "node:util";
 import {
   hostResourcesSnapshotSchema,
@@ -9,6 +11,7 @@ import {
   type ResourceBotGroup,
   type ResourceConversationGroup,
   type ResourceProcess,
+  type ResourceSampleMethod,
   type ResourceSparklinePoint,
 } from "../client-protocol/host-resources.js";
 import { isRunActive, anyRun, runSummarySchema } from "../client-protocol/run.js";
@@ -111,13 +114,177 @@ export function sanitizeProcessName(raw: string): string {
 
 export function buildWindowsProcessSampleScript(): string {
   // Keep strictly compatible with Windows PowerShell 5.1 (no PS7-only operators like `??` or `&&`).
+  // Exclude `_Total` and `Idle` (both report IDProcess = 0) so only real PIDs populate `$perf`.
+  // `Win32_PerfFormattedData_PerfProc_Process.PercentProcessorTime` reports single-core-equivalent %
+  // (0 .. 100 * logical cores), matching macOS/Linux Irix-mode process percentages.
   return [
     "$ErrorActionPreference='SilentlyContinue'",
     "$procs = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize",
-    "$perf = @{}; Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | ForEach-Object { if ($null -ne $_.IDProcess) { $perf[[int]$_.IDProcess] = [double]$_.PercentProcessorTime } }",
-    "$out = foreach ($p in $procs) { $id = [int]$p.ProcessId; $cpu = if ($perf.ContainsKey($id)) { $perf[$id] } else { 0 }; [pscustomobject]@{ ProcessId=$id; ParentProcessId=[int]$p.ParentProcessId; Name=$p.Name; WorkingSetSize=[double]$p.WorkingSetSize; CpuPercent=$cpu } }",
+    "$perf = @{}; Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | ForEach-Object { if ($null -ne $_.IDProcess -and [int]$_.IDProcess -gt 0 -and $_.Name -ne '_Total' -and $_.Name -ne 'Idle') { $perf[[int]$_.IDProcess] = [double]$_.PercentProcessorTime } }",
+    "$out = foreach ($p in $procs) { $id = [int]$p.ProcessId; if ($id -gt 0) { $cpu = if ($perf.ContainsKey($id)) { $perf[$id] } else { 0 }; [pscustomobject]@{ ProcessId=$id; ParentProcessId=[int]$p.ParentProcessId; Name=$p.Name; WorkingSetSize=[double]$p.WorkingSetSize; CpuPercent=$cpu } } }",
     "$out | ConvertTo-Json -Compress",
   ].join("; ");
+}
+
+export interface LinuxProcStatEntry {
+  pid: number;
+  ppid: number;
+  name: string;
+  /** User + kernel CPU ticks (`utime + stime`) from `/proc/<pid>/stat`. */
+  cpuTicks: number;
+  /** Process start timestamp in clock ticks since boot (`starttime`, field 22) to detect PID reuse. */
+  startTimeTicks: number;
+  rssBytes: number;
+}
+
+const DEFAULT_LINUX_CLK_TCK = 100;
+const DEFAULT_LINUX_PAGE_BYTES = 4096;
+const MAX_LINUX_BASE_PAGE_BYTES = 65536;
+
+function isPowerOfTwo(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && (value & (value - 1)) === 0;
+}
+
+/**
+ * Parse the Linux system base page size in bytes from `/proc/self/smaps`.
+ * Because `KernelPageSize` is reported per-VMA (and hugepage/THP mappings can
+ * appear first with e.g. 2048 kB), we scan all VMAs, exclude hugepage sizes
+ * above the kernel base-page range (4 KiB–64 KiB), and take the smallest valid
+ * power-of-two base page size.
+ */
+export function parseLinuxKernelPageSize(smapsContent: string): number | undefined {
+  let minBasePageBytes: number | undefined;
+  const regex = /^\s*KernelPageSize:\s*(\d+)\s*kB\b/gim;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(smapsContent)) !== null) {
+    const kib = Number(match[1]);
+    if (!Number.isInteger(kib) || kib <= 0) continue;
+    const bytes = kib * 1024;
+    if (bytes < DEFAULT_LINUX_PAGE_BYTES || bytes > MAX_LINUX_BASE_PAGE_BYTES || !isPowerOfTwo(bytes)) continue;
+    if (minBasePageBytes === undefined || bytes < minBasePageBytes) {
+      minBasePageBytes = bytes;
+    }
+  }
+  return minBasePageBytes;
+}
+
+/**
+ * Resolve the authoritative Linux base page size for `/proc/<pid>/stat` RSS
+ * scaling: prefer `getconf PAGESIZE` (`sysconf(_SC_PAGESIZE)`), fall back to
+ * base-page VMAs in `/proc/self/smaps`, and finally 4 KiB default if neither
+ * source is available.
+ */
+export async function resolveLinuxPageSizeBytes(sources?: {
+  readGetconf?: () => Promise<string>;
+  readSmaps?: () => Promise<string>;
+}): Promise<number> {
+  const readGetconf = sources?.readGetconf ?? (async () => {
+    const { stdout } = await execFileAsync("getconf", ["PAGESIZE"], { timeout: 1_500 });
+    return stdout;
+  });
+  try {
+    const parsed = Number((await readGetconf()).trim());
+    if (isPowerOfTwo(parsed) && parsed >= DEFAULT_LINUX_PAGE_BYTES && parsed <= 256 * 1024) {
+      return parsed;
+    }
+  } catch { /* fall through to smaps */ }
+
+  const readSmaps = sources?.readSmaps ?? (() => readFile("/proc/self/smaps", "utf8"));
+  try {
+    const smaps = await readSmaps();
+    const parsed = parseLinuxKernelPageSize(smaps);
+    if (parsed !== undefined) return parsed;
+  } catch { /* fall back to default */ }
+
+  return DEFAULT_LINUX_PAGE_BYTES;
+}
+
+let cachedLinuxPageSizeBytes: number | undefined;
+
+async function detectLinuxPageSizeBytes(): Promise<number> {
+  if (cachedLinuxPageSizeBytes !== undefined) return cachedLinuxPageSizeBytes;
+  cachedLinuxPageSizeBytes = await resolveLinuxPageSizeBytes();
+  return cachedLinuxPageSizeBytes;
+}
+
+/**
+ * Parse a single `/proc/<pid>/stat` line safely even when the process `comm`
+ * contains spaces, tabs, or nested parentheses (`(name (sub))`), because the
+ * parser locates the FIRST `(` and LAST `)` per Linux proc(5).
+ */
+export function parseLinuxProcStat(
+  content: string,
+  pageSizeBytes = DEFAULT_LINUX_PAGE_BYTES,
+): LinuxProcStatEntry | undefined {
+  const trimmed = content.trim();
+  if (!trimmed) return undefined;
+  const openIdx = trimmed.indexOf("(");
+  const closeIdx = trimmed.lastIndexOf(")");
+  if (openIdx <= 0 || closeIdx <= openIdx) return undefined;
+  const pid = Number(trimmed.slice(0, openIdx).trim());
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const rawName = trimmed.slice(openIdx + 1, closeIdx);
+  const rest = trimmed.slice(closeIdx + 1).trim().split(/\s+/);
+  // After `)`: field 3 = state (index 0), field 4 = ppid (index 1),
+  // field 14 = utime (index 11), field 15 = stime (index 12),
+  // field 22 = starttime (index 19), field 24 = rss pages (index 21).
+  if (rest.length < 22) return undefined;
+  const ppid = Number(rest[1]);
+  const utime = Number(rest[11]);
+  const stime = Number(rest[12]);
+  const startTimeTicks = Number(rest[19]);
+  const rssPages = Number(rest[21]);
+  if (
+    !Number.isInteger(ppid) || ppid < 0
+    || !Number.isFinite(utime) || utime < 0
+    || !Number.isFinite(stime) || stime < 0
+    || !Number.isFinite(startTimeTicks) || startTimeTicks < 0
+  ) {
+    return undefined;
+  }
+  return {
+    pid,
+    ppid,
+    name: sanitizeProcessName(rawName),
+    cpuTicks: utime + stime,
+    startTimeTicks,
+    rssBytes: Number.isFinite(rssPages) && rssPages > 0 ? rssPages * pageSizeBytes : 0,
+  };
+}
+
+/**
+ * Compute live per-process single-core-equivalent CPU% on Linux from two
+ * `/proc/<pid>/stat` snapshots. Processes are matched by `(pid, startTimeTicks)`
+ * so PID reuse never produces bogus deltas, and a newly started process without
+ * a prior snapshot reports 0% until the next interval rather than fabricating spikes.
+ */
+export function computeLinuxProcCpuDelta(
+  previous: ReadonlyMap<number, LinuxProcStatEntry>,
+  current: readonly LinuxProcStatEntry[],
+  elapsedMs: number,
+  clkTck = DEFAULT_LINUX_CLK_TCK,
+): OsProcessSample[] {
+  const validElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 && Number.isFinite(clkTck) && clkTck > 0;
+  const elapsedSec = validElapsed ? elapsedMs / 1000 : 0;
+  return current.map((entry) => {
+    let cpuPercent = 0;
+    if (validElapsed) {
+      const prev = previous.get(entry.pid);
+      if (prev && prev.startTimeTicks === entry.startTimeTicks) {
+        const tickDelta = entry.cpuTicks - prev.cpuTicks;
+        if (tickDelta > 0) {
+          cpuPercent = roundCpu((tickDelta / clkTck / elapsedSec) * 100);
+        }
+      }
+    }
+    return {
+      pid: entry.pid,
+      ppid: entry.ppid,
+      cpuPercent,
+      memoryBytes: entry.rssBytes,
+      name: entry.name,
+    };
+  });
 }
 
 export function parsePosixPsOutput(stdout: string): OsProcessSample[] {
@@ -131,7 +298,7 @@ export function parsePosixPsOutput(stdout: string): OsProcessSample[] {
     const ppid = Number(match[2]);
     const cpu = Number(match[3]!.replace(",", "."));
     const rssKb = Number(match[4]);
-    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0) continue;
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0 || !Number.isFinite(cpu) || cpu < 0) continue;
     result.push({
       pid,
       ppid,
@@ -159,6 +326,7 @@ export function parseWindowsProcessJson(stdout: string): OsProcessSample[] {
     const mem = Number(row.WorkingSetSize ?? row.WorkingSet64 ?? row.memoryBytes ?? 0);
     const name = typeof row.Name === "string" ? row.Name : typeof row.ProcessName === "string" ? row.ProcessName : "process";
     if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (name === "_Total" || name === "Idle") continue;
     result.push({
       pid,
       ppid: Number.isInteger(ppid) && ppid >= 0 ? ppid : 0,
@@ -170,22 +338,113 @@ export function parseWindowsProcessJson(stdout: string): OsProcessSample[] {
   return result;
 }
 
-async function sampleOsProcesses(platform: NodeJS.Platform): Promise<OsProcessSample[]> {
+interface RawOsSampleResult {
+  samples: OsProcessSample[];
+  method: ResourceSampleMethod;
+}
+
+interface LinuxProcSamplerState {
+  entries: Map<number, LinuxProcStatEntry>;
+  at: number;
+}
+
+const LINUX_PROC_MAX_DELTA_AGE_MS = 30_000;
+
+async function readLinuxProcEntries(pageSizeBytes?: number): Promise<LinuxProcStatEntry[]> {
+  const effectivePageSize = pageSizeBytes ?? await detectLinuxPageSizeBytes();
+  const dirents = await readdir("/proc");
+  const pids = dirents.filter((name) => /^\d+$/.test(name));
+  const entries: LinuxProcStatEntry[] = [];
+  const batchSize = 64;
+  for (let i = 0; i < pids.length; i += batchSize) {
+    const chunk = pids.slice(i, i + batchSize);
+    const parsed = await Promise.all(
+      chunk.map(async (pidStr) => {
+        try {
+          const text = await readFile(`/proc/${pidStr}/stat`, "utf8");
+          return parseLinuxProcStat(text, effectivePageSize);
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    for (const item of parsed) {
+      if (item) entries.push(item);
+    }
+  }
+  return entries;
+}
+
+async function sampleOsProcesses(
+  platform: NodeJS.Platform,
+  linuxState?: { current?: LinuxProcSamplerState },
+  now: () => number = Date.now,
+): Promise<RawOsSampleResult> {
   if (platform === "win32") {
     const script = buildWindowsProcessSampleScript();
     try {
       const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 4000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
       const rows = parseWindowsProcessJson(stdout);
-      if (rows.length) return rows;
+      if (rows.length) return { samples: rows, method: "win_perf_counter" };
     } catch { /* Fall back to self memory sample below. */ }
-    return [{ pid: process.pid, ppid: process.ppid, cpuPercent: 0, memoryBytes: process.memoryUsage().rss, name: "node" }];
+    return {
+      samples: [{ pid: process.pid, ppid: process.ppid, cpuPercent: 0, memoryBytes: process.memoryUsage().rss, name: "node" }],
+      method: "fallback_self",
+    };
+  }
+  if (platform === "linux") {
+    try {
+      const entries = await readLinuxProcEntries();
+      if (entries.length) {
+        const sampledAt = now();
+        const prev = linuxState?.current;
+        const nextMap = new Map(entries.map((entry) => [entry.pid, entry] as const));
+        if (linuxState) linuxState.current = { entries: nextMap, at: sampledAt };
+        if (prev && sampledAt > prev.at && sampledAt - prev.at <= LINUX_PROC_MAX_DELTA_AGE_MS) {
+          return {
+            samples: computeLinuxProcCpuDelta(prev.entries, entries, sampledAt - prev.at),
+            method: "proc_tick_delta",
+          };
+        }
+        // Cold first read on Linux: take a short 200ms follow-up /proc delta rather than returning lifetime-avg ps %cpu.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const secondEntries = await readLinuxProcEntries();
+        if (secondEntries.length) {
+          const secondAt = now();
+          if (linuxState) {
+            linuxState.current = {
+              entries: new Map(secondEntries.map((entry) => [entry.pid, entry] as const)),
+              at: secondAt,
+            };
+          }
+          if (secondAt > sampledAt) {
+            return {
+              samples: computeLinuxProcCpuDelta(nextMap, secondEntries, secondAt - sampledAt),
+              method: "proc_tick_delta",
+            };
+          }
+        }
+      }
+    } catch { /* Fall back to POSIX ps below. */ }
   }
   try {
-    const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,%cpu=,rss=,comm="], { timeout: 4000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,%cpu=,rss=,comm="], {
+      timeout: 4000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
+    });
     const rows = parsePosixPsOutput(stdout);
-    if (rows.length) return rows;
+    if (rows.length) {
+      return {
+        samples: rows,
+        method: platform === "darwin" ? "ps_bsd_decay" : "ps_lifetime_avg",
+      };
+    }
   } catch { /* Fall back to self memory sample below. */ }
-  return [{ pid: process.pid, ppid: process.ppid, cpuPercent: 0, memoryBytes: process.memoryUsage().rss, name: "node" }];
+  return {
+    samples: [{ pid: process.pid, ppid: process.ppid, cpuPercent: 0, memoryBytes: process.memoryUsage().rss, name: "node" }],
+    method: "fallback_self",
+  };
 }
 
 function collectDescendants(
@@ -216,12 +475,18 @@ interface ActiveConversationTurn {
 interface UserHistoryBucket {
   points: ResourceSparklinePoint[];
   lastSampleAt: number;
+  lastSampledAt: number;
 }
 
 interface CachedProcessSample {
   samples: OsProcessSample[];
   sampledAt: number;
   generation: number;
+  method: ResourceSampleMethod;
+}
+
+interface ProcessSampleReadResult extends CachedProcessSample {
+  fromCache: boolean;
 }
 
 interface InflightProcessSample {
@@ -231,6 +496,7 @@ interface InflightProcessSample {
 
 export class HubHostResources {
   private readonly histories = new Map<string, UserHistoryBucket>();
+  private readonly linuxProcState: { current?: LinuxProcSamplerState } = {};
   private sampleCache?: CachedProcessSample;
   private inflightSample?: InflightProcessSample;
   private sampleGeneration = 0;
@@ -251,7 +517,7 @@ export class HubHostResources {
    * Raw process samples are shared across concurrent/repeated readers while all
    * per-user filtering, Bot/conversation authorization, and history stay isolated.
    */
-  private async readProcessSamples(bypassCache: boolean): Promise<CachedProcessSample> {
+  private async readProcessSamples(bypassCache: boolean): Promise<ProcessSampleReadResult> {
     const ttlMs = this.options.sampleCacheTtlMs ?? DEFAULT_SAMPLE_CACHE_TTL_MS;
     const now = this.currentTime();
     if (
@@ -261,18 +527,27 @@ export class HubHostResources {
       && this.sampleCache.generation === this.sampleGeneration
       && now - this.sampleCache.sampledAt < ttlMs
     ) {
-      return this.sampleCache;
+      return { ...this.sampleCache, fromCache: true };
     }
     if (this.inflightSample && this.inflightSample.generation === this.sampleGeneration) {
-      return this.inflightSample.promise;
+      return { ...(await this.inflightSample.promise), fromCache: false };
     }
     const generation = this.sampleGeneration;
     const platform = this.options.platform ?? process.platform;
-    const samplePromise = (this.options.sampleProcesses ?? (() => sampleOsProcesses(platform)))();
+    const samplePromise: Promise<RawOsSampleResult> = this.options.sampleProcesses
+      ? this.options.sampleProcesses().then((samples) => ({
+          samples,
+          method: platform === "win32"
+            ? "win_perf_counter"
+            : platform === "linux"
+              ? "proc_tick_delta"
+              : "ps_bsd_decay",
+        }))
+      : sampleOsProcesses(platform, this.linuxProcState, () => this.currentTime());
     const entry: InflightProcessSample = {
       generation,
-      promise: samplePromise.then((samples) => {
-        const result: CachedProcessSample = { samples, sampledAt: this.currentTime(), generation };
+      promise: samplePromise.then(({ samples, method }) => {
+        const result: CachedProcessSample = { samples, sampledAt: this.currentTime(), generation, method };
         if (this.sampleGeneration === generation) {
           this.sampleCache = result;
         }
@@ -284,7 +559,7 @@ export class HubHostResources {
       }),
     };
     this.inflightSample = entry;
-    return entry.promise;
+    return { ...(await entry.promise), fromCache: false };
   }
 
   private resolveDesktopAppPid(): number | undefined {
@@ -307,7 +582,7 @@ export class HubHostResources {
         const oldestKey = this.histories.keys().next().value;
         if (oldestKey !== undefined) this.histories.delete(oldestKey);
       }
-      bucket = { points: [], lastSampleAt: 0 };
+      bucket = { points: [], lastSampleAt: 0, lastSampledAt: -1 };
       this.histories.set(userId, bucket);
     }
     return bucket;
@@ -352,7 +627,12 @@ export class HubHostResources {
     return turns;
   }
 
-  async snapshot(userId: string, canStop: boolean, force = false): Promise<HostResourcesSnapshot> {
+  async snapshot(
+    userId: string,
+    canStop: boolean,
+    force = false,
+    options: { includeMeta?: boolean } = {},
+  ): Promise<HostResourcesSnapshot> {
     const isOwner = canStop;
     const allowForce = isOwner && force;
     const platform = this.options.platform ?? process.platform;
@@ -484,14 +764,16 @@ export class HubHostResources {
     let totalVisibleActiveTasks = 0;
 
     for (const bot of visibleBots) {
-      const gatewayPid = botPids.get(bot.id);
+      const rawGatewayPid = botPids.get(bot.id);
+      const gatewayPid = rawGatewayPid && !ownedPids.has(rawGatewayPid) ? rawGatewayPid : undefined;
       const gatewaySample = gatewayPid ? byPid.get(gatewayPid) : undefined;
       const allTurns = activeTurnsByBot.get(bot.id) ?? [];
       const visibleTurns = allTurns.filter((turn) => conversationIds.has(turn.conversationId));
       const hasHiddenTurns = allTurns.length > visibleTurns.length;
       if (!gatewaySample && !visibleTurns.length && !bot.online) continue;
 
-      const descendants = gatewayPid ? collectDescendants(gatewayPid, byParent) : [];
+      // Guard against PID reuse or overlapping trees so a PID is never double-counted across Bots or Hub/App (#333).
+      const descendants = gatewayPid ? collectDescendants(gatewayPid, byParent, ownedPids) : [];
       if (gatewayPid) ownedPids.add(gatewayPid);
       for (const proc of descendants) ownedPids.add(proc.pid);
 
@@ -702,20 +984,34 @@ export class HubHostResources {
     const totalCpu = roundCpu(hostCpu + appCpu + engineCpu);
     const totalMem = hostMem + appMem + engineMem;
     const now = this.currentTime();
+    const ttlMs = Math.max(0, Math.min(60_000, Math.round(this.options.sampleCacheTtlMs ?? DEFAULT_SAMPLE_CACHE_TTL_MS)));
+    const cpuCores = Math.max(1, Math.min(1024, os.cpus().length || 1));
 
     const bucket = this.historyBucket(userId);
-    if (allowForce || !bucket.points.length || now - bucket.lastSampleAt >= MIN_HISTORY_INTERVAL_MS) {
+    const isFreshSample = !sampleResult.fromCache || sampleResult.sampledAt !== bucket.lastSampledAt;
+    if (allowForce || !bucket.points.length || (isFreshSample && now - bucket.lastSampleAt >= MIN_HISTORY_INTERVAL_MS)) {
       bucket.lastSampleAt = now;
-      bucket.points.push({ at: now, cpuPercent: totalCpu, memoryBytes: totalMem });
+      bucket.lastSampledAt = sampleResult.sampledAt;
+      bucket.points.push({ at: sampleResult.sampledAt, cpuPercent: totalCpu, memoryBytes: totalMem });
       while (bucket.points.length > HISTORY_LIMIT) bucket.points.shift();
     }
 
     const processCount = allSelfProcesses.length + totalBotProcessCount + allUnattributed.length;
 
+    const includeMeta = options.includeMeta === true;
     return hostResourcesSnapshotSchema.parse({
       v: 1,
       sampledAt: sampleResult.sampledAt,
       platform: clampString(platform, MAX_PLATFORM_LEN) || "unknown",
+      ...(includeMeta
+        ? {
+            cpuCores,
+            cpuScale: "single_core" as const,
+            sampleMethod: sampleResult.method,
+            sampleCached: sampleResult.fromCache,
+            cacheTtlMs: ttlMs,
+          }
+        : {}),
       canStop,
       summary: {
         totalCpuPercent: totalCpu,

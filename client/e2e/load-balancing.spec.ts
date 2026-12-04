@@ -81,7 +81,7 @@ test("multi-host load balancing settings, 3-host selection, quota/telemetry excl
 
     // Default telemetry: A is busy, B is idle, C is idle
     let telemetryMode: "normal" | "all_fail" | "quota_block_bc" | "create_bot_retry" | "filter_reset" = "normal";
-    await page.route(`**${HOST_BALANCE_RESOURCES_PATH}`, async (route) => {
+    await page.route(`**${HOST_BALANCE_RESOURCES_PATH}*`, async (route) => {
       if (telemetryMode === "all_fail") {
         await route.fulfill({ status: 500, json: { error: "telemetry_failed" } });
         return;

@@ -13,9 +13,14 @@ import {
 } from "../src/client-protocol/host-resources.js";
 import {
   buildWindowsProcessSampleScript,
+  computeLinuxProcCpuDelta,
+  parseLinuxKernelPageSize,
+  parseLinuxProcStat,
   parsePosixPsOutput,
   parseWindowsProcessJson,
+  resolveLinuxPageSizeBytes,
   sanitizeProcessName,
+  type LinuxProcStatEntry,
   type OsProcessSample,
 } from "../src/hub/host-resources.js";
 import { HubServer } from "../src/hub/server.js";
@@ -75,8 +80,73 @@ describe("host-resources parsers, Windows PS5.1 script, and formatting (#124)", 
     expect(script).not.toContain("||");
     expect(script).toContain("Get-CimInstance Win32_Process");
     expect(script).toContain("Win32_PerfFormattedData_PerfProc_Process");
+    expect(script).toContain("$_.Name -ne '_Total'");
+    expect(script).toContain("$_.Name -ne 'Idle'");
     expect(script).toContain("$perf.ContainsKey(");
     expect(script).toContain("ConvertTo-Json -Compress");
+  });
+
+  it("excludes Windows _Total/Idle rows, rejects malformed/negative ps lines, and parses locale commas and login shells (#333)", () => {
+    const win = parseWindowsProcessJson(JSON.stringify([
+      { ProcessId: 0, ParentProcessId: 0, Name: "_Total", WorkingSetSize: 0, CpuPercent: 400 },
+      { ProcessId: 0, ParentProcessId: 0, Name: "Idle", WorkingSetSize: 0, CpuPercent: 350 },
+      { ProcessId: 420, ParentProcessId: 4, Name: "_Total", WorkingSetSize: 1000, CpuPercent: 99 },
+      { ProcessId: 500, ParentProcessId: 4, Name: "worker.exe", WorkingSetSize: 64_000_000, CpuPercent: 245.6 },
+      { ProcessId: 501, ParentProcessId: 500, Name: "bad-cpu.exe", WorkingSetSize: -50, CpuPercent: Number.NaN },
+    ]));
+    expect(win).toEqual([
+      { pid: 500, ppid: 4, cpuPercent: 245.6, memoryBytes: 64_000_000, name: "worker.exe" },
+      { pid: 501, ppid: 500, cpuPercent: 0, memoryBytes: 0, name: "bad-cpu.exe" },
+    ]);
+
+    const posix = parsePosixPsOutput([
+      "  101   1   12,5  51200 -zsh",
+      "  102 101  214.7 102400 /opt/My App/bin/multi core worker",
+      "  103 101   -5.0   1000 bad-negative",
+      "    0   0   10.0   1000 zero-pid",
+    ].join("\n"));
+    expect(posix).toEqual([
+      { pid: 101, ppid: 1, cpuPercent: 12.5, memoryBytes: 51200 * 1024, name: "-zsh" },
+      { pid: 102, ppid: 101, cpuPercent: 214.7, memoryBytes: 102400 * 1024, name: "multi core worker" },
+    ]);
+  });
+
+  it("parses Linux /proc/<pid>/stat with spaces/parens and computes PID-reuse-safe multi-core tick deltas (#333)", () => {
+    // Format: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime vsize rss
+    const makeStat = (pid: number, comm: string, ppid: number, utime: number, stime: number, starttime: number, rssPages: number) =>
+      `${pid} (${comm}) R ${ppid} 1 1 0 -1 4194304 0 0 0 0 ${utime} ${stime} 0 0 20 0 4 0 ${starttime} 1000000 ${rssPages}`;
+
+    const parsed = parseLinuxProcStat(makeStat(4200, "TaroBird Helper (Renderer)", 4000, 150, 50, 987654, 1024));
+    expect(parsed).toEqual({
+      pid: 4200,
+      ppid: 4000,
+      name: "TaroBird Helper (Renderer)",
+      cpuTicks: 200,
+      startTimeTicks: 987654,
+      rssBytes: 1024 * 4096,
+    });
+    expect(parseLinuxProcStat("malformed line")).toBeUndefined();
+
+    const prevEntries: LinuxProcStatEntry[] = [
+      // Multi-core worker burning 2.5 cores over 1 second (250 ticks at HZ=100)
+      parseLinuxProcStat(makeStat(5001, "codex", 5000, 1000, 200, 10000, 2000))!,
+      // Old PID 5002 that will exit and be reused by a different process with a new startTimeTicks
+      parseLinuxProcStat(makeStat(5002, "old-job", 5000, 500, 100, 10000, 1000))!,
+    ];
+    const nextEntries: LinuxProcStatEntry[] = [
+      parseLinuxProcStat(makeStat(5001, "codex", 5000, 1200, 250, 10000, 2500))!,
+      // Same PID 5002 but NEW startTimeTicks -> must report 0% instead of bogus delta!
+      parseLinuxProcStat(makeStat(5002, "reused-worker", 5000, 800, 100, 22222, 1200))!,
+      // Brand new PID 5003 without prior snapshot -> 0%
+      parseLinuxProcStat(makeStat(5003, "brand-new", 5000, 300, 0, 22225, 500))!,
+    ];
+    const prevMap = new Map(prevEntries.map((entry) => [entry.pid, entry] as const));
+    const samples = computeLinuxProcCpuDelta(prevMap, nextEntries, 1_000, 100);
+    expect(samples).toEqual([
+      { pid: 5001, ppid: 5000, cpuPercent: 250, memoryBytes: 2500 * 4096, name: "codex" },
+      { pid: 5002, ppid: 5000, cpuPercent: 0, memoryBytes: 1200 * 4096, name: "reused-worker" },
+      { pid: 5003, ppid: 5000, cpuPercent: 0, memoryBytes: 500 * 4096, name: "brand-new" },
+    ]);
   });
 });
 
@@ -616,5 +686,107 @@ describe("HubHostResources attribution, isolation, bounds, desktop detection, an
     } finally {
       await hub.close();
     }
+  });
+
+  it("prevents PID double-counting across overlapping Bot trees, marks cached snapshots, and avoids duplicate cached sparkline points (#333)", async () => {
+    const hubPid = process.pid;
+    let fakeNow = 1_700_000_000_000;
+    const samples: OsProcessSample[] = [
+      { pid: hubPid, ppid: 1, cpuPercent: 2.0, memoryBytes: 100 * 1024 * 1024, name: "node" },
+      // Bot A gateway + child 8510
+      { pid: 8500, ppid: hubPid, cpuPercent: 1.0, memoryBytes: 40 * 1024 * 1024, name: "node" },
+      { pid: 8510, ppid: 8500, cpuPercent: 180.0, memoryBytes: 200 * 1024 * 1024, name: "codex" },
+    ];
+    // Simulate a PID-reuse / tree-overlap race where Bot B's stale gateway PID collides with Bot A's descendant 8510.
+    const hub = await HubServer.start({
+      stateDir: path.join(tempRoot, "hub-dedup-cache"),
+      hostResourcesSampleCacheTtlMs: 2_500,
+      hostResourcesNow: () => fakeNow,
+      hostResourcesSampler: async () => samples,
+      hostResourcesBotPids: () => new Map([["bot_a", 8500], ["bot_b", 8510]]),
+    });
+    try {
+      await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash,online) VALUES('bot_a','Bot A','codex','ha',1),('bot_b','Bot B','claude','hb',1)");
+
+      const fresh = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
+      expect(fresh.sampleCached).toBe(false);
+      expect(fresh.cpuScale).toBe("single_core");
+      expect(fresh.cpuCores).toBeGreaterThanOrEqual(1);
+      // PID 8510 is counted ONCE (under Bot A), never double-counted under Bot B!
+      expect(fresh.summary.engineCpuPercent).toBe(181);
+      expect(fresh.summary.totalCpuPercent).toBe(183);
+      expect(fresh.history).toHaveLength(1);
+
+      // Default v1 snapshot without includeMeta omits extended metadata for legacy strict clients
+      const legacySnap = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false));
+      expect("cpuCores" in legacySnap).toBe(false);
+      expect("cpuScale" in legacySnap).toBe(false);
+      expect("sampleMethod" in legacySnap).toBe(false);
+      expect("sampleCached" in legacySnap).toBe(false);
+      expect("cacheTtlMs" in legacySnap).toBe(false);
+
+      // Re-reading at +1600ms (> MIN_HISTORY_INTERVAL_MS=1500ms, still within 2500ms cache TTL)
+      // returns sampleCached: true and does NOT append a duplicate sparkline point for the same sampledAt!
+      fakeNow += 1_600;
+      const cached = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
+      expect(cached.sampleCached).toBe(true);
+      expect(cached.sampledAt).toBe(fresh.sampledAt);
+      expect(cached.history).toHaveLength(1);
+
+      // After cache TTL expires (+1200ms -> total 2800ms), fresh sample appends a new history point.
+      fakeNow += 1_200;
+      const refreshed = hostResourcesSnapshotSchema.parse(await hub.hostResources.snapshot("owner", true, false, { includeMeta: true }));
+      expect(refreshed.sampleCached).toBe(false);
+      expect(refreshed.sampledAt).toBe(fakeNow);
+      expect(refreshed.history).toHaveLength(2);
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("prefers getconf PAGESIZE over smaps, ignores hugepage VMAs in smaps fallback, and scales non-4KiB RSS accurately (#333)", async () => {
+    expect(parseLinuxKernelPageSize("KernelPageSize:        4 kB\nMMUPageSize:           4 kB\n")).toBe(4096);
+    expect(parseLinuxKernelPageSize("KernelPageSize:       16 kB\n")).toBe(16384);
+    expect(parseLinuxKernelPageSize("KernelPageSize:       64 kB\n")).toBe(65536);
+    expect(parseLinuxKernelPageSize("no page size here")).toBeUndefined();
+
+    // Mixed VMA smaps with a 2048 kB hugepage VMA listed BEFORE a normal 64 kB VMA must return 64 KiB, NOT 2 MiB!
+    const hugepageFirstSmaps = [
+      "7f0000000000-7f0000200000 rw-p 00000000 00:00 0",
+      "KernelPageSize:     2048 kB",
+      "MMUPageSize:        2048 kB",
+      "7f0000200000-7f0000210000 rw-p 00000000 00:00 0",
+      "KernelPageSize:       64 kB",
+      "MMUPageSize:          64 kB",
+    ].join("\n");
+    expect(parseLinuxKernelPageSize(hugepageFirstSmaps)).toBe(65536);
+
+    // Hugepage-only smaps must NOT return 2 MiB as the kernel base page size.
+    expect(parseLinuxKernelPageSize("KernelPageSize:     2048 kB\n")).toBeUndefined();
+
+    // Authoritative precedence: getconf PAGESIZE wins even when smaps has other VMA entries.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => "65536\n",
+      readSmaps: async () => "KernelPageSize:     2048 kB\nKernelPageSize:        4 kB\n",
+    })).toBe(65536);
+
+    // Fallback to smaps when getconf is unavailable still ignores hugepage-first VMAs.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => { throw new Error("ENOENT"); },
+      readSmaps: async () => hugepageFirstSmaps,
+    })).toBe(65536);
+
+    // Fallback to 4 KiB default when getconf fails and smaps only reports hugepages.
+    expect(await resolveLinuxPageSizeBytes({
+      readGetconf: async () => { throw new Error("ENOENT"); },
+      readSmaps: async () => "KernelPageSize:     2048 kB\n",
+    })).toBe(4096);
+
+    // 256 pages on a 64 KiB ARM64 kernel = 16 MiB (not 1 MiB and not 512 MiB)
+    const statLine = "4242 (worker) S 1 1 1 0 -1 4194304 0 0 0 0 100 50 0 0 20 0 1 0 12345 0 256";
+    const entry64k = parseLinuxProcStat(statLine, 65536);
+    expect(entry64k?.rssBytes).toBe(16 * 1024 * 1024);
+    const entry16k = parseLinuxProcStat(statLine, 16384);
+    expect(entry16k?.rssBytes).toBe(4 * 1024 * 1024);
   });
 });

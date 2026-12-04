@@ -102,7 +102,7 @@ export async function runConversationsCommand(client: Pick<LocalHostClient, 'req
     const caps = client.ready.serverCapabilities ?? [];
     const profile = await client.request('/api/host-profile').catch(() => ({ name: 'local' })) as { name?: string };
     const resources = caps.includes(HOST_BALANCE_RESOURCES_CAPABILITY)
-      ? await client.request(HOST_BALANCE_RESOURCES_PATH).then(raw => hostBalanceResourcesSchema.parse(raw)).catch(() => undefined)
+      ? await client.request(`${HOST_BALANCE_RESOURCES_PATH}?meta=1`).then(raw => hostBalanceResourcesSchema.parse(raw)).catch(() => undefined)
       : undefined;
     const quotas: QuotaDirectory | undefined = caps.includes(ENGINE_QUOTA_CAPABILITY)
       ? await client.request('/api/engine-quotas').then(raw => {
