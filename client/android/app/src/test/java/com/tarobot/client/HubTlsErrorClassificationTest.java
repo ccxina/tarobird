@@ -8,6 +8,8 @@ import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateExpiredException;
+import java.security.cert.CertificateNotYetValidException;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import org.junit.Test;
@@ -23,7 +25,13 @@ public class HubTlsErrorClassificationTest {
         assertEquals("native_tls_untrusted", HubTls.classifyError(
             new SSLHandshakeException("java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.")));
         assertEquals("native_tls_untrusted", HubTls.classifyError(new SSLHandshakeException("Chain validation failed")));
-        assertEquals("native_tls_untrusted", HubTls.classifyError(new SSLPeerUnverifiedException("Hostname 192.168.1.100 not verified")));
+        assertEquals("native_tls_hostname_mismatch", HubTls.classifyError(new SSLPeerUnverifiedException("Hostname 192.168.1.100 not verified")));
+        SSLHandshakeException expired = new SSLHandshakeException("Chain validation failed");
+        expired.initCause(new CertificateExpiredException("NotAfter expired"));
+        assertEquals("native_tls_cert_expired", HubTls.classifyError(expired));
+        SSLHandshakeException notYetValid = new SSLHandshakeException("Chain validation failed");
+        notYetValid.initCause(new CertificateNotYetValidException("NotBefore in future"));
+        assertEquals("native_tls_cert_expired", HubTls.classifyError(notYetValid));
     }
 
     @Test public void preservesPinMismatchOverGenericTlsUntrusted() {

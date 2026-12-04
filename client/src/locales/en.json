@@ -7523,5 +7523,7 @@
   "已归档对话不能修改模型。": "Cannot change the model for an archived conversation.",
   "Bot 当前离线。连接恢复后再调整模型。": "This Bot is offline. Adjust the model after it reconnects.",
   "未能保存模型设置，原有设置未被更改。": "Could not save model settings. Existing settings were not changed.",
-  "未能保存此对话思考强度，原有设置未被更改。": "Could not save effort for this conversation. Existing settings were not changed."
+  "未能保存此对话思考强度，原有设置未被更改。": "Could not save effort for this conversation. Existing settings were not changed.",
+  "Tailscale 线路证书不受信任：手动修改局域网地址为 Tailscale IP 不会继承主机私有 CA。请在主机开启 Tailscale 后使用「扫描二维码更新连接」导入专用邀请，或先在局域网连上主机同步线路。": "Tailscale route certificate is untrusted: manually editing a LAN URL to a Tailscale IP does not carry the host's route-scoped private CA. Enable Tailscale on the host and scan a fresh Tailscale QR code via \"Scan QR to update connection\", or reconnect on LAN once so host routes sync.",
+  "转发或公网线路证书不受信任：请确认目标地址提供受系统信任的完整 HTTPS 证书链；若使用 Lucky 等端口转发/反向代理，TLS 透传需要主机证书覆盖该域名/IP，而反向代理终止 TLS 请改用 Tailscale、VPS 中转或 Cloudflare Tunnel。": "Forwarded or public route certificate is untrusted: verify the endpoint serves a complete system-trusted HTTPS certificate chain. With port-forwarding or reverse-proxy tools (such as Lucky), TLS passthrough requires a host certificate covering that domain/IP, while TLS termination is not compatible with leaf-pinned direct routes—use Tailscale, a VPS relay, or Cloudflare Tunnel."
 }

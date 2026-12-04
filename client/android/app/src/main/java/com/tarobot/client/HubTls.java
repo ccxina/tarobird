@@ -275,7 +275,7 @@ final class HubTls implements AutoCloseable {
     static String classifyError(Throwable error, String fallback) {
         if (error == null) return fallback;
         String preservedCode = null;
-        boolean tlsIdentityMismatch = false, tlsUntrusted = false, connectionRefused = false;
+        boolean tlsIdentityMismatch = false, tlsHostnameMismatch = false, tlsCertExpired = false, tlsUntrusted = false, connectionRefused = false;
         boolean dnsFailed = false, timedOut = false, hostUnreachable = false, connectionReset = false;
         java.util.ArrayDeque<Throwable> queue = new java.util.ArrayDeque<>();
         java.util.IdentityHashMap<Throwable, Boolean> seen = new java.util.IdentityHashMap<>();
@@ -292,8 +292,12 @@ final class HubTls implements AutoCloseable {
             if (preservedCode == null && current.getClass() == IOException.class && HUB_ERROR_CODE.matcher(trimmed).matches()) {
                 preservedCode = trimmed;
             }
-            if (current instanceof javax.net.ssl.SSLHandshakeException
-                || current instanceof javax.net.ssl.SSLPeerUnverifiedException
+            if (current instanceof javax.net.ssl.SSLPeerUnverifiedException) {
+                tlsHostnameMismatch = true;
+            } else if (current instanceof java.security.cert.CertificateExpiredException
+                || current instanceof java.security.cert.CertificateNotYetValidException) {
+                tlsCertExpired = true;
+            } else if (current instanceof javax.net.ssl.SSLHandshakeException
                 || current instanceof CertificateException
                 || current instanceof java.security.cert.CertPathValidatorException) {
                 tlsUntrusted = true;
@@ -323,6 +327,8 @@ final class HubTls implements AutoCloseable {
         }
         if (tlsIdentityMismatch) return "tls_identity_mismatch";
         if (preservedCode != null) return preservedCode;
+        if (tlsHostnameMismatch) return "native_tls_hostname_mismatch";
+        if (tlsCertExpired) return "native_tls_cert_expired";
         if (tlsUntrusted) return "native_tls_untrusted";
         if (connectionRefused) return "native_connection_refused";
         if (dnsFailed) return "native_dns_failed";

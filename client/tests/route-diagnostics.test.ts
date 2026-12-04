@@ -162,6 +162,40 @@ describe("route-diagnostics", () => {
     expect(nativeLifecycleErrorCode("native_transport_unavailable")).toBe("native_transport_unavailable");
     expect(connectionErrorMessage("native_transport_unavailable")).toMatch(/reopen TaroBird/i);
   });
+
+  it("surfaces Tailscale and Lucky/forwarded TLS-untrusted causes even when LAN times out and distinguishes hostname mismatch (#342)", () => {
+    const lan = { name: "Direct" as const, url: "https://192.168.1.100:8788" };
+    const tailscale = { name: "Tailscale" as const, url: `https://${["100", "64", "0", "5"].join(".")}:8788` };
+    const lucky = { name: "Direct" as const, url: "https://lucky.example.org:18443" };
+
+    for (const locale of ["zh", "en"] as const) {
+      setLocale(locale);
+      // Mixed LAN timeout + Tailscale untrusted must NOT be hidden behind generic lan-and-tailscale-unreachable.
+      const mixedTs = diagnoseRouteFailures([
+        { route: lan, error: "native_request_timeout" },
+        { route: tailscale, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "example-host", online: true });
+      expect(mixedTs.code).toBe("tls-untrusted");
+      expect(mixedTs.actionRequired).toBe(true);
+      expect(mixedTs.message).toMatch(/Tailscale/);
+
+      // Forwarded / Lucky endpoint with untrusted cert gives forwarding-specific guidance.
+      const luckyUntrusted = diagnoseRouteFailures([
+        { route: lan, error: "native_request_timeout" },
+        { route: lucky, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "example-host", online: true });
+      expect(luckyUntrusted.code).toBe("tls-untrusted");
+      expect(luckyUntrusted.actionRequired).toBe(true);
+      expect(luckyUntrusted.message).toMatch(/Lucky|TLS/);
+
+      // Distinct SAN/hostname mismatch stays hostname-mismatch (never collapsed into tls-untrusted).
+      const sanMismatch = diagnoseRouteFailures([
+        { route: lucky, error: "native_tls_hostname_mismatch" },
+      ], { context: "paired", hostName: "example-host", online: true });
+      expect(sanMismatch.code).toBe("hostname-mismatch");
+      expect(sanMismatch.actionRequired).toBe(true);
+    }
+  });
 });
 
 describe("HubConnection route diagnostics", () => {
