@@ -96,6 +96,54 @@ pub fn show_error(code: i32, fallback: &'static str) -> &'static str {
     }
 }
 
+/// Exit codes returned by `--clear-notification-history` to the NSIS uninstaller (#345).
+/// Distinct from `BirdBackup` codes (40..60) and non-zero failure codes.
+pub const CLEAR_EXIT_CLEARED: i32 = 0;
+pub const CLEAR_EXIT_FAILED: i32 = 1;
+pub const CLEAR_EXIT_PLATFORM_UNAVAILABLE: i32 = 2;
+pub const CLEAR_EXIT_NOTHING_REGISTERED: i32 = 10;
+
+/// Outcome of clearing Windows notification history (`ClearWithId` / `RemoveGroupWithId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearOutcome {
+    /// Windows cleared notification history (`S_OK`).
+    Cleared,
+    /// Windows reported `ERROR_NOT_FOUND` (0x80070490): this AUMID has no notification
+    /// profile/history registered in the Windows notification store.
+    NothingRegistered,
+    /// Windows reported `WPN_E_PLATFORM_UNAVAILABLE` (0x803E0105).
+    PlatformUnavailable,
+    /// Any other WinRT/COM failure HRESULT.
+    Failed(i32),
+}
+
+pub fn classify_clear(result: Result<(), i32>) -> ClearOutcome {
+    match result {
+        Ok(()) => ClearOutcome::Cleared,
+        Err(ERROR_NOT_FOUND) => ClearOutcome::NothingRegistered,
+        Err(WPN_E_PLATFORM_UNAVAILABLE) => ClearOutcome::PlatformUnavailable,
+        Err(code) => ClearOutcome::Failed(code),
+    }
+}
+
+impl ClearOutcome {
+    pub fn installer_exit_code(self) -> i32 {
+        match self {
+            ClearOutcome::Cleared => CLEAR_EXIT_CLEARED,
+            ClearOutcome::NothingRegistered => CLEAR_EXIT_NOTHING_REGISTERED,
+            ClearOutcome::PlatformUnavailable => CLEAR_EXIT_PLATFORM_UNAVAILABLE,
+            ClearOutcome::Failed(_) => CLEAR_EXIT_FAILED,
+        }
+    }
+    pub fn runtime_result(self) -> Result<(), &'static str> {
+        match self {
+            ClearOutcome::Cleared | ClearOutcome::NothingRegistered => Ok(()),
+            ClearOutcome::PlatformUnavailable => Err("native_notification_platform_unavailable"),
+            ClearOutcome::Failed(_) => Err("native_notification_clear_failed"),
+        }
+    }
+}
+
 /// Result of inspecting one Start Menu shortcut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
@@ -380,5 +428,27 @@ mod tests {
         assert_eq!(Diagnostics::new(), Diagnostics::default());
         assert_eq!(known_error("native_notification_install_required"), Some("native_notification_install_required"));
         assert_eq!(known_error("C:\\Users\\example\\Desktop"), Some("other"));
+    }
+    #[test]
+    fn clear_outcome_separates_cleared_unregistered_unavailable_and_failed() {
+        let cleared = classify_clear(Ok(()));
+        assert_eq!(cleared, ClearOutcome::Cleared);
+        assert_eq!(cleared.installer_exit_code(), CLEAR_EXIT_CLEARED);
+        assert_eq!(cleared.runtime_result(), Ok(()));
+
+        let unregistered = classify_clear(Err(ERROR_NOT_FOUND));
+        assert_eq!(unregistered, ClearOutcome::NothingRegistered);
+        assert_eq!(unregistered.installer_exit_code(), CLEAR_EXIT_NOTHING_REGISTERED);
+        assert_eq!(unregistered.runtime_result(), Ok(()));
+
+        let unavailable = classify_clear(Err(WPN_E_PLATFORM_UNAVAILABLE));
+        assert_eq!(unavailable, ClearOutcome::PlatformUnavailable);
+        assert_eq!(unavailable.installer_exit_code(), CLEAR_EXIT_PLATFORM_UNAVAILABLE);
+        assert_eq!(unavailable.runtime_result(), Err("native_notification_platform_unavailable"));
+
+        let failed = classify_clear(Err(E_FAIL));
+        assert_eq!(failed, ClearOutcome::Failed(E_FAIL));
+        assert_eq!(failed.installer_exit_code(), CLEAR_EXIT_FAILED);
+        assert_eq!(failed.runtime_result(), Err("native_notification_clear_failed"));
     }
 }

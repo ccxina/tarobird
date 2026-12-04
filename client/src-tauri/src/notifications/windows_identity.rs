@@ -169,7 +169,11 @@ fn register(path: &Path) -> Result<(), String> {
 pub fn installer_command() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "--clear-notification-history") {
-        return Some(if args.len() == 2 && super::windows::clear(None).is_ok() { 0 } else { 1 });
+        if args.len() != 2 { return Some(status::CLEAR_EXIT_FAILED); }
+        return Some(match super::windows::clear_status(None) {
+            Ok(outcome) => outcome.installer_exit_code(),
+            Err(_) => status::CLEAR_EXIT_FAILED,
+        });
     }
     if args.get(1).is_none_or(|arg| arg != "--register-notification-shortcut") { return None; }
     Some(if args.len() == 3 && register(Path::new(&args[2])).is_ok() { 0 } else { 1 })

@@ -108,6 +108,77 @@ use the new uninstaller. Existing old uninstallers also retain their old optiona
 recursive-delete behavior, so do not use their data-delete checkbox on a shared
 CLI host.
 
+### Recovering existing Windows 1.6.0 installations (`TB-NOTICE-CLEAR`, #345)
+
+Released Windows 1.6.0's uninstaller treats any launch failure or non-zero exit
+of `tarocub-client.exe --clear-notification-history` as a blocking
+`TB-NOTICE-CLEAR` abort (Retry / Cancel only) before backup or file removal.
+Its already-shipped `uninstall.exe` cannot be changed retrospectively, and
+released 1.7.0's default interactive upgrade (**Uninstall before installing**)
+invokes that old 1.6.0 uninstaller in ordinary mode without `/UPDATE`, so the
+same `TB-NOTICE-CLEAR` stop can also block upgrading to a newer version.
+**The reporter's exact failure cause on 1.6.0 remains unknown:** an isolated
+Windows 11 test AppID WinRT clear returned `0` and historical 1.6.0 setup notes
+recorded successful clears, so the fix handles launch failure,
+`ERROR_NOT_FOUND`, platform unavailable and other non-zero exits without
+assuming which failure occurred on the reporter's machine.
+
+> **Verification boundary (source-confirmed only, not yet end-to-end verified):**
+> All three existing-1.6.0 migration/recovery paths below — candidate default
+> interactive upgrade passing `/UPDATE` to 1.6.0's uninstaller, **Do not
+> uninstall** in-place overlay, and in-app update (`/P /UPDATE /R`) — are
+> confirmed by source inspection and macOS NSIS compilation only. None has
+> completed end-to-end Windows acceptance yet; do **not** treat them as
+> verified recovery procedures until isolated Windows acceptance passes (see
+> `client/windows-electron/ACCEPTANCE.md`).
+
+- **Candidate upgrade paths over an existing 1.6.0 installation (intended to
+  preserve local data; pending isolated Windows E2E verification):**
+  1. **Default interactive upgrade (candidate installer):** keeping
+     **Uninstall before installing** passes `/UPDATE` to 1.6.0's uninstaller so
+     1.6.0's `un.onInit` enters update mode, skips
+     `--clear-notification-history` and backup/reset, retains shortcuts and
+     `Run\TaroBot`, and lets the new installer finish.
+  2. **In-place overlay (**Do not uninstall** or explicit `/UPDATE`):** skips
+     1.6.0's uninstaller (relevant when 1.6.0's uninstaller or helper is
+     damaged after an interrupted uninstall); the new installer confirms Host
+     shutdown read-only, replaces `uninstall.exe`, and leaves
+     `%APPDATA%\com.tarobot.client` and `%LOCALAPPDATA%\com.tarobot.client` in
+     place.
+  3. **In-app update (`/P /UPDATE /R`):** passes `/UPDATE` on the updater path
+     and skips the old uninstaller; likewise source-confirmed only and pending
+     end-to-end Windows acceptance.
+- **Candidate removal path for an existing 1.6.0 installation stopped at
+  `TB-NOTICE-CLEAR` (pending isolated Windows E2E verification):** first quit
+  TaroBird from the system tray (confirm no `tarocub-client.exe` remains in
+  Task Manager) and retry once. If 1.6.0 still stops at `TB-NOTICE-CLEAR`,
+  upgrading over 1.6.0 with a fixed installer replaces 1.6.0's `uninstall.exe`
+  while preserving local data, after which the new uninstaller can remove it
+  (do not invoke 1.6.0's `uninstall.exe /UPDATE` on its own as a full removal,
+  because `/UPDATE` intentionally leaves shortcuts and the `Run\TaroBot` login
+  item in place).
+- **New uninstaller behavior (`#345`):** `--clear-notification-history` exits
+  `0` when Windows clears history, `10` when Windows reports `ERROR_NOT_FOUND`
+  (no notification profile registered — recorded accurately without an error
+  dialog), and non-zero (`1`/`2`) on real failures. Once `tarocub-client.exe`
+  is removed, `TaroBirdNoticesCleared` stores `"1"` for exit `0` and `"none"`
+  for exit `10` (while remaining backwards-compatible with legacy `"1"`), so a
+  retry after an interrupted file removal reports each state accurately without
+  misreporting `"none"` as cleared or raising a false `TB-NOTICE-MISSING`.
+  Failures are classified into finite, path-free allowlisted codes:
+  `TB-NOTICE-CLEAR-LAUNCH` (launch failure), `TB-NOTICE-CLEAR-1` (exit `1`),
+  `TB-NOTICE-CLEAR-2` (exit `2`, notification service unavailable),
+  `TB-NOTICE-CLEAR-OTHER` (any other non-zero exit), and `TB-NOTICE-MISSING`
+  (program missing without a prior `"1"`/`"none"` marker). Interactive uninstall
+  offers Retry (for `TB-NOTICE-CLEAR-*`), continuing without clearing
+  notifications, or aborting before data moves; choosing to skip (or running
+  with `/S` or `/P`) immediately writes the fixed, path-free skipped outcome
+  and code to `setup-notes.txt` and Details, keeps `TaroBirdNoticesCleared`
+  unset/removed, and preserves a subsequent Retry's final succeeded state if
+  the user retried instead. Genuine Host shutdown (`TB-HOST-*` / `TB-H*`), App
+  close (`TB-APP-*`), backup (`TB-B*`) and file-removal (`TB-FILES-REMOVE`)
+  failures remain blocking `BirdProblem` stops.
+
 ## Verification boundary
 
 The native backup/rollback tests use isolated temporary directories. Chromium

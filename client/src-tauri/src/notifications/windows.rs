@@ -129,15 +129,22 @@ fn send_in(notice: Notice, submission: Arc<Submission>, diagnostics: &mut Diagno
     }
     Ok(())
 }
-pub fn clear(host: Option<String>) -> Result<(), String> {
+pub fn clear_status(host: Option<String>) -> Result<status::ClearOutcome, String> {
     let _apartment = Apartment::enter()?;
     // History uses our explicit AUMID even if the shortcut was subsequently
     // removed. Do not strand delivered private notices behind an install check.
-    let history = ToastNotificationManager::History().map_err(|_| "native_notification_clear_failed")?;
-    match host {
+    let history = match ToastNotificationManager::History() {
+        Ok(history) => history,
+        Err(error) => return Ok(status::classify_clear(Err(code(error)))),
+    };
+    let result = match host {
         Some(host) => history.RemoveGroupWithId(&HSTRING::from(windows_payload::host_group(&host)?), &HSTRING::from(APP_ID)),
         None => history.ClearWithId(&HSTRING::from(APP_ID)),
-    }.map_err(|_| "native_notification_clear_failed".into())
+    };
+    Ok(status::classify_clear(result.map_err(code)))
+}
+pub fn clear(host: Option<String>) -> Result<(), String> {
+    clear_status(host)?.runtime_result().map_err(Into::into)
 }
 
 #[cfg(test)]

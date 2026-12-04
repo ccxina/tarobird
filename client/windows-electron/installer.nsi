@@ -373,7 +373,14 @@ Function PageLeaveReinstall
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
+      ; Pass /UPDATE both in explicit /UPDATE mode and when upgrading an older
+      ; installation ($R0 = 1), so released older uninstallers (such as 1.6.0)
+      ; preserve user data, shortcuts, login items and notification history
+      ; instead of aborting on TB-NOTICE-CLEAR (#345).
+      ${If} $UpdateMode = 1
+      ${OrIf} $R0 = 1
+        StrCpy $R1 "$R1 /UPDATE" ; append /UPDATE
+      ${EndIf}
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
       ; TaroBot: an installed older uninstaller reads the saved language before
@@ -452,7 +459,10 @@ Var DeleteAppDataCheckbox
 Var DeleteAppDataCheckboxState
 !define /ifndef WS_EX_LAYOUTRTL         0x00400000
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
-Function un.ConfirmShow ; Add add a `Delete app data` check box
+Function un.ConfirmShow ; Add a `Delete app data` check box (hidden in /UPDATE mode)
+  ${If} $UpdateMode = 1
+    Return
+  ${EndIf}
   ; $1 inner dialog HWND
   ; $2 window DPI
   ; $3 style
@@ -483,6 +493,10 @@ Function un.ConfirmShow ; Add add a `Delete app data` check box
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 Function un.ConfirmLeave
+  ${If} $UpdateMode = 1
+    StrCpy $DeleteAppDataCheckboxState 0
+    Return
+  ${EndIf}
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
@@ -806,11 +820,15 @@ Section Uninstall
   !insertmacro BirdDeleteOwnedFile "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Now the program cannot run again, so a later attempt cannot clear
-  ; notifications itself. Record that this attempt already cleared them.
-  ; Written only once the program is gone: a cancelled removal leaves a
-  ; runnable App and no record (that App clears its own notifications).
-  ${If} $TaroBotNoticesCleared = 1
-    WriteRegStr SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}" "1"
+  ; notifications itself. Record the settled outcome ("1" cleared, "none"
+  ; nothing registered) only once the program is gone: a cancelled removal
+  ; leaves a runnable App and no record, and a skipped cleanup writes no marker.
+  ${If} $TaroBotNoticesCleared == "1"
+  ${OrIf} $TaroBotNoticesCleared == "none"
+    WriteRegStr SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}" "$TaroBotNoticesCleared"
+  ${Else}
+    DeleteRegValue SHCTX "${UNINSTKEY}" "${TAROBOTNOTICESCLEARED}"
+    ClearErrors
   ${EndIf}
 
   ; Delete resources (generated: exactly the files this version installed)
