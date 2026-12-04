@@ -7,6 +7,8 @@ import { readProcessEpoch, type ProcessEpoch } from "./process-epoch.js";
 interface TicketOwner extends ProcessEpoch { pid: number; hostHash: string }
 interface ObservedTicketEpoch { observedAt: number; value: Promise<ProcessEpoch> }
 const inProcessQueues = new Map<string, Promise<void>>();
+// Only this process can know that it has finished with a ticket it still owns.
+const pendingReleases = new Map<string, string>();
 const hostHash = createHash("sha256").update(os.hostname()).digest("hex").slice(0, 16);
 const bootPattern = /^(?:linux|darwin):[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const birthPattern = /^(?:win32|linux|darwin):\d{1,20}$/;
@@ -251,20 +253,39 @@ async function acquireFileMutex(lockPath: string, legacyPath: string, options: F
     options.signal?.throwIfAborted();
     return own;
   } catch (error) {
-    await releaseFileMutex(lockPath, own);
+    // A failed cleanup is retried on the next local acquisition.
+    await releaseFileMutex(lockPath, own).catch(() => undefined);
     throw error;
   }
 }
 
-async function releaseFileMutex(lockPath: string, ticket: string): Promise<void> {
-  // Publish completion before deleting the number, so a busy/deletion-pending
-  // file can never strand a live Hub PID in the choosing state.
-  await writeFile(path.join(ticket, "released"), "", { flag: "wx", mode: 0o600 });
+async function retireOwnedTicket(ticket: string): Promise<void> {
+  // Keep the marker-first path for filesystems where removal can be partial.
+  try {
+    await writeFile(path.join(ticket, "released"), "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
+      // Creating the marker can itself fail on a full disk. The task has
+      // already stopped, so try deleting just its unique ticket directly.
+      await rm(ticket, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+      return;
+    }
+  }
   await cleanupReleasedTicket(ticket);
+}
+
+async function releaseFileMutex(lockPath: string, ticket: string): Promise<void> {
+  try {
+    await retireOwnedTicket(ticket);
+  } catch (error) {
+    pendingReleases.set(lockPath, ticket);
+    throw error;
+  }
+  pendingReleases.delete(lockPath);
   // The kernel only removes an empty directory. Never recursively remove or
   // rename this shared path: a concurrent entrant may already own a new ticket.
   try { await rmdir(lockPath); } catch (error) {
-    if (typeof error !== "object" || error === null || !("code" in error) || !["ENOENT", "ENOTEMPTY", "EEXIST", "EBUSY", "EPERM", "EACCES"].includes(String(error.code))) throw error;
+    if (typeof error !== "object" || error === null || !("code" in error) || !["ENOENT", "ENOTEMPTY", "EEXIST", "EBUSY", "EPERM", "EACCES", "ENOSPC"].includes(String(error.code))) throw error;
   }
 }
 
@@ -341,15 +362,23 @@ export async function withFileMutex<T>(
     }
   };
   const acquireRunRelease = async (): Promise<T> => {
+    options.signal?.throwIfAborted();
+    const abandoned = pendingReleases.get(lockPath);
+    if (abandoned) await releaseFileMutex(lockPath, abandoned);
     const remaining = options.waitTimeoutMs === undefined ? undefined : options.waitTimeoutMs - (performance.now() - budgetStartedAt);
     if (remaining !== undefined && remaining <= 0) throw new FileMutexTimeoutError(lockPath, performance.now() - budgetStartedAt, {});
     const token = await acquireFileMutex(lockPath, legacyPath, remaining === undefined ? options : { ...options, waitTimeoutMs: remaining }, notifyWait);
+    let result: T;
     try {
       options.signal?.throwIfAborted();
-      return await task();
-    } finally {
-      await releaseFileMutex(lockPath, token);
+      result = await task();
+    } catch (error) {
+      // Preserve the task's error if releasing its ticket also fails.
+      await releaseFileMutex(lockPath, token).catch(() => undefined);
+      throw error;
     }
+    await releaseFileMutex(lockPath, token);
+    return result;
   };
   const run = waitForPrevious().then(acquireRunRelease);
 

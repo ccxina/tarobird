@@ -163,7 +163,17 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         const conversationKey = buildCoreConversationKey(conversationId);
         // Check before claiming: every queued message stays editable/cancellable
         // while native stop confirmation is unresolved. Do not consume failures.
-        const inputBlocked = await options.bridge.canStartQueuedTurn?.({ chatId: stableCoreNumericId(conversationKey), conversationKey }) === false;
+        let inputBlocked: boolean;
+        try {
+          inputBlocked = await options.bridge.canStartQueuedTurn?.({ chatId: stableCoreNumericId(conversationKey), conversationKey }) === false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code !== "ENOSPC") throw error;
+          // Queue admission has not claimed a message. Retry this read after
+          // storage recovers without disconnecting or settling the delivery.
+          blocked = true;
+          options.onWarning?.("gateway_queue_disk_full_free_host_disk_space");
+          return;
+        }
         // A newly selected session must reach normal binding preparation instead
         // of waiting indefinitely on the superseded session's fence.
         blocked = inputBlocked && await channel.canSteerConversation?.(conversationId) !== false;
