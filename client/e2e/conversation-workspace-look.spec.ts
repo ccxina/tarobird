@@ -184,7 +184,7 @@ test("overview: a message being handled is not in line, subagents show helper co
     await expect(live.locator(".workspace-queue-row")).toHaveCount(0);
     await expect(live).not.toContainText("队列第");
     // Subagents appear as a plain-language helper count with NO avatars.
-    await expect(live.locator(".workspace-helper-row")).toContainText("请了 2 个小帮手");
+    await expect(live.locator(".workspace-helper-row")).toContainText("请了 2 个帮手");
     await expect(live.locator(".workspace-helper-row .profile-avatar")).toHaveCount(0);
     await expect(live.locator(".workspace-more-hint")).toHaveText("还有 1 个后台任务");
     // Grouped sections: one rounded container per list, rows split by hairlines, no card border per row.

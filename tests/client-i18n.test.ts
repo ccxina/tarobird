@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { formatList, hostRequestLocale, setLocale } from "../client/src/i18n.js";
+import { formatList, hostRequestLocale, setLocale, t } from "../client/src/i18n.js";
 import { CAPABILITIES, REQUEST_LOCALES_CAPABILITY, SERVER_CAPABILITIES } from "../src/client-protocol/index.js";
 
 afterEach(() => { setLocale("zh"); vi.unstubAllGlobals(); });
@@ -26,4 +26,15 @@ it("sends only zh or en to a Host that does not announce other request locales",
   expect(hostRequestLocale("zh", true)).toBe("zh");
   expect(SERVER_CAPABILITIES).toContain(REQUEST_LOCALES_CAPABILITY);
   expect(CAPABILITIES as readonly string[]).not.toContain(REQUEST_LOCALES_CAPABILITY);
+});
+
+it.each([
+  ["zh", "请了 1 个帮手", "请了 2 个帮手"],
+  ["en", "1 helper working", "2 helpers working"],
+  ["ja", "ヘルパー 1 人が作業中", "ヘルパー 2 人が作業中"],
+] as const)("resolves workspace helper counts without diminutive in %s", (locale, singular, plural) => {
+  vi.stubGlobal("document", { documentElement: { lang: "zh-CN" } });
+  setLocale(locale);
+  expect(t("请了 1 个帮手")).toBe(singular);
+  expect(t("请了 {0} 个帮手", 2)).toBe(plural);
 });

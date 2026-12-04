@@ -1282,7 +1282,7 @@ export function ConversationWorkspace({
                       <span className="workspace-item-icon"><HelperCountArt /></span>
                       <span className="workspace-item-main">
                         <span className="workspace-item-title">
-                          {subagentTasks.length === 1 ? t("请了 1 个小帮手") : t("请了 {0} 个小帮手", subagentTasks.length)}
+                          {subagentTasks.length === 1 ? t("请了 1 个帮手") : t("请了 {0} 个帮手", subagentTasks.length)}
                         </span>
                         <span className="workspace-item-meta" title={subagentTasks.map(task => task.label || task.id).join(" · ")}>
                           {subagentTasks.slice(0, 2).map(task => task.label || task.id).join(" · ")}
