@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile, rename, appendFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile, rename, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MigrationStore, macKey, installationBinding, validateManifest } from '../migration.mjs';
@@ -99,6 +99,27 @@ test('receipts are durable, idempotent and refuse a conflicting second import', 
   assert.deepEqual(await store.receipt(exportId), receipt);
   assert.equal((await store.inspect()).state, 'imported');
   await assert.rejects(store.writeReceipt(exportId, { exportId: randomUUID() }), /migration_receipt_invalid/);
+});
+
+test('a receipt can be retried in the same process after one failed rename', async t => {
+  const state = await lab(t), blob = Buffer.from('x'), store = new MigrationStore(state);
+  const { exportId } = await writeExport(state, { lines: sample(blob), blobs: [blob] });
+  const directory = path.join(state, 'desktop-migration', 'receipts');
+  const target = path.join(directory, `${exportId}.json`);
+  await mkdir(directory);
+  const receipt = { exportId, importedAt: 5, records: 3 };
+  const readReceipt = store.receipt.bind(store);
+  const inject = t.mock.method(store, 'receipt', async id => {
+    const existing = await readReceipt(id);
+    await mkdir(target);
+    return existing;
+  });
+  await assert.rejects(store.writeReceipt(exportId, receipt));
+  inject.mock.restore();
+  await rmdir(target);
+  await store.writeReceipt(exportId, receipt);
+  assert.deepEqual(await store.receipt(exportId), receipt);
+  assert.deepEqual(await readdir(directory), [`${exportId}.json`]);
 });
 
 test('redirected exports or receipts directories are refused, never followed', async t => {

@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { lstat, open, readdir, readFile, rename, mkdir } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, rename, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 // Mirrors client/src-tauri/src/desktop_migration.rs. The renderer never sees a
@@ -93,8 +93,13 @@ async function readBounded(file, maximum) {
 async function writeAtomic(file, bytes) {
   const temporary = `${file}.${process.pid}.tmp`;
   const handle = await open(temporary, 'wx', 0o600);
-  try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
-  await rename(temporary, file);
+  try {
+    try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
   const directory = await open(path.dirname(file), 'r');
   try { await directory.sync(); } catch { /* Windows cannot fsync a directory handle. */ } finally { await directory.close(); }
 }
