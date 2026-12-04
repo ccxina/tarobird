@@ -51,12 +51,14 @@ export class EventHistoryRetention {
     try { for (;;) {
       const total = (await scan.get<Accounting>('SELECT * FROM event_history_state WHERE id=1'))!;
       const over = total.bytes>this.policy.maxBytes || total.rows>this.policy.maxRows;
+      // A bound on h.at lets SQLite seek by age. An OR with the quota flag
+      // prevents that range search even when all history is still fresh.
       const candidates = await scan.all<{ conversation_id:string;seq:number;bytes:number }>(`SELECT h.conversation_id,h.seq,h.bytes FROM event_history h
         JOIN conversation_activity a ON a.conversation_id=h.conversation_id
         JOIN messages m ON m.id=h.message_id AND m.conversation_id=h.conversation_id
-        WHERE (? OR h.at<?) AND h.seq<(SELECT MAX(seq) FROM events WHERE conversation_id=h.conversation_id)
+        WHERE ${over ? "" : "h.at<? AND "}h.seq<(SELECT MAX(seq) FROM events WHERE conversation_id=h.conversation_id)
         AND a.through_seq=(SELECT MAX(seq) FROM events WHERE conversation_id=h.conversation_id)
-        ORDER BY h.at,h.conversation_id,h.seq LIMIT 32`, [over?1:0,now-this.policy.retentionDays*86400_000]);
+        ORDER BY h.at,h.conversation_id,h.seq LIMIT 32`, over ? [] : [now-this.policy.retentionDays*86400_000]);
       if (!candidates.length) break;
       const result = await db.transaction(async () => {
         let count=0, size=0;

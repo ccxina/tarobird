@@ -144,6 +144,21 @@ it('expires aged updates below the capacity threshold while preserving group mes
  const downloaded=await a.download({userId:'owner'},file.id);expect(downloaded).toBeDefined();
  expect(await store.db.all('SELECT * FROM message_attachments')).toHaveLength(1);
 });
+it('ages out only updates strictly before the cutoff while under capacity', async () => {
+  const conversation = await store.createConversation('owner', ['bot'], 'Cutoff', 'cutoff');
+  await stream(conversation.id, 4);
+  const now = Date.now();
+  const cutoff = now - 7 * 86400_000;
+  const updates = await store.db.all<{ seq: number }>(
+    "SELECT seq FROM events WHERE conversation_id=? AND kind='message.updated' ORDER BY seq", [conversation.id]);
+  const [expired, atCutoff] = updates;
+  await store.db.run('UPDATE events SET at=? WHERE conversation_id=? AND seq=?', [cutoff - 1, conversation.id, expired.seq]);
+  await store.db.run('UPDATE events SET at=? WHERE conversation_id=? AND seq=?', [cutoff, conversation.id, atCutoff.seq]);
+  expect(await new EventHistoryRetention(store).run(now, 10_000)).toMatchObject({ removed: 1 });
+  expect(await store.db.all("SELECT seq FROM events WHERE conversation_id=? AND kind='message.updated' ORDER BY seq", [conversation.id]))
+    .toEqual(updates.slice(1));
+});
+
 it('recovers atomically after a process dies between deletion and committing its replay floor',async()=>{
  const c=await store.createConversation('owner',['bot'],'Crash','crash');await stream(c.id,4);
  const before=await store.db.all('SELECT * FROM events'),accounting=await store.db.get('SELECT rows,bytes FROM event_history_state');
