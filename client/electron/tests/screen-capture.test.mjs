@@ -1213,3 +1213,51 @@ test('ScreenService rtc-input enforces leaseReady, nonce, single-transport per l
   assert.equal(service.input.lease, undefined, 'DC close settles active DC-pinned lease');
   assert.ok(releaseAllCount > releasesBeforeClose || posted.at(-1)?.[0] === 'key', 'held key lifted on DC close');
 });
+
+test('desktop cursor switches only on confirmed capture settings and restores the original constraints', async () => {
+  const b = browser();
+  await start(b);
+  const video = { width: { max: 1280 }, frameRate: { max: 60 }, cursor: 'always' };
+  b.track.getConstraints = () => ({ ...video });
+  b.track.getSettings = () => ({ cursor: video.cursor });
+  b.track.getCapabilities = () => ({ cursor: ['always', 'never'] });
+  b.track.applyConstraints = async constraints => {
+    assert.deepEqual(constraints.width, video.width);
+    assert.deepEqual(constraints.frameRate, video.frameRate);
+    video.cursor = constraints.cursor;
+  };
+  const change = enable => b.core.handle({ type: 'cursor-capture', sessionId: 's1', leaseId: 'lease-a', enable });
+  await change(true);
+  assert.equal(video.cursor, 'never');
+  assert.equal(b.sent.at(-1).separate, true);
+  await change(false);
+  assert.equal(video.cursor, 'always');
+  b.track.applyConstraints = async () => {};
+  await change(true);
+  assert.equal(b.sent.at(-1).separate, false);
+  assert.equal(b.track.stopped, false);
+});
+
+test('HD pacing preserves sixty updates per second from a 75 Hz display without a catch-up burst', async () => {
+  let now = 0, frames = 0;
+  const sender = new ScreenRtcSender({
+    command: {}, encode: { width: 2560, height: 1440 }, profile: { h264Only: true, fps: 60 },
+    VideoFrame: class { close() {} }, perf: () => now,
+  });
+  sender.peer = { connectionState: 'connected' };
+  sender.writer = { write: async () => { frames++; } };
+  const source = { visibleRect: sender.encode };
+  for (let i = 0; i < 75; i++) {
+    now = i * 1000 / 75;
+    sender.sample(source, now, 1);
+    await tick();
+  }
+  assert.equal(frames, 60);
+  now += 2000;
+  sender.sample(source, now, 1);
+  await tick();
+  now += 1;
+  sender.sample(source, now, 1);
+  await tick();
+  assert.equal(frames, 61);
+});

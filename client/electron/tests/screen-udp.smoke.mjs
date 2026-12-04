@@ -25,9 +25,10 @@ import { helperEnvironment } from '../helper-rpc.mjs';
 
 const { values } = parseArgs({ options: { lab: { type: 'string' }, electron: { type: 'string' }, browser: { type: 'string' }, mode: { type: 'string' },
   'before-confirm': { type: 'string' }, quality: { type: 'string' }, 'legacy-peer': { type: 'string' }, 'no-hd-encoder': { type: 'boolean' }, 'udp-disabled': { type: 'boolean' }, 'deny-all-udp': { type: 'boolean' },
-  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' }, 'direct-video': { type: 'boolean' } } });
+  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' }, 'direct-video': { type: 'boolean' }, 'interaction': { type: 'boolean' } } });
 if (!values.lab || !values.electron || !['chromium', 'webkit'].includes(values.browser ?? 'chromium') || !['relay', 'lan'].includes(values.mode ?? 'relay')) throw new Error('usage: --lab <private .noindex dir> --electron <executable> [--browser chromium|webkit] [--mode relay|lan]');
 const mode = values.mode ?? 'relay', engine = values.browser ?? 'chromium', directVideo = values['direct-video'] === true;
+const interaction = values.interaction === true;
 const beforeConfirm = values['before-confirm'], quality = values.quality, legacy = values['legacy-peer'];
 if (quality && (!['qhd', 'sharp'].includes(quality) || beforeConfirm)) throw new Error('--quality requires qhd or sharp and cannot combine with --before-confirm');
 if (legacy && (!quality || !['viewer', 'target'].includes(legacy))) throw new Error('--legacy-peer requires an HD quality and viewer or target');
@@ -184,7 +185,7 @@ try {
     return (status = await hub.remoteScreen.status(remote.session)).desktop;
   }, 14_000);
   const display = status.desktop.displays[0];
-  const query = 'screenRtc=1' + (quality && legacy !== 'viewer' ? '&screenRtcHd=1' : '') + (legacy !== 'viewer' ? '&screenRtcH264=1&screenRtcInput=1' : '');
+  const query = 'screenRtc=1' + (interaction ? '&screenCursor=1' : '') + (quality && legacy !== 'viewer' ? '&screenRtcHd=1' : '') + (legacy !== 'viewer' ? '&screenRtcH264=1&screenRtcInput=1' : '');
   const opened = await fetch(hub.url + '/api/screens/sessions?' + query, { method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + viewer.token },
     body: JSON.stringify({ desktopId: status.desktop.desktopId, displayId: display.id, displayRevision: display.revision,
@@ -244,6 +245,10 @@ try {
   const pageErrors = [];
   page.on('pageerror', error => { pageErrors.push(error.message); console.error('viewer', error.message); });
   await page.goto(webUrl + '/?mode=' + (denyAllUdp ? 'all' : mode) + (directVideo ? '&directVideo=1' : ''));
+  if (interaction) {
+    await page.waitForFunction(() => window.receipt?.value?.fresh && window.receipt.value.controlAllowed && !window.receipt.udpAcks);
+    await page.evaluate(() => window.viewer.control());
+  }
   const sustain = async udp => {
     if (!duration) return undefined;
     const read = () => page.evaluate(useUdp => {
@@ -362,10 +367,34 @@ try {
     if (hubStatus?.route !== 'udp_connected' || hubStatus?.state !== 'connected' || hubStatus?.tcpRoute !== 'tcp_lan_direct') throw new Error('Hub overstated or missed media evidence');
     const old = await status('includeUdpStatus=1', local.token);
     if (old?.route !== 'tcp_lan_direct' || old?.state !== 'fallback_tcp' || 'tcpRoute' in old) throw new Error('legacy status fields changed');
-    await page.evaluate(() => window.viewer.control());
+    if (!interaction) await page.evaluate(() => window.viewer.control());
     await page.waitForFunction(() => window.receipt.value?.controlling, undefined, { timeout: 5000 });
     await page.evaluate(() => window.viewer.input({ kind: 'move', x: .4, y: .5 }));
     await wait(() => access(path.join(app, 'synthetic-input')).then(() => true, () => false));
+    let gestures;
+    if (interaction) {
+      await page.waitForFunction(() => window.receipt.value?.metrics?.inputTransport === 'udp_datachannel' && window.receipt.value.pointer);
+      const pointer = await page.evaluate(() => window.receipt.value.pointer);
+      const marker = async channel => page.waitForFunction(i => {
+        const video = document.querySelector('video');
+        const source = window.receipt.value.rtcVideoActive ? video : document.querySelector('canvas');
+        const scratch = document.createElement('canvas').getContext('2d');
+        scratch.drawImage(source, 19, 19, 1, 1, 0, 0, 1, 1);
+        const pixel = scratch.getImageData(0, 0, 1, 1).data;
+        return pixel[i] > 175 && pixel[1-i] < 95;
+      }, channel, { timeout: 4000 });
+      await page.evaluate(() => {
+        window.viewer.input({ kind: 'button', button: 0, clicks: 1, down: true, x: .4, y: .5 });
+        window.viewer.input({ kind: 'move', x: .6, y: .6 });
+      });
+      await marker(0);
+      await page.evaluate(() => {
+        window.viewer.input({ kind: 'button', button: 0, clicks: 1, down: false, x: .6, y: .6 });
+        window.viewer.input({ kind: 'wheel', dx: 0, dy: 100, x: .6, y: .6 });
+      });
+      await marker(1);
+      gestures = { earlyControl: true, pointer, input: 'udp_datachannel', dragChangedPixels: true, scrollChangedPixels: true };
+    }
     const continuity = await sustain(true);
     const before = await page.evaluate(() => window.receipt.tcpAcks);
     let lossAt;
@@ -417,7 +446,7 @@ try {
       recovery = { sameSession: true, changedPixels: true, fallbackMs: Math.round(after.fallbackAt - lossAt), codec: 'h264',
         width: afterLoss.state.width, height: afterLoss.state.height, generation: afterLoss.generation };
     }
-    report = { mode, engine, ...(hd ? { quality, selected: hd, changedPixels: true, tcpFirst: true, udpEnabled: Boolean(policy?.udpBoost),
+    report = { mode, engine, ...(gestures ? { gestures } : {}), ...(hd ? { quality, selected: hd, changedPixels: true, tcpFirst: true, udpEnabled: Boolean(policy?.udpBoost),
       disableWhilePlaying, continuity, recovery } : {}), viewport: page.viewportSize(), denied: denied.status, tamperDenied, udpAcks: udp.udpAcks,
       udpMetrics: udp.value.metrics, relayBytes, confirmedControl: true, closedSockets: after.closed,
       ...(mode === 'relay' ? { fallbackTcpAcks: after.tcpAcks - before, blackFrames: after.blackFrames,

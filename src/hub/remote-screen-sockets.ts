@@ -99,6 +99,7 @@ export class RemoteScreenSockets {
         } else if (route === "/screen/v1/target") {
           const event = screenServiceEventSchema.parse(value);
           if (event.type === "status") this.authority.serviceStatus(epoch, event.desktop);
+          else if (event.type === "cursor") this.authority.serviceCursor(epoch, event);
           else if (event.type === "lease-ready") this.authority.serviceLeaseReady(epoch, event.sessionId, event.leaseId);
           else if (event.type === "lease-denied") this.authority.serviceLeaseDenied(epoch, event.sessionId, event.leaseId, event.reason);
           else if (event.type === "frame-confirmed") this.authority.serviceFrameConfirmed(epoch, event.sessionId, event.frameSequence, event.captureMs, event.streamGeneration);

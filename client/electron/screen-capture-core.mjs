@@ -122,6 +122,9 @@ export function createCaptureCore(env) {
         if (!session) return;
         if (message.paused) { session.rtc?.close(); session.rtc = undefined; session.rtcOnly = false; retire(session); session.paused = true; return; }
         session.paused = false; await restart(session, message.streamGeneration, session.geometryRevision); return;
+      case 'cursor-capture':
+        if (session) await setCursorCapture(session, message.leaseId, message.enable);
+        return;
       case 'rtc-offer': {
         if (!session || session.paused || !rtcEnv) { send({ type: 'rtc-failed', sessionId: message.sessionId, nonce: message.nonce }); return; }
         session.rtc?.close();
@@ -177,9 +180,35 @@ export function createCaptureCore(env) {
     session.context = session.canvas.getContext('2d', { alpha: false, desynchronized: true });
     await restart(session, streamGeneration, geometryRevision);
     if (sessions.get(sessionId) !== session) return;
-    send({ type: 'started', sessionId, cursor: actual.cursor ?? 'unknown', width: actual.width ?? 0, height: actual.height ?? 0 });
+    send({ type: 'started', sessionId, canSeparateCursor: canSeparateCursor(track), cursor: actual.cursor ?? 'unknown', width: actual.width ?? 0, height: actual.height ?? 0 });
     session.adapt = timers.setInterval(() => adapt(session), 1000);
     void read(session, track);
+  }
+
+  function canSeparateCursor(track) {
+    try {
+      const modes = track.getCapabilities?.().cursor;
+      return typeof track.applyConstraints === 'function' && Array.isArray(modes)
+        && modes.includes('always') && modes.includes('never');
+    } catch { return false; }
+  }
+
+  async function setCursorCapture(session, leaseId, enable) {
+    const track = session.track;
+    if (!track) return;
+    // Some Electron capture backends ignore cursor constraints. Only advertise
+    // a separate pointer after reading back the applied track setting.
+    if (canSeparateCursor(track)) {
+      const desired = enable ? 'never' : 'always';
+      if (track.getSettings().cursor !== desired) {
+        try { await track.applyConstraints({ ...track.getConstraints(), cursor: desired }); }
+        catch { /* read back the actual mode */ }
+      }
+    }
+    if (sessions.get(session.sessionId) !== session) return;
+    const separate = track.getSettings?.().cursor === 'never';
+    if (!enable && separate) throw new Error('screen_cursor_restore_failed');
+    send({ type: 'cursor-capture', sessionId: session.sessionId, leaseId, separate });
   }
 
   async function config(session, targetEncode = session.encode, requiredCodec = undefined) {

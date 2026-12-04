@@ -23,7 +23,7 @@ import { SCREEN_RTC_SEQUENCE_START, screenRtcOfferText } from "../src/client-pro
 import { deviceActionProofText } from "../src/client-protocol/device-actions.js";
 import { writeScreenFrame } from "../src/client-protocol/screen-wire.js";
 import { deviceFields, enrollTrusted, loginFor, testDevice } from "./helpers/pairing-invite.js";
-import { RemoteScreenViewer, type ViewerState } from "../client/src/remote-screen-viewer.js";
+import { RemoteScreenViewer, SCREEN_CONTROL_UPGRADE_WAIT_MS, type ViewerState } from "../client/src/remote-screen-viewer.js";
 import type { ScreenViewerPort, ScreenViewerTransport } from "../client/src/screen-viewer-transport.js";
 // @ts-expect-error untyped Electron main module
 import { ScreenService } from "../client/electron/screen-service.mjs";
@@ -565,8 +565,11 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   await wait(() => service.status().registered);
 
   const join = await hub.remoteScreen.open(remote.session, { desktopId: service.desktopId, displayId: "display", displayRevision: 1, requestId: randomUUID(), codecs: ["vp8"] }, { rtc: true, rtcRelayFirst: true, relayId: "relay1", route: "tcp_vps_relay" });
+  // Step 1 keeps its first UDP attempt in flight past the viewer's Start wait budget.
+  let holdOfferMs = 6000;
   const rtcSignaling = {
     request: async (req: Record<string, unknown>) => {
+      if (req.type === "offer" && holdOfferMs) await new Promise(r => setTimeout(r, holdOfferMs));
       const res = await hub.remoteScreen.rtcRequest(remote.session, req) as any;
       if (req.type === "prepare" && res?.ice?.address && res?.ice?.port) { relayAddr = res.ice.address; relayPort = res.ice.port; }
       return res;
@@ -601,7 +604,11 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   }, 80);
   cleanups.push(() => clearInterval(pump));
 
-  // 1. Clicking Start control while background UDP is negotiating cancels the speculative upgrade instead of dropping TCP control.
+  // 1. A UDP attempt still negotiating after the Start wait budget (SCREEN_CONTROL_UPGRADE_WAIT_MS, counted from the attempt's start)
+  //    is cancelled by the click instead of later dropping the TCP lease: TCP control at once, and it stays.
+  await wait(() => viewer.state.fresh && viewer.state.rtcProgress === "trying");
+  await new Promise(r => setTimeout(r, SCREEN_CONTROL_UPGRADE_WAIT_MS + 100));
+  expect(viewer.state.rtcProgress).toBe("trying");
   await wait(() => viewer.state.fresh);
   viewer.control();
   await wait(() => viewer.state.controlling);
@@ -609,12 +616,16 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   expect(viewer.state.controlling).toBe(true);
   expect(viewer.state.metrics?.udpConnected).toBe(false);
 
-  // 2. Explicit release returns to view-only -> UDP connects cleanly -> acquire control on UDP -> survive 1.5 s brief UDP stall.
+  // 2. Explicit release returns to view-only and a new UDP attempt starts. Clicking Start while that attempt is still negotiating
+  //    no longer cancels it: the click is held, UDP connects, and the one lease is taken on the UDP picture -> survive 1.5 s brief UDP stall.
   viewer.release();
-  offerDelayMs = 40;
-  await wait(() => viewer.state.metrics?.udpConnected === true, 5000);
+  holdOfferMs = 0; offerDelayMs = 300;
+  await wait(() => viewer.state.fresh && viewer.state.rtcProgress === "trying", 5000);
   viewer.control();
+  expect(viewer.state).toMatchObject({ pending: true, controlling: false });
+  expect(viewer.state.metrics?.udpConnected).toBe(false);
   await wait(() => viewer.state.controlling, 4000);
+  await wait(() => viewer.state.metrics?.udpConnected === true, 2000);
   rtcStalled = true;
   await new Promise(r => setTimeout(r, 1500));
   rtcStalled = false;

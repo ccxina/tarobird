@@ -34,6 +34,9 @@ mod saved_file_quarantine;
 #[cfg(target_os = "macos")]
 #[cfg_attr(not(feature = "addon"), allow(dead_code))]
 mod screen_macos;
+
+#[cfg(all(target_os = "macos", feature = "addon"))]
+mod cursor_macos;
 // Built for tests on every host: everything except its `os` half is plain logic.
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(any(not(target_os = "windows"), not(feature = "addon")), allow(dead_code))]
@@ -301,6 +304,15 @@ mod bindings {
         #[cfg(target_os = "macos")] { let p = screen_macos::cursor(); Ok(ScreenPoint { x: p.x, y: p.y }) }
         #[cfg(target_os = "windows")] { let (x, y) = screen_windows::cursor().map_err(error)?; Ok(ScreenPoint { x: x as f64, y: y as f64 }) }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))] { screen_unavailable() }
+    }
+    #[napi]
+    pub fn screen_cursor_shape() -> &'static str {
+        #[cfg(target_os = "macos")]
+        { cursor_macos::cursor_shape() }
+        #[cfg(target_os = "windows")]
+        { screen_windows::cursor_shape() }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { "unknown" }
     }
     #[napi]
     pub fn screen_release_all() -> napi::Result<u32> {

@@ -35,9 +35,9 @@ async function configure(permission: "view" | "control" = "control", enabled = t
   const proof = { nonce: statement.nonce, signature: sign(null, Buffer.from(deviceActionProofText(statement)), owner.privateKey).toString("base64") };
   return { command, proof, result: await screen.configure(local.session, command, proof) };
 }
-function service() { const sink = channel(), { ticket } = screen.serviceTicket(desktop.desktopId); const grant = screen.registerService(ticket, desktop, sink); return { sink, ...grant }; }
-async function join() {
-  const join = await screen.open(remote.session, { desktopId: desktop.desktopId, displayId: "1", displayRevision: 1, requestId: randomUUID() });
+function service(features?: string[]) { const sink = channel(), { ticket } = screen.serviceTicket(desktop.desktopId); const grant = screen.registerService(ticket, desktop, sink, features); return { sink, ...grant }; }
+async function join(localCursor = false) {
+  const join = await screen.open(remote.session, { desktopId: desktop.desktopId, displayId: "1", displayRevision: 1, requestId: randomUUID() }, { localCursor });
   const control = channel(), media = channel();
   await screen.attachViewer(join.controlTicket, "control", control); await screen.attachViewer(join.mediaTicket, "media", media);
   return { join, control, media };
@@ -545,4 +545,37 @@ it("poor-link Hub safeguards: delta confirms pending control, stale move/renew t
   screen.serviceStatus(epoch, desktop);
   screen.tick();
   expect(sink.messages.at(-1)).toMatchObject({ type: "release", reason: "screen_frame_or_lease_expired" });
+});
+
+it("delivers cursor changes only to the opted-in desktop that holds the current control lease", async () => {
+  await configure();
+  const { epoch, sink } = service(["screen.cursor.v1"]);
+  const f = await join(true);
+  const legacy = await join();
+  expect(f.join.localCursor).toBe(true);
+  expect(legacy.join).not.toHaveProperty("localCursor");
+  const starts = sink.messages.filter(m => m.type === "start");
+  expect(starts[0].localCursor).toBe(true);
+  expect(starts[1]).not.toHaveProperty("localCursor");
+  liveFrame(epoch, f.join);
+  const lease = control(epoch, f.join, sink);
+  const cursor = { type: "cursor" as const, sessionId: f.join.session.id, leaseId: lease.leaseId, shape: "text" as const };
+  screen.serviceCursor(epoch, { ...cursor, leaseId: "old" });
+  screen.serviceCursor("old", cursor);
+  expect(f.control.messages.filter(m => m.type === "cursor")).toHaveLength(0);
+  screen.serviceCursor(epoch, cursor);
+  expect(f.control.messages.at(-1)).toEqual(cursor);
+  screen.viewerCommand(f.join.session.id, { type: "release", sessionId: f.join.session.id, generation: f.join.session.generation });
+  screen.serviceCursor(epoch, cursor);
+  expect(f.control.messages.filter(m => m.type === "cursor")).toHaveLength(1);
+  expect(legacy.control.messages.some(m => m.type === "cursor")).toBe(false);
+});
+it("preserves embedded capture for older targets and view-only grants", async () => {
+  await configure("view");
+  const { epoch } = service(["screen.cursor.v1"]);
+  expect((await join(true)).join).not.toHaveProperty("localCursor");
+  screen.serviceLost(epoch);
+  await configure("control");
+  service();
+  expect((await join(true)).join).not.toHaveProperty("localCursor");
 });

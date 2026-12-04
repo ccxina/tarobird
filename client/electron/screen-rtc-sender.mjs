@@ -272,8 +272,12 @@ export class ScreenRtcSender {
     const rect = frame?.visibleRect;
     if (this.hd && rect) {
       if (rect.width < this.encode.width || rect.height < this.encode.height) { this.fail(); return; }
-      if (perfMs - (this.lastSampleAt ?? -Infinity) < 1000 / this.maxFps - 2) return;
-      this.lastSampleAt = perfMs;
+      // Anchor the cadence to the encoder clock. Restarting the interval at
+      // each accepted frame silently halves a 75 Hz source targeting 60 fps.
+      const interval = 1000 / this.maxFps;
+      const due = this.nextSampleAt ?? perfMs;
+      if (perfMs + 0.5 < due) return;
+      this.nextSampleAt = perfMs - due >= interval ? perfMs + interval : due + interval;
     }
     if (this.firstWrittenPerf === undefined) {
       this.firstWrittenPerf = perfMs;

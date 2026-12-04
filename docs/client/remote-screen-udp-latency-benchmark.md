@@ -121,3 +121,26 @@ Before editing code, we probed the exact local Electron 45.3.0 (`darwin-arm64`) 
 - **Real cross-network paths**: Tailscale overlay, NAT P2P hole-punching across separate networks, and remote VPS WAN latency/packet loss
 - **Physical iOS / Android devices** and **WebKit engine** (Playwright WebKit binary is not installed on this host)
 - **Chromium `inbound-rtp.decoderImplementation` / `powerEfficientDecoder`** (privacy-gated `undefined` in headless Playwright without media-capture permission)
+
+### Interactive desktop control
+
+A desktop viewer can request immediate local pointer feedback. The target keeps
+the captured cursor for touch, older peers and view-only sessions. During an
+eligible control lease the viewer displays a small local aiming ring while the
+target cursor is embedded in video. If the capture backend supports disabling
+and restoring its cursor, confirms the applied setting, and the target
+recognizes the system shape, the viewer uses that shape as its local cursor.
+Custom shapes switch back to captured video. The active input transport is
+visible in the performance overlay during control.
+
+The HD sender paces frames against the intended frame clock. The regression
+test feeds a synthetic 75 Hz source into the 60 fps sender for one second:
+the former interval check admitted 38 frames, the revised check admits 60.
+These are sender admissions in a controlled test. Display refresh, hardware
+encoding, network conditions and decoder timing determine presented frames.
+
+To check interaction over the real Electron → WebRTC → Chromium path, add
+`--interaction --direct-video` to the isolated UDP smoke command. The fixture
+clicks Start before the UDP picture is confirmed, drags and scrolls a synthetic
+window, and samples the returned video for the two corresponding color changes.
+Its input recorder never posts OS mouse events.
