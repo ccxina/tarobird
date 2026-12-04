@@ -7,13 +7,31 @@ import type { ExcalidrawElement, NonDeleted } from "@excalidraw/excalidraw/eleme
 import type { ExcalidrawElementSkeleton } from "@excalidraw/excalidraw/data/transform";
 import { exportAttachment } from "./attachment-export.js";
 import { boardDocumentSchema, boardSceneSchema, savedBoardState, WORKBENCH_BOARD_BYTES, type BoardDocument, type BoardScene } from "./workbench-model.js";
-import { BoardSession, boardFingerprint, type BoardAnnotation, type BoardController, type BoardImageRequest, type BoardImport, type BoardResult } from "./workbench-board.js";
+import { BoardSession, boardFingerprint, type BoardAnnotation, type BoardController, type BoardImageRequest, type BoardImport, type BoardResult, type BoardTextFontRequest } from "./workbench-board.js";
 import "@excalidraw/excalidraw/index.css";
 import "./workbench-canvas.css";
 
 // Fonts are distributed with the App and cached on first use; no CDN or shared
 // drawing service receives content or is needed to reopen an offline canvas.
 (window as Window & { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH = new URL("/excalidraw/0.18.1/", window.location.href).href;
+
+// Record bundled Excalidraw FontFace definitions so a transient load error can
+// be retried with a fresh FontFace once the asset recovers, without a page reload.
+type BundledFontSpec = { family: string; source: string | BufferSource; descriptors?: FontFaceDescriptors };
+const bundledFontSpecs = new WeakMap<FontFace, BundledFontSpec>();
+const NativeFontFace = typeof globalThis.FontFace === "function" ? globalThis.FontFace : undefined;
+if (NativeFontFace && !(NativeFontFace as { __tbTracked?: boolean }).__tbTracked) {
+  const TrackedFontFace = function (this: FontFace, family: string, source: string | BufferSource, descriptors?: FontFaceDescriptors) {
+    const face = new NativeFontFace(family, source, descriptors);
+    if (typeof source === "string" && source.includes("/excalidraw/0.18.1/")) {
+      bundledFontSpecs.set(face, { family, source, descriptors: descriptors ? { ...descriptors } : undefined });
+    }
+    return face;
+  } as unknown as typeof FontFace & { __tbTracked?: boolean };
+  TrackedFontFace.prototype = NativeFontFace.prototype;
+  TrackedFontFace.__tbTracked = true;
+  globalThis.FontFace = TrackedFontFace;
+}
 
 export type WorkbenchCanvasProps = {
   scope: string; document: BoardDocument; visible?: boolean; lang?: Locale;
@@ -85,6 +103,112 @@ export function WorkbenchCanvas(props: WorkbenchCanvasProps) {
   if (!ready) return <div className="workbench-canvas" data-board-id={props.document.id}><span className="workbench-canvas-status" role="status">{t("正在保存上一次编辑…")}</span></div>;
   return <BoardEditor key={epoch} {...props} restart={() => setEpoch(value => value + 1)}/>;
 }
+const EXCALIDRAW_BUNDLED_FONT_FAMILIES: Record<number, readonly string[]> = {
+  1: ["Virgil"],
+  2: [],
+  3: ["Cascadia"],
+  5: ["Excalifont", "Xiaolai"],
+  6: ["Nunito"],
+  7: ["Lilita One"],
+  8: ["Comic Shanns"],
+  9: ["Liberation Sans"],
+};
+const ALL_BUNDLED_FONT_NAMES = new Set(Object.values(EXCALIDRAW_BUNDLED_FONT_FAMILIES).flat());
+const BOARD_FONT_REGISTER_WAIT_MS = 2_000;
+const BOARD_FONT_LOAD_TIMEOUT_MS = 10_000;
+
+function normalizeFontFamily(family: string): string {
+  return family.trim().replace(/^["']|["']$/g, "");
+}
+
+function unicodeRangeMatchesCodePoints(unicodeRange: string | undefined, codePoints: number[]): boolean {
+  if (!codePoints.length) return false;
+  const spec = unicodeRange?.trim();
+  if (!spec || spec.toUpperCase() === "U+0-10FFFF") return true;
+  const ranges: [number, number][] = [];
+  for (const raw of spec.split(",")) {
+    const token = raw.trim().toUpperCase();
+    if (!token.startsWith("U+")) continue;
+    const body = token.slice(2);
+    const dash = body.indexOf("-");
+    if (dash !== -1) {
+      const start = Number.parseInt(body.slice(0, dash), 16);
+      const end = Number.parseInt(body.slice(dash + 1), 16);
+      if (Number.isFinite(start) && Number.isFinite(end)) ranges.push([start, end]);
+    } else if (body.includes("?")) {
+      const start = Number.parseInt(body.replace(/\?/g, "0"), 16);
+      const end = Number.parseInt(body.replace(/\?/g, "F"), 16);
+      if (Number.isFinite(start) && Number.isFinite(end)) ranges.push([start, end]);
+    } else {
+      const value = Number.parseInt(body, 16);
+      if (Number.isFinite(value)) ranges.push([value, value]);
+    }
+  }
+  if (!ranges.length) return true;
+  return codePoints.some(cp => ranges.some(([start, end]) => cp >= start && cp <= end));
+}
+
+async function ensureBoardFonts(requests: BoardTextFontRequest[]): Promise<void> {
+  if (!requests.length || typeof globalThis.document === "undefined" || !globalThis.document.fonts) return;
+  const byFamily = new Map<string, Set<number>>();
+  for (const request of requests) {
+    const families = EXCALIDRAW_BUNDLED_FONT_FAMILIES[request.fontFamily] ?? [];
+    if (!families.length || !request.text) continue;
+    for (const family of families) {
+      let set = byFamily.get(family);
+      if (!set) { set = new Set<number>(); byFamily.set(family, set); }
+      for (const ch of request.text) {
+        const cp = ch.codePointAt(0);
+        if (cp !== undefined) set.add(cp);
+      }
+    }
+  }
+  if (!byFamily.size) return;
+
+  const fonts = globalThis.document.fonts;
+  // Wait briefly if Excalidraw's initial scene mount hasn't registered bundled FontFace entries yet.
+  const deadline = Date.now() + BOARD_FONT_REGISTER_WAIT_MS;
+  while (Date.now() < deadline && !Array.from(fonts).some(face => ALL_BUNDLED_FONT_NAMES.has(normalizeFontFamily(face.family)))) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+
+  const toLoad: FontFace[] = [];
+  const registered = Array.from(fonts);
+  for (const [family, codePointSet] of byFamily) {
+    const codePoints = Array.from(codePointSet);
+    const matching = registered.filter(face => normalizeFontFamily(face.family) === family && unicodeRangeMatchesCodePoints(face.unicodeRange, codePoints));
+    for (const face of matching) {
+      if (face.status === "loaded") continue;
+      if (face.status === "error") {
+        const spec = bundledFontSpecs.get(face);
+        if (!spec || typeof globalThis.FontFace !== "function") throw new Error("whiteboard_font_load_failed");
+        const fresh = new globalThis.FontFace(spec.family, spec.source, spec.descriptors);
+        fonts.delete(face);
+        fonts.add(fresh);
+        toLoad.push(fresh);
+        continue;
+      }
+      toLoad.push(face);
+    }
+  }
+  if (!toLoad.length) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(toLoad.map(face => face.load())),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("whiteboard_font_load_failed")), BOARD_FONT_LOAD_TIMEOUT_MS); }),
+    ]);
+  } catch {
+    throw new Error("whiteboard_font_load_failed");
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (toLoad.some(face => face.status !== "loaded")) throw new Error("whiteboard_font_load_failed");
+  // Let any pending Excalidraw onLoaded microtask flush before measuring.
+  await Promise.resolve();
+}
+
 const settledWithin = (promise: Promise<void>, ms: number) => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); void promise.finally(() => { clearTimeout(timer); resolve(); }); });
 
 function BoardEditor(props: WorkbenchCanvasProps & { restart?(): void }) {
@@ -122,6 +246,7 @@ function BoardEditor(props: WorkbenchCanvasProps & { restart?(): void }) {
   const session = sessionRef.current ??= new BoardSession(props.document,
     (expected, next) => callbacks.current.persist(expected, next), {
       create: values => jsonCopy(convertToExcalidrawElements(values as unknown as ExcalidrawElementSkeleton[], { regenerateIds: false })),
+      prepareFonts: ensureBoardFonts,
       apply: next => {
         const current = apiRef.current; if (!current) throw new Error("whiteboard_not_ready");
         const elements = restoreElements(next.scene.elements as unknown as ExcalidrawElement[], null);

@@ -44,9 +44,12 @@ export interface BoardController {
   ownsEditor?(): boolean;
   selection(): string[];
 }
+export type BoardTextFontRequest = { fontFamily: number; fontSize: number; text: string };
 export type BoardAdapter = {
   /** Return complete, validated Excalidraw elements with the supplied ids. */
   create(elements: JsonObject[]): JsonObject[];
+  /** Ensure fonts required for deterministic text measurement are loaded before patching. */
+  prepareFonts?(requests: BoardTextFontRequest[]): Promise<void>;
   apply(document: BoardDocument): void;
   selection(): string[];
 };
@@ -62,6 +65,142 @@ export async function boardFingerprint(value: unknown): Promise<string> {
 }
 const copy = <T,>(value: T): T => structuredClone(value);
 
+// Excalidraw's BOUND_TEXT_PADDING is 5px on each horizontal edge of a rectangle.
+const EXCALIDRAW_BOUND_TEXT_HORIZONTAL_PADDING = 10;
+const EXCALIDRAW_DEFAULT_FONT_FAMILY = 5;
+const EXCALIDRAW_DEFAULT_FONT_SIZE = 20;
+const SHAPE_CONTAINER_TYPES = new Set(["rectangle", "ellipse", "diamond"]);
+
+function measureAutoText(create: BoardAdapter["create"], element: JsonObject, sourceText: string, preserveLineHeight: boolean): JsonObject | undefined {
+  const skeleton: JsonObject = {
+    type: "text",
+    id: String(element.id),
+    x: 0,
+    y: 0,
+    text: sourceText,
+    textAlign: "left",
+    verticalAlign: "top",
+  };
+  if (element.fontSize !== undefined) skeleton.fontSize = element.fontSize;
+  if (element.fontFamily !== undefined) skeleton.fontFamily = element.fontFamily;
+  if (preserveLineHeight && element.lineHeight !== undefined) skeleton.lineHeight = element.lineHeight;
+  const created = create([skeleton]);
+  return created.find(item => item.type === "text");
+}
+
+function measureWrappedText(create: BoardAdapter["create"], element: JsonObject, sourceText: string, maxWidth: number, preserveLineHeight: boolean): JsonObject | undefined {
+  if (!sourceText) return measureAutoText(create, element, sourceText, preserveLineHeight);
+  const label: JsonObject = {
+    text: sourceText,
+    ...(element.fontSize !== undefined ? { fontSize: element.fontSize } : {}),
+    ...(element.fontFamily !== undefined ? { fontFamily: element.fontFamily } : {}),
+    ...(element.textAlign !== undefined ? { textAlign: element.textAlign } : {}),
+    verticalAlign: "top",
+    ...(preserveLineHeight && element.lineHeight !== undefined ? { lineHeight: element.lineHeight } : {}),
+  };
+  const box: JsonObject = {
+    type: "rectangle",
+    id: "__tb_measure_box__",
+    x: 0,
+    y: 0,
+    width: maxWidth + EXCALIDRAW_BOUND_TEXT_HORIZONTAL_PADDING,
+    height: 100_000,
+    label,
+  };
+  const created = create([box]);
+  return created.find(item => item.type === "text");
+}
+
+function measureBoundText(create: BoardAdapter["create"], element: JsonObject, sourceText: string, preserveLineHeight: boolean, container: JsonObject): { text?: JsonObject; container?: JsonObject } {
+  const label: JsonObject = {
+    text: sourceText,
+    ...(element.fontSize !== undefined ? { fontSize: element.fontSize } : {}),
+    ...(element.fontFamily !== undefined ? { fontFamily: element.fontFamily } : {}),
+    textAlign: element.textAlign ?? "center",
+    verticalAlign: element.verticalAlign ?? "middle",
+    ...(preserveLineHeight && element.lineHeight !== undefined ? { lineHeight: element.lineHeight } : {}),
+  };
+  const box: JsonObject = container.type === "arrow"
+    ? {
+        type: "arrow",
+        id: "__tb_measure_box__",
+        x: container.x,
+        y: container.y,
+        width: container.width,
+        height: container.height,
+        ...(Array.isArray(container.points) ? { points: copy(container.points) } : {}),
+        ...(container.angle !== undefined ? { angle: container.angle } : {}),
+        ...(container.roundness !== undefined ? { roundness: copy(container.roundness) } : {}),
+        ...(container.elbowed !== undefined ? { elbowed: container.elbowed } : {}),
+        label,
+      }
+    : {
+        type: container.type,
+        id: "__tb_measure_box__",
+        x: container.x,
+        y: container.y,
+        width: container.width,
+        height: container.height,
+        ...(container.angle !== undefined ? { angle: container.angle } : {}),
+        ...(container.roundness !== undefined ? { roundness: copy(container.roundness) } : {}),
+        label,
+      };
+  const created = create([box]);
+  return {
+    text: created.find(item => item.type === "text"),
+    container: created.find(item => item.id === "__tb_measure_box__"),
+  };
+}
+
+/** Collect every (fontFamily, fontSize, text) pair that patchBoardScene will measure. */
+export function collectPatchTextFonts(scene: BoardScene, raw: unknown): BoardTextFontRequest[] {
+  const operations = boardPatchSchema.parse(raw);
+  const tracked = new Map<string, { type: string; text: string; fontFamily: number; fontSize: number }>();
+  for (const element of scene.elements) {
+    if (element.isDeleted || typeof element.id !== "string") continue;
+    tracked.set(element.id, {
+      type: String(element.type),
+      text: typeof element.originalText === "string" ? element.originalText : typeof element.text === "string" ? element.text : "",
+      fontFamily: typeof element.fontFamily === "number" ? element.fontFamily : EXCALIDRAW_DEFAULT_FONT_FAMILY,
+      fontSize: typeof element.fontSize === "number" ? element.fontSize : EXCALIDRAW_DEFAULT_FONT_SIZE,
+    });
+  }
+  const requests: BoardTextFontRequest[] = [];
+  for (const operation of operations) {
+    if (operation.op === "add") {
+      if (operation.type !== "text") {
+        tracked.set(operation.id, { type: operation.type, text: "", fontFamily: EXCALIDRAW_DEFAULT_FONT_FAMILY, fontSize: EXCALIDRAW_DEFAULT_FONT_SIZE });
+        continue;
+      }
+      const entry = {
+        type: "text",
+        text: operation.text ?? "",
+        fontFamily: operation.fontFamily ?? EXCALIDRAW_DEFAULT_FONT_FAMILY,
+        fontSize: operation.fontSize ?? EXCALIDRAW_DEFAULT_FONT_SIZE,
+      };
+      tracked.set(operation.id, entry);
+      if (entry.text) requests.push({ fontFamily: entry.fontFamily, fontSize: entry.fontSize, text: entry.text });
+    } else if (operation.op === "delete") {
+      tracked.delete(operation.id);
+    } else {
+      const existing = tracked.get(operation.id);
+      if (!existing || existing.type !== "text") continue;
+      const c = operation.changes;
+      const next = {
+        type: "text",
+        text: typeof c.text === "string" ? c.text : existing.text,
+        fontFamily: typeof c.fontFamily === "number" ? c.fontFamily : existing.fontFamily,
+        fontSize: typeof c.fontSize === "number" ? c.fontSize : existing.fontSize,
+      };
+      tracked.set(operation.id, next);
+      if ((c.text !== undefined || c.fontSize !== undefined || c.fontFamily !== undefined || c.width !== undefined) && next.text) {
+        requests.push({ fontFamily: next.fontFamily, fontSize: next.fontSize, text: next.text });
+      }
+    }
+  }
+  return requests;
+}
+
 function checkedChanges(element: JsonObject, fields: JsonObject): JsonObject {
   if (fields.text !== undefined && element.type !== "text") throw new Error("whiteboard_text_type_mismatch");
   if ((fields.points !== undefined || fields.startBinding !== undefined || fields.endBinding !== undefined) && !["arrow", "line", "freedraw"].includes(String(element.type))) throw new Error("whiteboard_line_type_mismatch");
@@ -69,9 +208,118 @@ function checkedChanges(element: JsonObject, fields: JsonObject): JsonObject {
   if (fields.text !== undefined) Object.assign(next, { originalText: fields.text });
   return next;
 }
+
+type TextLayoutResult = { element: JsonObject; containerUpdate?: { index: number; width: number; height: number } };
+
+function applyTextLayout(previous: JsonObject, changed: JsonObject, changes: JsonObject, elements: JsonObject[], create: BoardAdapter["create"]): TextLayoutResult {
+  if (previous.type !== "text") return { element: changed };
+  const explicitWidth = changes.width !== undefined;
+  const explicitHeight = changes.height !== undefined;
+  const typographyChanged = changes.text !== undefined || changes.fontSize !== undefined || changes.fontFamily !== undefined;
+  const containerId = typeof previous.containerId === "string" && previous.containerId ? previous.containerId : undefined;
+  const containerIndex = containerId ? elements.findIndex(item => item.id === containerId && !item.isDeleted) : -1;
+  const container = containerIndex !== -1 ? elements[containerIndex] : undefined;
+
+  // Respect lock boundary of the bound container (shape or connector).
+  if (container && container.locked === true) throw new Error("whiteboard_element_locked");
+
+  if (!typographyChanged && !explicitWidth) return { element: changed };
+
+  const sourceText = typeof changes.text === "string"
+    ? changes.text
+    : typeof previous.originalText === "string"
+      ? previous.originalText
+      : typeof previous.text === "string"
+        ? previous.text
+        : "";
+  const preserveLineHeight = changes.fontFamily === undefined;
+
+  // Container-bound text (shape or arrow): delegate to Excalidraw's native bound-text
+  // wrapping & positioning and propagate shape container expansion when the label grows.
+  if (container && (SHAPE_CONTAINER_TYPES.has(String(container.type)) || container.type === "arrow")) {
+    if (!typographyChanged) return { element: changed };
+    const { text: measured, container: measuredContainer } = measureBoundText(create, changed, sourceText, preserveLineHeight, container);
+    if (!measured) return { element: changed };
+    const next: JsonObject = {
+      ...changed,
+      ...(typeof measured.text === "string" ? { text: measured.text } : {}),
+      originalText: typeof measured.originalText === "string" ? measured.originalText : sourceText,
+      ...(typeof measured.width === "number" ? { width: measured.width } : {}),
+      ...(typeof measured.height === "number" ? { height: measured.height } : {}),
+      ...(typeof measured.lineHeight === "number" ? { lineHeight: measured.lineHeight } : {}),
+      ...(changes.x === undefined && typeof measured.x === "number" ? { x: measured.x } : {}),
+      ...(changes.y === undefined && typeof measured.y === "number" ? { y: measured.y } : {}),
+    };
+    let containerUpdate: TextLayoutResult["containerUpdate"];
+    if (SHAPE_CONTAINER_TYPES.has(String(container.type)) && measuredContainer) {
+      const nextWidth = typeof measuredContainer.width === "number" ? measuredContainer.width : Number(container.width);
+      const nextHeight = typeof measuredContainer.height === "number" ? measuredContainer.height : Number(container.height);
+      if (Math.abs(nextWidth - Number(container.width)) > 1e-6 || Math.abs(nextHeight - Number(container.height)) > 1e-6) {
+        containerUpdate = { index: containerIndex, width: nextWidth, height: nextHeight };
+      }
+    }
+    return { element: next, containerUpdate };
+  }
+
+  // Explicitly sized text (already fixed-width or given an explicit width in this patch)
+  // retains its target width (expanding only if a single glyph/token cannot fit inside
+  // targetWidth) and ALWAYS wraps within it, preserving center/right/middle alignment.
+  if (explicitWidth || previous.autoResize === false) {
+    const targetWidth = explicitWidth ? Number(changes.width) : Number(previous.width);
+    const next: JsonObject = { ...changed, autoResize: false };
+    if (Number.isFinite(targetWidth) && targetWidth >= 0) {
+      const wrapWidth = Math.max(1, targetWidth);
+      const measured = measureWrappedText(create, { ...next, width: wrapWidth }, sourceText, wrapWidth, preserveLineHeight);
+      const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
+      next.width = finalWidth;
+      if (measured) {
+        if (typeof measured.text === "string") next.text = measured.text;
+        next.originalText = typeof measured.originalText === "string" ? measured.originalText : sourceText;
+        if (typeof measured.lineHeight === "number") next.lineHeight = measured.lineHeight;
+        if (typeof measured.height === "number") {
+          next.height = explicitHeight ? Math.max(Number(changes.height), measured.height) : measured.height;
+        }
+      }
+      if (changes.x === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.width === "number") {
+        if (changed.textAlign === "center") next.x = Number(previous.x) + (previous.width - finalWidth) / 2;
+        else if (changed.textAlign === "right") next.x = Number(previous.x) + (previous.width - finalWidth);
+      }
+      if (changes.y === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.height === "number" && typeof next.height === "number" && changed.verticalAlign === "middle") {
+        next.y = Number(previous.y) + (previous.height - next.height) / 2;
+      }
+    }
+    return { element: next };
+  }
+
+  // Auto-resizing unbound text: re-measure bounds whenever content or typography changes
+  // so the editor does not clip longer text or larger fonts.
+  if (!typographyChanged) return { element: changed };
+  const measured = measureAutoText(create, changed, sourceText, preserveLineHeight);
+  if (!measured) return { element: changed };
+  const finalHeight = typeof measured.height === "number"
+    ? (explicitHeight ? Math.max(Number(changes.height), measured.height) : measured.height)
+    : undefined;
+  const next: JsonObject = {
+    ...changed,
+    autoResize: true,
+    ...(typeof measured.text === "string" ? { text: measured.text } : {}),
+    originalText: typeof measured.originalText === "string" ? measured.originalText : sourceText,
+    ...(typeof measured.width === "number" ? { width: measured.width } : {}),
+    ...(finalHeight !== undefined ? { height: finalHeight } : {}),
+    ...(typeof measured.lineHeight === "number" ? { lineHeight: measured.lineHeight } : {}),
+  };
+  if (changes.x === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.width === "number" && typeof measured.width === "number") {
+    if (changed.textAlign === "center") next.x = Number(previous.x) + (previous.width - measured.width) / 2;
+    else if (changed.textAlign === "right") next.x = Number(previous.x) + (previous.width - measured.width);
+  }
+  if (changes.y === undefined && (Number(changed.angle) || 0) === 0 && typeof previous.height === "number" && finalHeight !== undefined && changed.verticalAlign === "middle") {
+    next.y = Number(previous.y) + (previous.height - finalHeight) / 2;
+  }
+  return { element: next };
+}
 /** Preserve endpoints when a programmatic shape move/resize bypasses the
  * editor's pointer handlers. Intermediate line points retain their positions. */
-function moveBindings(elements: JsonObject[], old: JsonObject, next: JsonObject) {
+function moveBindings(elements: JsonObject[], old: JsonObject, next: JsonObject, skipId?: string) {
   if (!["x", "y", "width", "height", "angle"].some(key => old[key] !== next[key])) return;
   const transform = (point: number[]): number[] => {
     const width = Number(old.width) || 1, height = Number(old.height) || 1;
@@ -81,14 +329,16 @@ function moveBindings(elements: JsonObject[], old: JsonObject, next: JsonObject)
     return [Number(next.x) + Number(next.width ?? width) / 2 + x * Math.cos(to) - y * Math.sin(to), Number(next.y) + Number(next.height ?? height) / 2 + x * Math.sin(to) + y * Math.cos(to)];
   };
   for (let i = 0; i < elements.length; i++) {
-    const element = elements[i]; if (element.id === old.id) continue;
+    const element = elements[i]; if (element.id === old.id || (skipId && element.id === skipId)) continue;
     if (element.type === "text" && element.containerId === old.id) {
+      if (element.locked === true) throw new Error("whiteboard_element_locked");
       const center = transform([Number(element.x) + Number(element.width) / 2, Number(element.y) + Number(element.height) / 2]);
       elements[i] = checkedChanges(element, { x: center[0] - Number(element.width) / 2, y: center[1] - Number(element.height) / 2 });
     }
     if (!["arrow", "line"].includes(String(element.type)) || !Array.isArray(element.points)) continue;
     const matches = (key: string) => { const value = element[key]; return value && typeof value === "object" && !Array.isArray(value) && value.elementId === old.id; };
     const start = matches("startBinding"), end = matches("endBinding"); if (!start && !end) continue;
+    if (element.locked === true) throw new Error("whiteboard_element_locked");
     if (Number(element.angle)) throw new Error("whiteboard_rotated_connector_requires_manual_edit");
     const points = element.points.map(point => { if (!Array.isArray(point) || point.length !== 2 || point.some(value => typeof value !== "number")) throw new Error("whiteboard_invalid_connector"); return [Number(element.x) + Number(point[0]), Number(element.y) + Number(point[1])]; });
     if (points.length < 2) throw new Error("whiteboard_invalid_connector");
@@ -106,13 +356,64 @@ export function patchBoardScene(scene: BoardScene, raw: unknown, create: BoardAd
       if (index !== -1) throw new Error("whiteboard_element_exists");
       const { op: _, ...skeleton } = operation;
       if (skeleton.type === "text" && !skeleton.text) throw new Error("whiteboard_text_required");
-      const created = create([{ x: 0, y: 0, width: 160, height: 80, ...skeleton }]);
+      const defaults = skeleton.type === "text" ? { x: 0, y: 0 } : { x: 0, y: 0, width: 160, height: 80 };
+      const created = create([{ ...defaults, ...skeleton }]);
       if (created.length !== 1 || created[0].id !== operation.id) throw new Error("whiteboard_element_identity_changed");
-      elements.push(created[0]);
+      let element = created[0];
+      // Excalidraw's newTextElement ignores skeleton width, marks autoResize=true,
+      // and offsets x/y for center/right/middle alignment using the unwrapped width/height.
+      // Preserve explicitly sized text by wrapping at the requested width (expanding only
+      // when a single glyph/token exceeds targetWidth) and rebasing x/y to final dimensions.
+      if (skeleton.type === "text" && skeleton.width !== undefined) {
+        const targetWidth = Number(skeleton.width);
+        const sourceText = String(skeleton.text);
+        const rawWidth = typeof element.width === "number" ? element.width : targetWidth;
+        const rawHeight = typeof element.height === "number" ? element.height : 0;
+        const wrapWidth = Math.max(1, targetWidth);
+        const measured = Number.isFinite(targetWidth) && targetWidth >= 0
+          ? measureWrappedText(create, element, sourceText, wrapWidth, true)
+          : undefined;
+        const finalWidth = typeof measured?.width === "number" ? Math.max(targetWidth, measured.width) : targetWidth;
+        const finalHeight = skeleton.height !== undefined
+          ? (typeof measured?.height === "number" ? Math.max(Number(skeleton.height), measured.height) : Number(skeleton.height))
+          : (typeof measured?.height === "number" ? measured.height : rawHeight);
+        const textAlign = String(element.textAlign ?? skeleton.textAlign ?? "left");
+        const verticalAlign = String(element.verticalAlign ?? skeleton.verticalAlign ?? "top");
+        const nextX = typeof element.x === "number"
+          ? element.x + (textAlign === "center" ? (rawWidth - finalWidth) / 2 : textAlign === "right" ? (rawWidth - finalWidth) : 0)
+          : element.x;
+        const nextY = typeof element.y === "number" && verticalAlign === "middle"
+          ? element.y + (rawHeight - finalHeight) / 2
+          : element.y;
+        element = {
+          ...element,
+          autoResize: false,
+          width: finalWidth,
+          height: finalHeight,
+          ...(nextX !== undefined ? { x: nextX } : {}),
+          ...(nextY !== undefined ? { y: nextY } : {}),
+          ...(typeof measured?.text === "string" ? { text: measured.text } : {}),
+          ...(typeof measured?.lineHeight === "number" ? { lineHeight: measured.lineHeight } : {}),
+          originalText: typeof measured?.originalText === "string" ? measured.originalText : sourceText,
+        };
+      } else if (skeleton.type === "text" && skeleton.height !== undefined && typeof element.height === "number") {
+        const rawHeight = element.height;
+        const finalHeight = Math.max(Number(skeleton.height), rawHeight);
+        const nextY = typeof element.y === "number" && String(element.verticalAlign ?? skeleton.verticalAlign ?? "top") === "middle"
+          ? element.y + (rawHeight - finalHeight) / 2
+          : element.y;
+        element = { ...element, height: finalHeight, ...(nextY !== undefined ? { y: nextY } : {}) };
+      }
+      elements.push(element);
     } else {
       if (index === -1 || elements[index].isDeleted) throw new Error("whiteboard_element_missing");
       if (elements[index].locked === true) throw new Error("whiteboard_element_locked");
       if (operation.op === "delete") {
+        const targetContainerId = typeof elements[index].containerId === "string" ? elements[index].containerId : undefined;
+        if (targetContainerId) {
+          const targetContainer = elements.find(item => item.id === targetContainerId && !item.isDeleted);
+          if (targetContainer?.locked === true) throw new Error("whiteboard_element_locked");
+        }
         elements.splice(index, 1);
         // Remove dangling native bindings without touching the remaining geometry.
         for (let i = 0; i < elements.length; i++) {
@@ -126,8 +427,16 @@ export function patchBoardScene(scene: BoardScene, raw: unknown, create: BoardAd
           if (Object.keys(modified).length) elements[i] = checkedChanges(element, modified);
         }
       } else {
-        const previous = elements[index], changed = checkedChanges(previous, operation.changes);
-        elements[index] = changed; moveBindings(elements, previous, changed);
+        const previous = elements[index];
+        const layout = applyTextLayout(previous, checkedChanges(previous, operation.changes), operation.changes, elements, create);
+        if (layout.containerUpdate) {
+          const prevContainer = elements[layout.containerUpdate.index];
+          const nextContainer = checkedChanges(prevContainer, { width: layout.containerUpdate.width, height: layout.containerUpdate.height });
+          elements[layout.containerUpdate.index] = nextContainer;
+          moveBindings(elements, prevContainer, nextContainer, operation.id);
+        }
+        elements[index] = layout.element;
+        moveBindings(elements, previous, layout.element);
       }
     }
   }
@@ -235,7 +544,7 @@ export class BoardSession {
   }
   flush() { return this.serialize(() => this.flushNow()); }
   async read() { await this.flush(); return { document: copy(this.document), selection: this.selection(), readOnly: this.readOnly || !this.active }; }
-  async change(request: BoardRequest, input: unknown, action: (current: BoardDocument) => BoardDocument): Promise<BoardResult> {
+  async change(request: BoardRequest, input: unknown, action: (current: BoardDocument) => BoardDocument, prepare?: (current: BoardDocument) => Promise<void>): Promise<BoardResult> {
     const generation = this.generation;
     return this.serialize(async () => {
       const fail = (status: BoardResult["status"], error: string): BoardResult => ({ status, revision: this.document.revision, saved: this.savedRevision === this.document.revision && !this.draft, error });
@@ -256,6 +565,12 @@ export class BoardSession {
         await this.flushNow();
         request.assertActive?.();
         if (this.draft || request.expectedRevision !== this.document.revision) return fail("conflict", "whiteboard_revision_conflict");
+        if (prepare) {
+          await prepare(copy(this.document));
+          request.assertActive?.();
+          if (!this.active || generation !== this.generation || this.readOnly) return fail("not_executed", this.active && generation === this.generation ? "whiteboard_read_only" : "whiteboard_closed");
+          if (this.draft || request.expectedRevision !== this.document.revision) return fail("conflict", "whiteboard_revision_conflict");
+        }
         const next = action(copy(this.document));
         next.revision = this.document.revision + 1;
         next.receipts = [...this.document.receipts, { id: request.requestId, fingerprint, revision: next.revision }].slice(-128);
@@ -269,7 +584,15 @@ export class BoardSession {
     });
   }
   apply(request: BoardRequest & { ops: unknown }) {
-    return this.change(request, { type: "patch", revision: request.expectedRevision, ops: request.ops }, current => ({ ...current, scene: patchBoardScene(current.scene, request.ops, this.adapter.create), undo: [...current.undo, copy(current.scene)].slice(-12), redo: [] }));
+    return this.change(
+      request,
+      { type: "patch", revision: request.expectedRevision, ops: request.ops },
+      current => ({ ...current, scene: patchBoardScene(current.scene, request.ops, this.adapter.create), undo: [...current.undo, copy(current.scene)].slice(-12), redo: [] }),
+      this.adapter.prepareFonts ? async current => {
+        const fonts = collectPatchTextFonts(current.scene, request.ops);
+        if (fonts.length) await this.adapter.prepareFonts!(fonts);
+      } : undefined,
+    );
   }
   undo(request: BoardRequest) {
     return this.change(request, { type: "undo", revision: request.expectedRevision }, current => {
