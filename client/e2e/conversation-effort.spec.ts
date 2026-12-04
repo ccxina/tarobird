@@ -169,10 +169,17 @@ test("per-conversation model & effort with Settings Global changes switch work o
     await expect(actionsDialog.getByRole("button", { name: "此对话模型", exact: true })).toContainText("gpt-6-astra · 覆盖 Bot 默认");
     await expect(actionsDialog.getByRole("button", { name: "此对话思考强度", exact: true })).toContainText("high · 覆盖 Bot 默认");
 
+    const phoneRead = phonePage.waitForRequest(request => new URL(request.url()).pathname === "/api/bots/codex_bot/codex-model");
     await actionsDialog.getByRole("button", { name: "此对话模型", exact: true }).click();
+    expect(new URL((await phoneRead).url()).searchParams.get("view")).toBeTruthy();
     const phoneModelDialog = phonePage.getByRole("dialog", { name: "此对话模型", exact: true });
     await expect(phoneModelDialog).toContainText("当前生效：gpt-6-astra · 此对话覆盖");
+    await expect(phoneModelDialog.getByRole("button", { name: /^gpt-6-astra/ })).toBeEnabled();
+    const phoneWrite = phonePage.waitForRequest(request => request.method() === "PUT" && new URL(request.url()).pathname.endsWith("/model"));
     await phoneModelDialog.getByRole("button", { name: /^使用 Bot 默认/ }).click();
+    const receipt = new URL((await phoneWrite).url()).searchParams;
+    expect(receipt.get("view")).toBeTruthy();
+    expect(receipt.get("catalogRevision")).toMatch(/^[a-f0-9]{64}$/);
     await expect(phoneModelDialog).toHaveCount(0);
 
     // Desktop live-receives model reset on Chat A -> model returns to gpt-6.1-sol while effort stays high!

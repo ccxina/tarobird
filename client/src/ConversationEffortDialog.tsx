@@ -9,6 +9,7 @@ import { HubHttpError } from "./http-error.js";
 import { botEffortLabel, modelOptionLabel, modelOptions } from "./model-selection.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekModelCatalog.js";
 import { PiModelCatalogNotice } from "./PiModelSelect.js";
+import { useModelPickerCatalog, type PreparedConversationCatalog } from "./use-model-picker-catalog.js";
 import { timeoutSignal } from "./abort-signals.js";
 import { t, useLocale } from "./i18n.js";
 
@@ -125,14 +126,6 @@ export function activeModelConversationEffortLevels(
   return nonEmpty;
 }
 
-export type PreparedConversationCatalog = {
-  settings?: ModelSettings;
-  view: string;
-  busy: boolean;
-  error?: unknown;
-  reload: () => Promise<void>;
-};
-
 export function useConversationEffortState({ connection, conversation, bot, online, active = true, catalog }: {
   catalog?: PreparedConversationCatalog;
   connection: HubConnection;
@@ -214,7 +207,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
   }, [active, online, load, catalog]);
 
   const saveModel = useCallback(async (model: string, scope: ConversationSettingScope = "conversation"): Promise<Conversation | undefined> => {
-    if (saving) return undefined;
+    if (saving || (catalog && online && !catalog.settings)) return undefined;
     setSaving(true);
     setError(undefined);
     try {
@@ -229,10 +222,10 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving, catalog]);
+  }, [bot.id, connection, conversation.id, saving, catalog, online]);
 
   const save = useCallback(async (effort: EffortValue, scope: ConversationSettingScope = "conversation"): Promise<Conversation | undefined> => {
-    if (saving) return undefined;
+    if (saving || (catalog && online && !catalog.settings)) return undefined;
     setSaving(true);
     setError(undefined);
     try {
@@ -247,12 +240,12 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving, catalog]);
+  }, [bot.id, connection, conversation.id, saving, catalog, online]);
 
   return { settings: catalog ? catalog.settings : settings, botModelOverrides, loading: catalog ? catalog.busy : loading, saving, error: error ?? catalog?.error, load: catalog ? () => { setError(undefined); return catalog.reload(); } : load, save, saveModel };
 }
 
-export function ConversationModelDialog({ connection, conversation, bot, online, globalChanges = false, returnFocus, close }: {
+type ConversationDialogProps = {
   connection: HubConnection;
   conversation: Conversation;
   bot: Bot;
@@ -260,13 +253,33 @@ export function ConversationModelDialog({ connection, conversation, bot, online,
   globalChanges?: boolean;
   returnFocus?: RefObject<HTMLElement | null>;
   close: () => void;
-}) {
+};
+
+function CodexDialog({ props, kind }: { props: ConversationDialogProps; kind: "model" | "effort" }) {
+  const [openedAt] = useState(() => performance.now());
+  const { catalog } = useModelPickerCatalog(props.connection, props.bot, props.online, true, openedAt);
+  return kind === "model" ? <ModelDialogBody {...props} catalog={catalog}/> : <EffortDialogBody {...props} catalog={catalog}/>;
+}
+
+export function ConversationModelDialog(props: ConversationDialogProps) {
+  return props.bot.engine === "codex"
+    ? <CodexDialog key={props.bot.id + ":" + props.conversation.id} props={props} kind="model"/>
+    : <ModelDialogBody {...props}/>;
+}
+export function ConversationEffortDialog(props: ConversationDialogProps) {
+  return props.bot.engine === "codex"
+    ? <CodexDialog key={props.bot.id + ":" + props.conversation.id} props={props} kind="effort"/>
+    : <EffortDialogBody {...props}/>;
+}
+
+function ModelDialogBody({ connection, conversation, bot, online, globalChanges = false, returnFocus, close, catalog }: ConversationDialogProps & { catalog?: PreparedConversationCatalog }) {
   useLocale();
   const { settings, loading, saving, error, load, saveModel } = useConversationEffortState({
     connection,
     conversation,
     bot,
     online,
+    catalog,
   });
   const [search, setSearch] = useState("");
   const { override, botDefault, effective } = effectiveConversationModel(conversation, bot);
@@ -318,7 +331,7 @@ export function ConversationModelDialog({ connection, conversation, bot, online,
           type="button"
           className="conversation-effort-option"
           aria-pressed={globalChanges ? (settings?.model ?? botDefault) === "" && !override : !override}
-          disabled={saving || (globalChanges ? (!online || defaultUnavailable) : (!online && !override))}
+          disabled={saving || (!!catalog && online && !settings) || (globalChanges ? (!online || defaultUnavailable) : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
@@ -365,21 +378,14 @@ export function ConversationModelDialog({ connection, conversation, bot, online,
   </CreationDialog>;
 }
 
-export function ConversationEffortDialog({ connection, conversation, bot, online, globalChanges = false, returnFocus, close }: {
-  connection: HubConnection;
-  conversation: Conversation;
-  bot: Bot;
-  online: boolean;
-  globalChanges?: boolean;
-  returnFocus?: RefObject<HTMLElement | null>;
-  close: () => void;
-}) {
+function EffortDialogBody({ connection, conversation, bot, online, globalChanges = false, returnFocus, close, catalog }: ConversationDialogProps & { catalog?: PreparedConversationCatalog }) {
   useLocale();
   const { settings, botModelOverrides, loading, saving, error, load, save } = useConversationEffortState({
     connection,
     conversation,
     bot,
     online,
+    catalog,
   });
   const { override, botDefault, effective } = effectiveConversationEffort(conversation, bot);
   const { override: modelOverride, effective: effectiveModel } = effectiveConversationModel(conversation, bot);
@@ -421,7 +427,7 @@ export function ConversationEffortDialog({ connection, conversation, bot, online
           type="button"
           className="conversation-effort-option"
           aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
-          disabled={saving || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
+          disabled={saving || (!!catalog && online && !settings) || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
