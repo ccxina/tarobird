@@ -51,6 +51,11 @@ export function folderSectionHosts(hosts: InboxHost[], rows: InboxRow[]): InboxH
   return hosts.filter(host => hasFolders(host) || populated.has(host.id));
 }
 
+/** Message creation ranks rows. Stream progress still updates the activity shown on a row. */
+export function conversationSortAt(activity: Partial<Pick<ConversationActivity, 'lastMessageAt' | 'at'>> | undefined, createdAt = 0): number {
+  return Math.max(activity?.lastMessageAt ?? activity?.at ?? 0, createdAt);
+}
+
 /** Use the same host-scoped Bot order in combined and per-host sidebars.
  * Presence, directory order and explicit conversation pins do not rank Bots. */
 export function buildBotRows(hosts: Pick<InboxHost, 'id' | 'bots' | 'conversations' | 'activity'>[]) {
@@ -61,7 +66,7 @@ export function buildBotRows(hosts: Pick<InboxHost, 'id' | 'bots' | 'conversatio
     for (const chat of listedConversations(host.conversations)) {
       const id = chat.botIds[0];
       if (!id || isTicketConversation(chat) || chat.type !== 'direct' || chat.archived || chat.parentId && archived.has(chat.parentId)) continue;
-      times.set(id, Math.max(times.get(id) ?? 0, host.activity[chat.id]?.at ?? 0, chat.createdAt));
+      times.set(id, Math.max(times.get(id) ?? 0, conversationSortAt(host.activity[chat.id], chat.createdAt)));
     }
     return [...new Set([...names.keys(), ...times.keys()])].map(id => ({
       hostId: host.id, id, key: `${host.id}\0${id}`, name: names.get(id) ?? id, at: times.get(id) ?? 0,
@@ -130,11 +135,13 @@ export function buildConversationRows(hosts: InboxHost[]): InboxRow[] {
       const topics = (topicsByParent.get(conversation.id) ?? []).filter(topic => !globals.has(topic.id));
       const own = host.activity[conversation.id];
       let latest = own;
+      let sortAt = conversationSortAt(own, conversation.createdAt);
       let latestTopic: Conversation | undefined;
       let unread = unreadFor(own);
       for (const topic of topics) {
         const activity = host.activity[topic.id];
         unread += unreadFor(activity);
+        sortAt = Math.max(sortAt, conversationSortAt(activity));
         if (activity && (!latest || activity.at > latest.at)) {
           latest = activity;
           latestTopic = topic;
@@ -154,7 +161,7 @@ export function buildConversationRows(hosts: InboxHost[]): InboxRow[] {
         preview: latest ? conversationPreview(conversationActivityPreview(latest)) : '',
         previewTopic: latestTopic?.title,
         activityAt,
-        sortAt: Math.max(activityAt, conversation.createdAt || 0),
+        sortAt,
         unread,
         attention: attentionTargets([conversation, ...topics], host.activity),
         agent: agentSignal([own, ...topics.map(topic => host.activity[topic.id])]),

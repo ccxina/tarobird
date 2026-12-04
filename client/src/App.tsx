@@ -1025,12 +1025,15 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         if (initial) setSelected((current) => current || initial);
       }
     });
+    let unsubscribe: (() => void) | undefined;
     if (!directory) {
-      void cache.activity().then((value) => { if (alive) setActivity(value); });
+      const refreshActivity = () => { void cache.activity().then((value) => { if (alive) setActivity(value); }); };
+      unsubscribe = cache.subscribeSortTimeBackfill(refreshActivity);
+      refreshActivity();
       void cache.pins().then(value => { if (alive) setPins(value); }).catch(() => undefined);
       void cache.pins("global").then(value => { if (alive) setGlobalPins(value); }).catch(() => undefined);
     }
-    return () => { alive = false; };
+    return () => { alive = false; unsubscribe?.(); };
   }, [cache, directory, ownDirectoryRevision, selected, locale, visible, pane?.directory]);
   const localUnreadCount = useMemo(() => shell || pane ? 0 : conversationUnreadTotal(conversations, activity), [activity, conversations, shell, pane, showTickets]);
   useEffect(() => { if (shell || pane) return; document.title = localUnreadCount ? `(${localUnreadCount}) TaroBird` : "TaroBird"; void updateBadge(localUnreadCount).catch(() => undefined); }, [localUnreadCount, shell, pane]);

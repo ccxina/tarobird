@@ -168,7 +168,8 @@ function DirectoryObserver({ entry, changed }: { entry: ConnectedHost; changed: 
       ([conversations, activity, pins, saved, globalPins]) => changed(entry.host.id, entry.host.registrationId, { conversations, activity, pins, globalPins, bots: connection.state.bots.length || connection.state.status === "online" ? connection.state.bots : saved.filter(bot => !bot.deletedAt).map((bot) => ({ engine: "", model: "", effort: "", ...bot, online: 0 })) }),
     );
     requestDirectory.current = reader.request;
-    return () => { reader.close(); requestDirectory.current = () => {}; };
+    const unsubscribe = connection.cache.subscribeSortTimeBackfill(reader.request);
+    return () => { unsubscribe(); reader.close(); requestDirectory.current = () => {}; };
   }, [connection, entry.host.id, entry.host.registrationId, changed]);
   useEffect(() => requestDirectory.current(), [connection, revision, bots, status, entry.host.id, entry.host.registrationId, changed]);
   return null;
