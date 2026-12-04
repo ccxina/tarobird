@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import type { EngineStreamEvent } from "../src/codex/adapter.js";
@@ -6,10 +7,13 @@ import { CodexAppServerAdapter } from "../src/codex/app-server-adapter.js";
 class FakeStream extends EventEmitter { emitData(chunk: string) { this.emit("data", chunk); } }
 class FakeWritable {
   lines: string[] = [];
-  write(chunk: string, callback?: (error?: Error | null) => void): boolean { const text = chunk.toString().trim(); if (text) this.lines.push(text); callback?.(null); return true; }
+
+  constructor(private readonly emit: (chunk: string) => void) {}
+  write(chunk: string, callback?: (error?: Error | null) => void): boolean { const text = chunk.toString().trim(); if (text && !answerFakeCodexModelList(text, this.emit)) this.lines.push(text); callback?.(null); return true; }
 }
 class FakeChild extends EventEmitter {
-  stdin = new FakeWritable(); stdout = new FakeStream(); stderr = new FakeStream();
+  stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data)); stderr = new FakeStream();
   kill() { return true; }
 }
 

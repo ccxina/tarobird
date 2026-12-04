@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import type { EngineStreamEvent } from "../src/codex/adapter.js";
@@ -8,15 +9,18 @@ class FakeStream extends EventEmitter {
 }
 class FakeWritable {
   lines: string[] = [];
+
+  constructor(private readonly emit: (chunk: string) => void) {}
   write(chunk: string, callback?: (error?: Error | null) => void): boolean {
     const text = chunk.toString().trim();
-    if (text) this.lines.push(text);
+    if (text && !answerFakeCodexModelList(text, this.emit)) this.lines.push(text);
     callback?.(null);
     return true;
   }
 }
 class FakeChild extends EventEmitter {
-  stdin = new FakeWritable(); stdout = new FakeStream(); stderr = new FakeStream();
+  stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data)); stderr = new FakeStream();
   kill() { return true; }
   close(code: number | null) { this.emit("close", code); }
 }

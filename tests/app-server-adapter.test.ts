@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard } from "../src/core/card-renderer.js";
 import { withChannelProfile } from "../src/core/channel-profile.js";
 import { EventEmitter } from "node:events";
@@ -645,12 +646,16 @@ class FakeStream extends EventEmitter {
 
 class FakeWritable {
   lines: string[] = [];
+
+  constructor(private readonly emit: (chunk: string) => void) {}
+  modelListRequests = 0;
   nextError: Error | null = null;
 
   write(chunk: string, callback?: (error?: Error | null) => void): boolean {
     const text = chunk.toString().trim();
     if (text) {
-      this.lines.push(text);
+      if (!this.nextError && answerFakeCodexModelList(text, this.emit)) this.modelListRequests++;
+      else this.lines.push(text);
     }
     const error = this.nextError;
     this.nextError = null;
@@ -660,8 +665,8 @@ class FakeWritable {
 }
 
 class FakeChildProcess extends EventEmitter {
-  stdin = new FakeWritable();
   stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data));
   stderr = new FakeStream();
   killCalls = 0;
 
@@ -708,15 +713,22 @@ function createSpawnHarness() {
 
 describe("Codex native user input lifecycle", () => {
   const question = { threadId: "thread-question", turnId: "turn-question", itemId: "question-item", isBlocking: true, questions: [{ id: "color", header: "Color", question: "Choose a color", options: [{ label: "Blue", description: "Calm" }, { label: "Green", description: "Fresh" }] }] };
-  async function boot(onApprovalRequest: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>, configPath?: string) {
+  async function boot(onApprovalRequest: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>, configPath?: string, engineHomePath?: string) {
     const { child, spawnFn } = createSpawnHarness();
-    const adapter = new CodexAppServerAdapter("codex", process.cwd(), undefined, spawnFn, undefined, undefined, configPath);
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), undefined, spawnFn, undefined, engineHomePath, configPath);
     const controller = new AbortController(), onEngineEvent = vi.fn();
     const turn = adapter.sendUserMessage("new-question", { text: "Ask", files: [], onApprovalRequest, onEngineEvent, abortSignal: controller.signal });
     void turn.catch(() => undefined);
-    for (const [index, result] of [{ platformOs: "macos" }, { thread: { id: question.threadId } }, { turn: { id: question.turnId } }].entries()) {
-      await waitFor(() => child.stdin.lines.length > index);
-      child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[index]!).id, result }) + "\n");
+    const frames = () => child.stdin.lines.map(line => JSON.parse(line));
+    const replies = [
+      ["initialize", { platformOs: "macos" }],
+      ["thread/resume", { thread: { id: question.threadId } }],
+      ["turn/start", { turn: { id: question.turnId } }],
+    ] as const;
+    for (const [method, result] of replies) {
+      await waitFor(() => frames().some(frame => frame.method === method));
+      const request = frames().find(frame => frame.method === method)!;
+      child.stdout.emitData(JSON.stringify({ id: request.id, result }) + "\n");
     }
     await new Promise((resolve) => setImmediate(resolve));
     const request = (params: unknown = question, method = "item/tool/requestUserInput") => child.stdout.emitData(JSON.stringify({ id: "native-question", method, params }) + "\n");
@@ -775,18 +787,23 @@ describe("Codex native user input lifecycle", () => {
     } finally { h.adapter.destroy(); }
   });
 
-  it("routes MCP elicitation through the same scoped form and returns server values", async () => {
+  it.each([false, true])("routes MCP elicitation through the same scoped form (native config: %s)", async (configured) => {
     const callback = vi.fn(async (input: EngineApprovalRequest): Promise<EngineApprovalDecision> => {
       const value = input.toolInput as { questions: { question: string }[] };
       return { behavior: "allow", updatedInput: { answers: { [value.questions[0]!.question]: "Blue" } } };
     });
-    const h = await boot(callback);
+    const engineHome = await mkdtemp(path.join(os.tmpdir(), "codex-mcp-home-"));
+    if (configured) {
+      await writeFile(path.join(engineHome, "config.toml"), 'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n');
+    }
+    const h = await boot(callback, undefined, engineHome);
     try {
+      expect(h.child.stdin.modelListRequests).toBe(configured ? 0 : 1);
       h.request({ threadId: question.threadId, turnId: question.turnId, serverName: "fixture", mode: "form", message: "Pick", requestedSchema: { type: "object", properties: { color: { type: "string", oneOf: [{ const: "blue", title: "Blue" }] } }, required: ["color"] } }, "mcpServer/elicitation/request");
       await waitFor(() => h.responses().length === 1);
       expect(h.responses()[0].result).toEqual({ action: "accept", content: { color: "blue" } });
       h.finish(); await h.turn;
-    } finally { h.adapter.destroy(); }
+    } finally { h.adapter.destroy(); await removeTempRoot(engineHome); }
   });
 
   it("cancels unsupported MCP forms without failing the model turn", async () => {
@@ -2195,7 +2212,7 @@ describe("CodexAppServerAdapter", () => {
       await waitFor(() => child.stdin.lines.length >= 4);
       const threadRead = JSON.parse(child.stdin.lines[3] ?? "{}");
       expect(threadRead.method).toBe("thread/read");
-      child.stdout.emitData('{"id":4,"result":{"thread":{"turns":[{"id":"turn-1","items":[{"type":"agentMessage","text":"READY isolated"}]}]}}}\n');
+      child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[3]!).id, result: {"thread":{"turns":[{"id":"turn-1","items":[{"type":"agentMessage","text":"READY isolated"}]}]}} }) + "\n");
       await promise;
     } finally {
       await removeTempRoot(root);
@@ -3101,7 +3118,7 @@ describe("CodexAppServerAdapter", () => {
     await waitFor(() => child.stdin.lines.length >= 4);
     const threadRead = JSON.parse(child.stdin.lines[3] ?? "{}");
     expect(threadRead.method).toBe("thread/read");
-    child.stdout.emitData('{"id":4,"result":{"thread":{"turns":[{"id":"turn-1","usage":{"inputTokens":9,"outputTokens":4,"cachedTokens":1},"items":[{"type":"agentMessage","text":"READY via thread read"}]}]}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[3]!).id, result: {"thread":{"turns":[{"id":"turn-1","usage":{"inputTokens":9,"outputTokens":4,"cachedTokens":1},"items":[{"type":"agentMessage","text":"READY via thread read"}]}]}} }) + "\n");
 
     await expect(promise).resolves.toEqual({
       text: "READY via thread read",
@@ -3311,7 +3328,7 @@ describe("CodexAppServerAdapter", () => {
     const threadRead = JSON.parse(child.stdin.lines[3] ?? "{}");
     expect(threadRead.method).toBe("thread/read");
     child.stdout.emitData(JSON.stringify({
-      id: 4,
+      id: JSON.parse(child.stdin.lines[3]!).id,
       result: {
         thread: {
           turns: [
@@ -3358,7 +3375,7 @@ describe("CodexAppServerAdapter", () => {
     child.stdout.emitData('{"method":"turn/completed","params":{"threadId":"thread-123","turn":{"id":"turn-1","items":[],"status":"completed","error":null}}}\n');
     await waitFor(() => child.stdin.lines.length >= 4);
     child.stdout.emitData(JSON.stringify({
-      id: 4,
+      id: JSON.parse(child.stdin.lines[3]!).id,
       result: {
         thread: {
           turns: [
@@ -3873,7 +3890,7 @@ describe("CodexAppServerAdapter", () => {
     await waitFor(() => child.stdin.lines.length >= 4);
     const threadRead = JSON.parse(child.stdin.lines[3] ?? "{}");
     expect(threadRead.method).toBe("thread/read");
-    child.stdout.emitData('{"id":4,"result":{"thread":{"turns":[{"id":"turn-1","items":[{"type":"userMessage","content":[{"type":"text","text":"Hello"}]}],"status":"failed","error":{"message":"unexpected status 401 Unauthorized","additionalDetails":null}}]}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[3]!).id, result: {"thread":{"turns":[{"id":"turn-1","items":[{"type":"userMessage","content":[{"type":"text","text":"Hello"}]}],"status":"failed","error":{"message":"unexpected status 401 Unauthorized","additionalDetails":null}}]}} }) + "\n");
 
     await expect(promise).rejects.toThrow("unexpected status 401 Unauthorized");
   });
