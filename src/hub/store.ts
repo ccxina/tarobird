@@ -82,7 +82,7 @@ export const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_me
   WHERE m.member_type='user' AND m.member_id=?
   AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
 type ConversationCreateOptions = { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string; titleFromFirstPrompt?: true };
-type MessageRow = { teamwork_context_json?: string | null; group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
+type MessageRow = { auto_sealed_version?: number | null; teamwork_context_json?: string | null; group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
   return deletedMessage({ id: row.id, conversationId: row.conversation_id, authorId: row.author_id, authorType: row.author_type,
@@ -898,7 +898,7 @@ export class HubStore {
     if (notify) await enqueueEventPush(this.db, event);
     return event;
   }
-  private async saveMessage(message: Message, teamworkTurn?: TeamworkTurn): Promise<void> {
+  private async saveMessage(message: Message, options?: { teamworkTurn?: TeamworkTurn; autoSealed?: boolean }): Promise<void> {
     const m = messageSchema.parse(message);
     if (m.status === "deleted") {
       // A queued input may be recalled before claim. Once handed to a worker,
@@ -910,7 +910,7 @@ export class HubStore {
     // Store the complete logical message. Socket framing handles the physical
     // byte limit, including historical replay and full conversation snapshots.
     // The discussion marker is written once, at creation; updates never change it.
-    await this.db.run("INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,group_recipient_keys_json,teamwork_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,link_preview_json=excluded.link_preview_json", [m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null, m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null, m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null, m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null, m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null, teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(teamworkTurn)) : null]);
+    await this.db.run("INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,group_recipient_keys_json,teamwork_context_json,auto_sealed_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,link_preview_json=excluded.link_preview_json,auto_sealed_version=excluded.auto_sealed_version", [m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null, m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null, m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null, m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null, m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null, options?.teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(options.teamworkTurn)) : null, options?.autoSealed ? m.version : null]);
     if (m.status === "deleted") {
       await this.db.run("DELETE FROM run_journal WHERE message_id=?", [m.id]);
       await this.db.run("DELETE FROM run_journal_scoped WHERE message_id=?", [m.id]);
@@ -1115,7 +1115,7 @@ export class HubStore {
     // Freeze the addressed recipients in the existing message contract. This
     // also makes default @-only workers and explicit retries use the same set.
     const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
-    await this.saveMessage(message, input.teamworkTurn);
+    await this.saveMessage(message, { teamworkTurn: input.teamworkTurn });
     if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
       await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
     }
@@ -1844,7 +1844,6 @@ export class HubStore {
    * failure can never leave a superseded segment stuck in streaming/running.
    * Strictly predecessor-only: a late retry of an older segment never seals a
    * newer still-streaming segment. */
-  private readonly autoSealedRunMessageIds = new Set<string>();
   private async settleSupersededForegroundRunsInTransaction(
     botId: string,
     conversationId: string,
@@ -1868,8 +1867,7 @@ export class HubStore {
       if (priorIndex === incomingIndex && !incomingSettled) continue;
       const sealed = this.sealedForegroundRunMessage(prior, now);
       if (!sealed) continue;
-      await this.saveMessage(sealed);
-      this.autoSealedRunMessageIds.add(sealed.id);
+      await this.saveMessage(sealed, { autoSealed: true });
       settledEvents.push(await this.append(conversationId, "message.updated", sealed));
     }
     return settledEvents;
@@ -1886,7 +1884,12 @@ export class HubStore {
     const row = input.id ? await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [input.id]) : undefined;
     if (row && (row.author_id !== botId || row.author_type !== "bot" || row.conversation_id !== input.conversationId)) throw new HubError("message_forbidden", 403);
     const old = row ? this.decodeMessage(row) : undefined;
-    const supersedeAutoSeal = Boolean(old && (input.status === "complete" || input.status === "deleted") && this.autoSealedRunMessageIds.has(old.id));
+    // Sealing spent one version locally. Only the Bot's terminal frame for
+    // that exact version may advance it once. Saving the frame clears the
+    // marker in the same transaction, including on deletion.
+    const supersedeAutoSeal = Boolean(old && !input.runPlanRefresh
+      && (input.status === "complete" || input.status === "deleted")
+      && input.version === old.version && row?.auto_sealed_version === old.version);
     if (old && !supersedeAutoSeal && input.version !== undefined && input.version <= old.version) return { message: old };
     if (input.runPlanRefresh) {
       const before = old?.blocks.length === 1 ? old.blocks[0] : undefined;
@@ -1938,14 +1941,13 @@ export class HubStore {
       if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];
       if (hasSegAnchor && incomingSegment !== undefined) extra.nativeRunSegment = { index: incomingSegment.index };
       return { ...block, extra };
-    })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
+    })), status: input.status ?? "complete", version: supersedeAutoSeal ? old!.version + 1 : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
     validatePublication?.(message.blocks, old?.blocks ?? []);
     const incomingSettled = message.status === "complete" || message.status === "error";
     const settledEvents = replyTo && this.isForegroundNativeRunBlocks(message.blocks) && (!old || incomingSettled)
       ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id, incomingSegment?.index, incomingSettled)
       : undefined;
     await this.saveMessage(message);
-    if (supersedeAutoSeal && old) this.autoSealedRunMessageIds.delete(old.id);
     return {
       message,
       event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message),
@@ -2125,8 +2127,7 @@ export class HubStore {
       if (index === maxIndex && !settledSegments.has(index)) continue;
       const sealed = this.sealedForegroundRunMessage(message, now);
       if (!sealed) continue;
-      await this.saveMessage(sealed);
-      this.autoSealedRunMessageIds.add(sealed.id);
+      await this.saveMessage(sealed, { autoSealed: true });
       events.push(await this.append(conversationId, "message.updated", sealed));
     }
     return events;

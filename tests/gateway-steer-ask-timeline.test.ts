@@ -15,6 +15,7 @@ import type { GatewayChannel } from "../src/gateway/channel.js";
 import { attachGateway } from "../src/gateway/service.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
+import { HubStore } from "../src/hub/store.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
 
 function visibleMessages(messages: Message[]): Message[] {
@@ -75,6 +76,78 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       await new Promise((r) => setTimeout(r, 15));
     }
   };
+
+  it("accepts matching late terminal frames once after reopening the native segment store", async () => {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Native segments");
+    const sent = await hub.store.sendMessage("owner", {
+      conversationId: chat.id, clientMsgId: "segment_start", text: "Start", attachments: [], mentions: ["alpha"],
+    });
+    const card = (index: number, text: string, phase = "working") => [{
+      type: "card" as const, elements: [{ type: "markdown" as const, text }],
+      extra: { nativeRunSegment: { index }, nativeRun: {
+        version: 1, id: "run_fixture", revision: 1, phase, startedAt: 1, updatedAt: 1,
+        count: 0, completed: 0, failed: 0, truncated: false,
+      } },
+    }];
+    const segment = (index: number) => ({
+      id: `msg_segment_${index}`, version: 1, conversationId: chat.id,
+      replyTo: sent.message.id, status: "streaming" as const, blocks: card(index, "Partial"),
+    });
+    await hub.store.publishBotMessage("alpha", segment(0));
+    await expect(hub.store.db.transaction(async () => {
+      await hub.store.publishBotMessageInTransaction("alpha", segment(1));
+      throw new Error("fixture seal rollback");
+    })).rejects.toThrow("fixture seal rollback");
+    const rolledBack = await hub.store.db.get("SELECT status, version, auto_sealed_version FROM messages WHERE id=?", [segment(0).id]);
+    expect(rolledBack).toEqual({ status: "streaming", version: 1, auto_sealed_version: null });
+    for (let index = 1; index < 4; index++) await hub.store.publishBotMessage("alpha", segment(index));
+    const late = { ...segment(0), version: 2, status: "complete" as const, blocks: card(0, "Final", "done") };
+    const reopened = await HubStore.open(path.join(root, "hub"));
+    try {
+      // A rejected transaction must retain the exception for the next attempt.
+      await expect(reopened.db.transaction(async () => {
+        await reopened.publishBotMessageInTransaction("alpha", late);
+        throw new Error("fixture rollback");
+      })).rejects.toThrow("fixture rollback");
+      const stale = await reopened.publishBotMessage("alpha", { ...late, version: 1 });
+      expect(stale.version).toBe(2);
+      expect(blocksText(stale.blocks)).not.toContain("Final");
+      const accepted = await reopened.publishBotMessage("alpha", late);
+      expect(accepted.version).toBe(3);
+      expect(blocksText(accepted.blocks)).toContain("Final");
+      expect(await reopened.publishBotMessage("alpha", { ...late, blocks: card(0, "Duplicate", "done") })).toEqual(accepted);
+      expect(await reopened.publishBotMessage("alpha", { ...segment(1), version: 2, status: "deleted", blocks: [] }))
+        .toMatchObject({ version: 3, status: "deleted", blocks: [] });
+      expect(await reopened.publishBotMessage("alpha", { ...late, ...segment(1), version: 2, status: "complete" }))
+        .toMatchObject({ version: 3, status: "deleted" });
+      const newest = await reopened.db.get<{ status: string }>("SELECT status FROM messages WHERE id=?", [segment(3).id]);
+      expect(newest?.status).toBe("streaming");
+      const marked = () => reopened.db.all("SELECT id FROM messages WHERE auto_sealed_version IS NOT NULL");
+      expect(await marked()).toEqual([{ id: segment(2).id }]);
+      await reopened.db.run("DELETE FROM messages WHERE id=?", [segment(2).id]);
+      expect(await marked()).toEqual([]);
+    } finally {
+      await reopened.db.close();
+    }
+  });
+
+  it("migrates old message rows without inventing a same-version exception", async () => {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Legacy message");
+    const input = {
+      id: "msg_legacy_done", version: 2, conversationId: chat.id,
+      status: "complete" as const, blocks: [{ type: "text" as const, text: "Saved reply" }],
+    };
+    const original = await hub.store.publishBotMessage("alpha", input);
+    await hub.store.db.exec("ALTER TABLE messages DROP COLUMN auto_sealed_version");
+    const reopened = await HubStore.open(path.join(root, "hub"));
+    try {
+      expect(await reopened.db.get("SELECT auto_sealed_version FROM messages WHERE id=?", [input.id]))
+        .toEqual({ auto_sealed_version: null });
+      expect(await reopened.publishBotMessage("alpha", { ...input, status: "deleted", blocks: [] })).toEqual(original);
+    } finally {
+      await reopened.db.close();
+    }
+  });
 
   async function ownerHeaders(): Promise<{ Authorization: string; "Content-Type": string }> {
     const device = { deviceId: "owner_dev", name: "owner", platform: "web" as const, publicKey };
