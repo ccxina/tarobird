@@ -108,7 +108,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       .catch(() => undefined);
   }
   const quotaEngine = quotaEngineSchema.safeParse(options.engine);
-  const channel = new GatewayChannel(new GatewayTransport({ ...options, engineQuotaAccountMatch: quotaEngine.success }));
+  const channel = new GatewayChannel(new GatewayTransport({ ...options, engineQuotaAccountMatch: quotaEngine.success, externalRouteAlertUnconfigured: !options.notifyRouteAlert }));
   let disconnecting = false;
   let queueAdmissionPaused = false;
   const admissionPaused = () => queueAdmissionPaused || options.isQueueAdmissionPaused?.() === true;

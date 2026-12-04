@@ -11,7 +11,7 @@ export const routeMonitorSchema = z.object({ routes: routesSchema, botId: idSche
 export const routeAlertSchema = z.object({ id: idSchema, route: routeNameSchema, label: z.string().max(40).optional(), url: z.string().url().optional(), since: z.number().int().nonnegative(), text: z.string().max(1000) }).strict();
 export type RouteAlert = z.infer<typeof routeAlertSchema>;
 export type RouteMonitorConfig = z.infer<typeof routeMonitorSchema>;
-const stateSchema = z.record(z.string(), z.object({ since: z.number(), hub: z.boolean(), feishu: z.boolean() }));
+const stateSchema = z.record(z.string(), z.object({ since: z.number(), hub: z.boolean(), feishu: z.boolean(), externalUnconfigured: z.literal(true).optional() }));
 const FAILURE_THRESHOLD_MS = 5 * 60_000;
 /** Trust only this route's explicit CA, retaining hostname verification. This
  * is an availability probe, not the signed identity proof used for pairing. */
@@ -40,7 +40,7 @@ function privateRouteHealth(route: Route): Promise<unknown> {
 }
 export class RouteMonitor {
   private timer?: ReturnType<typeof setInterval>; private pending?: Promise<void>; private stopped = false;
-  constructor(private store: HubStore, private config: RouteMonitorConfig, private hubPublicKey: string, private notifyFeishu: (botId: string, alert: RouteAlert) => Promise<void>, private probe: (url: string, route: Route) => Promise<boolean> = async (url, route) => {
+  constructor(private store: HubStore, private config: RouteMonitorConfig, private hubPublicKey: string, private notifyExternal: (botId: string, alert: RouteAlert) => Promise<void | "unconfigured">, private probe: (url: string, route: Route) => Promise<boolean> = async (url, route) => {
     if (route.certificateAuthority && new URL(route.url).protocol === "https:") {
       const result = z.object({ ok: z.literal(true), publicKey: z.string() }).parse(await privateRouteHealth(route));
       return result.publicKey === this.hubPublicKey;
@@ -74,8 +74,18 @@ export class RouteMonitor {
         outage.hub = true; await persist(); await this.store.audit("route.failed", "hub", { route: route.name, url: route.url, since: outage.since });
       }
       if (!outage.feishu) {
-        try { await this.notifyFeishu(this.config.botId, alert); outage.feishu = true; await persist(); }
-        catch { this.warning("route_alert_delivery_pending"); }
+        try {
+          if (await this.notifyExternal(this.config.botId, alert) === "unconfigured") {
+            if (!outage.externalUnconfigured) {
+              outage.externalUnconfigured = true;
+              this.warning("route_alert_external_unconfigured");
+            }
+          } else {
+            delete outage.externalUnconfigured;
+            outage.feishu = true;
+            await persist();
+          }
+        } catch { this.warning("route_alert_delivery_pending"); }
       }
     }
     for (const stored of Object.keys(state)) if (!this.config.routes.some((route) => stored === `${route.name}:${route.url}`)) delete state[stored];
