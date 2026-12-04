@@ -204,12 +204,17 @@ tarobot init --name "Mac mini"
 tarobot doctor
 tarobot service install
 tarobot start
-tarobot pair --lan
+# 直接在主机本机的浏览器打开（无需原生 App；注意 127.0.0.1 仅在主机本机有效）：
+tarobot pair --browser
+# 或从其他设备的浏览器通过受信任 HTTPS（需在 config.json 的 origins 中列出精确来源）打开：
+# tarobot pair --browser --url https://hub.example.com:8443
+# 或局域网配对手机：
+# tarobot pair --lan
 tarobot devices pending
 tarobot devices approve 12345678
 ```
 
-将 `12345678` 换成手机实际显示的配对码。也可以用 `tarobot run` 在终端前台运行，关闭该进程就会停止主机。安装服务后，`tarobot start` 会启动后台服务，命令结束后主机继续在线。用 `tarobot status`、`tarobot doctor`、`tarobot logs` 查看状态与排查问题。
+将 `12345678` 换成浏览器或手机实际显示的配对码。本机与远程浏览器 HTTPS / `origins` 配置及撤销浏览器（`tarobot devices revoke <deviceId> --yes`）详见[在浏览器中使用 TaroBird](client/web-client.zh-CN.md)。也可以用 `tarobot run` 在终端前台运行，关闭该进程就会停止主机。安装服务后，`tarobot start` 会启动后台服务，命令结束后主机继续在线。用 `tarobot status`、`tarobot doctor`、`tarobot logs` 查看状态与排查问题。
 
 当前用户服务通常在用户登录后启动；电脑需要保持唤醒和网络可达，关机或退出登录会影响在线状态。跨网连接仍需可达的 Tailscale 或已配置的 VPS 中转，配对命令不会自动部署中转。
 

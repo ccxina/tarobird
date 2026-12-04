@@ -399,7 +399,12 @@ For a host without a desktop window, use the [TaroBird CLI](#headless-host-tarob
 
 ## Headless host (TaroBird CLI)
 
-Install the TaroBird CLI on a computer or server to run a host without the desktop App; phones still connect, send tasks and receive files. Assistants that can run commands, such as Dot or Grok, can also use the CLI to put TaroBird's Bots to work. [Installation and commands (中文)](docs/host-cli.md) · [Details](docs/details.md#run-a-host-without-a-desktop-window)
+Install the TaroBird CLI on a computer or server to run a host without the desktop App. You do not need to install a native App first: the host serves the full web client directly, and you can pair a browser straight from the server terminal (as well as pair phones later).
+
+- **Open in a browser on the host itself:** run `tarobot pair --browser`, open the printed `http://127.0.0.1:<port>/#pair=...` link in a browser on that same machine, click **Pair this device**, and run `tarobot devices approve <8-digit-code>` (note: `127.0.0.1` opened on a laptop points to the laptop, not a remote server).
+- **Open in a browser from another device:** configure a trusted HTTPS origin in `config.json` (`"origins"`), run `tarobot pair --browser --url https://<your-host>[:port]` (or `--cloudflare`), open the link on your laptop or phone, and approve the 8-digit code with `tarobot devices approve <8-digit-code>`.
+
+Assistants that can run commands, such as Dot or Grok, can also use the CLI to put TaroBird's Bots to work. [Web client guide](docs/client/web-client.md) · [Installation and commands (中文)](docs/host-cli.md) · [Details](docs/details.md#run-a-host-without-a-desktop-window)
 
 ## Bot isolation and sharing
 
