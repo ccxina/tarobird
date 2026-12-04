@@ -1,6 +1,6 @@
 import { screenRtcApplyStartBitrate, screenRtcCodecs, screenRtcConfiguration, screenRtcGather, screenRtcHdSupported } from '../../src/client-protocol/screen-rtc-browser.ts';
 import { SCREEN_MAX_CONTROL_BYTES } from '../../src/client-protocol/remote-screen.ts';
-import { SCREEN_RTC_HD_H264_MAX_FPS, SCREEN_RTC_HD_MAX_FPS, SCREEN_RTC_INPUT_CHANNEL } from '../../src/client-protocol/screen-rtc.ts';
+import { SCREEN_RTC_HD_H264_MAX_FPS, SCREEN_RTC_HD_MAX_FPS, SCREEN_RTC_INPUT_CHANNEL, screenRtcEncoderName } from '../../src/client-protocol/screen-rtc.ts';
 import { screenRtcBitrateBudget } from '../../src/client-protocol/screen-quality.ts';
 
 const SEND_META_EVERY_MS = 40;
@@ -251,9 +251,7 @@ export class ScreenRtcSender {
       if (this.abort.signal.aborted) return;
       for (const stat of report.values()) {
         if (stat.type === 'outbound-rtp' && stat.kind === 'video') {
-          if (typeof stat.encoderImplementation === 'string' && stat.encoderImplementation.length > 0 && stat.encoderImplementation.length <= 64) {
-            this.encoderImpl = stat.encoderImplementation;
-          }
+          this.encoderImpl = screenRtcEncoderName(stat.encoderImplementation);
           if (typeof stat.powerEfficientEncoder === 'boolean') {
             this.powerEfficient = stat.powerEfficientEncoder;
           }
