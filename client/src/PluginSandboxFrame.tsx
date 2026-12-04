@@ -1,5 +1,6 @@
 import { useCanvasNodeConsent } from "./CanvasNodeConsent.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { LOCAL_PLUGIN_PROOF_CAPABILITY } from "../../src/client-protocol/local-plugin-package.js";
 import { PLUGIN_HOST_PROTOCOL } from "../../src/client-protocol/plugins.js";
 import {
   isPinnedCanvas,
@@ -25,7 +26,8 @@ export { handlePluginHostMessage, isPluginSandboxSupported } from "./plugin-sand
 /** Until arbitrary HTML has an independently verified runtime, only known
  * reviewed official artifacts may execute: either compiled-in SHA-256-pinned
  * plugins or entries from a minisign-verified official catalog whose exact
- * manifest, sizeBytes, and SHA-256 were verified by the Host and client.
+ * manifest, sizeBytes, and SHA-256 were verified, or an independently signed
+ * local package whose original manifest was verified by the paired Host.
  * Local-dev folders, unsigned third-party HTML, and unverified localStorage
  * records receive no guest frame. */
 function isReviewedPlugin(plugin: InstalledPluginRecord, registry: PluginRegistry): boolean {
@@ -80,6 +82,20 @@ export function PluginSandboxFrame({
   const [verifyingCatalog, setVerifyingCatalog] = useState(false);
   const [catalogCheckAttempted, setCatalogCheckAttempted] = useState(false);
 
+  const canVerifyFile = connectionState?.status === "online"
+    && connectionState.hostCapabilities?.includes(LOCAL_PLUGIN_PROOF_CAPABILITY);
+  const [fileError, setFileError] = useState<"invalid" | "unavailable">();
+  useEffect(() => {
+    setFileError(undefined);
+    if (admitted || !supported || !plugin.enabled || !plugin.bundleHtml || !plugin.fileSignature || !connection || !canVerifyFile) return;
+    let cancelled = false;
+    void activeRegistry.recheckInstalledFile(plugin, (manifestJson, signature) => connection.verifyLocalPluginProof(manifestJson, signature))
+      .catch((error: unknown) => {
+        if (!cancelled) setFileError(error instanceof Error && error.message === "local_plugin_untrusted" ? "invalid" : "unavailable");
+      });
+    return () => { cancelled = true; };
+  }, [admitted, supported, plugin, connection, canVerifyFile, activeRegistry]);
+
   const awaitingCatalogCheck = !admitted
     && supported
     && plugin.sourceKind === "official"
@@ -90,7 +106,7 @@ export function PluginSandboxFrame({
       || (connectionState?.status === "online" && !!connectionState.officialPluginCatalogAvailable));
 
   useEffect(() => {
-    if (admitted || !supported || plugin.sourceKind !== "official" || catalogVerified || catalogCheckAttempted) return;
+    if (plugin.fileSignature || admitted || !supported || plugin.sourceKind !== "official" || catalogVerified || catalogCheckAttempted) return;
     if (!connection || connectionState?.status !== "online" || !connectionState.officialPluginCatalogAvailable) return;
     let cancelled = false;
     setVerifyingCatalog(true);
@@ -325,6 +341,14 @@ export function PluginSandboxFrame({
     );
   }
 
+  if (bundleReady && !admitted && plugin.fileSignature) {
+    return <div className="plugin-sandbox-unavailable" role="status">{
+      fileError === "invalid" ? t("插件签名验证失败，无法打开。")
+        : fileError === "unavailable" ? t("当前无法验证插件包签名。请连接支持插件验证的主机后重试。")
+        : canVerifyFile || connectionState?.status === "connecting"
+        ? t("正在加载插件沙箱…") : t("请连接支持插件文件验签的主机，再打开此插件。")
+    }</div>;
+  }
   if (bundleReady && !admitted && !verifyingCatalog && !awaitingCatalogCheck) {
     return <div className="plugin-sandbox-unavailable" role="status">{t("此版本暂不运行未经审核的 HTML 插件。")}</div>;
   }

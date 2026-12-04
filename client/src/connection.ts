@@ -53,6 +53,8 @@ import { SAVED_WORKSPACES_CAPABILITY } from "../../src/client-protocol/saved-wor
 import { WORKBENCH_HOST_COPY_CAPABILITY } from "../../src/client-protocol/workbench-host-copy.js";
 import { WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_CAPABILITY, workbenchCommandFrameSchema, workbenchCancelFrameSchema, type WorkbenchCommandFrame, type WorkbenchCancelFrame } from "../../src/client-protocol/workbench.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentEventFrameSchema, type CanvasAgentEventFrame } from "../../src/client-protocol/infinite-canvas.js";
+import { LOCAL_PLUGIN_PROOF_CAPABILITY } from "../../src/client-protocol/local-plugin-package.js";
+import { sha256Hex } from "../../src/client-protocol/plugins.js";
 import { OFFICIAL_PLUGIN_CATALOG_CAPABILITY, officialPluginCatalogResponseSchema, type OfficialPluginCatalogResponse } from "../../src/client-protocol/plugin-catalog.js";
 import { CONVERSATION_BATCH_CAPABILITY, conversationBatchResultSchema, type ConversationBatch } from '../../src/client-protocol/conversation-batch.js';
 import { groupReplyWireFrame, changedGroupReply } from "./group-reply-guard.js";
@@ -2219,6 +2221,14 @@ export class HubConnection {
     return source;
   }
   get downloadCheckpoints() { return this.cache.downloadCheckpoints(this.identity); }
+  async verifyLocalPluginProof(manifestJson: string, signature: string): Promise<void> {
+    if (!this.state.hostCapabilities?.includes(LOCAL_PLUGIN_PROOF_CAPABILITY)) throw new Error("local_plugin_verifier_unavailable");
+    const reply = await this.httpRequest<{ manifestSha256?: unknown }>("/api/plugins/local-file-proof", {
+      method: "POST", body: JSON.stringify({ manifestJson, signature }),
+    });
+    if (reply?.manifestSha256 !== await sha256Hex(manifestJson)) throw new Error("local_plugin_untrusted");
+  }
+
   async fetchOfficialPluginCatalog(refresh = true): Promise<OfficialPluginCatalogResponse> {
     if (!this.state.officialPluginCatalogAvailable) throw new Error("official_plugin_catalog_unavailable");
     const raw = await this.httpRequest<unknown>(`/api/plugins/official-catalog?refresh=${refresh ? "1" : "0"}`, {

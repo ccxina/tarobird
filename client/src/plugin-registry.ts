@@ -1,4 +1,5 @@
 import "./plugin-crypto.js";
+import { compareLocalPluginVersions, localPluginPackageSchema, MAX_LOCAL_PLUGIN_FILE_BYTES, MAX_LOCAL_PLUGIN_MANIFEST_BYTES, MAX_LOCAL_PLUGIN_SIGNATURE_BYTES } from "../../src/client-protocol/local-plugin-package.js";
 import { version as CLIENT_APP_VERSION } from "../package.json";
 import { isElectron } from "./desktop-bridge.js";
 import canvasArtifact from "./infinite-canvas-artifact.json";
@@ -120,6 +121,9 @@ export type InstalledPluginRecord = {
   bundleHtml: string;
   enabled: boolean;
   installedAt: number;
+  /** Rechecked against the paired Host's updater key on a fresh App session. */
+  fileSignature?: string;
+  fileManifestJson?: string;
   sourceKind: "official" | "third-party" | "local-dev";
   grantedCapabilities: PluginCapability[];
   grantedDomains: string[];
@@ -151,6 +155,9 @@ export type PluginInstallGrantOptions = {
   grantedCapabilities?: readonly PluginCapability[];
   grantedDomains?: readonly string[];
 };
+
+export type FileProofVerifier = (manifestJson: string, signature: string) => Promise<void>;
+type FileReview = { epoch: number; signature?: string; manifestJson?: string; manifest: string; previous?: number };
 
 export type PluginStoreState = {
   allowThirdParty: boolean;
@@ -417,6 +424,7 @@ interface PluginInstallAdmission {
   readonly scope: string;
   readonly key: string;
   invalidated: boolean;
+  checkFileReview?: () => void;
 }
 
 export class PluginRegistry {
@@ -433,6 +441,9 @@ export class PluginRegistry {
    * change) never overwrite an already-installed device's manifest proof. Populated ONLY by
    * `applyOfficialCatalogResponse`, never by localStorage cache. */
   private verifiedOfficialManifests = new Set<string>();
+  private scopeEpoch = 0;
+  private readonly fileReviews = new WeakMap<PluginCatalogEntry, FileReview>();
+  private readonly verifiedFileSignatures = new Map<string, string>();
   private scopeId: string;
   private idbStoredIds = new Set<string>();
   private state: PluginStoreState;
@@ -549,8 +560,10 @@ export class PluginRegistry {
     const clean = scopeId.trim() || "default";
     if (this.scopeId === clean) return;
     this.scopeId = clean;
+    this.scopeEpoch++;
     this.inlineOfficialPending.clear();
     this.verifiedOfficialManifests.clear();
+    this.verifiedFileSignatures.clear();
     this.officialCatalog = this.loadOfficialCatalogDisplayCache();
     this.state = this.load();
     for (const listener of this.listeners) listener();
@@ -612,7 +625,8 @@ export class PluginRegistry {
       && JSON.stringify(entry.manifest) === JSON.stringify(record.manifest)
       && (entry.bundleHtml === undefined || entry.bundleHtml === record.bundleHtml));
     if (bundledMatch) return true;
-    return this.matchesVerifiedOfficialManifest(record.manifest);
+    return this.matchesVerifiedOfficialManifest(record.manifest)
+      || (!!record.fileSignature && this.verifiedFileSignatures.get(JSON.stringify(record.manifest)) === record.fileSignature);
   }
 
   /** Whether an installed record is the verified official Infinite Canvas plugin. */
@@ -779,6 +793,9 @@ export class PluginRegistry {
             manifest: manifest.data,
             bundleHtml,
             enabled: item.enabled !== false,
+            ...(typeof item.fileSignature === "string" && item.fileSignature.length <= MAX_LOCAL_PLUGIN_SIGNATURE_BYTES
+              && typeof item.fileManifestJson === "string" && item.fileManifestJson.length <= MAX_LOCAL_PLUGIN_MANIFEST_BYTES
+              ? { fileSignature: item.fileSignature, fileManifestJson: item.fileManifestJson } : {}),
             installedAt: typeof item.installedAt === "number" ? item.installedAt : Date.now(),
             sourceKind,
             grantedCapabilities: intersectReviewedCapabilities(manifest.data.capabilities, item.grantedCapabilities ?? []),
@@ -937,7 +954,8 @@ export class PluginRegistry {
     const effectivePlatform = platform ?? current.manifest.platforms[0] ?? "desktop";
     const entry = this.catalogForPlatform(effectivePlatform, overrides).find((item) => item.manifest.id === pluginId);
     if (!entry) return undefined;
-    const cmp = comparePluginVersions(entry.manifest.version, current.manifest.version);
+    const compareVersions = current.fileSignature ? compareLocalPluginVersions : comparePluginVersions;
+    const cmp = compareVersions(entry.manifest.version, current.manifest.version);
     if (cmp > 0) return entry;
     if (
       cmp === 0
@@ -1029,6 +1047,7 @@ export class PluginRegistry {
   private assertInstallCurrent(admission: PluginInstallAdmission): void {
     if (admission.invalidated) throw new Error("plugin_install_cancelled");
     if (admission.scope !== this.scopeId) throw new Error("plugin_scope_changed");
+    admission.checkFileReview?.();
   }
 
   private assertNotReservedOfficialId(pluginId: string): void {
@@ -1118,8 +1137,21 @@ export class PluginRegistry {
     const requested = pluginManifestSchema.parse(entry.manifest);
     const pinned = this.resolvePinnedCatalogEntry(requested, options);
     const manifest = pluginManifestSchema.parse(pinned.manifest);
+    return this.installVerifiedEntry(entry, pinned, manifest, options);
+  }
+
+  private installVerifiedEntry(
+    entry: PluginCatalogEntry, pinned: PluginCatalogEntry, manifest: PluginManifest,
+    options?: PluginInstallGrantOptions, fileReview?: FileReview,
+  ): Promise<InstalledPluginRecord> {
     if (!manifest.official && !this.state.allowThirdParty) throw new Error("plugin_third_party_disabled");
     return this.runInstall(manifest.id, async admission => {
+      if (fileReview) {
+        admission.checkFileReview = () => {
+          if (this.state.installed[manifest.id]?.installedAt !== fileReview.previous) throw new Error("plugin_install_cancelled");
+        };
+        this.assertInstallCurrent(admission);
+      }
       const bundleHtml = entry.bundleHtml
         ?? (options?.loadArtifact
           ? await options.loadArtifact(pinned)
@@ -1141,12 +1173,122 @@ export class PluginRegistry {
       return this.commitInstall(admission, {
         manifest,
         bundleHtml,
+        ...(fileReview?.signature ? { fileSignature: fileReview.signature, fileManifestJson: fileReview.manifestJson } : {}),
         enabled: this.state.installed[manifest.id]?.enabled ?? true,
         sourceKind: manifest.official ? "official" : "third-party",
         grantedCapabilities: reviewedCapabilities,
         grantedDomains: reviewedDomains,
       }, manifest.official);
     });
+  }
+
+  /** Known catalog files retain the catalog's compatibility requirements. A separately
+   * signed unlisted file can use the normal sandbox, never a reserved Host integration. */
+  private matchFileManifest(manifest: PluginManifest, options?: PluginInstallGrantOptions): PluginCatalogEntry | undefined {
+    const platform = options?.compatibilityContext?.platform ?? "desktop";
+    const context = this.buildCompatibilityContext(platform, options?.compatibilityContext);
+    if (!context.sandboxSupported || !manifest.platforms.includes(platform)) throw new Error("plugin_incompatible");
+    if (!manifest.official || ["constructor", "prototype", "__proto__"].includes(manifest.id)) throw new Error("local_plugin_untrusted");
+    const published = this.officialCatalog.entries.find(entry => entry.manifest.id === manifest.id);
+    if (this.catalog.some(entry => entry.manifest.id === manifest.id)
+        || (published && compareLocalPluginVersions(manifest.version, published.manifest.version) <= 0)) {
+      return this.resolvePinnedCatalogEntry(manifest, options);
+    }
+    if (published) {
+      if (!this.officialCatalog.runtimeVerified) throw new Error("plugin_catalog_unverified");
+      if (!evaluateOfficialPluginCompatibility({ manifest, compatibility: published.compatibility }, context).compatible) {
+        throw new Error("plugin_incompatible");
+      }
+    }
+    if (manifest.requiresHost || manifest.capabilities.some(cap => cap === "canvas.agent" || cap === "workbench.canvas")) {
+      throw new Error("plugin_incompatible");
+    }
+    return undefined;
+  }
+
+  async prepareFilePackage(
+    file: File, verifyProof?: FileProofVerifier, options?: PluginInstallGrantOptions,
+  ): Promise<PluginCatalogEntry> {
+    const epoch = this.scopeEpoch;
+    if (file.size > MAX_LOCAL_PLUGIN_FILE_BYTES) throw new Error("local_plugin_too_large");
+    const bytes = await file.arrayBuffer();
+    if (bytes.byteLength !== file.size || bytes.byteLength > MAX_LOCAL_PLUGIN_FILE_BYTES) throw new Error("local_plugin_too_large");
+    let html: string;
+    try { html = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw new Error("local_plugin_invalid"); }
+    let manifest: PluginManifest;
+    let signature: string | undefined;
+    let manifestJson: string | undefined;
+    if (!html.trimStart().startsWith("{")) {
+      const digest = await sha256Hex(html);
+      const platform = options?.compatibilityContext?.platform ?? "desktop";
+      const candidates = this.catalogForPlatform(platform, options?.compatibilityContext).filter(entry =>
+        entry.manifest.official && (!entry.remoteCatalog || this.officialCatalog.runtimeVerified)
+        && entry.manifest.artifact.sizeBytes === file.size && entry.manifest.artifact.sha256.toLowerCase() === digest);
+      if (candidates.length !== 1) throw new Error("local_plugin_untrusted");
+      manifest = candidates[0]!.manifest;
+    } else {
+      try {
+        const pkg = localPluginPackageSchema.parse(JSON.parse(html.trimStart()));
+        manifest = pkg.manifest; signature = pkg.signature; manifestJson = pkg.manifestJson; html = pkg.bundleHtml;
+      } catch { throw new Error("local_plugin_invalid"); }
+    }
+    const matched = this.matchFileManifest(manifest, options);
+    const key = JSON.stringify(manifest);
+    const previous = this.state.installed[manifest.id];
+    const versionOrder = previous && compareLocalPluginVersions(manifest.version, previous.manifest.version);
+    if (versionOrder !== undefined && versionOrder < 0) throw new Error("local_plugin_older_version");
+    if (new TextEncoder().encode(html).byteLength !== manifest.artifact.sizeBytes) throw new Error("plugin_size_mismatch");
+    if (!await verifyPluginArtifactHash(html, manifest.artifact.sha256)) throw new Error("plugin_hash_mismatch");
+    if (!matched && !signature) throw new Error("local_plugin_untrusted");
+    if (signature && manifestJson) {
+      if (!verifyProof) throw new Error("local_plugin_verifier_unavailable");
+      await verifyProof(manifestJson, signature);
+    }
+    if (epoch !== this.scopeEpoch) throw new Error("plugin_scope_changed");
+    if (previous && versionOrder === 0) {
+      if (JSON.stringify(previous.manifest) !== key) throw new Error("local_plugin_version_conflict");
+      // Re-importing the same valid file can repair a missing or corrupt stored bundle.
+      if (previous.bundleHtml === html && previous.sourceKind === "official") throw new Error("local_plugin_already_installed");
+    }
+    const entry = { manifest, bundleHtml: html };
+    this.fileReviews.set(entry, { epoch, manifest: key, manifestJson, signature, previous: previous?.installedAt });
+    return entry;
+  }
+
+  async installFilePackage(entry: PluginCatalogEntry, options?: PluginInstallGrantOptions, verifyProof?: FileProofVerifier): Promise<InstalledPluginRecord> {
+    const review = this.fileReviews.get(entry);
+    const manifest = pluginManifestSchema.parse(entry.manifest);
+    if (!review || review.epoch !== this.scopeEpoch || review.manifest !== JSON.stringify(manifest) || !entry.bundleHtml) throw new Error("plugin_install_cancelled");
+    const matched = this.matchFileManifest(manifest, options);
+    if (!matched && !review.signature) throw new Error("local_plugin_untrusted");
+    if (review.signature && review.manifestJson) {
+      if (!verifyProof) throw new Error("local_plugin_verifier_unavailable");
+      await verifyProof(review.manifestJson, review.signature);
+      if (review.epoch !== this.scopeEpoch) throw new Error("plugin_scope_changed");
+      this.verifiedFileSignatures.set(review.manifest, review.signature);
+    }
+    return this.installVerifiedEntry(entry, matched ?? entry, manifest, options, matched ? { ...review, signature: undefined } : review);
+  }
+
+  async recheckInstalledFile(record: InstalledPluginRecord, verifyProof: FileProofVerifier): Promise<void> {
+    if (!record.fileSignature || !record.fileManifestJson || !this.isActive(record)) return;
+    const scope = this.scopeId;
+    // Catalog entries may have advanced after this installation. Revalidate the
+    // signed installed version, independently of what is offered for a new install.
+    if (record.manifest.id === OFFICIAL_CANVAS_PLUGIN_ID
+        || record.manifest.requiresHost || record.manifest.capabilities.some(cap => cap === "canvas.agent" || cap === "workbench.canvas")) {
+      throw new Error("local_plugin_untrusted");
+    }
+    let signed: PluginManifest;
+    try { signed = pluginManifestSchema.parse(JSON.parse(record.fileManifestJson)); }
+    catch { throw new Error("local_plugin_untrusted"); }
+    if (JSON.stringify(signed) !== JSON.stringify(record.manifest)) throw new Error("local_plugin_untrusted");
+    await verifyProof(record.fileManifestJson, record.fileSignature);
+    if (scope !== this.scopeId || !this.isActive(record)) return;
+    this.verifiedFileSignatures.set(JSON.stringify(record.manifest), record.fileSignature);
+    this.state = { ...this.state };
+    for (const listener of this.listeners) listener();
   }
 
   /** Validates a local development folder's manifest and bundle without installing

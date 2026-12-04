@@ -690,6 +690,9 @@ describe("OfficialPluginCatalogService & Hub endpoints", () => {
     const unauth = await fetch(`${hub.url}/api/plugins/official-catalog`);
     expect(unauth.status).toBe(401);
 
+    const unauthFile = await fetch(`${hub.url}/api/plugins/local-file-proof`, { method: "POST", body: "{}" });
+    expect(unauthFile.status).toBe(401);
+
     const unauthArtifact = await fetch(`${hub.url}/api/plugins/artifacts/tarobird.weather/1.0.0/bundle.html`);
     expect(unauthArtifact.status).toBe(401);
   });
@@ -1043,5 +1046,123 @@ describe("scripts/official-plugin-catalog.mjs CLI", () => {
     await expect(execFileAsync(process.execPath, [
       script, "build", "--spec", badContribSpecPath, "--out", path.join(dir, "bad-contrib-out.json"),
     ])).rejects.toThrow();
+  });
+});
+
+describe("local file installation", () => {
+  const html = "<main>Local plugin</main>";
+  const options = { compatibilityContext: { platform: "desktop" as const, sandboxSupported: true } };
+  const manifest = makeTestPluginEntry({
+    id: "sample.private-plugin", name: "Sample", version: "1.0.0", html, downloadUrl: "",
+  }).manifest;
+  const file = (data: unknown) => new File([JSON.stringify(data)], "sample.tarobird-plugin");
+  const bundle = { schemaVersion: 1, manifestJson: JSON.stringify(manifest), bundleHtml: html, signature: "fixture-proof" };
+  const verified = async () => {};
+
+  it("requires an authenticated proof for an unlisted file and leaves the previous install intact on failure", async () => {
+    const registry = new PluginRegistry({ storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
+    await expect(registry.prepareFilePackage(file({ schemaVersion: 1, manifest, bundleHtml: html }), undefined, options)).rejects.toThrow("local_plugin_untrusted");
+    const reviewed = await registry.prepareFilePackage(file(bundle), verified, options);
+    expect(registry.getSnapshot().installed[manifest.id]).toBeUndefined();
+    const accepted = await registry.installFilePackage(reviewed, options, verified);
+    expect(registry.isVerifiedOfficialRecord(accepted)).toBe(true);
+    const next = { ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "1.1.0" }) };
+    const pending = await registry.prepareFilePackage(file(next), verified, options);
+    await expect(registry.installFilePackage(pending, options, async () => { throw new Error("local_plugin_untrusted"); })).rejects.toThrow("local_plugin_untrusted");
+    expect(registry.getSnapshot().installed[manifest.id]).toBe(accepted);
+    await expect(registry.prepareFilePackage(file(bundle), verified, options)).rejects.toThrow("local_plugin_already_installed");
+    const changedPermissions = { ...bundle, manifestJson: JSON.stringify({ ...manifest, capabilities: ["files.export"] }) };
+    await expect(registry.prepareFilePackage(file(changedPermissions), verified, options)).rejects.toThrow("local_plugin_version_conflict");
+    for (const version of ["0.9.0", "1.0.0-beta.12"]) {
+      const old = { ...bundle, manifestJson: JSON.stringify({ ...manifest, version }) };
+      await expect(registry.prepareFilePackage(file(old), verified, options)).rejects.toThrow("local_plugin_older_version");
+    }
+  });
+
+  it("preserves the previous installed bytes after an update fails to save", async () => {
+    const storage = createMemoryStorage();
+    const bundleStore = createMemoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore });
+    const initial = await registry.prepareFilePackage(file(bundle), verified, options);
+    const installed = await registry.installFilePackage(initial, options, verified);
+    const nextHtml = "<main>Updated</main>";
+    const nextManifest = makeTestPluginEntry({ id: manifest.id, version: "1.1.0", name: "Updated", html: nextHtml, downloadUrl: "" }).manifest;
+    const nextFile = file({ ...bundle, manifestJson: JSON.stringify(nextManifest), bundleHtml: nextHtml });
+    const update = await registry.prepareFilePackage(nextFile, verified, options);
+    storage.setItem = () => { throw new Error("quota"); };
+    await expect(registry.installFilePackage(update, options, verified)).rejects.toThrow("quota");
+    expect(registry.getPlugin(manifest.id)).toBe(installed);
+    const restored = new PluginRegistry({ storage, bundleStore });
+    await expect.poll(() => restored.getPlugin(manifest.id)?.bundleHtml).toBe(html);
+    await restored.recheckInstalledFile(restored.getPlugin(manifest.id)!, verified);
+    expect(restored.isVerifiedOfficialRecord(restored.getPlugin(manifest.id)!)).toBe(true);
+  });
+
+  it("binds permission review to the installation and Host that opened it", async () => {
+    const registry = new PluginRegistry({ scopeId: "first", storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
+    const first = await registry.prepareFilePackage(file(bundle), verified, options);
+    const second = await registry.prepareFilePackage(file(bundle), verified, options);
+    await registry.installFilePackage(second, options, verified);
+    await expect(registry.installFilePackage(first, options, verified)).rejects.toThrow("plugin_install_cancelled");
+    const newer = file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "1.1.0" }) });
+    const stale = await registry.prepareFilePackage(newer, verified, options);
+    registry.setScope("second");
+    registry.setScope("first");
+    await expect(registry.installFilePackage(stale, options, verified)).rejects.toThrow("plugin_install_cancelled");
+  });
+
+  it("retains the private installation when its ID is published, and accepts a newer signed preview", async () => {
+    const storage = createMemoryStorage(), bundleStore = createMemoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore });
+    const reviewed = await registry.prepareFilePackage(file(bundle), verified, options);
+    await registry.installFilePackage(reviewed, options, verified);
+    const restored = new PluginRegistry({ storage, bundleStore });
+    const entry = makeTestPluginEntry({
+      id: manifest.id, version: "1.1.0", name: "Published", html: "<main>Published</main>",
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/sample-v1.1.0/sample.html",
+    });
+    const bundledLater = new PluginRegistry({ storage, bundleStore, catalog: [{ manifest: entry.manifest }] });
+    await expect.poll(() => bundledLater.getPlugin(manifest.id)?.bundleHtml).toBe(html);
+    const previouslyInstalled = bundledLater.getPlugin(manifest.id)!;
+    await bundledLater.recheckInstalledFile(previouslyInstalled, verified);
+    expect(bundledLater.isVerifiedOfficialRecord(previouslyInstalled)).toBe(true);
+    restored.applyOfficialCatalogResponse({
+      schemaVersion: 1, source: "remote", catalogVersion: 1, hostVersion: "1.7.0", hostCapabilities: [], entries: [entry],
+    });
+    await expect.poll(() => restored.getPlugin(manifest.id)?.bundleHtml).toBe(html);
+    const original = restored.getPlugin(manifest.id)!;
+    expect(restored.isVerifiedOfficialRecord(original)).toBe(false);
+    await restored.recheckInstalledFile(original, verified);
+    expect(restored.isVerifiedOfficialRecord(original)).toBe(true);
+    const newer = file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "1.2.0" }) });
+    const preview = await restored.prepareFilePackage(newer, verified, options);
+    expect((await restored.installFilePackage(preview, options, verified)).manifest.version).toBe("1.2.0");
+    await restored.uninstall(manifest.id);
+    expect(restored.getPlugin(manifest.id)).toBeUndefined();
+  });
+
+  it("offers the published stable release for a signed preview even when the HTML is identical", async () => {
+    const registry = new PluginRegistry({ storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
+    const previewFile = file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "1.0.0-beta.2" }) });
+    const preview = await registry.prepareFilePackage(previewFile, verified, options);
+    await registry.installFilePackage(preview, options, verified);
+    const published = makeTestPluginEntry({
+      id: manifest.id, version: "1.0.0", name: "Sample", html,
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/sample-v1.0.0/sample.html",
+    });
+    registry.applyOfficialCatalogResponse({
+      schemaVersion: 1, source: "remote", catalogVersion: 1, hostVersion: "1.7.0", hostCapabilities: [], entries: [published],
+    });
+    const update = registry.hasUpdate(manifest.id, "desktop", options.compatibilityContext);
+    expect(update?.manifest.version).toBe("1.0.0");
+    const installed = await registry.install(update!, { ...options, loadArtifact: async () => html });
+    expect(installed.fileSignature).toBeUndefined();
+    expect(registry.hasUpdate(manifest.id, "desktop", options.compatibilityContext)).toBeUndefined();
+  });
+
+  it("preserves the reserved canvas integration and blocks unsupported runtimes", async () => {
+    const registry = new PluginRegistry({ storage: createMemoryStorage() });
+    await expect(registry.prepareFilePackage(file({ ...bundle, manifestJson: JSON.stringify({ ...manifest, id: "tarobird.infinite-canvas" }) }), verified, options)).rejects.toThrow("plugin_catalog_mismatch");
+    await expect(registry.prepareFilePackage(file(bundle), verified, { compatibilityContext: { sandboxSupported: false } })).rejects.toThrow("plugin_incompatible");
   });
 });

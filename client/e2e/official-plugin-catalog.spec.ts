@@ -9,6 +9,7 @@ import {
   type OfficialPluginCatalog,
   type OfficialPluginCatalogEntry,
 } from "../../src/client-protocol/plugin-catalog.js";
+import { pluginManifestSchema } from "../../src/client-protocol/plugins.js";
 import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { openWorkspacePage } from "./fixtures/mobile.js";
@@ -24,8 +25,8 @@ function createTestMinisignKeypair() {
   return { keyId, privateKey, encodedPublicKey };
 }
 
-function signMinisign(data: Buffer, keypair: ReturnType<typeof createTestMinisignKeypair>, catalogVersion: number) {
-  const trustedComment = `catalog:official-v1\tcatalog_version:${catalogVersion}\tfile:official-catalog.v1.json`;
+function signMinisign(data: Buffer, keypair: ReturnType<typeof createTestMinisignKeypair>, catalogVersion: number, purpose?: string) {
+  const trustedComment = purpose ?? `catalog:official-v1\tcatalog_version:${catalogVersion}\tfile:official-catalog.v1.json`;
   const digest = createHash("blake2b512").update(data).digest();
   const rawSig = cryptoSign(null, digest, keypair.privateKey);
   const globalSig = cryptoSign(
@@ -539,4 +540,69 @@ test.describe("Official Plugin Catalog Discovery & Updates (#385)", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+});
+
+test("a signed file opens before publication and rechecks its proof after reload", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1280, height: 820 });
+  const keys = createTestMinisignKeypair();
+  const hub = await HubServer.start({
+    stateDir: info.outputPath("private-file-hub"),
+    clientDir: path.resolve("dist"),
+    officialPluginCatalog: { publicKey: keys.encodedPublicKey, fetchImpl: async () => { throw new Error("catalog offline"); } },
+  });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha','fixture',1)");
+    await hub.store.createConversation("owner", ["alpha"], "文件安装验收", "local_file");
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await expect(page.getByRole("heading", { name: "文件安装验收", level: 1 })).toBeVisible({ timeout: 20000 });
+    const html = "<!doctype html><html><body><p id='file-demo'>Private file works</p></body></html>";
+    const manifest = pluginManifestSchema.parse(buildPluginEntry({
+      id: "sample.offline-panel", name: "Offline Panel", nameZh: "本地面板", version: "1.0.0", html, downloadUrl: "",
+    }).manifest);
+    const manifestJson = JSON.stringify(manifest, null, 2) + "\n";
+    const signature = signMinisign(Buffer.from(manifestJson), keys, 0, "purpose:tarobird-local-plugin-v1");
+    await openWorkspacePage(page, "插件市场");
+    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    const fileInput = modal.locator('input[type=file][accept*="tarobird-plugin"]');
+    const consent = modal.locator(".plugin-consent-box");
+    const choose = (sig: string) => fileInput.setInputFiles({
+      name: "panel.tarobird-plugin", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ schemaVersion: 1, manifestJson, bundleHtml: html, signature: sig })),
+    });
+    const proofBodies: unknown[] = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname === "/api/plugins/local-file-proof") proofBodies.push(request.postDataJSON());
+    });
+    await choose(signMinisign(Buffer.from(manifestJson), keys, 1));
+    await expect(modal.getByRole("alert")).toBeVisible();
+    await expect(consent).toHaveCount(0);
+    await choose(signature);
+    await expect(consent).toContainText("本地面板");
+    await consent.getByRole("button", { name: "确认并安装" }).click();
+    const card = modal.locator('[data-plugin-id="sample.offline-panel"][data-installed="true"]');
+    const openInstalled = async () => {
+      await card.getByRole("button", { name: "打开", exact: true }).click();
+      await expect.poll(async () => {
+        const guest = page.frames().find(frame => frame.url() === "about:srcdoc");
+        return guest?.evaluate(() => document.getElementById("file-demo")?.textContent).catch(() => null);
+      }).toBe("Private file works");
+    };
+    await openInstalled();
+    const calls = proofBodies.length;
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "文件安装验收", level: 1 })).toBeVisible();
+    await openWorkspacePage(page, "插件市场");
+    await modal.getByRole("tab", { name: /^已安装/ }).click();
+    await openInstalled();
+    expect(proofBodies.length).toBeGreaterThan(calls);
+    for (const body of proofBodies) expect(Object.keys(body as object).sort()).toEqual(["manifestJson", "signature"]);
+  } finally {
+    await page.close();
+    await hub.close();
+  }
 });

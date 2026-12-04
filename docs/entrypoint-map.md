@@ -5623,3 +5623,12 @@ support are negotiated separately. Focused tests include `hub-conversation-histo
   `relay-client-hello`, `relay-socket-lifecycle`, `multi-relay`,
   `host-cli-managed-relay`, `hub-host-routes`.
   Configuration and the portable node contract are in [Managed TLS relay](client/managed-relay.md).
+
+### Plugin marketplace file installation
+
+Local plugin file installs enter through the desktop plugin marketplace in
+`client/src/PluginsPanel.tsx`. The registry checks the file before permission
+  review and commits the verified bytes to the existing scoped plugin store.
+  Unlisted previews use the owner-authenticated `/api/plugins/local-file-proof`
+  endpoint and the desktop updater public key. See the
+  [file installation and packaging guide](client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file).

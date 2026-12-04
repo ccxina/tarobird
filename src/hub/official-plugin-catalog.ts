@@ -15,6 +15,7 @@ import {
 } from "../client-protocol/plugin-catalog.js";
 import { readCanvasArtifact } from "./canvas-artifact.js";
 import { MAX_MINISIGN_SIGNATURE_BYTES, parseMinisignPublicKey, verifyMinisignSignature } from "./minisign.js";
+import { verifyLocalPluginProof } from "./local-plugin-proof.js";
 import { HubError } from "./store.js";
 
 const MAX_CATALOG_JSON_BYTES = 2 * 1024 * 1024;
@@ -348,6 +349,17 @@ export class OfficialPluginCatalogService {
     const normalizedSha = sha256.toLowerCase();
     if (!SHA256_HEX.test(normalizedSha)) throw new HubError("not_found", 404);
     return path.join(this.catalogDir(), "artifacts", pluginId, version, normalizedSha, "bundle.html");
+  }
+
+  async verifyFileManifest(manifestJson: string, signature: string): Promise<string> {
+    const key = await this.resolveTrustedPublicKey();
+    if (!key) throw new HubError("local_plugin_verifier_unavailable", 503);
+    try {
+      verifyLocalPluginProof(manifestJson, signature, key);
+      return createHash("sha256").update(manifestJson, "utf8").digest("hex");
+    } catch {
+      throw new HubError("local_plugin_untrusted", 400);
+    }
   }
 
   private async resolveTrustedPublicKey(): Promise<string | undefined> {

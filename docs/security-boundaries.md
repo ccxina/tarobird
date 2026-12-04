@@ -1091,13 +1091,14 @@ keeps its logical junction path and its native ancestor-resource semantics.
 
 ## Sandboxed plugin system
 
-Desktop Chromium and Electron can run the reviewed HTML artifacts in the compiled
-catalog. The client checks the catalog digest and size when installing Infinite
-Canvas and when restoring its stored HTML. For an inline catalog plugin it also
-compares the manifest and executable HTML with the compiled entry before
-mounting. Unreviewed folder and third-party HTML receive no execution frame.
-The launcher also refuses mobile browsers, native iOS/Android WebViews and
-non-Chromium browsers. These restrictions apply to both new and saved installs.
+Desktop Chromium and Electron admit reviewed HTML from three sources: the
+compiled catalog, the verified official catalog, and an unlisted file signed
+with the existing desktop updater key for the local-file purpose. Each path
+checks executable byte length and SHA-256 against its trusted manifest. The
+last path also verifies the full original manifest bytes and displays its
+permissions before installation. Reopening it in a fresh App session requires
+a paired Host with the verification capability. An unsupported browser or
+native mobile WebView cannot run a saved installation.
 
 A trusted relay hosts the opaque plugin document. Both frames use
 `sandbox="allow-scripts"` without same-origin access. The relay's
@@ -1110,14 +1111,11 @@ The Electron session also filters guest requests. These controls were checked
 using harmless local documents, inert workers and resource hints. No live
 WebRTC transport or external DNS traffic was used to certify a network firewall.
 
-Today only the two built-in plugins whose bytes are pinned by SHA-256 (Quick
-Scratchpad and Infinite Canvas) get an execution frame, and only in desktop
-Chromium and Electron. That App-side gate is what keeps the following gap
-closed: a child frame the guest creates at runtime runs in a realm the
-WebRTC-global lockdown has not patched, and WebRTC to a TURN server from such
-a frame has not been shown to be blocked. Before any other HTML plugin is
-admitted, three things are needed: an Electron WebRTC policy, refusal of
-guest-created frames, and a real TURN probe.
+Publisher review remains part of the trust boundary for both catalog and
+locally distributed signed HTML. A runtime-created child realm may retain
+WebRTC APIs outside the guest's global lockdown. A network permission deny
+is therefore not a certified OS-level firewall for arbitrary code. Unknown
+unsigned HTML receives no execution frame.
 
 Calls to the App use a capability-checked message bridge. Its hello reply
 contains the plugin ID, theme, language, and granted capabilities and domains.
