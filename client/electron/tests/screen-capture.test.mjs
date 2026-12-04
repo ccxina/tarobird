@@ -676,3 +676,241 @@ test('host: a cancelled run reaching its cleanup late never stops a newer sessio
   assert.deepEqual(sent, ['start:x', 'stop:x', 'start:x'], 'exactly one stop, for the first attempt');
   host.close();
 });
+
+test('adaptive resolution: lowers resolution before coarsening QP under congestion, steps back up when calm, and aborts cleanly on stop/reset', async () => {
+  const intervals = [];
+  let configGate;
+  const sent = [], encoders = [], framesList = [];
+  let clock = 1_800_000_000_000, perf = 0, pushFrame;
+  class Encoder {
+    static async isConfigSupported(config) { if (configGate) await configGate.promise; return { supported: config.bitrateMode === 'quantizer' }; }
+    constructor({ output, error }) { this.output = output; this.error = error; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encodes = []; encoders.push(this); }
+    configure(config) { this.config = config; this.state = 'configured'; }
+    encode(frame, options) { this.encodes.push({ timestamp: frame.timestamp, options }); }
+    close() { this.state = 'closed'; }
+    emit(type = 'delta') { const input = this.encodes[this.emitted = (this.emitted ?? 0) + 1, this.emitted - 1]; this.output({ type, timestamp: input?.timestamp, byteLength: 100, copyTo: target => target.fill(1) }); }
+  }
+  const frame = (id = framesList.length + 1) => { const f = { id, displayWidth: 1920, displayHeight: 1080, timestamp: id, closed: false, close() { this.closed = true; } }; framesList.push(f); return f; };
+  const track = { stopped: false, stop() { this.stopped = true; }, getSettings: () => ({ cursor: 'always', width: 1920, height: 1080 }), addEventListener() {} };
+  class Processor {
+    constructor() {
+      this.readable = { getReader: () => ({ read: () => new Promise(resolve => { pushFrame = value => resolve(value === undefined ? { done: true } : { value, done: false }); }), cancel() {} }) };
+    }
+  }
+  const core = createCaptureCore({ send: m => sent.push(m), getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
+    VideoEncoder: Encoder, VideoFrame: class { constructor(_c, o) { this.timestamp = o?.timestamp ?? 0; this.close = () => {}; } }, OffscreenCanvas: class { constructor(w, h) { this.width = w; this.height = h; } getContext() { return { drawImage() {} }; } },
+    MediaStreamTrackProcessor: Processor, writeScreenFrame, now: () => Math.round(clock), perf: () => perf,
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: fn => { intervals.push(fn); return intervals.length; }, clearInterval() {} } });
+
+  await core.handle({ type: 'start', sessionId: 's1', streamGeneration: 1, geometryRevision: 1, codecs: ['h264'], encode: { width: 1920, height: 1080 }, fps: 60, profile: { qpBase: 28, qpMax: 40 }, adaptiveResolution: true });
+  await tick();
+  const adapt = intervals[0];
+  const session = core.sessions.get('s1');
+  assert.deepEqual(session.encode, { width: 1920, height: 1080 });
+
+  // 1s transient spike raises QP within the soft margin (28 -> 31) without resizing.
+  perf += 1000; clock += 1000;
+  session.starved = 1; adapt(); await tick();
+  assert.equal(session.qp, 31);
+  assert.deepEqual(session.encode, { width: 1920, height: 1080 });
+  assert.equal(sent.filter(m => m.type === 'stream').length, 1);
+
+  // 2nd congested second steps DOWN resolution (1440x810) and resets QP to qpBase (28) for crisp text.
+  perf += 1000; clock += 1000;
+  session.starved = 1; adapt(); await tick(); await tick();
+  assert.deepEqual(session.encode, { width: 1440, height: 810 });
+  assert.equal(session.qp, 28);
+  assert.equal(encoders[0].state, 'closed', 'old encoder retired on adaptive downscale');
+  const resizedStream = sent.filter(m => m.type === 'stream').at(-1).stream;
+  assert.deepEqual([resizedStream.streamGeneration, resizedStream.width, resizedStream.height], [1, 1440, 810]);
+
+  // First frame after downscale is a keyframe at 1440x810; late old-encoder output is discarded.
+  encoders[0].emit('delta');
+  pushFrame(frame()); await tick();
+  assert.equal(encoders.at(-1).encodes[0].options.keyFrame, true);
+  assert.equal(encoders.at(-1).encodes[0].options.avc.quantizer, 28);
+  encoders.at(-1).emit('key');
+  const latestFrame = sent.filter(m => m.type === 'frame').at(-1);
+  const header = readScreenFrame(latestFrame.bytes);
+  assert.deepEqual([header.key, header.streamGeneration, header.width, header.height], [true, 1, 1440, 810]);
+
+  // Sustained congestion walks down to the lowest rung (960x540), then uses full QP up to qpMax (40).
+  for (let s = 0; s < 16; s++) { perf += 1000; clock += 1000; session.starved = 1; adapt(); await tick(); await tick(); }
+  assert.deepEqual(session.encode, { width: 960, height: 540 });
+  assert.equal(session.qp, 40, 'only uses coarse QP once at the lowest resolution rung');
+
+  // Sustained calm refines QP first, then steps resolution back up to 1920x1080.
+  for (let s = 0; s < 45; s++) { perf += 1000; clock += 1000; adapt(); await tick(); await tick(); }
+  assert.deepEqual(session.encode, { width: 1920, height: 1080 });
+  assert.equal(session.qp, 28);
+
+  // Race-safety: stop while an async reconfigureResolution is awaiting isConfigSupported must not revive an encoder.
+  perf += 2500; clock += 2500;
+  session.qp = 31; session.starved = 1;
+  configGate = deferred();
+  adapt();
+  await tick();
+  const encoderCountBeforeStop = encoders.length;
+  await core.handle({ type: 'stop', sessionId: 's1' });
+  configGate.resolve();
+  await tick(); await tick();
+  assert.equal(encoders.length, encoderCountBeforeStop, 'aborted resize never creates an encoder after stop');
+  assert.equal(core.sessions.size, 0);
+});
+
+test('adaptive resolution: skips unsupported ladder step to next supported rung, and falls back to full QP ramp when no lower rung is supported (#80 R2)', async () => {
+  const runCase = async (supportedWidths) => {
+    const intervals = [];
+    const sent = [], encoders = [], probed = [];
+    let clock = 1_800_000_000_000, perf = 0;
+    class Encoder {
+      static async isConfigSupported(config) {
+        probed.push(`${config.width}x${config.height}`);
+        return { supported: config.bitrateMode === 'quantizer' && supportedWidths.has(config.width) };
+      }
+      constructor({ output, error }) { this.output = output; this.error = error; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encodes = []; encoders.push(this); }
+      configure(config) { this.config = config; this.state = 'configured'; }
+      encode(frame, options) { this.encodes.push({ timestamp: frame.timestamp, options }); }
+      close() { this.state = 'closed'; }
+    }
+    const track = { stopped: false, stop() { this.stopped = true; }, getSettings: () => ({ cursor: 'always', width: 1920, height: 1080 }), addEventListener() {} };
+    class Processor {
+      constructor() {
+        this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) };
+      }
+    }
+    const core = createCaptureCore({ send: m => sent.push(m), getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
+      VideoEncoder: Encoder, VideoFrame: class { constructor(_c, o) { this.timestamp = o?.timestamp ?? 0; this.close = () => {}; } }, OffscreenCanvas: class { constructor(w, h) { this.width = w; this.height = h; } getContext() { return { drawImage() {} }; } },
+      MediaStreamTrackProcessor: Processor, writeScreenFrame, now: () => Math.round(clock), perf: () => perf,
+      timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: fn => { intervals.push(fn); return intervals.length; }, clearInterval() {} } });
+
+    await core.handle({ type: 'start', sessionId: 's1', streamGeneration: 1, geometryRevision: 1, codecs: ['h264'], encode: { width: 1920, height: 1080 }, fps: 60, profile: { qpBase: 28, qpMax: 40 }, adaptiveResolution: true });
+    await tick();
+    const adapt = intervals[0];
+    const session = core.sessions.get('s1');
+    for (let s = 0; s < 14; s++) {
+      perf += 1000; clock += 1000;
+      session.starved = 1;
+      adapt();
+      await tick(); await tick();
+    }
+    return { session, sent, encoders, probed };
+  };
+
+  // Case A: 1440x810 is unsupported, 960x540 IS supported -> skips 1440x810 cleanly, adopts 960x540, and probes 1440x810 only once (3 rates x 2 bitrateModes = 6).
+  const skipped = await runCase(new Set([1920, 960]));
+  assert.deepEqual(skipped.session.encode, { width: 960, height: 540 });
+  const streamWidths = skipped.sent.filter(m => m.type === 'stream').map(m => m.stream.width);
+  assert.deepEqual(streamWidths, [1920, 960]);
+  assert.equal(skipped.probed.filter(k => k === '1440x810').length, 6, '1440x810 is probed for one config attempt only and never re-probed');
+
+  // Case B: NO lower rung is supported -> keeps running 1920x1080 encoder AND resumes full QP ramp up to qpMax (40).
+  const qpFallback = await runCase(new Set([1920]));
+  assert.deepEqual(qpFallback.session.encode, { width: 1920, height: 1080 });
+  assert.equal(qpFallback.encoders.length, 1, 'running encoder stays alive without teardown');
+  assert.equal(qpFallback.encoders[0].state, 'configured');
+  assert.equal(qpFallback.session.qp, 40, 'full QP ramp to qpMax restored when no lower rung is supported');
+  assert.equal(qpFallback.probed.filter(k => k === '1440x810').length, 6, '1440x810 never re-probed across 14 congestion windows');
+  assert.equal(qpFallback.probed.filter(k => k === '960x540').length, 6, '960x540 never re-probed across 14 congestion windows');
+});
+
+test('adaptive resolution: syncs pacing cadence to negotiated lower fps on step-down and restores full fps on step-up/reset (#80 R3)', async () => {
+  const sent = [];
+  const encoders = [];
+  const intervals = [];
+  let clock = 50_000, perf = 50_000;
+  let feedResolve;
+  class Encoder {
+    static async isConfigSupported(config) {
+      // 1920x1080 supports 60 fps, 1440x810 only supports 30 fps.
+      const supported = config.bitrateMode === 'quantizer' && (
+        (config.width === 1920 && config.framerate <= 60)
+        || (config.width === 1440 && config.framerate <= 30)
+      );
+      return { supported };
+    }
+    constructor({ output, error }) { this.output = output; this.error = error; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encodes = []; encoders.push(this); }
+    configure(config) { this.config = config; this.state = 'configured'; }
+    encode(frame, options) {
+      this.encodes.push({ timestamp: frame.timestamp, options });
+      const bytes = new Uint8Array(64);
+      this.output({ type: options?.keyFrame ? 'key' : 'delta', timestamp: frame.timestamp, byteLength: bytes.byteLength, copyTo(dst) { new Uint8Array(dst).set(bytes); } });
+    }
+    close() { this.state = 'closed'; }
+  }
+  const track = { stopped: false, stop() { this.stopped = true; }, getSettings: () => ({ cursor: 'always', width: 1920, height: 1080 }), addEventListener() {} };
+  class Processor {
+    constructor() {
+      this.readable = {
+        getReader: () => ({
+          read: () => new Promise(resolve => { feedResolve = resolve; }),
+          cancel() {},
+        }),
+      };
+    }
+  }
+  const core = createCaptureCore({
+    send: m => {
+      sent.push(m);
+      if (m.type === 'frame') void core.handle({ type: 'credit', sessionId: 's1', frameSequence: m.sequence, streamGeneration: m.streamGeneration, heldMs: 0 });
+    },
+    getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
+    VideoEncoder: Encoder,
+    VideoFrame: class { constructor(_c, o) { this.timestamp = o?.timestamp ?? 0; this.displayWidth = 1920; this.displayHeight = 1080; this.close = () => {}; } },
+    OffscreenCanvas: class { constructor(w, h) { this.width = w; this.height = h; } getContext() { return { drawImage() {} }; } },
+    MediaStreamTrackProcessor: Processor,
+    writeScreenFrame,
+    now: () => Math.round(clock),
+    perf: () => perf,
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: fn => { intervals.push(fn); return intervals.length; }, clearInterval() {} },
+  });
+
+  await core.handle({ type: 'start', sessionId: 's1', streamGeneration: 1, geometryRevision: 1, codecs: ['h264'], encode: { width: 1920, height: 1080 }, fps: 60, profile: { qpBase: 28, qpMax: 40 }, adaptiveResolution: true });
+  await tick();
+  const adapt = intervals[0];
+  const session = core.sessions.get('s1');
+  assert.equal(session.chosen.fps, 60);
+  assert.ok(Math.abs(session.interval - (1000 / 60)) < 0.01);
+
+  // Trigger step-down to 1440x810@30fps under congestion.
+  for (let s = 0; s < 3; s++) {
+    perf += 1000; clock += 1000;
+    session.starved = 1;
+    adapt();
+    await tick(); await tick();
+  }
+  assert.deepEqual(session.encode, { width: 1440, height: 810 });
+  assert.equal(session.chosen.fps, 30);
+  assert.equal(session.profile.fps, 30);
+  assert.ok(Math.abs(session.interval - (1000 / 30)) < 0.01, 'pacing interval syncs to 30 fps');
+
+  // Feed 60Hz frames over 204ms: must encode at 30fps cadence (<= 7 frames, not 12).
+  const downEncoder = session.encoder;
+  for (let t = 0; t < 12; t++) {
+    perf += 17; clock += 17;
+    const resolve = feedResolve;
+    feedResolve = undefined;
+    resolve?.({ done: false, value: { timestamp: perf * 1000, displayWidth: 1920, displayHeight: 1080, close() {} } });
+    await tick();
+  }
+  assert.ok(downEncoder.encodes.length <= 7, `expected <=7 frames at 30fps over 204ms, got ${downEncoder.encodes.length}`);
+  assert.ok(downEncoder.encodes.length >= 5, `expected >=5 frames at 30fps over 204ms, got ${downEncoder.encodes.length}`);
+
+  // Reset while stepped down preserves 30fps cadence for the active rung.
+  await core.handle({ type: 'reset', sessionId: 's1', streamGeneration: 2, geometryRevision: 2 });
+  await tick();
+  assert.equal(session.chosen.fps, 30);
+  assert.ok(Math.abs(session.interval - (1000 / 30)) < 0.01);
+
+  // Calm period refines QP back to qpBase and steps back up to 1920x1080, restoring full 60fps cadence!
+  for (let s = 0; s < 14; s++) {
+    perf += 1000; clock += 1000;
+    session.starved = 0; session.crowded = 0;
+    adapt();
+    await tick(); await tick();
+  }
+  assert.deepEqual(session.encode, { width: 1920, height: 1080 });
+  assert.equal(session.chosen.fps, 60);
+  assert.equal(session.profile.fps, 60);
+  assert.ok(Math.abs(session.interval - (1000 / 60)) < 0.01, 'step-up restores 60 fps pacing interval');
+});

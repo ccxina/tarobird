@@ -31,6 +31,8 @@ export type RemoteScreenViewerOptions = {
   serverTimeOffsetMs?: number;
   rtcSignaling?: ScreenRtcSignaling;
 };
+const MAX_DECODE_RECOVERY_ATTEMPTS = 3;
+const KEYFRAME_RECOVERY_COOLDOWN_MS = 600;
 /** One controller object per explicit viewing session; never reconnects/replays. */
 export class RemoteScreenViewer {
   state: ViewerState = { state: "connecting", controlling: false, pending: false, fresh: false };
@@ -56,6 +58,8 @@ export class RemoteScreenViewer {
   private inputFocused = false;
   private controlRequested = false; private controlGeneration = 0;
   private minimumGeneration = 1; private streamEpoch = 0;
+  private decodeErrors = 0; private lastKeyframeRequestAt = -Infinity; private recoveringKeyframe = false;
+  private keyframeTimer?: ReturnType<typeof setTimeout>;
   private readonly channel: ScreenViewerChannel; private readonly inputActive: (canvas: HTMLCanvasElement) => boolean;
   private readonly flight: number; private readonly reportHeld: boolean;
   constructor(readonly join: ScreenJoin, private canvas: HTMLCanvasElement, private change: (state: ViewerState) => void, options: RemoteScreenViewerOptions = {}) {
@@ -154,6 +158,7 @@ export class RemoteScreenViewer {
     if (!this.rtcActive) {
       if (!stamp || stamp.streamGeneration !== this.minimumGeneration) return;
       this.rtcActive = true; this.rtcStartedAt = performance.now();
+      this.clearKeyframeTimer(); this.recoveringKeyframe = false; this.decodeErrors = 0;
       this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch;
       this.metricsTracker.resetStream(this.minimumGeneration);
       this.update({ fresh: false });
@@ -181,11 +186,45 @@ export class RemoteScreenViewer {
       bytes: before ? Math.max(0, stats.bytes - before.bytes) : 0, dropped: before ? Math.max(0, stats.dropped - before.dropped) : 0 });
   }
   private fallbackRtc() {
-    this.rtcActive = false; this.rtcStats = undefined; this.picture = undefined; this.clearMove(); this.clearWheel();
+    this.rtcActive = false; this.rtcStats = undefined; this.picture = undefined; this.clearMove(); this.clearWheel(); this.clearKeyframeTimer(); this.recoveringKeyframe = false;
     this.lease = undefined; this.controlRequested = false;
     this.metricsTracker.resetStream(this.minimumGeneration);
     this.metricsTracker.setRoute(this.tcpRoute, { udpRequested: this.udpRequested, udpConnected: false });
     if (!this.disposed) this.update({ fresh: false, controlling: false, pending: false, metrics: this.metricsTracker.snapshot(performance.now()) });
+  }
+  private clearKeyframeTimer() { clearTimeout(this.keyframeTimer); this.keyframeTimer = undefined; }
+  /** Explicitly requests a fresh IDR keyframe on the TCP route (rate-limited to match Hub cooldown). */
+  requestKeyframe(): boolean {
+    if (this.disposed || !this.visible || this.rtcActive || !this.port || !this.stream) return false;
+    const now = performance.now();
+    if (now - this.lastKeyframeRequestAt < KEYFRAME_RECOVERY_COOLDOWN_MS) return false;
+    this.lastKeyframeRequestAt = now;
+    return this.send({ type: "keyframe" });
+  }
+  /** Bounded automatic recovery after a transient decoder error/corruption:
+   * closes the broken decoder and requests a fresh keyframe (up to 3 consecutive
+   * attempts without a healthy decoded frame), failing closed if persistent. */
+  private recoverDecoder(errorEpoch: number) {
+    if (this.disposed || !this.visible || this.rtcActive || errorEpoch !== this.streamEpoch || this.recoveringKeyframe) return;
+    if (++this.decodeErrors > MAX_DECODE_RECOVERY_ATTEMPTS) { this.fail("screen_decode_failed"); return; }
+    this.recoveringKeyframe = true;
+    this.closeDecoder();
+    this.frames.clear();
+    this.metricsTracker.recordFrameSkipped(1);
+    const now = performance.now(), elapsed = now - this.lastKeyframeRequestAt;
+    if (elapsed >= KEYFRAME_RECOVERY_COOLDOWN_MS) {
+      this.lastKeyframeRequestAt = now;
+      this.send({ type: "keyframe" });
+    } else {
+      this.clearKeyframeTimer();
+      const expectedEpoch = this.streamEpoch;
+      this.keyframeTimer = setTimeout(() => {
+        this.keyframeTimer = undefined;
+        if (this.disposed || !this.visible || this.rtcActive || !this.recoveringKeyframe || this.streamEpoch !== expectedEpoch) return;
+        this.lastKeyframeRequestAt = performance.now();
+        this.send({ type: "keyframe" });
+      }, Math.max(1, Math.ceil(KEYFRAME_RECOVERY_COOLDOWN_MS - elapsed)));
+    }
   }
   private async message(value: unknown) {
     if (this.disposed) return;
@@ -194,7 +233,7 @@ export class RemoteScreenViewer {
       this.checkQuality(header);
       this.port?.postMessage({ type: "received", sequence: header.sequence });
       if (this.rtcActive) return;
-      if (!this.visible || !this.stream || header.streamGeneration !== this.stream.streamGeneration) { this.metricsTracker.recordFrameSkipped(1); return; }
+      if (this.recoveringKeyframe || !this.visible || !this.stream || header.streamGeneration !== this.stream.streamGeneration) { this.metricsTracker.recordFrameSkipped(1); return; }
       if (this.decoder?.state !== "configured" || this.frames.size >= this.flight) throw new Error("screen_decoder_congested");
       const receivedAt = performance.now();
       this.metricsTracker.recordFrameReceived({
@@ -207,7 +246,12 @@ export class RemoteScreenViewer {
         nowMs: receivedAt,
       });
       this.frames.set(header.sequence, { generation: header.streamGeneration, at: receivedAt, captureMs: header.captureMs });
-      this.decoder.decode(new EncodedVideoChunk({ type: header.key ? "key" : "delta", timestamp: header.sequence, data: bytes.subarray(SCREEN_HEADER_BYTES) })); return;
+      try {
+        this.decoder.decode(new EncodedVideoChunk({ type: header.key ? "key" : "delta", timestamp: header.sequence, data: bytes.subarray(SCREEN_HEADER_BYTES) }));
+      } catch {
+        this.recoverDecoder(this.streamEpoch);
+      }
+      return;
     }
     if (typeof value !== "object" || value === null) throw new Error("screen_protocol_invalid");
     if ((value as { type: string }).type === "native-visibility") {
@@ -225,17 +269,31 @@ export class RemoteScreenViewer {
       const stream = screenStreamSchema.parse(value); this.checkQuality(stream);
       if (stream.streamGeneration < this.minimumGeneration) return;
       if (this.rtcActive) this.rtc?.stop();
+      const sameGenerationResize = !!this.stream && stream.streamGeneration === this.stream.streamGeneration
+        && stream.codec === this.stream.codec
+        && (stream.width !== this.stream.width || stream.height !== this.stream.height)
+        && !this.rtcActive && !this.recoveringKeyframe;
+      this.clearKeyframeTimer(); this.recoveringKeyframe = false;
       this.minimumGeneration = stream.streamGeneration; const epoch = ++this.streamEpoch;
-      this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = stream;
-      this.metricsTracker.resetStream(stream.streamGeneration);
-      this.update({ fresh: false, controlling: false, width: stream.width, height: stream.height });
+      this.frames.clear(); this.closeDecoder(); this.stream = stream;
+      if (sameGenerationResize) {
+        this.clearMove(false);
+        this.metricsTracker.setResolution(stream.width, stream.height, stream.codec);
+        this.update({ width: stream.width, height: stream.height, metrics: this.metricsTracker.snapshot(performance.now()) });
+      } else {
+        this.clearMove(); this.picture = undefined;
+        this.metricsTracker.resetStream(stream.streamGeneration);
+        this.metricsTracker.setResolution(stream.width, stream.height, stream.codec);
+        this.update({ fresh: false, controlling: false, width: stream.width, height: stream.height });
+      }
       const config: VideoDecoderConfig = { codec: stream.codecString, codedWidth: stream.width, codedHeight: stream.height, optimizeForLatency: true, hardwareAcceleration: "no-preference" };
       // isConfigSupported is probed before opening; configure synchronously here
       // so the immediately following ordered binary packet has a ready decoder.
-      const decoder = new VideoDecoder({ error: () => this.fail("screen_decode_failed"), output: frame => {
+      const decoder = new VideoDecoder({ error: () => this.recoverDecoder(epoch), output: frame => {
         const record = this.frames.get(frame.timestamp);
         try {
           if (!record || record.generation !== this.stream?.streamGeneration || !this.visible || this.disposed || epoch !== this.streamEpoch) return;
+          this.decodeErrors = 0;
           if (this.canvas.width !== stream.width) this.canvas.width = stream.width;
           if (this.canvas.height !== stream.height) this.canvas.height = stream.height;
           const context = this.canvas.getContext("2d", { alpha: false }); if (!context) throw new Error("screen_canvas_unavailable"); context.drawImage(frame, 0, 0);
@@ -268,7 +326,7 @@ export class RemoteScreenViewer {
       this.update({ fresh: true });
     } else if (event.type === "state") {
       if (event.session.generation !== this.join.session.generation || event.session.id !== this.join.session.id) throw new Error("screen_session_changed");
-      if (event.streamGeneration && this.stream && event.streamGeneration > this.stream.streamGeneration) { this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch; this.metricsTracker.resetStream(event.streamGeneration); }
+      if (event.streamGeneration && this.stream && event.streamGeneration > this.stream.streamGeneration) { this.clearMove(); this.clearKeyframeTimer(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch; this.metricsTracker.resetStream(event.streamGeneration); }
       if (this.rtcActive && event.streamGeneration && event.streamGeneration > this.minimumGeneration) {
         this.minimumGeneration = event.streamGeneration; this.rtcStartedAt = performance.now(); this.picture = undefined; this.clearMove(); ++this.streamEpoch;
       }
@@ -295,7 +353,7 @@ export class RemoteScreenViewer {
     if (this.visible === visible) return;
     this.visible = visible; this.release();
     if (!visible) { this.rtc?.stop(); this.rtc = undefined; }
-    this.stream = undefined; this.closeDecoder(); ++this.streamEpoch; this.picture = undefined; this.frames.clear();
+    this.stream = undefined; this.closeDecoder(); this.clearKeyframeTimer(); this.recoveringKeyframe = false; ++this.streamEpoch; this.picture = undefined; this.frames.clear();
     this.metricsTracker.resetStream(this.minimumGeneration);
     this.sendVisibility();
     this.update({ fresh: false, rtcProgress: this.rtcAllowed ? "waiting" : "not_negotiated", rtcHdDecoderUnavailable: false });
@@ -357,7 +415,7 @@ export class RemoteScreenViewer {
   private fail(reason: string) { if (this.disposed) return; this.update({ state: "closed", reason, controlling: false, pending: false, fresh: false }); this.dispose(); }
   dispose() {
     if (this.disposed) return; this.send({ type: "disconnect" }); this.disposed = true; this.rtc?.stop();
-    this.clearMove(); this.clearWheel(); clearInterval(this.timer); this.closeDecoder(); this.frames.clear(); this.port?.close();
+    this.clearMove(); this.clearWheel(); this.clearKeyframeTimer(); clearInterval(this.timer); this.closeDecoder(); this.frames.clear(); this.port?.close();
     this.channel.close();
   }
 }

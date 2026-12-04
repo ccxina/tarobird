@@ -151,7 +151,7 @@ export class ScreenCaptureHost {
    * or close at any point (queued, opening, resolving, awaiting the page)
    * cancels it at once: the promise rejects promptly, nothing is sent after it,
    * and the queue moves on. */
-  start({ sessionId, display, streamGeneration, codecs, encode, fps = 15, profile, flight }) {
+  start({ sessionId, display, streamGeneration, codecs, encode, fps = 15, profile, flight, adaptiveResolution }) {
     if (this.#requests.has(sessionId) || this.#sessions.has(sessionId)) return Promise.reject(new Error('screen_capture_duplicate'));
     let cancel, release;
     const cancelled = new Promise((_, reject) => { cancel = (reason = 'screen_capture_cancelled') => reject(new Error(reason)); });
@@ -192,7 +192,7 @@ export class ScreenCaptureHost {
       });
       this.#pending = source; request.source = source;
       try {
-        this.#send({ type: 'start', sessionId, streamGeneration, geometryRevision: display.revision, codecs, encode, fps, ...(profile ? { profile } : {}), ...(flight ? { flight } : {}) });
+        this.#send({ type: 'start', sessionId, streamGeneration, geometryRevision: display.revision, codecs, encode, fps, ...(profile ? { profile } : {}), ...(flight ? { flight } : {}), ...(adaptiveResolution ? { adaptiveResolution: true } : {}) });
         await settled; live();
       } catch (error) {
         // Own failure: clean up here. A cancellation was already cleaned up by

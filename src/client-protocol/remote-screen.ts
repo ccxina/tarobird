@@ -18,6 +18,8 @@ export const REMOTE_SCREEN_QHD_CAPABILITY = "desktop.screen.qhd.v1";
 export const REMOTE_SCREEN_FLIGHT_CAPABILITY = "desktop.screen.flight.v1";
 /** Hub → App (`serverCapabilities`): `screenConfigure` accepts `udpBoost`, and `includeUdpStatus=1` returns `udpStatus` and `policy.udpBoost`. */
 export const REMOTE_SCREEN_UDP_BOOST_CAPABILITY = "desktop.screen.udp-boost.v1";
+/** Hub → App (`serverCapabilities`): `screenOpen` accepts `adaptiveResolution: true` for resolution-first TCP fallback. */
+export const REMOTE_SCREEN_ADAPTIVE_CAPABILITY = "desktop.screen.adaptive.v1";
 /** Host control socket → target (`controlCapabilities`): the hello may carry `features`. */
 export const SCREEN_CONTROL_QUALITY_CAPABILITY = "screen-quality-v1";
 /** Host control socket → target: this Host can negotiate QHD. */
@@ -33,6 +35,9 @@ export const SCREEN_CONTROL_WINDOWS_CAPABILITY = "screen-windows-v1";
  * second only for such a Host: an older one counts every receipt as input and
  * would end a busy session as rate-limited. */
 export const SCREEN_CONTROL_RATE_CAPABILITY = "screen-rate-v1";
+/** Host control socket → target (`controlCapabilities`): this Host supports
+ * same-generation adaptive resolution updates on opted-in TCP sessions. */
+export const SCREEN_CONTROL_ADAPTIVE_CAPABILITY = "screen-adaptive-v1";
 /** Target → Hub (hello `features`): `start` may carry `quality`. */
 export const SCREEN_SERVICE_QUALITY_FEATURE = "screen.quality.v1";
 /** Target → Hub: `start` may explicitly request QHD. */
@@ -44,6 +49,8 @@ const flightSchema = z.number().int().min(SCREEN_FLIGHT_MIN).max(SCREEN_FLIGHT_M
 const heldSchema = z.number().int().min(0).max(SCREEN_HELD_MAX_MS);
 /** Target → Hub (hello `features`, only to a Host with SCREEN_CONTROL_RATE_CAPABILITY): `start` may carry `mediaBytesPerMs`. */
 export const SCREEN_SERVICE_PACE_FEATURE = "screen.pace.v1";
+/** Target → Hub (hello `features`, only to a Host with SCREEN_CONTROL_ADAPTIVE_CAPABILITY): `start` may carry `adaptiveResolution: true`. */
+export const SCREEN_SERVICE_ADAPTIVE_FEATURE = "screen.adaptive.v1";
 /** Encoded bytes a target may send for one session per millisecond (4 and
  * 40 Mbit/s). The first is every session's budget and guards traffic that
  * leaves the local network (a relay, a metered link). The second is for a
@@ -97,7 +104,9 @@ export const screenOpenSchema = z.object({ desktopId: idSchema, displayId, displ
   // Omitted: the legacy default (balanced), exactly as before quality existed.
   quality: screenQualitySchema.optional(),
   // The most frames this viewer can hold unacknowledged. Sent only to a Hub with REMOTE_SCREEN_FLIGHT_CAPABILITY; omitted = three.
-  flight: flightSchema.optional() }).strict();
+  flight: flightSchema.optional(),
+  // Opt-in to resolution-first TCP adaptive fallback (same-generation `stream` updates). Sent only to a Hub with REMOTE_SCREEN_ADAPTIVE_CAPABILITY.
+  adaptiveResolution: z.literal(true).optional() }).strict();
 export const screenSessionSchema = z.object({
   id: idSchema, desktopId: idSchema, deviceId: idSchema, deviceName: z.string().max(128),
   generation: idSchema, display: screenDisplaySchema, controlAllowed: z.boolean(),
@@ -157,7 +166,9 @@ export const screenServiceCommandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("start"), session: screenSessionSchema, mediaTicket: token, streamGeneration: revision, codecs: z.array(z.enum(["h264", "vp8"])).min(1).max(2), quality: screenQualitySchema.optional(),
     mediaBytesPerMs: z.number().int().min(SCREEN_MEDIA_BYTES_PER_MS).max(SCREEN_MEDIA_DIRECT_BYTES_PER_MS).optional(),
     // `flight` (the viewer's capacity) and `heldMs` on `ack` only to a target that advertised SCREEN_SERVICE_FLIGHT_FEATURE.
-    flight: flightSchema.optional() }).strict(),
+    flight: flightSchema.optional(),
+    // `adaptiveResolution` only when both viewer opted in and target advertised SCREEN_SERVICE_ADAPTIVE_FEATURE.
+    adaptiveResolution: z.literal(true).optional() }).strict(),
   z.object({ type: z.literal("stop"), sessionId: idSchema, reason: z.string().max(128) }).strict(),
   z.object({ type: z.literal("pause"), sessionId: idSchema, paused: z.boolean(), streamGeneration: revision }).strict(),
   z.object({ type: z.literal("reset"), sessionId: idSchema, streamGeneration: revision }).strict(),
