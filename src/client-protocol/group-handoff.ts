@@ -161,8 +161,13 @@ export function groupReplyMentions(reply: string, members: readonly GroupHandoff
 
 /** A standalone review directive. Quoted examples or code are never instructions. */
 export function groupRevisionRequest(review: string): string | undefined {
-  const marker = /^[ \t]{0,3}(?:\[(?:revise|返工)\]|【(?:revise|返工)】)/imu.exec(blankUnaddressedProse(review));
-  return marker ? review.slice(marker.index + marker[0].length).trim() : undefined;
+  // Some CLI responses wrap a rejected submission in a refusal element.
+  // A refusal with no actionable instructions cannot approve the submission.
+  const refusal = /^\s*<refusal>([\s\S]*)<\/refusal>\s*$/iu.exec(review);
+  const body = refusal ? refusal[1]!.trim() : review;
+  const marker = /^[ \t]{0,3}(?:\[(?:revise|返工)\]|【(?:revise|返工)】)/imu.exec(blankUnaddressedProse(body));
+  if (marker) return body.slice(marker.index + marker[0].length).trim();
+  return refusal ? "" : undefined;
 }
 
 /** A reply that opens with `[进度]`, `【进度】` or `[progress]` is a progress

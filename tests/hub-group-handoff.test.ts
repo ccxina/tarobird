@@ -384,7 +384,7 @@ it("returns every submitted task and allows three revisions on that task even if
   for (const job of assigned) await turn("b", await line(job.line_message_id), "Draft delivered.");
   expect(await pending("a")).toHaveLength(7);
   let review = (await handoffs()).at(-1)!;
-  for (const changes of ["审阅完毕。\n【返工】改短标题", "[返工]补上测试", "[revise]Verify the numbers"]) {
+  for (const changes of ["审阅完毕。\n【返工】改短标题", "[返工]补上测试", "<refusal>[revise]Verify the numbers</refusal>"]) {
     await turn("a", await line(review.line_message_id), changes);
     const revision = (await handoffs()).at(-1)!;
     expect(revision.to_key).toBe("local:b");

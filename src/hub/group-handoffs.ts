@@ -336,7 +336,7 @@ export class HubGroupHandoffs {
       const revise = reviewing ? groupRevisionRequest(reply) : undefined;
       if (revise === "") {
         await this.store.db.run("UPDATE group_handoffs SET status='failed' WHERE id=?", [line!.id]);
-        return done("empty_revision_request");
+        return done("review_incomplete");
       }
       if (!reviewing || revise) {
         const to = members.find(member => member.key === (reviewing ? step.worker_key : step.requester_key));

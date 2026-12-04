@@ -38,6 +38,8 @@ describe("group reply mentions (Orca inline hand-off rules)", () => {
   it("treats a revision directive on its own line as actionable and ignores quoted examples", () => {
     expect(groupRevisionRequest("Review complete.\n【返工】补上测试")).toBe("补上测试");
     expect(groupRevisionRequest("[revise]")).toBe("");
+    expect(groupRevisionRequest("<refusal>[revise] 缺少编号，请补上。</refusal>")).toBe("缺少编号，请补上。");
+    expect(groupRevisionRequest("<refusal>I could not review the work.</refusal>")).toBe("");
     expect(groupRevisionRequest("Approved.\n> [revise] old request\n```\n[返工]示例\n```")).toBeUndefined();
   });
 
