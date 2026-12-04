@@ -16,28 +16,29 @@ export interface ParsedSplitTask {
   itemUnit?: string;
 }
 
+const MAX_SPLIT_COUNT = 10_000;
+
+function inferredSplitCount(raw: string | undefined, minimum: number): number | undefined {
+  if (raw === undefined) return undefined;
+  const count = Number(raw);
+  if (count > MAX_SPLIT_COUNT) throw new HubError("dispatch_split_count_out_of_range", 422);
+  return count >= minimum ? count : undefined;
+}
+
 /** Extracts "N items of the same kind" and optional "M per machine" hints from a task prompt. */
 export function parseSplitTaskSpec(
   request: string,
   explicit?: { totalItems?: number; perNode?: number; items?: readonly string[] },
 ): ParsedSplitTask {
-  let perNode = explicit?.perNode;
-  let remaining = request;
-  if (perNode === undefined) {
-    const zhPer = /(?:每(?:台|个节点|台主机|台机器|台电脑|机)|平均每台)\s*(?:最多|至多|分配|不超过|写|跑|做|生成|处理|负责|限|上限)?\s*(\d{1,4})\s*(?:个|条|份|篇|项|脚本|文件|任务)?/u.exec(request);
-    const enPer = /\b(\d{1,4})\s+(?:items?|scripts?|files?|tasks?|tests?)\s+(?:per|on\s+each)\s+(?:machine|host|node|computer)\b|\b(\d{1,4})\s+(?:per|each)\s+(?:machine|host|node|computer)\b/iu.exec(request);
-    const match = zhPer ?? enPer;
-    const raw = zhPer?.[1] ?? enPer?.[1] ?? enPer?.[2];
-    if (raw) {
-      const n = Number(raw);
-      if (Number.isInteger(n) && n > 0 && n <= 10_000) {
-        perNode = n;
-        if (match && match.index !== undefined) {
-          remaining = `${request.slice(0, match.index)} ${request.slice(match.index + match[0].length)}`;
-        }
-      }
-    }
-  }
+  // A count must consume the whole digit run. Keep date and fractional
+  // tokens intact so their prefixes cannot become dispatch quantities.
+  const zhPer = /每(?:台(?:主机|机器|电脑)?|个节点|机)\s*(?:最多|至多|分配|不超过|写|跑|做|生成|处理|负责|限|上限)?\s*(\d+)(?!\d|\s*[年月日]|[.,，/-]\d)\s*(?:个|条|份|篇|项|脚本|文件|任务)?/u.exec(request);
+  const enPer = /(?<![.,/-])\b(\d+)\s+(?:(?:items?|scripts?|files?|tasks?|tests?)\s+(?:per|on\s+each)|per|each)\s+(?:machine|host|node|computer)\b/iu.exec(request);
+  const perNodeMatch = zhPer ?? enPer;
+  const perNode = explicit?.perNode ?? inferredSplitCount(perNodeMatch?.[1], 1);
+  const remaining = perNodeMatch
+    ? `${request.slice(0, perNodeMatch.index)} ${request.slice(perNodeMatch.index + perNodeMatch[0].length)}`
+    : request;
 
   if (explicit?.items?.length) {
     return { totalItems: explicit.items.length, perNode };
@@ -46,15 +47,12 @@ export function parseSplitTaskSpec(
     return { totalItems: explicit.totalItems, perNode };
   }
 
-  const zhTotal = /(?:共|一共|总共|编写|写|生成|处理|创建|测试|分析|跑)\s*(\d{1,4})\s*(?:个|条|份|篇|项|套|只|段)?\s*([^\s，。,.；;！？!?]{1,24})/u.exec(remaining);
-  const enTotal = /\b(?:write|create|generate|process|run|build|analyze|test|make|prepare)\s+(\d{1,4})\s+([a-z][a-z0-9_-]{1,24})/iu.exec(remaining)
-    ?? /\b(\d{1,4})\s+(scripts?|tasks?|items?|files?|tests?|jobs?|prompts?|modules?)\b/iu.exec(remaining);
-  const rawTotal = zhTotal?.[1] ?? enTotal?.[1];
+  const zhTotal = /(?:共|编写|写|生成|处理|创建|测试|分析|跑)\s*(\d+)(?!\d|\s*[年月日]|[.,，/-]\d)\s*(?:个|条|份|篇|项|套|只|段)?\s*([^\s，。,.；;！？!?]{1,24})/u.exec(remaining);
+  const enTotal = /\b(?:write|create|generate|process|run|build|analyze|test|make|prepare)\s+(?!(?:19|20)\d{2}\s+(?:years?|annual|quarterly|financial|fiscal|tax)\b)(\d+)\s+([a-z][a-z0-9_-]{1,24})/iu.exec(remaining)
+    ?? /(?<![.,/-])\b(\d+)\s+(scripts?|tasks?|items?|files?|tests?|jobs?|prompts?|modules?)\b/iu.exec(remaining);
+  const totalItems = inferredSplitCount(zhTotal?.[1] ?? enTotal?.[1], 2);
   const unit = zhTotal?.[2] ?? enTotal?.[2];
-  if (rawTotal) {
-    const n = Number(rawTotal);
-    if (Number.isInteger(n) && n > 1 && n <= 10_000) return { totalItems: n, perNode, ...(unit ? { itemUnit: unit } : {}) };
-  }
+  if (totalItems !== undefined) return { totalItems, perNode, ...(unit ? { itemUnit: unit } : {}) };
   return { ...(perNode ? { perNode } : {}) };
 }
 

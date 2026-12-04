@@ -199,6 +199,29 @@ async function authorizeStudioFromMac(): Promise<void> {
   }
 }
 
+it("keeps dates out of Hub split ranges and rejects oversize inferred counts before writing", async () => {
+  const input = { engine: "codex" as const, hostIds: [macId] };
+  const dated = await a.dispatch.plan(owner, "d", { ...input, requestId: "date-preview", request: "分析2025年的测试报告" });
+  expect(dated.totalItems).toBeUndefined();
+  expect(dated.batches[0]?.itemCount).toBeUndefined();
+
+  const large = await a.dispatch.plan(owner, "d", {
+    ...input, requestId: "large-preview", request: "生成10000个脚本，每台机器4000个",
+  });
+  expect(large.totalItems).toBe(10_000);
+  expect(large.batches.map(batch => [batch.itemStart, batch.itemEnd])).toEqual([[1, 4000], [4001, 8000], [8001, 10000]]);
+
+  const rows = () => Promise.all([
+    a.store.db.all("SELECT id FROM dispatch_tickets"),
+    a.store.db.all("SELECT request_id FROM dispatch_requests"),
+  ]);
+  const before = await rows();
+  await expect(a.dispatch.plan(owner, "d", {
+    ...input, requestId: "invalid-count", request: "生成10001个脚本", create: true,
+  })).rejects.toMatchObject({ message: "dispatch_split_count_out_of_range", status: 422 });
+  expect(await rows()).toEqual(before);
+});
+
 it("splits N-item tasks cleanly and honors #88 preferences, quota health, and manual_only skips", () => {
   const spec = parseSplitTaskSpec("写 50 个自动化脚本，每台机器最多 10 个");
   expect(spec.totalItems).toBe(50);
