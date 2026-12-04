@@ -13,6 +13,7 @@ import { ChildProcess, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { StdoutLineBuffer } from "./stdout-line-buffer.js";
 import { z } from "zod";
 
 import { createClaudeInstructionsFile, type ClaudeInstructionsFile } from "./claude-instructions-file.js";
@@ -468,7 +469,7 @@ type ClaudeWorker = {
   child: ClaudeChildProcess;
   stdoutDecoder: StringDecoder;
   stderrDecoder: StringDecoder;
-  lineBuffer: string;
+  stdoutLines: StdoutLineBuffer;
   stderrTail: string;
   currentSessionId: string | null;
   /** Spawned without `-r`: the CLI's cumulative cost ledger starts at zero. */
@@ -2120,7 +2121,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       child,
       stdoutDecoder: new StringDecoder("utf8"),
       stderrDecoder: new StringDecoder("utf8"),
-      lineBuffer: "",
+      stdoutLines: new StdoutLineBuffer(looksLikeClaudeStreamJsonLine),
       stderrTail: "",
       currentSessionId: isLogicalTelegramSessionId(sessionId) ? null : sessionId,
       freshCostLedger: isLogicalTelegramSessionId(sessionId),
@@ -2209,31 +2210,25 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private handleStdout(worker: ClaudeWorker, chunk: string): void {
-    worker.lineBuffer += chunk;
-
-    const lines = worker.lineBuffer.split(/\r?\n/);
-    worker.lineBuffer = lines.pop() ?? "";
-
-    for (const line of lines.map((value) => value.trim()).filter(Boolean)) {
-      if (line.length > MAX_LINE_BUFFER_BYTES && this.abortOnOversizedLine(worker, line)) {
+    for (const raw of worker.stdoutLines.push(chunk)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.length > MAX_LINE_BUFFER_BYTES && this.abortOnOversizedLine(worker, line.length, looksLikeClaudeStreamJsonLine(line))) {
         return;
       }
       this.handleMessage(worker, line);
     }
 
-    // The residual (still-incomplete) line: a large but valid stream-json event
-    // may not have its newline yet — let it keep accumulating up to the higher
-    // structured cap. Only non-JSON runaway output hard-fails at the 1 MiB cap.
-    if (worker.lineBuffer.length > MAX_LINE_BUFFER_BYTES) {
-      this.abortOnOversizedLine(worker, worker.lineBuffer);
+    const length = worker.stdoutLines.pendingLength;
+    if (length > MAX_LINE_BUFFER_BYTES) {
+      this.abortOnOversizedLine(worker, length, worker.stdoutLines.hasStructuredPrefix());
     }
   }
 
-  /** Returns true (and fails+kills the worker) if `line` is over the hard limit
-   * for its kind: non-stream-json over 1 MiB, or stream-json over 64 MiB. */
-  private abortOnOversizedLine(worker: ClaudeWorker, line: string): boolean {
-    const isStructured = looksLikeClaudeStreamJsonLine(line);
-    if (!isStructured || line.length > MAX_STRUCTURED_LINE_BUFFER_BYTES) {
+  /** Returns true (and fails+kills the worker) if the line is over the hard
+   * limit for its kind: 1 MiB for other output or 64 MiB for stream-json. */
+  private abortOnOversizedLine(worker: ClaudeWorker, length: number, isStructured: boolean): boolean {
+    if (!isStructured || length > MAX_STRUCTURED_LINE_BUFFER_BYTES) {
       this.failWorker(worker, new Error(isStructured
         ? "Engine structured output exceeded maximum buffer size"
         : "Engine output exceeded maximum buffer size"));

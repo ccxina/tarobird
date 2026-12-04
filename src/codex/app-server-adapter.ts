@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
+import { StdoutLineBuffer } from "./stdout-line-buffer.js";
 
 import type {
   AdapterUsage,
@@ -900,7 +901,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private child: AppServerChildProcess | null = null;
   private initializePromise: Promise<void> | null = null;
   private initializeKey: string | null = null;
-  private lineBuffer = "";
+  private readonly stdoutLines = new StdoutLineBuffer((line) => this.looksLikeJsonRpcLine(line));
   private stderrTail = "";
   /** Cumulative chars ever appended to stderrTail (pre-trim), used as the
    * per-turn offset baseline for turn-scoped failure diagnostics. */
@@ -2038,34 +2039,27 @@ export class CodexAppServerAdapter implements CodexAdapter {
   }
 
   private handleStdout(chunk: string): void {
-    this.lineBuffer += chunk;
-
-    const lines = this.lineBuffer.split(/\r?\n/);
-    this.lineBuffer = lines.pop() ?? "";
-
-    for (const line of lines.map((value) => value.trim()).filter(Boolean)) {
+    for (const raw of this.stdoutLines.push(chunk)) {
+      const line = raw.trim();
+      if (!line) continue;
       if (line.length > MAX_LINE_BUFFER_BYTES && !this.looksLikeJsonRpcLine(line)) {
         this.appendOversizedStdoutDiagnostic(line);
         continue;
       }
-      if (this.bufferUnidentifiedTurnLine(line)) {
-        continue;
-      }
+      if (this.bufferUnidentifiedTurnLine(line)) continue;
       this.handleMessage(line);
     }
 
-    if (this.lineBuffer.length > MAX_LINE_BUFFER_BYTES) {
-      if (this.looksLikeJsonRpcLine(this.lineBuffer)) {
-        if (this.lineBuffer.length > MAX_PROTOCOL_LINE_BUFFER_BYTES) {
-          this.failAllPending(this.withDiagnostics("Codex app-server JSON-RPC output exceeded maximum buffer size"));
-          this.terminateChild();
-          this.resetChildState();
-        }
-        return;
+    if (this.stdoutLines.pendingLength <= MAX_LINE_BUFFER_BYTES) return;
+    if (this.stdoutLines.hasStructuredPrefix()) {
+      if (this.stdoutLines.pendingLength > MAX_PROTOCOL_LINE_BUFFER_BYTES) {
+        this.failAllPending(this.withDiagnostics("Codex app-server JSON-RPC output exceeded maximum buffer size"));
+        this.terminateChild();
+        this.resetChildState();
       }
-      this.appendOversizedStdoutDiagnostic(this.lineBuffer);
-      this.lineBuffer = "";
+      return;
     }
+    this.appendOversizedStdoutDiagnostic(this.stdoutLines.takePending());
   }
 
   private handleMessage(line: string): void {
@@ -4864,7 +4858,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     this.child = null;
     this.initializePromise = null;
     this.initializeKey = null;
-    this.lineBuffer = "";
+    this.stdoutLines.clear();
     this.stderrTail = "";
     this.stderrSeenChars = 0;
     this.stdoutDiagnosticTail = "";
