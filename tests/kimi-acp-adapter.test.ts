@@ -153,6 +153,8 @@ class FakeAcpServer {
   loadReplayText = "old replay that must be ignored";
   autoCompleteCancel = true;
   respondToSessionList = true;
+  sessionListPageSize?: number;
+  rejectScopedSessionList = false;
   sessionRequestErrorDetails: string | undefined;
   sessionRequestError: { code: number; message: string } | undefined;
   listedSessions: Array<{
@@ -327,10 +329,14 @@ class FakeAcpServer {
         return;
       }
       const cwd = typeof message.params?.cwd === "string" ? message.params.cwd : null;
-      this.respond(message, {
-        sessions: cwd ? this.listedSessions.filter((session) => session.cwd === cwd) : this.listedSessions,
-        nextCursor: null,
-      });
+      if (cwd && this.rejectScopedSessionList) {
+        this.send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Scoped session listing is unavailable" } });
+        return;
+      }
+      const eligible = cwd ? this.listedSessions.filter((session) => session.cwd === cwd) : this.listedSessions;
+      const start = Number(message.params?.cursor ?? 0);
+      const end = start + (this.sessionListPageSize ?? eligible.length);
+      this.respond(message, { sessions: eligible.slice(start, end), nextCursor: end < eligible.length ? String(end) : null });
       return;
     }
     if (message.method === "session/new") {
@@ -7480,10 +7486,46 @@ describe("KimiAcpAdapter", () => {
     await expect(adapter.validateExternalSession("session-b", {
       workspaceOverride: "/tmp/project-a",
     })).rejects.toThrow("Kimi session workspace mismatch");
+    expect(harness.children[2].server.requests("session/list").map(request => request.params?.cwd)).toEqual([path.resolve("/tmp/project-a"), null]);
+    expect(harness.children[2].server.requests("session/load")).toHaveLength(0);
     await expect(adapter.validateExternalSession("missing-session")).rejects.toThrow("Kimi session not found");
     expect(harness.children).toHaveLength(4);
     expect(harness.children.every((child) => child.server.requests("session/new").length === 0)).toBe(true);
     adapter.destroy();
+  });
+
+  it("validates a scoped external session without fetching unrelated pages", async () => {
+    const workspace = path.resolve("/tmp/workspace-last");
+    const harness = createHarness(server => {
+      server.sessionListPageSize = 100;
+      server.listedSessions = Array.from({ length: 2_500 }, (_, index) => ({
+        sessionId: `sample-${index}`, cwd: index === 2_499 ? workspace : path.resolve("/tmp/workspace-other"),
+      }));
+    });
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      await expect(adapter.validateExternalSession("sample-2499", { workspaceOverride: workspace })).resolves.toMatchObject({ sessionId: "sample-2499", cwd: workspace });
+      expect(harness.children).toHaveLength(1);
+      const [{ server }] = harness.children;
+      expect(server.requests("initialize")).toHaveLength(1);
+      expect(server.requests("session/list").map(request => request.params?.cwd)).toEqual([workspace]);
+      expect(server.requests("session/load")).toHaveLength(1);
+    } finally { await adapter.destroy(); }
+  });
+
+  it("falls back to the global list if a legacy Kimi peer rejects a workspace filter", async () => {
+    const workspace = path.resolve("/tmp/project-current");
+    const harness = createHarness(server => {
+      server.rejectScopedSessionList = true;
+      server.listedSessions = [{ sessionId: "session-current", cwd: workspace }];
+    });
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      await expect(adapter.validateExternalSession("session-current", { workspaceOverride: workspace }))
+        .resolves.toMatchObject({ sessionId: "session-current", cwd: workspace });
+      expect(harness.children[0].server.requests("session/list").map(request => request.params?.cwd)).toEqual([workspace, null]);
+      expect(harness.children[0].server.requests("session/load")).toHaveLength(1);
+    } finally { await adapter.destroy(); }
   });
 
   it("times out and kills a stalled Kimi session/list control process", async () => {

@@ -2446,22 +2446,26 @@ export class KimiAcpAdapter implements CodexAdapter {
       if (!initialized.agentCapabilities.loadSession) {
         throw new Error("This Kimi ACP version does not support session/load");
       }
-      let cursor: string | null = null;
-      let found: ExternalSessionInfo | undefined;
-      do {
-        const response: ListSessionsResponse = await connection.agent.request(acpMethods.agent.session.list, { cwd: null, cursor });
-        const matched = response.sessions.find((session) => session.sessionId === sessionId);
-        if (matched) {
-          found = {
+      const find = async (cwd: string | null): Promise<ExternalSessionInfo | undefined> => {
+        let cursor: string | null = null;
+        do {
+          const response: ListSessionsResponse = await connection.agent.request(acpMethods.agent.session.list, { cwd, cursor });
+          const matched = response.sessions.find(session => session.sessionId === sessionId);
+          if (matched) return {
             sessionId: matched.sessionId,
             cwd: matched.cwd,
             ...(matched.title ? { title: matched.title } : {}),
             ...(matched.updatedAt ? { updatedAt: matched.updatedAt } : {}),
           };
-          break;
-        }
-        cursor = response.nextCursor ?? null;
-      } while (cursor);
+          cursor = response.nextCursor ?? null;
+        } while (cursor);
+      };
+      const requestedWorkspace = input?.workspaceOverride ? path.resolve(input.workspaceOverride) : undefined;
+      // A positive scoped match avoids unrelated pages. A miss or rejection
+      // still uses the global read to distinguish a mismatched workspace from
+      // a missing session and to support versions without a working filter.
+      const scoped = requestedWorkspace ? await find(requestedWorkspace).catch(() => undefined) : undefined;
+      const found = scoped ?? await find(null);
       if (!found) {
         throw new Error(`Kimi session not found: ${sessionId}`);
       }
