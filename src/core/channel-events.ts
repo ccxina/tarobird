@@ -4,6 +4,7 @@ export type RejectReason = string;
 export interface NormalizedMessage {
     reviewAdmission?: "native";
     nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
+    teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
     botSource?: import("../client-protocol/bot-messages.js").BotSource;
     /** Hub-owned Agent Bus run marker; never derived from message text. */
     agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;

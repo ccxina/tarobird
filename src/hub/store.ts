@@ -38,6 +38,7 @@ import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGr
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
 import { effortValueSchema, type EffortValue } from "../client-protocol/effort.js";
 import { modelValueSchema } from "../client-protocol/model.js";
+import { teamworkTurnSchema, type TeamworkTurn } from "../client-protocol/teamwork-turn.js";
 
 import { HubError } from "./errors.js";
 import { firstPromptTitle } from "./first-prompt-title.js";
@@ -79,7 +80,7 @@ const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_members m
   WHERE m.member_type='user' AND m.member_id=?
   AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
 type ConversationCreateOptions = { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string; titleFromFirstPrompt?: true };
-type MessageRow = { group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
+type MessageRow = { teamwork_context_json?: string | null; group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
   return deletedMessage({ id: row.id, conversationId: row.conversation_id, authorId: row.author_id, authorType: row.author_type,
@@ -98,7 +99,7 @@ type ActiveRemoteGroupMember = {
   member_key: string; host_id: string; host_name: string; host_public_key: string | null;
   bot_id: string; session_id: string; name_snapshot: string;
 };
-export type SendMessageInput = { workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
+export type SendMessageInput = { teamworkTurn?: TeamworkTurn; workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
 export type RemoteGroupDispatch = { userId: string; groupId: string; conversationId: string; message: Message; questionIds: string[] };
 /** Downgraded settings revision returned to pre-1.7 (1.6.0) clients that do not
  * understand `mode: "designated"` and parse discussion modes with a closed enum. */
@@ -876,7 +877,7 @@ export class HubStore {
     if (notify) await enqueueEventPush(this.db, event);
     return event;
   }
-  private async saveMessage(message: Message): Promise<void> {
+  private async saveMessage(message: Message, teamworkTurn?: TeamworkTurn): Promise<void> {
     const m = messageSchema.parse(message);
     if (m.status === "deleted") {
       // A queued input may be recalled before claim. Once handed to a worker,
@@ -888,7 +889,7 @@ export class HubStore {
     // Store the complete logical message. Socket framing handles the physical
     // byte limit, including historical replay and full conversation snapshots.
     // The discussion marker is written once, at creation; updates never change it.
-    await this.db.run("INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,group_recipient_keys_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,link_preview_json=excluded.link_preview_json", [m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null, m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null, m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null, m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null, m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null]);
+    await this.db.run("INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,group_recipient_keys_json,teamwork_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,link_preview_json=excluded.link_preview_json", [m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null, m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null, m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null, m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null, m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null, teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(teamworkTurn)) : null]);
     if (m.status === "deleted") {
       await this.db.run("DELETE FROM run_journal WHERE message_id=?", [m.id]);
       await this.db.run("DELETE FROM run_journal_scoped WHERE message_id=?", [m.id]);
@@ -971,6 +972,7 @@ export class HubStore {
       const receipt = old.workbench_receipt_json ? JSON.parse(old.workbench_receipt_json) as WorkbenchContextReceipt : undefined;
       const digest = context ? workbenchContextDigest(JSON.stringify(context)) : undefined;
       if ((receipt?.digest ?? (previous ? workbenchContextDigest(previous.value) : undefined)) !== digest) throw new HubError("idempotency_conflict", 409);
+      if ((old.teamwork_context_json ?? null) !== (input.teamworkTurn ? JSON.stringify(input.teamworkTurn) : null)) throw new HubError("idempotency_conflict", 409);
       const origin = old.bot_source_json ? JSON.parse(old.bot_source_json) as Message["botSource"] : undefined;
       if (!!origin !== !!input.botSource || origin && input.botSource && (origin.hostId !== input.botSource.hostId || origin.botId !== input.botSource.botId || origin.requestId !== input.botSource.requestId)) throw new HubError("idempotency_conflict", 409);
       if (old.conversation_id !== input.conversationId || old.forwarded_json || this.decodeMessage(old).blocks.some((b) => b.type === "steering")) throw new HubError("idempotency_conflict", 409);
@@ -1092,7 +1094,7 @@ export class HubStore {
     // Freeze the addressed recipients in the existing message contract. This
     // also makes default @-only workers and explicit retries use the same set.
     const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
-    await this.saveMessage(message);
+    await this.saveMessage(message, input.teamworkTurn);
     let workbenchContextOmitted: "history_limit" | undefined;
     if (context) {
       const key = `workbench-context:${message.id}`, value = JSON.stringify(context);
@@ -2018,6 +2020,18 @@ export class HubStore {
     return this.append(conversationId, "turn.state", { promptQueue: { botId, changed: true } }, false);
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
+  // Workflow authority belongs only to the selected Bot's claimed delivery.
+  workerDeliveryMessage(botId: string, message: Message): Promise<Message & { teamworkTurn?: TeamworkTurn }> {
+    return this.db.serial(async () => {
+      const row = await this.db.get<{ teamwork_context_json: string }>(
+        `SELECT m.teamwork_context_json FROM messages m JOIN deliveries d ON d.message_id=m.id
+          WHERE m.id=? AND m.status!='deleted' AND m.teamwork_context_json IS NOT NULL
+          AND d.bot_id=? AND d.status='pending' AND d.dispatched=1`,
+        [message.id, botId],
+      );
+      return row ? { ...message, teamworkTurn: teamworkTurnSchema.parse(JSON.parse(row.teamwork_context_json)) } : message;
+    });
+  }
   pendingForBot(botId: string): Promise<Message[]> { return this.db.serial(async () => (await this.db.all<MessageRow>("SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' ORDER BY m.created_at,m.rowid", [botId])).map((r) => this.decodeMessage(r))); }
   async acknowledgeDelivery(botId: string, id: string, outcome?: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Promise<void> {
     const encoded = outcome ? JSON.stringify(outcome) : null;

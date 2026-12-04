@@ -1,4 +1,5 @@
 import { handleCoreRestart } from "./restart-command.js";
+import { registerTeamworkAutonomousTurn } from "./teamwork-question.js";
 import { isBotControl } from "../client-protocol/bot-messages.js";
 import { isGeneratedVoiceFilename } from "../client-protocol/voice-presentation.js";
 import { backgroundTaskBody, backgroundTaskContext, backgroundTaskReplyTo } from "./background-task-notice.js";
@@ -2766,6 +2767,10 @@ async function runNormalizedCoreMessage(
         const runBridgeTurn = async (turnInput: Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0]) => {
           const attempt = ++nativeGoalAttempt;
           nativeGoalAttemptOpen = true;
+          const autonomousDirective = !normalized.botSource ? normalized.teamworkTurn : undefined;
+          const unregisterAutonomous = autonomousDirective
+            ? registerTeamworkAutonomousTurn(normalized.conversationKey, normalized.messageId, { ...autonomousDirective, startedAt: Date.now() })
+            : undefined;
           try {
             const response = await input.bridge.handleAuthorizedMessage({ ...turnInput,
               ...(cfg.engine === "claude" ? { onNativeGoal: (update: ClaudeNativeGoalUpdate) => {
@@ -2793,6 +2798,7 @@ async function runNormalizedCoreMessage(
             }
             return response;
           } finally {
+            unregisterAutonomous?.();
             if (attempt === nativeGoalAttempt) nativeGoalAttemptOpen = false;
           }
         };

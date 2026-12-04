@@ -40,6 +40,7 @@ import { runSteeringCommand, steeringReceiptHint, steeringCommandFailure, steeri
 import { runSideCommand } from "./side.js";
 import { runChangesCommand } from "./changes.js";
 import { runAgentBusCommand } from "./agent-bus.js";
+import { runTeamworkCommand } from "./teamwork.js";
 import { runGroupsCommand } from "./groups.js";
 import { executeNetworkTransfer, exportNetworkTransfer } from "./network-transfer.js";
 import { HostNetwork, verifyCliNetworkMembership, verifyCliNetworkProposal } from "./network-cli.js";
@@ -260,6 +261,12 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     新版主机上 pause / end 可省略 --revision（按讨论 ID 精确匹配）
     讨论进行中不能 @ Bot；轮流 / 独立评议群 @ 多个 Bot 需用 groups start --participants
     普通群只投递被 @ 的 Bot；不 @ 时仅保存发言。断线或超时不会自动重发，请保留请求编号核对
+  teamwork list | show ID
+  teamwork create --from FILE [--request-id ID]
+  teamwork update ID --from FILE --revision REV
+  teamwork run ID [--text-file FILE] [--revision REV] [--request-id ID]
+  teamwork stop ID --run RUN_ID [--request-id ID]
+  teamwork delete ID --revision REV --yes
   bus list | show ID
   bus create --from FILE [--request-id ID]
   bus update ID --from FILE --revision REV
@@ -432,9 +439,10 @@ export async function runHostCli(argv: string[]): Promise<void> {
     }
     if (sub !== "pin" && (v.enabled !== undefined || v.global !== undefined)) throw new Error("--enabled 与 --global 仅支持 conversations pin。");
   }
-  const positionalLimit: Record<string, number> = { history: 3, screens: 3, cloudflare: 3, workbench: 3, engines: 2, backups: 2, integrations: 3, directory: 2, name: 2, bots: 3, queue: 3, tasks: 3, steer: 3, side: 3, changes: 3, bus: 3, groups: 3, messages: 3, tickets: 3, widgets: 3, folders: 3, conversations: 2, devices: 3, service: 2, network: 3, update: 3, backup: 2, restore: 2 };
+  const positionalLimit: Record<string, number> = { history: 3, screens: 3, cloudflare: 3, workbench: 3, engines: 2, backups: 2, integrations: 3, directory: 2, name: 2, bots: 3, queue: 3, tasks: 3, steer: 3, side: 3, changes: 3, bus: 3, teamwork: 3, groups: 3, messages: 3, tickets: 3, widgets: 3, folders: 3, conversations: 2, devices: 3, service: 2, network: 3, update: 3, backup: 2, restore: 2 };
   if (command === "conversations" && (sub === "pi-session" || sub === "pin")) positionalLimit.conversations = 3;
   if (command === "bus" && ["list", "create", "prepare"].includes(sub ?? "")) positionalLimit.bus = 2;
+  if (command === "teamwork" && ["list", "create"].includes(sub ?? "")) positionalLimit.teamwork = 2;
   if (command === "bots" && ["list", "catalog", "create"].includes(sub ?? "") || command === "devices" && ["list", "pending", "invites"].includes(sub ?? "") || command === "network" && !["remove", "reinstate"].includes(sub ?? "") || command === "update" && sub !== "apply") positionalLimit[command] = 2;
   if (p.length > (positionalLimit[command] ?? 1)) throw new Error("此命令不接受额外的位置参数。请执行 tarobot --help。");
   if (v.force && !["stop", "restart", "tickets"].includes(command)) throw new Error("--force 仅支持 stop、restart 或 tickets dispatch。");
@@ -999,6 +1007,12 @@ export async function runHostCli(argv: string[]): Promise<void> {
   if (command === "workbench") { await output(await runWorkbenchCommand(directory, sub, argument, { from: v.from, requestId: v["request-id"], contextMessageId: v["context-message"], file: v.file })); return; }
   await withHostManagement(directory, async management => {
     if (command === "changes") { await output(await runChangesCommand(management.client, sub, argument, { bot: v.bot, path: v.path, preview: v.preview, message: v.message, operation: v.operation })); return; }
+    if (command === "teamwork") {
+      await output(await runTeamworkCommand(management.client, sub, argument, {
+        from: v.from, revision: v.revision, "text-file": v["text-file"], "request-id": v["request-id"], run: v.run, yes: v.yes,
+      }, id => console.error(`Team work 请求编号：${id}。断线或超时不会自动重发；请保留此编号核对结果。`)));
+      return;
+    }
     if (command === "bus") {
       await output(await runAgentBusCommand(management.client, sub, argument, {
         from: v.from, revision: v.revision, "text-file": v["text-file"], "request-id": v["request-id"], run: v.run, yes: v.yes, abandon: v.abandon,

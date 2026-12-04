@@ -5,6 +5,7 @@ export const RUN_CAPABILITY = "runs.v1";
 export const RUN_RECOVERY_CAPABILITY = "runs.recovery.v1";
 export const RUN_SCOPES_CAPABILITY = "runs.scopes.v1";
 export const RUN_TAIL_CAPABILITY = "runs.tail.v1";
+export const RUN_FINAL_ANSWER_ELEMENT = "run_final_answer";
 export const RUN_ENTRY_LIMIT = 2000;
 export const RUN_BYTE_LIMIT = 8 * 1024 * 1024;
 export const RUN_RETENTION_MS = 30 * 24 * 60 * 60_000;

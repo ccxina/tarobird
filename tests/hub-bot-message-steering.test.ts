@@ -8,7 +8,7 @@ import { BotMessages } from "../src/hub/bot-messages.js";
 import { HubError } from "../src/hub/store.js";
 import { hashSecret } from "../src/hub/auth.js";
 import { networkId } from "../src/hub/private-network.js";
-import { networkManifestSchema } from "../src/client-protocol/private-network.js";
+import { networkCanonical, networkManifestSchema } from "../src/client-protocol/private-network.js";
 import { blocksText, type Block } from "../src/client-protocol/index.js";
 import type { BotLocalRequest } from "../src/client-protocol/bot-messages.js";
 import { HubPromptQueue } from "../src/hub/prompt-queue.js";
@@ -68,6 +68,32 @@ async function liveTurn(conversation: string, text = "Long task") {
 const blocks = async (messageId: string): Promise<Block[]> => (await b.store.messageForUser("owner", messageId)).blocks;
 /** The pre-existing 10 messages/minute source limit is covered elsewhere. */
 const resetRate = () => b.store.db.run("DELETE FROM meta WHERE key LIKE 'bot-messages:rate:%'");
+
+describe("owner-driven Team work handoff", () => {
+  it("commits the signed source and rechecks each grant after attestation", async () => {
+    const chat = await resolve();
+    const intent = { targetKey: b.auth.publicKey, targetBot: "target", conversationId: chat.conversationId,
+      clientMsgId: "twmsg_first", sources: [{ hostPublicKey: a.auth.publicKey, botId: "source" }], text: "Review the draft", attachments: [] };
+    const attest = () => a.botMessages.attestTeamwork("owner", { targetKey: intent.targetKey, targetBot: intent.targetBot,
+      conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, sourceBot: "source", digest: hashSecret(networkCanonical(intent)) }, guard);
+    const proof = await attest();
+    const first = await b.botMessages.admitTeamworkHandoff("owner", { intent, proofs: [proof] }, guard);
+    const message = await b.store.messageForUser("owner", first.messageId);
+    expect(message.botSource).toMatchObject({ botId: "source", requestId: intent.clientMsgId });
+    expect(message).not.toHaveProperty("teamworkTurn");
+    expect(await b.botMessages.admitTeamworkHandoff("owner", { intent, proofs: [proof] }, guard)).toEqual(first);
+    intent.clientMsgId = "twmsg_second";
+    const next = await attest();
+    const authenticate = b.botMessages.authorizePassport.bind(b.botMessages);
+    vi.spyOn(b.botMessages, "authorizePassport").mockImplementationOnce(async (...args) => {
+      const verified = await authenticate(...args);
+      await b.botMessages.grant({ sourceHost: "Mac", sourceBot: "source", targetBot: "target", revoke: true }, guard);
+      return verified;
+    });
+    await expect(b.botMessages.admitTeamworkHandoff("owner", { intent, proofs: [next] }, guard)).rejects.toBeInstanceOf(HubError);
+    expect((await b.store.snapshot("owner", chat.conversationId)).messages.filter(m => m.clientMsgId === "twmsg_second")).toHaveLength(0);
+  });
+});
 
 describe("legacy and explicit queue delivery", () => {
   it("keeps a send without delivery byte-identical: same body, same receipt keys, no steering calls", async () => {

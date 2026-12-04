@@ -30,7 +30,7 @@ import { newId } from "../hub/store.js";
 import { withChannelProfile } from "./platform-profile.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
 import { translateCard } from "./card-translator.js";
-import { GatewayTransport, type GatewayCallMeta } from "./transport.js";
+import { GatewayTransport, type GatewayCallMeta, type GatewayDeliveryMessage } from "./transport.js";
 import { GatewayReceipts, ReceiptDeferredError } from "./receipts.js";
 import { GatewayRunWriter } from "./run-writer.js";
 import type { GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
@@ -89,7 +89,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   private readonly updates = new Map<string, Promise<void>>();
   private segmentCardSeq = 0;
   private readonly tasks = new Set<Promise<void>>();
-  private receiveMessage!: (message: Message, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
+  private receiveMessage!: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
   prepareConversation?: CoreRuntimeChannelLike["prepareConversation"];
   canSteerConversation?: (chatId: string) => Promise<boolean>;
   /** A replayed Agent Bus input can carry a stop issued while it was running. */
@@ -112,7 +112,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.receipts = new GatewayReceipts(transport.options.stateDir);
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
-    this.receiveMessage = async (message, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected) => {
+    this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected) => {
+      const { teamworkTurn, ...message } = deliveryMessage;
       if (this.shouldDeferNewInput?.()) return;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
       this.processing.add(message.id); this.processingConversations.set(message.id, conversation.id); if (agentBus) this.processingAgentBus.set(message.id, agentBus.runId); this.rememberMessage(message); this.conversations.set(conversation.id, conversation);
@@ -157,6 +158,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
             ? (boundGroupSession.workspacePath ?? await this.conversationWorkspace(boundGroupSession.sessionId))
             : undefined;
           const incoming = this.incoming(message, conversation, boundGroupSession ? { hasSessionOverride: true, workspacePath: sessionWorkspace } : undefined);
+          if (teamworkTurn) incoming.teamworkTurn = teamworkTurn;
           // A discussion input is addressed to this Bot by the Hub. Its engine
           // text is the user's topic; the topic message is the reference parent
           // for attachments only, not a quoted reply context.

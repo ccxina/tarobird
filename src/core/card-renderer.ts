@@ -1,3 +1,4 @@
+import { RUN_FINAL_ANSWER_ELEMENT } from "../client-protocol/run.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebCitationOptions } from "../runtime/codex-web-citations.js";
 import { summarizeRun, type RunRecord } from "./run-record.js";
 import type { EngineStreamEvent, EngineApprovalScopes } from "../codex/adapter.js";
@@ -491,8 +492,9 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     const answer = terminalCardAnswerText(state, locale);
     if (answer) {
       const gateway = channelProfile() === "gateway";
-      elements.push(markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
-        gateway ? matchingStreamAnswerId(state, answer, locale) : undefined));
+      const element = markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
+        gateway ? matchingStreamAnswerId(state, answer, locale) : undefined);
+      elements.push(gateway && state.status === "done" ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT } : element);
     }
     const donePlan = todoPlanPanel(state, labels, false);
     if (donePlan) {
@@ -1286,14 +1288,17 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
     // whole-card limit) — so a running compact card keeps the rolling-tail
     // preview past the answer budget instead of re-freezing on a truncated
     // prefix. Terminal legacy compact cards keep the plain truncated answer.
-    elements.push(markdownElement(
+    const element = markdownElement(
       // The native journal carries process details separately, but its summary
       // does not carry the answer. Compact fallback must retain the full native
       // answer or a successful patch would silently discard the visible tail.
       state.nativeRun ? answer : state.status === "running" && exceedsCardAnswerBudget(answer)
         ? rollingTailContent(answer, locale)
         : truncate(answer, COMPACT_ANSWER_MAX),
-    ));
+    );
+    elements.push(channelProfile() === "gateway" && state.status === "done"
+      ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT }
+      : element);
   }
 
   const hasPreservedProgress = state.status !== "running" && answer.trim().length > 0;

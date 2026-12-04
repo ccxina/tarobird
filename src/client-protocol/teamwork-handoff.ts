@@ -1,0 +1,18 @@
+import { z } from "zod";
+import { idSchema, textSchema } from "./index.js";
+import { signedBotPassportSchema } from "./bot-messages.js";
+
+export const TEAMWORK_HANDOFF_PATH = "/api/bot-messages/teamwork-handoff";
+const key = z.string().min(1).max(128);
+const origin = z.object({ hostPublicKey: key, botId: idSchema }).strict();
+const destination = z.object({ targetKey: key, targetBot: idSchema, conversationId: idSchema, clientMsgId: idSchema }).strict();
+export const teamworkHandoffIntentSchema = destination.extend({
+  sources: z.array(origin).min(1).max(32),
+  text: textSchema,
+  attachments: z.array(idSchema).max(16),
+}).strict();
+export const teamworkAttestSchema = destination.extend({ sourceBot: idSchema, digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+export const teamworkHandoffSchema = z.object({
+  intent: teamworkHandoffIntentSchema, proofs: z.array(signedBotPassportSchema).min(1).max(32),
+}).strict();
+export type TeamworkHandoffIntent = z.infer<typeof teamworkHandoffIntentSchema>;

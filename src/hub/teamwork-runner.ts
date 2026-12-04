@@ -1,0 +1,719 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { CHUNK_BYTES, blocksText, uploadSchema, type Block, type Conversation, type Message } from "../client-protocol/index.js";
+import { parseStoredDeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
+import { messageAttachmentIds } from "../client-protocol/forwarding.js";
+import { hasPendingCardAction } from "../client-protocol/message-clear.js";
+import { anyRun, isRunActive } from "../client-protocol/run.js";
+import {
+  composeTeamworkNodePrompt,
+  isReviewLoopApproved,
+  teamworkEntryNodes,
+  teamworkPendingApprovalSchema,
+  type TeamworkPendingApproval,
+  teamworkStopRunSchema,
+  type TeamworkEdge,
+  type TeamworkNode,
+  type TeamworkRun,
+  type TeamworkWorkflow,
+} from "../client-protocol/teamwork.js";
+import type { TeamworkTurn } from "../client-protocol/teamwork-turn.js";
+import { isTeamworkAuditText } from "../client-protocol/teamwork-question.js";
+import { teamworkReplyFailed, teamworkReplyText } from "../client-protocol/teamwork-reply.js";
+import { botMessageInputClientId, messageHostId, type BotMessages } from "./bot-messages.js";
+import type { HubAttachments } from "./attachments.js";
+import { HubError, newId, type HubStore, type TransactionGuard } from "./store.js";
+import type { HubTeamworkWorkflows } from "./teamwork.js";
+
+const HUB_TURN_TIMEOUT_MS = 15 * 60_000;
+const HUB_POLL_MS = 1000;
+const REMOTE_POLL_MAX_MS = 30_000;
+
+function hasActiveRunCard(blocks: readonly Block[], onlyScoped = false): boolean {
+  return blocks.some(block => {
+    if (block.type !== "card") return false;
+    const summary = anyRun(block);
+    return !!summary && isRunActive(summary.phase) && (!onlyScoped || !!block.extra?.scopedRun);
+  });
+}
+
+export interface HubTeamworkRunnerHooks {
+  localPublicKey: string;
+  botMessages?: Pick<BotMessages, "local">;
+  attachments?: Pick<HubAttachments, "download"> & Partial<Pick<HubAttachments, "create" | "putChunk" | "complete">>;
+  copyAttachment?: HubAttachments["copyToConversation"];
+  pollMs?: number;
+  trackRun?: (work: Promise<void>) => void;
+  onConversationsCreated: (userId: string, conversations: Conversation[]) => void;
+  onBotDispatchNeeded: (botId: string) => void;
+}
+
+type InputReceipt = { lastInputClientMsgId?: string; lastInputMessageId?: string };
+type InputUpdated = (receipt: InputReceipt) => Promise<void>;
+type PendingApprovalUpdate = (approval: TeamworkPendingApproval | undefined) => Promise<void>;
+interface RemoteReplyFile {
+  host: string;
+  bot: string;
+  conversation: string;
+  messageId: string;
+  sourceBot: string;
+  file: { id: string; name: string; mime: string; size: number; sha256: string };
+}
+
+interface NodeTurnOutcome {
+  output: string;
+  messageId?: string;
+  localAttachmentIds: string[];
+  remoteFiles?: RemoteReplyFile[];
+}
+
+/** Hub-side background runner for Team work workflows, powering headless CLI `tarobot teamwork run`
+ * and durable local + Hub-to-Hub cross-host execution (with attachment forwarding) that survives closing the Desktop App. */
+export class HubTeamworkRunner {
+  private readonly activeControllers = new Map<string, AbortController>();
+  private closing = false;
+
+  constructor(
+    private readonly store: HubStore,
+    private readonly workflows: HubTeamworkWorkflows,
+    private readonly hooks: HubTeamworkRunnerHooks,
+  ) {}
+
+  /** Abort all in-flight Hub teamwork runs cleanly during Hub shutdown so polling stops before DB closes. */
+  close(): void {
+    this.closing = true;
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    this.activeControllers.clear();
+  }
+
+  async start(userId: string, workflowId: string, raw: unknown, validate?: TransactionGuard): Promise<TeamworkRun> {
+    const { run, workflow } = await this.workflows.admitRun(userId, workflowId, raw, async () => {
+      await validate?.();
+      if (this.closing) throw new HubError("hub_stopping", 503);
+    });
+    if (!workflow || this.closing) return run;
+
+    const controller = new AbortController();
+    this.activeControllers.set(run.id, controller);
+    const work = this.executeRun(userId, workflow, structuredClone(run), controller).finally(() => {
+      if (this.activeControllers.get(run.id) === controller) {
+        this.activeControllers.delete(run.id);
+      }
+    });
+    this.hooks.trackRun?.(work);
+    return run;
+  }
+
+  async stop(userId: string, workflowId: string, runId: string, raw: unknown, validate?: TransactionGuard): Promise<TeamworkRun> {
+    teamworkStopRunSchema.parse(raw ?? {});
+    const run = await this.workflows.stopRun(userId, workflowId, runId, validate);
+    if (run.status === "stopped") this.activeControllers.get(runId)?.abort();
+    return run;
+  }
+
+  private async persistBoundNodeConversation(
+    userId: string,
+    workflowId: string,
+    nodeId: string,
+    conversationId: string,
+    conversationTitle: string,
+  ): Promise<void> {
+    try {
+      const latest = await this.workflows.detail(userId, workflowId);
+      const wf = latest.workflow;
+      const existing = wf.nodes.find(n => n.id === nodeId);
+      if (!existing || existing.conversationId === conversationId) return;
+      await this.workflows.update(userId, wf.id, {
+        revision: wf.revision,
+        config: {
+          name: wf.name,
+          description: wf.description,
+          triggerMode: wf.triggerMode,
+          questionPolicy: wf.questionPolicy,
+          layoutPreset: wf.layoutPreset,
+          edges: wf.edges,
+          nodes: wf.nodes.map(n => (n.id === nodeId ? { ...n, conversationId, conversationTitle } : n)),
+        },
+      });
+    } catch {
+      /* Best-effort persistence: never fail a running workflow on concurrent revision updates. */
+    }
+  }
+
+  private async ensureLocalConversation(userId: string, workflow: TeamworkWorkflow, node: TeamworkNode): Promise<string> {
+    if (node.conversationId) {
+      const existing = await this.store.db.get<{ id: string }>(
+        "SELECT id FROM conversations WHERE id=? AND archived=0",
+        [node.conversationId],
+      );
+      if (existing) return existing.id;
+    }
+    const title = `${workflow.name} · ${node.botName}`.slice(0, 120);
+    const created = await this.store.createConversation(
+      userId,
+      [node.botId],
+      title,
+      newId("twconv"),
+      { type: "direct" },
+    );
+    this.hooks.onConversationsCreated(userId, [created]);
+    node.conversationId = created.id;
+    node.conversationTitle = created.title;
+    void this.persistBoundNodeConversation(userId, workflow.id, node.id, created.id, created.title);
+    return created.id;
+  }
+
+  private async importRemoteReplyFile(
+    userId: string,
+    conversationId: string,
+    reply: RemoteReplyFile,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const { attachments, botMessages } = this.hooks;
+    if (!attachments?.create || !attachments.putChunk || !attachments.complete || !botMessages) {
+      throw new Error("teamwork_reply_download_unavailable");
+    }
+    const { id: attachmentId, name, mime, size, sha256 } = reply.file;
+    const input = uploadSchema.parse({ conversationId, name, mime, size, sha256 });
+    const guard = async () => signal.throwIfAborted();
+    const { id, chunkBytes } = await attachments.create(userId, input, guard);
+    for (let offset = 0, index = 0; offset < size; index++) {
+      const chunk = Buffer.alloc(Math.min(chunkBytes, size - offset));
+      for (let written = 0; written < chunk.length;) {
+        const result = await botMessages.local({
+          operation: "download",
+          requestId: newId("twxdl"),
+          host: reply.host,
+          bot: reply.bot,
+          conversation: reply.conversation,
+          data: { messageId: reply.messageId, attachmentId, offset },
+        }, reply.sourceBot, guard, true) as { bytes?: string; offset?: number };
+        const bytes = typeof result.bytes === "string" ? Buffer.from(result.bytes, "base64") : Buffer.alloc(0);
+        if (result.offset !== offset || bytes.length === 0 || bytes.length > chunk.length - written) {
+          throw new Error("teamwork_reply_download_invalid");
+        }
+        bytes.copy(chunk, written);
+        offset += bytes.length;
+        written += bytes.length;
+      }
+      await attachments.putChunk(userId, id, index, chunk, guard);
+    }
+    await attachments.complete(userId, id, guard);
+    return id;
+  }
+
+  private async runLocalNodeTurn(
+    userId: string,
+    workflow: TeamworkWorkflow,
+    node: TeamworkNode,
+    prompt: string,
+    teamworkTurn: TeamworkTurn | undefined,
+    attachmentIds: string[],
+    remoteFiles: RemoteReplyFile[],
+    onInputUpdated: InputUpdated,
+    onApproval: PendingApprovalUpdate,
+    signal: AbortSignal,
+  ): Promise<NodeTurnOutcome> {
+    signal.throwIfAborted();
+    const conversationId = await this.ensureLocalConversation(userId, workflow, node);
+    const attachments: string[] = [];
+    for (const id of attachmentIds.slice(0, 16)) {
+      signal.throwIfAborted();
+      attachments.push(this.hooks.copyAttachment
+        ? await this.hooks.copyAttachment(id, conversationId, userId)
+        : id);
+    }
+    for (const file of remoteFiles.slice(0, Math.max(0, 16 - attachments.length))) {
+      attachments.push(await this.importRemoteReplyFile(userId, conversationId, file, signal));
+    }
+    const clientMsgId = newId("twmsg");
+    await onInputUpdated({ lastInputClientMsgId: clientMsgId });
+    const sent = await this.store.sendMessage(userId, {
+      conversationId,
+      clientMsgId,
+      teamworkTurn,
+      text: prompt,
+      attachments: [...new Set(attachments)],
+      mentions: [node.botId],
+    }, async () => signal.throwIfAborted());
+    await onInputUpdated({ lastInputMessageId: sent.message.id });
+    this.hooks.onBotDispatchNeeded(node.botId);
+
+    let deadline = Date.now() + HUB_TURN_TIMEOUT_MS;
+    const pollMs = Math.max(10, this.hooks.pollMs ?? HUB_POLL_MS);
+    while (!signal.aborted && Date.now() < deadline) {
+      await sleep(pollMs, undefined, { signal });
+      const { delivery, rows } = await this.store.db.serial(async () => ({
+        delivery: await this.store.db.get<{ status: string; outcome_json: string | null }>(
+          "SELECT status,outcome_json FROM deliveries WHERE message_id=? AND bot_id=?",
+          [sent.message.id, node.botId],
+        ),
+        rows: await this.store.db.all<{ id: string; blocks_json: string; status: Message["status"] }>(
+          "SELECT id,blocks_json,status FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted' ORDER BY created_at,id",
+          [conversationId, node.botId, sent.message.id],
+        ),
+      }));
+      const parsedRows = rows.map(row => ({
+        row,
+        blocks: JSON.parse(row.blocks_json) as Message["blocks"],
+      }));
+      if (delivery?.status === "failed" || delivery?.status === "cancelled") {
+        throw new Error(`delivery_${delivery.status}`);
+      }
+      const deliveryOutcome = parseStoredDeliveryTurnOutcome(delivery?.outcome_json);
+      const activeScoped = parsedRows.some(({ blocks }) => hasActiveRunCard(blocks, true));
+      if (deliveryOutcome && !activeScoped && deliveryOutcome.outcome !== "completed") {
+        throw new Error(`bot_turn_${deliveryOutcome.outcome}`);
+      }
+      if (!deliveryOutcome || activeScoped) {
+        const approval = parsedRows.find(({ row, blocks }) => row.status !== "error" && hasPendingCardAction(blocks));
+        await onApproval(approval ? { messageId: approval.row.id } : undefined);
+        if (approval) {
+          deadline = Date.now() + HUB_TURN_TIMEOUT_MS;
+          continue;
+        }
+      }
+      const anyActive = deliveryOutcome ? activeScoped : parsedRows.some(
+        ({ row, blocks }) =>
+          row.status === "pending" ||
+          row.status === "streaming" ||
+          hasActiveRunCard(blocks) ||
+          hasPendingCardAction(blocks),
+      );
+      const completed = parsedRows.filter(({ row, blocks }) => {
+        if (row.status !== "complete") return false;
+        if (hasPendingCardAction(blocks) || isTeamworkAuditText(blocksText(blocks))) return false;
+        const text = teamworkReplyText({ status: row.status, blocks });
+        return text.length > 0 || messageAttachmentIds(blocks).size > 0;
+      });
+      if (!anyActive && parsedRows.some(({ row, blocks }) => row.status === "error" ||
+        (!deliveryOutcome && teamworkReplyFailed({ status: row.status, blocks })))) {
+        throw new Error("bot_turn_failed");
+      }
+      if (!anyActive && completed.length > 0 && delivery?.status === "accepted") {
+        const allAttachmentIds = new Set<string>();
+        const texts: string[] = [];
+        for (const { row, blocks } of completed) {
+          const text = teamworkReplyText({ status: row.status, blocks });
+          if (text) texts.push(text);
+          for (const attId of messageAttachmentIds(blocks)) allAttachmentIds.add(attId);
+        }
+        return {
+          output: texts.join("\n\n"),
+          messageId: completed[completed.length - 1]!.row.id,
+          localAttachmentIds: [...allAttachmentIds],
+        };
+      }
+    }
+    throw new Error(signal.aborted ? "teamwork_stopped" : "node_reply_timeout");
+  }
+
+  /** Upload local attachments to a remote Host via signed BotMessages protocol. */
+  private async transferLocalAttachmentsToRemote(
+    userId: string,
+    sourceBot: string,
+    targetHostId: string,
+    targetBotId: string,
+    targetConversationId: string | undefined,
+    localAttachmentIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<string[]> {
+    if (!this.hooks.botMessages || !this.hooks.attachments || localAttachmentIds.length === 0) return [];
+    const uploadedIds: string[] = [];
+    const guard = async () => signal.throwIfAborted();
+
+    for (const attId of localAttachmentIds.slice(0, 8)) {
+      try {
+        signal.throwIfAborted();
+        const downloaded = await this.hooks.attachments.download({ userId }, attId);
+        const bytes = await readFile(downloaded.path);
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+        const init = (await this.hooks.botMessages.local(
+          {
+            operation: "upload",
+            requestId: newId("twup"),
+            host: targetHostId,
+            bot: targetBotId,
+            ...(targetConversationId ? { conversation: targetConversationId } : {}),
+            data: { name: downloaded.row.name, mime: downloaded.row.mime, size: bytes.length, sha256 },
+          },
+          sourceBot,
+          guard,
+          true,
+        )) as { id?: string };
+        if (!init?.id) continue;
+
+        let index = 0;
+        for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
+          const slice = bytes.subarray(offset, Math.min(bytes.length, offset + CHUNK_BYTES));
+          await this.hooks.botMessages.local(
+            {
+              operation: "chunk",
+              requestId: newId("twch"),
+              host: targetHostId,
+              bot: targetBotId,
+              ...(targetConversationId ? { conversation: targetConversationId } : {}),
+              data: { uploadId: init.id, index, bytes: slice.toString("base64") },
+            },
+            sourceBot,
+            guard,
+            true,
+          );
+          index++;
+        }
+
+        await this.hooks.botMessages.local(
+          {
+            operation: "complete",
+            requestId: newId("twcp"),
+            host: targetHostId,
+            bot: targetBotId,
+            ...(targetConversationId ? { conversation: targetConversationId } : {}),
+            data: { uploadId: init.id },
+          },
+          sourceBot,
+          guard,
+          true,
+        );
+        uploadedIds.push(init.id);
+      } catch {
+        signal.throwIfAborted();
+        // Best-effort attachment copy: never fail the text handoff if a single attachment cannot be copied.
+      }
+    }
+    return uploadedIds;
+  }
+
+  /** Execute a cross-host node directly Hub-to-Hub using signed BotMessages (honoring exact Bot/Host grants). */
+  private async runCrossHostNodeTurn(
+    userId: string,
+    workflow: TeamworkWorkflow,
+    node: TeamworkNode,
+    sourceBot: string,
+    prompt: string,
+    localAttachmentIds: string[],
+    onInputUpdated: InputUpdated,
+    onApproval: PendingApprovalUpdate,
+    signal: AbortSignal,
+  ): Promise<NodeTurnOutcome> {
+    signal.throwIfAborted();
+    if (!this.hooks.botMessages) {
+      throw new Error("cross_host_bot_messages_unavailable");
+    }
+    const targetHostId = messageHostId(node.hostPublicKey);
+    const guard = async () => signal.throwIfAborted();
+
+    // BotMessages requires an explicit conversation on upload/send/wait.
+    // When targeting a remote Bot without an existing conversationId, resolve/create it first.
+    let targetConversationId = node.conversationId;
+    if (!targetConversationId) {
+      const title = `${workflow.name} · ${node.botName}`.slice(0, 120);
+      const resolved = (await this.hooks.botMessages.local(
+        {
+          operation: "resolve",
+          requestId: newId("twxres"),
+          host: targetHostId,
+          bot: node.botId,
+          data: { newConversation: title },
+        },
+        sourceBot,
+        guard,
+        true,
+      )) as { conversationId?: string; conversationName?: string };
+      if (!resolved?.conversationId) {
+        throw new Error("cross_host_conversation_resolve_failed");
+      }
+      targetConversationId = resolved.conversationId;
+      node.conversationId = targetConversationId;
+      node.conversationTitle = resolved.conversationName || title;
+      void this.persistBoundNodeConversation(userId, workflow.id, node.id, targetConversationId, node.conversationTitle);
+    }
+
+    const remoteAttachments = await this.transferLocalAttachmentsToRemote(
+      userId,
+      sourceBot,
+      targetHostId,
+      node.botId,
+      targetConversationId,
+      localAttachmentIds,
+      signal,
+    );
+
+    const requestId = newId("twxsend");
+    await onInputUpdated({ lastInputClientMsgId: botMessageInputClientId(this.hooks.localPublicKey, sourceBot, requestId) });
+    const sendRes = (await this.hooks.botMessages.local(
+      {
+        operation: "send",
+        requestId,
+        host: targetHostId,
+        bot: node.botId,
+        conversation: targetConversationId,
+        data: {
+          text: prompt,
+          ...(remoteAttachments.length > 0 ? { attachments: remoteAttachments } : {}),
+        },
+      },
+      sourceBot,
+      guard,
+      true,
+    )) as { messageId?: string; conversationId?: string };
+
+    if (!sendRes?.messageId) {
+      throw new Error("cross_host_send_missing_message_id");
+    }
+    await onInputUpdated({ lastInputMessageId: sendRes.messageId });
+    const remoteConvId = sendRes.conversationId ?? targetConversationId;
+    let deadline = Date.now() + HUB_TURN_TIMEOUT_MS;
+    let pollMs = Math.max(10, this.hooks.pollMs ?? HUB_POLL_MS);
+
+    while (!signal.aborted && Date.now() < deadline) {
+      const waited = (await this.hooks.botMessages.local(
+        {
+          operation: "wait",
+          requestId: newId("twxwait"),
+          host: targetHostId,
+          bot: node.botId,
+          conversation: remoteConvId,
+          data: {
+            messageId: sendRes.messageId,
+            teamworkReply: true,
+            ...(this.hooks.pollMs === undefined ? { waitMs: 6_000 } : {}),
+          },
+        },
+        sourceBot,
+        guard,
+        true,
+      )) as { status?: string; text?: string; teamworkText?: string; teamworkFailed?: boolean; pendingApproval?: unknown; files?: RemoteReplyFile["file"][] };
+      const approval = teamworkPendingApprovalSchema.safeParse(waited?.pendingApproval);
+      await onApproval(approval.data);
+      if (approval.success) deadline = Date.now() + HUB_TURN_TIMEOUT_MS;
+
+      if (waited?.teamworkFailed && !approval.success) throw new Error("cross_host_turn_failed");
+      if (!approval.success && (waited?.status === "complete" || waited?.status === "completed")) {
+        return {
+          output: (waited.teamworkText ?? waited.text ?? "").trim(),
+          messageId: sendRes.messageId,
+          localAttachmentIds: [],
+          remoteFiles: (waited.files ?? []).slice(0, 16).map(file => ({
+            host: targetHostId, bot: node.botId, conversation: remoteConvId, messageId: sendRes.messageId!,
+            sourceBot, file,
+          })),
+        };
+      }
+      if (waited?.status === "failed" || waited?.status === "error" || waited?.status === "cancelled" || waited?.status === "uncertain") {
+        throw new Error(`cross_host_turn_${waited.status}`);
+      }
+      await sleep(pollMs, undefined, { signal });
+      if (this.hooks.pollMs === undefined) pollMs = Math.min(pollMs * 2, REMOTE_POLL_MAX_MS);
+    }
+    throw new Error(signal.aborted ? "teamwork_stopped" : "cross_host_reply_timeout");
+  }
+
+  private async executeRun(
+    userId: string,
+    workflow: TeamworkWorkflow,
+    run: TeamworkRun,
+    controller: AbortController,
+  ): Promise<void> {
+    const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
+    const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
+    const incoming = new Map<string, TeamworkEdge[]>();
+    const outgoing = new Map<string, TeamworkEdge[]>();
+    for (const node of workflow.nodes) {
+      incoming.set(node.id, []);
+      outgoing.set(node.id, []);
+    }
+    for (const edge of workflow.edges) {
+      incoming.get(edge.toNodeId)?.push(edge);
+      outgoing.get(edge.fromNodeId)?.push(edge);
+    }
+
+    const edgeDeliveries = new Map<string, { output: string; round: number; attachmentIds: string[]; remoteFiles?: RemoteReplyFile[]; fromLocalBotId?: string }>();
+    const edgeRounds = new Map<string, number>();
+    const pendingMergeEdges = new Map<string, Set<string>>();
+    const activeNodes = new Set<string>();
+    const executedCounts = new Map<string, number>();
+    const MAX_NODE_EXECUTIONS = 12;
+
+    const persist = async () => {
+      run.snapshotSequence = (run.snapshotSequence ?? 0) + 1;
+      await this.workflows.saveRun(userId, workflow.id, { run }, async () => controller.signal.throwIfAborted()).catch(() => undefined);
+    };
+
+    const runNode = async (nodeId: string, triggerEdgeIds: string[]): Promise<void> => {
+      if (controller.signal.aborted) return;
+      const node = nodeById.get(nodeId);
+      if (!node || activeNodes.has(nodeId)) return;
+      if ((executedCounts.get(nodeId) ?? 0) >= MAX_NODE_EXECUTIONS) return;
+      activeNodes.add(nodeId);
+      const triggeredByReviewLoop = triggerEdgeIds.some(eid => edgeById.get(eid)?.relation === "review_loop");
+      const startedAt = Date.now();
+      run.nodeStates[nodeId] = { ...run.nodeStates[nodeId]!, status: "running", startedAt, error: undefined, lastInputClientMsgId: undefined, lastInputMessageId: undefined };
+      for (const eid of triggerEdgeIds) {
+        run.edgeStates[eid] = { ...run.edgeStates[eid]!, status: "running" };
+      }
+      await persist();
+
+      const upstreamDeliveries = (incoming.get(nodeId) ?? [])
+        .filter(e => edgeDeliveries.has(e.id))
+        .map(e => ({
+          fromNode: nodeById.get(e.fromNodeId)!,
+          edge: e,
+          delivery: edgeDeliveries.get(e.id)!,
+        }))
+        .filter(item => !!item.fromNode);
+
+      const upstreamInputs = upstreamDeliveries.map(u => ({
+        fromNode: u.fromNode,
+        edge: u.edge,
+        output: u.delivery.output,
+        round: u.delivery.round,
+      }));
+      const upstreamAttachmentIds = [...new Set(upstreamDeliveries.flatMap(u => u.delivery.attachmentIds))];
+      const upstreamRemoteFiles = upstreamDeliveries.flatMap(u => u.delivery.remoteFiles ?? []);
+      const sourceBot = upstreamDeliveries[0]?.delivery.fromLocalBotId;
+      const onInputUpdated = async (receipt: InputReceipt) => {
+        run.nodeStates[nodeId] = { ...run.nodeStates[nodeId]!, ...receipt };
+        await persist();
+      };
+      const onApproval = async (approval: TeamworkPendingApproval | undefined) => {
+        const previous = run.nodeStates[nodeId]!;
+        if (previous.pendingApproval?.messageId === approval?.messageId) return;
+        run.nodeStates[nodeId] = { ...previous, status: approval ? "blocked" : "running", pendingApproval: approval };
+        await persist();
+      };
+
+      // Headless Hub runner has no interactive UI, so treat upstream_resolve as auto_resolve
+      // to guarantee Core auto-resolves AskUserQuestion without stalling.
+      const effectivePolicy = workflow.questionPolicy === "upstream_resolve" ? "auto_resolve" : workflow.questionPolicy;
+      const teamworkTurn: TeamworkTurn | undefined = effectivePolicy === "auto_resolve"
+        ? { runId: run.id, nodeId: node.id, goal: run.goal.slice(0, 1000), policy: effectivePolicy } : undefined;
+      const prompt = composeTeamworkNodePrompt({
+        workflowName: workflow.name,
+        runId: run.id,
+        goal: run.goal,
+        node,
+        questionPolicy: effectivePolicy,
+        upstreamInputs,
+      });
+
+      try {
+        const isRemote = !!node.hostPublicKey && node.hostPublicKey !== this.hooks.localPublicKey;
+        if (isRemote && (!sourceBot || upstreamDeliveries.some(u => u.delivery.fromLocalBotId !== sourceBot))) {
+          throw new Error("cross_host_source_bot_required");
+        }
+        const res = isRemote
+          ? await this.runCrossHostNodeTurn(userId, workflow, node, sourceBot!, prompt, upstreamAttachmentIds, onInputUpdated, onApproval, controller.signal)
+          : await this.runLocalNodeTurn(userId, workflow, node, prompt, teamworkTurn, upstreamAttachmentIds, upstreamRemoteFiles, onInputUpdated, onApproval, controller.signal);
+        controller.signal.throwIfAborted();
+
+        const finishedAt = Date.now();
+        const nextRound = (executedCounts.get(nodeId) ?? 0) + 1;
+        executedCounts.set(nodeId, nextRound);
+        run.nodeStates[nodeId] = {
+          status: "completed",
+          startedAt,
+          finishedAt,
+          lastMessageId: res.messageId,
+          outputExcerpt: res.output.slice(0, 320),
+          fullOutput: res.output.slice(0, 40_000),
+          roundsCompleted: nextRound,
+        };
+        for (const eid of triggerEdgeIds) {
+          const prev = run.edgeStates[eid]!;
+          run.edgeStates[eid] = {
+            ...prev,
+            status: "completed",
+            transfers: prev.transfers + 1,
+            lastTransferredAt: finishedAt,
+            durationMs: finishedAt - startedAt,
+            preview: res.output.slice(0, 140),
+          };
+        }
+        await persist();
+
+        const approved = isReviewLoopApproved(res.output);
+        const downstream = new Map<string, string[]>();
+        for (const edge of outgoing.get(nodeId) ?? []) {
+          if (edge.relation === "review_loop" && approved) {
+            run.edgeStates[edge.id] = {
+              ...run.edgeStates[edge.id]!,
+              status: "completed",
+              lastTransferredAt: finishedAt,
+              preview: "Review approved (loop finished early)",
+            };
+            continue;
+          }
+          const used = edgeRounds.get(edge.id) ?? 0;
+          // When re-entered via a review_loop return edge, allow forward handoff edges to re-deliver the revised output!
+          const limit = edge.relation === "review_loop" ? edge.maxRounds : (triggeredByReviewLoop ? used + 1 : 1);
+          if (used >= limit) continue;
+          edgeRounds.set(edge.id, used + 1);
+          edgeDeliveries.set(edge.id, {
+            output: res.output,
+            round: used + 1,
+            attachmentIds: res.localAttachmentIds,
+            remoteFiles: res.remoteFiles,
+            ...(isRemote ? {} : { fromLocalBotId: node.botId }),
+          });
+          run.edgeStates[edge.id] = {
+            ...run.edgeStates[edge.id]!,
+            status: "running",
+            preview: res.output.slice(0, 140),
+          };
+
+          const targetPending = pendingMergeEdges.get(edge.toNodeId) ?? new Set<string>();
+          targetPending.add(edge.id);
+          pendingMergeEdges.set(edge.toNodeId, targetPending);
+
+          const targetIn = (incoming.get(edge.toNodeId) ?? []).filter(e => e.relation !== "review_loop");
+          const ready =
+            edge.relation === "review_loop" ||
+            edge.mergePolicy === "any" ||
+            targetIn.length <= 1 ||
+            targetIn.every(e => edgeDeliveries.has(e.id));
+          if (ready) {
+            const drained = [...targetPending];
+            targetPending.clear();
+            const list = downstream.get(edge.toNodeId) ?? [];
+            for (const id of drained) {
+              if (!list.includes(id)) list.push(id);
+            }
+            downstream.set(edge.toNodeId, list);
+          }
+        }
+        activeNodes.delete(nodeId);
+        await Promise.all([...downstream.entries()].map(([tid, eids]) => runNode(tid, eids)));
+      } catch (err) {
+        activeNodes.delete(nodeId);
+        if (!controller.signal.aborted) {
+          const code = err instanceof Error ? err.message : "teamwork_node_failed";
+          run.nodeStates[nodeId] = { ...run.nodeStates[nodeId]!, status: "failed", finishedAt: Date.now(), error: code };
+          for (const eid of triggerEdgeIds) {
+            run.edgeStates[eid] = { ...run.edgeStates[eid]!, status: "failed", error: code };
+          }
+          await persist();
+        }
+      }
+    };
+
+    const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
+    await Promise.all(entries.map(node => runNode(node.id, [])));
+    if (!controller.signal.aborted) {
+      // Settle any edges still marked running whose downstream merge never fired (e.g. sibling branch failed).
+      for (const edge of workflow.edges) {
+        if (run.edgeStates[edge.id]?.status === "running") {
+          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
+        }
+      }
+      const anyFailed = Object.values(run.nodeStates).some(s => s.status === "failed" || s.status === "disconnected");
+      run.status = anyFailed ? "failed" : "completed";
+      run.finishedAt = Date.now();
+      await persist();
+    }
+  }
+}

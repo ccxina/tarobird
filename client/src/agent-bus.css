@@ -2,7 +2,7 @@
 .agent-bus-entry:hover,.agent-bus-entry[aria-expanded=true]{color:var(--accent,var(--blue));background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent,var(--blue)) 28%,var(--border))}
 .brand>.agent-bus-entry{margin-left:auto;width:28px;height:28px;padding:0;border:0;background:transparent}
 .brand>.agent-bus-entry+.sidebar-create-trigger{margin-left:0}
-.agent-bus-list{min-width:0;overflow:visible;font-size:12px}
+.agent-bus-list,.teamwork-list{min-width:0;overflow:visible;font-size:12px}
 .agent-bus-group-heading{display:flex;align-items:center;min-width:0}
 .agent-bus-group-heading>.folder-heading{flex:1;min-width:0;width:auto}
 .agent-bus-list-toggle:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}

@@ -1,5 +1,6 @@
 import { setListOption } from "./fixtures/mobile.js";
-import { preparePairing } from "./fixtures/pairing-invite.js";
+import { browserPairingLink } from "../src/web-browser.js";
+import { fixtureInvitation, preparePairing } from "./fixtures/pairing-invite.js";
 import { expectOneDisclosure } from "./fixtures/disclosure-assertions.js";
 import { test, expect, type Page } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -33,6 +34,10 @@ const clientDir = process.env.TAROBOT_E2E_CLIENT_DIR ?? path.resolve("dist");
 const panel = (page: Page) => page.getByRole("complementary", { name: "Agent Bus 设置与运行", exact: true });
 const node = (page: Page, index: number) => panel(page).locator(`.agent-bus-flow-node[data-node-index="${index}"]`);
 const slot = (page: Page, index: number) => panel(page).locator(`.agent-bus-slot[data-slot-index="${index}"]`);
+async function openLegacyAgentBus(page: Page) {
+  await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+  await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
+}
 
 async function seed(hub: HubServer, name = "测试主机") {
   await hub.profile.update({ name, revision: (await hub.profile.read()).revision });
@@ -171,6 +176,96 @@ async function setup(page: Page, initial: AgentBusWorkspace[] = [], populate?: (
   await page.goto(hub.url); await pair(page, hub);
   return { root, hub, fixture, errors, close: async () => { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); } };
 }
+
+test("the desktop Team work entry saves to the paired Hub and reopens from the sidebar after reload", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    const workflowName = "发布检查";
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    await expect(canvas).toBeVisible();
+    await canvas.getByRole("textbox", { name: "工作流名称" }).fill(workflowName);
+    const stored = page.waitForResponse(response =>
+      new URL(response.url()).pathname === "/api/teamworks" && response.request().method() === "POST",
+    );
+    await canvas.getByRole("button", { name: "保存", exact: true }).click();
+    expect((await stored).ok()).toBe(true);
+    await expect(canvas.getByText("Team work 工作流已保存")).toBeVisible();
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    const savedEntry = page.getByRole("button", { name: `打开 Team work：${workflowName}`, exact: true });
+    await expect(savedEntry).toBeVisible();
+    await page.reload();
+    await savedEntry.click();
+    await expect(canvas.getByRole("textbox", { name: "工作流名称" })).toHaveValue(workflowName);
+    await expect(canvas.getByRole("button", { name: "旧版 Agent Bus", exact: true })).toBeVisible();
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("notification navigation from Team work preserves an unsaved canvas until the owner chooses to leave", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    const notify = () => page.evaluate(() => window.dispatchEvent(new CustomEvent("tarocub-navigate", {
+      cancelable: true, detail: { conversationId: "chat_review" },
+    })));
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    const name = canvas.getByRole("textbox", { name: "工作流名称" });
+    await name.fill("发布草稿");
+    await notify();
+    const prompt = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    await prompt.getByRole("button", { name: "继续编辑" }).click({ timeout: 5000 });
+    await expect(name).toHaveValue("发布草稿");
+    await notify();
+    let resumeSave!: () => void;
+    const pausedSave = new Promise<void>(resolve => { resumeSave = resolve; });
+    let saves = 0;
+    await page.route("**/api/teamworks", async route => {
+      if (route.request().method() === "POST") { saves++; await pausedSave; }
+      await route.continue();
+    });
+    const saveAndLeave = prompt.getByRole("button", { name: "保存并离开" });
+    await saveAndLeave.click();
+    try {
+      await expect(saveAndLeave).toBeDisabled();
+      await expect(prompt.getByRole("button", { name: "放弃修改" })).toBeDisabled();
+      await expect.poll(() => saves).toBe(1);
+    } finally { resumeSave(); }
+    await expect(canvas).toBeHidden();
+    await expect(page.getByRole("article").getByText("测试主机 · 审阅助手的独立记录", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "打开 Team work：发布草稿", exact: true }).click();
+    await expect(name).toHaveValue("发布草稿");
+    await notify();
+    await expect(canvas).toBeHidden();
+    await expect(prompt).toHaveCount(0);
+    expect(saves).toBe(1);
+  } finally { await f.close(); }
+});
+
+test("an incoming pairing link lets the owner keep an unsaved Team work draft", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const name = page.getByRole("textbox", { name: "工作流名称" });
+    await name.fill("保留草稿");
+    const { invite } = await fixtureInvitation(f.hub);
+    const link = browserPairingLink(f.hub.url, {
+      v: 1, kind: "connect", hubPublicKey: f.hub.auth.publicKey,
+      routes: [{ name: "Direct", url: f.hub.url }], invite,
+    });
+    const openInvite = () => page.evaluate(hash => { window.location.hash = hash; }, new URL(link).hash);
+    await openInvite();
+    const prompt = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    await prompt.getByRole("button", { name: "继续编辑" }).click();
+    await expect(name).toHaveValue("保留草稿");
+    await openInvite();
+    await prompt.getByRole("button", { name: "放弃修改" }).click();
+    await expect(page.getByRole("button", { name: "配对此设备", exact: true })).toBeVisible();
+    await expect(name).toBeHidden();
+  } finally { await f.close(); }
+});
 
 test("returning from Agent Bus keeps the ADHD viewport free of outer scrollbars", async ({ page }, info) => {
   test.setTimeout(90_000);
@@ -345,7 +440,7 @@ test("Bus is an inline folder group below list modes and shares conversation scr
     f.fixture.details.clear();
     await page.evaluate(() => window.dispatchEvent(new Event("tarobot:agent-buses-changed")));
     await expect(page.locator(".adhd-shell .agent-bus-list")).toBeHidden();
-    await expect(page.getByRole("button", { name: "打开 Agent Bus", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "打开 Team work", exact: true })).toBeVisible();
     expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });
@@ -369,7 +464,7 @@ test("saved Bus groups collapse across desktop layouts without closing panes or 
     f.fixture.details.get(items[3]!.id)!.workspace.latestRun = { ...active, status: "completed", finishedAt: 2 };
     await page.evaluate(() => window.dispatchEvent(new Event("tarobot:agent-buses-changed")));
     await expect(group().getByRole("img", { name: "1 个 Bus 正在运行", exact: true })).toHaveCount(0);
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     await expect(group().getByRole("button", { name: "展开 Agent Bus 列表", exact: true })).toBeVisible();
     await group().getByRole("button", { name: "展开 Agent Bus 列表", exact: true }).press("Enter");
     await group().getByRole("button", { name: "打开 Bus：协作 1", exact: true }).click();
@@ -399,7 +494,7 @@ test("configuration guidance explains missing names, roles and Crew limits witho
   await page.setViewportSize({ width: 1440, height: 960 });
   const f = await setup(page);
   try {
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page), name = editor.getByLabel("Bus 名称", { exact: true }), footer = editor.locator(".agent-bus-panel-footer small");
     const create = editor.getByRole("button", { name: "创建 Bus", exact: true });
     await expect(name).toHaveAttribute("placeholder", "例如：产品评审、研究小组");
@@ -505,7 +600,7 @@ test("configuration guidance explains missing names, roles and Crew limits witho
 test("leaving Crew repairs only invalid hidden limits while retaining valid preferences", async ({ page }) => {
   const f = await setup(page);
   try {
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page), footer = editor.locator(".agent-bus-panel-footer small"), create = editor.getByRole("button", { name: "创建 Bus", exact: true });
     await editor.getByLabel("Bus 名称", { exact: true }).fill("模式切换");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("main");
@@ -542,7 +637,7 @@ test("Agent Bus creates and names a host-bound ordered workflow; saving never st
   await page.setViewportSize({ width: 1440, height: 960 });
   const f = await setup(page);
   try {
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page); await expect(editor).toBeVisible();
     await editor.getByLabel("Bus 名称", { exact: true }).fill("产品发布评审");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("main");
@@ -962,6 +1057,7 @@ test("same Bus and conversation IDs stay bound to their host; the phone has no A
     expect(fa.updates).toEqual([]); expect(fb.updates).toHaveLength(1);
     await expect(pa.locator(".composer textarea")).toHaveValue("A 的草稿"); await expect(pb.locator(".composer textarea")).toHaveValue("B 的草稿");
     await phone.goto(a.url); await pair(phone, a, "主机 A");
+    await expect(phone.getByRole("button", { name: "打开 Team work", exact: true })).toHaveCount(0);
     await expect(phone.getByRole("button", { name: "打开 Agent Bus", exact: true })).toHaveCount(0);
     await expect(phone.locator(".agent-bus-list,.agent-bus-panel")).toHaveCount(0);
     await phone.screenshot({ path: info.outputPath("phone-without-agent-bus-entry.png") });
@@ -1605,7 +1701,7 @@ test("saving and explicitly revealing a Bus brings its appended panes into view 
     const grid = page.locator(".adhd-grid"), cards = page.locator(".adhd-card"), original = oldChats.map(chat => chat.id);
     const order = () => cards.evaluateAll(nodes => nodes.map(node => (node as HTMLElement).dataset.paneConversation));
     await grid.evaluate(element => { element.scrollTop = 0; });
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("下方新 Bus");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("main");
@@ -1721,7 +1817,7 @@ test("reduced-motion Bus reveal waits for a late column change before correcting
     await page.getByLabel("ADHD 每行窗口数", { exact: true }).selectOption("2");
     const grid = page.locator(".adhd-grid");
     await grid.evaluate(element => { element.scrollTop = 0; });
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await expect(editor.getByText("正在载入协作…", { exact: true })).toHaveCount(0);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("下方新 Bus");
@@ -2493,7 +2589,7 @@ test("re-audit: a Bus deleted elsewhere locks the editor and explains the deleti
 test("re-audit: editing after an uncertain create resolves that request instead of creating a second Bus", async ({ page }) => {
   const f = await setup(page);
   try {
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("周报汇总（错别字");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("writer");
@@ -2615,7 +2711,7 @@ test("re-audit: a legacy schema rejection allows a corrected create payload", as
       }
       return route.fallback();
     });
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("旧主机配置修正");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("writer");

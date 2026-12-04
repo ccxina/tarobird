@@ -16,6 +16,15 @@ import { waitForClientOnline } from "./fixtures/mobile.js";
 // durable stage records. Only the model is scripted; no Bus API route mocks.
 test.use({ serviceWorkers: "block" });
 const panel = (page: Page) => page.getByRole("complementary", { name: "Agent Bus 设置与运行", exact: true });
+async function openLegacyAgentBus(page: Page) {
+  const legacyBtn = page.getByRole("button", { name: "打开 Agent Bus", exact: true });
+  if (await legacyBtn.isVisible()) {
+    await legacyBtn.click();
+  } else {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
+  }
+}
 type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
 async function setup(page: Page) {
   page.setDefaultTimeout(10_000);
@@ -70,7 +79,7 @@ test("real runtime: create, reopen, chain repeated Bots, fail, stop and return t
   const f = await setup(page);
   try {
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("真实链路验收");
     await editor.getByRole("button", { name: "串联步骤", exact: true }).click();
@@ -160,7 +169,7 @@ test("real Hub: lost create and save replies reconcile without duplicate workspa
       await route.abort("failed");
     });
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("待修正的名称");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("alpha");
@@ -244,7 +253,7 @@ test("real Hub: recovering a lost create cannot overwrite later edits from anoth
       await route.abort("failed");
     });
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("创建恢复竞争");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("alpha");
@@ -288,7 +297,7 @@ test("real Hub: retrying an uncertain create after deletion never creates anothe
       await route.abort("failed");
     });
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("丢失创建结果");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("alpha");
@@ -310,7 +319,7 @@ test("real Hub: retrying an uncertain create after deletion never creates anothe
     await editor.getByRole("button", { name: "放弃草稿", exact: true }).click();
     await discard.getByRole("button", { name: "放弃并离开", exact: true }).click();
     await expect(page.locator(".agent-bus-panel")).toHaveCount(0);
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     await expect(editor.getByLabel("Bus 名称", { exact: true })).toHaveValue("");
     await editor.getByLabel("Bus 名称", { exact: true }).fill("明确新建的协作");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("alpha");
@@ -330,7 +339,7 @@ test("real Hub: a rejected initial create can be corrected without retrying the 
     const record = await f.hub.store.createConversation("owner", ["beta"], "将归档的记录", "retiring-record");
     await page.reload(); await waitForClientOnline(page);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Agent Bus", exact: true }).click();
+    await openLegacyAgentBus(page);
     const editor = panel(page);
     await editor.getByLabel("Bus 名称", { exact: true }).fill("修正被拒的创建");
     await editor.getByLabel("发起者 Bot", { exact: true }).selectOption("alpha");

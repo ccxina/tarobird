@@ -1,0 +1,659 @@
+import { useState } from "react";
+import { createRoot } from "react-dom/client";
+import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
+import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
+import type { AdhdHost } from "../../src/AdhdBoard.js";
+import { botMessageHostId } from "../../src/bot-message-hosts.js";
+import type { Bot, HubConnection } from "../../src/connection.js";
+import { setLocale } from "../../src/i18n.js";
+import { teamworkRuntime } from "../../src/teamwork/runtime-manager.js";
+import { teamworkStorageTarget } from "../../src/teamwork/storage.js";
+import { TeamworkWorkspace } from "../../src/teamwork/TeamworkWorkspace.js";
+import "../../src/styles.css";
+import "../../src/brand-theme.css";
+import "../../src/palette-tokens.css";
+import "../../src/expressive-themes.css";
+import "../../src/motion.css";
+import "../../src/porcelain-details.css";
+
+const query = new URLSearchParams(location.search);
+const watchRun = query.get("watchRun") === "1";
+if (query.get("lang") === "en") setLocale("en");
+document.documentElement.dataset.theme = query.get("theme") ?? "light";
+document.documentElement.dataset.palette = query.get("palette") ?? "mono";
+document.documentElement.dataset.monoAccent = query.get("accent") ?? "warm-gray";
+
+const pkMac = btoa("mac-studio-public-key-fixture-01".padEnd(32, "."));
+const pkWin = btoa("win-build-public-key-fixture-02".padEnd(32, "."));
+const pkSrv = btoa("srv-cloud-public-key-fixture-03".padEnd(32, "."));
+const hostIdMac = botMessageHostId(pkMac);
+const hostIdWin = botMessageHostId(pkWin);
+const hostIdSrv = botMessageHostId(pkSrv);
+
+let grantRev = 1;
+const revHex = (n: number) => n.toString(16).padStart(64, "0");
+const winGrants: Array<{ sourceHost: string; sourceBot: string; targetBot: string }> =
+  query.get("liveRun") === "1"
+    ? [{ sourceHost: hostIdMac, sourceBot: "bot_codex", targetBot: "bot_claude" }]
+    : [];
+
+const makeBot = (id: string, name: string, engine: string): Bot =>
+  ({ id, name, engine, model: "demo", effort: "high", online: 1, managed: 1 }) as unknown as Bot;
+
+const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_kimi", "Kimi 总结员", "kimi")];
+const winBots = [makeBot("bot_claude", "Claude 构建审阅", "claude")];
+const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
+
+const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") === "1")
+  ? [
+      {
+        id: "tw_live_flow",
+        revision: "rev_live_1",
+        name: "动态全链路仿真流",
+        description: "Mac 架构 → Build PC 审阅（含 AskUserQuestion 自动代答 + 审查通过早停）",
+        triggerMode: "manual",
+        questionPolicy: "auto_resolve",
+        layoutPreset: "horizontal",
+        createdAt: Date.now() - 10_000,
+        updatedAt: Date.now() - 5_000,
+        nodes: [
+          {
+            id: "node_mac_arch",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "Studio Mac",
+            botId: "bot_codex",
+            botName: "Codex 架构师",
+            conversationId: "conv_arch",
+            conversationTitle: "架构方案评审",
+            role: "提出方案",
+            x: 100,
+            y: 180,
+          },
+          {
+            id: "node_win_build",
+            kind: "conversation",
+            hostId: "host_win",
+            hostPublicKey: pkWin,
+            hostName: "Build PC",
+            botId: "bot_claude",
+            botName: "Claude 构建审阅",
+            conversationId: "conv_build",
+            conversationTitle: "Windows 编译测试",
+            role: "审阅并验证",
+            x: 520,
+            y: 180,
+          },
+        ],
+        edges: [
+          {
+            id: "edge_live_1",
+            fromNodeId: "node_mac_arch",
+            toNodeId: "node_win_build",
+            relation: "review_loop",
+            taskPrompt: "请审阅方案，通过后直接返回 LGTM",
+            mergePolicy: "all",
+            maxRounds: 3,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_live_back",
+            fromNodeId: "node_win_build",
+            toNodeId: "node_mac_arch",
+            relation: "review_loop",
+            taskPrompt: "如未通过则打回修改",
+            mergePolicy: "all",
+            maxRounds: 3,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+        ],
+      },
+    ]
+  : query.get("seeded") === "1"
+  ? [
+      {
+        id: "tw_demo_flow",
+        revision: "rev_demo_1",
+        name: "跨主机全自动发布流水线",
+        description: "Mac 设计 → Windows 构建测试 → Cloud 分析 → Mac 汇总",
+        triggerMode: "manual",
+        questionPolicy: "auto_resolve",
+        layoutPreset: "horizontal",
+        createdAt: Date.now() - 60_000,
+        updatedAt: Date.now() - 5_000,
+        nodes: [
+          {
+            id: "node_mac_arch",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "Studio Mac",
+            botId: "bot_codex",
+            botName: "Codex 架构师",
+            conversationId: "conv_arch",
+            conversationTitle: "架构方案评审",
+            role: "输出改动清单与验收标准",
+            x: 80,
+            y: 180,
+          },
+          {
+            id: "node_win_build",
+            kind: "bot",
+            hostId: "host_win",
+            hostPublicKey: pkWin,
+            hostName: "Build PC",
+            botId: "bot_claude",
+            botName: "Claude 构建审阅",
+            conversationId: "conv_build",
+            conversationTitle: "Windows 编译测试",
+            role: "执行编译与测试验证",
+            x: 500,
+            y: 68,
+          },
+          {
+            id: "node_srv_data",
+            kind: "conversation",
+            hostId: "host_srv",
+            hostPublicKey: pkSrv,
+            hostName: "Cloud Server",
+            botId: "bot_ds",
+            botName: "DeepSeek 数据分析",
+            conversationId: "conv_data",
+            conversationTitle: "性能指标回归",
+            role: "",
+            x: 500,
+            y: 296,
+          },
+          {
+            id: "node_mac_sum",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "Studio Mac",
+            botId: "bot_kimi",
+            botName: "Kimi 总结员",
+            conversationId: "conv_sum",
+            conversationTitle: "发布说明汇总",
+            role: "合并两路结果输出中文发布纪要",
+            x: 920,
+            y: 182,
+          },
+        ],
+        edges: [
+          {
+            id: "edge_mac_win",
+            fromNodeId: "node_mac_arch",
+            toNodeId: "node_win_build",
+            relation: "broadcast",
+            taskPrompt: "按架构清单跑完 Windows 构建和回归测试",
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_mac_srv",
+            fromNodeId: "node_mac_arch",
+            toNodeId: "node_srv_data",
+            relation: "broadcast",
+            taskPrompt: "分析最新基准延迟与吞吐变化",
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "summary",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_win_sum",
+            fromNodeId: "node_win_build",
+            toNodeId: "node_mac_sum",
+            relation: "merge",
+            taskPrompt: "汇总构建测试结果",
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_srv_sum",
+            fromNodeId: "node_srv_data",
+            toNodeId: "node_mac_sum",
+            relation: "merge",
+            taskPrompt: "合入性能回归结论",
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+        ],
+        latestRun: {
+          id: "twr_demo_1",
+          workflowId: "tw_demo_flow",
+          goal: "完成 Team work 跨主机回归验证并产出发布纪要",
+          triggerMode: "manual",
+          questionPolicy: "auto_resolve",
+          status: "running",
+          startedAt: Date.now() - 12_000,
+          nodeStates: {
+            node_mac_arch: { status: "completed", roundsCompleted: 1, outputExcerpt: "已输出 4 项改动检查清单", fullOutput: "已输出 4 项改动检查清单与边界测试要求。" },
+            node_win_build: { status: "running", roundsCompleted: 0, pendingApproval: { messageId: "msg_appr_1", title: "允许执行构建脚本" } },
+            node_srv_data: { status: "disconnected", roundsCompleted: 0 },
+            node_mac_sum: { status: "idle", roundsCompleted: 0 },
+          },
+          edgeStates: {
+            edge_mac_win: { status: "running", transfers: 1 },
+            edge_mac_srv: { status: "disconnected", transfers: 0 },
+            edge_win_sum: { status: "idle", transfers: 0 },
+            edge_srv_sum: { status: "disconnected", transfers: 0 },
+          },
+          resolvedQuestions: [
+            {
+              id: "twq_demo_1",
+              nodeId: "node_mac_arch",
+              nodeLabel: "Codex 架构师 (Studio Mac)",
+              header: "持久化存储",
+              question: "工作流配置优先写入 Hub SQLite 还是仅存本地？",
+              chosenAnswer: "Hub SQLite + 本地兜底（推荐）",
+              rationale: "Selected the recommended option automatically to avoid blocking the workflow.",
+              assumptions: ["默认启用 Hub 持久化与本地离线兜底，保证多端同步。"],
+              strategy: "recommended_option",
+              resolvedAt: Date.now() - 8_000,
+            },
+          ],
+        },
+      },
+    ]
+  : [];
+
+if (watchRun) {
+  const workflow = seededWorkflows[0]!;
+  workflow.triggerMode = "watch";
+  workflow.edges = [{ ...workflow.edges[0]!, relation: "handoff" }];
+  workflow.nodes[1] = {
+    ...workflow.nodes[1]!, hostId: "host_mac", hostPublicKey: pkMac, hostName: "Studio Mac",
+    botId: "bot_kimi", botName: "Kimi 总结员", conversationId: "conv_sum", conversationTitle: "发布说明汇总",
+  };
+}
+let workflowStore = [...seededWorkflows];
+
+function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnection {
+  const bots = kind === "mac" ? macBots : kind === "win" ? winBots : srvBots;
+  const listeners = new Set<() => void>();
+  const messageMap = new Map<string, Array<Record<string, unknown>>>();
+  const notify = () => listeners.forEach(fn => fn());
+  if (watchRun && kind === "mac") {
+    window.addEventListener("teamwork-watch-fixture", event => {
+      const phase = (event as CustomEvent<string>).detail;
+      const row = (id: string, conversationId: string, content: Record<string, unknown> = {}) => ({
+        id, conversationId, authorType: "bot", authorId: "bot_codex", status: "complete", version: 1,
+        createdAt: Date.now(), blocks: [{ type: "text", text: id }], ...content,
+      });
+      const source = messageMap.get("conv_arch") ?? [];
+      messageMap.set("conv_arch", source);
+      if (phase === "start") {
+        source.push(
+          row("request_first", "conv_arch", { authorType: "user", authorId: "owner" }),
+          row("wrong-group-bot", "conv_arch", { replyTo: "request_first", authorId: "bot_kimi" }),
+          row("intermediate-text", "conv_arch", { replyTo: "request_first" }),
+          row("final-first", "conv_arch", { replyTo: "request_first", status: "streaming" }),
+          row("consultation_request", "conv_arch", { authorType: "user", authorId: "owner", clientMsgId: "twupq_browser" }),
+          row("consultation-reply", "conv_arch", { replyTo: "consultation_request" }),
+        );
+      } else if (phase === "finish-first") {
+        source.find(message => message.id === "final-first")!.status = "complete";
+      } else if (phase === "finish-second") {
+        source.push(
+          row("request_second", "conv_arch", { authorType: "user", authorId: "owner" }),
+          row("final-second", "conv_arch", { replyTo: "request_second" }),
+        );
+      } else if (phase === "finish-downstream") {
+        const target = messageMap.get("conv_sum")!;
+        const request = target[0]!;
+        target.push(row("downstream-reply", "conv_sum", { authorId: "bot_kimi", replyTo: request.id }));
+      }
+      notify();
+    });
+  }
+
+  const connection = {
+    identity: { hubPublicKey: kind === "mac" ? pkMac : kind === "win" ? pkWin : pkSrv },
+    teamworkAvailable: true,
+    isReadOnly: false,
+    state: {
+      status: online ? "online" : "offline",
+      user: { id: "owner", name: "Owner", role: "owner" },
+      bots,
+      deletedBots: [],
+      avatars: [],
+      conversationAvatarsAvailable: false,
+    },
+    subscribe: (fn: () => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+    cache: {
+      messages: async (conversationId: string) => [...(messageMap.get(conversationId) ?? [])],
+    },
+    send: async (frame: Record<string, unknown>) => {
+      const convId = String(frame.conversationId ?? "");
+      const list = messageMap.get(convId) ?? [];
+      messageMap.set(convId, list);
+      if (frame.type === "message.send") {
+        const userMsgId = `msg_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        list.push({
+          id: userMsgId,
+          conversationId: convId,
+          authorId: "owner",
+          authorType: "user",
+          clientMsgId: frame.clientMsgId,
+          status: "complete",
+          version: 1,
+          createdAt: Date.now(),
+          blocks: [{ type: "text", text: String(frame.text ?? "") }],
+        });
+        notify();
+        if (watchRun && convId === "conv_sum") {
+          window.dispatchEvent(new CustomEvent("teamwork-watch-handoff", { detail: String(frame.text ?? "") }));
+        } else if (convId === "conv_arch") {
+          // A manual turn can finish in the same conversation while Team work is waiting.
+          list.push({
+            id: `msg_other_${userMsgId}`,
+            conversationId: convId,
+            authorId: "bot_codex",
+            authorType: "bot",
+            replyTo: "msg_unrelated_manual_turn",
+            status: "complete",
+            version: 1,
+            createdAt: Date.now(),
+            blocks: [{ type: "text", text: "Unrelated manual reply" }],
+          });
+          notify();
+          // Simulate Node 1 emitting an AskUserQuestion card mid-turn!
+          setTimeout(() => {
+            list.push({
+              id: "msg_q_live_1",
+              conversationId: convId,
+              authorId: "bot_codex",
+              authorType: "bot",
+              replyTo: userMsgId,
+              status: "streaming",
+              version: 1,
+              createdAt: Date.now(),
+              blocks: [
+                {
+                  type: "card",
+                  elements: [
+                    {
+                      type: "form",
+                      extra: {
+                        tarocub_questions: {
+                          version: 1,
+                          requestId: "req_live_q1",
+                          questions: [
+                            {
+                              header: "部署模式",
+                              question: "默认采用哪种持久化方案？",
+                              multiSelect: false,
+                              required: true,
+                              allowFreeText: true,
+                              options: [
+                                { label: "仅内存" },
+                                { label: "SQLite 持久化（推荐）", description: "跨重启保留" },
+                              ],
+                            },
+                          ],
+                        },
+                      },
+                      children: [
+                        { type: "button", name: "askq_submit", actionId: "act_live_submit_1", label: "提交", extra: { form_action_type: "submit" } },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            });
+            notify();
+          }, 120);
+        } else if (convId === "conv_build") {
+          // Simulate Node 2 completing with explicit review approval (triggers review_loop early exit!)
+          setTimeout(() => {
+            list.push({
+              id: `msg_b_win_${Date.now()}`,
+              conversationId: convId,
+              authorId: "bot_claude",
+              authorType: "bot",
+              replyTo: userMsgId,
+              status: "complete",
+              version: 1,
+              createdAt: Date.now(),
+              blocks: [{ type: "text", text: "Windows 构建与测试全部通过，LGTM，无需修改！" }],
+            });
+            notify();
+          }, 180);
+        }
+      } else if (frame.type === "interaction.submit" && convId === "conv_arch") {
+        // Mark question form resolved & emit Node 1 final answer!
+        if (query.get("revokeBeforeHandoff") === "1") winGrants.length = 0;
+        const qMsg = list.find(m => m.id === frame.messageId);
+        if (qMsg) {
+          qMsg.status = "complete";
+          qMsg.blocks = [{ type: "text", text: "已收到自动代答：SQLite 持久化（推荐）" }];
+        }
+        list.push({
+          id: `msg_b_mac_${Date.now()}`,
+          conversationId: convId,
+          authorId: "bot_codex",
+          authorType: "bot",
+          replyTo: qMsg?.replyTo,
+          status: "complete",
+          version: 1,
+          createdAt: Date.now(),
+          blocks: [{ type: "text", text: "架构方案已定稿，已按 SQLite 持久化生成交付清单。" }],
+        });
+        notify();
+      }
+    },
+    createConversation: async (frame: { title: string; botIds: string[] }) => ({
+      id: `conv_new_${Math.random().toString(36).slice(2, 8)}`,
+      type: "direct",
+      title: frame.title,
+      botIds: frame.botIds,
+      archived: false,
+      createdAt: Date.now(),
+    }),
+    http: async (route: string, init?: { method?: string; body?: string }) => {
+      if (route === "/api/teamworks/attest") {
+        const body = JSON.parse(init?.body ?? "{}");
+        return { fixtureSourceHost: kind, botId: body.sourceBot, digest: body.digest };
+      }
+      if (route === "/api/teamworks/handoff") {
+        const { intent, proofs } = JSON.parse(init?.body ?? "{}");
+        if (kind === "win" && !proofs.every((proof: { botId: string }) =>
+          winGrants.some(grant => grant.sourceBot === proof.botId && grant.targetBot === intent.targetBot))) {
+          throw new Error("teamwork_cross_host_grant_required");
+        }
+        await connection.send({ v: 1, type: "message.send", clientMsgId: intent.clientMsgId,
+          conversationId: intent.conversationId, text: intent.text, attachments: intent.attachments, mentions: [intent.targetBot] });
+        return { messageId: intent.clientMsgId };
+      }
+      if (route === "/api/teamworks") {
+        if (init?.method === "POST") {
+          const body = JSON.parse(init.body ?? "{}");
+          const created: TeamworkWorkflow = {
+            ...body.config,
+            id: `tw_${Date.now().toString(36)}`,
+            revision: `rev_${Date.now().toString(36)}`,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          workflowStore = [created, ...workflowStore];
+          return created;
+        }
+        return { items: workflowStore };
+      }
+      if (route.startsWith("/api/teamworks/")) {
+        const id = route.split("/")[3]!;
+        if (route.endsWith("/runs")) {
+          const body = JSON.parse(init?.body ?? "{}");
+          workflowStore = workflowStore.map(w => w.id === id ? { ...w, latestRun: body.run } : w);
+          return body.run;
+        }
+        if (init?.method === "PUT") {
+          const body = JSON.parse(init.body ?? "{}");
+          const existing = workflowStore.find(w => w.id === id);
+          const updated: TeamworkWorkflow = {
+            ...body.config,
+            id,
+            revision: `rev_${Date.now().toString(36)}`,
+            createdAt: existing?.createdAt ?? Date.now(),
+            updatedAt: Date.now(),
+          };
+          workflowStore = [updated, ...workflowStore.filter(w => w.id !== id)];
+          return updated;
+        }
+        if (init?.method === "DELETE") {
+          workflowStore = workflowStore.filter(w => w.id !== id);
+          return { ok: true };
+        }
+        const wf = workflowStore.find(w => w.id === id);
+        return { workflow: wf, runs: wf?.latestRun ? [wf.latestRun] : [] };
+      }
+      if (route === "/api/bot-messages/cross-host-grants") {
+        if (kind === "win") {
+          return {
+            revision: revHex(grantRev),
+            host: { id: hostIdWin, name: "Build PC" },
+            hosts: [
+              { id: hostIdMac, name: "Studio Mac", available: true },
+              { id: hostIdSrv, name: "Cloud Server", available: true },
+            ],
+            bots: [{ id: "bot_claude", name: "Claude 构建审阅", online: true }],
+            grants: [...winGrants],
+          };
+        }
+        return {
+          revision: revHex(grantRev),
+          host: { id: hostIdMac, name: "Studio Mac" },
+          hosts: [
+            { id: hostIdWin, name: "Build PC", available: true },
+            { id: hostIdSrv, name: "Cloud Server", available: true },
+          ],
+          bots: [
+            { id: "bot_codex", name: "Codex 架构师", online: true },
+            { id: "bot_kimi", name: "Kimi 总结员", online: true },
+          ],
+          grants: [
+            { sourceHost: hostIdWin, sourceBot: "bot_claude", targetBot: "bot_kimi" },
+            ...(query.get("liveRun") === "1"
+              ? [{ sourceHost: hostIdWin, sourceBot: "bot_claude", targetBot: "bot_codex" }]
+              : []),
+          ],
+        };
+      }
+      if (route === "/api/agent-buses") return { items: [] };
+      return {};
+    },
+    saveCrossHostMessageGrants: async (command: CrossHostMessageGrantsCommand) => {
+      for (const ch of command.changes) {
+        const idx = winGrants.findIndex(
+          g => g.sourceHost === command.sourceHost && g.sourceBot === command.sourceBot && g.targetBot === ch.targetBot,
+        );
+        if (ch.allowed && idx < 0) {
+          winGrants.push({ sourceHost: command.sourceHost, sourceBot: command.sourceBot, targetBot: ch.targetBot });
+        } else if (!ch.allowed && idx >= 0) {
+          winGrants.splice(idx, 1);
+        }
+      }
+      grantRev++;
+      return {
+        revision: revHex(grantRev),
+        host: { id: hostIdWin, name: "Build PC" },
+        hosts: [{ id: hostIdMac, name: "Studio Mac", available: true }],
+        bots: [{ id: "bot_claude", name: "Claude 构建审阅", online: true }],
+        grants: [...winGrants],
+      };
+    },
+  } as unknown as HubConnection;
+  return connection;
+}
+
+const hosts: AdhdHost[] = [
+  {
+    host: { id: "host_mac", registrationId: "reg_mac", name: "Studio Mac", publicKey: pkMac, state: "ready" },
+    connection: makeConnection("mac", true),
+    directory: {
+      bots: macBots,
+      conversations: [
+        { id: "conv_arch", type: watchRun ? "group" : "direct", title: "架构方案评审", botIds: watchRun ? ["bot_codex", "bot_kimi"] : ["bot_codex"], archived: false, createdAt: 1 },
+        { id: "conv_sum", type: "direct", title: "发布说明汇总", botIds: ["bot_kimi"], archived: false, createdAt: 2 },
+      ],
+      pins: [],
+      globalPins: [],
+      activity: {},
+    },
+    blocked: false,
+    local: true,
+  },
+  {
+    host: { id: "host_win", registrationId: "reg_win", name: "Build PC", publicKey: pkWin, state: "ready" },
+    connection: makeConnection("win", true),
+    directory: {
+      bots: winBots,
+      conversations: [
+        { id: "conv_build", type: "direct", title: "Windows 编译测试", botIds: ["bot_claude"], archived: false, createdAt: 3 },
+      ],
+      pins: [],
+      globalPins: [],
+      activity: {},
+    },
+    blocked: false,
+    local: false,
+  },
+  {
+    host: { id: "host_srv", registrationId: "reg_srv", name: "Cloud Server", publicKey: pkSrv, state: "ready" },
+    connection: makeConnection("srv", query.get("srvOffline") !== "1"),
+    directory: {
+      bots: srvBots,
+      conversations: [
+        { id: "conv_data", type: "direct", title: "性能指标回归", botIds: ["bot_ds"], archived: false, createdAt: 4 },
+      ],
+      pins: [],
+      globalPins: [],
+      activity: {},
+    },
+    blocked: false,
+    local: false,
+  },
+] as unknown as AdhdHost[];
+
+teamworkRuntime.setHostsProvider(() => hosts);
+const fixtureTarget = teamworkStorageTarget(hosts[0]?.connection);
+
+function AppFixture() {
+  const [closed, setClosed] = useState(false);
+  const [opened, setOpened] = useState("");
+  if (closed) return <div data-testid="closed-state">closed</div>;
+  return (
+    <>
+      {opened && <div data-testid="opened-conv" style={{ position: "fixed", top: 4, left: 4, zIndex: 99 }}>{opened}</div>}
+      <TeamworkWorkspace
+        target={fixtureTarget}
+        hosts={hosts}
+        activeHostId="host_mac"
+        initialWorkflowId={
+          watchRun || query.get("liveRun") === "1"
+            ? "tw_live_flow"
+            : query.get("seeded") === "1"
+              ? "tw_demo_flow"
+              : undefined
+        }
+        close={() => setClosed(true)}
+        openConversation={(hostId, conversationId) => setOpened(`${hostId}:${conversationId}`)}
+      />
+    </>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<AppFixture />);

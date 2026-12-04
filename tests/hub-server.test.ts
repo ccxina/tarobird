@@ -19,6 +19,7 @@ import { frameParts, nodeFrameReader, writeFrame } from "../src/client-protocol/
 import { AUTH_STATUS_CAPABILITY, authDeniedProof, authDeniedSchema } from "../src/client-protocol/auth-status.js";
 import { CONVERSATION_SYNC_CAPABILITY, SNAPSHOT_DELTA_CAPABILITY, SNAPSHOT_ACTIVITY_CAPABILITY, snapshotFrameSchema } from "../src/client-protocol/snapshot.js";
 import { RUN_TAIL_CAPABILITY } from "../src/client-protocol/run.js";
+import { PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY } from "../src/client-protocol/prompt-queue.js";
 import { PAIRING_INVITES_CAPABILITY, PAIRING_INVITES_PATH, PAIRING_INVITE_REVOKE_PATH, pairingInviteIssuedSchema, pairingInviteListSchema } from "../src/client-protocol/pairing-invites.js";
 import { bootstrapTrusted, deviceFields, pairingRequestId, postPairing, testDevice } from "./helpers/pairing-invite.js";
 import { signedDeviceAction } from "./helpers/device-actions.js";
@@ -67,6 +68,54 @@ describe("Hub real transport", () => {
     const ready = await peer.next("ready"); if (waitForSync) await peer.next("sync.complete");
     return { peer, token: ready.sessionToken as string, uploadLimits: ready.uploadLimits, avatars: ready.avatars, bots: ready.bots, serverCapabilities: ready.serverCapabilities };
   }
+  it.each([false, true])("limits Teamwork turn metadata to the claimed worker input (pull=%s)", async pull => {
+    const secret = "fixture-worker-" + "x".repeat(32);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('alpha','Alpha',?,'codex'),('beta','Beta','fixture','codex')", [hashSecret(secret)]);
+    const chat = await hub.store.createConversation("owner", pull ? ["alpha"] : ["alpha", "beta"], "Shared work", "shared_work", { type: pull ? "direct" : "group" });
+    await paired();
+    const { peer, token } = await connect();
+
+    const worker = await Peer.connect(hub.instanceUrl.replace("http", "ws") + "/instance");
+    sockets.push(worker.ws);
+    worker.send({
+      type: "instance.hello", botId: "alpha", secret, engine: "codex", model: "", effort: "",
+      capabilities: pull ? [PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY] : [],
+    });
+    await worker.next("instance.ready");
+    const teamworkTurn = { runId: "run_internal", nodeId: "node_internal", goal: "Internal policy context", policy: "auto_resolve" as const };
+    const { message } = await hub.store.sendMessage("owner", {
+      conversationId: chat.id, clientMsgId: "runner_input", text: "Visible prompt", attachments: [], mentions: ["alpha"], teamworkTurn,
+    });
+    const hasMessage = (value: Json | undefined) => (value as Frame | undefined)?.id === message.id;
+    const event = await peer.next("event", frame => hasMessage(frame.payload));
+    expect(event.payload).toEqual(message);
+    expect(event.payload).not.toHaveProperty("teamworkTurn");
+
+    if (pull) {
+      await worker.next("instance.queue", frame => frame.conversationId === chat.id);
+      worker.send({ type: "instance.request", id: "pull_teamwork", method: "queue.take", params: { conversationId: chat.id } });
+      const delivery = await worker.next("instance.result", frame => frame.id === "pull_teamwork");
+      expect(delivery.result).toMatchObject({ message: { id: message.id, teamworkTurn } });
+    } else {
+      const delivery = await worker.next("instance.message", frame => hasMessage(frame.message));
+      expect(delivery.message).toMatchObject({ id: message.id, teamworkTurn });
+    }
+    expect(await hub.store.messageForBot("alpha", message.id)).not.toHaveProperty("teamworkTurn");
+    expect(await hub.store.workerDeliveryMessage("beta", message)).not.toHaveProperty("teamworkTurn");
+
+    const response = await fetch(`${hub.url}/api/conversations/${chat.id}/messages`, { headers: { authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ messages: [message] });
+
+    // A private build could have stored a full event with the field before this upgrade.
+    await hub.store.db.run("UPDATE events SET payload_json=? WHERE conversation_id=? AND seq=?",
+      [JSON.stringify({ ...message, teamworkTurn }), chat.id, event.seq as number]);
+    const { peer: replay } = await connect();
+    expect((await replay.next("event", frame => hasMessage(frame.payload))).payload).toEqual(message);
+    const { peer: snapshot } = await connect({ [chat.id]: 100 }, ["cards.v1", "snapshot.v1"]);
+    expect((await snapshot.next("snapshot.message", frame => hasMessage(frame.message))).message).toEqual(message);
+  });
+
   it("prepares later live projections while earlier delivery is held, without reordering revisions", async () => {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('stream','Stream','fixture')");
     const chat = await hub.store.createConversation("owner", ["stream"], "Stream", "stream");

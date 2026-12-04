@@ -1,0 +1,2385 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Bot as BotIcon,
+  Check,
+  CheckCircle2,
+  CircleDot,
+  ExternalLink,
+  GitBranch,
+  History,
+  LayoutGrid,
+  LoaderCircle,
+  Maximize2,
+  MessageSquare,
+  Minus,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  Plus,
+  Radio,
+  Redo2,
+  RotateCcw,
+  Save,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Trash2,
+  Undo2,
+  Unlink,
+  WifiOff,
+  Workflow,
+  X,
+} from "lucide-react";
+import {
+  TEAMWORK_MAX_EDGES,
+  TEAMWORK_MAX_NODES,
+  teamworkWorkflowConfigSchema,
+  type TeamworkCurveStyle,
+  type TeamworkEdge,
+  type TeamworkEdgeRelation,
+  type TeamworkEdgeRuntimeStatus,
+  type TeamworkLayoutPreset,
+  type TeamworkMergePolicy,
+  type TeamworkNode,
+  type TeamworkNodeRuntimeStatus,
+  type TeamworkPayloadMode,
+  type TeamworkQuestionPolicy,
+  type TeamworkRun,
+  type TeamworkTriggerMode,
+  type TeamworkWorkflow,
+  type TeamworkWorkflowConfig,
+} from "../../../src/client-protocol/teamwork.js";
+import type { AdhdHost } from "../AdhdBoard.js";
+import { AgentBusPanel } from "../AgentBusPanel.js";
+import { Avatar, AvatarProvider } from "../Avatar.js";
+import { CreationDialog } from "../CreationDialog.js";
+import { isDispatcher } from "../dispatcher.js";
+import { t, useLocale } from "../i18n.js";
+import { computeAdaptiveEdgePath, hasReverseEdge, NODE_HEIGHT, NODE_WIDTH } from "./geometry.js";
+import {
+  computeLayoutPreset,
+  findOpenPositionForNewNode,
+  resolveSoftOverlap,
+  snapNodePosition,
+  type AlignmentGuide,
+} from "./layout.js";
+import { teamworkRuntime } from "./runtime-manager.js";
+import {
+  checkTeamworkCrossHostPermissions,
+  setTeamworkCrossHostDirectionAllowed,
+  type TeamworkCrossHostPermissionCheck,
+} from "./permissions.js";
+import {
+  createTeamworkWorkflow,
+  deleteTeamworkDraft,
+  isRemoteTeamwork,
+  listTeamworkWorkflows,
+  readTeamworkDetail,
+  type TeamworkStorageTarget,
+  mergeTeamworkBindings,
+  updateTeamworkDraft,
+  workflowConfig,
+} from "./storage.js";
+import "./teamwork.css";
+
+function runIsActive(run?: TeamworkRun): boolean {
+  return run?.status === "running" || run?.status === "watching";
+}
+
+interface DragPayload {
+  kind: "conversation" | "bot";
+  hostId: string;
+  hostPublicKey: string;
+  hostName: string;
+  botId: string;
+  botName: string;
+  conversationId?: string;
+  conversationTitle?: string;
+}
+
+const DRAG_MIME = "application/x-tarobird-teamwork-node";
+
+function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+}
+
+function emptyWorkflowConfig(name = ""): TeamworkWorkflowConfig {
+  return {
+    name: name || t("未命名工作流"),
+    description: "",
+    triggerMode: "manual",
+    questionPolicy: "auto_resolve",
+    layoutPreset: "free",
+    nodes: [],
+    edges: [],
+  };
+}
+
+function relationLabel(relation: TeamworkEdgeRelation): string {
+  if (relation === "broadcast") return t("并行分发");
+  if (relation === "merge") return t("多路汇聚");
+  if (relation === "review_loop") return t("审查回路");
+  return t("串联交接");
+}
+
+function nodeStatusLabel(status: TeamworkNodeRuntimeStatus): string {
+  if (status === "running") return t("执行中");
+  if (status === "completed") return t("已完成");
+  if (status === "failed") return t("失败");
+  if (status === "blocked") return t("待授权");
+  if (status === "disconnected") return t("已断开");
+  if (status === "queued") return t("排队中");
+  return t("待机");
+}
+
+export function TeamworkWorkspace({
+  hosts,
+  activeHostId,
+  target,
+  initialWorkflowId,
+  leaveGuard,
+  close,
+  openConversation,
+  openLegacyAgentBus,
+}: {
+  hosts: AdhdHost[];
+  activeHostId: string;
+  target: TeamworkStorageTarget;
+  initialWorkflowId?: string;
+  leaveGuard?: Ref<(action: () => void) => void>;
+  close: () => void;
+  openConversation: (hostId: string, conversationId: string) => void;
+  openLegacyAgentBus?: () => void;
+}) {
+  useLocale();
+  const readyHosts = useMemo(
+    () => hosts.filter(h => h.connection && !h.blocked && h.host.state === "ready"),
+    [hosts],
+  );
+  const primaryHost = useMemo(
+    () =>
+      readyHosts.find(h => h.host.id === activeHostId && h.connection?.state.status === "online") ??
+      readyHosts.find(h => h.connection?.state.status === "online") ??
+      readyHosts[0],
+    [readyHosts, activeHostId],
+  );
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+
+  const [workflows, setWorkflows] = useState<TeamworkWorkflow[]>([]);
+  const [currentWorkflow, setCurrentWorkflow] = useState<TeamworkWorkflow | undefined>(undefined);
+  const [config, setConfig] = useState<TeamworkWorkflowConfig>(() => emptyWorkflowConfig());
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [statusBanner, setStatusBanner] = useState("");
+  const [errorBanner, setErrorBanner] = useState("");
+
+  // Left palette state (collapsible for wider canvas view)
+  const [paletteOpen, setPaletteOpen] = useState(true);
+  const [paletteTab, setPaletteTab] = useState<"conversations" | "bots">("conversations");
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [dropActive, setDropActive] = useState(false);
+
+  // Canvas viewport state
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [viewport, setViewport] = useState({ x: 36, y: 24, zoom: 1 });
+  const [panning, setPanning] = useState(false);
+  const panOrigin = useRef<{ x: number; y: number; vx: number; vy: number } | undefined>(undefined);
+  const workflowEpochRef = useRef(0);
+  const startingRunRef = useRef(false);
+  const lastUndoCoalesceRef = useRef<{ key: string; at: number } | undefined>(undefined);
+
+  // Node drag & snap guides
+  const [draggingNodeId, setDraggingNodeId] = useState<string | undefined>(undefined);
+  const dragOrigin = useRef<{ nodeId: string; startX: number; startY: number; nodeX: number; nodeY: number; preDragConfig: TeamworkWorkflowConfig; moved: boolean } | undefined>(undefined);
+  const [guides, setGuides] = useState<AlignmentGuide[]>([]);
+  const [animatingLayout, setAnimatingLayout] = useState(false);
+
+  // Edge drawing state (drag from any of the 4 side ports)
+  const [connectingFrom, setConnectingFrom] = useState<{ nodeId: string; port: "top" | "right" | "bottom" | "left"; x: number; y: number } | undefined>(undefined);
+  const [hoverTargetNodeId, setHoverTargetNodeId] = useState<string | undefined>(undefined);
+
+  // Undo / Redo history & Space-pan & Unsaved leave confirmation (refs keep Undo/Redo atomic under React StrictMode)
+  const [undoStack, setUndoStack] = useState<TeamworkWorkflowConfig[]>([]);
+  const [redoStack, setRedoStack] = useState<TeamworkWorkflowConfig[]>([]);
+  const configRef = useRef(config);
+  configRef.current = config;
+  const undoStackRef = useRef(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef(redoStack);
+  redoStackRef.current = redoStack;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const [spacePressed, setSpacePressed] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<{ run: () => void } | undefined>(undefined);
+
+  // Selection & side drawers
+  const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(undefined);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | undefined>(undefined);
+  const [rightDrawer, setRightDrawer] = useState<"none" | "audit" | "legacy_bus">("none");
+  const [legacyBusHostId, setLegacyBusHostId] = useState<string>(primaryHost?.host.id ?? "");
+
+  // Cross-host permissions state
+  const [permissionChecks, setPermissionChecks] = useState<TeamworkCrossHostPermissionCheck[]>([]);
+  const [togglingPermKey, setTogglingPermKey] = useState<string | undefined>(undefined);
+
+  // Execution state backed by App-global persistent teamworkRuntime (survives closing Team work!)
+  const [goal, setGoal] = useState("");
+  const [activeRun, setActiveRun] = useState<TeamworkRun | undefined>(undefined);
+  const [runHistory, setRunHistory] = useState<TeamworkRun[]>([]);
+  const runningRun = runHistory.find(runIsActive) ?? (runIsActive(activeRun) ? activeRun : undefined);
+  const workflowIsExecuting = currentWorkflow && teamworkRuntime.isRunning(target, currentWorkflow.id);
+  const running = !!runningRun || !!workflowIsExecuting;
+
+  useLayoutEffect(() => () => { workflowEpochRef.current += 1; }, []);
+
+  useEffect(() => {
+    const wfId = currentWorkflow?.id;
+    if (!wfId) return;
+    let lastLive: TeamworkRun | undefined;
+    const syncLive = () => {
+      const liveRun = teamworkRuntime.getRun(target, wfId);
+      if (liveRun === lastLive && !liveRun) return;
+      lastLive = liveRun;
+      if (liveRun) {
+        setActiveRun(prev => !prev || prev.id === liveRun.id || runIsActive(liveRun) ? liveRun : prev);
+        setRunHistory(prev => [liveRun, ...prev.filter(item => item.id !== liveRun.id)].slice(0, 20));
+      }
+    };
+    syncLive();
+    const unsubRuntime = teamworkRuntime.subscribe(syncLive);
+    const unsubBind = teamworkRuntime.registerBindHandler(target, wfId, (before, after) => {
+      setConfig(prev => mergeTeamworkBindings(before, prev, after) ?? prev);
+      setCurrentWorkflow(prev => prev?.id === wfId && prev.revision === before.revision ? after : prev);
+      setWorkflows(prev => prev.map(wf => wf.id === wfId && wf.revision === before.revision ? after : wf));
+    });
+    return () => {
+      unsubRuntime();
+      unsubBind();
+    };
+  }, [currentWorkflow?.id, target]);
+
+  useEffect(() => {
+    const workflowId = currentWorkflow?.id;
+    if (!workflowId || !isRemoteTeamwork(target)) return;
+    let alive = true;
+    let pending = false;
+    const timer = setInterval(() => {
+      if (pending || teamworkRuntime.isRunning(target, workflowId)) return;
+      pending = true;
+      void readTeamworkDetail(workflowId, target).then(detail => {
+        if (!alive || !detail || teamworkRuntime.isRunning(target, workflowId)) return;
+        setRunHistory(detail.runs);
+        setActiveRun(previous => detail.runs.find(run => run.id === previous?.id) ?? detail.runs[0]);
+      }).finally(() => { pending = false; });
+    }, 2_500);
+    return () => { alive = false; clearInterval(timer); };
+  }, [currentWorkflow?.id, target]);
+
+  // Fit a given node list (or current nodes) cleanly in view, accounting for the bottom command bar
+  const fitNodesToView = useCallback((targetNodes: readonly TeamworkNode[]) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect || targetNodes.length === 0) {
+      setViewport({ x: 36, y: 24, zoom: 1 });
+      return;
+    }
+    const minX = Math.min(...targetNodes.map(n => n.x)) - 56;
+    const minY = Math.min(...targetNodes.map(n => n.y)) - 48;
+    const maxX = Math.max(...targetNodes.map(n => n.x + NODE_WIDTH)) + 56;
+    const maxY = Math.max(...targetNodes.map(n => n.y + NODE_HEIGHT)) + 148;
+    const bw = Math.max(260, maxX - minX);
+    const bh = Math.max(220, maxY - minY);
+    const zoom = Math.min(1.08, Math.max(0.45, Math.min(rect.width / bw, rect.height / bh)));
+    const x = (rect.width - bw * zoom) / 2 - minX * zoom;
+    const y = (rect.height - bh * zoom) / 2 - minY * zoom;
+    setViewport({ x: Math.round(x), y: Math.round(y), zoom: Number(zoom.toFixed(2)) });
+  }, []);
+
+  // Load saved workflows
+  const loadWorkflows = useCallback(async (selectId?: string) => {
+    const epoch = ++workflowEpochRef.current;
+    const list = await listTeamworkWorkflows(target);
+    if (workflowEpochRef.current !== epoch) return;
+    setWorkflows(list);
+    const chosen = (selectId ? list.find(w => w.id === selectId) : undefined) ?? list[0];
+    if (chosen) {
+      setCurrentWorkflow(chosen);
+      const nextConfig: TeamworkWorkflowConfig = {
+        name: chosen.name,
+        description: chosen.description,
+        triggerMode: chosen.triggerMode,
+        questionPolicy: chosen.questionPolicy,
+        layoutPreset: chosen.layoutPreset,
+        nodes: chosen.nodes,
+        edges: chosen.edges,
+      };
+      configRef.current = nextConfig;
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      lastUndoCoalesceRef.current = undefined;
+      setConfig(nextConfig);
+      setDirty(false);
+      dirtyRef.current = false;
+      setSelectedNodeId(undefined);
+      setSelectedEdgeId(undefined);
+      setGuides([]);
+      setConnectingFrom(undefined);
+      setGoal("");
+      setErrorBanner("");
+      const liveRun = teamworkRuntime.getRun(target, chosen.id);
+      const detail = await readTeamworkDetail(chosen.id, target);
+      if (workflowEpochRef.current !== epoch) return;
+      if (detail) {
+        const liveIsActive = runIsActive(liveRun);
+        const mergedRuns = liveIsActive && liveRun
+          ? [liveRun, ...detail.runs.filter(r => r.id !== liveRun.id)]
+          : detail.runs;
+        setRunHistory(mergedRuns);
+        setActiveRun(mergedRuns[0] ?? chosen.latestRun ?? liveRun);
+      } else {
+        setRunHistory(liveRun ? [liveRun] : chosen.latestRun ? [chosen.latestRun] : []);
+        setActiveRun(liveRun ?? chosen.latestRun);
+      }
+      setUndoStack([]);
+      setRedoStack([]);
+      requestAnimationFrame(() => fitNodesToView(chosen.nodes));
+    }
+  }, [fitNodesToView, target]);
+
+  const loadedInitialRef = useRef<string | symbol | undefined>(undefined);
+  const INITIAL_EMPTY = useRef(Symbol("initial"));
+  useEffect(() => {
+    const key = initialWorkflowId ?? INITIAL_EMPTY.current;
+    // Never wipe unsaved canvas edits when a host connection refreshes in the background.
+    if (dirtyRef.current && loadedInitialRef.current === key) return;
+    loadedInitialRef.current = key;
+    void loadWorkflows(initialWorkflowId);
+  }, [loadWorkflows, initialWorkflowId]);
+
+  // Re-fit view smoothly when opening/closing side drawers so nodes never hide behind them
+  useEffect(() => {
+    const nodes = configRef.current.nodes;
+    if (nodes.length > 0) {
+      const frame = requestAnimationFrame(() => fitNodesToView(nodes));
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [rightDrawer, paletteOpen, fitNodesToView]);
+
+  // Refresh cross-host exact-direction permissions whenever nodes/edges/hosts change.
+  const refreshPermissions = useCallback(async () => {
+    const checks = await checkTeamworkCrossHostPermissions(config.nodes, config.edges, hostsRef.current);
+    setPermissionChecks(checks);
+  }, [config.nodes, config.edges]);
+
+  useEffect(() => {
+    void refreshPermissions();
+    const timer = setInterval(() => { void refreshPermissions(); }, 8000);
+    return () => clearInterval(timer);
+  }, [refreshPermissions, hosts]);
+
+  const missingPermissions = useMemo(
+    () => permissionChecks.filter(c => c.status !== "allowed"),
+    [permissionChecks],
+  );
+
+  const edgePermissionByEdgeId = useMemo(() => {
+    const map = new Map<string, TeamworkCrossHostPermissionCheck>();
+    for (const check of permissionChecks) {
+      for (const edgeId of check.direction.edgeIds) map.set(edgeId, check);
+    }
+    return map;
+  }, [permissionChecks]);
+
+  // Track stage size for live MiniMap viewport rect on mount & resize.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const syncSize = () => setStageSize({ width: el.clientWidth, height: el.clientHeight });
+    syncSize();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(syncSize);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+  }, []);
+
+  // Warn before closing tab/window when there are unsaved Team work edits.
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
+
+  const updateConfig = useCallback((
+    updater: (prev: TeamworkWorkflowConfig) => TeamworkWorkflowConfig,
+    recordHistory = true,
+    coalesceKey?: string,
+  ) => {
+    const prev = configRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    configRef.current = next;
+    setConfig(next);
+    if (recordHistory) {
+      const now = Date.now();
+      const coalescing =
+        !!coalesceKey &&
+        lastUndoCoalesceRef.current?.key === coalesceKey &&
+        now - lastUndoCoalesceRef.current.at < 900;
+      if (!coalescing) {
+        const nextUndo = [...undoStackRef.current.slice(-39), prev];
+        undoStackRef.current = nextUndo;
+        setUndoStack(nextUndo);
+      }
+      lastUndoCoalesceRef.current = coalesceKey ? { key: coalesceKey, at: now } : undefined;
+      redoStackRef.current = [];
+      setRedoStack([]);
+    }
+    setDirty(true);
+    setErrorBanner("");
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const previous = stack[stack.length - 1]!;
+    const current = configRef.current;
+    const nextUndo = stack.slice(0, -1);
+    const nextRedo = [...redoStackRef.current.slice(-39), current];
+    configRef.current = previous;
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setConfig(previous);
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+    setDirty(true);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const next = stack[stack.length - 1]!;
+    const current = configRef.current;
+    const nextRedo = stack.slice(0, -1);
+    const nextUndo = [...undoStackRef.current.slice(-39), current];
+    configRef.current = next;
+    redoStackRef.current = nextRedo;
+    undoStackRef.current = nextUndo;
+    setConfig(next);
+    setRedoStack(nextRedo);
+    setUndoStack(nextUndo);
+    setDirty(true);
+  }, []);
+
+  const guardUnsaved = useCallback((action: () => void) => {
+    if (dirty) {
+      setPendingLeaveAction({ run: action });
+    } else {
+      action();
+    }
+  }, [dirty]);
+  useImperativeHandle(leaveGuard, () => guardUnsaved, [guardUnsaved]);
+
+  // Keyboard shortcuts: Delete/Backspace, Cmd/Ctrl+Z / Shift+Z / Y, Escape, Space pan
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === " " && !isEditable(event.target)) {
+        event.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
+      if (event.key === "Escape") {
+        if (pendingLeaveAction) { if (!savingRef.current) setPendingLeaveAction(undefined); return; }
+        if (connectingFrom) { setConnectingFrom(undefined); return; }
+        if (selectedEdgeId || selectedNodeId) { setSelectedEdgeId(undefined); setSelectedNodeId(undefined); }
+        return;
+      }
+      if (isEditable(event.target)) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        if (selectedEdgeId) {
+          event.preventDefault();
+          updateConfig(prev => ({ ...prev, edges: prev.edges.filter(edge => edge.id !== selectedEdgeId) }));
+          setSelectedEdgeId(undefined);
+        } else if (selectedNodeId) {
+          event.preventDefault();
+          updateConfig(prev => ({
+            ...prev,
+            nodes: prev.nodes.filter(n => n.id !== selectedNodeId),
+            edges: prev.edges.filter(edge => edge.fromNodeId !== selectedNodeId && edge.toNodeId !== selectedNodeId),
+          }));
+          setSelectedNodeId(undefined);
+        }
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === " ") setSpacePressed(false);
+    };
+    const onBlur = () => setSpacePressed(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [connectingFrom, handleRedo, handleUndo, pendingLeaveAction, selectedEdgeId, selectedNodeId, updateConfig]);
+
+  // Save workflow to Hub (with local fallback)
+  const handleSave = useCallback(async (): Promise<TeamworkWorkflow | undefined> => {
+    if (savingRef.current) return undefined;
+    if (!config.name.trim()) {
+      setErrorBanner(t("请输入工作流名称"));
+      return undefined;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setErrorBanner("");
+    try {
+      const parsed = teamworkWorkflowConfigSchema.parse(config);
+      let saved: TeamworkWorkflow;
+      if (currentWorkflow) {
+        saved = await updateTeamworkDraft(currentWorkflow, parsed, target);
+      } else {
+        saved = await createTeamworkWorkflow(parsed, target);
+      }
+      setCurrentWorkflow(saved);
+      // Reflect any binding merged after a conflict without replacing edits
+      // the user made while the save was in flight.
+      if (configRef.current === config) {
+        setConfig(workflowConfig(saved));
+        setDirty(false);
+      }
+      setStatusBanner(t("Team work 工作流已保存"));
+      const list = await listTeamworkWorkflows(target);
+      setWorkflows(list);
+      return saved;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : t("保存工作流失败"));
+      return undefined;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [config, currentWorkflow, target]);
+
+  const resetToBlankWorkflow = useCallback(() => {
+    workflowEpochRef.current += 1;
+    setCurrentWorkflow(undefined);
+    const blank = emptyWorkflowConfig(t("新建 Team work"));
+    configRef.current = blank;
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    lastUndoCoalesceRef.current = undefined;
+    setConfig(blank);
+    setActiveRun(undefined);
+    setRunHistory([]);
+    setSelectedEdgeId(undefined);
+    setSelectedNodeId(undefined);
+    setGuides([]);
+    setConnectingFrom(undefined);
+    setGoal("");
+    setUndoStack([]);
+    setRedoStack([]);
+    setViewport({ x: 36, y: 24, zoom: 1 });
+    setDirty(false);
+  }, []);
+
+  const handleCreateNew = () => {
+    guardUnsaved(() => {
+      resetToBlankWorkflow();
+      setDirty(true);
+    });
+  };
+
+  const handleDeleteWorkflow = async () => {
+    if (!currentWorkflow || running) return;
+    setErrorBanner("");
+    try {
+      await deleteTeamworkDraft(currentWorkflow, target);
+      setDirty(false);
+      dirtyRef.current = false;
+      const list = await listTeamworkWorkflows(target);
+      setWorkflows(list);
+      if (list[0]) {
+        void loadWorkflows(list[0].id);
+      } else {
+        resetToBlankWorkflow();
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : t("删除工作流失败"));
+    }
+  };
+
+  // Add node from drag or click (existing conversation OR Bot that spawns a dedicated new conversation)
+  const addNodeToCanvas = useCallback(
+    async (payload: DragPayload, canvasPoint?: { x: number; y: number }) => {
+      if (configRef.current.nodes.length >= TEAMWORK_MAX_NODES) {
+        setErrorBanner(t("画布最多支持 {0} 个节点。", TEAMWORK_MAX_NODES));
+        return;
+      }
+      const epoch = workflowEpochRef.current;
+      const pos = canvasPoint ?? findOpenPositionForNewNode(configRef.current.nodes);
+      let conversationId = payload.conversationId;
+      let conversationTitle = payload.conversationTitle ?? "";
+
+      // Dragging a Bot creates a dedicated conversation for that Bot on its Host right away when online.
+      if (payload.kind === "bot" && !conversationId) {
+        const host = hostsRef.current.find(h => h.host.publicKey === payload.hostPublicKey)
+          ?? hostsRef.current.find(h => h.host.id === payload.hostId);
+        if (host?.connection && !host.blocked && host.connection.state.status === "online" && !host.connection.isReadOnly) {
+          try {
+            const title = `${configRef.current.name || "Team work"} · ${payload.botName}`.slice(0, 120);
+            const created = await host.connection.createConversation({
+              v: 1,
+              type: "conversation.create",
+              clientActionId: makeId("twconv"),
+              botIds: [payload.botId],
+              title,
+              conversationType: "direct",
+            });
+            if (workflowEpochRef.current !== epoch) return;
+            conversationId = created.id;
+            conversationTitle = created.title;
+          } catch {
+            conversationTitle = t("专用对话 · 运行时创建");
+          }
+        } else {
+          conversationTitle = t("专用对话 · 运行时创建");
+        }
+      }
+      if (workflowEpochRef.current !== epoch) return;
+
+      const nodeId = makeId("twn");
+      const newNode: TeamworkNode = {
+        id: nodeId,
+        kind: payload.kind,
+        hostId: payload.hostId,
+        hostPublicKey: payload.hostPublicKey,
+        hostName: payload.hostName,
+        botId: payload.botId,
+        botName: payload.botName,
+        ...(conversationId ? { conversationId } : {}),
+        conversationTitle: conversationTitle || payload.botName,
+        role: "",
+        x: Math.round(pos.x),
+        y: Math.round(pos.y),
+      };
+
+      setAnimatingLayout(true);
+      updateConfig(prev => ({
+        ...prev,
+        nodes: resolveSoftOverlap([...prev.nodes, newNode], nodeId, 28),
+      }));
+      setSelectedNodeId(nodeId);
+      setSelectedEdgeId(undefined);
+      setTimeout(() => setAnimatingLayout(false), 380);
+    },
+    [config.name, config.nodes, updateConfig],
+  );
+
+  // Canvas drag-over & drop from left palette
+  const screenToCanvas = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect) return { x: 160, y: 160 };
+      return {
+        x: (clientX - rect.left - viewport.x) / viewport.zoom - NODE_WIDTH / 2,
+        y: (clientY - rect.top - viewport.y) / viewport.zoom - NODE_HEIGHT / 2,
+      };
+    },
+    [viewport],
+  );
+
+  const handleStageDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(DRAG_MIME)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      if (!dropActive) setDropActive(true);
+    }
+  };
+
+  const handleStageDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDropActive(false);
+    const raw = event.dataTransfer.getData(DRAG_MIME);
+    if (!raw) return;
+    try {
+      const payload = JSON.parse(raw) as DragPayload;
+      const point = screenToCanvas(event.clientX, event.clientY);
+      void addNodeToCanvas(payload, point);
+    } catch {
+      /* Ignore malformed drops */
+    }
+  };
+
+  const fitToView = useCallback(() => {
+    fitNodesToView(config.nodes);
+  }, [config.nodes, fitNodesToView]);
+
+  // Layout preset switch with smooth animation + auto-fit so all nodes stay cleanly framed
+  const applyLayoutPreset = (preset: TeamworkLayoutPreset) => {
+    const nextNodes = computeLayoutPreset(preset, config.nodes, config.edges);
+    setAnimatingLayout(true);
+    updateConfig(prev => ({
+      ...prev,
+      layoutPreset: preset,
+      nodes: computeLayoutPreset(preset, prev.nodes, prev.edges),
+    }));
+    fitNodesToView(nextNodes);
+    setTimeout(() => setAnimatingLayout(false), 400);
+  };
+
+  // Connect two nodes with a directed edge
+  const connectNodes = useCallback(
+    (fromNodeId: string, toNodeId: string) => {
+      if (fromNodeId === toNodeId) return;
+      const edges = configRef.current.edges;
+      if (edges.some(e => e.fromNodeId === fromNodeId && e.toNodeId === toNodeId)) return;
+      if (edges.length >= TEAMWORK_MAX_EDGES) {
+        setErrorBanner(t("画布最多支持 {0} 条连线。", TEAMWORK_MAX_EDGES));
+        return;
+      }
+      const reverse = edges.find(e => e.fromNodeId === toNodeId && e.toNodeId === fromNodeId);
+      const incomingCount = edges.filter(e => e.toNodeId === toNodeId).length;
+      const outgoingCount = edges.filter(e => e.fromNodeId === fromNodeId).length;
+      const relation: TeamworkEdgeRelation = reverse
+        ? "review_loop"
+        : incomingCount >= 1
+          ? "merge"
+          : outgoingCount >= 1
+            ? "broadcast"
+            : "handoff";
+
+      const edgeId = makeId("twe");
+      const newEdge: TeamworkEdge = {
+        id: edgeId,
+        fromNodeId,
+        toNodeId,
+        relation,
+        taskPrompt: "",
+        mergePolicy: "all",
+        maxRounds: 2,
+        payloadMode: "full_reply",
+        curveStyle: "auto",
+      };
+      // Keep the existing forward edge as-is (e.g. handoff) so only the return back-edge acts as review_loop!
+      updateConfig(prev => ({
+        ...prev,
+        edges: [...prev.edges, newEdge],
+      }));
+      setSelectedEdgeId(edgeId);
+      setSelectedNodeId(undefined);
+    },
+    [updateConfig],
+  );
+
+  // Stage pointer handlers (pan canvas, move dragged node, draw draft connection line)
+  const handleStagePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.button !== 1) return;
+    if (!spacePressed && (event.target as HTMLElement).closest(".teamwork-node, .teamwork-edge-pill, .teamwork-inspector, .teamwork-command-bar, .teamwork-zoom-pill, .teamwork-minimap")) {
+      return;
+    }
+    setSelectedEdgeId(undefined);
+    setSelectedNodeId(undefined);
+    setConnectingFrom(undefined);
+    setPanning(true);
+    panOrigin.current = { x: event.clientX, y: event.clientY, vx: viewport.x, vy: viewport.y };
+  };
+
+  const handleStagePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (panning && panOrigin.current) {
+      const dx = event.clientX - panOrigin.current.x;
+      const dy = event.clientY - panOrigin.current.y;
+      setViewport(v => ({ ...v, x: panOrigin.current!.vx + dx, y: panOrigin.current!.vy + dy }));
+      return;
+    }
+    if (dragOrigin.current) {
+      const origin = dragOrigin.current;
+      const rawX = origin.nodeX + (event.clientX - origin.startX) / viewport.zoom;
+      const rawY = origin.nodeY + (event.clientY - origin.startY) / viewport.zoom;
+      const snapped = snapNodePosition(origin.nodeId, rawX, rawY, config.nodes, 10);
+      if (snapped.x !== origin.nodeX || snapped.y !== origin.nodeY) origin.moved = true;
+      setGuides(snapped.guides);
+      setConfig(prev => {
+        const next: TeamworkWorkflowConfig = {
+          ...prev,
+          layoutPreset: "free",
+          nodes: prev.nodes.map(n => (n.id === origin.nodeId ? { ...n, x: snapped.x, y: snapped.y } : n)),
+        };
+        configRef.current = next;
+        return next;
+      });
+      setDirty(true);
+      return;
+    }
+    if (connectingFrom) {
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (rect) {
+        setConnectingFrom(prev =>
+          prev
+            ? {
+                ...prev,
+                x: (event.clientX - rect.left - viewport.x) / viewport.zoom,
+                y: (event.clientY - rect.top - viewport.y) / viewport.zoom,
+              }
+            : undefined,
+        );
+      }
+    }
+  };
+
+  const handleStagePointerUp = useCallback(() => {
+    if (panning) {
+      setPanning(false);
+      panOrigin.current = undefined;
+    }
+    if (dragOrigin.current) {
+      const { nodeId: draggedId, preDragConfig, moved } = dragOrigin.current;
+      dragOrigin.current = undefined;
+      setDraggingNodeId(undefined);
+      setGuides([]);
+      if (moved) {
+        const nextUndo = [...undoStackRef.current.slice(-39), preDragConfig];
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = [];
+        setUndoStack(nextUndo);
+        setRedoStack([]);
+        setAnimatingLayout(true);
+        setConfig(prev => {
+          const next = { ...prev, nodes: resolveSoftOverlap(prev.nodes, draggedId, 24) };
+          configRef.current = next;
+          return next;
+        });
+        setTimeout(() => setAnimatingLayout(false), 260);
+      }
+    }
+    if (connectingFrom) {
+      if (hoverTargetNodeId && hoverTargetNodeId !== connectingFrom.nodeId) {
+        connectNodes(connectingFrom.nodeId, hoverTargetNodeId);
+      }
+      setConnectingFrom(undefined);
+      setHoverTargetNodeId(undefined);
+    }
+  }, [connectingFrom, connectNodes, hoverTargetNodeId, panning]);
+
+  // Release stuck pan/drag/connect cleanly even if pointerup happens outside the stage.
+  useEffect(() => {
+    if (!panning && !draggingNodeId && !connectingFrom) return;
+    window.addEventListener("pointerup", handleStagePointerUp);
+    window.addEventListener("pointercancel", handleStagePointerUp);
+    return () => {
+      window.removeEventListener("pointerup", handleStagePointerUp);
+      window.removeEventListener("pointercancel", handleStagePointerUp);
+    };
+  }, [connectingFrom, draggingNodeId, handleStagePointerUp, panning]);
+
+  // Non-passive wheel listener for smooth cursor-anchored Ctrl/Cmd + wheel zoom without console warnings.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cursorX = event.clientX - rect.left;
+      const cursorY = event.clientY - rect.top;
+      const factor = event.deltaY < 0 ? 1.08 : 0.92;
+      setViewport(v => {
+        const nextZoom = Number(Math.min(1.8, Math.max(0.4, v.zoom * factor)).toFixed(2));
+        if (nextZoom === v.zoom) return v;
+        const worldX = (cursorX - v.x) / v.zoom;
+        const worldY = (cursorY - v.y) / v.zoom;
+        return {
+          zoom: nextZoom,
+          x: Math.round(cursorX - worldX * nextZoom),
+          y: Math.round(cursorY - worldY * nextZoom),
+        };
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // Toggle exact Bot/Host cross-host permission directly inside Team work!
+  const handleToggleCrossHostPermission = async (check: TeamworkCrossHostPermissionCheck, allowed: boolean) => {
+    if (!check.canToggle || togglingPermKey) return;
+    setTogglingPermKey(check.direction.key);
+    setErrorBanner("");
+    try {
+      await setTeamworkCrossHostDirectionAllowed(hostsRef.current, check.direction, allowed);
+      await refreshPermissions();
+      setStatusBanner(
+        allowed
+          ? t("已开启跨主机通信：{0} → {1}", `${check.direction.sourceHostName} · ${check.direction.sourceBotName}`, `${check.direction.targetHostName} · ${check.direction.targetBotName}`)
+          : t("已撤销跨主机通信授权"),
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : t("跨主机授权更新失败，请确认目标主机在线且你是所有者"));
+    } finally {
+      setTogglingPermKey(undefined);
+    }
+  };
+
+  // Run workflow (on-demand OR watch)
+  const handleStartRun = async () => {
+    if (startingRunRef.current) return;
+    if (config.nodes.length === 0) {
+      setErrorBanner(t("请先从左侧拖入至少一个会话或 Bot 到画布。"));
+      return;
+    }
+    if (config.triggerMode === "manual" && !goal.trim()) {
+      setErrorBanner(t("请先在底部输入本次 Team work 的总任务目标。"));
+      return;
+    }
+    startingRunRef.current = true;
+    const epoch = workflowEpochRef.current;
+    try {
+      const checks = await checkTeamworkCrossHostPermissions(config.nodes, config.edges, hostsRef.current);
+      if (workflowEpochRef.current !== epoch) return;
+      setPermissionChecks(checks);
+      if (checks.some(check => check.status !== "allowed")) {
+        setErrorBanner(t("存在未授权的跨主机连线，请先在上方勾选开启对应 Bot/Host 方向的跨主机通信。"));
+        return;
+      }
+      setErrorBanner("");
+      const saved = dirty || !currentWorkflow ? await handleSave() : currentWorkflow;
+      if (!saved || workflowEpochRef.current !== epoch) return;
+      const run = await teamworkRuntime.start(target, saved.id, workflowConfig(saved), goal.trim());
+      if (workflowEpochRef.current !== epoch) return;
+      setActiveRun(run);
+      setRunHistory(prev => [run, ...prev.filter(item => item.id !== run.id)].slice(0, 20));
+    } catch (err) {
+      if (workflowEpochRef.current === epoch) setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      startingRunRef.current = false;
+    }
+  };
+
+  const handleStopRun = async () => {
+    const run = runningRun ?? activeRun;
+    if (!run || !running) return;
+    const epoch = workflowEpochRef.current;
+    try {
+      setErrorBanner("");
+      const stopped = await teamworkRuntime.stop(target, run.workflowId, run);
+      if (epoch !== workflowEpochRef.current) return;
+      setActiveRun(stopped);
+      setRunHistory(prev => [stopped, ...prev.filter(run => run.id !== stopped.id)].slice(0, 20));
+    } catch (error) {
+      if (epoch === workflowEpochRef.current) setErrorBanner(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleRetryNode = async (nodeId: string) => {
+    if (!currentWorkflow || activeRun?.status !== "failed" || running) return;
+    const epoch = workflowEpochRef.current;
+    setErrorBanner("");
+    try {
+      await teamworkRuntime.retryNode(target, currentWorkflow, activeRun, nodeId);
+    } catch (error) {
+      if (epoch !== workflowEpochRef.current) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      if (reason === "teamwork_previous_turn_unconfirmed") {
+        setErrorBanner(t("上一轮 Bot 回复尚未确认结束，暂不能重试。"));
+      } else if (reason === "teamwork_retry_conflict" || reason === "teamwork_active_run") {
+        setErrorBanner(t("运行状态已变化，请查看最新运行记录后重试。"));
+      } else if (reason === "teamwork_conflict") {
+        setErrorBanner(t("工作流已更新，请重新打开后重试。"));
+      } else {
+        setErrorBanner(t("节点重试失败（{0}）", reason));
+      }
+    }
+  };
+
+  // Compute live node & edge runtime statuses (incorporating real-time Host online state & cross-host permissions!)
+  const nodeById = useMemo(() => new Map(config.nodes.map(n => [n.id, n])), [config.nodes]);
+
+  const edgeGeometries = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeAdaptiveEdgePath>>();
+    for (const edge of config.edges) {
+      const fromNode = nodeById.get(edge.fromNodeId);
+      const toNode = nodeById.get(edge.toNodeId);
+      if (!fromNode || !toNode) continue;
+      map.set(
+        edge.id,
+        computeAdaptiveEdgePath(fromNode, toNode, {
+          curveStyle: edge.curveStyle,
+          layoutPreset: config.layoutPreset,
+          hasReverse: hasReverseEdge(edge, config.edges),
+          obstacles: config.nodes,
+        }),
+      );
+    }
+    return map;
+  }, [config.edges, config.layoutPreset, config.nodes, nodeById]);
+
+  const effectiveNodeStatus = useCallback(
+    (node: TeamworkNode): TeamworkNodeRuntimeStatus => {
+      const host = hosts.find(h => h.host.publicKey === node.hostPublicKey) ?? hosts.find(h => h.host.id === node.hostId);
+      const online = !!host?.connection && !host.blocked && host.connection.state.status === "online";
+      if (!online) return "disconnected";
+      const runState = activeRun?.nodeStates[node.id]?.status;
+      if (runState) return runState;
+      const blocked = config.edges.some(
+        e => e.toNodeId === node.id && edgePermissionByEdgeId.get(e.id)?.status && edgePermissionByEdgeId.get(e.id)!.status !== "allowed",
+      );
+      return blocked ? "blocked" : "idle";
+    },
+    [hosts, activeRun, config.edges, edgePermissionByEdgeId],
+  );
+
+  const effectiveEdgeStatus = useCallback(
+    (edge: TeamworkEdge): TeamworkEdgeRuntimeStatus => {
+      const from = nodeById.get(edge.fromNodeId);
+      const to = nodeById.get(edge.toNodeId);
+      if (!from || !to) return "disconnected";
+      if (effectiveNodeStatus(from) === "disconnected" || effectiveNodeStatus(to) === "disconnected") {
+        return "disconnected";
+      }
+      const perm = edgePermissionByEdgeId.get(edge.id);
+      if (perm && perm.status !== "allowed") return "blocked_permission";
+      return activeRun?.edgeStates[edge.id]?.status ?? "idle";
+    },
+    [nodeById, effectiveNodeStatus, edgePermissionByEdgeId, activeRun],
+  );
+
+  // Filter palette items across ALL hosts in the network
+  const queryLower = paletteQuery.trim().toLocaleLowerCase();
+  const paletteGroups = useMemo(() => {
+    return hosts
+      .filter(h => !h.blocked && h.host.state === "ready")
+      .map(host => {
+        const bots = (host.directory?.bots ?? host.connection?.state.bots ?? []).filter(
+          b => b.managed && !b.deletedAt && !isDispatcher(b),
+        );
+        const botName = (id: string) => bots.find(b => b.id === id)?.name ?? id;
+        const conversations = (host.directory?.conversations ?? [])
+          .filter(c => !c.archived && c.botIds.length > 0)
+          .filter(c => {
+            if (!queryLower) return true;
+            return `${c.title} ${host.host.name} ${c.botIds.map(botName).join(" ")}`.toLocaleLowerCase().includes(queryLower);
+          });
+        const filteredBots = bots.filter(b => {
+          if (!queryLower) return true;
+          return `${b.name} ${host.host.name} ${b.engine}`.toLocaleLowerCase().includes(queryLower);
+        });
+        return { host, bots: filteredBots, allBots: bots, conversations };
+      });
+  }, [hosts, queryLower]);
+
+  const selectedEdge = selectedEdgeId ? config.edges.find(e => e.id === selectedEdgeId) : undefined;
+  const selectedNode = selectedNodeId ? config.nodes.find(n => n.id === selectedNodeId) : undefined;
+  const legacyHost = readyHosts.find(h => h.host.id === legacyBusHostId) ?? primaryHost;
+  const resolvedQuestionCount = activeRun?.resolvedQuestions.length ?? 0;
+
+  // Draft connection line geometry while dragging from any of the 4 directional ports
+  const draftLinePath = useMemo(() => {
+    if (!connectingFrom) return undefined;
+    const fromNode = nodeById.get(connectingFrom.nodeId);
+    if (!fromNode) return undefined;
+    const sx =
+      connectingFrom.port === "right"
+        ? fromNode.x + NODE_WIDTH
+        : connectingFrom.port === "left"
+          ? fromNode.x
+          : fromNode.x + NODE_WIDTH / 2;
+    const sy =
+      connectingFrom.port === "bottom"
+        ? fromNode.y + NODE_HEIGHT
+        : connectingFrom.port === "top"
+          ? fromNode.y
+          : fromNode.y + NODE_HEIGHT / 2;
+    const ex = connectingFrom.x;
+    const ey = connectingFrom.y;
+    const tension = Math.min(140, Math.max(40, Math.hypot(ex - sx, ey - sy) * 0.35));
+    if (connectingFrom.port === "bottom") return `M ${sx} ${sy} C ${sx} ${sy + tension}, ${ex} ${ey - tension}, ${ex} ${ey}`;
+    if (connectingFrom.port === "top") return `M ${sx} ${sy} C ${sx} ${sy - tension}, ${ex} ${ey + tension}, ${ex} ${ey}`;
+    if (connectingFrom.port === "left") return `M ${sx} ${sy} C ${sx - tension} ${sy}, ${ex + tension} ${ey}, ${ex} ${ey}`;
+    return `M ${sx} ${sy} C ${sx + tension} ${sy}, ${ex - tension} ${ey}, ${ex} ${ey}`;
+  }, [connectingFrom, nodeById]);
+
+  // MiniMap bounds calculation
+  const minimapData = useMemo(() => {
+    if (config.nodes.length === 0) return undefined;
+    const minX = Math.min(...config.nodes.map(n => n.x)) - 80;
+    const minY = Math.min(...config.nodes.map(n => n.y)) - 80;
+    const maxX = Math.max(...config.nodes.map(n => n.x + NODE_WIDTH)) + 80;
+    const maxY = Math.max(...config.nodes.map(n => n.y + NODE_HEIGHT)) + 80;
+    return { minX, minY, width: Math.max(400, maxX - minX), height: Math.max(260, maxY - minY) };
+  }, [config.nodes]);
+
+  return (
+    <div className="teamwork-shell" role="region" aria-label="Team work">
+      {/* Top Bar */}
+      <header className="teamwork-topbar">
+        <div className="teamwork-topbar-left">
+          <button type="button" className="teamwork-btn" onClick={() => guardUnsaved(close)}>
+            <ArrowLeft size={14} />
+            {t("返回聊天")}
+          </button>
+          <button
+            type="button"
+            className="teamwork-btn"
+            aria-label={paletteOpen ? t("收起左侧会话栏") : t("展开左侧会话栏")}
+            title={paletteOpen ? t("收起左侧会话栏") : t("展开左侧会话栏")}
+            onClick={() => setPaletteOpen(open => !open)}
+          >
+            {paletteOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+          </button>
+          <span className="teamwork-brand-badge">
+            <Workflow size={14} />
+            Team work
+          </span>
+          {(workflows.length > 1 || (workflows.length === 1 && !currentWorkflow)) && (
+            <select
+              className="teamwork-select"
+              aria-label={t("切换工作流")}
+              value={currentWorkflow?.id ?? ""}
+              onChange={e => { const nextId = e.target.value; if (nextId) guardUnsaved(() => { void loadWorkflows(nextId); }); }}
+            >
+              {!currentWorkflow && <option value="">{t("未保存工作流")}</option>}
+              {workflows.map(item => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <input
+            className="teamwork-title-input"
+            aria-label={t("工作流名称")}
+            value={config.name}
+            maxLength={80}
+            onChange={e => updateConfig(prev => ({ ...prev, name: e.target.value }), true, "workflow-name")}
+            placeholder={t("输入工作流名称")}
+          />
+          <button type="button" className="teamwork-btn" onClick={handleCreateNew} title={t("新建工作流")}>
+            <Plus size={14} />
+          </button>
+          <button type="button" className="teamwork-btn" disabled={saving || !dirty} onClick={() => { void handleSave(); }}>
+            {saving ? <LoaderCircle size={14} className="spin" /> : <Save size={14} />}
+            {t("保存")}
+          </button>
+          {currentWorkflow && (
+            <button
+              type="button"
+              className="teamwork-btn is-danger"
+              disabled={running}
+              title={t("删除工作流")}
+              onClick={() => { void handleDeleteWorkflow(); }}
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
+        </div>
+
+        <div className="teamwork-topbar-center">
+          <div className="teamwork-layout-group" role="group" aria-label={t("画布排版预设")}>
+            <button
+              type="button"
+              className={config.layoutPreset === "horizontal" ? "is-active" : ""}
+              onClick={() => applyLayoutPreset("horizontal")}
+              title={t("横向流式排布")}
+            >
+              <ArrowRight size={13} />
+              {t("横向流")}
+            </button>
+            <button
+              type="button"
+              className={config.layoutPreset === "vertical" ? "is-active" : ""}
+              onClick={() => applyLayoutPreset("vertical")}
+              title={t("竖向流式排布")}
+            >
+              <GitBranch size={13} />
+              {t("竖向流")}
+            </button>
+            <button
+              type="button"
+              className={config.layoutPreset === "ring" ? "is-active" : ""}
+              onClick={() => applyLayoutPreset("ring")}
+              title={t("环形围坐排布")}
+            >
+              <CircleDot size={13} />
+              {t("环形围坐")}
+            </button>
+            <button
+              type="button"
+              className={config.layoutPreset === "tidy" ? "is-active" : ""}
+              onClick={() => applyLayoutPreset("tidy")}
+              title={t("保留自由感并微调对齐")}
+            >
+              <LayoutGrid size={13} />
+              {t("自由微整")}
+            </button>
+          </div>
+          <button type="button" className="teamwork-btn" onClick={fitToView} title={t("自适应视野")}>
+            <Maximize2 size={13} />
+          </button>
+          <button type="button" className="teamwork-btn" disabled={undoStack.length === 0} onClick={handleUndo} title={t("撤销（Ctrl/Cmd+Z）")}>
+            <Undo2 size={13} />
+          </button>
+          <button type="button" className="teamwork-btn" disabled={redoStack.length === 0} onClick={handleRedo} title={t("重做（Ctrl/Cmd+Shift+Z）")}>
+            <Redo2 size={13} />
+          </button>
+        </div>
+
+        <div className="teamwork-topbar-right">
+          <button
+            type="button"
+            className={`teamwork-btn ${rightDrawer === "audit" ? "is-active" : ""}`}
+            onClick={() => setRightDrawer(d => (d === "audit" ? "none" : "audit"))}
+          >
+            <History size={14} />
+            {t("运行与假设")}
+            {resolvedQuestionCount > 0 && <span className="teamwork-badge-count">{resolvedQuestionCount}</span>}
+          </button>
+          <button
+            type="button"
+            className={`teamwork-btn is-legacy ${rightDrawer === "legacy_bus" ? "is-active" : ""}`}
+            onClick={() => {
+              if (openLegacyAgentBus) {
+                guardUnsaved(openLegacyAgentBus);
+                return;
+              }
+              setRightDrawer(d => (d === "legacy_bus" ? "none" : "legacy_bus"));
+            }}
+            title={t("保留旧版 Agent Bus 入口，便于平滑过渡")}
+          >
+            <Network size={14} />
+            {t("旧版 Agent Bus")}
+          </button>
+        </div>
+      </header>
+
+      {/* Inline Cross-Host Exact-Direction Permission Bar */}
+      {permissionChecks.length > 0 && (
+        <div className="teamwork-perm-bar" role="region" aria-label={t("跨主机通信权限检查")}>
+          <span className="teamwork-perm-title">
+            {missingPermissions.length > 0 ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
+            {missingPermissions.length > 0
+              ? t("检测到 {0} 条跨主机连线尚未开启通信，可直接勾选放行：", missingPermissions.length)
+              : t("跨主机通信权限已全部就绪（按 Bot/Host 精确方向）")}
+          </span>
+          {permissionChecks.map(check => {
+            const allowed = check.status === "allowed";
+            const busy = togglingPermKey === check.direction.key;
+            const disabled = !check.canToggle || busy;
+            const label = `${check.direction.sourceHostName} · ${check.direction.sourceBotName} → ${check.direction.targetHostName} · ${check.direction.targetBotName}`;
+            const statusReason =
+              check.status === "host_offline"
+                ? t("接收主机离线")
+                : check.status === "not_in_network"
+                  ? t("两台主机尚未加入同一网络")
+                  : check.status === "owner_required"
+                    ? t("需要接收主机所有者权限")
+                    : undefined;
+            return (
+              <label
+                key={check.direction.key}
+                className={`teamwork-perm-chip ${allowed ? "is-allowed" : ""} ${disabled ? "is-blocked" : ""}`}
+                title={statusReason ?? t("勾选以允许此方向的跨主机通信")}
+              >
+                <input
+                  type="checkbox"
+                  checked={allowed}
+                  disabled={disabled}
+                  onChange={e => { void handleToggleCrossHostPermission(check, e.target.checked); }}
+                />
+                <span>{label}</span>
+                {busy && <LoaderCircle size={12} className="spin" />}
+                {statusReason && <small>({statusReason})</small>}
+              </label>
+            );
+          })}
+        </div>
+      )}
+
+      {(errorBanner || statusBanner) && (
+        <div
+          className="teamwork-perm-bar"
+          style={{
+            background: errorBanner ? "color-mix(in srgb, #ef4444 10%, var(--surface))" : "color-mix(in srgb, #10b981 10%, var(--surface))",
+            justifyContent: "space-between",
+          }}
+          role={errorBanner ? "alert" : "status"}
+        >
+          <span>{errorBanner || statusBanner}</span>
+          <button
+            type="button"
+            className="teamwork-node-mini-btn"
+            onClick={() => { setErrorBanner(""); setStatusBanner(""); }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      <div className="teamwork-body">
+        {/* Left Network-Wide Palette: Drag Existing Conversations OR Bots */}
+        {paletteOpen && <aside className="teamwork-palette" aria-label={t("网络会话与 Bot 列表")}>
+          <div className="teamwork-palette-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={paletteTab === "conversations"}
+              className={paletteTab === "conversations" ? "is-active" : ""}
+              onClick={() => setPaletteTab("conversations")}
+            >
+              {t("已有会话")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={paletteTab === "bots"}
+              className={paletteTab === "bots" ? "is-active" : ""}
+              onClick={() => setPaletteTab("bots")}
+            >
+              {t("新建 Bot 会话")}
+            </button>
+          </div>
+          <label className="teamwork-palette-search">
+            <Search size={14} />
+            <input
+              value={paletteQuery}
+              onChange={e => setPaletteQuery(e.target.value)}
+              placeholder={paletteTab === "conversations" ? t("搜索全网会话或主机…") : t("搜索全网 Bot 或主机…")}
+            />
+            {paletteQuery && (
+              <button type="button" className="teamwork-node-mini-btn" onClick={() => setPaletteQuery("")}>
+                <X size={12} />
+              </button>
+            )}
+          </label>
+          <p className="teamwork-palette-hint">
+            {paletteTab === "conversations"
+              ? t("拖动已有会话到右侧画布直接使用原上下文；支持跨主机拖入。")
+              : t("拖动 Bot 到右侧画布，自动在该主机创建专属对话节点。")}
+          </p>
+
+          <div className="teamwork-palette-list">
+            {paletteGroups.map(({ host, bots, allBots, conversations }) => {
+              const online = host.connection?.state.status === "online";
+              const itemsCount = paletteTab === "conversations" ? conversations.length : bots.length;
+              if (itemsCount === 0) return null;
+              return (
+                <div key={host.host.registrationId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="teamwork-host-group-title">
+                    <span className={`teamwork-host-dot ${online ? "is-online" : ""}`} />
+                    <span>{host.host.name}</span>
+                    <span>· {itemsCount}</span>
+                  </div>
+                  {host.connection ? (
+                  <AvatarProvider connection={host.connection} conversations={conversations} directory={allBots}>
+                    {paletteTab === "conversations"
+                      ? conversations.map(conv => {
+                          const botId = conv.botIds[0]!;
+                          const bot = allBots.find(b => b.id === botId);
+                          const payload: DragPayload = {
+                            kind: "conversation",
+                            hostId: host.host.id,
+                            hostPublicKey: host.host.publicKey,
+                            hostName: host.host.name,
+                            botId,
+                            botName: bot?.name ?? botId,
+                            conversationId: conv.id,
+                            conversationTitle: conv.title,
+                          };
+                          return (
+                            <div
+                              key={`${host.host.id}:${conv.id}`}
+                              className="teamwork-palette-item"
+                              draggable
+                              onDragStart={e => {
+                                e.dataTransfer.setData(DRAG_MIME, JSON.stringify(payload));
+                                e.dataTransfer.effectAllowed = "copy";
+                              }}
+                            >
+                              <Avatar kind="bot" id={botId} name={bot?.name ?? conv.title} size={28} />
+                              <div className="teamwork-palette-item-copy">
+                                <strong>{conv.title}</strong>
+                                <small>{bot?.name ?? botId}</small>
+                              </div>
+                              <button
+                                type="button"
+                                className="teamwork-palette-add"
+                                title={t("添加到画布")}
+                                onClick={() => { void addNodeToCanvas(payload); }}
+                              >
+                                <Plus size={14} />
+                              </button>
+                            </div>
+                          );
+                        })
+                      : bots.map(bot => {
+                          const payload: DragPayload = {
+                            kind: "bot",
+                            hostId: host.host.id,
+                            hostPublicKey: host.host.publicKey,
+                            hostName: host.host.name,
+                            botId: bot.id,
+                            botName: bot.name,
+                          };
+                          return (
+                            <div
+                              key={`${host.host.id}:${bot.id}`}
+                              className="teamwork-palette-item"
+                              draggable
+                              onDragStart={e => {
+                                e.dataTransfer.setData(DRAG_MIME, JSON.stringify(payload));
+                                e.dataTransfer.effectAllowed = "copy";
+                              }}
+                            >
+                              <Avatar kind="bot" id={bot.id} name={bot.name} size={28} />
+                              <div className="teamwork-palette-item-copy">
+                                <strong>{bot.name}</strong>
+                                <small>{bot.engine || "Bot"} · {t("拖入新建对话")}</small>
+                              </div>
+                              <button
+                                type="button"
+                                className="teamwork-palette-add"
+                                title={t("添加到画布并新建对话")}
+                                onClick={() => { void addNodeToCanvas(payload); }}
+                              >
+                                <Plus size={14} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                  </AvatarProvider>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </aside>}
+
+        {/* Main Interactive Canvas Stage */}
+        <div
+          ref={stageRef}
+          className={`teamwork-stage-wrap ${panning ? "is-panning" : ""} ${dropActive ? "is-drop-target" : ""}`}
+          onDragOver={handleStageDragOver}
+          onDragLeave={() => setDropActive(false)}
+          onDrop={handleStageDrop}
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUp}
+        >
+          {config.nodes.length === 0 && (
+            <div className="teamwork-empty-canvas">
+              <Workflow size={34} strokeWidth={1.6} />
+              <h2>{t("把会话或 Bot 拖到这里，连线组成 Team work")}</h2>
+              <p>
+                {t("拖入已有会话沿用原上下文，拖入 Bot 自动建新对话；从节点右侧圆点拖出连线，点击连线即可在线上直接安排任务，支持跨主机协作与自动代答。")}
+              </p>
+            </div>
+          )}
+
+          <div
+            className="teamwork-canvas-world"
+            style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})` }}
+          >
+            {/* SVG Edges + Flowing Execution Particles + Snap Alignment Guides */}
+            <svg className="teamwork-edges-svg" aria-hidden="true">
+              <defs>
+                {(
+                  [
+                    ["idle", "#6b7280"],
+                    ["running", "#2563eb"],
+                    ["completed", "#10b981"],
+                    ["blocked_permission", "#f59e0b"],
+                    ["failed", "#ef4444"],
+                    ["disconnected", "#9ca3af"],
+                  ] as const
+                ).map(([name, color]) => (
+                  <marker
+                    key={name}
+                    id={`tw-arrow-${name}`}
+                    viewBox="0 0 10 10"
+                    refX="8.5"
+                    refY="5"
+                    markerWidth="7"
+                    markerHeight="7"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={color} />
+                  </marker>
+                ))}
+              </defs>
+
+              {guides.map((g, idx) =>
+                g.axis === "x" ? (
+                  <line key={idx} className="teamwork-guide-line" x1={g.value} y1={g.from} x2={g.value} y2={g.to} />
+                ) : (
+                  <line key={idx} className="teamwork-guide-line" x1={g.from} y1={g.value} x2={g.to} y2={g.value} />
+                ),
+              )}
+
+              {config.edges.map(edge => {
+                const geom = edgeGeometries.get(edge.id);
+                if (!geom) return null;
+                const status = effectiveEdgeStatus(edge);
+                const isSelected = selectedEdgeId === edge.id;
+                const pathId = `tw-edge-path-${edge.id}`;
+                return (
+                  <g
+                    key={edge.id}
+                    className={`teamwork-edge-group is-${status} ${isSelected ? "is-selected" : ""}`}
+                  >
+                    <path
+                      className="teamwork-edge-hit"
+                      d={geom.d}
+                      onClick={e => {
+                        e.stopPropagation();
+                        setSelectedEdgeId(edge.id);
+                        setSelectedNodeId(undefined);
+                      }}
+                    />
+                    <path
+                      id={pathId}
+                      className="teamwork-edge-path"
+                      d={geom.d}
+                      markerEnd={`url(#tw-arrow-${status})`}
+                    />
+                    {status === "running" && (
+                      <>
+                        <path className="teamwork-edge-flow" d={geom.d} />
+                        <circle className="teamwork-edge-orb" r="4.2">
+                          <animateMotion dur="1.35s" repeatCount="indefinite" rotate="auto">
+                            <mpath href={`#${pathId}`} />
+                          </animateMotion>
+                        </circle>
+                        <circle className="teamwork-edge-orb" r="3" opacity="0.65">
+                          <animateMotion dur="1.35s" begin="0.65s" repeatCount="indefinite" rotate="auto">
+                            <mpath href={`#${pathId}`} />
+                          </animateMotion>
+                        </circle>
+                      </>
+                    )}
+                  </g>
+                );
+              })}
+
+              {draftLinePath && <path className="teamwork-edge-draft" d={draftLinePath} />}
+            </svg>
+
+            {/* Interactive Edge Task Pills */}
+            {config.edges.map(edge => {
+              const geom = edgeGeometries.get(edge.id);
+              if (!geom) return null;
+              const status = effectiveEdgeStatus(edge);
+              const runEdge = activeRun?.edgeStates[edge.id];
+              const isSelected = selectedEdgeId === edge.id;
+              const pillText =
+                status === "blocked_permission"
+                  ? t("未开跨主机权限 · 点此开启")
+                  : status === "disconnected"
+                    ? t("连接已断开")
+                    : edge.taskPrompt.trim()
+                      ? edge.taskPrompt.trim()
+                      : relationLabel(edge.relation);
+
+              return (
+                <button
+                  key={`pill-${edge.id}`}
+                  type="button"
+                  className={`teamwork-edge-pill is-${status} ${isSelected ? "is-selected" : ""}`}
+                  style={{ left: geom.labelX, top: geom.labelY }}
+                  onClick={e => {
+                    e.stopPropagation();
+                    setSelectedEdgeId(edge.id);
+                    setSelectedNodeId(undefined);
+                  }}
+                >
+                  {status === "blocked_permission" && <ShieldAlert size={12} />}
+                  {status === "disconnected" && <WifiOff size={12} />}
+                  {status === "completed" && <CheckCircle2 size={12} />}
+                  {status === "running" && <Sparkles size={12} />}
+                  <span>{pillText}</span>
+                  {status === "completed" && runEdge?.durationMs !== undefined && (
+                    <small>{(runEdge.durationMs / 1000).toFixed(1)}s</small>
+                  )}
+                </button>
+              );
+            })}
+
+            {/* Interactive Nodes */}
+            {config.nodes.map(node => {
+              const status = effectiveNodeStatus(node);
+              const host = hosts.find(h => h.host.publicKey === node.hostPublicKey) ?? hosts.find(h => h.host.id === node.hostId);
+              const hostOnline = !!host?.connection && !host.blocked && host.connection.state.status === "online";
+              const nodeRun = activeRun?.nodeStates[node.id];
+              const isSelected = selectedNodeId === node.id;
+              const isConnectTarget = !!connectingFrom && hoverTargetNodeId === node.id && connectingFrom.nodeId !== node.id;
+
+              return (
+                <article
+                  key={node.id}
+                  className={`teamwork-node is-${status} ${isSelected ? "is-selected" : ""} ${animatingLayout && draggingNodeId !== node.id ? "is-animating-layout" : ""} ${isConnectTarget ? "is-connect-target" : ""}`}
+                  style={{ left: node.x, top: node.y }}
+                  onPointerDown={e => {
+                    if (e.button !== 0) return;
+                    if ((e.target as HTMLElement).closest("button, .teamwork-port")) return;
+                    e.stopPropagation();
+                    setSelectedNodeId(node.id);
+                    setSelectedEdgeId(undefined);
+                    setDraggingNodeId(node.id);
+                    dragOrigin.current = {
+                      nodeId: node.id,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      nodeX: node.x,
+                      nodeY: node.y,
+                      preDragConfig: configRef.current,
+                      moved: false,
+                    };
+                  }}
+                  onPointerEnter={() => {
+                    if (connectingFrom && connectingFrom.nodeId !== node.id) {
+                      setHoverTargetNodeId(node.id);
+                    }
+                  }}
+                  onPointerLeave={() => {
+                    if (hoverTargetNodeId === node.id) setHoverTargetNodeId(undefined);
+                  }}
+                >
+                  <div className="teamwork-node-head">
+                    <span className="teamwork-node-host" title={node.hostName}>
+                      <span className={`teamwork-host-dot ${hostOnline ? "is-online" : ""}`} />
+                      {node.hostName}
+                    </span>
+                    <span className={`teamwork-node-status is-${status}`}>
+                      {status === "running" && <LoaderCircle size={11} className="spin" />}
+                      {status === "completed" && <Check size={11} />}
+                      {status === "disconnected" && <WifiOff size={11} />}
+                      {nodeStatusLabel(status)}
+                    </span>
+                  </div>
+
+                  <div className="teamwork-node-main">
+                    {host?.connection ? (
+                      <AvatarProvider
+                        connection={host.connection}
+                        conversations={host.directory?.conversations ?? []}
+                        directory={host.directory?.bots ?? []}
+                      >
+                        <Avatar kind="bot" id={node.botId} name={node.botName} size={32} />
+                      </AvatarProvider>
+                    ) : (
+                      <BotIcon size={24} />
+                    )}
+                    <div className="teamwork-node-copy">
+                      <strong title={node.conversationTitle || node.botName}>
+                        {node.conversationTitle || node.botName}
+                      </strong>
+                      <small>
+                        {node.botName} · {node.kind === "conversation" ? t("已有会话") : t("新建对话")}
+                      </small>
+                    </div>
+                  </div>
+
+                  {nodeRun?.pendingApproval && (
+                    <div className="teamwork-approval-callout">
+                      <span>{nodeRun.pendingApproval.title || t("节点等待权限审批")}</span>
+                      {node.conversationId && (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            guardUnsaved(() => openConversation(node.hostId, node.conversationId!));
+                          }}
+                        >
+                          {t("去批准")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {node.role && <div className="teamwork-node-role" title={node.role}>{node.role}</div>}
+                  {nodeRun?.outputExcerpt && (
+                    <div className="teamwork-node-role" style={node.role ? { opacity: 0.9, borderLeft: "2px solid var(--accent, #2563eb)", paddingLeft: 6 } : undefined} title={nodeRun.outputExcerpt}>
+                      {nodeRun.outputExcerpt}
+                    </div>
+                  )}
+
+                  <div className="teamwork-node-actions">
+                    <div style={{ display: "flex", gap: 4 }}>
+                      {node.conversationId && (
+                        <button
+                          type="button"
+                          className="teamwork-node-mini-btn"
+                          title={t("打开原对话")}
+                          onClick={e => {
+                            e.stopPropagation();
+                            guardUnsaved(() => openConversation(node.hostId, node.conversationId!));
+                          }}
+                        >
+                          <ExternalLink size={11} />
+                          {t("对话")}
+                        </button>
+                      )}
+                      {status === "failed" && activeRun?.status === "failed" && (
+                        <button
+                          type="button"
+                          className="teamwork-node-mini-btn"
+                          disabled={running}
+                          onClick={e => {
+                            e.stopPropagation();
+                            void handleRetryNode(node.id);
+                          }}
+                        >
+                          <RotateCcw size={11} />
+                          {t("重试")}
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="teamwork-node-mini-btn"
+                      title={t("从画布移除节点（不删除原对话）")}
+                      onClick={e => {
+                        e.stopPropagation();
+                        updateConfig(prev => ({
+                          ...prev,
+                          nodes: prev.nodes.filter(n => n.id !== node.id),
+                          edges: prev.edges.filter(edge => edge.fromNodeId !== node.id && edge.toNodeId !== node.id),
+                        }));
+                        if (selectedNodeId === node.id) setSelectedNodeId(undefined);
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+
+                  {/* 4-Way Drag-to-Connect Ports */}
+                  <div
+                    className="teamwork-port teamwork-port-top"
+                    title={t("拖出连线到其他会话节点")}
+                    onPointerDown={e => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      setConnectingFrom({ nodeId: node.id, port: "top", x: node.x + NODE_WIDTH / 2, y: node.y - 20 });
+                    }}
+                  />
+                  <div
+                    className="teamwork-port teamwork-port-right"
+                    title={t("拖出连线到其他会话节点")}
+                    onPointerDown={e => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      setConnectingFrom({ nodeId: node.id, port: "right", x: node.x + NODE_WIDTH + 20, y: node.y + NODE_HEIGHT / 2 });
+                    }}
+                  />
+                  <div
+                    className="teamwork-port teamwork-port-bottom"
+                    title={t("拖出连线到其他会话节点")}
+                    onPointerDown={e => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      setConnectingFrom({ nodeId: node.id, port: "bottom", x: node.x + NODE_WIDTH / 2, y: node.y + NODE_HEIGHT + 20 });
+                    }}
+                  />
+                  <div
+                    className="teamwork-port teamwork-port-left"
+                    title={t("拖出连线到其他会话节点")}
+                    onPointerDown={e => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      setConnectingFrom({ nodeId: node.id, port: "left", x: node.x - 20, y: node.y + NODE_HEIGHT / 2 });
+                    }}
+                  />
+                </article>
+              );
+            })}
+          </div>
+
+          {/* Edge Task Inspector Popover (Click any edge to arrange task & cross-host grant inline!) */}
+          {selectedEdge && (() => {
+            const fromNode = nodeById.get(selectedEdge.fromNodeId);
+            const toNode = nodeById.get(selectedEdge.toNodeId);
+            const permCheck = edgePermissionByEdgeId.get(selectedEdge.id);
+            return (
+              <section className="teamwork-inspector" aria-label={t("连线任务安排")}>
+                <header>
+                  <h3>{t("连线任务与关系设置")}</h3>
+                  <button type="button" className="teamwork-node-mini-btn" onClick={() => setSelectedEdgeId(undefined)}>
+                    <X size={14} />
+                  </button>
+                </header>
+                <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                  <strong>{fromNode?.botName}</strong> ({fromNode?.hostName}) → <strong>{toNode?.botName}</strong> ({toNode?.hostName})
+                </div>
+
+                {permCheck && (
+                  <label
+                    className={`teamwork-perm-chip ${permCheck.status === "allowed" ? "is-allowed" : ""} ${!permCheck.canToggle ? "is-blocked" : ""}`}
+                    style={{ borderRadius: 10, padding: "7px 10px" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={permCheck.status === "allowed"}
+                      disabled={!permCheck.canToggle || togglingPermKey === permCheck.direction.key}
+                      onChange={e => { void handleToggleCrossHostPermission(permCheck, e.target.checked); }}
+                    />
+                    <span>
+                      {permCheck.status === "allowed"
+                        ? t("已开启跨主机定向通信")
+                        : t("勾选开启此方向跨主机通信")}
+                    </span>
+                  </label>
+                )}
+
+                <label className="teamwork-field">
+                  {t("线上交接任务安排")}
+                  <textarea
+                    value={selectedEdge.taskPrompt}
+                    placeholder={t("例如：提取上游分析的核心结论，生成 3 个落地执行方案并标注风险。")}
+                    onChange={e =>
+                      updateConfig(prev => ({
+                        ...prev,
+                        edges: prev.edges.map(edge =>
+                          edge.id === selectedEdge.id ? { ...edge, taskPrompt: e.target.value } : edge,
+                        ),
+                      }), true, `edge-prompt-${selectedEdge.id}`)
+                    }
+                  />
+                </label>
+
+                <div className="teamwork-field-row">
+                  <label className="teamwork-field">
+                    {t("会话关系")}
+                    <select
+                      value={selectedEdge.relation}
+                      onChange={e =>
+                        updateConfig(prev => ({
+                          ...prev,
+                          edges: prev.edges.map(edge =>
+                            edge.id === selectedEdge.id
+                              ? { ...edge, relation: e.target.value as TeamworkEdgeRelation }
+                              : edge,
+                          ),
+                        }))
+                      }
+                    >
+                      <option value="handoff">{t("串联交接")}</option>
+                      <option value="broadcast">{t("并行分发")}</option>
+                      <option value="merge">{t("多路汇聚")}</option>
+                      <option value="review_loop">{t("审查回路")}</option>
+                    </select>
+                  </label>
+                  <label className="teamwork-field">
+                    {t("连线样式")}
+                    <select
+                      value={selectedEdge.curveStyle}
+                      onChange={e =>
+                        updateConfig(prev => ({
+                          ...prev,
+                          edges: prev.edges.map(edge =>
+                            edge.id === selectedEdge.id
+                              ? { ...edge, curveStyle: e.target.value as TeamworkCurveStyle }
+                              : edge,
+                          ),
+                        }))
+                      }
+                    >
+                      <option value="auto">{t("智能自适应")}</option>
+                      <option value="straight">{t("直线")}</option>
+                      <option value="bezier">{t("平滑曲线")}</option>
+                      <option value="step">{t("圆角折线")}</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="teamwork-field-row">
+                  <label className="teamwork-field">
+                    {t("汇聚触发条件")}
+                    <select
+                      value={selectedEdge.mergePolicy}
+                      onChange={e =>
+                        updateConfig(prev => ({
+                          ...prev,
+                          edges: prev.edges.map(edge =>
+                            edge.id === selectedEdge.id
+                              ? { ...edge, mergePolicy: e.target.value as TeamworkMergePolicy }
+                              : edge,
+                          ),
+                        }))
+                      }
+                    >
+                      <option value="all">{t("等全部上游完成")}</option>
+                      <option value="any">{t("任一上游完成即触发")}</option>
+                    </select>
+                  </label>
+                  <label className="teamwork-field">
+                    {t("传递内容")}
+                    <select
+                      value={selectedEdge.payloadMode}
+                      onChange={e =>
+                        updateConfig(prev => ({
+                          ...prev,
+                          edges: prev.edges.map(edge =>
+                            edge.id === selectedEdge.id
+                              ? { ...edge, payloadMode: e.target.value as TeamworkPayloadMode }
+                              : edge,
+                          ),
+                        }))
+                      }
+                    >
+                      <option value="full_reply">{t("完整回复")}</option>
+                      <option value="summary">{t("精简摘要")}</option>
+                    </select>
+                  </label>
+                </div>
+
+                {selectedEdge.relation === "review_loop" && (
+                  <label className="teamwork-field">
+                    {t("最大审查往返轮次（防死循环）")}
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      value={selectedEdge.maxRounds}
+                      onChange={e =>
+                        updateConfig(prev => ({
+                          ...prev,
+                          edges: prev.edges.map(edge =>
+                            edge.id === selectedEdge.id
+                              ? { ...edge, maxRounds: Math.min(5, Math.max(1, Number(e.target.value) || 1)) }
+                              : edge,
+                          ),
+                        }))
+                      }
+                    />
+                  </label>
+                )}
+
+                <button
+                  type="button"
+                  className="teamwork-btn is-danger"
+                  onClick={() => {
+                    updateConfig(prev => ({ ...prev, edges: prev.edges.filter(edge => edge.id !== selectedEdge.id) }));
+                    setSelectedEdgeId(undefined);
+                  }}
+                >
+                  <Unlink size={13} />
+                  {t("删除此连线")}
+                </button>
+              </section>
+            );
+          })()}
+
+          {/* Node Inspector Popover */}
+          {selectedNode && !selectedEdge && (
+            <section className="teamwork-inspector" aria-label={t("节点职责设置")}>
+              <header>
+                <h3>{t("节点职责与连接")}</h3>
+                <button type="button" className="teamwork-node-mini-btn" onClick={() => setSelectedNodeId(undefined)}>
+                  <X size={14} />
+                </button>
+              </header>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                <strong>{selectedNode.conversationTitle || selectedNode.botName}</strong> · {selectedNode.hostName}
+              </div>
+              <label className="teamwork-field">
+                {t("本节点角色 / 专属指令（可选）")}
+                <textarea
+                  value={selectedNode.role}
+                  placeholder={t("例如：负责架构评审与安全边界检查，输出结构化结论。")}
+                  onChange={e =>
+                    updateConfig(prev => ({
+                      ...prev,
+                      nodes: prev.nodes.map(n => (n.id === selectedNode.id ? { ...n, role: e.target.value } : n)),
+                    }), true, `node-role-${selectedNode.id}`)
+                  }
+                />
+              </label>
+              {config.nodes.length > 1 && (
+                <label className="teamwork-field">
+                  {t("快速连线到另一个节点")}
+                  <select
+                    value=""
+                    onChange={e => {
+                      if (e.target.value) connectNodes(selectedNode.id, e.target.value);
+                    }}
+                  >
+                    <option value="">{t("选择下游节点…")}</option>
+                    {config.nodes
+                      .filter(n => n.id !== selectedNode.id && !config.edges.some(edge => edge.fromNodeId === selectedNode.id && edge.toNodeId === n.id))
+                      .map(n => (
+                        <option key={n.id} value={n.id}>
+                          {n.conversationTitle || n.botName} ({n.hostName})
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
+            </section>
+          )}
+
+          {/* Interactive MiniMap */}
+          {minimapData && (
+            <div
+              className="teamwork-minimap"
+              aria-label={t("画布小地图")}
+              title={t("点击小地图快速定位画布")}
+              onClick={e => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const stageRect = stageRef.current?.getBoundingClientRect();
+                if (!stageRect) return;
+                const rx = (e.clientX - rect.left) / rect.width;
+                const ry = (e.clientY - rect.top) / rect.height;
+                const worldX = minimapData.minX + rx * minimapData.width;
+                const worldY = minimapData.minY + ry * minimapData.height;
+                setViewport(v => ({
+                  ...v,
+                  x: Math.round(stageRect.width / 2 - worldX * v.zoom),
+                  y: Math.round(stageRect.height / 2 - worldY * v.zoom),
+                }));
+              }}
+            >
+              <svg viewBox={`${minimapData.minX} ${minimapData.minY} ${minimapData.width} ${minimapData.height}`}>
+                {config.edges.map(edge => {
+                  const from = nodeById.get(edge.fromNodeId);
+                  const to = nodeById.get(edge.toNodeId);
+                  if (!from || !to) return null;
+                  return (
+                    <line
+                      key={`mm-e-${edge.id}`}
+                      x1={from.x + NODE_WIDTH / 2}
+                      y1={from.y + NODE_HEIGHT / 2}
+                      x2={to.x + NODE_WIDTH / 2}
+                      y2={to.y + NODE_HEIGHT / 2}
+                      stroke="rgba(107,114,128,0.45)"
+                      strokeWidth="6"
+                    />
+                  );
+                })}
+                {config.nodes.map(node => {
+                  const st = effectiveNodeStatus(node);
+                  const fill =
+                    st === "running"
+                      ? "#2563eb"
+                      : st === "completed"
+                        ? "#10b981"
+                        : st === "failed"
+                          ? "#ef4444"
+                          : st === "blocked"
+                            ? "#f59e0b"
+                            : st === "disconnected"
+                              ? "#9ca3af"
+                              : "#64748b";
+                  return (
+                    <rect
+                      key={`mm-n-${node.id}`}
+                      x={node.x}
+                      y={node.y}
+                      width={NODE_WIDTH}
+                      height={NODE_HEIGHT}
+                      rx={22}
+                      fill={fill}
+                      opacity={0.85}
+                    />
+                  );
+                })}
+                {stageSize.width > 0 && stageSize.height > 0 && (
+                  <rect
+                    className="teamwork-minimap-viewport"
+                    x={-viewport.x / viewport.zoom}
+                    y={-viewport.y / viewport.zoom}
+                    width={stageSize.width / viewport.zoom}
+                    height={stageSize.height / viewport.zoom}
+                  />
+                )}
+              </svg>
+            </div>
+          )}
+
+          {/* Zoom Controls */}
+          <div className="teamwork-zoom-pill">
+            <button type="button" aria-label={t("缩小画布")} onClick={() => setViewport(v => ({ ...v, zoom: Math.max(0.4, Number((v.zoom - 0.1).toFixed(2))) }))}>
+              <Minus size={12} />
+            </button>
+            <span>{Math.round(viewport.zoom * 100)}%</span>
+            <button type="button" aria-label={t("放大画布")} onClick={() => setViewport(v => ({ ...v, zoom: Math.min(1.8, Number((v.zoom + 0.1).toFixed(2))) }))}>
+              <Plus size={12} />
+            </button>
+          </div>
+
+          {/* Floating Bottom Command Bar */}
+          <div className="teamwork-command-bar">
+            <div className="teamwork-command-row">
+              <MessageSquare size={16} style={{ color: "var(--muted)", flexShrink: 0 }} />
+              <input
+                className="teamwork-goal-input"
+                aria-label={t("Team work 总任务目标")}
+                value={goal}
+                disabled={running}
+                onChange={e => setGoal(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !running) void handleStartRun(); }}
+                placeholder={
+                  config.triggerMode === "watch"
+                    ? t("输入可选初始任务，或直接启动常驻监听流…")
+                    : t("输入本次 Team work 的总任务目标，按连线自动接力执行…")
+                }
+              />
+              {running ? (
+                <button type="button" className="teamwork-btn is-danger" onClick={handleStopRun}>
+                  <Square size={13} />
+                  {t("停止")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="teamwork-btn is-primary"
+                  disabled={config.nodes.length === 0}
+                  onClick={() => { void handleStartRun(); }}
+                >
+                  {config.triggerMode === "watch" ? <Radio size={14} /> : <Play size={14} />}
+                  {config.triggerMode === "watch" ? t("启动监听流") : t("开始执行")}
+                </button>
+              )}
+            </div>
+
+            <div className="teamwork-command-meta">
+              <div className="teamwork-command-controls">
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span>{t("运行模式")}</span>
+                  <select
+                    className="teamwork-select"
+                    value={config.triggerMode}
+                    disabled={running}
+                    onChange={e => updateConfig(prev => ({ ...prev, triggerMode: e.target.value as TeamworkTriggerMode }))}
+                  >
+                    <option value="manual">{t("按次触发任务流")}</option>
+                    <option value="watch">{t("常驻监听流")}</option>
+                  </select>
+                </label>
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span>{t("AskUserQuestion 策略")}</span>
+                  <select
+                    className="teamwork-select"
+                    value={config.questionPolicy}
+                    disabled={running}
+                    onChange={e => updateConfig(prev => ({ ...prev, questionPolicy: e.target.value as TeamworkQuestionPolicy }))}
+                  >
+                    <option value="auto_resolve">{t("自动代答 + 留痕假设（推荐）")}</option>
+                    <option value="upstream_resolve">{t("结合上游上下文代答 + 留痕假设")}</option>
+                    <option value="pause_branch">{t("遇到提问时挂起分支")}</option>
+                  </select>
+                </label>
+              </div>
+              <span>
+                {t("{0} 个节点 · {1} 条连线", config.nodes.length, config.edges.length)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Drawer: Run Output & Auto-Assumptions Audit */}
+        {rightDrawer === "audit" && (
+          <aside className="teamwork-drawer" aria-label={t("运行状态与自动假设审阅")}>
+            <header className="teamwork-drawer-header">
+              <h3>
+                <Sparkles size={15} />
+                {t("运行结果与自动假设审阅")}
+              </h3>
+              <button type="button" className="teamwork-node-mini-btn" onClick={() => setRightDrawer("none")}>
+                <X size={15} />
+              </button>
+            </header>
+            <div className="teamwork-drawer-body">
+              <strong style={{ fontSize: 12 }}>
+                {t("AskUserQuestion 自动代答与假设记录（{0}）", resolvedQuestionCount)}
+              </strong>
+              {resolvedQuestionCount === 0 ? (
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
+                  {t("本次运行尚未触发提问。开启自主模式后，工作流中的提问会自动代答并在此列出完整假设供事后复盘。")}
+                </p>
+              ) : (
+                activeRun!.resolvedQuestions.map(item => (
+                  <div key={item.id} className="teamwork-audit-card">
+                    <header>
+                      <strong>{item.nodeLabel} · {item.header}</strong>
+                      <small>{item.strategy}</small>
+                    </header>
+                    <div style={{ color: "var(--muted)" }}>{item.question}</div>
+                    <div>
+                      <strong>{t("自动采纳：")}</strong>
+                      {item.chosenAnswer}
+                    </div>
+                    {item.assumptions.length > 0 && (
+                      <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                        {item.assumptions.join(" ")}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+
+              <strong style={{ fontSize: 12, marginTop: 8 }}>{t("各节点执行输出")}</strong>
+              {!activeRun ? (
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
+                  {t("启动工作流后，每个节点的实时状态与输出会汇总显示在这里。")}
+                </p>
+              ) : (
+                config.nodes.map(node => {
+                  const st = activeRun.nodeStates[node.id];
+                  return (
+                    <div key={node.id} className="teamwork-audit-card">
+                      <header>
+                        <strong>{node.conversationTitle || node.botName}</strong>
+                        <span className={`teamwork-node-status is-${st?.status ?? "idle"}`}>
+                          {nodeStatusLabel(st?.status ?? "idle")}
+                        </span>
+                      </header>
+                      {st?.error && <div style={{ color: "#dc2626" }}>{st.error}</div>}
+                      {st?.fullOutput && <pre>{st.fullOutput}</pre>}
+                    </div>
+                  );
+                })
+              )}
+
+              {runHistory.length > 1 && (
+                <>
+                  <strong style={{ fontSize: 12, marginTop: 8 }}>{t("历史运行记录")}</strong>
+                  {runHistory.map(r => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className={`teamwork-btn ${activeRun?.id === r.id ? "is-active" : ""}`}
+                      style={{ justifyContent: "space-between", width: "100%" }}
+                      onClick={() => setActiveRun(r)}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {r.goal || t("监听流")}
+                      </span>
+                      <small>{new Date(r.startedAt).toLocaleTimeString()}</small>
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Right Drawer: Legacy Agent Bus Transition Entry */}
+        {rightDrawer === "legacy_bus" && (
+          <aside className="teamwork-drawer" style={{ width: 440 }} aria-label={t("旧版 Agent Bus")}>
+            <header className="teamwork-drawer-header">
+              <h3>
+                <Network size={15} />
+                {t("旧版 Agent Bus（过渡入口）")}
+              </h3>
+              <button type="button" className="teamwork-node-mini-btn" onClick={() => setRightDrawer("none")}>
+                <X size={15} />
+              </button>
+            </header>
+            <div className="teamwork-legacy-bus-wrap">
+              {legacyHost ? (
+                <AgentBusPanel
+                  key={legacyHost.host.registrationId}
+                  host={legacyHost}
+                  hosts={readyHosts}
+                  visible
+                  close={() => setRightDrawer("none")}
+                  selectHost={h => setLegacyBusHostId(h.host.id)}
+                  saved={() => {}}
+                  reveal={() => {}}
+                  focusMember={conversationId => openConversation(legacyHost.host.id, conversationId)}
+                  removed={() => {}}
+                  guard={() => {}}
+                  changed={() => {}}
+                />
+              ) : (
+                <p style={{ padding: 16, fontSize: 13, color: "var(--muted)" }}>
+                  {t("暂无已连接的可用主机。")}
+                </p>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+      {pendingLeaveAction && (
+        <CreationDialog
+          title={t("有未保存的工作流修改")}
+          close={() => setPendingLeaveAction(undefined)}
+          busy={saving}
+          closeLabel={t("关闭")}
+          showHost={false}
+        >
+          <p>{t("是否保存当前 Team work 画布的修改？后台正在运行的任务不会因为离开界面而中断。")}</p>
+          <footer>
+            <button type="button" disabled={saving} onClick={() => setPendingLeaveAction(undefined)}>{t("继续编辑")}</button>
+            <button
+              type="button"
+              disabled={saving}
+              className="text-danger"
+              onClick={() => {
+                const run = pendingLeaveAction.run;
+                setPendingLeaveAction(undefined);
+                setDirty(false);
+                run();
+              }}
+            >
+              {t("放弃修改")}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              className="primary"
+              onClick={() => {
+                const run = pendingLeaveAction.run;
+                void handleSave().then(saved => {
+                  if (saved) {
+                    setPendingLeaveAction(undefined);
+                    run();
+                  }
+                });
+              }}
+            >
+              {t("保存并离开")}
+            </button>
+          </footer>
+        </CreationDialog>
+      )}
+    </div>
+  );
+}
