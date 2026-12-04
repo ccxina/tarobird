@@ -44,6 +44,9 @@ export type Device = { id: string; user_id: string; name: string; platform: stri
 export type DeviceSummary = Omit<Device, "public_key"> & { nameSource?: "host" };
 export type Bot = { id: string; name: string; engine: string; model: string; effort: string; online: number; managed?: number; deletedAt?: number; defaultAvatar?: string; role?: BotRole; workspacePath?: string };
 type ConversationRow = { history_origin_json?: string | null; id: string; type: "direct" | "group"; title: string; owner_id: string; parent_id: string | null; session_id: string | null; binding_id: string | null; workspace_path?: string | null; archived: number; created_at: number; hidden: number; ticket_json: string | null };
+const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id
+  WHERE m.member_type='user' AND m.member_id=?
+  AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
 type MessageRow = { group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
@@ -376,8 +379,15 @@ export class HubStore {
   conversations(userId: string, options: { hidden?: boolean } = {}): Promise<Conversation[]> {
     return this.db.serial(async () => {
       const owner = await this.isOwnerInTransaction(userId);
-      const rows = await this.db.all<{ id: string }>(`SELECT c.id FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id WHERE m.member_type='user' AND m.member_id=? AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')${options.hidden === false ? " AND c.hidden=0" : ""} ORDER BY c.created_at`, [userId]);
+      const rows = await this.db.all<{ id: string }>(`SELECT c.id ${USER_CONVERSATION_ROWS}${options.hidden === false ? " AND c.hidden=0" : ""} ORDER BY c.created_at`, [userId]);
       return Promise.all(rows.map((r) => this.conversationRow(r.id, owner)));
+    });
+  }
+  conversationForUser(userId: string, conversationId: string): Promise<Conversation | undefined> {
+    return this.db.serial(async () => {
+      const visible = await this.db.get(`SELECT c.id ${USER_CONVERSATION_ROWS} AND c.id=?`, [userId, conversationId]);
+      if (!visible) return undefined;
+      return this.conversationRow(conversationId, await this.isOwnerInTransaction(userId));
     });
   }
   conversationForBot(botId: string, conversationId: string): Promise<Conversation> { return this.db.serial(async () => { await this.requireBot(botId, conversationId); return this.conversationRow(conversationId); }); }
