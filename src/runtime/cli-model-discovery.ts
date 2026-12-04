@@ -3,9 +3,36 @@ import os from "node:os";
 import { spawnEngine } from "./engine-process.js";
 import { EFFORT_LEVELS } from "../state/config-file-schema.js";
 
-export type DiscoveredModel = { id: string; label?: string; efforts: string[] };
+export type DiscoveredServiceTier = { id: string; name: string; description?: string };
+export type DiscoveredModel = {
+  id: string;
+  label?: string;
+  efforts: string[];
+  /** Claude `resolvedModel` when an alias resolves to a concrete model id. */
+  resolvedModel?: string;
+  /** Claude `initialize` per-model `supportsFastMode`. Absent on older CLIs. */
+  supportsFastMode?: boolean;
+  /** Codex `model/list` per-model `serviceTiers`. Absent on older CLIs. */
+  serviceTiers?: DiscoveredServiceTier[];
+  /** Codex `model/list` per-model `defaultServiceTier`. */
+  defaultServiceTier?: string | null;
+};
 /** `defaultLabel` names what the CLI's own default resolves to, when it says. */
-export type DiscoveredModels = { models: DiscoveredModel[]; defaultLabel?: string; defaultModel?: string };
+export type DiscoveredModels = {
+  models: DiscoveredModel[];
+  defaultLabel?: string;
+  defaultModel?: string;
+  /** Claude `initialize` top-level fast mode status (`"on"` | `"off"`). */
+  fastModeState?: "on" | "off";
+  /** Claude `initialize` top-level `fast_mode_disabled_reason`. */
+  fastModeDisabledReason?: string;
+  /** Claude `initialize` default model `supportsFastMode` when advertised. */
+  defaultSupportsFastMode?: boolean;
+  /** Codex `config/read` effective `service_tier` from CLI config (e.g. `~/.codex/config.toml`). */
+  configuredServiceTier?: string | null;
+  /** Whether the CLI advertised native speed/service-tier metadata at all. */
+  hasSpeedMetadata?: boolean;
+};
 type DiscoveryEngine = "claude" | "codex";
 
 // One deadline for initialization and every model/list page. Settings reads
@@ -28,12 +55,25 @@ const text = (value: unknown): string | undefined =>
 const efforts = (levels: unknown): string[] =>
   ["", ...EFFORT_LEVELS.filter(level => Array.isArray(levels) && levels.includes(level))];
 
+const longText = (value: unknown, max = 200): string | undefined =>
+  typeof value === "string" && value.trim() && !/\p{Cc}/u.test(value) ? value.trim().slice(0, max) : undefined;
+
 /** Claude Code's `initialize` control response: the same rows as its own /model menu. */
 export function parseClaudeModels(payload: unknown): DiscoveredModels {
-  const rows = (payload as { models?: unknown } | undefined)?.models;
+  const root = payload && typeof payload === "object" ? payload as Record<string, unknown> : undefined;
+  const rows = root?.models;
   const result: DiscoveredModels = { models: [] };
+  if (root?.fast_mode_state === "on" || root?.fast_mode_state === "off") {
+    result.fastModeState = root.fast_mode_state;
+    result.hasSpeedMetadata = true;
+  }
+  const disabledReason = longText(root?.fast_mode_disabled_reason, 160);
+  if (disabledReason) {
+    result.fastModeDisabledReason = disabledReason;
+    result.hasSpeedMetadata = true;
+  }
   if (!Array.isArray(rows)) return result;
-  type Row = { value?: unknown; resolvedModel?: unknown; displayName?: unknown; supportsEffort?: unknown; supportedEffortLevels?: unknown };
+  type Row = { value?: unknown; resolvedModel?: unknown; displayName?: unknown; supportsEffort?: unknown; supportedEffortLevels?: unknown; supportsFastMode?: unknown };
   const named = new Map<string, string>();
   for (const row of rows as Row[]) {
     const display = text(row?.displayName);
@@ -43,9 +83,15 @@ export function parseClaudeModels(payload: unknown): DiscoveredModels {
   for (const row of rows as Row[]) {
     if (!validId(row?.value)) continue;
     const resolved = validId(row.resolvedModel) ? row.resolvedModel : undefined;
+    const supportsFastMode = typeof row.supportsFastMode === "boolean" ? row.supportsFastMode : undefined;
+    if (supportsFastMode !== undefined) result.hasSpeedMetadata = true;
     if (row.value === "default") {
       // "Default (recommended)" says nothing; name the model it resolves to.
-      if (resolved) result.defaultLabel = named.get(resolved) ?? resolved;
+      if (resolved) {
+        result.defaultLabel = named.get(resolved) ?? resolved;
+        result.defaultModel = resolved;
+      }
+      if (supportsFastMode !== undefined) result.defaultSupportsFastMode = supportsFastMode;
       continue;
     }
     if (seen.has(row.value)) continue;
@@ -53,16 +99,59 @@ export function parseClaudeModels(payload: unknown): DiscoveredModels {
     const display = text(row.displayName);
     // An alias ("fable") keeps its name visible: it follows the CLI's next release.
     const label = display && resolved && resolved !== row.value ? `${display} (${row.value})` : display;
-    result.models.push({ id: row.value, ...(label ? { label } : {}), efforts: row.supportsEffort === false ? [""] : efforts(row.supportedEffortLevels) });
+    result.models.push({
+      id: row.value,
+      ...(label ? { label } : {}),
+      ...(resolved ? { resolvedModel: resolved } : {}),
+      ...(supportsFastMode !== undefined ? { supportsFastMode } : {}),
+      efforts: row.supportsEffort === false ? [""] : efforts(row.supportedEffortLevels),
+    });
   }
   return result;
 }
 
+function parseCodexServiceTiers(raw: unknown, legacy: unknown): DiscoveredServiceTier[] | undefined {
+  if (Array.isArray(raw)) {
+    const tiers: DiscoveredServiceTier[] = [];
+    const seen = new Set<string>();
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const tier = entry as { id?: unknown; name?: unknown; description?: unknown };
+      const id = validId(tier.id) ? tier.id.toLowerCase() : undefined;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = text(tier.name) ?? (id === "priority" ? "Fast" : id === "ultrafast" ? "Ultrafast" : id === "flex" ? "Flex" : id);
+      const description = longText(tier.description, 220);
+      tiers.push({ id, name, ...(description ? { description } : {}) });
+    }
+    return tiers;
+  }
+  if (Array.isArray(legacy)) {
+    const tiers: DiscoveredServiceTier[] = [];
+    const seen = new Set<string>();
+    for (const entry of legacy) {
+      const id = validId(entry) ? entry.toLowerCase() : undefined;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = id === "priority" || id === "fast" ? "Fast" : id === "ultrafast" ? "Ultrafast" : id === "flex" ? "Flex" : id;
+      tiers.push({ id: id === "fast" ? "priority" : id, name });
+    }
+    return tiers;
+  }
+  return undefined;
+}
+
 /** Codex app-server `model/list` rows; hidden models stay out of the picker. */
-export function parseCodexModels(rows: unknown[]): DiscoveredModels {
-  const result: DiscoveredModels = { models: [] };
+export function parseCodexModels(rows: unknown[], configuredServiceTier?: string | null): DiscoveredModels {
+  const result: DiscoveredModels = {
+    models: [],
+    ...(configuredServiceTier !== undefined ? { configuredServiceTier } : {}),
+  };
   const seen = new Set<string>();
-  type Row = { id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown; supportedReasoningEfforts?: unknown };
+  type Row = {
+    id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown;
+    supportedReasoningEfforts?: unknown; serviceTiers?: unknown; additionalSpeedTiers?: unknown; defaultServiceTier?: unknown;
+  };
   for (const row of rows as Row[]) {
     const id = validId(row?.model) ? row.model : validId(row?.id) ? row.id : undefined;
     if (!id || row.hidden === true || seen.has(id)) continue;
@@ -71,7 +160,22 @@ export function parseCodexModels(rows: unknown[]): DiscoveredModels {
       ? row.supportedReasoningEfforts.map(entry => typeof entry === "string" ? entry : (entry as { reasoningEffort?: unknown })?.reasoningEffort)
       : [];
     const label = text(row.displayName);
-    result.models.push({ id, ...(label ? { label } : {}), efforts: efforts(levels) });
+    const serviceTiers = parseCodexServiceTiers(row.serviceTiers, row.additionalSpeedTiers);
+    const defaultServiceTier = typeof row.defaultServiceTier === "string" && validId(row.defaultServiceTier)
+      ? row.defaultServiceTier.toLowerCase()
+      : row.defaultServiceTier === null ? null : undefined;
+    if (serviceTiers !== undefined || defaultServiceTier !== undefined) result.hasSpeedMetadata = true;
+    if (row.isDefault === true && !result.defaultModel) {
+      result.defaultModel = id;
+      if (label) result.defaultLabel = label;
+    }
+    result.models.push({
+      id,
+      ...(label ? { label } : {}),
+      efforts: efforts(levels),
+      ...(serviceTiers !== undefined ? { serviceTiers } : {}),
+      ...(defaultServiceTier !== undefined ? { defaultServiceTier } : {}),
+    });
     if (row.isDefault === true && !result.defaultModel) {
       result.defaultModel = id;
       if (label) result.defaultLabel = label;

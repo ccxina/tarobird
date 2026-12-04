@@ -21,6 +21,7 @@ import { t, useLocale } from "./i18n.js";
 import "./composer-model-controls.css";
 import { PiModelCatalogNotice } from "./PiModelSelect.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekModelCatalog.js";
+import { ComposerSpeedButton } from "./SpeedControl.js";
 
 type Picker = "model" | "effort";
 
@@ -32,6 +33,9 @@ export function ComposerModelControls({
   connection,
   bot,
   conversation,
+  conversationId,
+  speedAvailable = false,
+  speedRefreshKey,
   conversationModelAvailable = false,
   conversationEffortAvailable = false,
   globalChanges = false,
@@ -41,6 +45,9 @@ export function ComposerModelControls({
   connection: HubConnection;
   bot: Bot;
   conversation?: Conversation;
+  conversationId?: string;
+  speedAvailable?: boolean;
+  speedRefreshKey?: string | number;
   conversationModelAvailable?: boolean;
   conversationEffortAvailable?: boolean;
   globalChanges?: boolean;
@@ -115,6 +122,7 @@ export function ComposerModelControls({
     >
       <Zap size={13} aria-hidden="true"/><span>{effortLabel}</span><ChevronDown size={12} aria-hidden="true"/>
     </button>
+    <ComposerSpeedButton connection={connection} bot={bot} conversationId={conversationId} online={online} owner={owner} available={speedAvailable} refreshKey={speedRefreshKey}/>
     <span className="screen-reader-only" role="status">{notice}</span>
 
     {picker === "model" && owner && perConversationModel && conversation && (

@@ -29,6 +29,7 @@ import type {
   EngineApprovalDecision,
   EngineApprovalRequest,
   EngineContextUsage,
+  EngineObservedSpeedState,
   EngineSideSession,
   EngineStreamEvent,
   NativeHistoryAnchor,
@@ -37,6 +38,7 @@ import type {
   NativeHistoryState,
   SideCapability,
 } from "./adapter.js";
+import { normalizeCodexServiceTier } from "../client-protocol/speed.js";
 import { CodexModelUnavailableError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineSteeringRejectedError, withFailedTurnUsage } from "./adapter.js";
 import { appendUniqueSendImageTag, extractGeneratedImagePath, sendImageTag } from "./generated-files.js";
 import { killProcessTree } from "./process-tree.js";
@@ -940,7 +942,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
    * the turn runs with policy "never". Without this gate Codex asked even in yolo.
    */
   private currentApprovalMode: ApprovalMode = DEFAULT_APPROVAL_MODE;
-  private currentModelSettings: { model?: string; effort?: string } = {};
+  private currentModelSettings: { model?: string; effort?: string; serviceTier?: "priority" | "ultrafast" | "flex" | "default" } = {};
+  private readonly threadObservedSpeed = new Map<string, { model?: string; serviceTier: "priority" | "ultrafast" | "flex" | "default"; requested?: "priority" | "ultrafast" | "flex" | "default" }>();
+  private codexSupportsRpcServiceTier = true;
   private child: AppServerChildProcess | null = null;
   private childTermination: Promise<void> | null = null;
   private initializePromise: Promise<void> | null = null;
@@ -1932,7 +1936,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     approvalMode: ApprovalMode;
     effort?: string;
     model?: string;
-    codexServiceTier?: "fast";
+    codexServiceTier?: "priority" | "ultrafast" | "flex" | "default";
     initializeArgs: string[];
     initializeKey: string;
   }> {
@@ -1957,7 +1961,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     const model = committedConfig !== undefined
       ? (committedConfig.model?.trim() ? committedConfig.model.trim() : undefined)
       : (typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined);
-    const codexServiceTier = parsed.codexServiceTier === "fast" ? "fast" : undefined;
+    const codexServiceTier = normalizeCodexServiceTier(parsed.codexServiceTier);
     const initializeArgs = ["app-server"];
 
     if (approvalMode === "bypass") {
@@ -1974,8 +1978,15 @@ export class CodexAppServerAdapter implements CodexAdapter {
       initializeArgs.push("-c", `model="${model}"`);
     }
 
-    if (codexServiceTier === "fast") {
+    if (codexServiceTier === "priority") {
+      // "fast" is accepted by both Codex 0.172.0 (normalized to "priority") and older CLIs.
       initializeArgs.push("--enable", "fast_mode", "-c", 'service_tier="fast"');
+    } else if (codexServiceTier === "ultrafast") {
+      initializeArgs.push("--enable", "fast_mode", "--enable", "ultrafast_mode", "-c", 'service_tier="ultrafast"');
+    } else if (codexServiceTier === "flex") {
+      initializeArgs.push("-c", 'service_tier="flex"');
+    } else if (codexServiceTier === "default") {
+      initializeArgs.push("-c", 'service_tier="default"');
     }
 
     return {
@@ -2079,7 +2090,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     if (!this.initializePromise) {
       hooks?.assertBeforeChildSpawn?.();
       this.currentApprovalMode = runtimeOptions.approvalMode;
-      this.currentModelSettings = { model: runtimeOptions.model, effort: runtimeOptions.effort };
+      this.currentModelSettings = { model: runtimeOptions.model, effort: runtimeOptions.effort, serviceTier: runtimeOptions.codexServiceTier };
       this.initializeKey = runtimeOptions.initializeKey;
       // A rejected initialize must NOT be sticky. An `initialize` JSON-RPC *error*
       // response (as opposed to a timeout) leaves the child alive, so neither the
@@ -3779,31 +3790,78 @@ export class CodexAppServerAdapter implements CodexAdapter {
     return pending;
   }
 
+  private isUnsupportedServiceTierParamError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return /(?:unknown\s+field|invalid\s+params|unexpected\s+field|unrecognized).*(?:serviceTier|service_tier)|(?:serviceTier|service_tier).*(?:unknown|invalid|unsupported)/i.test(message);
+  }
+
+  private recordObservedThreadSpeed(
+    threadId: string,
+    result: { model?: unknown; serviceTier?: unknown },
+    requested: "priority" | "ultrafast" | "flex" | "default" | undefined,
+  ): void {
+    const observed = normalizeCodexServiceTier(result.serviceTier);
+    if (!observed && result.serviceTier !== null) return;
+    this.threadObservedSpeed.set(threadId, {
+      ...(typeof result.model === "string" && result.model.trim() ? { model: result.model.trim() } : {}),
+      serviceTier: observed ?? "default",
+      ...(requested ? { requested } : {}),
+    });
+  }
+
+  async getSpeedState(sessionId: string | undefined): Promise<EngineObservedSpeedState | null> {
+    const observed = sessionId ? this.threadObservedSpeed.get(sessionId) : undefined;
+    const deferred = Boolean(this.deferredConfigWarningKey);
+    if (!observed && !deferred) return null;
+    const requested = observed?.requested ?? this.currentModelSettings.serviceTier;
+    const effective = observed?.serviceTier ?? this.currentModelSettings.serviceTier ?? "default";
+    const fallback = Boolean(requested && requested !== "default" && observed && observed.serviceTier !== requested);
+    return {
+      live: true,
+      ...(observed?.model ?? this.currentModelSettings.model ? { model: observed?.model ?? this.currentModelSettings.model } : {}),
+      configured: requested ?? "",
+      effective,
+      effectiveStatus: fallback ? "fallback" : effective === "default" ? "off" : "active",
+      ...(deferred ? { reasonCode: "worker_deferred" as const, busy: true } : fallback ? { reasonCode: "session_fallback" as const } : {}),
+    };
+  }
+
   private async startThread(cwd: string = this.cwd, appTools?: AppPlatformTools): Promise<string> {
     const searchConfig = await this.managedSearchConfig(cwd);
-    const result = (await this.request(
-      "thread/start",
-      {
-        cwd,
-        ...(this.configPath ? { sandbox: this.currentApprovalMode === "bypass" ? "danger-full-access" : "workspace-write" } : {}),
-        ...(Object.keys(searchConfig).length > 0 ? { config: searchConfig } : {}),
-        approvalPolicy: "never",
-        experimentalRawEvents: false,
-        persistExtendedHistory: true,
-        ...(appTools ? { dynamicTools: appTools.definitions.map((tool) => ({ type: "function", ...tool })) } : {}),
-      },
-      {
-        timeoutMs: this.threadReadTimeoutMs,
-        timeoutMessage: `Codex app-server thread/start timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
-        destroyOnTimeout: true,
-      },
-    )) as { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
+    const requestedTier = this.currentModelSettings.serviceTier;
+    const baseParams = {
+      cwd,
+      ...(this.configPath ? { sandbox: this.currentApprovalMode === "bypass" ? "danger-full-access" : "workspace-write" } : {}),
+      ...(Object.keys(searchConfig).length > 0 ? { config: searchConfig } : {}),
+      approvalPolicy: "never",
+      experimentalRawEvents: false,
+      persistExtendedHistory: true,
+      ...(appTools ? { dynamicTools: appTools.definitions.map((tool) => ({ type: "function", ...tool })) } : {}),
+    };
+    const requestOptions = {
+      timeoutMs: this.threadReadTimeoutMs,
+      timeoutMessage: `Codex app-server thread/start timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
+      destroyOnTimeout: true,
+    };
+    let result: { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown; serviceTier?: unknown };
+    if (requestedTier && this.codexSupportsRpcServiceTier) {
+      try {
+        result = (await this.request("thread/start", { ...baseParams, serviceTier: requestedTier }, requestOptions)) as typeof result;
+      } catch (error) {
+        if (!this.isUnsupportedServiceTierParamError(error)) throw error;
+        this.codexSupportsRpcServiceTier = false;
+        result = (await this.request("thread/start", baseParams, requestOptions)) as typeof result;
+      }
+    } else {
+      result = (await this.request("thread/start", baseParams, requestOptions)) as typeof result;
+    }
 
     const threadId = result.thread?.id;
     if (!threadId) {
       throw new Error("codex app-server did not return a thread id");
     }
 
+    this.recordObservedThreadSpeed(threadId, result, requestedTier);
     this.loadedThreads.add(threadId);
     if (typeof result.model === "string" && result.model.trim()) {
       this.threadBaselineModel.set(threadId, result.model.trim());
@@ -3831,30 +3889,40 @@ export class CodexAppServerAdapter implements CodexAdapter {
     const requestGeneration = this.childGeneration;
     // Codex can prefer persisted thread settings to the app-server's startup
     // config. Supply the running Bot's explicit choices again at resume.
-    const { model, effort } = this.currentModelSettings;
+    const { model, effort, serviceTier } = this.currentModelSettings;
+    const previousObserved = this.threadObservedSpeed.get(threadId)?.serviceTier;
+    const resumeServiceTier = serviceTier ?? (previousObserved && previousObserved !== "default" ? "default" : undefined);
     const config = {
       ...await this.managedSearchConfig(cwd),
       ...(effort ? { model_reasoning_effort: effort } : {}),
     };
-    let result: { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
+    const baseResumeParams = {
+      threadId,
+      // A resumed thread can retain its former full-access sandbox.
+      ...(this.configPath ? { sandbox: this.currentApprovalMode === "bypass" ? "danger-full-access" : "workspace-write" } : {}),
+      ...(model ? { model } : {}),
+      ...(Object.keys(config).length > 0 ? { config } : {}),
+      approvalPolicy: "never",
+      excludeTurns: true,
+    };
+    const resumeRequestOptions = {
+      timeoutMs: this.threadReadTimeoutMs,
+      timeoutMessage: `Codex app-server thread/resume timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
+      destroyOnTimeout: true,
+    };
+    let result: { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown; serviceTier?: unknown };
     try {
-      result = (await this.request(
-        "thread/resume",
-        {
-          threadId,
-          // A resumed thread can retain its former full-access sandbox.
-          ...(this.configPath ? { sandbox: this.currentApprovalMode === "bypass" ? "danger-full-access" : "workspace-write" } : {}),
-          ...(model ? { model } : {}),
-          ...(Object.keys(config).length > 0 ? { config } : {}),
-          approvalPolicy: "never",
-          excludeTurns: true,
-        },
-        {
-          timeoutMs: this.threadReadTimeoutMs,
-          timeoutMessage: `Codex app-server thread/resume timed out after ${Math.max(1, Math.round(this.threadReadTimeoutMs / 1000))} seconds`,
-          destroyOnTimeout: true,
-        },
-      )) as { thread?: { id?: string }; model?: unknown; reasoningEffort?: unknown };
+      if (resumeServiceTier && this.codexSupportsRpcServiceTier) {
+        try {
+          result = (await this.request("thread/resume", { ...baseResumeParams, serviceTier: resumeServiceTier }, resumeRequestOptions)) as typeof result;
+        } catch (error) {
+          if (!this.isUnsupportedServiceTierParamError(error)) throw error;
+          this.codexSupportsRpcServiceTier = false;
+          result = (await this.request("thread/resume", baseResumeParams, resumeRequestOptions)) as typeof result;
+        }
+      }; model?: unknown; reasoningEffort?: unknown else {
+        result = (await this.request("thread/resume", baseResumeParams, resumeRequestOptions)) as typeof result;
+      }
     } catch (error) {
       const threadResumeError = error instanceof Error ? error : new Error(String(error));
       if (isActiveWriterConflict(threadResumeError)) {
@@ -3868,6 +3936,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
       throw new Error(`codex app-server could not resume thread ${threadId}`);
     }
 
+    this.recordObservedThreadSpeed(resumedThreadId, result, serviceTier);
     this.loadedThreads.add(resumedThreadId);
     this.resumedThreads.add(resumedThreadId);
     if (typeof result.model === "string" && result.model.trim()) {
@@ -4351,6 +4420,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
           ...(appContext ? { "tarocub.app": { kind: "application", value: appContext } } : {}),
           ...(executionContext ? { "tarobot.execution": { kind: "application", value: executionContext } } : {}),
         } } : {}),
+        // Thread serviceTier is already applied via app-server startup flags plus thread/start
+        // and thread/resume (which safely retry without serviceTier on older CLIs before any
+        // turn is submitted). Omitting serviceTier on turn/start inherits the thread tier and
+        // avoids -32602 rejections on older turn/start schemas without ever replaying input.
         ...turnSettings,
         input: [
           {

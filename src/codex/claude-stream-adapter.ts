@@ -1,5 +1,6 @@
 import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { raceAbort } from "../runtime/abort-race.js";
+import type { EngineObservedSpeedState } from "./adapter.js";
 import { AdapterQuotaCache, type AdapterQuotaScope, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { applyClaudeQuotaEvent, claudeQuotaForModel, parseClaudeUsage, QuotaReadError, QUOTA_TTL_MS, unavailableQuota } from "./account-quota.js";
 import type { QuotaSnapshot } from "../client-protocol/engine-quota.js";
@@ -505,6 +506,10 @@ type ClaudeWorker = {
   approvalMode: ApprovalMode;
   engineOptionsKey: string;
   chromeIntegration: boolean;
+  fastMode?: boolean;
+  observedModel?: string;
+  observedFastModeState?: "on" | "off";
+  observedFastModeDisabledReason?: string;
   permissionMode: string;
   deferredSettingsKey?: string;
   retired?: boolean;
@@ -1541,7 +1546,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
   }
 
-  private async loadEngineOptions(): Promise<{ effort?: string; model?: string; permissionMode?: string; approvalMode: ApprovalMode; chrome: boolean }> {
+  private async loadEngineOptions(): Promise<{ effort?: string; model?: string; permissionMode?: string; approvalMode: ApprovalMode; chrome: boolean; fastMode?: boolean }> {
     if (!this.configPath) {
       return { approvalMode: "normal", chrome: this.enableChromeIntegration };
     }
@@ -1555,8 +1560,32 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       approvalMode: normalizeApprovalMode(parsed.approvalMode) ?? DEFAULT_APPROVAL_MODE,
       permissionMode: parsed.claudePermissionMode ?? "manual",
       chrome: parsed.claudeChrome ?? this.enableChromeIntegration,
+      fastMode: typeof parsed.claudeFastMode === "boolean" ? parsed.claudeFastMode : undefined,
       effort: typeof parsed.effort === "string" ? parsed.effort : undefined,
       model: typeof parsed.model === "string" ? parsed.model : undefined,
+    };
+  }
+
+  async getSpeedState(sessionId: string | undefined): Promise<EngineObservedSpeedState | null> {
+    const worker = sessionId ? this.workers.get(sessionId) : undefined;
+    if (!worker) return null;
+    const deferred = Boolean(worker.deferredSettingsKey);
+    const busy = Boolean(worker.pendingTurn || worker.continuationTurn || worker.stopFence);
+    const fastState = worker.observedFastModeState;
+    const disabledReason = worker.observedFastModeDisabledReason;
+    const configured = worker.fastMode === true ? "fast" : worker.fastMode === false ? "default" : "";
+    const effective = fastState === "on" ? "fast" : fastState === "off" ? "default" : (worker.fastMode === true ? "fast" : "default");
+    const fallback = worker.fastMode === true && fastState === "off";
+    return {
+      live: true,
+      ...(worker.observedModel ? { model: worker.observedModel } : {}),
+      configured,
+      effective,
+      effectiveStatus: fallback ? "fallback" : fastState === "on" ? "active" : fastState === "off" ? "off" : "unverified",
+      ...(fastState ? { fastModeState: fastState } : {}),
+      ...(disabledReason ? { fastModeDisabledReason: disabledReason } : {}),
+      ...(deferred ? { reasonCode: "worker_deferred" as const } : fallback ? { reasonCode: "session_fallback" as const } : {}),
+      busy,
     };
   }
 
@@ -1965,7 +1994,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     return { ...base, ...rejection, state: "unverified", ...named, ...(turn.lastReason ? { lastReason: turn.lastReason } : {}), ...(turn.capped ? { capped: true } : {}), verifiedBy };
   }
 
-  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean }, appTools?: AppPlatformTools, hooks?: { assertBeforeChildSpawn?: () => void }): Promise<ClaudeWorker> {
+  private async getOrCreateWorker(sessionId: string, agentInstructions: string | null, bridgeInstructions: string | null, approvalMode: ApprovalMode, workspacePath: string | undefined, engineOptions?: { effort?: string; model?: string; permissionMode?: string; chrome?: boolean; fastMode?: boolean }, appTools?: AppPlatformTools, hooks?: { assertBeforeChildSpawn?: () => void }): Promise<ClaudeWorker> {
     if (this.destroyPromise) {
       throw new Error("Adapter destroyed");
     }
@@ -1973,7 +2002,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const combinedKey = combineInstructions(agentInstructions, bridgeInstructions);
     const permissionMode = approvalMode === "normal" ? engineOptions?.permissionMode ?? "manual" : "bypassPermissions";
     const chromeIntegration = engineOptions?.chrome ?? this.enableChromeIntegration;
-    const optionsKey = `${engineOptions?.effort ?? ""}:${engineOptions?.model ?? ""}:${permissionMode}:${chromeIntegration}`;
+    const fastMode = engineOptions?.fastMode;
+    const optionsKey = `${engineOptions?.effort ?? ""}:${engineOptions?.model ?? ""}:${permissionMode}:${chromeIntegration}:${fastMode ?? ""}`;
     const existing = this.workers.get(sessionId);
     if (existing) {
       if (
@@ -2069,6 +2099,11 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (engineOptions?.model) {
       args.push("--model", engineOptions.model);
     }
+    // Non-interactive Claude Code requires launch-time --settings opt-in for fastMode;
+    // omit --settings when unset to preserve untouched defaults and older CLI compat.
+    if (typeof fastMode === "boolean") {
+      args.push("--settings", JSON.stringify({ fastMode }));
+    }
     if (workspacePath) {
       args.push("--add-dir", workspacePath);
     }
@@ -2154,6 +2189,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       approvalMode,
       engineOptionsKey: optionsKey,
       chromeIntegration,
+      ...(typeof fastMode === "boolean" ? { fastMode } : {}),
       permissionMode,
       sessionApprovedKeys: new Set(),
       pendingApprovalByKey: new Map(),
@@ -2372,7 +2408,22 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       this.startReviewInput(worker, waitingInput);
     }
     if (parsed.type === "result") worker.nativeTurnOpen = false;
-    if (parsed.type === "system" && parsed.subtype === "init") { const model = (parsed as { model?: unknown }).model, usage = this.quotaWorkers.get(worker); if (usage && typeof model === "string") usage.model = model; }
+    if (parsed.type === "system" && parsed.subtype === "init") {
+      const initFrame = parsed as { model?: unknown; fast_mode_state?: unknown; fast_mode_disabled_reason?: unknown };
+      const usage = this.quotaWorkers.get(worker);
+      if (typeof initFrame.model === "string" && initFrame.model.trim()) {
+        worker.observedModel = initFrame.model.trim();
+        if (usage) usage.model = initFrame.model;
+      }
+      if (initFrame.fast_mode_state === "on" || initFrame.fast_mode_state === "off") {
+        worker.observedFastModeState = initFrame.fast_mode_state;
+      }
+      if (typeof initFrame.fast_mode_disabled_reason === "string" && initFrame.fast_mode_disabled_reason.trim()) {
+        worker.observedFastModeDisabledReason = initFrame.fast_mode_disabled_reason.trim().slice(0, 160);
+      } else if (initFrame.fast_mode_state === "on") {
+        worker.observedFastModeDisabledReason = undefined;
+      }
+    }
     this.observeNativeReceipt(worker, parsed);
     const isTaskNotificationUserFrame = parsed.type === "user" && Boolean(toUserTaskNotificationMetadata(parsed));
     const hasActiveTurn = Boolean(worker.pendingTurn || worker.continuationTurn || worker.taskNotificationTurnActive);

@@ -31,6 +31,7 @@ import { STATE_FILE_MODE } from "../state/state-permissions.js";
 import { normalizeLocale, type Locale } from "../runtime/locale.js";
 import { EngineConfigError } from "../state/engine-config-error.js";
 import { isExtendedCodexEffort, knownCodexModelSupportsEffort } from "../codex/model-capabilities.js";
+import { normalizeCodexServiceTier, normalizeOmpServiceTier } from "../client-protocol/speed.js";
 
 export type { EffortLevel };
 export type InstanceEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
@@ -164,7 +165,9 @@ export interface InstanceConfig {
   budgetUsd: number | undefined;
   effort: EffortLevel | undefined;
   model: string | undefined;
-  codexServiceTier: "fast" | undefined;
+  codexServiceTier: "fast" | "priority" | "ultrafast" | "flex" | "default" | undefined;
+  claudeFastMode: boolean | undefined;
+  ompServiceTier: "default" | "priority" | "ultrafast" | "flex" | undefined;
   /** Lark element-level streaming (native typewriter). undefined = on (default); false = /stream off. */
   elementStream: boolean | undefined;
   /** Lift the bridge runtime watchdog. undefined/false = cap enforced; true = /timeout off. */
@@ -325,6 +328,8 @@ export const DEFAULT_INSTANCE_CONFIG: InstanceConfig = {
   effort: undefined,
   model: undefined,
   codexServiceTier: undefined,
+  claudeFastMode: undefined,
+  ompServiceTier: undefined,
   elementStream: undefined,
   disableRuntimeTimeout: undefined,
   steerEnabled: undefined,
@@ -444,6 +449,12 @@ export function applyEngineSelection(
   }
   if (engine !== "codex") {
     delete config.codexServiceTier;
+  }
+  if (engine !== "claude") {
+    delete config.claudeFastMode;
+  }
+  if (engine !== "omp") {
+    delete config.ompServiceTier;
   }
   if (engine === "claude") {
     applyClaudeEngineDefaults(config, previousEngine);
@@ -575,7 +586,9 @@ export async function loadInstanceConfig(stateDir: string): Promise<InstanceConf
     budgetUsd: typeof config.budgetUsd === "number" && config.budgetUsd > 0 ? config.budgetUsd : undefined,
     effort,
     model: typeof config.model === "string" && config.model.trim() ? config.model.trim() : undefined,
-    codexServiceTier: config.codexServiceTier === "fast" ? "fast" : undefined,
+    codexServiceTier: config.codexServiceTier === "fast" ? "fast" : normalizeCodexServiceTier(config.codexServiceTier),
+    claudeFastMode: typeof config.claudeFastMode === "boolean" ? config.claudeFastMode : undefined,
+    ompServiceTier: normalizeOmpServiceTier(config.ompServiceTier),
     elementStream: typeof config.elementStream === "boolean" ? config.elementStream : undefined,
     disableRuntimeTimeout: typeof config.disableRuntimeTimeout === "boolean" ? config.disableRuntimeTimeout : undefined,
     steerEnabled: typeof config.steerEnabled === "boolean" ? config.steerEnabled : undefined,

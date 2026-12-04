@@ -2301,11 +2301,15 @@ exports[`Gateway card translation > translates actual config, board, status, res
         {
           "actionId": "fast",
           "extra": {
-            "initial_option": "off",
+            "initial_option": "keep",
           },
           "multiple": false,
           "name": "fast",
           "options": [
+            {
+              "label": "保持当前速度设置",
+              "value": "keep",
+            },
             {
               "label": "Fast 开",
               "value": "on",
@@ -2377,6 +2381,7 @@ exports[`Gateway card translation > translates actual config, board, status, res
                   "conversationKey": "lark:fixture",
                   "larkChatId": "fixture",
                   "revision": "render_revision_fixture",
+                  "value": "fast_keep_v1",
                 },
               },
             ],
@@ -2396,6 +2401,7 @@ exports[`Gateway card translation > translates actual config, board, status, res
             "conversationKey": "lark:fixture",
             "larkChatId": "fixture",
             "revision": "render_revision_fixture",
+            "value": "fast_keep_v1",
           },
         },
       ],

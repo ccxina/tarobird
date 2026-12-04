@@ -3,6 +3,7 @@ import type { SteeringApplication } from "../client-protocol/steering-outcome.js
 import type { RunScope } from "../client-protocol/run.js";
 import type { Locale } from "../runtime/locale.js";
 import type { EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
+import type { SpeedError, SpeedReasonCode, SpeedTierId } from "../client-protocol/speed.js";
 import type { EngineOverride } from "../state/instance-config.js";
 import type { ClaudeNativeGoalReceipt, ClaudeNativeGoalUpdate } from "./claude-native-goal.js";
 import type { EngineQuotaReadOptions, EngineQuotaReadResult } from "./adapter-account-quota.js";
@@ -595,6 +596,30 @@ export interface CodexUserMessageInput {
   committedConfig?: { model?: string; effort?: string };
   /** Called once the adapter has locked this turn's effective model/effort so global settings writes may proceed. */
   onTurnConfigCaptured?: () => void;
+  /** Conversation key for pre-session conversation-scoped settings (e.g. OMP speed). */
+  conversationKey?: string;
+}
+
+export interface EngineObservedSpeedState {
+  model?: string;
+  configured?: SpeedTierId;
+  effective?: SpeedTierId;
+  effectiveStatus?: "active" | "off" | "fallback" | "unverified";
+  reason?: string;
+  reasonCode?: SpeedReasonCode;
+  serviceTiers?: readonly string[];
+  serviceTierCost?: Readonly<Record<string, number>>;
+  slowModeSupported?: boolean;
+  slowModeScope?: string;
+  fastModeState?: "on" | "off";
+  fastModeDisabledReason?: string;
+  fastModeEnabled?: boolean;
+  fastModeActive?: boolean;
+  slowModeEnabled?: boolean;
+  busy?: boolean;
+  live: boolean;
+  supportsUltrafastCommand?: boolean;
+  supportsFastCommand?: boolean;
 }
 
 export interface EngineSessionRestartResult { outcome: "closed" | "not_running" | "exit_unconfirmed" | "busy" }
@@ -725,5 +750,9 @@ export interface CodexAdapter {
   sessionRestartPending?(sessionId: string): Promise<void> | undefined;
   /** Restart may also interrupt work known from lifecycle receipts outside the task panel. */
   listRestartTasks?(sessionId: string): Promise<EngineTaskSnapshot["tasks"]>;
+  /** Passive read of live/persisted speed state for a session or conversation key. Never spawns a worker. */
+  getSpeedState?(sessionId: string | undefined, input?: { conversationKey?: string }): Promise<EngineObservedSpeedState | null>;
+  /** Apply a native speed tier to a conversation/session (e.g. OMP live RPC + persisted launch tier). */
+  setSpeedState?(sessionId: string | undefined, input: { conversationKey?: string; tier: SpeedTierId }): Promise<{ ok: true; state: EngineObservedSpeedState } | { ok: false; error: SpeedError; detail?: string }>;
   destroy?(): void | Promise<void>;
 }

@@ -20,7 +20,7 @@ it("requires an explicit client disposition for every canonical TaroCub command"
   expect(Object.keys(GATEWAY_COMMAND_POLICIES).sort()).toEqual(CORE_SLASH_COMMANDS.map((c) => c.command).sort());
   for (const engine of ["codex", "claude", "kimi", "deepseek", "antigravity", "pi"]) {
     const menu = gatewayCommands(engine).map((c) => c.command);
-    expect(menu.includes("fast")).toBe(engine === "codex");
+    expect(menu.includes("fast")).toBe(engine === "codex" || engine === "claude");
     expect(menu.includes("ultrareview")).toBe(engine === "claude");
     for (const name of ["meeting", "account", "invite", "remove", "newgroup", "newtopic"]) expect(menu).not.toContain(name);
     expect(menu).toContain("group");
@@ -72,9 +72,8 @@ it("gives native help and engine restart guidance without changing Feishu access
     expect(await readFile(path.join(stateDir, "config.json"), "utf8")).toBe(config);
     const switched = await send("/engine claude"); expect(switched).toContain("空闲后重启"); expect(switched).not.toContain("Lark service");
     const menu = await channel.onCall!("commands", { query: "" });
-    expect(menu).toEqual(expect.arrayContaining([expect.objectContaining({ command: "ultrareview" })]));
-    expect(menu).not.toEqual(expect.arrayContaining([expect.objectContaining({ command: "fast" })]));
-    const help = await send("/help"); expect(help).toContain("/ultrareview"); expect(help).not.toContain("`/fast`");
+    expect(menu).toEqual(expect.arrayContaining([expect.objectContaining({ command: "ultrareview" }), expect.objectContaining({ command: "fast" })]));
+    const help = await send("/help"); expect(help).toContain("/ultrareview"); expect(help).toContain("`/fast`");
     expect(engine).not.toHaveBeenCalled(); expect(forbidden).not.toHaveBeenCalled();
   } finally { await channel.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 }, 20_000);

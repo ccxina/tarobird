@@ -23,7 +23,7 @@ export const GATEWAY_COMMAND_POLICIES: Readonly<Record<string, "shared" | "nativ
 export function gatewayCommands(engine: string, query = "", engineCommands: ReadonlyArray<{ name: string; description?: string }> = [], supportsRestart = engine === "claude" || engine === "pi" || engine === "kimi") {
   const shared = CORE_SLASH_COMMANDS.filter(({ command }) =>
     (GATEWAY_COMMAND_POLICIES[command] === "shared" || command === "group")
-    && (command !== "fast" || engine === "codex")
+    && (command !== "fast" || engine === "codex" || engine === "claude")
     && (command !== "ultrareview" || engine === "claude")
     && (command !== "restart" || supportsRestart)
     && command.startsWith(query.replace(/^\//, "").toLowerCase()))

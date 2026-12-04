@@ -313,6 +313,11 @@ export interface OmpSessionState extends Omit<PiSessionState, "model" | "thinkin
   queuedMessages?: { steering: string[]; followUp: string[] };
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null } | null;
   goal?: OmpGoalModeState | OmpGoalRecord | null;
+  fastModeEnabled?: boolean;
+  fastModeActive?: boolean;
+  slowModeSupported?: boolean;
+  slowModeEnabled?: boolean;
+  slowModeScope?: string;
 }
 
 export type OmpCommand =
@@ -342,6 +347,8 @@ export type OmpCommand =
   | { type: "get_available_thinking_levels" }
   | { type: "set_model"; provider: string; modelId: string; thinkingLevel?: string; role?: string }
   | { type: "set_thinking_level"; level: string }
+  | { type: "set_fast_mode"; enabled: boolean }
+  | { type: "set_slow_mode"; enabled: boolean }
   | { type: "set_steering_mode"; mode: PiQueueMode }
   | { type: "set_follow_up_mode"; mode: PiQueueMode }
   | { type: "set_interrupt_mode"; mode: "immediate" | "wait" }
@@ -579,4 +586,6 @@ export function encodeOmpRecord(record: Record<string, unknown>): string {
 
 export interface OmpModel extends PiModel {
   thinking?: { efforts?: readonly string[]; effortMap?: Record<string, unknown> };
+  serviceTiers?: readonly string[];
+  serviceTierCost?: Record<string, number>;
 }

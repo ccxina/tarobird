@@ -54,6 +54,8 @@ import { gatewayActiveWorkCount } from "./activity.js";
 import { effortSettings } from "../runtime/effort-settings.js";
 import { modelSettings } from "../runtime/model-settings.js";
 import { runWithTurnConfigContext } from "../runtime/turn-config-context.js";
+import { speedSettings } from "../runtime/speed-settings.js";
+import { speedPatchSchema } from "../client-protocol/speed.js";
 import { workspaceSettings } from "../runtime/workspace-settings.js";
 import { appTurnInstructions, botMessageQuestionInstructions, dispatcherExecutionInstructions, dispatcherInstructions, workerExecutionInstructions, type AppInstructionOptions } from "./agent-instructions.js";
 import { mergeTurnInstructions } from "../core/agent-instructions.js";
@@ -468,6 +470,27 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       if (method === "model.get") z.object({}).strict().parse(raw);
       else await channel.waitForPendingTurnStartups(meta);
       return z.json().parse(await modelSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, method === "model.set" ? raw : undefined, method === "model.set" ? meta : undefined));
+    }
+    if (method === "speed.get" || method === "speed.set") {
+      const readInput = method === "speed.get" ? z.object({ conversationId: idSchema.optional() }).strict().parse(raw) : undefined;
+      const writeInput = method === "speed.set" ? speedPatchSchema.parse(raw) : undefined;
+      const conversationId = method === "speed.set" ? writeInput!.conversationId : readInput!.conversationId;
+      const conversationKey = conversationId ? buildCoreConversationKey(conversationId) : undefined;
+      const chatId = conversationKey ? stableCoreNumericId(conversationKey) : undefined;
+      const sessionBridge = conversationKey && chatId !== undefined
+        ? {
+            getSpeedState: bridge.getSpeedState
+              ? () => bridge.getSpeedState!({ chatId, conversationKey })
+              : undefined,
+            setSpeedState: bridge.setSpeedState
+              ? (tier: import("../client-protocol/speed.js").SpeedTierId) => bridge.setSpeedState!({ chatId, conversationKey, tier })
+              : undefined,
+          }
+        : undefined;
+      return z.json().parse(await speedSettings(options.stateDir, options.engine as InstanceEngine, activeWorkCount, {
+        ...(method === "speed.set" ? { patch: writeInput } : {}),
+        ...(sessionBridge ? { sessionBridge, conversationScoped: true } : {}),
+      }));
     }
     if (method === "steer" || method === "steer.status" || method === "input.control" || method === "botMessage.steer" || method === "botMessage.steer.status" || method === "botMessage.steer.reconcile") return z.json().parse(await steering(method, raw));
     if (method === "agentBus.stop") {
