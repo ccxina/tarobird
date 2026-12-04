@@ -3,6 +3,7 @@ import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked, deepSeekSettingsErr
 import { ENGINE_SETTINGS_REPAIR_HINT } from "../../src/client-protocol/engine-settings.js";
 import { deepSeekDefaultUnavailable } from "../../src/client-protocol/model.js";
 import { EngineSettings } from "./EngineSettings.js";
+import { CustomAgentCapabilityBadges } from "./CustomAgentsSettings.js";
 import { PermissionSelect } from "./PermissionSelect.js";
 import { permissionOptions, type PermissionChoice } from "../../src/state/permission-options.js";
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
@@ -31,25 +32,46 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const recommend = localHost && firstBot && !!setup;
   const cliHelp = useId();
   const [catalog, setCatalog] = useState<BotCatalog>(), [catalogLoading, setCatalogLoading] = useState(true); const [name, setName] = useState("");
-  const [engine, setEngine] = useState<CreateBotInput["engine"]>("codex"), [model, setModel] = useState(""), [effort, setEffort] = useState<CreateBotInput["effort"]>(""); const [workspace, setWorkspace] = useState("");
+  const [engine, setEngine] = useState<CreateBotInput["engine"]>("codex"), [customAgentId, setCustomAgentId] = useState<string>(""), [model, setModel] = useState(""), [effort, setEffort] = useState<CreateBotInput["effort"]>(""); const [workspace, setWorkspace] = useState("");
   const [permission, setPermission] = useState<PermissionChoice>("bypass");
   const [slowStart, setSlowStart] = useState(false);
   const [effortAdjusted, setEffortAdjusted] = useState(false);
   // Chosen only here; the Host fixes the role at creation.
   const [dispatcher, setDispatcher] = useState(false), [dispatch, setDispatch] = useState<DispatcherSettings>(defaultDispatcherSettings);
   const targets = installedEngines(catalog);
-  const dispatcherAvailable = !!state.dispatchAvailable && engine !== "pi" && engine !== "omp";
+  const dispatcherAvailable = !!state.dispatchAvailable && engine !== "pi" && engine !== "omp" && engine !== "custom-acp";
   const [busy, setBusy] = useState(false), [error, setError] = useState(""); const [created, setCreated] = useState<Bot>();
   const pending = useRef<CreateBotInput>(undefined);
-  const selectionOnRefresh = useRef<{ connection: HubConnection; engine: CreateBotInput["engine"] }>(undefined);
+  const selectionOnRefresh = useRef<{ connection: HubConnection; engine: CreateBotInput["engine"]; customAgentId?: string }>(undefined);
   // Set only by "Refresh models": the Hub then reads that engine again instead of serving its last unanswered read.
   const refreshEngine = useRef<CreateBotInput["engine"]>(undefined);
   // Set by "Re-check engines" to bypass the Hub's short Windows registry PATH cache.
   const redetectEngines = useRef(false);
   const loadedCatalog = useRef<{ connection: HubConnection; attempt: number }>(undefined);
   const pathsReason = useId();
-  const options = catalog?.engines.find((e) => e.id === engine);
-  const availability = unavailableEngines(catalog);
+  const customAgents = catalog?.customAgents ?? [];
+  const selectedCustomAgent = engine === "custom-acp" ? customAgents.find((agent) => agent.id === customAgentId) : undefined;
+  const options = engine === "custom-acp"
+    ? selectedCustomAgent
+      ? {
+          id: "custom-acp" as const,
+          available: selectedCustomAgent.available,
+          models: [
+            { id: "", efforts: [""] },
+            ...(selectedCustomAgent.capabilities?.models ?? []).map((m) => ({ id: m.id, ...(m.label ? { label: m.label } : {}), efforts: [""] })),
+          ],
+          defaultModel: "",
+          defaultEffort: "",
+          catalogStatus: undefined,
+          permissions: { defaultChoice: "normal" as PermissionChoice, choices: permissionOptions("custom-acp") },
+        }
+      : undefined
+    : catalog?.engines.find((e) => e.id === engine);
+  const baseAvailability = unavailableEngines(catalog);
+  const availability = {
+    ...baseAvailability,
+    allUnavailable: baseAvailability.allUnavailable && !customAgents.some((agent) => agent.available),
+  };
   // The catalog describes the runtime a new ordinary Bot gets; an Antigravity dispatcher always runs print.
   const permissions = options?.permissions && engine === "antigravity" && dispatcher && dispatcherAvailable
     ? { ...options.permissions, choices: permissionOptions("antigravity") } : options?.permissions;
@@ -57,8 +79,29 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const displayedEffort = selectedModelEffort(selectedModel, { model, effort }), levels = selectedModel?.efforts ?? [""];
   // Following a DSH default that does not exist is known to be refused; keep the choice, ask for a model.
   const defaultUnavailable = deepSeekDefaultUnavailable(engine, options?.catalogStatus, options?.models), followsUnavailableDefault = defaultUnavailable && selectedModel?.id === "";
-  const validSelection = !!selectedModel && levels.includes(displayedEffort) && !followsUnavailableDefault;
-  const changeEngine = (id: CreateBotInput["engine"], source = catalog) => { const next = source?.engines.find((e) => e.id === id); setEngine(id); if (id === "pi" || id === "omp") setDispatcher(false); setModel(next?.defaultModel ?? ""); setEffort(effortValueSchema.safeParse(next?.defaultEffort ?? "").data ?? ""); setEffortAdjusted(false); setPermission(next?.permissions?.defaultChoice ?? "bypass"); };
+  const validSelection = engine === "custom-acp"
+    ? Boolean(selectedCustomAgent?.available)
+    : !!selectedModel && levels.includes(displayedEffort) && !followsUnavailableDefault;
+  const changeEngine = (id: CreateBotInput["engine"], source = catalog, nextCustomAgentId = "") => {
+    if (id === "custom-acp") {
+      setEngine("custom-acp");
+      setCustomAgentId(nextCustomAgentId);
+      setDispatcher(false);
+      setModel("");
+      setEffort("");
+      setEffortAdjusted(false);
+      setPermission("normal");
+      return;
+    }
+    const next = source?.engines.find((e) => e.id === id);
+    setEngine(id);
+    setCustomAgentId("");
+    if (id === "pi" || id === "omp") setDispatcher(false);
+    setModel(next?.defaultModel ?? "");
+    setEffort(effortValueSchema.safeParse(next?.defaultEffort ?? "").data ?? "");
+    setEffortAdjusted(false);
+    setPermission(next?.permissions?.defaultChoice ?? "bypass");
+  };
   // A failed catalog read says why: only a missing endpoint means "update the
   // Hub". A dropped connection retries by itself once online; other failures
   // offer an explicit retry instead of requiring the dialog to be reopened.
@@ -70,11 +113,19 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     let alive = true; setCatalogError(undefined); setCatalogLoading(true);
     const refresh = refreshEngine.current; refreshEngine.current = undefined;
     const redetect = redetectEngines.current; redetectEngines.current = false;
-    void connection.http<BotCatalog>(`/api/bots/catalog?includePi=1&includeOmp=1${workspace.trim() ? `&workspace=${encodeURIComponent(workspace.trim())}` : ""}${refresh ? `&refresh=${refresh}` : ""}${redetect ? "&redetect=1" : ""}`).then((value) => { if (alive) {
+    void connection.http<BotCatalog>(`/api/bots/catalog?includePi=1&includeOmp=1&includeCustomAgents=1${workspace.trim() ? `&workspace=${encodeURIComponent(workspace.trim())}` : ""}${refresh ? `&refresh=${refresh}` : ""}${redetect ? "&redetect=1" : ""}`).then((value) => { if (alive) {
       setCatalog(value);
-      const keep = selectionOnRefresh.current ?? (catalog && loadedCatalog.current?.connection === connection ? { connection, engine } : undefined);
+      const keep = selectionOnRefresh.current ?? (catalog && loadedCatalog.current?.connection === connection ? { connection, engine, customAgentId } : undefined);
       loadedCatalog.current = { connection, attempt: catalogAttempt };
-      if (keep?.connection !== connection || !value.engines.some(e => e.id === keep.engine && e.available)) changeEngine(value.engines.find((e) => e.available)?.id ?? "codex", value);
+      const keptBuiltIn = keep?.connection === connection && keep.engine !== "custom-acp" && value.engines.some(e => e.id === keep.engine && e.available);
+      const keptCustom = keep?.connection === connection && keep.engine === "custom-acp" && Boolean(keep.customAgentId) && (value.customAgents ?? []).some(a => a.id === keep.customAgentId && a.available);
+      if (!keptBuiltIn && !keptCustom) {
+        const firstBuiltIn = value.engines.find((e) => e.available);
+        const firstCustom = (value.customAgents ?? []).find((a) => a.available);
+        if (firstBuiltIn) changeEngine(firstBuiltIn.id, value);
+        else if (firstCustom) changeEngine("custom-acp", value, firstCustom.id);
+        else changeEngine("codex", value);
+      }
       selectionOnRefresh.current = undefined;
     } }).catch((e: unknown) => {
       if (!alive) return;
@@ -89,11 +140,11 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const catalogMessage = catalogError === "settingsUnavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : catalogError === "forbidden" ? t("只有管理员可以创建 Bot。") : catalogError === "unsupported" ? t("此 Hub 暂未启用 Bot 创建，请更新 Hub 后重试。") : catalogError === "offline" ? t("连接中断，恢复后会自动重新读取可用引擎。") : catalogError === "failed" ? t("暂时无法读取可用引擎，请重试。") : "";
   const creationBlocked = busy || pathsBusy || pathsDirty || catalogLoading || !!catalogError || deepSeekCatalogBlocked(engine, options?.catalogStatus) || !name.trim() || !options?.available || !validSelection || !online;
   // Path reads finish asynchronously; decide from the catalog and choice shown now.
-  const shown = useRef({ catalog, catalogError, engine }); shown.current = { catalog, catalogError, engine };
+  const shown = useRef({ catalog, catalogError, engine, customAgentId }); shown.current = { catalog, catalogError, engine, customAgentId };
   const reloadCatalog = () => {
     // Only a choice made against a loaded catalog is kept. The placeholder shown
     // before the first successful read must still receive the engine's defaults.
-    selectionOnRefresh.current = shown.current.catalog ? { connection, engine: shown.current.engine } : undefined;
+    selectionOnRefresh.current = shown.current.catalog ? { connection, engine: shown.current.engine, customAgentId: shown.current.customAgentId } : undefined;
     setCatalogAttempt(value => value + 1);
   };
   const redetectCatalog = () => {
@@ -108,8 +159,19 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   };
   const submit = async () => {
     if (creationBlocked) return; setBusy(true); setError("");
-    const selection = selectModelEffort(selectedModel, model, displayedEffort)!;
-    pending.current ??= { requestId: `bot_${crypto.randomUUID()}`, name: name.trim(), engine, ...selection, workspace, ...(options?.permissions ? { permission } : {}), ...(dispatcher && dispatcherAvailable ? { role: "dispatcher" as const, dispatcher: normalizedDispatcherSettings(dispatch, targets) } : {}) };
+    const selection = engine === "custom-acp"
+      ? { model: selectedCustomAgent?.capabilities?.modelSelection ? model : "", effort: "" as CreateBotInput["effort"] }
+      : selectModelEffort(selectedModel, model, displayedEffort)!;
+    pending.current ??= {
+      requestId: `bot_${crypto.randomUUID()}`,
+      name: name.trim(),
+      engine,
+      ...(engine === "custom-acp" ? { customAgentId } : {}),
+      ...selection,
+      workspace,
+      ...(options?.permissions ? { permission } : {}),
+      ...(dispatcher && dispatcherAvailable ? { role: "dispatcher" as const, dispatcher: normalizedDispatcherSettings(dispatch, targets) } : {}),
+    };
     try { setCreated(await connection.createBot(pending.current)); }
     catch (e) {
       if (e instanceof HubHttpError && e.status >= 400 && e.status < 500) pending.current = undefined;
@@ -132,7 +194,12 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     </div>
     <div className="new-bot-block" role="group" aria-labelledby={`${cliHelp}-model`}>
       <h3 id={`${cliHelp}-model`} className="new-bot-heading">{t("模型配置")}</h3>
-      <label>{t("引擎")}<select aria-label={t("引擎")} aria-describedby={cliHelp} value={engine} disabled={catalogLoading} onChange={(e) => changeEngine(e.target.value as CreateBotInput["engine"])}>{catalog?.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.id}{!e.available ? t("（未检测到 CLI）") : ""}</option>)}</select></label>
+      <label>{t("引擎")}<select aria-label={t("引擎")} aria-describedby={cliHelp} value={engine === "custom-acp" && customAgentId ? `custom-acp:${customAgentId}` : engine} disabled={catalogLoading} onChange={(e) => {
+        const raw = e.target.value;
+        if (raw.startsWith("custom-acp:")) changeEngine("custom-acp", catalog, raw.slice("custom-acp:".length));
+        else changeEngine(raw as CreateBotInput["engine"]);
+      }}>{catalog?.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.id}{!e.available ? t("（未检测到 CLI）") : ""}</option>)}{customAgents.length > 0 && <optgroup label={t("本机自定义 ACP Agent")}>{customAgents.map((agent) => <option key={agent.id} value={`custom-acp:${agent.id}`} disabled={!agent.available}>{agent.name} (ACP){!agent.available ? t("（未检测到 CLI）") : ""}</option>)}</optgroup>}</select></label>
+      {selectedCustomAgent && <CustomAgentCapabilityBadges capabilities={selectedCustomAgent.capabilities}/>}
       {/* Detection only proves the executable exists; sign-in is still the owner's step. */}
       <p id={cliHelp} className="new-bot-hint new-bot-cli"><SquareTerminal size={14} aria-hidden="true"/><span>{hostName ? t("需先在「{0}」安装此引擎的 CLI，并完成登录或 API 密钥配置。", hostName) : t("需先在运行主机上安装此引擎的 CLI，并完成登录或 API 密钥配置。")}</span></p>
       {availability.partialUnavailable && <div className="new-bot-unavailable"><p className="new-bot-hint">{t(state.engineSettingsAvailable ? "未检测到 {0}。若刚安装 CLI，可点击重新检测或在「找不到引擎？检查 CLI 路径」中指定路径；如仍找不到，请重启主机。" : "未检测到 {0}。若刚安装 CLI，可点击重新检测或在「设置 → 引擎程序路径」中配置；如仍找不到，请重启主机。", formatUnavailableEngineList(availability.unavailableLabels, t("、")))}</p><button type="button" className="secondary new-bot-redetect" disabled={busy || catalogLoading || !online || !!pending.current} onClick={redetectCatalog}>{t("重新检测引擎")}</button></div>}

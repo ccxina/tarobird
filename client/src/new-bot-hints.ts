@@ -8,6 +8,7 @@ export const NEW_BOT_ENGINE_LABELS: Record<CreateBotInput["engine"], string> = {
   deepseek: "DeepSeek",
   pi: "Pi",
   omp: "oh-my-pi (omp)",
+  "custom-acp": "Custom ACP",
 };
 
 export interface UnavailableEnginesSummary {

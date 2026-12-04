@@ -4,9 +4,9 @@ import { resolveApprovalModeForEngine } from "./approval-mode.js";
 // universal CLI flag: notably Claude Auto and Kimi Auto have opposite meanings.
 export const PERMISSION_CHOICES = ["bypass", "full-auto", "normal", "claude-auto", "claude-accept-edits"] as const;
 export type PermissionChoice = typeof PERMISSION_CHOICES[number];
-export type PermissionEngine = "codex" | "claude" | "kimi" | "deepseek" | "antigravity" | "pi" | "omp";
+export type PermissionEngine = "codex" | "claude" | "kimi" | "deepseek" | "antigravity" | "pi" | "omp" | "custom-acp";
 export type PermissionOption = { id: PermissionChoice; label: string; description: string };
-export function defaultPermission(engine: PermissionEngine): PermissionChoice { return engine === "kimi" ? "full-auto" : "bypass"; }
+export function defaultPermission(engine: PermissionEngine): PermissionChoice { return engine === "kimi" ? "full-auto" : engine === "custom-acp" ? "normal" : "bypass"; }
 /** The saved runtime that changes what a choice means: Codex process/app-server, Antigravity print/acp. */
 export function permissionRuntime(engine: PermissionEngine, config: Record<string, unknown>): unknown {
   if (engine !== "antigravity") return config.codexRuntime;
@@ -22,6 +22,10 @@ export function permissionOptions(engine: PermissionEngine, runtime?: unknown): 
     case "omp": return [
       { id: "bypass", label: "原生访问 · omp", description: "按 oh-my-pi 原生方式运行工具；没有系统沙箱。扩展或工具请求确认时仍会询问。" },
       { id: "normal", label: "工具审批 · omp", description: "由 TaroBird 在写入、执行命令和扩展工具前询问；oh-my-pi 本身没有系统沙箱。" },
+    ];
+    case "custom-acp": return [
+      { id: "normal", label: "工具审批 · ACP", description: "当自定义 ACP Agent 发起权限请求时，在对话中由你逐项确认；无 TaroBird 沙箱。" },
+      { id: "bypass", label: "自动允许 · ACP", description: "自动同意自定义 ACP Agent 发出的工具权限请求；无 TaroBird 沙箱。" },
     ];
     case "claude": return [
       { id: "bypass", label: "完全访问 · Bypass", description: "跳过工具权限确认；不提供系统沙箱。" },

@@ -6,6 +6,7 @@ import { SettingsGroupHeading } from "./SettingsParts.js";
 import { HubHttpError } from "./http-error.js";
 import { timeoutSignal } from "./abort-signals.js";
 import { t, useLocale } from "./i18n.js";
+import { CustomAgentsSettings } from "./CustomAgentsSettings.js";
 import "./engine-settings.css";
 
 const labels: Record<HostEngine, string> = { codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi", omp: "oh-my-pi (omp)" };
@@ -28,7 +29,7 @@ export function EngineSettings({ connection, active, onBusy, onDirty, onSaved, o
   const owner = state.user?.role === "owner", online = state.status === "online", supported = state.engineSettingsAvailable === true;
   const [view, setView] = useState<EngineSettingsState>(), [editing, setEditing] = useState<HostEngine>(), [draft, setDraft] = useState("");
   const [confirmAdopt, setConfirmAdopt] = useState<HostEngine>();
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [needsRead, setNeedsRead] = useState(false), [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false), [customBusy, setCustomBusy] = useState(false), [error, setError] = useState(""), [needsRead, setNeedsRead] = useState(false), [saved, setSaved] = useState(false);
   const [feedbackEngine, setFeedbackEngine] = useState<HostEngine>();
   const inputRef = useRef<HTMLInputElement>(null), editButtons = useRef(new Map<HostEngine, HTMLButtonElement>());
   const refreshButton = useRef<HTMLButtonElement>(null), recoveryButton = useRef<HTMLButtonElement>(null);
@@ -46,7 +47,7 @@ export function EngineSettings({ connection, active, onBusy, onDirty, onSaved, o
   // A read can finish after the parent re-rendered; always call its latest callback.
   const detected = useRef(onDetected); detected.current = onDetected;
   const dirty = owner && supported && editing !== undefined && draft.trim() !== (view?.engines.find(engine => engine.id === editing)?.override ?? "");
-  useEffect(() => { onBusy?.(busy); return () => onBusy?.(false); }, [busy, onBusy]);
+  useEffect(() => { onBusy?.(busy || customBusy); return () => onBusy?.(false); }, [busy, customBusy, onBusy]);
   useEffect(() => { onDirty?.(dirty); return () => onDirty?.(false); }, [dirty, onDirty]);
   useEffect(() => { generation.current++; flight.current = undefined; setBusy(false); setView(undefined); setEditing(undefined); setConfirmAdopt(undefined); setDraft(""); returnFocus.current = undefined; setError(""); setNeedsRead(false); setSaved(false); setFeedbackEngine(undefined); return () => { generation.current++; flight.current = undefined; }; }, [connection, owner, supported]);
   const read = (requestId?: string, forceRefresh?: boolean) => connection.http(`/api/settings/engines?includePi=1&includeOmp=1${requestId ? `&requestId=${encodeURIComponent(requestId)}` : ""}${forceRefresh ? "&refresh=1" : ""}`, { signal: timeoutSignal(20_000) }).then(engineSettingsSchema.parse);
@@ -129,5 +130,6 @@ export function EngineSettings({ connection, active, onBusy, onDirty, onSaved, o
       {error && feedbackEngine === undefined && <p className="settings-warning" role="alert">{t(error)}</p>}
       {(!error || feedbackEngine === undefined) && <button ref={error ? recoveryButton : refreshButton} type="button" className="secondary" disabled={busy || !online || (dirty && !needsRead)} onClick={() => void refresh("refresh", true)}>{t(error ? "重新读取" : "重新检测")}</button>}
     </>}
+    <CustomAgentsSettings connection={connection} active={active} onBusy={setCustomBusy} onSaved={onSaved}/>
   </div>;
 }

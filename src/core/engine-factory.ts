@@ -15,6 +15,8 @@ import { hasCorePostTurnDelivery } from "./delivery.js";
 import { KimiAcpAdapter } from "../codex/kimi-acp-adapter.js";
 import { ProcessAntigravityAdapter } from "../codex/antigravity-adapter.js";
 import { AntigravityAcpAdapter } from "../codex/antigravity-acp-adapter.js";
+import { CustomAcpAdapter } from "../codex/custom-acp-adapter.js";
+import { readCustomAgentById } from "../runtime/custom-acp-agents.js";
 import { CodexAppServerAdapter } from "../codex/app-server-adapter.js";
 import { decodeDeepSeekModel } from "../codex/deepseek-models.js";
 import { DeepSeekHarnessAdapter, type DeepSeekHarnessModelSelection } from "../codex/deepseek-harness-adapter.js";
@@ -261,19 +263,20 @@ async function seedIsolatedClaudeConfig(
   ]);
 }
 
-export type EngineType = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp";
+export type EngineType = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
 type CodexRuntime = "app-server" | "process";
 type AntigravityRuntime = "print" | "acp";
 
 export async function readInstanceRuntimeConfig(configPath: string): Promise<{
   engine: EngineType;
+  customAgentId?: string;
   approvalMode: ApprovalMode;
   codexRuntime: CodexRuntime | undefined;
   antigravityRuntime: AntigravityRuntime;
   claudeChrome: boolean;
 }> {
   const parsed = await readValidatedConfigFile(configPath);
-  const engine = parsed.engine === "claude" || parsed.engine === "antigravity" || parsed.engine === "kimi" || parsed.engine === "deepseek" || parsed.engine === "pi" || parsed.engine === "omp"
+  const engine = parsed.engine === "claude" || parsed.engine === "antigravity" || parsed.engine === "kimi" || parsed.engine === "deepseek" || parsed.engine === "pi" || parsed.engine === "omp" || parsed.engine === "custom-acp"
     ? parsed.engine
     : "codex";
   const approvalMode = resolveApprovalModeForEngine(
@@ -283,6 +286,7 @@ export async function readInstanceRuntimeConfig(configPath: string): Promise<{
   );
   return {
     engine,
+    ...(engine === "custom-acp" && typeof parsed.customAgentId === "string" && parsed.customAgentId.trim() ? { customAgentId: parsed.customAgentId.trim() } : {}),
     approvalMode,
     codexRuntime:
       parsed.codexRuntime === "process" || parsed.codexRuntime === "app-server"
@@ -315,7 +319,7 @@ export function resolveEngineRuntime(
   if (engine === "antigravity") {
     return antigravityRuntime === "acp" ? "acp" : "process";
   }
-  if (engine === "kimi") {
+  if (engine === "kimi" || engine === "custom-acp") {
     return "acp";
   }
   if (engine === "deepseek") {
@@ -548,6 +552,26 @@ async function createAdapter(
       stateDir: config.stateDir,
       childEnv,
       configPath,
+    });
+  }
+
+  if (engine === "custom-acp") {
+    await mkdir(workspacePath, { recursive: true });
+    const customAgentId = runtimeConfig.customAgentId;
+    if (!customAgentId) {
+      throw new Error("Bot is configured for custom-acp without a customAgentId.");
+    }
+    const hostDir = (env as NodeJS.ProcessEnv).TAROBOT_HOST_DIR || path.resolve(config.stateDir, "..", "..");
+    const agent = readCustomAgentById(hostDir, customAgentId);
+    if (!agent) {
+      throw new Error(`Host-local custom ACP agent "${customAgentId}" is not registered on this Host.`);
+    }
+    const instanceConfig = await loadInstanceConfig(config.stateDir);
+    return new CustomAcpAdapter(agent, {
+      childEnv,
+      configPath,
+      workspacePath,
+      model: instanceConfig.model,
     });
   }
 

@@ -21,7 +21,7 @@ export function resolveApprovalModeForEngine(
   const mode = normalizeApprovalMode(value);
   // Pi and omp have no workspace sandbox. A legacy "full-auto" selection must not
   // silently turn into unattended unrestricted execution.
-  if (engine === "pi" || engine === "omp") return mode === "full-auto" ? "normal" : mode ?? DEFAULT_APPROVAL_MODE;
+  if (engine === "pi" || engine === "omp" || engine === "custom-acp") return mode === "full-auto" ? "normal" : mode ?? (engine === "custom-acp" ? "normal" : DEFAULT_APPROVAL_MODE);
   if (engine === "kimi") {
     if (mode === "bypass" && kimiAutoNeverAskAcknowledged !== true) {
       return "full-auto";

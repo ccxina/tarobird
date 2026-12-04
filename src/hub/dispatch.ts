@@ -465,8 +465,8 @@ export class HubDispatch {
     return { settings,
       defaults: "Empty model IDs or efforts are valid CLI defaults: omit --model or --effort to select them. A default-only engine is a normal candidate; defaultModel/defaultEffort are creation presets, not task recommendations.",
       evidence: "Use tickets capabilities --engine E [--match TEXT] [--offset N] for partial user-scope metadata; presence does not verify runtime access or quality. Model IDs/labels carry no quality ranking. Ticket outcomes alone are not owner acceptance or comparative quality evidence.",
-      // Pi and omp are ordinary Bot engines, not part of Superagent dispatch.
-      targets: catalog.engines.filter((engine): engine is typeof engine & { id: Exclude<typeof engine.id, "pi" | "omp"> } => engine.id !== "pi" && engine.id !== "omp").map(engine => {
+      // Pi, omp, and custom-acp are ordinary Bot engines, not part of Superagent dispatch.
+      targets: catalog.engines.filter((engine): engine is typeof engine & { id: Exclude<typeof engine.id, "pi" | "omp" | "custom-acp"> } => engine.id !== "pi" && engine.id !== "omp" && engine.id !== "custom-acp").map(engine => {
       const state = health.find(item => item.engine === engine.id);
       return { engine: engine.id, installed: engine.available, allowed: !settings.allowedEngines || settings.allowedEngines.includes(engine.id),
         models: engine.models.map(model => ({ ...model, label: model.label ?? (model.id || "CLI configured default") })), defaultModel: engine.defaultModel, defaultEffort: engine.defaultEffort, ...(state ? { health: state } : {}) };

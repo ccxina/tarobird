@@ -1,0 +1,101 @@
+.custom-agents-settings {
+  margin-top: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-agent-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.custom-agent-form input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.custom-agent-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.custom-agent-cap {
+  font-size: 11px;
+  line-height: 1.25;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text, currentColor) 8%, transparent);
+  color: var(--text-muted, var(--muted));
+}
+
+.custom-agent-cap.is-supported {
+  background: color-mix(in srgb, #16a34a 14%, transparent);
+  color: #15803d;
+}
+
+:root[data-theme="dark"] .custom-agent-cap.is-supported {
+  color: #86efac;
+}
+
+.custom-agent-cap.is-unsupported {
+  background: color-mix(in srgb, #d97706 14%, transparent);
+  color: #b45309;
+}
+
+:root[data-theme="dark"] .custom-agent-cap.is-unsupported {
+  color: #fcd34d;
+}
+
+.custom-agent-probe-ok {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #16a34a 35%, transparent);
+  background: color-mix(in srgb, #16a34a 8%, transparent);
+  font-size: 13px;
+}
+
+.custom-agent-probe-ok p {
+  margin: 0 0 4px 0;
+}
+
+.custom-agent-probe-fail {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #dc2626 35%, transparent);
+  background: color-mix(in srgb, #dc2626 8%, transparent);
+  color: var(--danger, #b91c1c);
+  font-size: 13px;
+}
+
+.custom-agent-probe-fail p {
+  margin: 0;
+}
+
+.custom-agent-stderr {
+  margin: 6px 0 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text, currentColor) 6%, transparent);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow: auto;
+}
