@@ -21,6 +21,7 @@ const c = Object.create(HubConnection.prototype);
 c.identity = { hubPublicKey: "synthetic_host", publicKey: "synthetic_user", deviceId: "device" };
 c.state = { cacheRevision: 0, status: "online", user: { id: "owner", role: "owner" }, bots: [{ id: "bot", name: "测试助手", engine: "fixture", online: 1 }], historyAvailable: !query.has("old"), avatars: [], outbox: 0 };
 c.subscribe = notify => { listeners.add(notify); return () => listeners.delete(notify); };
+c.subscribeConversationHistory = (_conversationId: string, notify: () => void) => c.subscribe(notify);
 c.update = () => { c.state = { ...c.state, cacheRevision: c.state.cacheRevision + 1 }; listeners.forEach(fn => fn()); };
 c.refreshCache = c.update; c.refreshConversation = c.update; c.conversationRevision = () => c.state.cacheRevision;
 const saved = JSON.parse(localStorage.getItem("fixture-history-server") ?? "{}");

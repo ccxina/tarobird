@@ -106,6 +106,28 @@ it("queues and acknowledges a message without invalidating any conversation hist
   expect(others(before, delivered, "live")).toEqual({ history: 0, c3: 0, c4: 0, c5: 0 });
 });
 
+it("only wakes the affected history observers, while preserving global invalidation", async () => {
+  const { connection, receive, reply } = await connected();
+  const reads = new Map(["live", ...Array.from({ length: 99 }, (_, index) => `other-${index}`)].map(id => [id, vi.fn()]));
+  const ownRevision = vi.fn();
+  const stop = connection.subscribeConversationHistory("live", ownRevision);
+  for (const [id, changed] of reads) connection.subscribeConversationHistory(id, changed);
+
+  await connection.send(send("live", "pending"));
+  await receive({ type: "message.ack", clientMsgId: "pending" });
+  expect([...reads.values()].reduce((sum, changed) => sum + changed.mock.calls.length, 0)).toBe(0);
+  for (let seq = 1; seq <= 20; seq++) await reply("live", `live-${seq}`, seq);
+  expect(ownRevision).toHaveBeenCalledTimes(20);
+  expect(reads.get("live")).toHaveBeenCalledTimes(20);
+  expect([...reads.values()].reduce((sum, changed) => sum + changed.mock.calls.length, 0)).toBe(20);
+
+  stop();
+  connection.refreshCache();
+  expect(ownRevision).toHaveBeenCalledTimes(20);
+  expect(reads.get("live")).toHaveBeenCalledTimes(21);
+  expect(reads.get("other-0")).toHaveBeenCalledTimes(1);
+});
+
 it("rejects, retries, and discards queued operations via outboxRevision without invalidating history", async () => {
   const { connection, receive, revisions } = await connected();
   const before = revisions(), cacheBefore = connection.state.cacheRevision, queueBefore = connection.outboxRevision;

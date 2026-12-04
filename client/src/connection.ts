@@ -205,6 +205,7 @@ export class HubConnection {
   private eventRefresh?: ReturnType<typeof setTimeout>;
   private globalConversationRevision = 0;
   private readonly conversationRevisions = new Map<string, number>();
+  private readonly conversationHistoryListeners = new Map<string, Set<() => void>>();
   private readonly changedConversations = new Set<string>();
   private readonly urgentConversationRevisions = new Map<string, number>();
   private readonly urgentConversations = new Set<string>();
@@ -331,6 +332,14 @@ export class HubConnection {
    * Session-scoped registrations must renew even when their content is unchanged. */
   get sessionEpoch(): number { return this.authenticatedSessionEpoch; }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  subscribeConversationHistory(conversationId: string, listener: () => void): () => void {
+    let listeners = this.conversationHistoryListeners.get(conversationId);
+    if (!listeners) this.conversationHistoryListeners.set(conversationId, listeners = new Set());
+    listeners.add(listener);
+    return () => {
+      if (listeners.delete(listener) && !listeners.size) this.conversationHistoryListeners.delete(conversationId);
+    };
+  }
   subscribeOutboxSettlement(listener: (receipt: OutboxSettlement) => void): () => void { this.outboxSettlements.add(listener); return () => this.outboxSettlements.delete(listener); }
   subscribeOutboxQueued(listener: (frame: ClientFrame) => void): () => void { this.outboxQueued.add(listener); return () => this.outboxQueued.delete(listener); }
   private settleOutbox(entry: OutboxEntry | undefined, messageAccepted: boolean): void {
@@ -356,15 +365,26 @@ export class HubConnection {
     // disconnect/error before a batch fills. Cache writes and cursors still
     // commit per event; only redundant UI/history reads are coalesced.
     const changed = cacheChanged || this.replayEvents > 0; this.replayEvents = 0;
+    const globalHistoryChange = cacheChanged && !scoped;
+    let historyListeners: Set<() => void>[] | undefined;
     if (changed) {
       const revision = this.state.cacheRevision + 1;
-      if (cacheChanged && !scoped) { this.globalConversationRevision = revision; this.conversationRevisions.clear(); }
-      else for (const id of this.changedConversations) this.conversationRevisions.set(id, revision);
+      if (globalHistoryChange) {
+        this.globalConversationRevision = revision;
+        this.conversationRevisions.clear();
+        if (this.conversationHistoryListeners.size) historyListeners = [...this.conversationHistoryListeners.values()];
+      } else for (const id of this.changedConversations) {
+        this.conversationRevisions.set(id, revision);
+        const listeners = this.conversationHistoryListeners.get(id);
+        if (listeners) (historyListeners ??= []).push(listeners);
+      }
       this.changedConversations.clear();
       for (const id of this.urgentConversations) this.urgentConversationRevisions.set(id, revision);
       this.urgentConversations.clear();
     }
-    this.state = { ...this.state, ...changes, cacheRevision: this.state.cacheRevision + Number(changed) }; this.listeners.forEach((f) => f());
+    this.state = { ...this.state, ...changes, cacheRevision: this.state.cacheRevision + Number(changed) };
+    this.listeners.forEach((listener) => listener());
+    if (historyListeners) for (const listeners of historyListeners) listeners.forEach((listener) => listener());
   }
   private eventApplied(conversationId: string, coalesce = false, receiving: () => boolean = () => false, urgent = false): void {
     this.changedConversations.add(conversationId);
