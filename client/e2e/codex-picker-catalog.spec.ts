@@ -191,7 +191,7 @@ test("a newly empty native list clears a saved list and rejects an already submi
     await expect(choice(page, "fixture-alpha-model")).toHaveCount(0);
     release.resolve();
     await expect(menu(page).getByRole("alert")).toBeVisible();
-    expect(status).toBe(409);
+    await expect.poll(() => status).toBe(409);
     expect((await f.hub.store.conversation("owner", f.direct.id)).modelOverrides?.alpha).toBeUndefined();
     expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol", effort:"high"});
   } finally { release.resolve(); await peer.close(); await f.dispose(); }
