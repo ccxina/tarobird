@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { HubStore } from "../src/hub/store.js";
+import { HubServer } from "../src/hub/server.js";
 import { HubAuth, deviceProof, hashSecret, type AuthSession } from "../src/hub/auth.js";
 import { HostProfile } from "../src/hub/host-profile.js";
 import { desktopControllerMarkerKey } from "../src/hub/local-controller.js";
@@ -73,6 +74,26 @@ async function nativeName(h: TestHost, name: string) {
   await h.store.db.run("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [desktopControllerMarkerKey(h.owner.id), JSON.stringify({ id: h.owner.id, publicKey: h.owner.publicKey, nameSource: "host" })]);
   await h.profile.update({ name, revision: (await h.profile.read()).revision });
 }
+
+it("adds the profile to owner directory GETs only with an explicit opt-in", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "network-profile-"));
+  const hub = await HubServer.start({ stateDir: directory });
+  try {
+    await hub.profile.update({ name: "Example Host", revision: 0 });
+    const owner = await device(hub, "sample-owner");
+    const get = (route: string) => fetch(hub.url + route, { headers: { Authorization: `Bearer ${owner.token}` } });
+    const old = await get("/api/network");
+    expect(old.status).toBe(200);
+    expect(await old.json()).not.toHaveProperty("hostProfile");
+    const current = await get("/api/network?profile=1&capabilities=1");
+    expect(current.status).toBe(200);
+    expect(await current.json()).toMatchObject({ host: { name: "Example Host" }, hostProfile: { name: "Example Host", revision: 1 }, hostCapabilities: {} });
+    expect((await fetch(hub.url + "/api/network?profile=1")).status).toBe(401);
+  } finally {
+    await hub.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it("uses the proven origin device name for a remote desktop and follows subsequent renames", async () => {
   const mac = await host("example-mac"), asus = await host("example-windows"); await nativeName(mac, "example-mac");

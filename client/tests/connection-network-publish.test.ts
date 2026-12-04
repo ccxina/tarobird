@@ -67,3 +67,36 @@ it("negotiates ?capabilities=1 only when the Host advertises private-network.rec
   expect(routes).toContain("/api/network?capabilities=1");
   expect(connection.state.network?.hostCapabilities).toEqual({ [hubPublicKey]: [PRIVATE_NETWORK_RECOVERY_CAPABILITY] });
 });
+
+it("combines current background directory and profile reads, keeping the legacy fallback", async () => {
+  const routes: string[] = [];
+  let legacy = false;
+  let profile = { name: "Example host", revision: 2 };
+  io.fetch.mockImplementation(async (_url: string, route: string) => {
+    routes.push(route);
+    if (route === "/api/host-profile") return Response.json(profile);
+    return Response.json({ ...view(10), ...(!legacy && route.includes("profile=1") ? { hostProfile: profile } : {}) });
+  });
+  for (let tick = 0; tick < 15; tick++) await connection.refreshNetwork({ combineHostProfile: true });
+  expect(routes).toHaveLength(15);
+  expect(routes).toEqual(Array(15).fill("/api/network?profile=1"));
+  expect(connection.state.hostProfile).toEqual(profile);
+  expect(connection.state.network).not.toHaveProperty("hostProfile");
+
+  profile = { name: "Renamed host", revision: 3 };
+  await connection.refreshNetwork({ combineHostProfile: true });
+  expect(connection.state.hostProfile).toEqual(profile);
+  expect(routes.at(-1)).toBe("/api/network?profile=1");
+
+  legacy = true;
+  await connection.refreshNetwork({ combineHostProfile: true });
+  expect(routes.slice(-2)).toEqual(["/api/network?profile=1", "/api/host-profile"]);
+});
+
+it("still reads an independent profile when combined directory data is unavailable", async () => {
+  io.fetch.mockImplementation(async (_url: string, route: string) => route.startsWith("/api/network")
+    ? Response.json({ error: "unavailable" }, { status: 503 })
+    : Response.json({ name: "Available profile", revision: 4 }));
+  await expect(connection.refreshNetwork({ combineHostProfile: true })).rejects.toThrow();
+  await vi.waitFor(() => expect(connection.state.hostProfile).toEqual({ name: "Available profile", revision: 4 }));
+});

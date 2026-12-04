@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isEdgeTlsRoute, MAX_CLOUDFLARE_ROUTES, routesSchema, routeSchema, type Route } from "./routes.js";
-import { hostNameSchema } from "./host-profile.js";
+import { hostNameSchema, hostProfileSchema } from "./host-profile.js";
 import { deviceActionProofSchema, deviceActionStatementSchema } from "./device-actions.js";
 import { isLoopbackOrUnspecified } from "./loopback-address.js";
 
@@ -123,6 +123,8 @@ export const networkViewSchema = z.object({ host: networkHostSchema, membership:
   hostCapabilities: networkHostCapabilitiesSchema.optional(),
 }).strict();
 export type NetworkView = z.infer<typeof networkViewSchema>;
+export const networkViewWithHostProfileSchema = networkViewSchema.extend({ hostProfile: hostProfileSchema.optional() });
+export type NetworkViewWithHostProfile = z.infer<typeof networkViewWithHostProfileSchema>;
 export const networkPeerRequestSchema = z.object({ v: z.literal(1), networkId: id, publicKey: key, nonce, expiresAt: deadline,
   host: networkHostDescriptorSchema, devices: z.array(networkPublishedEnrollmentSchema).max(256), revoked: z.array(id).max(256), known: signedNetworkManifestSchema.optional(), commit: nonce.optional(), cancel: nonce.optional(), retire: z.literal(true).optional(),
   capabilities: networkPeerCapabilitiesSchema.optional(),
