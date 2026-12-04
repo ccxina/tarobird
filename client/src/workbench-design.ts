@@ -1,3 +1,4 @@
+import { WORKBENCH_RESULT_BYTES } from "../../src/client-protocol/workbench.js";
 import { decodeBase64 } from "../../src/client-protocol/base64.js";
 import { z } from "zod";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -82,6 +83,26 @@ const wireDelete = z.object({ delete: z.literal(true), ifMatch: z.string().nulla
 const batchSchema = z.record(designPath, z.union([wireEntry, wireDelete, z.null()])).refine(files => Object.keys(files).length <= DESIGN_FILE_COUNT, "design_file_count");
 export function designListing(document: DesignDocument) {
   return { ver: `local-${document.revision}`, format: document.format ?? "canvas", files: Object.fromEntries(Object.entries(document.files).filter(([path]) => !path.startsWith("project/assets/")).map(([path, file]) => [path, { sha256: file.sha256, size: file.size, contentType: file.contentType }])) };
+}
+// Reserve room for a cursor containing the last full Unicode path.
+export const DESIGN_READ_PAGE_BYTES = WORKBENCH_RESULT_BYTES - 4096;
+const resultEncoder = new TextEncoder();
+export const designReadResultBytes = (value: unknown) => resultEncoder.encode(JSON.stringify(value)).length;
+export function designFilePage(document: DesignDocument, input: { afterPath?: string; revision?: number }) {
+  if (input.revision !== undefined && input.revision !== document.revision) throw new Error("design_revision_conflict");
+  const listing = designListing(document), files: typeof listing.files = {};
+  const paths = Object.keys(listing.files).sort().filter(path => input.afterPath === undefined || path > input.afterPath);
+  let bytes = designReadResultBytes({ ...listing, files }), last: string | undefined;
+  for (const path of paths) {
+    const file = listing.files[path]!, length = designReadResultBytes(path) + designReadResultBytes(file) + 2;
+    if (last && bytes + length > DESIGN_READ_PAGE_BYTES) {
+      return { ...listing, files, next: { afterPath: last, revision: document.revision } };
+    }
+    files[path] = file;
+    bytes += length;
+    last = path;
+  }
+  return { ...listing, files };
 }
 /** Full-batch validation before persistence. File CAS protects edits from other
  * editor windows; document revision additionally fences Bot writes. */
