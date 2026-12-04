@@ -518,3 +518,100 @@ test("Antigravity 4-question elicitation pairs companion Other inline, avoids du
     await desktopContext.close(); await phoneContext.close(); await gateway.disconnect(); await adapter.destroy(); await hub.close(); await rm(root, { recursive: true, force: true });
   }
 });
+
+test("answering an AskUserQuestion card places follow-up output below the card live, after reload, and on mobile (#381)", async ({ browser }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ask-card-order-381-"));
+  const stateDir = path.join(root, "instance");
+  await mkdir(stateDir);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "omp", locale: "zh" }));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES('alpha','策略助手','omp',?)", [hashSecret(secret)]);
+  const gateway = await attachGateway({
+    stateDir,
+    url: hub.instanceUrl.replace("http", "ws") + "/instance",
+    botId: "alpha",
+    secret,
+    engine: "omp",
+    runtime: createCoreServiceRuntime(),
+    bridge: {
+      handleAuthorizedMessage: async (input) => {
+        await input.onEngineEvent?.({ type: "assistant_text", text: "先向你确认部署策略：", delta: true });
+        await input.onApprovalRequest?.({
+          engine: "omp",
+          toolName: "AskUserQuestion",
+          toolInput: {
+            questions: [{
+              header: "部署策略",
+              question: "选择本次部署策略？",
+              options: [{ label: "稳妥灰度" }, { label: "直接全量" }],
+            }],
+          },
+        });
+        await input.onEngineEvent?.({ type: "assistant_text", text: "已按稳妥灰度策略完成部署。", delta: true });
+        return { text: "先向你确认部署策略：\n\n已按稳妥灰度策略完成部署。" };
+      },
+    },
+  });
+  const chat = await hub.store.createConversation("owner", ["alpha"], "提问排序验收", "ask_order_381");
+  const desktopContext = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const desktop = await desktopContext.newPage(), phone = await phoneContext.newPage();
+  async function pairPage(page: Page) {
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await waitForClientOnline(page);
+  }
+  const assertOrder = async (page: Page) => {
+    const texts = await page.locator("[data-message-id]").allInnerTexts();
+    const idxPrompt = texts.findIndex((t) => t.includes("请帮我配置部署策略"));
+    const idxPre = texts.findIndex((t) => t.includes("先向你确认部署策略："));
+    const idxCard = texts.findIndex((t) => t.includes("选择本次部署策略？") || t.includes("稳妥灰度") && !t.includes("已完成") && !t.includes("完成部署"));
+    const idxPost = texts.findIndex((t) => t.includes("已按稳妥灰度策略完成部署。"));
+    expect(idxPrompt).toBeGreaterThanOrEqual(0);
+    expect(idxPre).toBeGreaterThan(idxPrompt);
+    expect(idxCard).toBeGreaterThan(idxPre);
+    expect(idxPost).toBeGreaterThan(idxCard);
+    expect(texts[idxPre]).not.toContain("已按稳妥灰度策略完成部署");
+    expect(texts[idxPost]).not.toContain("先向你确认部署策略");
+  };
+  try {
+    await pairPage(desktop);
+    await pairPage(phone);
+    await selectConversation(desktop, chat.title);
+    await selectConversation(phone, chat.title);
+
+    await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("请帮我配置部署策略");
+    await desktop.getByRole("button", { name: "发送消息", exact: true }).click();
+    for (const page of [desktop, phone]) {
+      await expect(page.getByText("先向你确认部署策略：", { exact: true })).toBeVisible();
+      await expect(page.getByRole("radio", { name: "稳妥灰度", exact: true })).toBeVisible();
+    }
+
+    await phone.getByRole("radio", { name: "稳妥灰度", exact: true }).check();
+    await phone.getByRole("button", { name: "提交", exact: true }).click();
+
+    for (const page of [desktop, phone]) {
+      await expect(page.locator(".message-body").getByText("已按稳妥灰度策略完成部署。", { exact: true })).toBeVisible();
+      await expect(page.getByRole("region", { name: "回答问题", exact: true })).toHaveCount(0);
+      await assertOrder(page);
+    }
+
+    for (const page of [desktop, phone]) {
+      await page.reload();
+      await waitForClientOnline(page);
+      await selectConversation(page, chat.title);
+      await expect(page.locator(".message-body").getByText("已按稳妥灰度策略完成部署。", { exact: true })).toBeVisible();
+      await assertOrder(page);
+    }
+  } finally {
+    await desktopContext.close().catch(() => {});
+    await phoneContext.close().catch(() => {});
+    await gateway.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

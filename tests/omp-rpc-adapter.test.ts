@@ -2418,4 +2418,204 @@ describe("Issue #83: oh-my-pi (omp) RPC engine integration", () => {
 
     await adapter.destroy();
   });
+
+  it("ignores historical user entries matching a dropped steer and scopes post-split message_end to segment (#381)", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-steer-r3-"));
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const configPath = path.join(stateDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "omp" }));
+
+    let activeProc!: FakeOmpProcess;
+    let entries: Array<{ id: string; parentId: string | null; type: string; message?: { role: string; content: Array<{ type: string; text: string }>; timestamp: number } }> = [
+      { id: "hist-u1", parentId: null, type: "message", message: { role: "user", content: [{ type: "text", text: "Focus on tests" }], timestamp: 1000 } },
+      { id: "hist-a1", parentId: "hist-u1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Old turn reply" }], timestamp: 1001 } },
+    ];
+    let leafId: string | null = "hist-a1";
+    let pendingPromptId = "";
+    let promptCount = 0;
+    let onPromptReady: (() => void) | undefined;
+    const waitPrompt = () => new Promise<void>((resolve) => { onPromptReady = resolve; });
+
+    const adapter = new OmpRpcAdapter({
+      launch: { command: "omp", args: [] },
+      workspacePath: dir,
+      stateDir,
+      configPath,
+      childEnv: {},
+      spawnFn: () => {
+        const proc = new FakeOmpProcess((cmd, p) => {
+          const id = cmd.id as string | undefined;
+          if (cmd.type === "open_session") {
+            p.send({ id, type: "response", command: "open_session", success: true, data: { cancelled: false, resumed: false, sessionId: "omp-r3-sess", sessionFile: path.join(dir, "sess.jsonl") } });
+            return;
+          }
+          if (cmd.type === "get_state") {
+            p.send({ id, type: "response", command: "get_state", success: true, data: { ...defaultState(), sessionFile: path.join(dir, "sess.jsonl") } });
+            return;
+          }
+          if (cmd.type === "get_entries") {
+            p.send({ id, type: "response", command: "get_entries", success: true, data: { entries: [...entries], leafId } });
+            return;
+          }
+          if (cmd.type === "steer") {
+            p.send({ id, type: "response", command: "steer", success: true });
+            return;
+          }
+          if (cmd.type === "prompt") {
+            promptCount++;
+            pendingPromptId = id ?? `p-${promptCount}`;
+            p.send({ id, type: "response", command: "prompt", success: true });
+            p.send({ type: "agent_start" });
+            const msgText = String(cmd.message ?? "");
+            const userEntryId = `u-${promptCount}`;
+            const userMsg = { role: "user", content: [{ type: "text", text: msgText }], timestamp: 2000 + promptCount * 10 };
+            entries.push({ id: userEntryId, parentId: leafId, type: "message", message: userMsg });
+            leafId = userEntryId;
+            p.send({ type: "message_start", messageId: userEntryId, message: userMsg });
+            if (promptCount === 1) {
+              p.send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Original turn output" } });
+            } else {
+              p.send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Status" } });
+              p.send({ type: "message_end", messageId: "a2-pre", message: { role: "assistant", content: [{ type: "text", text: "Status" }], stopReason: "stop" } });
+            }
+            onPromptReady?.();
+            onPromptReady = undefined;
+            return;
+          }
+          p.send({ id, type: "response", command: String(cmd.type ?? ""), success: true, data: {} });
+        });
+        activeProc = proc;
+        queueMicrotask(() => proc.send({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576 }));
+        return proc as never;
+      },
+    });
+
+    // Turn 1: historical branch already has "Focus on tests", but current turn does NOT adopt the steer.
+    const outcomes1: Array<{ outcome: unknown; meta?: unknown }> = [];
+    const prompted1 = waitPrompt();
+    const turn1Promise = adapter.sendUserMessage("conv-r3", {
+      text: "Run check",
+      files: [],
+      onEngineEvent: () => {},
+    });
+    await prompted1;
+    const steered1 = await adapter.steerActiveTurn("conv-r3", {
+      text: "Focus on tests",
+      onOutcome: (outcome, meta) => outcomes1.push({ outcome, meta }),
+    });
+    expect(steered1).toBe(true);
+    const a1Id = "a-1";
+    entries.push({ id: a1Id, parentId: leafId, type: "message", message: { role: "assistant", content: [{ type: "text", text: "Original turn output" }], timestamp: 2015 } });
+    leafId = a1Id;
+    activeProc.send({ type: "message_end", messageId: a1Id, message: { role: "assistant", content: [{ type: "text", text: "Original turn output" }], stopReason: "stop" } });
+    activeProc.send({ type: "prompt_result", id: pendingPromptId, agentInvoked: true, status: "completed", sessionSettled: true });
+    activeProc.send({ type: "session_settled" });
+    const res1 = await turn1Promise;
+    expect(res1.text).toBe("Original turn output");
+    expect(res1.finalTextScope).toBeUndefined();
+    expect(outcomes1).toEqual([{ outcome: { status: "dropped", reason: "not_started" }, meta: { live: false } }]);
+
+    // Turn 2: genuine live steer adoption followed by segment-only message_end repeating "Status" heading (0 post-steer deltas).
+    const outcomes2: Array<{ outcome: unknown; meta?: unknown }> = [];
+    const prompted2 = waitPrompt();
+    const turn2Promise = adapter.sendUserMessage("conv-r3", {
+      text: "Check status",
+      files: [],
+      onEngineEvent: () => {},
+    });
+    await prompted2;
+    const steered2 = await adapter.steerActiveTurn("conv-r3", {
+      text: "Include details",
+      onOutcome: (outcome, meta) => outcomes2.push({ outcome, meta }),
+    });
+    expect(steered2).toBe(true);
+    const steerMsg = { role: "user", content: [{ type: "text", text: "Include details" }], timestamp: 2025 };
+    entries.push({ id: "u-steer-2", parentId: leafId, type: "message", message: steerMsg });
+    leafId = "u-steer-2";
+    activeProc.send({ type: "message_start", messageId: "u-steer-2", message: steerMsg });
+    activeProc.send({ type: "message_end", messageId: "a2-post", message: { role: "assistant", content: [{ type: "text", text: "Status\nEverything is ready." }], stopReason: "stop" } });
+    entries.push({ id: "a-2", parentId: leafId, type: "message", message: { role: "assistant", content: [{ type: "text", text: "Status\nEverything is ready." }], timestamp: 2026 } });
+    leafId = "a-2";
+    activeProc.send({ type: "prompt_result", id: pendingPromptId, agentInvoked: true, status: "completed", sessionSettled: true });
+    activeProc.send({ type: "session_settled" });
+    const res2 = await turn2Promise;
+    expect(outcomes2).toEqual([{ outcome: { status: "applied", via: "fold" }, meta: { live: true } }]);
+    expect(res2.text).toBe("Status\nEverything is ready.");
+    expect(res2.finalTextScope).toBe("segment");
+
+    await adapter.destroy();
+  });
+
+  it("emits finalTextScope: segment after native OMP extension_ui_request ask so repeated headings survive blocking ask splits (#381)", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "omp-ask-r4-"));
+    dirs.push(dir);
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const configPath = path.join(stateDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "omp" }));
+
+    let pendingPromptId = "";
+    const adapter = new OmpRpcAdapter({
+      launch: { command: "omp", args: [] },
+      workspacePath: dir,
+      stateDir,
+      configPath,
+      childEnv: {},
+      spawnFn: () => {
+        const proc = new FakeOmpProcess((cmd, p) => {
+          const id = cmd.id as string | undefined;
+          if (cmd.type === "open_session") {
+            p.send({ id, type: "response", command: "open_session", success: true, data: { cancelled: false, resumed: false, sessionId: "omp-ask-sess", sessionFile: path.join(dir, "sess.jsonl") } });
+            return;
+          }
+          if (cmd.type === "get_state") {
+            p.send({ id, type: "response", command: "get_state", success: true, data: { ...defaultState(), sessionFile: path.join(dir, "sess.jsonl") } });
+            return;
+          }
+          if (cmd.type === "get_entries") {
+            p.send({ id, type: "response", command: "get_entries", success: true, data: { entries: [], leafId: null } });
+            return;
+          }
+          if (cmd.type === "prompt") {
+            pendingPromptId = id ?? "p-ask";
+            p.send({ id, type: "response", command: "prompt", success: true });
+            p.send({ type: "agent_start" });
+            p.send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Status" } });
+            p.send({ type: "message_end", messageId: "a-pre-ask", message: { role: "assistant", content: [{ type: "text", text: "Status" }], stopReason: "toolUse" } });
+            p.send({
+              type: "extension_ui_request",
+              id: "ui-ask-1",
+              method: "ask",
+              questions: [{ id: "q1", header: "Confirm", question: "Proceed?", options: [{ label: "Ready" }, { label: "Wait" }] }],
+            });
+            return;
+          }
+          if (cmd.type === "extension_ui_response") {
+            p.send({ type: "message_end", messageId: "a-post-ask", message: { role: "assistant", content: [{ type: "text", text: "Status\nEverything is ready." }], stopReason: "stop" } });
+            p.send({ type: "prompt_result", id: pendingPromptId, agentInvoked: true, status: "completed", sessionSettled: true });
+            p.send({ type: "session_settled" });
+            return;
+          }
+          p.send({ id, type: "response", command: String(cmd.type ?? ""), success: true, data: {} });
+        });
+        queueMicrotask(() => proc.send({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576 }));
+        return proc as never;
+      },
+    });
+
+    const result = await adapter.sendUserMessage("conv-ask-r4", {
+      text: "Check and ask",
+      files: [],
+      onEngineEvent: () => {},
+      onApprovalRequest: async () => ({
+        behavior: "allow",
+        updatedInput: { answers: { "Proceed?": "Ready" } },
+      }),
+    });
+    expect(result.text).toBe("Status\nEverything is ready.");
+    expect(result.finalTextScope).toBe("segment");
+
+    await adapter.destroy();
+  });
 });

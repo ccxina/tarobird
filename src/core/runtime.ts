@@ -15,6 +15,12 @@ import type { ManagedCardHandle } from "./managed-card.js";
 import type { CoreChatMode, CoreNormalizedBridgeMessage } from "./message-normalizer.js";
 const unavailable = async (): Promise<never> => { throw new Error("platform_integration_unavailable"); };
 
+export interface CoreContinuationAnchor {
+  afterMessageId?: string;
+  afterActionId?: string;
+  afterClientMsg?: { userId: string; requestId: string };
+}
+
 export interface CoreActiveRun {
   abortController: AbortController;
   // Set true once a live run card (managed or inline) exists for this run. When a
@@ -41,6 +47,8 @@ export interface CoreActiveRun {
   sourceMessageId?: string;
   /** True while preparing attachments / transcribing audio before any engine turn starts. */
   preparingMedia?: boolean;
+  /** Seal the current native streaming reply bubble and open a continuation bubble below a newly adopted mid-turn steer or answered ask card. */
+  splitRunCard?: (anchor?: CoreContinuationAnchor) => Promise<void>;
 }
 
 export interface CoreQueuePolicy {
@@ -92,11 +100,12 @@ export interface AsyncQuestionDelivery {
   nativeRequestId?: string;
   nativeSessionId?: string;
   isCurrentTurn?: () => boolean;
-  answerActiveTurn?: (text: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
 }
 
 export interface PendingCoreApproval {
   asyncQuestion?: AsyncQuestionDelivery;
+  onSubmitted?: (receiptId?: string) => void;
   /** Stable identity for the separately cancellable queued answer follow-up. */
   asyncTaskId?: string;
   submitting?: boolean;
@@ -157,7 +166,7 @@ export interface CoreQueueCardRef {
  */
 export interface CoreChoiceCardRef {
   /** Answer a native asynchronous question in the originating live turn. */
-  answerActiveTurn?: (text: string) => Promise<boolean>;
+  answerActiveTurn?: (text: string, anchor?: CoreContinuationAnchor) => Promise<boolean>;
   messageId: string;
   handle?: ManagedCardHandle;
   originalCard?: Record<string, unknown>;

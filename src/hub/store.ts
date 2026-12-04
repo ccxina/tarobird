@@ -831,10 +831,29 @@ export class HubStore {
   /** Caller holds db.transaction. One ordinary queued input addressed to one
    * Bot, authored by the discussion's initiator. Its meaning lives in the
    * caller's turn record, never in this message's text or fields. */
+  /** Keep conversation message timestamps strictly non-decreasing so same-millisecond
+   * inserts (e.g. a continuation reply right after a steer or ask card) preserve
+   * exact creation order under `created_at` sorting across SQLite and clients. */
+  private async nextMessageCreatedAtInTransaction(
+    conversationId: string,
+  ): Promise<number> {
+    const now = Date.now();
+    const latestMsg = await this.db.get<{ created_at: number }>(
+      "SELECT created_at FROM messages WHERE conversation_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+      [conversationId],
+    );
+    const latestAction = await this.db.get<{ created_at: number }>(
+      "SELECT created_at FROM action_deliveries WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      [conversationId],
+    );
+    if (!latestMsg && !latestAction) return now;
+    const latestAt = Math.max(latestMsg?.created_at ?? 0, latestAction?.created_at ?? 0);
+    return now < latestAt + 1 ? latestAt + 1 : now;
+  }
   async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
     const message: Message = { groupDiscussion: input.marker, id: newId("msg"), conversationId: input.conversationId, authorId: input.userId, authorType: "user", blocks: [{ type: "text", text: input.text }, ...input.resources ?? []], previewUrl: null,
-      status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: Date.now() };
+      status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
     await this.saveMessage(message);
     await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.botId, input.botId]);
     return { message, event: await this.append(input.conversationId, "message.created", message) };
@@ -1060,7 +1079,7 @@ export class HubStore {
     if (input.replyTo && !await this.db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND status!='deleted' AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?)", [input.replyTo, conv.id, userId])) throw new HubError("reply_not_found", 404);
     // Freeze the addressed recipients in the existing message contract. This
     // also makes default @-only workers and explicit retries use the same set.
-    const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: Date.now() };
+    const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
     await this.saveMessage(message);
     let workbenchContextOmitted: "history_limit" | undefined;
     if (context) {
@@ -1109,7 +1128,7 @@ export class HubStore {
       validatePublication?.();
       const conv = await this.conversationRow(conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
-      const message: Message = { id: newId("msg"), conversationId, authorId: userId, authorType: "user", blocks: [block], status: "complete", version: 1, clientMsgId: requestId, createdAt: Date.now() };
+      const message: Message = { id: newId("msg"), conversationId, authorId: userId, authorType: "user", blocks: [block], status: "complete", version: 1, clientMsgId: requestId, createdAt: await this.nextMessageCreatedAtInTransaction(conversationId) };
       await this.saveMessage(message);
       return { message, event: await this.append(conversationId, "message.created", message) };
     });
@@ -1160,7 +1179,7 @@ export class HubStore {
   async historyNoticeInTransaction(conversationId: string, operationId: string, text: string): Promise<HubEvent | undefined> {
     const id = `history_${operationId}`;
     if (await this.db.get("SELECT 1 FROM messages WHERE id=?", [id])) return;
-    const message: Message = { id, conversationId, authorId: "system", authorType: "system", blocks: [{ type: "text", text }], status: "complete", version: 1, createdAt: Date.now() };
+    const message: Message = { id, conversationId, authorId: "system", authorType: "system", blocks: [{ type: "text", text }], status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conversationId) };
     await this.saveMessage(message);
     return this.append(conversationId, "message.created", message, false);
   }
@@ -1194,7 +1213,7 @@ export class HubStore {
     const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.requestId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: Date.now(), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending", ...(input.mode ? { mode: input.mode } : {}) }] };
       await this.saveMessage(message);
       if (context) {
         const key = `workbench-context:${message.id}`, value = JSON.stringify(context), stored = await reserveWorkbenchHistory(this.db, key, value);
@@ -1222,7 +1241,7 @@ export class HubStore {
       const conv = await this.conversationRow(input.conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
       const message: Message = { botSource: input.botSource, id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", clientMsgId: input.clientMsgId, mentions: [input.botId],
-        status: "complete", version: 1, createdAt: Date.now(), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
+        status: "complete", version: 1, createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), blocks: [{ type: "text", text: input.text }, { type: "steering", botId: input.botId, targetId: input.targetId, outcome: "pending" }] };
       await this.saveMessage(message);
       await created?.(message);
       return { message, created: true, event: await this.append(conv.id, "message.created", message) };
@@ -1495,7 +1514,7 @@ export class HubStore {
       const author = original.authorType === "bot" ? await this.db.get<{ name: string }>("SELECT name FROM bots WHERE id=?", [original.authorId]) : await this.db.get<{ name: string }>("SELECT name FROM users WHERE id=?", [original.authorId]);
       const originalAuthor = original.botSource ? `${original.botSource.botName} · ${original.botSource.hostName}` : author?.name ?? original.authorId;
       const title = source.parentId ? `${(await this.conversationRow(source.parentId)).title} / ${source.title}` : source.title;
-      const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks: forwardedBlocks(original.blocks, remapped), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions.length ? { mentions } : {}), ...(conv.type === "group" ? { groupRecipientKeys: mentions.map(botId => `local:${botId}`) } : {}), createdAt: Date.now(), forwardedFrom: { messageId: original.id, conversationId: source.id, conversationTitle: title, authorName: originalAuthor.slice(0, 256), createdAt: original.createdAt } };
+      const message: Message = { id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks: forwardedBlocks(original.blocks, remapped), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions.length ? { mentions } : {}), ...(conv.type === "group" ? { groupRecipientKeys: mentions.map(botId => `local:${botId}`) } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id), forwardedFrom: { messageId: original.id, conversationId: source.id, conversationTitle: title, authorName: originalAuthor.slice(0, 256), createdAt: original.createdAt } };
       if (original.previewUrl !== undefined) message.previewUrl = original.previewUrl;
       if (original.previewStyle) message.previewStyle = original.previewStyle;
       if (original.linkPreview) message.linkPreview = { ...original.linkPreview, ...(original.linkPreview.imageAttachmentId ? { imageAttachmentId: remapped.get(original.linkPreview.imageAttachmentId)! } : {}) };
@@ -1519,18 +1538,309 @@ export class HubStore {
     });
     if (event) this.emit(event);
   }
+  private isForegroundNativeRunBlocks(blocks: Block[]): boolean {
+    return blocks.some((block) => block.type === "card"
+      && Boolean(nativeRun(block))
+      && block.extra?.scopedRun === undefined
+      && !answerFollowup(block));
+  }
+  private stripInteractiveCardButtons(elements: CardElement[]): CardElement[] {
+    const out: CardElement[] = [];
+    for (const el of elements) {
+      if (el.type === "button" || el.actionId) continue;
+      if (el.children) {
+        const children = this.stripInteractiveCardButtons(el.children);
+        if (el.type === "buttonGroup" && children.length === 0) continue;
+        out.push({ ...el, children });
+      } else {
+        out.push(el);
+      }
+    }
+    return out;
+  }
+  private sealedForegroundRunMessage(old: Message, now: number): Message | undefined {
+    if (old.authorType !== "bot" || old.status === "deleted") return undefined;
+    if (!this.isForegroundNativeRunBlocks(old.blocks)) return undefined;
+    const needsSeal = ["pending", "streaming"].includes(old.status)
+      || old.blocks.some((block) => block.type === "card" && block.extra?.scopedRun === undefined && Boolean(nativeRun(block)) && isRunActive(nativeRun(block)!.phase));
+    if (!needsSeal) return undefined;
+    const blocks = old.blocks.map((block): Block => {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) return block;
+      const run = nativeRun(block);
+      if (!run) return block;
+      const nextRev = run.revision + 1;
+      const plan = runPlanPreview(block, run);
+      return {
+        ...block,
+        elements: this.stripInteractiveCardButtons(block.elements),
+        extra: {
+          ...block.extra,
+          ...(plan ? { nativeRunPlan: { ...plan, items: plan.items.map((item) => ({ ...item })), revision: nextRev } } : {}),
+          nativeRun: {
+            ...JSON.parse(JSON.stringify(run)),
+            phase: "done",
+            revision: nextRev,
+            updatedAt: now,
+            endedAt: run.endedAt ?? now,
+          },
+        },
+      };
+    });
+    return {
+      ...old,
+      status: "complete",
+      version: old.version + 1,
+      blocks,
+    };
+  }
+  private parseNativeRunSegmentAnchor(raw: unknown): {
+    afterMessageId?: string;
+    afterActionId?: string;
+    afterClientMsg?: { userId: string; requestId: string };
+  } | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    const afterMessageId = typeof rec.afterMessageId === "string" && rec.afterMessageId ? rec.afterMessageId : undefined;
+    const afterActionId = typeof rec.afterActionId === "string" && rec.afterActionId ? rec.afterActionId : undefined;
+    const acm = rec.afterClientMsg && typeof rec.afterClientMsg === "object" && !Array.isArray(rec.afterClientMsg)
+      ? rec.afterClientMsg as Record<string, unknown>
+      : undefined;
+    const afterClientMsg = acm && typeof acm.userId === "string" && acm.userId && typeof acm.requestId === "string" && acm.requestId
+      ? { userId: acm.userId, requestId: acm.requestId }
+      : undefined;
+    if (!afterMessageId && !afterActionId && !afterClientMsg) return undefined;
+    return {
+      ...(afterMessageId ? { afterMessageId } : {}),
+      ...(afterActionId ? { afterActionId } : {}),
+      ...(afterClientMsg ? { afterClientMsg } : {}),
+    };
+  }
+  private extractNativeRunSegment(blocks: Block[]): {
+    index: number;
+    afterMessageId?: string;
+    afterActionId?: string;
+    afterClientMsg?: { userId: string; requestId: string };
+    priorAnchors?: Array<{
+      afterMessageId?: string;
+      afterActionId?: string;
+      afterClientMsg?: { userId: string; requestId: string };
+    }>;
+  } | undefined {
+    for (const block of blocks) {
+      if (block.type !== "card" || block.extra?.scopedRun !== undefined) continue;
+      const raw = block.extra?.nativeRunSegment;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      if (typeof rec.index !== "number" || !Number.isInteger(rec.index) || rec.index < 0) continue;
+      const own = this.parseNativeRunSegmentAnchor(rec);
+      const priorAnchors = Array.isArray(rec.priorAnchors)
+        ? rec.priorAnchors.map((item) => this.parseNativeRunSegmentAnchor(item)).filter((item): item is NonNullable<typeof item> => Boolean(item))
+        : undefined;
+      return {
+        index: rec.index,
+        ...(own ?? {}),
+        ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
+      };
+    }
+    return undefined;
+  }
+  private extractNativeRunSegmentIndex(blocks: Block[]): number | undefined {
+    return this.extractNativeRunSegment(blocks)?.index;
+  }
+  private async resolveSegmentAnchorCreatedAtInTransaction(
+    conversationId: string,
+    anchor: {
+      afterMessageId?: string;
+      afterActionId?: string;
+      afterClientMsg?: { userId: string; requestId: string };
+    },
+  ): Promise<number | undefined> {
+    if (anchor.afterMessageId) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM messages WHERE id=? AND conversation_id=?",
+        [anchor.afterMessageId, conversationId],
+      );
+      if (row) return row.created_at;
+    }
+    if (anchor.afterActionId) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM action_deliveries WHERE id=? AND conversation_id=?",
+        [anchor.afterActionId, conversationId],
+      );
+      if (row) return row.created_at;
+    }
+    if (anchor.afterClientMsg) {
+      const row = await this.db.get<{ created_at: number }>(
+        "SELECT created_at FROM messages WHERE conversation_id=? AND author_id=? AND client_msg_id=?",
+        [conversationId, anchor.afterClientMsg.userId, anchor.afterClientMsg.requestId],
+      );
+      if (row) return row.created_at;
+    }
+    return undefined;
+  }
+  /** Resolve createdAt for a newly created bot message. Continuation cards
+   * carrying adoption anchors stay placed strictly after their own anchor AND
+   * every predecessor segment's adoption anchor (even if an earlier segment's
+   * card publish failed and is still retrying), while reserving integer slots
+   * for any unlanded predecessor segments so retried cards always slot in exact
+   * engine adoption order (`0 -> 1 -> 2`). */
+  private async resolveBotMessageCreatedAtInTransaction(
+    botId: string,
+    conversationId: string,
+    replyTo: string | undefined,
+    segment: ReturnType<HubStore["extractNativeRunSegment"]>,
+  ): Promise<number> {
+    const ownAnchor = segment && (segment.afterMessageId || segment.afterActionId || segment.afterClientMsg)
+      ? {
+          ...(segment.afterMessageId ? { afterMessageId: segment.afterMessageId } : {}),
+          ...(segment.afterActionId ? { afterActionId: segment.afterActionId } : {}),
+          ...(segment.afterClientMsg ? { afterClientMsg: segment.afterClientMsg } : {}),
+        }
+      : undefined;
+    const allAnchors = [
+      ...(segment?.priorAnchors ?? []),
+      ...(ownAnchor ? [ownAnchor] : []),
+    ];
+    if (!segment || allAnchors.length === 0) {
+      return await this.nextMessageCreatedAtInTransaction(conversationId);
+    }
+    let effectiveAnchorAt: number | undefined;
+    for (const anchor of allAnchors) {
+      const at = await this.resolveSegmentAnchorCreatedAtInTransaction(conversationId, anchor);
+      if (at !== undefined) {
+        effectiveAnchorAt = effectiveAnchorAt === undefined ? at : Math.max(effectiveAnchorAt, at);
+      }
+    }
+    if (effectiveAnchorAt === undefined) {
+      return await this.nextMessageCreatedAtInTransaction(conversationId);
+    }
+    // A later segment must never be placed earlier than an already-published
+    // predecessor segment of the same turn, and must leave room for any
+    // unlanded predecessor segments (e.g. a 503-retrying earlier continuation).
+    let maxLandedPriorIndex = 0;
+    if (replyTo && segment.index > 0) {
+      const sameTurnRows = await this.db.all<MessageRow>(
+        "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,id",
+        [conversationId, replyTo, botId],
+      );
+      for (const row of sameTurnRows) {
+        const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
+        if (rowIndex !== undefined && rowIndex < segment.index) {
+          effectiveAnchorAt = Math.max(effectiveAnchorAt, row.created_at);
+          maxLandedPriorIndex = Math.max(maxLandedPriorIndex, rowIndex);
+        }
+      }
+    }
+    const missingBefore = Math.max(0, segment.index - 1 - maxLandedPriorIndex);
+    const laterRows = await this.db.all<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id=? AND created_at>=? AND status!='deleted' ORDER BY created_at,id",
+      [conversationId, effectiveAnchorAt],
+    );
+    let nextBoundaryAt: number | undefined;
+    let floorAt = effectiveAnchorAt;
+    for (const row of laterRows) {
+      const sameTurnBot = Boolean(replyTo && row.author_type === "bot" && row.author_id === botId && row.reply_to === replyTo);
+      if (row.created_at === effectiveAnchorAt) {
+        if (sameTurnBot) {
+          const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
+          if (rowIndex !== undefined && rowIndex > segment.index) {
+            nextBoundaryAt = row.created_at;
+            break;
+          }
+        }
+        continue;
+      }
+      if (sameTurnBot) {
+        const rowIndex = this.extractNativeRunSegmentIndex(this.decodeMessage(row).blocks);
+        if (rowIndex !== undefined && rowIndex <= segment.index) {
+          if (nextBoundaryAt === undefined) floorAt = Math.max(floorAt, row.created_at);
+          continue;
+        }
+        if (rowIndex !== undefined && rowIndex > segment.index) {
+          nextBoundaryAt = row.created_at;
+          break;
+        }
+        if (rowIndex === undefined) {
+          if (nextBoundaryAt === undefined) floorAt = Math.max(floorAt, row.created_at);
+          continue;
+        }
+      }
+      nextBoundaryAt = row.created_at;
+      break;
+    }
+    const nextAction = await this.db.get<{ created_at: number }>(
+      "SELECT created_at FROM action_deliveries WHERE conversation_id=? AND created_at>? ORDER BY created_at, rowid LIMIT 1",
+      [conversationId, floorAt],
+    );
+    if (nextAction && (nextBoundaryAt === undefined || nextAction.created_at < nextBoundaryAt)) {
+      nextBoundaryAt = nextAction.created_at;
+    }
+    const minSlot = floorAt + 1 + missingBefore;
+    if (nextBoundaryAt === undefined) {
+      const base = await this.nextMessageCreatedAtInTransaction(conversationId);
+      return Math.max(base, minSlot);
+    }
+    // Prefer a strictly intermediate integer when space exists. When adjacent
+    // timestamps have zero free milliseconds (e.g. a subsequent steer arrived
+    // 1 ms after the predecessor segment, or a higher segment already shares
+    // floorAt), anchor at floorAt itself: continuation message IDs use
+    // monotonic `msg_z<index>_<hex>` ordering (> normal `msg_<hex>` and
+    // increasing by segment index), and Hub snapshot/listMessages/botMessages
+    // and App compareMessages all sort by `(created_at, id)`, preserving exact
+    // adoption order with zero future clock drift.
+    if (minSlot < nextBoundaryAt) return minSlot;
+    if (floorAt + 1 < nextBoundaryAt) return nextBoundaryAt - 1;
+    return floorAt;
+  }
+  /** Atomically settle earlier foreground streaming run cards for the same turn
+   * inside the caller's SQLite write transaction so a transient seal patch
+   * failure can never leave a superseded segment stuck in streaming/running.
+   * Strictly predecessor-only: a late retry of an older segment never seals a
+   * newer still-streaming segment. */
+  private readonly autoSealedRunMessageIds = new Set<string>();
+  private async settleSupersededForegroundRunsInTransaction(
+    botId: string,
+    conversationId: string,
+    replyTo: string,
+    excludeMessageId: string | undefined,
+    incomingIndex: number | undefined,
+    incomingSettled: boolean,
+  ): Promise<HubEvent[]> {
+    if (incomingIndex === undefined) return [];
+    const rows = await this.db.all<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,id",
+      [conversationId, replyTo, botId],
+    );
+    const now = Date.now();
+    const settledEvents: HubEvent[] = [];
+    for (const row of rows) {
+      if (excludeMessageId && row.id === excludeMessageId) continue;
+      const prior = this.decodeMessage(row);
+      const priorIndex = this.extractNativeRunSegmentIndex(prior.blocks);
+      if (priorIndex === undefined || priorIndex > incomingIndex) continue;
+      if (priorIndex === incomingIndex && !incomingSettled) continue;
+      const sealed = this.sealedForegroundRunMessage(prior, now);
+      if (!sealed) continue;
+      await this.saveMessage(sealed);
+      this.autoSealedRunMessageIds.add(sealed.id);
+      settledEvents.push(await this.append(conversationId, "message.updated", sealed));
+    }
+    return settledEvents;
+  }
   async publishBotMessage(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<Message> {
     const result = await this.db.transaction(() => this.publishBotMessageInTransaction(botId, input, validatePublication));
+    for (const event of result.settledEvents ?? []) this.emit(event);
     if (result.event) this.emit(result.event);
     return result.message;
   }
   /** Caller holds db.transaction and passes the returned event to emitCommitted after commit. */
-  async publishBotMessageInTransaction(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<{ message: Message; event?: HubEvent }> {
+  async publishBotMessageInTransaction(botId: string, input: BotPublishInput, validatePublication?: (blocks: Block[], previous: Block[]) => void): Promise<{ message: Message; event?: HubEvent; settledEvents?: HubEvent[] }> {
     await this.requireBot(botId, input.conversationId);
     const row = input.id ? await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [input.id]) : undefined;
     if (row && (row.author_id !== botId || row.author_type !== "bot" || row.conversation_id !== input.conversationId)) throw new HubError("message_forbidden", 403);
     const old = row ? this.decodeMessage(row) : undefined;
-    if (old && input.version !== undefined && input.version <= old.version) return { message: old };
+    const supersedeAutoSeal = Boolean(old && (input.status === "complete" || input.status === "deleted") && this.autoSealedRunMessageIds.has(old.id));
+    if (old && !supersedeAutoSeal && input.version !== undefined && input.version <= old.version) return { message: old };
     if (input.runPlanRefresh) {
       const before = old?.blocks.length === 1 ? old.blocks[0] : undefined;
       const after = input.blocks.length === 1 ? input.blocks[0] : undefined;
@@ -1566,15 +1876,34 @@ export class HubStore {
       if (old) return { message: old };
       throw new HubError("delivery_already_failed", 409);
     }
-    const message = messageSchema.parse({ id: input.id ?? newId("msg"), conversationId: input.conversationId, authorId: botId, authorType: "bot", blocks: input.status === "deleted" ? [] : await this.antigravityGoalBlocks(botId, input.conversationId, replyTo, input.blocks.map(block => {
-      if (block.type !== "card" || block.extra?.[RUN_PLAN_ACTIVITY] === undefined) return block;
+    const incomingSegment = this.extractNativeRunSegment(input.blocks);
+    const createdAt = old?.createdAt ?? await this.resolveBotMessageCreatedAtInTransaction(botId, input.conversationId, replyTo, incomingSegment);
+    const messageId = input.id ?? (incomingSegment && incomingSegment.index > 0
+      ? newId(`msg_z${String(incomingSegment.index).padStart(6, "0")}`)
+      : newId("msg"));
+    const message = messageSchema.parse({ id: messageId, conversationId: input.conversationId, authorId: botId, authorType: "bot", blocks: input.status === "deleted" ? [] : await this.antigravityGoalBlocks(botId, input.conversationId, replyTo, input.blocks.map(block => {
+      if (block.type !== "card") return block;
+      const hasPlanActivity = block.extra?.[RUN_PLAN_ACTIVITY] !== undefined;
+      const seg = block.extra?.nativeRunSegment;
+      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg || "priorAnchors" in seg));
+      if (!hasPlanActivity && !hasSegAnchor) return block;
       const extra = { ...block.extra };
-      delete extra[RUN_PLAN_ACTIVITY];
+      if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];
+      if (hasSegAnchor && incomingSegment !== undefined) extra.nativeRunSegment = { index: incomingSegment.index };
       return { ...block, extra };
-    })), status: input.status ?? "complete", version: input.version ?? ((old?.version ?? 0) + 1), ...(replyTo ? { replyTo } : {}), createdAt: old?.createdAt ?? Date.now() });
+    })), status: input.status ?? "complete", version: supersedeAutoSeal ? Math.max(input.version ?? 0, (old?.version ?? 0) + 1) : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
     validatePublication?.(message.blocks, old?.blocks ?? []);
+    const incomingSettled = message.status === "complete" || message.status === "error";
+    const settledEvents = replyTo && this.isForegroundNativeRunBlocks(message.blocks) && (!old || incomingSettled)
+      ? await this.settleSupersededForegroundRunsInTransaction(botId, input.conversationId, replyTo, message.id, incomingSegment?.index, incomingSettled)
+      : undefined;
     await this.saveMessage(message);
-    return { message, event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message) };
+    if (supersedeAutoSeal && old) this.autoSealedRunMessageIds.delete(old.id);
+    return {
+      message,
+      event: await this.append(input.conversationId, old ? "message.updated" : "message.created", message),
+      ...(settledEvents?.length ? { settledEvents } : {}),
+    };
   }
   private async previousPlanCardActivity(message: Message): Promise<{ contentSeq: number; contentAt: number }> {
     const { seq } = (await this.db.get<{ seq: number }>(replayHeadSql, [message.conversationId]))!;
@@ -1614,7 +1943,7 @@ export class HubStore {
       clientMsgId: input.clientMsgId,
       ...(input.replyTo ? { replyTo: input.replyTo } : {}),
       botSource: input.botSource,
-      createdAt: Date.now(),
+      createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId),
     });
     await this.saveMessage(message);
     return { message, event: await this.append(input.conversationId, "message.created", message), duplicate: false };
@@ -1681,7 +2010,8 @@ export class HubStore {
         "UPDATE deliveries SET status='accepted', outcome_json=COALESCE(?, outcome_json) WHERE message_id=? AND bot_id=? AND status='pending'",
         [encoded, id, botId],
       );
-      if (!outcome) return [] as HubEvent[];
+      const settled = await this.sealEarlierSegments(delivery.conversation_id, id, botId);
+      if (!outcome) return settled;
       // Settle any stale foreground run card whose terminal patch failed so conversation
       // history does not stay frozen in an active phase (`answering`/`working`). Bound
       // background (`scopedRun`) cards remain untouched while live subagents still run.
@@ -1689,7 +2019,6 @@ export class HubStore {
         "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted'",
         [delivery.conversation_id, id, botId],
       );
-      const settled: HubEvent[] = [];
       for (const row of rows) {
         const old = this.decodeMessage(row);
         const hasStaleForeground = old.blocks.some((b) => {
@@ -1705,6 +2034,42 @@ export class HubStore {
       return settled;
     });
     for (const event of events) this.emit(event);
+  }
+  private async sealEarlierSegments(conversationId: string, id: string, botId: string): Promise<HubEvent[]> {
+    // Only atomically seal earlier foreground segments when this turn actually
+    // split into multiple foreground run cards (never touching single-card
+    // autonomous goals or scoped background tasks).
+    const rows = await this.db.all<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? AND author_id=? AND author_type='bot' AND status!='deleted' ORDER BY created_at,id",
+      [conversationId, id, botId],
+    );
+    const segmentedCards = rows
+      .map((row) => this.decodeMessage(row))
+      .filter((m) => this.isForegroundNativeRunBlocks(m.blocks))
+      .map((message) => ({ message, index: this.extractNativeRunSegmentIndex(message.blocks) }))
+      .filter((item): item is { message: Message; index: number } => item.index !== undefined);
+    if (segmentedCards.length < 2) return [];
+    const maxIndex = Math.max(...segmentedCards.map((item) => item.index));
+    const settledSegments = new Set<number>();
+    for (const { message, index } of segmentedCards) {
+      const active = ["pending", "streaming"].includes(message.status)
+        || message.blocks.some((block) => block.type === "card" && block.extra?.scopedRun === undefined && Boolean(nativeRun(block)) && isRunActive(nativeRun(block)!.phase));
+      if (!active) settledSegments.add(index);
+    }
+    const now = Date.now();
+    const events: HubEvent[] = [];
+    for (const { message, index } of segmentedCards) {
+      // Seal every strictly predecessor segment, plus any active card whose
+      // segment already has a settled replacement card (independent of
+      // display order).
+      if (index === maxIndex && !settledSegments.has(index)) continue;
+      const sealed = this.sealedForegroundRunMessage(message, now);
+      if (!sealed) continue;
+      await this.saveMessage(sealed);
+      this.autoSealedRunMessageIds.add(sealed.id);
+      events.push(await this.append(conversationId, "message.updated", sealed));
+    }
+    return events;
   }
   private settledForegroundRunMessage(old: Message, outcome: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): Message {
     const now = Date.now();
@@ -1801,7 +2166,7 @@ export class HubStore {
       const stoppedBus = await this.db.get("SELECT 1 FROM agent_bus_runs WHERE message_id=? AND coordinator_id=? AND stop_requested=1", [messageId, botId]);
       const recoveryText = stoppedBus ? "协作已按停止请求结束，收到的结果已保留，不会自动重试。"
         : reason === "interrupted" ? "实例在处理此消息时重启。已保留收到的结果；为避免重复执行，已停止自动重试。请检查结果后重新发送。" : "此消息未处理完成，请检查已收到的结果和实例状态后重新发送。";
-      const message: Message = { id, conversationId: input.conversation_id, authorId: botId, authorType: "bot", replyTo: messageId, version: 1, status: "error", createdAt: Date.now(), blocks: [{ type: "text", text: recoveryText }] };
+      const message: Message = { id, conversationId: input.conversation_id, authorId: botId, authorType: "bot", replyTo: messageId, version: 1, status: "error", createdAt: await this.nextMessageCreatedAtInTransaction(input.conversation_id), blocks: [{ type: "text", text: recoveryText }] };
       await this.saveMessage(message); events.push(await this.append(message.conversationId, "message.created", message));
       await this.db.run("UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=?", [messageId, botId]);
       await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), botId, "delivery.failed", JSON.stringify({ messageId, reason, settled: events.length - 1 })]);
@@ -2009,11 +2374,13 @@ export class HubStore {
   listMessages(userId: string, conversationId: string, before?: string): Promise<{ messages: Message[]; nextBefore?: string }> {
     return this.db.serial(async () => {
       await this.requireMember(userId, conversationId);
-      const cursor = before ? await this.db.get<{ rowid: number }>("SELECT rowid FROM messages WHERE id=? AND conversation_id=?", [before, conversationId]) : undefined;
+      const cursor = before ? await this.db.get<{ id: string; created_at: number }>("SELECT id,created_at FROM messages WHERE id=? AND conversation_id=?", [before, conversationId]) : undefined;
       if (before && !cursor) throw new HubError("message_cursor_invalid");
       // Select lightweight keys first: a count-only page can otherwise load
       // dozens of logical 32 MiB messages before any byte limit is applied.
-      const rows = await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND rowid<? AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY rowid DESC LIMIT 51", [conversationId, cursor?.rowid ?? Number.MAX_SAFE_INTEGER, userId]);
+      const rows = cursor
+        ? await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND (created_at<? OR (created_at=? AND id<?)) AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY created_at DESC, id DESC LIMIT 51", [conversationId, cursor.created_at, cursor.created_at, cursor.id, userId])
+        : await this.db.all<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND status!='deleted' AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?) ORDER BY created_at DESC, id DESC LIMIT 51", [conversationId, userId]);
       const messages: Message[] = []; let bytes = 1024;
       for (const { id } of rows.slice(0, 50)) {
         const message = this.decodeMessage((await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [id]))!);
@@ -2055,7 +2422,7 @@ export class HubStore {
     return this.db.serial(async () => {
       await this.requireMember(userId, conversationId);
       const owner = await this.isOwnerInTransaction(userId);
-      const messages = (await this.db.all<MessageRow>("SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at,rowid", [conversationId])).map((r) => this.decodeMessage(r));
+      const messages = (await this.db.all<MessageRow>("SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at,id", [conversationId])).map((r) => this.decodeMessage(r));
       const seq = (await this.db.get<{ seq: number }>("SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE conversation_id=?", [conversationId]))!.seq;
       const hidden = await this.hiddenMessages(userId, conversationId);
       return { conversation: await this.conversationRow(conversationId, owner), messages: messages.map(message => hidden.has(message.id) ? deletedMessage(message) : message), seq };
@@ -2251,8 +2618,9 @@ export class HubStore {
       await this.requireHistoryUnfencedInTransaction(conversationId);
       const target = z.object({ messageId: idSchema }).passthrough().safeParse(params);
       if (target.success && await this.db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND history_json IS NOT NULL", [target.data.messageId, conversationId])) throw new HubError("history_message_excluded", 409);
+      const actionAt = await this.nextMessageCreatedAtInTransaction(conversationId);
       await this.db.run("INSERT INTO actions VALUES(?,?,?)", [userId, clientActionId, value]);
-      await this.db.run("INSERT INTO action_deliveries(id,user_id,client_action_id,bot_id,conversation_id,params_json,created_at) VALUES(?,?,?,?,?,?,?)", [newId("action"), userId, clientActionId, botId, conversationId, JSON.stringify(z.json().parse(params)), Date.now()]);
+      await this.db.run("INSERT INTO action_deliveries(id,user_id,client_action_id,bot_id,conversation_id,params_json,created_at) VALUES(?,?,?,?,?,?,?)", [newId("action"), userId, clientActionId, botId, conversationId, JSON.stringify(z.json().parse(params)), actionAt]);
     });
   }
   pendingActions(botId: string): Promise<{ id: string; conversation_id: string; params_json: string }[]> {

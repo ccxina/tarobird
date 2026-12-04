@@ -215,7 +215,7 @@ export interface CoreBridgeLike {
     onEngineInputCommitted?: () => void;
     /** Opt-in: only Hub user message turns with rollbackable receipts may defer pre-engine. */
     allowPreEngineDefer?: boolean;
-  }): Promise<{ text: string; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
+  }): Promise<{ text: string; finalTextScope?: "turn" | "segment"; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
   validateCodexThread?(
     threadId: string,
     input?: { workspaceOverride?: string },
@@ -242,6 +242,7 @@ export interface CoreBridgeLike {
     passive?: boolean;
   }): Promise<EngineContextUsage | null>;
   supportsSteering?(): boolean;
+  supportsSteerOutcome?(): boolean;
   canStartQueuedTurn?(input: { chatId: number; conversationKey: string }): Promise<boolean>;
   inFlightSendBehavior?(input: { chatId: number; conversationKey: string }): Promise<"steer" | undefined> | "steer" | undefined;
   nativeInputCapability?(input: { chatId: number; conversationKey: string }): Promise<NativeInputCapability | undefined>;
@@ -265,7 +266,7 @@ export interface CoreBridgeLike {
     text: string;
     isCurrentTurn?: () => boolean;
     throwOnError?: boolean;
-    onOutcome?: (outcome: SteeringApplication) => void; nativeInput?: NativeInputObserver;
+    onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void; nativeInput?: NativeInputObserver;
   }): Promise<boolean>;
   getThreadGoal?(input: {
     chatId: number;

@@ -10,6 +10,7 @@ import { isBotControl, type BotSource } from "../client-protocol/bot-messages.js
 import { supportsBotMessageSteerEngine } from "../client-protocol/bot-message-delivery.js";
 import { CoreGoalRunController } from "../core/bus.js";
 import { buildCoreConversationKey, stableCoreNumericId } from "../core/message-normalizer.js";
+import { createSteerSplitCoordinator } from "../core/steer-split.js";
 import type { CoreActiveRun, CoreServiceRuntime } from "../core/runtime.js";
 import type { CoreBridgeLike } from "../core/types.js";
 import type { GatewayChannel } from "./channel.js";
@@ -150,11 +151,22 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
     if (!isCurrentTurn()) return { outcome: "rejected", reason: "stale" };
     const conversationKey = buildCoreConversationKey(p.conversationId), source = { sourceMessageId: p.sourceMessageId };
     try {
+      const split = createSteerSplitCoordinator({
+        bridge,
+        engine,
+        isCurrentTurn,
+        splitRunCard: run.splitRunCard,
+        splitAnchor: { afterClientMsg: { userId: p.userId, requestId: p.requestId } },
+        ...(channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {
+          reportOutcome: application => {
+            // Same journaled adoption receipt as an owner steer; the Hub record is keyed by its owner client ID.
+            void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
+          },
+        } : {}),
+      });
       const accepted = await bridge.steerActiveTurn!({ chatId: stableCoreNumericId(conversationKey), conversationKey, text: botSteerText(p.source, p.text), isCurrentTurn, throwOnError: true,
-        ...(channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? { onOutcome: application => {
-          // Same journaled adoption receipt as an owner steer; the Hub record is keyed by its owner client ID.
-          void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
-        } } : {}) });
+        onOutcome: split.onOutcome });
+      if (accepted) await split.onAccepted();
       return accepted ? { outcome: "accepted", ...source } : { outcome: "rejected", reason: "not_ready" };
     } catch (error) {
       return error instanceof EngineSteeringRejectedError ? { outcome: "rejected", reason: error.reason } : { outcome: "unknown", reason: "uncertain", ...source };
@@ -242,15 +254,27 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
         const steerText = !p.mode && p.workbench && !workbenchOpenerOnly(p.workbench)
           ? workbenchSteerText(p.conversationId, source.sourceMessageId, p.workbench, p.text)
           : p.text;
+        const split = createSteerSplitCoordinator({
+          bridge,
+          engine,
+          isCurrentTurn,
+          splitRunCard: run.splitRunCard,
+          splitAnchor: { ...(p.messageId ? { afterMessageId: p.messageId } : {}), afterClientMsg: { userId: p.userId, requestId: p.requestId } },
+          mode: p.mode,
+          ...(p.mode ? { reportNativeProgress: progressReporter(p) } : {}),
+          ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {
+            reportOutcome: application => {
+              // The transport journals this observation for reconnect. It changes
+              // only the original input receipt and never delivers new work.
+              void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
+            },
+          } : {}),
+        });
         const accepted = await bridge.steerActiveTurn!({ chatId: stableCoreNumericId(conversationKey), conversationKey,
           text: steerText, isCurrentTurn, throwOnError: true,
-          ...(p.mode ? { nativeInput: { id: nativeId(p.userId, p.requestId), onProgress: progressReporter(p) } } : {}),
-          ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? { onOutcome: application => {
-            // The transport journals this observation for reconnect. It changes
-            // only the original input receipt and never delivers new work.
-            void channel.transport.request("steer.outcome", { conversationId: p.conversationId, userId: p.userId, requestId: p.requestId, targetId: p.targetId, application }).catch(() => channel.transport.options.onWarning?.("steering_outcome_delivery_failed"));
-          } } : {}),
+          ...(p.mode ? { nativeInput: { id: nativeId(p.userId, p.requestId), onProgress: split.onNativeProgress } } : { onOutcome: split.onOutcome }),
         });
+        if (accepted) await split.onAccepted();
         return accepted ? { outcome: "accepted", ...source } : { outcome: "rejected", reason: "not_ready" };
       } catch (error) {
         return error instanceof EngineSteeringRejectedError

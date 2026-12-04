@@ -55,6 +55,7 @@ export interface RejectEvent {
     reason: RejectReason;
 }
 export interface CardActionEvent {
+    receiptId?: string;
     messageId: string;
     chatId: string;
     operator: {

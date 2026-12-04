@@ -1182,6 +1182,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   /** Ordinary sends may be taken in by the running turn (see steerActiveTurn);
    * per worker readiness is supportsSessionSteering. */
   readonly inFlightSendBehavior = "steer" as const;
+  readonly reportsSteerOutcome = true as const;
   private readonly childEnv: NodeJS.ProcessEnv;
   private readonly spawnClaude: SpawnClaude;
   private readonly instructionsPath: string | undefined;

@@ -87,7 +87,7 @@ interface GoalWatcher {
 
 interface PendingSteer {
   text: string;
-  onOutcome?: (outcome: SteeringApplication) => void;
+  onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void;
   confirmed: boolean;
   settled: boolean;
   appliedFromStream?: boolean;
@@ -110,8 +110,13 @@ interface ActiveOmpTurn {
   manualCompaction?: true;
   nativeSpeedCommand?: true;
   input: CodexUserMessageInput;
+  originalPromptText: string;
+  sawOriginalUserMessage: boolean;
+  hadLiveSplit: boolean;
   textChunks: string[];
+  segmentTextChunks: string[];
   finalText?: string;
+  segmentFinalText?: string;
   thinkingChunks: string[];
   commandOutputs: string[];
   usage: { inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; hasData: boolean };
@@ -535,6 +540,7 @@ function confirmedOmpTodo(result: unknown): RunPlanItem[] | undefined {
  */
 export class OmpRpcAdapter implements CodexAdapter {
   readonly inFlightSendBehavior = "steer" as const;
+  readonly reportsSteerOutcome = true as const;
   readonly acceptsHostSessionKeyForSide = true;
   readonly turnRuntimeLimitMs: number | null = null;
   private readonly store: OmpSessionStore;
@@ -1277,7 +1283,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       if (steer.settled || (status === "dropped" && !steer.confirmed)) continue;
       steer.settled = true;
       if (status === "applied") {
-        steer.onOutcome?.({ status: "applied", via: "fold" });
+        steer.onOutcome?.({ status: "applied", via: "fold" }, { live: false });
       } else {
         steer.onOutcome?.({ status: "dropped", reason: reason ?? "stopped" });
       }
@@ -1310,7 +1316,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     for (const steer of turn.pendingSteers) {
       if (steer.settled || !steer.confirmed || !consume(steer.text.trim())) continue;
       steer.settled = true;
-      steer.onOutcome?.({ status: "applied", via: "fold" });
+      steer.onOutcome?.({ status: "applied", via: "fold" }, { live: false });
     }
   }
 
@@ -1438,7 +1444,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     // Take the history boundary before sending the prompt. OMP can append
     // assistant entries before a read issued from message_start is answered.
     let historyInput: OmpHistoryInput | undefined;
-    if (input.onEngineEvent && !isAuthorizedOmpSlash) {
+    if (!isAuthorizedOmpSlash) {
       const before = await worker.client.command<{ entries: OmpSessionEntry[]; leafId: string | null }>({ type: "get_entries" }, 1500)
         .then(r => r.data).catch(() => undefined);
       if (Array.isArray(before?.entries) && (before.leafId === null || activeEntryBranch(before.entries, before.leafId).length > 0)) {
@@ -1458,9 +1464,13 @@ export class OmpRpcAdapter implements CodexAdapter {
         promptId,
         ...(nativeSpeedCommand ? { nativeSpeedCommand: true as const } : {}),
         input,
+        originalPromptText: promptText,
+        sawOriginalUserMessage: false,
+        hadLiveSplit: false,
         historyInput,
         promptText,
         textChunks: [],
+        segmentTextChunks: [],
         thinkingChunks: [],
         commandOutputs: [],
         usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0, hasData: false },
@@ -1777,7 +1787,11 @@ export class OmpRpcAdapter implements CodexAdapter {
     const turn: ActiveOmpTurn = {
       manualCompaction: true,
       input,
+      originalPromptText: "",
+      sawOriginalUserMessage: true,
+      hadLiveSplit: false,
       textChunks: [],
+      segmentTextChunks: [],
       thinkingChunks: [],
       commandOutputs: [],
       usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0, hasData: false },
@@ -1849,7 +1863,7 @@ export class OmpRpcAdapter implements CodexAdapter {
   /** Native CodexAdapter mid-turn steering (aligned with Codex, Claude, and Pi). */
   async steerActiveTurn(
     sessionId: string,
-    input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication) => void },
+    input: { text: string; throwOnError?: boolean; onOutcome?: (outcome: SteeringApplication, meta?: { live?: boolean }) => void },
   ): Promise<boolean> {
     const reject = (reason: EngineSteeringRejectedError["reason"]): boolean => {
       if (input.throwOnError) throw new EngineSteeringRejectedError(reason);
@@ -2579,7 +2593,10 @@ export class OmpRpcAdapter implements CodexAdapter {
       if (match) {
         match.appliedFromStream = true;
         match.settled = true;
-        match.onOutcome?.({ status: "applied", via: "fold" });
+        turn.hadLiveSplit = true;
+        turn.segmentFinalText = undefined;
+        turn.segmentTextChunks = [];
+        match.onOutcome?.({ status: "applied", via: "fold" }, { live: true });
       }
       return;
     }
@@ -2590,6 +2607,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       const sub = event.assistantMessageEvent as { type?: unknown; delta?: unknown };
       if (sub.type === "text_delta" && typeof sub.delta === "string") {
         turn?.textChunks.push(sub.delta);
+        if (turn?.hadLiveSplit) turn.segmentTextChunks.push(sub.delta);
         void emit?.({ type: "assistant_text", text: sub.delta, delta: true });
       } else if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
         turn?.thinkingChunks.push(sub.delta);
@@ -2599,7 +2617,10 @@ export class OmpRpcAdapter implements CodexAdapter {
     }
     if (event.type === "message_end" && event.message && (event.message as { role?: unknown }).role === "assistant") {
       const text = extractMessageText(event.message);
-      if (turn && text) turn.finalText = text;
+      if (turn && text) {
+        turn.finalText = text;
+        if (turn.hadLiveSplit) turn.segmentFinalText = text;
+      }
       const usage = extractMessageUsage(event.message);
       if (turn && usage) {
         turn.usage.hasData = true;
@@ -2751,7 +2772,9 @@ export class OmpRpcAdapter implements CodexAdapter {
       return;
     }
 
-    const text = (turn.finalText || turn.textChunks.join("") || turn.commandOutputs.join("\n")).trim();
+    const text = turn.hadLiveSplit
+      ? (turn.segmentFinalText || turn.segmentTextChunks.join("") || "").trim()
+      : (turn.finalText || turn.textChunks.join("") || turn.commandOutputs.join("\n")).trim();
 
     // Keep worker.activeTurn occupied until metadata refresh and resolution finish so no concurrent turn interleaves!
     const finalizeAsync = async () => {
@@ -2800,7 +2823,12 @@ export class OmpRpcAdapter implements CodexAdapter {
         if (worker.activeTurn === turn) worker.activeTurn = undefined;
         worker.lastUsedAt = Date.now();
       }
-      turn.resolve({ sessionId: worker.sessionKey, text, ...(usage ? { usage } : {}) });
+      turn.resolve({
+        sessionId: worker.sessionKey,
+        text,
+        ...(turn.hadLiveSplit ? { finalTextScope: "segment" as const } : {}),
+        ...(usage ? { usage } : {}),
+      });
     };
     void finalizeAsync();
   }
@@ -3010,6 +3038,17 @@ export class OmpRpcAdapter implements CodexAdapter {
         ...(timedOut ? { timedOut: true } : {}),
       });
     };
+    const markAskSplitIfActive = () => {
+      // Core splits the native reply card after a blocking AskUserQuestion
+      // whenever the turn/request is not aborted. Track the post-ask segment
+      // boundary so subsequent assistant message_end replies keep
+      // finalTextScope: "segment" and never lose repeated headings.
+      if (turn && !turn.settled && !abortSignal.aborted) {
+        turn.hadLiveSplit = true;
+        turn.segmentTextChunks = [];
+        turn.segmentFinalText = "";
+      }
+    };
 
     try {
       if (req.method === "confirm") {
@@ -3058,6 +3097,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -3092,6 +3132,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -3151,6 +3192,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;
@@ -3208,6 +3250,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           sessionId: worker.sessionKey,
           abortSignal,
         });
+        markAskSplitIfActive();
         if (!worker.pendingUi.delete(req.id) || abortSignal.aborted || decision.behavior !== "allow") {
           sendCancelled();
           return;

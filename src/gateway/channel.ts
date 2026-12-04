@@ -25,7 +25,7 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import type { CardActionEvent, CommentEvent, NormalizedMessage, RejectEvent } from "../core/channel-events.js";
 import { z } from "zod";
-import { CHUNK_BYTES, blocksText, conversationSchema, messageSchema, type Block, type CardElement, type Conversation, type Json, type Message } from "../client-protocol/index.js";
+import { CHUNK_BYTES, blocksText, conversationSchema, idSchema, messageSchema, type Block, type CardElement, type Conversation, type Json, type Message } from "../client-protocol/index.js";
 import { newId } from "../hub/store.js";
 import { withChannelProfile } from "./platform-profile.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
@@ -87,6 +87,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   private runWriter: GatewayRunWriter;
   private scopedRunWriter: GatewayRunWriter;
   private readonly updates = new Map<string, Promise<void>>();
+  private segmentCardSeq = 0;
   private readonly tasks = new Set<Promise<void>>();
   private receiveMessage!: (message: Message, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
   prepareConversation?: CoreRuntimeChannelLike["prepareConversation"];
@@ -213,7 +214,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         return this.receipts.run(`interaction:${data.receiptId}`, async () => {
         const selected = data.values[data.name ?? data.actionId];
         const action = { tag: data.tag, name: data.name, value: data.value, ...(typeof selected === "string" ? { option: selected } : {}), ...(Array.isArray(selected) ? { options: selected } : {}), form_value: data.values };
-        const event: CardActionEvent = { chatId: data.conversationId, messageId: data.messageId, operator: { openId: `gwuser_${data.userId}` }, action, raw: { event: { action }, action } };
+        const event: CardActionEvent = { receiptId: data.receiptId, chatId: data.conversationId, messageId: data.messageId, operator: { openId: `gwuser_${data.userId}` }, action, raw: { event: { action }, action } };
         await context.run({ conversationId: data.conversationId, messageId: data.messageId }, async () => { for (const listener of this.events.listeners("cardAction")) await (listener as (event: CardActionEvent) => Promise<void>)(event); });
         return null;
         });
@@ -527,7 +528,16 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const raw = z.record(z.string(), z.unknown()).parse(card);
     // Always consume producer-only grouping: translation would otherwise keep it
     // as an unknown property and bypass the Hub capability gate.
-    const { appRun, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    const { appRun, appRunSegment, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    const runSegmentAnchor = z.object({
+      afterMessageId: idSchema.optional(),
+      afterActionId: idSchema.optional(),
+      afterClientMsg: z.object({ userId: idSchema, requestId: idSchema }).strict().optional(),
+    }).strict();
+    const runSegment = runSegmentAnchor.extend({
+      index: z.number().int().nonnegative(),
+      priorAnchors: z.array(runSegmentAnchor).max(64).optional(),
+    }).strict().safeParse(appRunSegment);
     let translated = translateCard(fallback, () => this.transport.options.onWarning?.("card_property_preserved"));
     const queue = queueNoticeSchema.safeParse(appQueue);
     if (queue.success) translated = { ...translated, extra: { ...translated.extra, appQueue: queue.data } };
@@ -613,11 +623,23 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // scoped summary. Each member keeps its own message, journal and status.
     const group = scopesSupported && bundle.background && background.success && background.data.origin === "bound" && this.transport.capabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY)
       ? backgroundTaskGroupSourceSchema.safeParse(appScopedGroup) : undefined;
-    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
+    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), ...(!bundle.background && runSegment.success ? { nativeRunSegment: runSegment.data } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {
-    const input = inputSchema.parse(raw); const blocks: Block[] = []; const id = newId("msg");
+    const input = inputSchema.parse(raw); const blocks: Block[] = [];
+    const segmentIndex = (() => {
+      if (!input.card || typeof input.card !== "object" || Array.isArray(input.card)) return undefined;
+      const seg = (input.card as { appRunSegment?: { index?: unknown } }).appRunSegment;
+      return typeof seg?.index === "number" && Number.isInteger(seg.index) && seg.index > 0 ? seg.index : undefined;
+    })();
+    // Continuation cards use monotonically ordered `msg_z<index>_<hex>` IDs
+    // (lexicographically greater than standard `msg_<hex>` IDs and ordered by
+    // segment index) so Hub `(created_at, id)` and App `compareMessages` agree
+    // even when adjacent messages share the exact same millisecond.
+    const id = segmentIndex !== undefined
+      ? newId(`msg_z${String(segmentIndex).padStart(6, "0")}_${String(++this.segmentCardSeq).padStart(6, "0")}`)
+      : newId("msg");
     let widgetFallback: Block | undefined;
     if (input.widget !== undefined) {
       const widget = validateWidget(input.widget);
@@ -747,7 +769,25 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const controller: CoreStreamControllerLike = { messageId: result.messageId, current: input.card.initial, update: async (next) => { controller.current = typeof next === "function" ? next(controller.current) : next; await this.updateCard(result.messageId, controller.current); } };
     await input.card.producer(controller); return result;
   }
-  async recallMessage(id: string): Promise<void> { const message = await this.message(id); await this.transport.request("publish", { id, conversationId: message.conversationId, blocks: [], status: "deleted", version: message.version + 1 }); this.forgetMessage(id); }
+  async recallMessage(id: string): Promise<void> {
+    const message = await this.message(id);
+    let published = messageSchema.parse(await this.transport.request("publish", {
+      id, conversationId: message.conversationId, blocks: [], status: "deleted", version: message.version + 1,
+    }));
+    if (published.status !== "deleted") {
+      // Hub version advanced (e.g. atomic auto-seal before recall or restart
+      // recovery) while Gateway held a stale cached version; retry once against
+      // the returned current Hub version and verify the tombstone took effect.
+      published = messageSchema.parse(await this.transport.request("publish", {
+        id, conversationId: published.conversationId, blocks: [], status: "deleted", version: published.version + 1,
+      }));
+      if (published.status !== "deleted") {
+        this.rememberMessage(published);
+        throw new Error("recall_not_applied");
+      }
+    }
+    this.forgetMessage(id);
+  }
   async addReaction(id: string, emojiType: string): Promise<string> { const message = await this.message(id); const reactionId = newId("reaction"); await this.transport.request("reaction", { conversationId: message.conversationId, payload: { messageId: id, emojiType, reactionId, removed: false } }); return reactionId; }
   async removeReaction(id: string, reactionId: string): Promise<void> { const message = await this.message(id); await this.transport.request("reaction", { conversationId: message.conversationId, payload: { messageId: id, reactionId, removed: true } }); }
   async removeReactionByEmoji(id: string, emojiType: string): Promise<boolean> { await this.removeReaction(id, emojiType); return true; }
