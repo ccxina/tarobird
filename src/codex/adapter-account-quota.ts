@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { openSync, readSync, readdirSync, fstatSync, statSync, closeSync, constants, type BigIntStats } from "node:fs";
+import { openSync, readSync, writeFileSync, linkSync, renameSync, unlinkSync, readdirSync, fstatSync, lstatSync, statSync, closeSync, constants, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -201,14 +201,102 @@ function codexCredentialConfig(text: string): { entries: unknown; opaque: boolea
   }
 }
 
+const QUOTA_SCOPE_KEY_BYTES = 32;
+const QUOTA_SCOPE_KEY_FILE = "quota-scope.key";
+
+function readScopeKeyFile(keyPath: string): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    if (lstatSync(keyPath).isSymbolicLink()) return undefined;
+    fd = openSync(keyPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size < QUOTA_SCOPE_KEY_BYTES || stat.size > 128) return undefined;
+    const raw = Buffer.allocUnsafe(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const n = readSync(fd, raw, offset, stat.size - offset, offset);
+      if (!n) break;
+      offset += n;
+    }
+    if (offset !== stat.size) return undefined;
+    if (raw.length === QUOTA_SCOPE_KEY_BYTES) return raw;
+    const text = raw.toString("utf8").trim();
+    if (/^[0-9a-f]{64}$/i.test(text)) return Buffer.from(text, "hex");
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+type LoadedScopeKey = { key: Buffer; persisted: boolean };
+
+/** Stable per-Bot HMAC key stored beside config.json (0600) so unchanged logins
+ * produce the same opaque revision across Host/Bot restarts without ever
+ * exposing unsalted credential hashes or paths (#329).
+ *
+ * If an existing regular `quota-scope.key` is corrupted (e.g. 0 bytes after a
+ * crash), atomically replace it once so subsequent restarts stay stable. Never
+ * follow or overwrite symlinks/directories; if persistence still fails, report
+ * `persisted: false` so capture fails closed (`scope_unverifiable`) instead of
+ * emitting a ready snapshot with an ephemeral revision that wipes on restart. */
+function loadOrCreateScopeKey(configPath: string | undefined): LoadedScopeKey {
+  if (!configPath) return { key: randomBytes(QUOTA_SCOPE_KEY_BYTES), persisted: true };
+  const dir = path.dirname(configPath);
+  const keyPath = path.join(dir, QUOTA_SCOPE_KEY_FILE);
+  const existing = readScopeKeyFile(keyPath);
+  if (existing) return { key: existing, persisted: true };
+  const generated = randomBytes(QUOTA_SCOPE_KEY_BYTES);
+  const tmpPath = path.join(dir, `.${QUOTA_SCOPE_KEY_FILE}.${randomBytes(8).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpPath, generated.toString("hex") + "\n", { flag: "wx", mode: 0o600 });
+    try {
+      linkSync(tmpPath, keyPath);
+      return { key: generated, persisted: true };
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "EEXIST") {
+        const raced = readScopeKeyFile(keyPath);
+        if (raced) return { key: raced, persisted: true };
+        try {
+          const st = lstatSync(keyPath);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            renameSync(tmpPath, keyPath);
+            const repaired = readScopeKeyFile(keyPath);
+            if (repaired) return { key: repaired, persisted: true };
+          }
+        } catch { /* fall through to unpersisted */ }
+      }
+      return { key: generated, persisted: false };
+    }
+  } catch {
+    return { key: generated, persisted: false };
+  } finally {
+    try { unlinkSync(tmpPath); } catch { /* already cleaned or never created */ }
+  }
+}
+
 /** Private in-memory scope guard. No credential values, hashes or file paths are emitted to logs/public DTOs. */
 export class AdapterQuotaCache {
   readonly proofKey = randomBytes(32);
+  private scopeKey: Buffer;
+  private scopeKeyPersisted: boolean;
   private cached?: { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof; proofKeyHex?: string };
-  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform) {}
+  constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform) {
+    const loaded = loadOrCreateScopeKey(configPath);
+    this.scopeKey = loaded.key;
+    this.scopeKeyPersisted = loaded.persisted;
+  }
 
   capture(workerGeneration: string): AdapterQuotaScope {
-    const digest = (value: unknown) => createHmac("sha256", this.proofKey).update(JSON.stringify(value)).digest("hex");
+    if (!this.scopeKeyPersisted && this.configPath) {
+      const retry = loadOrCreateScopeKey(this.configPath);
+      if (retry.persisted) {
+        this.scopeKey = retry.key;
+        this.scopeKeyPersisted = true;
+      }
+    }
+    const digest = (value: unknown) => createHmac("sha256", this.scopeKey).update(JSON.stringify(value)).digest("hex");
     const home = resolvePlatformHome(this.env, this.platform);
     const engineHome = this.engine === "codex"
       ? readPlatformEnv(this.env, "CODEX_HOME", this.platform)?.trim() || path.join(home, ".codex")
@@ -300,9 +388,13 @@ export class AdapterQuotaCache {
           kimiEnv("KIMI_CODE_REGION") ?? "",
           kimiEnv("KIMI_REGION") ?? "",
         ];
+        // Only engine identity from config.json affects Kimi auth scope; editing unrelated Bot
+        // settings (model, effort, locale, workspace) must not drop a saved Kimi quota snapshot (#329).
+        const botEngine = configured ? jsonRecord(configured).engine : undefined;
+        const kimiConfigScope = typeof botEngine === "string" ? botEngine : "";
         authMode = hasApiKeyOnly ? "api_key" : "subscription";
         verifiable = true;
-        material = [this.executable, engineHome, configured, credDirs, metaFiles, envFlags];
+        material = [this.executable, engineHome, kimiConfigScope, credDirs, metaFiles, envFlags];
       } else {
         const geminiHome = path.join(home, ".gemini");
         const settings = readBounded(path.join(engineHome, "settings.json"));
@@ -326,6 +418,9 @@ export class AdapterQuotaCache {
     } catch {
       // A failed identity read invalidates the cache; it is never equivalent to an empty/default identity.
       material = [this.executable, engineHome, "unverifiable"];
+      verifiable = false;
+    }
+    if (!this.scopeKeyPersisted) {
       verifiable = false;
     }
     const credentialRevision = digest(material);
