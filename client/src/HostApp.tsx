@@ -839,11 +839,8 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       const data = dataFor(entry.host.id); if (!entry.connection || !data) return [];
       const match = unreadMatchesByHost.get(entry.host.id);
       const host = { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...data, conversations: match ? match.conversations : data.conversations, viewingHistory: viewingHistory(entry) };
-      const hostRetained = board?.selection(entry.host.id, entry.host.registrationId).selected;
-      const retainedIds = match && activeInboxFilter !== "working"
-        ? (hostRetained ? new Set([...hostRetained, ...match.matchingIds]) : match.matchingIds)
-        : hostRetained;
-      return [{ ...host, ...navigationItems(host, preferences.showDisconnectedBots, retainedIds) }];
+      const boardSelection = board?.selection(entry.host.id, entry.host.registrationId).selected;
+      return [{ ...host, ...navigationItems(host, preferences.showDisconnectedBots, boardSelection) }];
     })).filter(row => {
       if (!row.globallyPinned) return false;
       const match = unreadMatchesByHost.get(row.hostId);
@@ -855,7 +852,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
         const match = unreadMatchesByHost.get(entry.host.id);
         if (!entry.connection || !data || !match) return false;
         const host = { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...data, conversations: match.conversations, viewingHistory: viewingHistory(entry) };
-        const listed = navigationItems(host, preferences.showDisconnectedBots, activeInboxFilter === "working" ? undefined : match.matchingIds);
+        const listed = navigationItems(host, preferences.showDisconnectedBots);
         return buildConversationRows([{ ...host, conversations: listed.conversations }]).some(
           row => !row.globallyPinned && (match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id)),
         );
