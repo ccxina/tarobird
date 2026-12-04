@@ -110,6 +110,9 @@ export class HubDatabase {
         if (!teamworkRunColumns.some(c => c.name === "headless")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN headless INTEGER");
         if (!teamworkRunColumns.some(c => c.name === "retry_claim_id")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN retry_claim_id TEXT");
         const messageColumns = await result.all<{ name: string }>("PRAGMA table_info(messages)");
+        // Nullable message-local metadata. Existing rows keep ordinary version
+        // semantics, and physical message removal also removes the marker.
+        if (!messageColumns.some(c => c.name === "auto_sealed_version")) await result.exec("ALTER TABLE messages ADD COLUMN auto_sealed_version INTEGER");
         if (!messageColumns.some(c => c.name === "teamwork_context_json")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_context_json TEXT");
         if (!messageColumns.some(c => c.name === "history_json")) await result.exec("ALTER TABLE messages ADD COLUMN history_json TEXT");
         if (!messageColumns.some(c => c.name === "bot_source_json")) await result.exec("ALTER TABLE messages ADD COLUMN bot_source_json TEXT");
