@@ -22,7 +22,8 @@ import { FontSizeSlider } from "./FontSizeSlider.js";
 import { LayoutDensityPicker } from "./LayoutDensityPicker.js";
 import { useBackAction } from "./back-navigation.js";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
-import { AudioLines, Watch, Bell, Database, FolderOpen, Check, ChevronLeft, ChevronRight, Globe, Info, Link, Monitor, MonitorCog, Plus, Puzzle, QrCode, ScanLine, Settings2, ShieldCheck, Gauge, X } from "lucide-react";
+import { AudioLines, Watch, Bell, Database, FolderOpen, Check, ChevronLeft, ChevronRight, Globe, Info, Keyboard, Link, Monitor, MonitorCog, Plus, Puzzle, QrCode, ScanLine, Settings2, ShieldCheck, Gauge, X } from "lucide-react";
+import { KeyboardShortcutsSettings } from "./KeyboardShortcutsSettings.js";
 import { PluginsView } from "./PluginsPanel.js";
 import { getPluginRegistry, resolvePluginScopeId } from "./plugin-registry.js";
 import { ConnectionPanel } from "./ConnectionPanel.js";
@@ -54,7 +55,7 @@ import { AboutSettings, type AboutNavigationState } from "./AboutSettings.js";
 import { LoadBalancingSettings } from "./LoadBalancingSettings.js";
 import { CloudMembershipSettings, useCloudAccountSurface } from "./CloudMembershipSettings.js";
 
-type Section = "appleWatch" | "workbench" | "plugins" | "backups" | "general" | "network" | "notifications" | "devices" | "botMessages" | "voice" | "engines" | "quota" | "about" | "cloudAccount";
+type Section = "appleWatch" | "workbench" | "plugins" | "backups" | "general" | "shortcuts" | "network" | "notifications" | "devices" | "botMessages" | "voice" | "engines" | "quota" | "about" | "cloudAccount";
 /** `created_at`/`last_seen` come from the host; 0 or missing means never recorded. */
 type Device = { id: string; name: string; nameSource?: "host"; platform: string; revoked: number; created_at?: number | string | null; last_seen?: number | string | null };
 /** Messages appear beside the control that produced them, not at the page end. */
@@ -173,6 +174,7 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
   const quotaPage = engineQuotaPageVisible(state.user?.role);
   const sections = [
     { id: "general" as const, title: t("通用"), detail: t("语言、外观与个人头像"), icon: Settings2 },
+    ...(!phone ? [{ id: "shortcuts" as const, title: t("快捷键"), detail: t("桌面语音与常用操作快捷键"), icon: Keyboard }] : []),
     { id: "engines" as const, title: t("引擎程序"), detail: t("检测 CLI 与手动指定程序路径"), icon: Monitor },
     ...(quotaPage ? [{ id: "quota" as const, title: t("模型额度"), detail: t("原生剩余额度与重置时间"), icon: Gauge }] : []),
     { id: "network" as const, title: t("网络与连接"), detail: t("连接线路、VPS 与主机组网"), icon: Globe },
@@ -187,7 +189,7 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
     { id: "botMessages" as const, title: t("Bot 消息授权"), detail: t("管理本机与跨主机 Bot 的直接消息权限"), icon: Link },
     { id: "about" as const, title: t("关于"), detail: t("版本、协议与开源致谢"), icon: Info },
   ];
-  useEffect(() => { if (section === "quota" && !quotaPage) { setSection("general"); setOverview(true); } }, [section, quotaPage]);
+  useEffect(() => { if ((section === "quota" && !quotaPage) || (section === "shortcuts" && phone)) { setSection("general"); setOverview(true); } }, [section, quotaPage, phone]);
   const requestClose = () => {
     if (settingsBusy || busy) return;
     if (dirty) { setConfirmation({ kind: "discard" }); return; }
@@ -476,6 +478,7 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
           <LoadBalancingSettings value={preferences.loadBalancing} onChange={loadBalancing => update({ ...preferences, loadBalancing })} active={section === "network" && (!phone || !overview)}/>
         </section>
         <section hidden={section !== "engines"} aria-label={t("引擎程序")}><h3>{t("引擎程序")}</h3><EngineSettings key={connection.identity.hubPublicKey} connection={connection} active={section === "engines" && (!phone || !overview)} onDirty={setEngineDirty} onBusy={setEngineBusy}/></section>
+        {!phone && <section hidden={section !== "shortcuts"} aria-label={t("快捷键")}><h3>{t("快捷键")}</h3><KeyboardShortcutsSettings active={section === "shortcuts" && !overview}/></section>}
         {quotaPage && <section hidden={section !== "quota"} aria-label={t("模型额度")}><h3>{t("模型额度")}</h3><EngineQuota key={connection.identity.hubPublicKey} connection={connection} active={section === "quota" && (!phone || !overview)}/></section>}
         <section hidden={section !== "workbench"} aria-label={t("工作台文件")}><h3>{t("工作台文件")}</h3><WorkbenchLibrary connection={connection} active={section === "workbench" && (!phone || !overview)} onBusy={setLibraryBusy} onOpened={close} openLocalFile={openWorkbenchFile}/></section>
         <section hidden={section !== "plugins"} aria-label={t("插件市场")}><h3>{t("插件市场")}</h3><PluginsView platform={phone ? "phone" : "desktop"} registry={(() => { const scope = resolvePluginScopeId(connection.identity.hubPublicKey, state.user?.id, connection.identity.deviceId); return scope ? getPluginRegistry(scope) : null; })()} connection={connection} backActionRef={pluginsBackRef} onOpenContribution={onOpenPluginContribution ? (pluginId, contributionId, kind, title) => { close(); onOpenPluginContribution(pluginId, contributionId, kind, title); } : undefined}/></section>

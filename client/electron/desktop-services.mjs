@@ -25,6 +25,7 @@ const schemas = {
   desktop_context_menu: z.object({ items: z.array(z.object({ item: z.enum([...Object.keys(menus), 'Separator']), text: z.string().max(80).optional() }).strict()).min(1).max(12), point }).strict(),
   desktop_open_url: z.object({ url: z.string().max(8192) }).strict(),
   desktop_launch_links: empty, desktop_autostart_get: empty, desktop_autostart_set: enabled,
+  desktop_set_global_shortcut: z.object({ action: z.enum(['show_app']), accelerator: z.string().min(1).max(80) }).strict(),
   unread_count: z.object({ count: z.number().int().min(0).max(1000000) }).strict(), desktop_notification_settings: empty, desktop_network_settings: empty,
 };
 
@@ -37,11 +38,11 @@ export function externalURL(raw) {
 /** Main-owned OS operations. No renderer-selected executable, IPC channel,
  * filesystem root, arbitrary shell, or BrowserWindow object crosses the bridge. */
 export class DesktopServices {
-  constructor(window, electron, { platform = process.platform, launchLinks = () => [], addon, badgeChanged = () => {}, migration, autostart, updater, restart, reveal, devTools = false, screenService, cloudAccountOrigin } = {}) {
+  constructor(window, electron, { platform = process.platform, launchLinks = () => [], addon, badgeChanged = () => {}, migration, autostart, setGlobalShortcut, updater, restart, reveal, devTools = false, screenService, cloudAccountOrigin } = {}) {
     this.window = window; this.electron = electron; this.platform = platform; this.launchLinks = launchLinks;
     this.files = new DesktopFiles(window, electron, { platform, ...(addon ? { mark: file => addon.markSavedFile(file) } : {}) });
     this.addon = addon; this.screenService = screenService; this.screenEpoch = 0;
-    this.badgeChanged = badgeChanged; this.migration = migration; this.autostart = autostart;
+    this.badgeChanged = badgeChanged; this.migration = migration; this.autostart = autostart; this.setGlobalShortcut = setGlobalShortcut;
     this.updater = updater; this.installPrepared = false;
     this.updates = updater && new DesktopUpdates(window, updater, {
       beforeInstall: async () => {
@@ -173,6 +174,9 @@ export class DesktopServices {
       case 'desktop_autostart_set':
         if (!this.autostart) throw new Error('autostart_requires_installed_app');
         await this.autostart.set(args.enabled); return null;
+      case 'desktop_set_global_shortcut':
+        if (!this.setGlobalShortcut) throw new Error('global_shortcut_unavailable');
+        return this.setGlobalShortcut(args.action, args.accelerator);
       case 'unread_count':
         if (this.platform === 'win32') {
           this.unreadBadge ??= windowsUnreadBadge(this.electron.nativeImage);

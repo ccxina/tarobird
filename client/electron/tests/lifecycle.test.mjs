@@ -132,3 +132,41 @@ test('a rejected quit preparation never authorizes exit or a deferred restart', 
   assert.equal(cancelled, 1); assert.equal(f.events.filter(e => e[0] === 'quit-request').length, 1);
   f.app.emit('will-quit'); assert.equal(f.events.some(e => e[0] === 'relaunch'), false);
 });
+
+test('setGlobalShortcut updates show_app live and preserves the previous binding on OS registration failure (#191)', async () => {
+  const registered = new Map();
+  const app = new EventEmitter(), window = new EventEmitter();
+  Object.assign(app, { isReady: () => true, getLocale: () => 'en', quit() {}, relaunch() {}, setAsDefaultProtocolClient() {} });
+  Object.assign(window, { webContents: Object.assign(new EventEmitter(), { send() {} }), isDestroyed: () => false, isMinimized: () => false, show() {}, focus() {}, hide() {} });
+  const lifecycle = installDesktopLifecycle({
+    app,
+    Menu: { buildFromTemplate: v => v, setApplicationMenu() {} },
+    globalShortcut: {
+      register(acc, cb) {
+        if (acc === 'CommandOrControl+Shift+Y') return false;
+        registered.set(acc, cb);
+        return true;
+      },
+      unregister(acc) { registered.delete(acc); },
+      unregisterAll() { registered.clear(); },
+    },
+    dialog: { showMessageBoxSync: () => 0, showMessageBox: async () => {} },
+  }, { production: true, addon: { initializeNotifications() {}, notificationActivationArgs() {} }, createWindow: async () => window });
+  await lifecycle.start();
+  assert.equal(registered.has('CommandOrControl+Shift+T'), true);
+
+  // OS rejection keeps the old accelerator registered!
+  const failed = lifecycle.setGlobalShortcut('show_app', 'CommandOrControl+Shift+Y');
+  assert.deepEqual(failed, { ok: false, registered: true, accelerator: 'CommandOrControl+Shift+T' });
+  assert.equal(registered.has('CommandOrControl+Shift+T'), true);
+
+  // Valid rebind registers new before unregistering old.
+  const updated = lifecycle.setGlobalShortcut('show_app', 'CommandOrControl+Shift+U');
+  assert.deepEqual(updated, { ok: true, registered: true, accelerator: 'CommandOrControl+Shift+U' });
+  assert.equal(registered.has('CommandOrControl+Shift+U'), true);
+  assert.equal(registered.has('CommandOrControl+Shift+T'), false);
+
+  // Emergency screen-sharing stop shortcut is strictly reserved (both canonical and legacy forms).
+  assert.throws(() => lifecycle.setGlobalShortcut('show_app', 'Control+Alt+Command+Escape'), /shortcut_reserved/);
+  assert.throws(() => lifecycle.setGlobalShortcut('show_app', 'CommandOrControl+Control+Alt+Escape'), /shortcut_reserved/);
+});

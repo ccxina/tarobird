@@ -222,3 +222,22 @@ test('Windows screenshot capture forwards normalized locale including Japanese a
     await assert.rejects(service.request('capture_screenshot', { english: true, extra: true }, () => true), /invalid_screenshot_args/);
   } finally { service.dispose(); }
 });
+
+test('desktop_set_global_shortcut enforces controller gate and strict schema (#191)', async () => {
+  assert.doesNotThrow(() => validateViewRequest({ command: 'desktop_set_global_shortcut', args: { action: 'show_app', accelerator: 'CommandOrControl+Shift+U' } }, { controller: true }));
+  assert.throws(() => validateViewRequest({ command: 'desktop_set_global_shortcut', args: { action: 'show_app', accelerator: 'CommandOrControl+Shift+U' } }), /native_controller_required/);
+  const window = new EventEmitter();
+  Object.assign(window, { isDestroyed: () => false, isVisible: () => true, isFocused: () => true, hide() {}, show() {}, focus() {}, webContents: { send() {} } });
+  const received = [];
+  const service = new DesktopServices(window, {}, {
+    setGlobalShortcut: (action, accelerator) => { received.push([action, accelerator]); return { ok: true, registered: true, accelerator }; },
+  });
+  try {
+    const res = await service.request('desktop_set_global_shortcut', { action: 'show_app', accelerator: 'CommandOrControl+Shift+U' }, () => true);
+    assert.deepEqual(res, { ok: true, registered: true, accelerator: 'CommandOrControl+Shift+U' });
+    assert.deepEqual(received, [['show_app', 'CommandOrControl+Shift+U']]);
+    await assert.rejects(service.request('desktop_set_global_shortcut', { action: 'other', accelerator: 'Alt+V' }, () => true), /invalid_desktop_args/);
+    await assert.rejects(service.request('desktop_set_global_shortcut', { action: 'show_app', accelerator: '' }, () => true), /invalid_desktop_args/);
+    await assert.rejects(service.request('desktop_set_global_shortcut', { action: 'show_app', accelerator: 'Alt+V' }, () => false), /native_document_retired/);
+  } finally { service.dispose(); }
+});
