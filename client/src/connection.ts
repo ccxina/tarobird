@@ -1492,6 +1492,9 @@ export class HubConnection {
   }
   async createConversation(frame: Extract<ClientFrame, { type: "conversation.create" | "topic.create" }>): Promise<Conversation> {
     const conversation = conversationSchema.parse(await this.http("/api/conversations", { method: "POST", body: JSON.stringify(frame), signal: timeoutSignal(20_000) }));
+    return this.cacheCreatedConversation(conversation);
+  }
+  async cacheCreatedConversation(conversation: Conversation): Promise<Conversation> {
     const current = await this.cache.seedConversation(conversation); this.update({}, true); return current;
   }
   async send(frame: ClientFrame, designComments?: WorkbenchDraft, watch?: WatchEnqueue): Promise<void> {

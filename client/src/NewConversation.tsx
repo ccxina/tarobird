@@ -1,11 +1,12 @@
 import { Avatar } from "./Avatar.js";
 import { useBotLabels } from "./BotReferences.js";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Bot as BotIcon, Folder, FolderPlus, LoaderCircle, Plus } from "lucide-react";
 import type { ClientFrame, Conversation } from "../../src/client-protocol/index.js";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { HubHttpError } from "./http-error.js";
+import { createGroupRoom, pendingGroupRoom, roomRetryAvailable } from "./group-room-creation.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { t, useLocale } from "./i18n.js";
 import { useSavedWorkspaces, WorkspaceAddForm } from "./WorkspacePicker.js";
@@ -17,6 +18,22 @@ export function NewConversation({ hostName, connection, bots, request, created, 
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
   const [title, setTitle] = useState("");
+  const [isolated, setIsolated] = useState(false);
+  const [roomReceipt, setRoomReceipt] = useState<"checking" | "ready" | "pending" | "unreadable">("checking");
+  const topicGroup = request.kind === "topic" ? request.group : undefined;
+  const mayCreateIsolated = !!topicGroup && !topicGroup.archived && !!state.user
+    && state.user.id === topicGroup.ownerId && !connection.isReadOnly;
+  const offerIsolated = mayCreateIsolated && roomRetryAvailable(connection);
+  useEffect(() => {
+    if (!mayCreateIsolated || !topicGroup) return;
+    let cancelled = false;
+    void pendingGroupRoom(connection, topicGroup.id).then(pending => {
+      if (cancelled) return;
+      setRoomReceipt(pending ? "pending" : "ready");
+      if (pending) { setIsolated(true); setTitle(pending.input.title ?? ""); }
+    }, () => { if (!cancelled) setRoomReceipt("unreadable"); });
+    return () => { cancelled = true; };
+  }, [connection, topicGroup?.id, mayCreateIsolated]);
   const [chosen, setChosen] = useState(request.kind === "topic" ? request.group.botIds : request.botId ? [request.botId] : []);
   const [workspaceOverride, setWorkspaceOverride] = useState<string>("");
   const [addingWorkspace, setAddingWorkspace] = useState(false);
@@ -28,9 +45,38 @@ export function NewConversation({ hostName, connection, bots, request, created, 
   const defaultWorkspacePath = primaryBot?.workspacePath;
   const defaultWorkspaceLabel = defaultWorkspacePath ? workspaceDisplayName(defaultWorkspacePath) : t("Bot 默认目录");
   const heading = request.kind === "topic" ? t("新建话题") : request.kind === "group" ? t("新建群组") : t("新建对话");
+  const lockedRoom = roomReceipt === "pending";
+  const checkingRoom = mayCreateIsolated && roomReceipt === "checking";
+  const canSubmit = !busy && !!chosen.length && state.status === "online" && !checkingRoom && (!isolated || offerIsolated);
   const submit = async () => {
-    if (busy) return; setBusy(true); setError("");
+    if (!canSubmit) return;
+    setBusy(true); setError("");
     const name = title.trim();
+    if (isolated && topicGroup) {
+      const roomTitle = name || t("新话题");
+      setTitle(roomTitle);
+      setRoomReceipt("pending");
+      try {
+        created(await createGroupRoom(connection, topicGroup.id, { title: roomTitle }));
+      } catch (failure) {
+        if (failure instanceof HubHttpError && ["group_member_changed", "idempotency_conflict"].includes(failure.code)) {
+          setRoomReceipt("ready");
+          setError(t("群组成员或创建记录已经变化，请核对后重新创建。"));
+        } else {
+          try {
+            const pending = await pendingGroupRoom(connection, topicGroup.id);
+            if (pending) setTitle(pending.input.title ?? roomTitle);
+            setRoomReceipt(pending ? "pending" : "ready");
+            setError(t("暂未收到创建结果，请重试。重试会继续同一次创建。"));
+          } catch {
+            setRoomReceipt("unreadable");
+            setIsolated(false);
+            setError("");
+          }
+        }
+      } finally { setBusy(false); }
+      return;
+    }
     submitted.current ??= request.kind === "topic" ? { v: 1, type: "topic.create", groupId: request.group.id, title: name || t("新话题"), clientActionId: `create_${crypto.randomUUID()}` }
       : {
         v: 1, type: "conversation.create", conversationType: request.kind, botIds: chosen,
@@ -48,7 +94,14 @@ export function NewConversation({ hostName, connection, bots, request, created, 
   };
   return <CreationDialog className="conversation-creation" title={heading} close={close} busy={busy} movable><form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
     <p className="creation-help">{request.kind === "topic" ? t("在「{0}」里开始独立话题，沿用群组的 Bot。", request.group.title) : request.kind === "group" ? t("选择已有 Bot 即可开群，一个 Bot 也可以。模型和 effort 沿用 Bot 设置。") : t("为已有 Bot 开一个新的独立对话。旧对话和记录仍然保留。")}</p>
-    <label>{request.kind === "topic" ? t("话题名称（可选）") : request.kind === "group" ? t("群组名称（可选）") : t("对话名称（可选）")}<input autoFocus maxLength={256} placeholder={t("为这段对话起个名字")} disabled={busy || !!submitted.current} value={title} onChange={(e) => setTitle(e.target.value)}/></label>
+    <label>{request.kind === "topic" ? t("话题名称（可选）") : request.kind === "group" ? t("群组名称（可选）") : t("对话名称（可选）")}<input autoFocus maxLength={256} placeholder={t("为这段对话起个名字")} disabled={busy || !!submitted.current || lockedRoom || checkingRoom} value={title} onChange={(e) => setTitle(e.target.value)}/></label>
+    {(offerIsolated || lockedRoom) && <fieldset className="topic-session-options" disabled={busy || !!submitted.current || lockedRoom || checkingRoom || roomReceipt === "unreadable"}>
+      <legend>{t("Bot 会话")}</legend>
+      <label><input type="radio" name="topic-session" checked={!isolated} onChange={() => setIsolated(false)}/><span>{t("沿用群组会话")}</span></label>
+      <label><input type="radio" name="topic-session" checked={isolated} onChange={() => setIsolated(true)}/><span>{t("为每位 Bot 新建会话")}</span></label>
+    </fieldset>}
+    {offerIsolated && roomReceipt === "unreadable" && <p className="error-text" role="alert">{t("上次独立话题的创建记录无法读取。")}</p>}
+    {isolated && !offerIsolated && <p className="error-text" role="alert">{t("此主机暂时无法确认独立话题的创建结果。")}</p>}
     {request.kind !== "topic" && <fieldset disabled={busy || !!submitted.current}><legend>{request.kind === "group" ? t("选择群组 Bot") : t("选择 Bot")}</legend>{bots.map((bot) => <label className="bot-option" key={bot.id}><input type="checkbox" checked={chosen.includes(bot.id)} onChange={(e) => setChosen((old) => e.target.checked ? request.kind === "direct" ? [bot.id] : [...old, bot.id] : old.filter((id) => id !== bot.id))}/><Avatar kind="bot" id={bot.id} name={labels.get(bot.id) ?? bot.name} size={32}/><span className="bot-option-copy"><strong>{labels.get(bot.id) ?? bot.name}</strong><small>{[bot.engine, bot.model, bot.effort].filter(Boolean).join(" · ")}</small></span><span className={`bot-option-status ${bot.online ? "online-label" : "muted"}`}>{bot.online ? t("在线") : t("离线")}</span></label>)}</fieldset>}
     {showWorkspacePicker && <div className="new-chat-workspace" role="group" aria-label={t("对话工作区")}>
       <div className="new-chat-workspace-head">
@@ -78,6 +131,6 @@ export function NewConversation({ hostName, connection, bots, request, created, 
     {!bots.length && <div className="creation-empty"><p>{t("先创建一个 Bot，之后就能快速开对话和群组。")}</p><button type="button" onClick={newBot}>{t("新建 Bot")}</button></div>}
     {chosen.some((id) => !bots.find((b) => b.id === id)?.online) && <p className="muted">{t("离线 Bot 会在上线后处理消息。")}</p>}
     {error && <p role="alert" className="error-text">{error}</p>}
-    <button className="primary full" disabled={busy || !chosen.length || connection.state.status !== "online"}>{busy ? <LoaderCircle className="spin" size={17}/> : <Plus size={17}/>} {busy ? t("正在创建…") : error ? t("重试创建") : request.kind === "group" ? t("创建群组") : request.kind === "topic" ? t("创建话题") : t("创建对话")}</button>
+    <button className="primary full" disabled={!canSubmit}>{busy ? <LoaderCircle className="spin" size={17}/> : <Plus size={17}/>} {busy ? t("正在创建…") : error || lockedRoom ? t("重试创建") : request.kind === "group" ? t("创建群组") : request.kind === "topic" ? t("创建话题") : t("创建对话")}</button>
   </form></CreationDialog>;
 }

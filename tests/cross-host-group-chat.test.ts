@@ -148,6 +148,136 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     }
   });
 
+  it("quotes only unread, visible, completed content from the addressed topic, including remote answers", async () => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    const remote = await addRemote();
+    const source = await post("ask_peer", "Find the failing case");
+    const [question] = await a.hub.crossHostGroups.sendToRemoteMembers("owner", group.id, group.id, source.message);
+    await b.hub.crossHostGroups.recordRemoteBotReply(question!.requestId, "fixture_answer", "The peer found case seven");
+    await a.hub.store.acknowledgeDelivery("bot_local", source.message.id);
+    const topic = await a.hub.store.createConversation("owner", ["bot_local"], "Other topic", "other_topic", { parentId: group.id });
+    await a.hub.store.sendMessage("owner", { conversationId: topic.id, clientMsgId: "sibling", text: "Sibling only", attachments: [] });
+    const hidden = await post("hidden_note", "Hidden note");
+    await a.hub.store.deleteMessages("owner", group.id, { messageIds: [hidden.message.id] });
+    const current = await post("next_question", "Use the finding");
+    await post("later", "Later message");
+    const binding = await a.hub.crossHostGroups.localDispatchBinding("bot_local", current.message, group);
+    expect(binding.blocked).toBe(false);
+    if (binding.blocked) throw new Error("Unexpected blocked group member");
+    expect(binding.groupSession?.sessionId).toBe(group.id);
+    expect(binding.groupSession?.contextMessages?.map(m => [m.authorName, m.text])).toEqual([[remote.nameSnapshot, "The peer found case seven"]]);
+  });
+
+  it("recovers unread context from an unindexed room and does not advance past an unsuccessful delivery", async () => {
+    const { a, group } = await deliveryFixture();
+    const send = (clientMsgId: string, text: string, mentions: string[] = []) => a.hub.store.sendMessage("owner",
+      { conversationId: group.id, clientMsgId, text, attachments: [], mentions });
+    await send("earlier", "A public observation");
+    await a.hub.store.db.run("DELETE FROM conversation_activity WHERE conversation_id=?", [group.id]);
+    await a.hub.store.db.run("DELETE FROM message_activity WHERE conversation_id=?", [group.id]);
+    const failed = await send("failed_delivery", "First attempt", ["bot_local"]);
+    await a.hub.store.acknowledgeDelivery("bot_local", failed.message.id, { outcome: "failed" });
+    const next = await send("second_delivery", "Continue", ["bot_local"]);
+    const binding = await a.hub.crossHostGroups.localDispatchBinding("bot_local", next.message, group);
+    expect(!binding.blocked && binding.groupSession?.contextMessages?.map(item => item.text))
+      .toEqual(["A public observation", "First attempt"]);
+  });
+
+  it("limits activity links to accessible, current session bindings and questions to their own room", async () => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    const groups = a.hub.crossHostGroups;
+    const remote = await addRemote();
+    const source = await post("review", "Review the public text");
+    const [question] = await groups.sendToRemoteMembers("owner", group.id, group.id, source.message);
+    await b.hub.crossHostGroups.recordRemoteBotReply(question!.requestId, "answered", "Reviewed");
+    const activity = (user: string, room = group.id) => groups.roomActivity(user, group.id, room);
+    const first = await activity("owner");
+    expect(first.bindings).toEqual([{ memberKey: remote.memberKey, sessionId: remote.sessionId, hostId: remote.hostId, hostPublicKey: b.hub.auth.publicKey }]);
+    expect(first.questions.map(q => q.id)).toEqual([question!.id]);
+    const topic = await groups.createRoom("owner", group.id, { title: "Separate room" });
+    expect((await activity("owner", topic.room.id)).questions).toEqual([]);
+    await expect(groups.roomActivity("owner", "wrong_group", topic.room.id)).rejects.toThrow("group_room_not_found");
+    const direct = await a.hub.store.createConversation("owner", ["bot_local"], "Local member session", "local_member_session");
+    await groups.addMember("owner", group.id, { botId: "bot_local", sessionId: direct.id });
+    await a.hub.store.db.run("INSERT INTO users(id,name,role) VALUES('guest','Guest','member')");
+    await expect(activity("guest")).rejects.toThrow();
+    await a.hub.store.db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES(?,'user','guest')", [group.id]);
+    expect((await activity("guest")).bindings).toEqual([]);
+    expect((await activity("owner")).bindings.map(binding => binding.sessionId)).toContain(direct.id);
+    await groups.removeMember("owner", group.id, remote.memberKey);
+    expect((await activity("owner")).questions).toEqual([]);
+  });
+
+  it("keeps earlier posts private when an unbound local member joins, leaves and rejoins", async () => {
+    const { a, group, post } = await deliveryFixture();
+    await a.hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('reviewer','Reviewer','fixture')");
+    let current = group;
+    async function setMembers(botIds: string[]) {
+      await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title, botIds, expectedBotIds: current.botIds });
+      current = (await a.hub.store.groupSettings("owner", group.id)).group;
+    }
+    await post("before_adding", "First private post");
+    await setMembers(["bot_local", "reviewer"]);
+    await post("before_leaving", "First membership");
+    await setMembers(["bot_local"]);
+    await post("between", "During absence");
+    await setMembers(["bot_local", "reviewer"]);
+    await post("after_rejoin", "Visible after rejoin");
+    const addressed = await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "ask_again", text: "Read the update", mentions: ["reviewer"], attachments: [] });
+    const binding = await a.hub.crossHostGroups.localDispatchBinding("reviewer", addressed.message, current);
+    expect(!binding.blocked && binding.groupSession?.contextMessages?.map(m => m.text)).toEqual(["Visible after rejoin"]);
+  });
+
+  it("lets one Bot finish a second group topic while the first is still working, with distinct sessions", async () => {
+    const { hub, stateDir } = await startHub("parallel-topics");
+    let resume!: () => void;
+    const held = new Promise<void>(resolve => { resume = resolve; });
+    const turns: Array<{ key?: string; text: string }> = [];
+    await connectBot(hub, stateDir, "writer", "Writer", async turn => {
+      turns.push({ key: turn.conversationKey, text: turn.text });
+      if (turn.text.includes("HELD_DRAFT")) await held;
+      return { text: "Topic finished" };
+    });
+    const group = await hub.store.createConversation("owner", ["writer"], "Editorial", "editorial", { type: "group" });
+    const first = await hub.crossHostGroups.createRoom("owner", group.id, { title: "First draft" }, undefined, "first_topic");
+    const second = await hub.crossHostGroups.createRoom("owner", group.id, { title: "Second draft" }, undefined, "second_topic");
+    const send = (room: string, clientMsgId: string, text: string) => hub.store.sendMessage("owner", { conversationId: room, clientMsgId, text, mentions: ["writer"], attachments: [] });
+    try {
+      await send(first.room.id, "first_ask", "HELD_DRAFT");
+      await waitFor(() => turns.length, n => n === 1);
+      const finished = await send(second.room.id, "second_ask", "INDEPENDENT_DRAFT");
+      await waitFor(() => hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE message_id=? AND bot_id='writer'", [finished.message.id]), row => row?.status === "accepted");
+      expect(turns).toHaveLength(2);
+      expect(turns[0]!.key).not.toBe(turns[1]!.key);
+      expect(turns[1]!.text).not.toContain("HELD_DRAFT");
+    } finally { resume(); }
+  });
+
+  it("delivers to the other addressed member while a peer request is still blocked", async () => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    await addRemote();
+    await b.hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('second','Second','fixture')");
+    await b.hub.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "second");
+    await a.hub.crossHostGroups.addMember("owner", group.id, { hostId: "peer_b", botId: "second" });
+    const transport = a.hub.crossHostGroups["transport"];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let slowStarted = false;
+    let fastAccepted = false;
+    a.hub.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+      const member = route === "/api/group-mail/deliver" && body ? JSON.parse(body).botId : undefined;
+      if (member === "bot_remote") { slowStarted = true; await gate; }
+      const result = await transport(peer, method, route, headers, body);
+      if (member === "second" && result.status === 200) fastAccepted = true;
+      return result;
+    });
+    const source = await post("fan_out", "Check both sides");
+    const delivery = a.hub.crossHostGroups.sendToRemoteMembers("owner", group.id, group.id, source.message);
+    try { await waitFor(async () => slowStarted && fastAccepted, Boolean, 1500); }
+    finally { release(); await delivery; }
+    expect((await delivery).map(q => q.status)).toEqual(["delivered", "delivered"]);
+  });
+
   it.each([false, true])("reuses partial remote room allocations after restarting the source Hub (lost reply: %s)", async lostReply => {
     const { a, b, group, addRemote } = await deliveryFixture();
     await addRemote();
@@ -1010,10 +1140,10 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(hKeep.message.id).toBeTruthy();
 
     const histRemote = await a.hub.crossHostGroups.addMember("owner", histGroup.id, { hostId: "peer_b", botId: "bot_remote", historyVisibility: { kind: "recent", count: 10 } });
-    // Post-join message MUST NOT appear in join-time backfill (joinedAfterSeq check)
+    // An ordinary post made after joining travels as unread room context, separately from join-time history.
     await a.hub.store.sendMessage("owner", { conversationId: histGroup.id, clientMsgId: "h_post_join", text: "POST_JOIN_MSG", attachments: [] });
 
-    // First delivery fails offline -> then retry must STILL include KEEP_HISTORY_MSG (not []) and exclude DELETED_SECRET_MSG, POST_JOIN_MSG, and current prompt!
+    // First delivery fails offline -> then retry must STILL include KEEP_HISTORY_MSG (not []) and exclude the deleted and current prompts.
     const capturedDeliveries: Array<{ text: string; contextMessages: Array<{ text: string }> }> = [];
     let failOnce = true;
     a.hub.crossHostGroups.setTransport(async (peer, method, routePath, headers, body) => {
@@ -1035,7 +1165,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const ctxTexts = capturedDeliveries[0]!.contextMessages.map((m) => m.text);
     expect(ctxTexts).toContain("KEEP_HISTORY_MSG");
     expect(ctxTexts).not.toContain("DELETED_SECRET_MSG");
-    expect(ctxTexts).not.toContain("POST_JOIN_MSG");
+    expect(ctxTexts).toEqual(["KEEP_HISTORY_MSG", "POST_JOIN_MSG"]);
     expect(ctxTexts).not.toContain("CURRENT_PROMPT_1");
 
     // Second question to same member must NOT re-send join-time backfill!
@@ -1290,17 +1420,18 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(payloads).toHaveLength(mode === "manual retry" ? 2 : 1);
     expect(Buffer.byteLength(payloads.at(-1)!)).toBeLessThanOrEqual(2 * MAX_FRAME_BYTES);
     const delivered = JSON.parse(payloads.at(-1)!) as { text: string; contextMessages: Array<{ text: string }> };
-    expect(delivered.text).toBe(prompt);
-    expect(delivered.contextMessages.at(-1)?.text).toBe(recent);
+    expect(delivered.text).toContain('Group member display names: ["Local","Remote"]');
+    expect(delivered.text.slice(delivered.text.indexOf("\n\n") + 2)).toBe(prompt);
+    expect(delivered.contextMessages.slice(-2).map(entry => entry.text)).toEqual([recent, "Post-join fixture"]);
     const savedHistory = delivered.contextMessages.map(entry => entry.text);
     expect(savedHistory).not.toContain("Deleted fixture");
-    expect(savedHistory).not.toContain("Post-join fixture");
+    expect(savedHistory.filter(text => text === "Post-join fixture")).toHaveLength(1);
     expect(savedHistory).not.toContain(prompt);
     expect(savedHistory.some(text => text.startsWith("old history 0 "))).toBe(false);
     const inbox = await b.hub.store.db.get<{ delivered_message_id: string }>("SELECT delivered_message_id FROM group_mail_inbox WHERE request_id=?", [result.requestId]);
     const row = await b.hub.store.db.get<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE id=? AND conversation_id=?", [inbox?.delivered_message_id, remote.sessionId]);
     const parsed = messageSchema.shape.blocks.parse(JSON.parse(row!.blocks_json));
-    expect(blocksText(parsed)).toContain(recent);
+    expect(blocksText(parsed)).toContain(JSON.stringify(recent));
     expect(blocksText(parsed).endsWith(prompt)).toBe(true);
     expect(Buffer.byteLength(blocksText(parsed))).toBeLessThanOrEqual(MAX_TEXT_BYTES);
   });

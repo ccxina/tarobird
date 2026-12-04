@@ -4,6 +4,9 @@ const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const memberKey = z.string().min(1).max(260).regex(/^[A-Za-z0-9_.:-]+$/);
 
 export const CROSS_HOST_GROUPS_CAPABILITY = "groups.cross-host.v1" as const;
+export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
+export const GROUP_ROOM_ACTIVITY_CAPABILITY = "groups.room-activity.v1" as const;
+export const GROUP_ROOM_IDEMPOTENCY_CAPABILITY = "groups.rooms.idempotency.v1" as const;
 export const GROUP_MAX_TOTAL_MEMBERS = 32;
 export const GROUP_MAX_REMOTE_MEMBERS = 31;
 
@@ -75,6 +78,21 @@ export const remoteGroupQuestionSchema = z.object({
   answerMessageId: id.optional(),
 }).strict();
 export type RemoteGroupQuestion = z.infer<typeof remoteGroupQuestionSchema>;
+
+/** Only fields rendered by the room. Private direct-session addresses are
+ * available separately through a binding checked for the requesting user. */
+export const roomQuestionActivitySchema = remoteGroupQuestionSchema.pick({
+  id: true, conversationId: true, memberKey: true, sourceMessageId: true, requestId: true,
+  status: true, stoppedUnanswered: true, createdAt: true, answeredAt: true, answerMessageId: true,
+});
+export type RoomQuestionActivity = z.infer<typeof roomQuestionActivitySchema>;
+export const groupRoomActivitySchema = z.object({
+  groupId: id,
+  conversationId: id,
+  bindings: z.array(z.object({ memberKey, hostId: id, sessionId: id, hostPublicKey: z.string().min(16).max(256).optional() }).strict()).max(GROUP_MAX_TOTAL_MEMBERS),
+  questions: z.array(roomQuestionActivitySchema).max(200),
+}).strict();
+export type GroupRoomActivity = z.infer<typeof groupRoomActivitySchema>;
 
 export const groupSessionCandidateSchema = z.object({
   sessionId: id,
@@ -163,6 +181,7 @@ export const groupMailReplySchema = z.object({
 export type GroupMailReply = z.infer<typeof groupMailReplySchema>;
 
 export const groupLocalSessionDispatchSchema = z.object({
+  roomMembers: z.array(z.string().max(256)).max(GROUP_MAX_TOTAL_MEMBERS).optional(),
   sessionId: id,
   sessionTitle: z.string().max(256),
   groupTitle: z.string().max(256),

@@ -11,6 +11,7 @@ import type { Bot, HubConnection } from "./connection.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { defaultGroupDiscussionPolicy, groupSettingsSnapshotSchema, GROUP_DISCUSSION_MAX_MEMBERS, automaticGroupDiscussion, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../../src/client-protocol/group-discussion.js";
 import { groupMembersStateSchema, type GroupHistoryVisibility, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
+import { requestGroupRoom } from "./group-room-creation.js";
 import { GroupDiscussionOptions } from "./GroupDiscussionOptions.js";
 import "./group-settings.css";
 
@@ -245,12 +246,8 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
       try { if (sessionStorage.getItem(key) === requestId) sessionStorage.removeItem(key); } catch { /* Storage is optional. */ }
     };
     try {
-      // The old room endpoint ignores query parameters and still accepts {}.
-      await connection.http(`/api/groups/${group.id}/rooms?requestId=${encodeURIComponent(requestId)}`, {
-        method: "POST",
-        signal: timeoutSignal(20_000),
-        body: JSON.stringify({}),
-      });
+      // Legacy Hosts support the room endpoint without durable retry.
+      await requestGroupRoom(connection, group.id, requestId, {});
       clearRequest();
       await loadMemberState();
       if (alive.current) setMemberFeedback(t("已新建讨论房间，所有成员已切换到新会话。"));

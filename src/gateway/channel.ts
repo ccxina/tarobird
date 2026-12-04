@@ -153,7 +153,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           executed = true;
           // A session-bound local group turn runs inside the member's single-chat session:
           // use that session's saved workspace folder rather than the group conversation's folder.
-          const boundGroupSession = !discussion ? groupSession : undefined;
+          const boundGroupSession = !discussion && groupSession?.sessionId !== conversation.id ? groupSession : undefined;
           const sessionWorkspace = boundGroupSession
             ? (boundGroupSession.workspacePath ?? await this.conversationWorkspace(boundGroupSession.sessionId))
             : undefined;

@@ -43,9 +43,10 @@ function runLabel(run: GroupDiscussionRun): string {
   return speaker ? t("{0} 正在发言", speaker) : t("正在准备下一位发言");
 }
 /** Owns UI/read-back only. The Hub owns scheduling, ordering and termination. */
-export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, participants, participantNames }: {
+export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, activityChanged, participants, participantNames }: {
   connection: HubConnection; conversation: Conversation; group: Conversation; active: boolean; select: (id: string) => void;
   modeChanged?: (value: GroupReplyMode) => void;
+  activityChanged?: (value: GroupDiscussionRun | undefined) => void;
   participants: { ids: string[]; ready: boolean; error: boolean; change: (ids: string[]) => void };
   participantNames: ReadonlyMap<string, string>;
 }) {
@@ -76,6 +77,7 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
   const online = state.status === "online" && !connection.isReadOnly;
   const visibleError = error || (readError ? t("未能读取讨论状态，请稍后刷新。") : "");
   const run = view?.run, running = run && groupDiscussionActive(run);
+  useEffect(() => { activityChanged?.(readError ? undefined : run ?? undefined); }, [activityChanged, readError, run]);
   const selectedOrder = view?.settings.policy.botOrder.filter(id => participants.ids.includes(id)) ?? [];
   const memberName = (id: string) => participantNames.get(id) ?? state.bots.find(bot => bot.id === id)?.name ?? id;
   const participantProblem = !participants.ready || participants.error ? t("参与者选择尚未读取或保存，请重新选择后发送。")

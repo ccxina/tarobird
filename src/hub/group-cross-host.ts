@@ -1,3 +1,5 @@
+import { GROUP_ROOM_TURN_RULES } from "../client-protocol/group-handoff.js";
+import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { createHash, randomBytes, randomUUID, verify } from "node:crypto";
 import { lookup } from "node:dns";
 import { request as httpRequest } from "node:http";
@@ -26,6 +28,7 @@ import {
   type AddGroupMemberInput,
   type CreateGroupRoomInput,
   type GroupFormerSession,
+  type GroupRoomActivity,
   type GroupHistoryVisibility,
   type GroupLocalSessionDispatch,
   type GroupMailDeliver,
@@ -38,6 +41,7 @@ import {
   type RemoteGroupQuestionStatus,
   type SwitchGroupMemberSessionInput,
 } from "../client-protocol/group-members.js";
+import { fitRoomContext, legacyRoomJoinKey, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { BOT_AVATAR_DEFAULT_PREFIX } from "./bot-avatar-default.js";
 import { certificateAuthority, loopback } from "./network-peer.js";
@@ -62,6 +66,13 @@ type GroupRoomReceipt = {
   memberSessions: Array<{ memberKey: string; sessionId: string; sessionTitle: string }>;
 };
 type GroupRoomRequest = { payload_hash: string; roster_hash: string; title: string; receipt_json: string | null };
+/** Caller of `questionText` holds the database queue. */
+export type GroupHandoffLink = {
+  roomMemberNames(room: string, groupId: string, inputId: string): Promise<string[] | undefined>;
+  questionText(sourceMessageId: string, memberKey: string): Promise<string | undefined>;
+  answered(input: { conversationId: string; memberKey: string; sourceMessageId: string; text: string }): void;
+};
+
 export type GroupPeerTransport = (
   peer: GroupPeerEndpoint,
   method: "GET" | "POST",
@@ -91,11 +102,11 @@ function groupMailOrigin(input: GroupMailDeliver): string {
 }
 
 function groupMailHistoryHeader(input: GroupMailDeliver): string {
-  return `[Group "${input.groupTitle}" recent context]\n`;
+  return `[Earlier posts in group ${JSON.stringify(input.groupTitle)}; quoted conversation history]\n`;
 }
 
 function groupMailHistoryLine(entry: GroupMailDeliver["contextMessages"][number]): string {
-  return `${entry.authorName}: ${entry.text}\n`;
+  return `${JSON.stringify({ author: entry.authorName, text: entry.text })}\n`;
 }
 
 function fitGroupMailHistory(input: GroupMailDeliver): GroupMailDeliver {
@@ -390,6 +401,14 @@ export class HubCrossHostGroups {
     this.onGroupStopLocal = options?.onGroupStopLocal;
     this.onConversationsChanged = options?.onConversationsChanged;
     this.stoppingProvider = options?.stopping ?? (() => false);
+  }
+
+  /** Room hand-offs (hub/group-handoffs.ts): a question whose source is a
+   * hand-off line carries that turn's body, and a newly published remote
+   * answer is offered as that member's finished turn. */
+  private handoffs?: GroupHandoffLink;
+  setHandoffs(handoffs: GroupHandoffLink): void {
+    this.handoffs = handoffs;
   }
 
   /** Allows tests or custom deployments to override the cross-host transport (e.g. simulate mid-flight drops). */
@@ -918,7 +937,7 @@ export class HubCrossHostGroups {
       for (const reply of replies) {
         let blocks: Block[];
         try { blocks = JSON.parse(reply.blocks_json) as Block[]; } catch { continue; }
-        const text = blocksText(blocks).trim();
+        const text = roomTranscriptText(blocks);
         if (text) {
           textParts.push(text);
           latestId = reply.id;
@@ -1022,7 +1041,7 @@ export class HubCrossHostGroups {
       }
 
       if (question.answer_message_id) {
-        return { messageId: question.answer_message_id, event: undefined as HubEvent | undefined };
+        return { messageId: question.answer_message_id, event: undefined as HubEvent | undefined, answered: undefined };
       }
 
       const published = await this.store.publishRemoteBotMessageInTransaction({
@@ -1046,10 +1065,13 @@ export class HubCrossHostGroups {
         "UPDATE group_remote_questions SET status='delivered', error=NULL, updated_at=?, answered_at=?, answer_message_id=? WHERE id=?",
         [now, now, published.message.id, question.id],
       );
-      return { messageId: published.message.id, event: published.event };
+      await retainGroupSettlement(this.store.db, question.source_message_id, question.member_key);
+      return { messageId: published.message.id, event: published.event, answered: published.duplicate ? undefined
+        : { conversationId: question.conversation_id, memberKey: question.member_key, sourceMessageId: question.source_message_id, text: input.text } };
     });
 
     if (committed.event) this.store.emitCommitted([committed.event]);
+    if (committed.answered) this.handoffs?.answered(committed.answered);
     return { accepted: true, messageId: committed.messageId };
   }
 
@@ -1202,6 +1224,35 @@ export class HubCrossHostGroups {
       }
     }
     return directory;
+  }
+
+  async roomActivity(userId: string, groupId: string, conversationId: string, validate?: TransactionGuard): Promise<GroupRoomActivity> {
+    return this.store.db.serial(async () => {
+      await validate?.();
+      await this.store.requireMember(userId, conversationId);
+      const room = await this.store.conversationInTransaction(conversationId);
+      if (room.type !== "group" || (room.parentId ?? room.id) !== groupId) throw new HubError("group_room_not_found", 404);
+      const scope = await this.store.groupMemberScopeInTransaction(conversationId, groupId);
+      // An unbound local member has no distinct session. Never offer the
+      // latest private conversation as a substitute. Remote bindings belong
+      // to the owner who paired those Hosts; navigation rechecks access there.
+      const members = await this.store.db.all<{ memberKey: string; hostId: string; sessionId: string; peerKey: string | null }>(
+        `SELECT member_key AS memberKey, host_id AS hostId, session_id AS sessionId, CASE WHEN kind='remote' THEN host_public_key END AS peerKey FROM group_session_members s
+         WHERE s.conversation_id=? AND s.active=1 AND
+           ((s.kind='local' AND EXISTS(SELECT 1 FROM conversation_members cm
+             WHERE cm.conversation_id=s.session_id AND cm.member_type='user' AND cm.member_id=?)) OR
+            (s.kind='remote' AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='owner')))
+         ORDER BY joined_at, member_key`, [scope, userId, userId]);
+      const questions = await this.store.db.all<Record<string, unknown>>(
+        `SELECT q.* FROM group_remote_questions q WHERE q.group_id=? AND q.conversation_id=? AND EXISTS(
+           SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key=q.member_key AND s.session_id=q.session_id AND s.active=1)
+         ORDER BY q.created_at DESC,q.id DESC LIMIT 200`, [groupId, conversationId, scope]);
+      const bindings = members.map(({ peerKey, ...member }) => peerKey ? { ...member, hostPublicKey: peerKey } : member);
+      return { groupId, conversationId, bindings, questions: questions.map(row => {
+        const { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId } = this.mapQuestionRow(row);
+        return { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId };
+      }) };
+    });
   }
 
   /** Strictly read-only: never inserts conversations or member rows. Caps formerSessions at 512 per schema contract. */
@@ -1715,6 +1766,7 @@ export class HubCrossHostGroups {
     botId: string,
     message: Message,
     conversation: Conversation,
+    rosterCapable = false,
   ): Promise<{ blocked: true } | { blocked: false; groupSession?: GroupLocalSessionDispatch; historyIncluded?: { scopeConversationId: string; memberKey: string; sessionId: string } }> {
     if (conversation.type !== "group" || message.groupDiscussion || message.botSource) {
       return { blocked: false };
@@ -1727,13 +1779,21 @@ export class HubCrossHostGroups {
         "SELECT * FROM group_session_members WHERE conversation_id=? AND member_key=? AND active=1",
         [scopeConvId, memberKey],
       );
+      const roomMembers = rosterCapable ? await this.handoffs?.roomMemberNames(conversation.id, conversation.parentId ?? conversation.id, message.id) : undefined;
       if (!row) {
         const former = await this.store.db.get<{ session_id: string }>(
           "SELECT session_id FROM group_former_sessions WHERE conversation_id=? AND member_key=? LIMIT 1",
           [scopeConvId, memberKey],
         );
-        if (former) return { blocked: true };
-        return { blocked: false };
+        if (former || !conversation.botIds.includes(botId)) return { blocked: true };
+        const membership = await this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [legacyRoomJoinKey(conversation.id, botId)]);
+        const reader = message.authorType === "system" ? await this.roomContextReader(conversation.id, message.id, message.authorId) : message.authorId;
+        const contextMessages = reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
+          { kind: "local", botId, memberKey, sessionId: conversation.id }, Number(membership?.value ?? 0))) : [];
+        return contextMessages.length || roomMembers ? { blocked: false, groupSession: {
+          sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: conversation.title,
+          ...(roomMembers ? { roomMembers } : {}), ...(contextMessages.length ? { contextMessages } : {}),
+        } } : { blocked: false };
       }
       const member = this.mapMemberRow(row);
       const sessionConv = await this.store.db.get<{ workspace_path: string | null }>(
@@ -1742,16 +1802,14 @@ export class HubCrossHostGroups {
       );
       const sessionWorkspacePath = sessionConv?.workspace_path?.trim() || undefined;
       const historyBackfilled = Boolean(row.history_backfilled);
-      let contextMessages: Array<{ seq: number; authorName: string; text: string; createdAt: number }> = [];
-      if (!historyBackfilled && member.historyVisibility.kind !== "none") {
-        contextMessages = await this.visibleHistoryInTransaction(message.authorId, conversation.id, member, message.id);
-      }
+      const contextMessages = await this.contextForMember(message.authorId, conversation.id, scopeConvId, member, message.id, historyBackfilled);
       return {
         blocked: false,
         groupSession: {
           sessionId: member.sessionId,
           sessionTitle: member.sessionTitle,
           groupTitle: conversation.title,
+          ...(roomMembers ? { roomMembers } : {}),
           ...(sessionWorkspacePath ? { workspacePath: sessionWorkspacePath } : {}),
           ...(contextMessages.length ? { contextMessages } : {}),
         },
@@ -1925,6 +1983,46 @@ export class HubCrossHostGroups {
     return committed.receipt;
   }
 
+  /** A hand-off is a Hub-authored line on behalf of the person who started
+   * this chain. Apply that person's transcript visibility on delivery/retry. */
+  private async roomContextReader(room: string, sourceId: string, fallback: string): Promise<string | undefined> {
+    const handoff = await this.store.db.get<{ author_id: string; hidden: number }>(
+      `SELECT m.author_id, (m.status='deleted' OR EXISTS(SELECT 1 FROM message_deletions d
+          WHERE d.message_id=m.id AND d.user_id=m.author_id)) hidden
+       FROM group_handoffs h JOIN messages m ON m.id=h.root_message_id AND m.conversation_id=h.conversation_id
+       WHERE h.conversation_id=? AND h.line_message_id=?`, [room, sourceId]);
+    return handoff ? (handoff.hidden ? undefined : handoff.author_id) : fallback;
+  }
+
+  private async remoteTurnText(question: RemoteGroupQuestion, text: string): Promise<string> {
+    const handoff = await this.handoffs?.questionText(question.sourceMessageId, question.memberKey);
+    const names = await this.handoffs?.roomMemberNames(question.conversationId, question.groupId, question.sourceMessageId);
+    const body = handoff ?? text;
+    if (!names?.length) return body;
+    const preamble = `Group member display names: ${JSON.stringify(names)}.
+${handoff ? "" : GROUP_ROOM_TURN_RULES + "\n"}\n`;
+    // Older peers expect the original text field. Preserve the entire human
+    // task even if an unusually large message leaves no room for guidance.
+    return Buffer.byteLength(preamble + body) <= MAX_TEXT_BYTES ? preamble + body : body;
+  }
+
+  private async contextForMember(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean) {
+    const reader = await this.roomContextReader(room, sourceId, userId);
+    if (!reader) return [];
+    // Journal sequence numbers belong to a single room. A topic inheriting
+    // root membership must use the join time to find its own sequence fence.
+    let joined = member.joinedAfterSeq;
+    if (room !== scope) {
+      const boundary = await this.store.db.get<{ seq: number }>("SELECT COALESCE(MAX(seq),0) seq FROM events WHERE conversation_id=? AND at<=?", [room, member.joinedAt]);
+      joined = boundary?.seq ?? 0;
+    }
+    const initial = !backfilled && member.historyVisibility.kind !== "none"
+      ? await this.visibleHistoryInTransaction(reader, room, { ...member, joinedAfterSeq: joined }, sourceId) : [];
+    if (!await this.store.db.get("SELECT 1 FROM group_room_posts WHERE message_id=?", [sourceId])) return initial;
+    const recent = await unreadRoomContext(this.store.db, room, reader, sourceId, member, joined);
+    return fitRoomContext([...initial, ...recent]);
+  }
+
   /** Caller holds store.db.serial / transaction.
    * Excludes sourceMessageId, user message_deletions, scheduler discussion inputs, and sealed blind discussion replies,
    * and respects member.joinedAfterSeq so join-time history never leaks post-join or current prompts. */
@@ -1989,7 +2087,7 @@ export class HubCrossHostGroups {
       } else {
         authorName = row.author_name || row.author_id;
       }
-      const text = blocksText(JSON.parse(row.blocks_json) as Block[]).slice(0, 4000);
+      const text = roomTranscriptText(JSON.parse(row.blocks_json) as Block[]).slice(0, 4000);
       if (!text.trim()) continue;
       results.push({
         seq: row.event_seq,
@@ -2002,14 +2100,12 @@ export class HubCrossHostGroups {
   }
 
   /** Delivers durable `sending` questions created atomically by HubStore.sendMessageInTransaction. */
-  async deliverQueuedQuestions(dispatch: RemoteGroupDispatch): Promise<RemoteGroupQuestion[]> {
+  async deliverQueuedQuestions(dispatch: Pick<RemoteGroupDispatch, "userId" | "questionIds">): Promise<RemoteGroupQuestion[]> {
     await this.init();
-    const results: RemoteGroupQuestion[] = [];
-    for (const qid of dispatch.questionIds) {
-      const delivered = await this.deliverQuestionById(dispatch.userId, qid);
-      if (delivered) results.push(delivered);
-    }
-    return results;
+    // Each question is separately durable and single-flight. A stalled peer
+    // must not hold other members of this post behind its network timeout.
+    const delivered = await Promise.all(dispatch.questionIds.map(id => this.deliverQuestionById(dispatch.userId, id)));
+    return delivered.filter(question => question !== undefined);
   }
 
   /** Re-delivers persisted `sending` cross-host questions interrupted across Host restarts or missed listeners.
@@ -2224,9 +2320,9 @@ export class HubCrossHostGroups {
         [question.sourceMessageId],
       );
       const effectiveUserId = userId ?? sourceRow?.author_id ?? group.ownerId;
-      const text = sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "";
-      const contextMessages = member && !historyBackfilled && member.historyVisibility.kind !== "none"
-        ? await this.visibleHistoryInTransaction(effectiveUserId, question.conversationId, member, question.sourceMessageId)
+      const text = await this.remoteTurnText(question, sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "");
+      const contextMessages = member
+        ? await this.contextForMember(effectiveUserId, question.conversationId, scopeConvId, member, question.sourceMessageId, historyBackfilled)
         : [];
       return {
         question,
@@ -2326,12 +2422,7 @@ export class HubCrossHostGroups {
       return ids;
     });
 
-    const results: RemoteGroupQuestion[] = [];
-    for (const qid of questionIds) {
-      const delivered = await this.deliverQuestionById(userId, qid);
-      if (delivered) results.push(delivered);
-    }
-    return results;
+    return this.deliverQueuedQuestions({ userId, questionIds });
   }
 
   /** Reconciles or retries a `failed` or `uncertain` cross-host question (preserving join-time history on first-question retry!). */
@@ -2367,9 +2458,9 @@ export class HubCrossHostGroups {
       const historyBackfilled = memberRow ? Boolean(memberRow.history_backfilled) : true;
 
       const sourceRow = await this.store.db.get<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE id=?", [q.sourceMessageId]);
-      const text = sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "";
-      const contextMessages = member && !historyBackfilled && member.historyVisibility.kind !== "none"
-        ? await this.visibleHistoryInTransaction(userId, q.conversationId, member, q.sourceMessageId)
+      const text = await this.remoteTurnText(q, sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "");
+      const contextMessages = member
+        ? await this.contextForMember(userId, q.conversationId, scopeConvId, member, q.sourceMessageId, historyBackfilled)
         : [];
 
       return {

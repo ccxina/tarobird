@@ -1,0 +1,150 @@
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
+import { GROUP_WORK_ITEMS_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { GROUP_WORK_ITEM_PAGE_SIZE, groupWorkItemsSchema, type GroupWorkItem, type GroupWorkItemPhase, type GroupWorkItems as WorkItems } from "../../src/client-protocol/group-work-items.js";
+import { dispatchTicketSchema, type DispatchTicket } from "../../src/client-protocol/dispatch.js";
+import type { Conversation } from "../../src/client-protocol/index.js";
+import { anySignal, timeoutSignal } from "./abort-signals.js";
+import type { HubConnection } from "./connection.js";
+import { HubHttpError } from "./http-error.js";
+import { t } from "./i18n.js";
+
+const FIRST_PAGE = { running: 0, planned: 0, closed: 0 };
+
+function itemStatus(item: GroupWorkItem): string {
+  if (item.paused && item.status !== "done" && item.status !== "cancelled") return t("已暂停");
+  if (item.waitingFor) return item.waitingFor === "approval" ? t("等待审批") : t("待你回答");
+  switch (item.status) {
+    case "queued": return t("排队");
+    case "working": return t("进行中");
+    case "needs_answer": return t("待你回答");
+    case "needs_review": return t("待你验收");
+    case "blocked": return t("卡住");
+    case "done": return t("完成");
+    case "cancelled": return t("已取消");
+  }
+}
+
+export function GroupWorkItems({ connection, group, conversations, openSource, openQueue }: {
+  connection: HubConnection;
+  group: Conversation;
+  conversations: readonly Conversation[];
+  openSource: (conversationId: string) => void;
+  openQueue: (conversationId: string, botId: string) => void;
+}) {
+  const online = connection.state.status === "online" && connection.state.user?.role === "owner" && !connection.isReadOnly;
+  const supported = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
+  const [memberId, setMemberId] = useState("");
+  const [pages, setPages] = useState(FIRST_PAGE);
+  const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
+  const [view, setView] = useState<{ key: string; data: WorkItems }>();
+  const [error, setError] = useState("");
+  const [detailItem, setDetailItem] = useState<GroupWorkItem>();
+  const [detail, setDetail] = useState<{ ticket?: DispatchTicket; error?: boolean }>({});
+  const params = new URLSearchParams({
+    running: String(pages.running), planned: String(pages.planned), closed: String(pages.closed),
+    ...(memberId ? { memberId } : {}),
+  }).toString();
+  useEffect(() => {
+    if (!online || !supported) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        if (document.visibilityState === "hidden") return;
+        const response = await connection.http(`/api/groups/${group.id}/work-items?${params}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) });
+        const data = groupWorkItemsSchema.parse(response);
+        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId) throw new Error("group_work_items_scope_mismatch");
+        if (!controller.signal.aborted) { setView({ key: params, data }); setError(""); }
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          if (cause instanceof HubHttpError && [401, 403, 404].includes(cause.status)) setView(undefined);
+          setError(params);
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(() => void read(), 5_000);
+      }
+    };
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [connection, group.id, online, supported, params, memberId]);
+
+  const detailId = detailItem?.id;
+  const detailConversationId = detailItem?.conversationId;
+  useEffect(() => {
+    if (!online || !supported || !detailId) return;
+    const controller = new AbortController();
+    void connection.http(`/api/tickets/${detailId}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) }).then(raw => {
+      const ticket = dispatchTicketSchema.parse(raw);
+      if (ticket.id !== detailId || ticket.conversationId !== detailConversationId) throw new Error("group_work_item_scope_mismatch");
+      if (!controller.signal.aborted) setDetail({ ticket });
+    }).catch(() => { if (!controller.signal.aborted) setDetail({ error: true }); });
+    return () => controller.abort();
+  }, [connection, online, supported, detailId, detailConversationId]);
+
+  if (!online) return <p className="group-activity-empty" role="status">{t("连接主机后可查看群组事项")}</p>;
+  if (!supported) return <p className="group-activity-empty">{t("此主机暂不支持群组事项")}</p>;
+  const data = view?.key === params ? view.data : undefined;
+  const phases: Record<GroupWorkItemPhase, string> = { running: t("进行中"), planned: t("已计划"), closed: t("已关闭") };
+  const selectItem = (item: GroupWorkItem) => {
+    setDetail({});
+    setDetailItem(old => old?.id === item.id ? undefined : item);
+  };
+  const movePage = (phase: GroupWorkItemPhase, page: number) => {
+    setDetail({});
+    setDetailItem(undefined);
+    setPages(old => ({ ...old, [phase]: page }));
+  };
+
+  return <section className="group-work-items" aria-label={t("全群事项")}>
+    <label className="group-work-items-filter"><span>{t("负责成员")}</span>
+      <select value={memberId} onChange={event => {
+        setMemberId(event.target.value); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({});
+      }}>
+        <option value="">{t("全部成员")}</option>
+        {view?.data.members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+      </select>
+    </label>
+    {error === params && <p className="group-activity-empty" role="status">{t("群组事项暂时无法刷新")}</p>}
+    {!data && error !== params && <p className="group-activity-empty" role="status">{t("正在加载…")}</p>}
+    {data?.sections.map(({ phase, items, total, page }) => <section key={phase} aria-label={phases[phase]} className="group-work-section">
+      <h3><button type="button" aria-expanded={sectionsOpen[phase]} onClick={() => setSectionsOpen(old => ({ ...old, [phase]: !old[phase] }))}>
+        {sectionsOpen[phase] ? <ChevronDown size={16} aria-hidden="true"/> : <ChevronRight size={16} aria-hidden="true"/>}
+        <span>{phases[phase]}</span><small>{total}</small>
+      </button></h3>
+      {sectionsOpen[phase] && <>
+        {!items.length && <p className="group-activity-empty">{t("暂无事项")}</p>}
+        <ul>
+          {items.map(item => {
+            const expanded = detailItem?.id === item.id;
+            const source = conversations.find(conversation => conversation.id === item.conversationId);
+            const queueAvailable = source && !source.archived && !group.archived && source.botIds.includes(item.dispatcherBotId) && connection.state.dispatchAvailable;
+            const full = detail.ticket;
+            return <li key={item.id} data-status={item.status}>
+              <button className="group-work-row" type="button" aria-expanded={expanded} onClick={() => selectItem(item)}>
+                <ClipboardList size={16} aria-hidden="true"/>
+                <span><strong>{item.title}</strong><small>{item.dispatcherName} · {item.conversationTitle}</small></span>
+                <small>{itemStatus(item)}</small>
+              </button>
+              {expanded && <div className="group-work-detail">
+                {detail.error ? <p role="status">{t("无法读取工单原文")}</p> : full ? <>
+                  <p className="group-work-request">{full.request}</p>
+                  {full.result && <p className="group-work-result">{full.result}</p>}
+                </> : <p role="status">{t("正在加载…")}</p>}
+                <div className="group-work-actions">
+                  {source && <button type="button" onClick={() => openSource(source.id)}>{t("打开事项来源")}</button>}
+                  {queueAvailable && <button type="button" onClick={() => openQueue(source.id, item.dispatcherBotId)}>{t("打开工单队列")}</button>}
+                </div>
+              </div>}
+            </li>;
+          })}
+        </ul>
+        {total > GROUP_WORK_ITEM_PAGE_SIZE && <nav className="group-work-pagination" aria-label={phases[phase]}>
+          <button type="button" disabled={!page} onClick={() => movePage(phase, page - 1)}>{t("上一页")}</button>
+          <small>{t("第 {0} 页", page + 1)}</small>
+          <button type="button" disabled={(page + 1) * GROUP_WORK_ITEM_PAGE_SIZE >= total} onClick={() => movePage(phase, page + 1)}>{t("下一页")}</button>
+        </nav>}
+      </>}
+    </section>)}
+  </section>;
+}

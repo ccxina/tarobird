@@ -1,0 +1,68 @@
+import { describe, expect, it } from "vitest";
+import {
+  blankUnaddressedProse, groupHandoffExcerpt, groupHandoffResult, groupReplyMentions, isGroupProgressReply,
+} from "../src/client-protocol/group-handoff.js";
+
+const members = [
+  { key: "local:writer", name: "Writer" },
+  { key: "local:writer_b", name: "Writer B" },
+  { key: "local:reviewer", name: "审稿助手" },
+  { key: "remote:host_x:qa", name: "QA" },
+  { key: "local:gg1", name: "GG1" },
+];
+const keys = (reply: string, speaker = "local:speaker") => groupReplyMentions(reply, members, speaker).map(mention => mention.key);
+
+describe("group reply mentions (Orca inline hand-off rules)", () => {
+  it("wakes named members in first-mention order, case-insensitively, longest name first", () => {
+    expect(keys("Done. @writer b please polish, then @QA verify; @Writer B again")).toEqual(["local:writer_b", "remote:host_x:qa"]);
+    expect(keys("@Writer, take the intro")).toEqual(["local:writer"]);
+    const [first] = groupReplyMentions("intro text @QA check", members, "local:speaker");
+    expect(first).toEqual({ key: "remote:host_x:qa", start: "intro text ".length });
+  });
+
+  it("reads CJK prose like the App composer", () => {
+    expect(keys("请@GG1看一下")).toEqual(["local:gg1"]);
+    expect(keys("请＠审稿助手，帮忙审一下")).toEqual(["local:reviewer"]);
+    // A CJK-final name running into more CJK may be another member's name.
+    expect(keys("@审稿助手乙 看看")).toEqual([]);
+    expect(keys("@QAteam")).toEqual([]);
+  });
+
+  it("never addresses from code, quotes, quoted history, paths or e-mail", () => {
+    const reply = [
+      "```", "@Writer in a fence", "```",
+      "~~~ts", "@QA tilde fence", "~~~",
+      "Inline `@Writer` code", "> @GG1 quoted line",
+      "He said \"@QA do it\" and \u201c@Writer\u201d",
+      "<quoted_room_history>\n{\"author\":\"x\",\"text\":\"@GG1\"}\n</quoted_room_history>",
+      "See @/tmp/QA and @~/Writer and @\"C:/QA file\" or mail ops@QA.example",
+      "x.@QA and @@QA",
+    ].join("\n");
+    expect(keys(reply)).toEqual([]);
+    expect(blankUnaddressedProse(reply)).toHaveLength(reply.length);
+    // An unclosed fence stays code through the end.
+    expect(keys("ok\n```\n@QA run")).toEqual([]);
+  });
+
+  it("ignores the speaker, @everyone, unknown words and ambiguous names", () => {
+    expect(keys("@QA and @GG1", "remote:host_x:qa")).toEqual(["local:gg1"]);
+    expect(keys("@everyone @nobody")).toEqual([]);
+    const clash = [...members, { key: "remote:host_y:qa", name: "qa" }];
+    expect(groupReplyMentions("@QA please", clash, "local:speaker")).toEqual([]);
+  });
+
+  it("marks progress notes and bounds excerpts and results", () => {
+    expect(isGroupProgressReply("  [进度] 正在跑测试 @QA")).toBe(true);
+    expect(isGroupProgressReply("【进度】一半")).toBe(true);
+    expect(isGroupProgressReply("[Progress] half way")).toBe(true);
+    expect(isGroupProgressReply("结果：[进度] 不在开头")).toBe(false);
+    const long = `${"a".repeat(5000)}@QA${"b".repeat(5000)}`;
+    const excerpt = groupHandoffExcerpt(long, 5000);
+    expect(excerpt.startsWith("…")).toBe(true);
+    expect(excerpt.endsWith("…")).toBe(true);
+    expect(excerpt).toContain("@QA");
+    expect(excerpt.length).toBe(1 + 1000 + 3000 + 1);
+    expect(groupHandoffResult("short")).toBe("short");
+    expect(groupHandoffResult(`${"h".repeat(3000)}${"t".repeat(3000)}`)).toMatch(/^h{1000}\n…\nh*t{3000}$/u);
+  });
+});

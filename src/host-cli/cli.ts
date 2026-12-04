@@ -245,6 +245,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   groups room GROUP [--title TITLE] [--request-id ID]
                                          新建讨论房间。重试同一次创建时沿用请求编号
   groups stop GROUP                       停止整群进行中的任务与讨论，并标记未回复跨主机提问
+  groups handoffs CONVERSATION            查看群或话题里 Bot 用 @ 交接与结果回传的记录（只读，最近 50 条）
   groups status CONVERSATION              查看群或话题当前/最近一次讨论（只读）
   groups start CONVERSATION --text-file FILE --revision REV [--file FILE]... [--request-id ID]
     [--participants BOT,BOT] [--supersedes RUN_ID]

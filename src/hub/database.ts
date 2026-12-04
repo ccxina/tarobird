@@ -342,6 +342,9 @@ CREATE TABLE IF NOT EXISTS group_remote_questions (
   answer_message_id TEXT
 );
 CREATE INDEX IF NOT EXISTS group_remote_questions_group ON group_remote_questions(group_id, created_at);
+CREATE TABLE IF NOT EXISTS group_room_posts (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS group_remote_questions_room ON group_remote_questions(group_id, conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS group_remote_questions_answer ON group_remote_questions(conversation_id, answer_message_id) WHERE answer_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS group_remote_questions_source ON group_remote_questions(conversation_id, source_message_id, member_key);
 CREATE INDEX IF NOT EXISTS group_remote_questions_sending ON group_remote_questions(created_at) WHERE status='sending' AND answer_message_id IS NULL;
 CREATE TABLE IF NOT EXISTS group_mail_inbox (
@@ -371,6 +374,51 @@ CREATE TABLE IF NOT EXISTS group_mail_nonces (
   PRIMARY KEY (source_public_key, nonce)
 );
 CREATE INDEX IF NOT EXISTS group_mail_nonces_expiry ON group_mail_nonces(expires_at);
+-- Inline @Name hand-offs between room members (hub/group-handoffs.ts). One
+-- row per woken turn; the turn marker makes a replayed settlement wake no one.
+CREATE TABLE IF NOT EXISTS group_handoffs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('asked','read')),
+  group_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  root_message_id TEXT NOT NULL,
+  source_input_id TEXT NOT NULL,
+  from_key TEXT NOT NULL,
+  from_name TEXT NOT NULL,
+  to_key TEXT NOT NULL,
+  to_name TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  line_message_id TEXT NOT NULL UNIQUE,
+  question_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('queued','answered','progress','failed','stopped')),
+  progress_text TEXT,
+  created_at INTEGER NOT NULL,
+  settled_at INTEGER,
+  UNIQUE(source_input_id, from_key, to_key, kind)
+);
+CREATE INDEX IF NOT EXISTS group_handoffs_root ON group_handoffs(root_message_id, from_key, to_key);
+CREATE INDEX IF NOT EXISTS group_handoffs_room ON group_handoffs(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS group_handoff_turns (
+  input_message_id TEXT NOT NULL,
+  speaker_key TEXT NOT NULL,
+  targets_json TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (input_message_id, speaker_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS group_handoff_pending (
+  input_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  speaker_key TEXT NOT NULL,
+  UNIQUE(input_id,speaker_key)
+);
+CREATE TRIGGER IF NOT EXISTS group_handoff_settled AFTER INSERT ON group_handoff_turns
+BEGIN DELETE FROM group_handoff_pending WHERE input_id=NEW.input_message_id AND speaker_key=NEW.speaker_key; END;
+CREATE TABLE IF NOT EXISTS group_handoff_stops (
+  conversation_id TEXT NOT NULL,
+  member_key TEXT NOT NULL,
+  through_at INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, member_key)
+) WITHOUT ROWID;
 `;
 
 const SCHEMA = `
