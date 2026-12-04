@@ -742,6 +742,18 @@ summary[data-disclosure-icon]::-webkit-details-marker{display:none}
 }
 .composer textarea:focus-visible{outline:none;box-shadow:none}
 .composer-toolbar{gap:2px;padding:0 10px 10px 8px}
+@media(min-width:761px){
+  :root:not([data-platform=ios],[data-platform=android]) .app-shell:not(.conversation-pane)>.conversation-main>.composer-wrap>.composer-input-row>.composer{
+    container:chat-composer / inline-size;
+  }
+  @container chat-composer (max-width:520px){
+    .composer-toolbar:has(>.composer-model-controls){flex-wrap:wrap;row-gap:4px}
+    /* Give the settings group room to wrap with its own hit targets. The
+       composer can be narrow even while the desktop window is wide. */
+    .composer-toolbar>.composer-model-controls{flex:1 0 min(240px,100%);max-width:none;flex-wrap:wrap}
+    .composer-toolbar:has(>.composer-model-controls)>.send-button{margin-inline-start:auto}
+  }
+}
 .composer-toolbar .icon-button{width:32px;height:32px;padding:7px;border-radius:50%;color:var(--muted)}
 .composer-toolbar .icon-button:hover:not(:disabled){background-color:var(--surface);color:var(--text)}
 .composer-toolbar .icon-button:active:not(:disabled){background-color:var(--surface-alt);color:var(--text)}

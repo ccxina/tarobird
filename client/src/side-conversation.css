@@ -39,7 +39,7 @@
 @container side-main (max-width:480px){
   .composer-wrap{padding-inline:12px}
   .composer-toolbar{flex-wrap:wrap}
-  .composer-toolbar>.composer-model-controls{order:-1;flex:1 0 100%;max-width:none}
+  :root:is([data-platform=ios],[data-platform=android]) .composer-toolbar>.composer-model-controls{order:-1;flex:1 0 100%;max-width:none}
 }
 @container side-main (max-width:400px){
   .conversation-header{height:auto;min-height:80px;padding:6px 12px;gap:4px;flex-wrap:wrap}
