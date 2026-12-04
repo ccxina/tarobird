@@ -172,8 +172,12 @@ it("a default Gateway leaves the App alert available and resumes external delive
     const deliver = vi.fn<(alert: RouteAlert) => Promise<void>>().mockRejectedValueOnce(new Error("fixture transient")).mockResolvedValue(undefined);
     gateway = await startGateway(deliver);
     await vi.waitFor(async () => expect((await hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id='alpha'"))?.online).toBe(1));
-    await restarted.tick();
-    await restarted.tick();
+    // The online flag can still describe the previous socket during reconnection.
+    // Poll as the monitor does until the replacement Gateway acknowledges the retry.
+    await vi.waitFor(async () => {
+      await restarted.tick();
+      expect(deliver).toHaveBeenCalledTimes(2);
+    });
     await restarted.tick();
     expect(deliver).toHaveBeenCalledTimes(2);
     expect(deliver.mock.calls.map(([alert]) => alert.id)).toEqual([message!.id, message!.id]);
