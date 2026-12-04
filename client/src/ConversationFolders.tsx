@@ -5,7 +5,7 @@ import { conversationFolderOrder, emptyConversationFolders, isFolderPinned, type
 import { RENAME_UNFILED_CAPABILITY, type Conversation } from '../../src/client-protocol/index.js';
 import type { ConnectionState, HubConnection } from './connection.js';
 import type { InboxRow } from './conversation-inbox.js';
-import { archivedOnlyFolderIds, showsFolderSection } from './conversation-folder-visibility.js';
+import { archivedOnlyFolderIds, conversationFolderLookup, showsFolderSection } from './conversation-folder-visibility.js';
 import {
   applyCrossHostFolderMove,
   applyCrossHostFolderPin,
@@ -64,10 +64,8 @@ function supportsUnfiledRename(state: ConnectionState): boolean {
 }
 
 function hasUnfiledConversations(state: ConnectionState, conversations: readonly Conversation[]): boolean {
-  const folders = state.conversationFolders ?? emptyConversationFolders();
-  const known = new Set(folders.folders.map(folder => folder.id));
-  const assigned = new Set(folders.assignments.filter(item => known.has(item.folderId)).map(item => item.conversationId));
-  return conversations.some(chat => !chat.archived && !chat.parentId && !assigned.has(chat.id));
+  const folderFor = conversationFolderLookup(state.conversationFolders);
+  return conversations.some(chat => !chat.archived && !chat.parentId && folderFor(chat) === null);
 }
 
 const UnfiledRenameContext = createContext<((connection: HubConnection, heading: HTMLElement | null) => void) | undefined>(undefined);
@@ -193,16 +191,15 @@ export function FolderSections({ connection, hostId, conversations, rows, render
     trigger.current = heading; setAction({ id, point: holdActions ? undefined : point });
   };
   if (!state.foldersAvailable && !folders.length && !showHostBadge && folderFilter === undefined) return <>{rows.map(row => <div key={row.key}>{renderRow(row)}</div>)}</>;
-  const assignments = new Map(state.conversationFolders?.assignments.map(a => [a.conversationId, a.folderId]));
-  const known = new Set(folders.map(f => f.id));
+  const folderFor = conversationFolderLookup(state.conversationFolders);
   const archivedOnly = conversations && archivedOnlyFolderIds(state.conversationFolders?.assignments, conversations);
   const ids = folderFilter !== undefined
-    ? (folderFilter === null || known.has(folderFilter) ? [folderFilter] : [])
+    ? [folderFilter]
     : conversationFolderOrder(state.conversationFolders ?? emptyConversationFolders());
   return <div className="folder-sections" ref={root}>{ids.map(id => {
     const folder = id === null ? { id: '', name: t('未分组') } : folders.find(item => item.id === id);
     if (!folder) return null;
-    const children = rows.filter(row => (known.has(assignments.get(row.conversation.id) ?? '') ? assignments.get(row.conversation.id) : '') === folder.id);
+    const children = rows.filter(row => folderFor(row.conversation) === id);
     if (!showsFolderSection(id, children.length, filtered, archivedOnly)) return null;
     const collapseKey = id === null ? 'unfiled' : folder.id === 'unfiled' ? 'folder:unfiled' : folder.id;
     const sectionKey = id === null ? '__system_unfiled__' : `folder:${folder.id}`;

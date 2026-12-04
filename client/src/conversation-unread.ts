@@ -36,6 +36,18 @@ function filterCount(filter: InboxFilter, activity: ConversationActivity | undef
   return Object.keys(activity?.unread ?? {}).length;
 }
 
+/** An explicitly retained, already-read chat does not contribute to a filter badge. */
+export function hasHiddenInboxFilterMatches(
+  filter: InboxFilter | undefined,
+  match: UnreadHostMatch | undefined,
+  visible: readonly Conversation[],
+  activity: Readonly<Record<string, ConversationActivity>>,
+): boolean {
+  if (!filter || filter === 'working' || !match || match.conversations.length === visible.length) return false;
+  const visibleIds = new Set(visible.map(chat => chat.id));
+  return match.conversations.some(chat => !visibleIds.has(chat.id) && filterCount(filter, activity[chat.id]) > 0);
+}
+
 function liveUnreadConversations(all: readonly Conversation[], activity: Readonly<Record<string, ConversationActivity>>): Conversation[] {
   const conversations = listedConversations(all, activity);
   const roots = new Set(conversations.filter(chat => !chat.archived && !chat.parentId).map(chat => chat.id));

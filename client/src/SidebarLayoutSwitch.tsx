@@ -25,7 +25,8 @@ export function SidebarLayoutSwitch({ value, change, adhd }: { value: SidebarLay
 export const CurrentHostFilterContext = createContext<{ on: boolean; hostName: string; show: () => void } | undefined>(undefined);
 
 /** Empty-list message shared across combined, per-host, and standalone sidebars. */
-export function emptyInboxFilterMessage(filter: InboxFilter): string {
+export function emptyInboxFilterMessage(filter: InboxFilter, hasHiddenMatches = false): string {
+  if (hasHiddenMatches && filter !== "working") return t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。");
   return filter === "pending"
     ? t("暂无待处理请求")
     : filter === "working"

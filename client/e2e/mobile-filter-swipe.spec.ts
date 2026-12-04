@@ -3,6 +3,7 @@ import { test, expect, type Page, type CDPSession } from '@playwright/test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { ConversationFolders } from '../../src/hub/conversation-folders.js';
 import { HubServer } from '../../src/hub/server.js';
 import type { Block } from '../../src/client-protocol/index.js';
 import { mobileHome, openMobileSearch, openWorkspacePage, setListOption, showDisconnectedBots, waitForClientOnline } from './fixtures/mobile.js';
@@ -87,7 +88,10 @@ async function setupPhoneInbox(page: Page, options: {
     queued: await hub.store.createConversation('owner', ['alpha'], '仍在排队', 'queued-only'),
     topic: await hub.store.createConversation('owner', [], '群内确认话题', 'working-topic', { parentId: groupChat.id }),
   } : undefined;
-  if (workingCases) await hub.profile.update({ name: '示例主机 A', revision: (await hub.profile.read()).revision });
+  if (workingCases && groupChat) {
+    await hub.profile.update({ name: '示例主机 A', revision: (await hub.profile.read()).revision });
+    await new ConversationFolders(hub.store.db).change('owner', { type: 'create', id: 'working-folder', name: '示例项目', conversationId: groupChat.id, revision: 0 });
+  }
 
   for (let i = 0; i < (options.extraRows ?? 0); i++) {
     const extra = await hub.store.createConversation('owner', ['alpha'], `长列表对话 ${i}`, `extra-${i}`);
@@ -541,6 +545,8 @@ test.describe('phone Working filter', () => {
     const chip = (name: string) => home.getByRole('group', { name: '筛选会话', exact: true }).getByRole('button', { name, exact: true });
     const rows = home.locator('.mh-filter-pane[data-role="current"] .mh-row');
     const row = (title: string) => rows.filter({ has: page.getByText(title, { exact: true }) });
+    const folder = home.locator('.mh-filter-pane[data-role="current"] [data-folder-id="working-folder"]');
+    const filedTopic = folder.locator(`[data-conversation-id="${topic.id}"]`);
     const working = chip('工作中');
     const empty = home.getByText('没有工作中的对话', { exact: true });
     const approval = home.getByText('远端审批对话', { exact: true });
@@ -562,6 +568,8 @@ test.describe('phone Working filter', () => {
       });
       await expect(row(readChat.title)).toBeVisible();
       await expect(row(topic.title)).toBeVisible();
+      await expect(filedTopic).toBeVisible();
+      await expect(folder.locator('.folder-count')).toHaveText('1');
       // The parent group, same-Bot siblings and the queued-only conversation are absent.
       await expect(rows).toHaveCount(2);
 
@@ -581,17 +589,33 @@ test.describe('phone Working filter', () => {
       await working.tap();
       await expect(approval).toBeVisible();
       await expect(rows).toHaveCount(3);
+      await expect(filedTopic).toBeVisible();
+      await expect(folder.locator('.host-source-badge')).toHaveText('示例主机 A');
       await expect(working).toHaveAccessibleDescription('3 个对话工作中');
       await setListOption(page, '按主机分组', true);
       await expect(home.getByRole('heading', { name: '示例主机 B', exact: true })).toBeVisible();
       await expect(rows).toHaveCount(3);
+      await expect(filedTopic).toBeVisible();
       await setListOption(page, '按主机分组', false);
+
+      const actions = page.getByRole('dialog', { name: /^(对话|群组)操作$/ });
+      await filedTopic.press('Shift+F10');
+      await actions.getByRole('button', { name: '全局置顶', exact: true }).tap();
+      const pinnedTopic = home.locator(`.global-pin-section [data-conversation-id="${topic.id}"]`);
+      await expect(pinnedTopic).toBeVisible();
+      await expect(folder).toHaveCount(0);
+      await expect(working).toHaveAccessibleDescription('3 个对话工作中');
+      await pinnedTopic.press('Shift+F10');
+      await actions.getByRole('button', { name: '取消全局置顶', exact: true }).tap();
+      await expect(filedTopic).toBeVisible();
+      await expect(pinnedTopic).toHaveCount(0);
 
       await openMobileSearch(page);
       const search = home.getByRole('searchbox');
       await search.fill('群内确认');
-      await expect(row(topic.title)).toBeVisible();
+      await expect(filedTopic).toBeVisible();
       await expect(rows).toHaveCount(1);
+      await expect(home.locator('.mh-filter-pane[data-role="current"] [data-folder-id=""]')).toHaveCount(0);
       await search.fill(queued.title);
       await expect(home.getByText('没有匹配的会话', { exact: true })).toBeVisible();
       await home.getByRole('button', { name: '关闭搜索', exact: true }).tap();

@@ -8,7 +8,7 @@ import "./bot-conversation-folds.css";
 import { DraftPreviewText, listDraftPreview, useDraftPreviews } from "./DraftPreview.js";
 import { FolderSections, MoveToFolder, type CrossHostFolderActionsContext } from "./ConversationFolders.js";
 import { botAgentSignal, buildBotRows, buildConversationRows, conversationSortAt, isTicketConversation, navigationItems, formatRowTime, type InboxRow } from "./conversation-inbox.js";
-import { filterUnreadHostItems, type InboxFilter } from "./conversation-unread.js";
+import { filterUnreadHostItems, hasHiddenInboxFilterMatches, type InboxFilter } from "./conversation-unread.js";
 import { useLocalDay } from "./local-day.js";
 import { agentSignal } from "./agent-state.js";
 import { AgentAvatar } from "./AgentAvatar.js";
@@ -179,6 +179,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     [connection, bots, conversations, activity, unreadMatch, showDisconnectedBots, boardSelection, showTickets, state.status, state.navigationGraceUntil, state.readOnly, state.closed],
   );
   const hiddenBots = listed.bots.length < bots.length;
+  const hasHiddenMatches = hasHiddenInboxFilterMatches(inboxFilter, unreadMatch, listed.conversations, activity);
   const listedIds = useMemo(() => new Set(listed.conversations.map(chat => chat.id)), [listed.conversations]);
   const hiddenConversations = listedConversations(conversations, activity).some(chat => !chat.archived && !chat.parentId && !listedIds.has(chat.id));
   const { active, ordinary, childrenByParent, directByBot } = useMemo(() => {
@@ -299,7 +300,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     {!!unassigned.length && <section><SidebarListHeading>{t("对话")}</SidebarListHeading>{unassigned.map((c) => row(c))}</section>}
     {!!groups.length && <section><SidebarListHeading>{t("群组")}</SidebarListHeading>{groups.map((c) => groupRow(c))}</section>}
     </>}
-    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter ? emptyInboxFilterMessage(inboxFilter) : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
+    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter ? emptyInboxFilterMessage(inboxFilter, hasHiddenMatches) : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
     </>}
     {actionError && <p className="error-text" role="alert">{actionError}</p>}
     {visible && menu && menuTarget && <DesktopMenu id={`${prefix}_actions`} label={isGroup(menuTarget) ? t("群组操作") : t("对话操作")} open point={menu.point} placement="down-start" trigger={trigger} close={() => setMenu(undefined)}>

@@ -1,6 +1,17 @@
 import type { ConversationFoldersState } from '../../src/client-protocol/conversation-folders.js';
 import type { Conversation } from '../../src/client-protocol/index.js';
 
+/** Folders store top-level assignments. A topic shown as its own row inherits
+ * the parent group's folder, while global pins are handled before grouping. */
+export function conversationFolderLookup(state: ConversationFoldersState | undefined) {
+  const known = new Set(state?.folders.map(folder => folder.id));
+  const assignments = new Map(state?.assignments.map(item => [item.conversationId, item.folderId]));
+  return (chat: Pick<Conversation, 'id' | 'parentId'>): string | null => {
+    const assigned = assignments.get(chat.parentId ?? chat.id);
+    return assigned && known.has(assigned) ? assigned : null;
+  };
+}
+
 /** Both conversation removal and Bot deletion archive chats and retain their
  * folder assignments. A missing chat may still be loading. Only confirmed
  * archive records count toward hiding a named folder from the list. */

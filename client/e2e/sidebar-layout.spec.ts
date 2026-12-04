@@ -211,8 +211,10 @@ for (const outage of ["Bot", "host"] as const) {
       for (const chat of [first, second]) {
         await b.store.publishBotMessage("helper", { conversationId: chat.id, blocks: [{ type: "text", text: "测试消息" }] });
       }
+      await b.store.publishBotMessage("helper", { conversationId: first.id, blocks: [{ type: "text", text: "第二条测试消息" }] });
       const unread = sidebar(page).getByRole("button", { name: /^未读/ });
-      await expect(unread.locator(".sidebar-unread-total")).toHaveText("2");
+      const hiddenMatches = sidebar(page).getByText("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。", { exact: true });
+      await expect(unread.locator(".sidebar-unread-total")).toHaveText("3");
       await unread.click();
       await expect(rows).toHaveCount(2);
 
@@ -230,14 +232,20 @@ for (const outage of ["Bot", "host"] as const) {
       }
       await expect(greenDots).toHaveCount(0);
       await expect(rows).toHaveCount(0);
-      await expect(unread.locator(".sidebar-unread-total")).toHaveText("2");
+      await expect(unread.locator(".sidebar-unread-total")).toHaveText("3");
+      await expect(page).toHaveTitle("(3) TaroBird");
+      await expect(hiddenMatches).toBeVisible();
       await setListOption(page, "按主机分组", false);
-      await expect(sidebar(page).getByText("没有未读会话", { exact: true })).toBeVisible();
+      await expect(hiddenMatches).toBeVisible();
+      await mode(page, "按 Bot").click();
+      await expect(hiddenMatches).toBeVisible();
+      await mode(page, "按对话").click();
       await setListOption(page, "按主机分组", true);
 
       await setListOption(page, "显示未连接 Bot", true);
       await expect(rows).toHaveCount(2);
       await expect(greenDots).toHaveCount(0);
+      await expect(hiddenMatches).toHaveCount(0);
       await setListOption(page, "显示未连接 Bot", false);
       await expect(rows).toHaveCount(0);
 
@@ -249,6 +257,7 @@ for (const outage of ["Bot", "host"] as const) {
       }
       await expect(greenDots).toHaveCount(2);
       await expect(rows).toHaveCount(2);
+      await expect(unread.locator(".sidebar-unread-total")).toHaveText("3");
       await expect(workspace(page).getByRole("heading", { name: local.title, exact: true })).toBeVisible();
     } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
   });

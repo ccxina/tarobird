@@ -423,6 +423,20 @@ test("desktop 待处理 filter lists chats where a Bot waits for an answer or co
     await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toBeVisible();
     await expect(sidebar(page).locator(`[data-conversation-id="${approving.id}"]`)).toHaveCount(0);
 
+    // Two separate requests in one conversation still count while its Bot is hidden.
+    await hub.store.publishBotMessage("alpha", { conversationId: asking.id, blocks: [{ type: "card", title: "另一项批准", elements: [{ type: "button", text: "允许此次", actionId: "approve", value: { cctb_lark: "approval", decision: "allow_once", requestId: "second-approval" } }] }] });
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("2");
+    await hub.store.botStatus("alpha", { online: 0 });
+    await (hub as unknown as { broadcastBotStatus(id: string): Promise<void> }).broadcastBotStatus("alpha");
+    await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。");
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("2");
+    await expect(workspace(page).getByRole("heading", { name: quiet.title, exact: true })).toBeVisible();
+    await setListOption(page, "显示未连接 Bot", true);
+    await expect(sidebar(page).locator(`[data-conversation-id="${asking.id}"]`)).toBeVisible();
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveCount(0);
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("2");
+
     // 未读 still lists unread chats, including the resolved approval chat; 全部 shows everything again.
     await unreadChip.click();
     await expect(unreadChip).toHaveAttribute("aria-pressed", "true");

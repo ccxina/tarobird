@@ -4,7 +4,7 @@ import { WorkbenchLibraryContext, type WorkbenchFileRequest, type WorkbenchFileT
 import { workbenchScope } from "./workbench-model.js";
 import { GlobalPinSection } from "./GlobalPinSection.js";
 import { buildConversationRows, navigationItems } from "./conversation-inbox.js";
-import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, isUnreadSelectionTarget, sidebarWorkingTotal, type InboxFilter } from './conversation-unread.js';
+import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, hasHiddenInboxFilterMatches, isUnreadSelectionTarget, sidebarWorkingTotal, type InboxFilter } from './conversation-unread.js';
 import { flushWidgetStateWithin } from "./widget-state-lifecycle.js";
 import { ConversationBulkProvider, ConversationBulkToolbar } from './ConversationBulkSelection.js';
 import { localControllerMessage, localHostStartFailureMessage } from "./local-controller-message.js";
@@ -836,30 +836,24 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       if (!unreadFilterActive || !data) return [];
       return [[entry.host.id, filterUnreadHostItems(data.conversations, data.activity, data.globalPins, retainedOpen?.hostId === entry.host.id ? retainedOpen.conversationId : undefined, activeInboxFilter)] as const];
     }));
-    const globalRows = buildConversationRows(entries.flatMap(entry => {
+    const listedHosts = entries.flatMap(entry => {
       const data = dataFor(entry.host.id); if (!entry.connection || !data) return [];
       const match = unreadMatchesByHost.get(entry.host.id);
       const host = { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...data, conversations: match ? match.conversations : data.conversations, viewingHistory: viewingHistory(entry) };
       const boardSelection = board?.selection(entry.host.id, entry.host.registrationId).selected;
       return [{ ...host, ...navigationItems(host, preferences.showDisconnectedBots, boardSelection) }];
-    })).filter(row => {
-      if (!row.globallyPinned) return false;
+    });
+    const listedRows = buildConversationRows(listedHosts).filter(row => {
       const match = unreadMatchesByHost.get(row.hostId);
       return !match || match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id);
     });
-    const visibleEntries = unreadFilterActive
-      ? entries.filter(entry => {
-        const data = dataFor(entry.host.id);
-        const match = unreadMatchesByHost.get(entry.host.id);
-        if (!entry.connection || !data || !match) return false;
-        const host = { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...data, conversations: match.conversations, viewingHistory: viewingHistory(entry) };
-        const listed = navigationItems(host, preferences.showDisconnectedBots);
-        return buildConversationRows([{ ...host, conversations: listed.conversations }]).some(
-          row => !row.globallyPinned && (match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id)),
-        );
-      })
+    const globalRows = listedRows.filter(row => row.globallyPinned);
+    const hasHiddenMatches = listedHosts.some(host => hasHiddenInboxFilterMatches(activeInboxFilter, unreadMatchesByHost.get(host.id), host.conversations, host.activity));
+    const visibleHostIds = unreadFilterActive ? new Set(listedRows.filter(row => !row.globallyPinned).map(row => row.hostId)) : undefined;
+    const visibleEntries = visibleHostIds
+      ? entries.filter(entry => visibleHostIds.has(entry.host.id))
       : entries;
-    return bulkScope(<div className="host-directory-content">{globalRows.length > 0 && <GlobalPinSection>{globalRows.map(row => <div key={row.key}>{render(row.hostId, { kind: "conversation", id: row.conversation.id, ...(layout === "conversations" ? { inbox: row } : {}) }, entries.length > 1)}</div>)}</GlobalPinSection>}<div className="sidebar-directory-groups">{leadingSection}</div>{visibleEntries.map(entry => <section key={entry.host.id} data-host-id={entry.host.id} className="host-directory-section" aria-label={t("主机：{0}", entry.host.name)}>{entries.length > 1 && <div className="host-heading-row"><button className="host-heading" aria-label={t("{0}，{1}", entry.host.name, entry.connection?.state.status === "online" ? t("已连接") : t("离线"))} onClick={() => selectHost(entry.host.id)}><Monitor size={13}/><strong>{entry.host.name}</strong><i className={`status-dot ${entry.connection?.state.status === "online" ? "online" : ""}`}/></button></div>}{entry.connection && dataFor(entry.host.id) ? render(entry.host.id) : unavailable(entry)}</section>)}{unreadFilterActive && !visibleEntries.length && !globalRows.length && <p className="empty-sidebar">{emptyInboxFilterMessage(activeInboxFilter)}</p>}</div>);
+    return bulkScope(<div className="host-directory-content">{globalRows.length > 0 && <GlobalPinSection>{globalRows.map(row => <div key={row.key}>{render(row.hostId, { kind: "conversation", id: row.conversation.id, ...(layout === "conversations" ? { inbox: row } : {}) }, entries.length > 1)}</div>)}</GlobalPinSection>}<div className="sidebar-directory-groups">{leadingSection}</div>{visibleEntries.map(entry => <section key={entry.host.id} data-host-id={entry.host.id} className="host-directory-section" aria-label={t("主机：{0}", entry.host.name)}>{entries.length > 1 && <div className="host-heading-row"><button className="host-heading" aria-label={t("{0}，{1}", entry.host.name, entry.connection?.state.status === "online" ? t("已连接") : t("离线"))} onClick={() => selectHost(entry.host.id)}><Monitor size={13}/><strong>{entry.host.name}</strong><i className={`status-dot ${entry.connection?.state.status === "online" ? "online" : ""}`}/></button></div>}{entry.connection && dataFor(entry.host.id) ? render(entry.host.id) : unavailable(entry)}</section>)}{unreadFilterActive && !visibleEntries.length && !globalRows.length && <p className="empty-sidebar">{emptyInboxFilterMessage(activeInboxFilter, hasHiddenMatches)}</p>}</div>);
   };
   const savePairing = async (identity: Identity, name: string) => {
     localControllerEpoch.current++;

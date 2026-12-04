@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { emptyConversationFolders } from '../../src/client-protocol/conversation-folders.js';
 import type { HubConnection } from './connection.js';
 import type { InboxHost, InboxRow } from './conversation-inbox.js';
-import { archivedOnlyFolderIds } from './conversation-folder-visibility.js';
+import { archivedOnlyFolderIds, conversationFolderLookup } from './conversation-folder-visibility.js';
 import {
   crossHostFolderOrderWriteError,
   folderHostIdentity,
@@ -128,19 +128,11 @@ export function buildHostFolderRowCounts(
   rows: readonly InboxRow[],
 ): (hostId: string, folderId: string | null) => number {
   const counts = new Map<string, number>();
-  const byHost = new Map(hosts.map(host => {
-    const state = host.connection.state.conversationFolders ?? emptyConversationFolders();
-    return [host.id, {
-      known: new Set(state.folders.map(folder => folder.id)),
-      assignments: new Map(state.assignments.map(item => [item.conversationId, item.folderId])),
-    }] as const;
-  }));
+  const byHost = new Map(hosts.map(host => [host.id, conversationFolderLookup(host.connection.state.conversationFolders)]));
   for (const row of rows) {
-    const info = byHost.get(row.hostId);
-    if (!info) continue;
-    const assigned = info.assignments.get(row.conversation.id);
-    const folderKey = assigned && info.known.has(assigned) ? assigned : '';
-    const mapKey = `${row.hostId}\0${folderKey}`;
+    const folderFor = byHost.get(row.hostId);
+    if (!folderFor) continue;
+    const mapKey = `${row.hostId}\0${folderFor(row.conversation) ?? ''}`;
     counts.set(mapKey, (counts.get(mapKey) ?? 0) + 1);
   }
   return (hostId: string, folderId: string | null) => counts.get(`${hostId}\0${folderId ?? ''}`) ?? 0;
