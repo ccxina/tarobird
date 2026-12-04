@@ -36,7 +36,7 @@
 .cf-origins-editor{margin:14px 0}
 .cf-expectation-note{margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--surface);color:var(--muted);font-size:12px;line-height:1.6}
 .local-relay-share{display:grid;justify-items:center;gap:12px;margin:12px 0}
-.local-relay-share .pair-qr{width:min(240px,100%);height:auto}
+.local-relay-share .pair-qr{width:min(300px,100%);height:auto}
 @media(max-width:760px),(hover:none) and (pointer:coarse){
   .connection-dialog{width:100%}
   .connection-dialog .connection-back{display:block}

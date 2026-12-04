@@ -5,7 +5,7 @@
 .device-invite-browser-cert { margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: var(--orange-soft, var(--surface)); text-align: left; }
 .device-invite-browser-cert p { margin: 0; font-size: 12.5px; line-height: 1.55; }
 .device-invite-browser-cert p + p { margin-top: 6px; }
-.device-invite .pair-qr { display: block; width: min(264px, 100%); height: auto; margin: 6px auto 2px; background: white; border-radius: 12px; }
+.device-invite .pair-qr { display: block; width: min(320px, 100%); height: auto; margin: 6px auto 2px; background: white; border-radius: 12px; }
 .device-invite .pair-code-actions { justify-content: center; }
 .device-invite-route { margin-bottom: 8px; }
 .device-invite-route label { display: grid; gap: 8px; font-size: 13px; }

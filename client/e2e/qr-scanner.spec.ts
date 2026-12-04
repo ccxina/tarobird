@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { test, expect } from "@playwright/test";
 import { createServer } from "./fixtures/vite.js";
 import QRCode from "qrcode";
@@ -328,5 +329,74 @@ for (const method of ["paste", "drop"] as const) test(`image import accepts a sc
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.locator("output")).toHaveText(JSON.stringify(payload));
     await transfer.dispose();
+  } finally { await server.close(); }
+});
+
+test("enlarge QR dialog displays a crisp enlarged code and auto-closes when the invite rotates (#403)", async ({ page }) => {
+  const server = await createServer({ server: { port: 0, strictPort: false, host: "127.0.0.1" } }); await server.listen();
+  try {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/device-invite.html");
+    await page.waitForFunction(() => !!(window as any).inviteFixture);
+    await page.evaluate(ca => {
+      const f = (window as any).inviteFixture;
+      f.configure(ca);
+      f.add("A", { key: `MCowBQYDK2VwAyEA${"a".repeat(44)}`, view: { routes: [{ source: "managed", route: { name: "Direct", url: "https://192.168.10.20:8788" } }] } });
+      f.show("A");
+    }, certificateAuthority);
+    const inlineQr = page.getByRole("img", { name: "连接二维码", exact: true });
+    await expect(inlineQr).toBeVisible();
+    const inlineStyle = await inlineQr.evaluate(img => ({
+      width: img.getBoundingClientRect().width,
+      rendering: getComputedStyle(img).imageRendering,
+    }));
+    expect(inlineStyle.width).toBeGreaterThanOrEqual(300);
+    expect(["pixelated", "crisp-edges"]).toContain(inlineStyle.rendering);
+
+    await page.getByRole("button", { name: "放大二维码", exact: true }).click();
+    const enlargedDialog = page.getByRole("dialog", { name: "放大二维码", exact: true });
+    await expect(enlargedDialog).toBeVisible();
+    const enlargedQr = enlargedDialog.getByRole("img", { name: "已放大的连接二维码", exact: true });
+    await expect(enlargedQr).toBeVisible();
+    const enlargedWidth = await enlargedQr.evaluate(img => img.getBoundingClientRect().width);
+    expect(enlargedWidth).toBeGreaterThan(inlineStyle.width);
+
+    // Regenerating the invitation closes the enlarged modal so a stale QR never lingers.
+    await page.evaluate(() => {
+      const regen = [...document.querySelectorAll("button")].find(b => b.textContent?.includes("重新生成二维码"));
+      regen?.click();
+    });
+    await expect(enlargedDialog).toHaveCount(0);
+  } finally { await server.close(); }
+});
+
+test("failed host connection after QR recognition clarifies that QR scanning succeeded (#403)", async ({ page }) => {
+  const server = await createServer({ server: { port: 0, strictPort: false, host: "127.0.0.1" } }); await server.listen();
+  const { publicKey } = generateKeyPairSync("ed25519");
+  const hubPublicKey = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const payload: PairingPayload = {
+    v: 1,
+    kind: "connect",
+    hubPublicKey,
+    routes: [{ name: "Direct", url: "https://127.0.0.1:1" }],
+    invite: "z".repeat(43),
+  };
+  try {
+    await page.route("https://127.0.0.1:1/**", route => route.abort("connectionrefused"));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/pairing-design.html?view=phone&os=ios&lang=zh");
+    await page.getByRole("button", { name: "导入二维码图片", exact: true }).click();
+    await page.getByLabel("二维码图片", { exact: true }).setInputFiles({
+      name: "synthetic-connect.png",
+      mimeType: "image/png",
+      buffer: await QRCode.toBuffer(pairingLink(payload), { scale: 6, margin: 4, errorCorrectionLevel: "L" }),
+    });
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.locator(".pairing-import")).toContainText("已读取主机信息");
+    await expect(page.locator(".pairing-import")).toContainText("尚未连接，请继续完成下方配对。");
+
+    await page.getByRole("button", { name: "下一步：配对此设备", exact: true }).click();
+    await expect(page.locator(".pairing-card").getByRole("alert")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".pairing-import")).toContainText("主机信息已读取，连接或校验失败；请按下方具体提示处理。");
   } finally { await server.close(); }
 });
