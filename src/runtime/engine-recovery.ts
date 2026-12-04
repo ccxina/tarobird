@@ -71,8 +71,14 @@ export async function recoverEngineTurn<T>(
   let retries = 0, consecutiveFailures = 0;
   let outageStartedAt: number | undefined;
   let activeEvent: RetryEvent | undefined;
-  const deadline = options.runtimeBudget ? new AbortController() : undefined;
-  const signal = deadline ? AbortSignal.any([deadline.signal, ...(options.signal ? [options.signal] : [])]) : options.signal;
+  const recovery = options.runtimeBudget ? new AbortController() : undefined;
+  const signal = recovery?.signal ?? options.signal;
+  const forwardStop = () => recovery?.abort(options.signal?.reason);
+  if (recovery) {
+    if (options.signal?.aborted) forwardStop();
+    else options.signal?.addEventListener("abort", forwardStop, { once: true });
+  }
+  let timeoutReason: EngineRecoveryTimeoutError | undefined;
   let runtimeTimer: ReturnType<typeof setTimeout> | undefined;
   const emit = async (status: RetryEvent["status"], delayMs = 0) => {
     if (!receipt) return;
@@ -98,11 +104,12 @@ export async function recoverEngineTurn<T>(
         // remaining total cap through tool reconciliation, backoff, pool waits
         // and every continuation.
         // Useful progress may reset outage backoff, never this runtime deadline.
-        if (deadline && !runtimeTimer) {
+        if (recovery && !timeoutReason) {
           const budget = options.runtimeBudget!();
-          const error = new EngineRecoveryTimeoutError(budget.limitMs);
-          if (budget.remainingMs <= 0) deadline.abort(error);
-          else runtimeTimer = setTimeout(() => deadline.abort(error), budget.remainingMs);
+          const reason = new EngineRecoveryTimeoutError(budget.limitMs);
+          timeoutReason = reason;
+          if (budget.remainingMs <= 0) recovery.abort(reason);
+          else runtimeTimer = setTimeout(() => recovery.abort(reason), budget.remainingMs);
         }
         // Account even when the runtime cap was already reached. Reconciliation
         // gets the same cancellation/deadline signal as native execution.
@@ -130,14 +137,20 @@ export async function recoverEngineTurn<T>(
       }
     }
   } catch (error) {
+    // Reconciliation and observers can outlast both aborts. The recovery
+    // controller records the first one even while no adapter is listening.
+    const timeoutWon = timeoutReason !== undefined && signal?.reason === timeoutReason;
+    const preserveNativeOutcome = error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError;
     if (activeEvent && !["resumed", "cancelled", "failed"].includes(activeEvent.status)) {
-      await emit(options.signal?.aborted ? "cancelled" : "failed");
+      const cancelled = signal?.aborted && !timeoutWon && !preserveNativeOutcome;
+      await emit(cancelled ? "cancelled" : "failed");
     }
     // Preserve native uncertainty: reaching our deadline does not prove a
     // cancellation succeeded, nor erase a completion that beat the stop request.
-    if (deadline?.signal.aborted && !(error instanceof EngineCancellationUnconfirmedError) && !(error instanceof EngineStopTooLateError)) throw deadline.signal.reason;
+    if (timeoutWon && !preserveNativeOutcome) throw signal?.reason;
     throw error;
   } finally {
     if (runtimeTimer) clearTimeout(runtimeTimer);
+    if (recovery) options.signal?.removeEventListener("abort", forwardStop);
   }
 }

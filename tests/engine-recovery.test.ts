@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { EngineCancellationUnconfirmedError, EngineIncompleteResponseError, type EngineStreamEvent } from "../src/codex/adapter.js";
+import { EngineCancellationUnconfirmedError, EngineIncompleteResponseError, EngineStopTooLateError, type EngineStreamEvent } from "../src/codex/adapter.js";
 import { EngineRetryableError, withEngineRetryReceipt, type EngineRetryReason } from "../src/codex/turn-retry.js";
 import { ENGINE_RECOVERY_WINDOW_MS, EngineRecoveryExhaustedError, EngineRecoveryTimeoutError, recoverEngineTurn } from "../src/runtime/engine-recovery.js";
 import { renderCoreUserFacingError } from "../src/core/errors.js";
+import { classifyCoreTurnTermination } from "../src/core/message-handler.js";
 import { classifyFailure, getBusErrorSemantics } from "../src/runtime/error-classification.js";
 import { EngineRecoveryBudgetError, EngineRecoveryUnconfirmedError } from "../src/runtime/engine-recovery.js";
+import { APP_USER_STOP_REASON } from "../src/runtime/turn-cancellation.js";
 
 const failure = (retryAfterMs?: number) => new EngineRetryableError("Selected model is at capacity. Codex error code: serverOverloaded", {
   sessionId: "native-1", mode: "continue", reason: "capacity", retryAfterMs,
@@ -157,6 +159,72 @@ it("counts backoff against the original runtime cap without starting a second na
   await vi.advanceTimersByTimeAsync(500); await rejected;
   expect(execute).toHaveBeenCalledTimes(1);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps the owner's stop when cleanup extends beyond the recovery deadline", async () => {
+  const stop = new AbortController();
+  const execute = vi.fn().mockRejectedValue(failure());
+  const result = recoverEngineTurn(execute, {
+    runtimeBudget: () => ({ limitMs: 60_000, remainingMs: 20 }), signal: stop.signal,
+    onFailure: async () => {
+      stop.abort(APP_USER_STOP_REASON);
+      await new Promise<void>(resolve => setTimeout(resolve, 70));
+    },
+  }).catch(error => error);
+  await vi.advanceTimersByTimeAsync(70);
+  expect(await result).toBe(APP_USER_STOP_REASON);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([true, false])("uses the first abort for the promise, recovery event and run card (owner first: %s)", async ownerFirst => {
+  const stop = new AbortController();
+  const execute = vi.fn().mockRejectedValue(failure());
+  const events: string[] = [];
+  const result = recoverEngineTurn(execute, {
+    runtimeBudget: () => ({ limitMs: 60_000, remainingMs: 20 }), signal: stop.signal,
+    onEvent: async event => {
+      events.push(event.status);
+      if (event.status === "waiting") await new Promise<void>(resolve => setTimeout(resolve, 70));
+    },
+  }).catch(error => error);
+  setTimeout(() => stop.abort(APP_USER_STOP_REASON), ownerFirst ? 10 : 40);
+  await vi.advanceTimersByTimeAsync(70);
+  const error = await result;
+  if (ownerFirst) expect.soft(error).toBe(APP_USER_STOP_REASON);
+  else expect.soft(error).toBeInstanceOf(EngineRecoveryTimeoutError);
+  expect.soft(events).toEqual(["waiting", ownerFirst ? "cancelled" : "failed"]);
+  expect(classifyCoreTurnTermination(error, stop.signal).kind).toBe(ownerFirst ? "interrupted" : "error");
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it.each([new EngineCancellationUnconfirmedError(), new EngineStopTooLateError()])("preserves the native result after the first abort: %s", async nativeError => {
+  const stop = new AbortController();
+  const execute = vi.fn().mockRejectedValue(failure());
+  const result = recoverEngineTurn(execute, {
+    runtimeBudget: () => ({ limitMs: 60_000, remainingMs: 20 }), signal: stop.signal,
+    onFailure: async () => {
+      stop.abort(APP_USER_STOP_REASON);
+      await new Promise<void>(resolve => setTimeout(resolve, 70));
+      throw nativeError;
+    },
+  });
+  const rejected = expect(result).rejects.toBe(nativeError);
+  await vi.advanceTimersByTimeAsync(70);
+  await rejected;
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("returns the completed native result when the owner stops during its final recovery event", async () => {
+  const stop = new AbortController();
+  const execute = vi.fn().mockRejectedValueOnce(failure()).mockResolvedValueOnce("done");
+  const result = recoverEngineTurn(execute, {
+    runtimeBudget: () => ({ limitMs: 60_000, remainingMs: 20_000 }), signal: stop.signal,
+    onEvent: event => { if (event.status === "resumed") stop.abort(APP_USER_STOP_REASON); },
+  });
+  await vi.advanceTimersByTimeAsync(2_000);
+  await expect(result).resolves.toBe("done");
+  expect(execute).toHaveBeenCalledTimes(2);
 });
 
 it.each([false, true])("keeps the original cap during a resumed native turn and preserves cancellation uncertainty=%s", async unconfirmed => {
