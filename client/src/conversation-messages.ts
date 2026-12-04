@@ -69,17 +69,23 @@ function rememberReadRevision(connection: HubConnection, conversationId: string,
  * and status are unchanged, so memoised rows only render changes.
  * Returns `previous` itself when nothing changed. */
 export function shareMessages(previous: readonly Message[], next: Message[]): Message[] {
-  if (!previous.length || !next.length) return next;
-  const known = new Map(previous.map(message => [message.id, message]));
-  let unchanged = previous.length === next.length;
-  const shared = next.map((message, index) => {
-    const prior = known.get(message.id);
+  if (previous === next || !previous.length || !next.length) return next;
+  let known: Map<string, Message> | undefined;
+  let shared: Message[] | undefined;
+  for (let index = 0; index < next.length; index++) {
+    const message = next[index]!;
+    const atPosition = previous[index];
+    // Streaming normally updates an existing row in place. Build the ID
+    // lookup only after the first insertion, removal or reorder.
+    const prior = atPosition?.id === message.id ? atPosition
+      : (known ??= new Map(previous.map(item => [item.id, item]))).get(message.id);
     const kept = prior && prior.version === message.version && prior.status === message.status
       && prior.createdAt === message.createdAt && prior.blocks.length === message.blocks.length ? prior : message;
-    if (kept !== previous[index]) unchanged = false;
-    return kept;
-  });
-  return unchanged ? previous as Message[] : shared;
+    if (!shared && kept !== atPosition) shared = previous.slice(0, index);
+    shared?.push(kept);
+  }
+  if (shared) return shared;
+  return previous.length === next.length ? previous as Message[] : previous.slice(0, next.length);
 }
 
 /** Coalesce updates and reuse the read slot when returning to a conversation. */
