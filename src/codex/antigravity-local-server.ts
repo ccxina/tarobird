@@ -428,10 +428,12 @@ async function listListeningEndpoints(deps: AntigravityLocalProbeDeps, pid: stri
   if (signal?.aborted) return [];
   try {
     if (deps.platform === "win32") {
-      // A protocol filter selects only one address family. The parser keeps only
-      // TCP listeners for this PID and maps wildcard binds to their own loopback.
-      const { stdout } = await deps.execFile("netstat.exe", ["-ano"], signal);
-      return parseNetstatListeningEndpoints(stdout, pid);
+      // Windows splits TCP by address family. Omit UDP and keep the working
+      // family if the other query fails or exceeds the bounded output buffer.
+      const outputs = await Promise.all(["TCP", "TCPv6"].map(protocol =>
+        deps.execFile("netstat.exe", ["-ano", "-p", protocol], signal).then(result => result.stdout, () => ""),
+      ));
+      return parseNetstatListeningEndpoints(outputs.join("\n"), pid);
     }
     const { stdout } = await deps.execFile("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], signal);
     return parseLsofListeningPorts(stdout).map(port => ({ host: "127.0.0.1", port }));

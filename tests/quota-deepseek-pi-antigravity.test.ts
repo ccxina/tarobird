@@ -500,15 +500,16 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     });
     disposals.push(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
     const { port } = server.address() as net.AddressInfo;
-    const execFile = vi.fn(async (_file: string, args: string[]) => ({
-      // Windows filters TCP and TCPv6 separately when -p is present.
-      stdout: args.includes("-p") ? "" : `  TCP    [::1]:${port}    [::]:0    LISTENING    6441\r\n`,
-    }));
+    const execFile = vi.fn(async (_file: string, args: string[]) => {
+      if (args.at(-1) !== "TCPv6") throw new Error("IPv4 listener output unavailable");
+      return { stdout: `  TCP    [::1]:${port}    [::]:0    LISTENING    6441\r\n` };
+    });
 
     const result = await probeAntigravityLocalServerQuota({ preferredPids: [6441], deps: { platform: "win32", execFile } });
 
     expect(result).toMatchObject({ state: "ready", pools: [{ windows: [{ usedPercent: 25 }] }] });
-    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano"], undefined);
+    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano", "-p", "TCP"], undefined);
+    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano", "-p", "TCPv6"], undefined);
   });
 
   it("never enumerates system-wide processes when no verified Bot-owned preferredPids exist", async () => {
