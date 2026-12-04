@@ -1,4 +1,4 @@
-import { GROUP_HANDOFFS_CAPABILITY } from "../client-protocol/group-handoff.js";
+import { GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY } from "../client-protocol/group-handoff.js";
 import { MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY } from "../client-protocol/model.js";
 import { CANVAS_AGENT_HOST_CAPABILITY } from "../client-protocol/infinite-canvas.js";
 import { CONVERSATION_HISTORY_CAPABILITY } from "../client-protocol/conversation-history.js";
@@ -103,6 +103,7 @@ export class GatewayTransport {
   private ws?: WebSocket; private stopped = false; private ready = false; private attempt = 0;
   private fragments = false;
   capabilities: readonly string[] = [];
+  private readonly pendingGroupTaskHandoffs = new Set<{ conversationId: string; messageId: string; stopped: boolean }>();
   quotaProofKey?: Uint8Array;
   private readonly replayed = new WeakMap<WebSocket, Set<string>>();
   private readonly retiringUnsupported = new Set<string>();
@@ -134,7 +135,7 @@ export class GatewayTransport {
   /** Includes admission/approval and publication persistence before runtime
    * activeRuns is populated, so an idle drain cannot cut off accepted work. */
   isBusy(): boolean { return this.receiving > 0 || this.pending.size > 0 || this.journal.length > 0 || this.bootPending || this.partialFrame; }
-  onMessage?: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean) => Promise<void>;
+  onMessage?: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean, groupTaskStopped?: boolean) => Promise<void>;
   onQueue?: (conversationId: string) => void;
   onCall?: (method: string, params: Json, meta?: GatewayCallMeta) => Promise<Json>;
   /** Once per process attachment, after old publications and before new input. */
@@ -172,7 +173,7 @@ export class GatewayTransport {
         await this.readStatus();
         // Standalone/manual workers without a Host binding still use their own
         // environment; do not claim that the Host's voice settings apply.
-        if (this.ws === ws && !this.stopped) this.send({ v: 1, type: "instance.hello", capabilities: [MODEL_REFRESH_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, ...(this.options.engine === "codex" ? [CODEX_PICKER_CATALOG_CAPABILITY] : []), AUDIO_RECORDING_CAPABILITY, ...(this.options.externalRouteAlertUnconfigured ? [EXTERNAL_ROUTE_ALERT_UNCONFIGURED] : []), ENGINE_QUOTA_CAPABILITY, ...(this.options.engineQuotaAccountMatch ? [ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY] : []), CONTEXT_USAGE_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, SPEED_SETTINGS_CAPABILITY, ...(this.status.engine === "pi" ? [PI_SESSION_CAPABILITY] : []), ...(this.status.engine === "claude" ? [NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY] : []), ...(process.env.TAROBOT_HOST_DIR ? [VOICE_POLICY_CAPABILITY, WIDGET_POLICY_CAPABILITY] : []), FRAGMENT_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, "conversations.tasks.v1", "bot-messages.v1", ...(supportsBotMessageSteerEngine(this.status.engine) ? [BOT_MESSAGE_STEER_CAPABILITY] : []), AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, ...((PROMPT_QUEUE_ENGINES as readonly string[]).includes(this.status.engine) ? [PROMPT_QUEUE_CAPABILITY, ...(this.onQueue ? [PROMPT_QUEUE_PULL_CAPABILITY] : [])] : [])], botId: this.options.botId, secret: this.options.secret, ...this.status });
+        if (this.ws === ws && !this.stopped) this.send({ v: 1, type: "instance.hello", capabilities: [MODEL_REFRESH_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, ...(this.options.engine === "codex" ? [CODEX_PICKER_CATALOG_CAPABILITY] : []), AUDIO_RECORDING_CAPABILITY, ...(this.options.externalRouteAlertUnconfigured ? [EXTERNAL_ROUTE_ALERT_UNCONFIGURED] : []), ENGINE_QUOTA_CAPABILITY, ...(this.options.engineQuotaAccountMatch ? [ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY] : []), CONTEXT_USAGE_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, SPEED_SETTINGS_CAPABILITY, ...(this.status.engine === "pi" ? [PI_SESSION_CAPABILITY] : []), ...(this.status.engine === "claude" ? [NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY] : []), ...(process.env.TAROBOT_HOST_DIR ? [VOICE_POLICY_CAPABILITY, WIDGET_POLICY_CAPABILITY] : []), FRAGMENT_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, "conversations.tasks.v1", "bot-messages.v1", ...(supportsBotMessageSteerEngine(this.status.engine) ? [BOT_MESSAGE_STEER_CAPABILITY] : []), AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY, ...((PROMPT_QUEUE_ENGINES as readonly string[]).includes(this.status.engine) ? [PROMPT_QUEUE_CAPABILITY, ...(this.onQueue ? [PROMPT_QUEUE_PULL_CAPABILITY] : [])] : [])], botId: this.options.botId, secret: this.options.secret, ...this.status });
       }).catch(() => undefined);
     });
     ws.on("message", (data) => {
@@ -245,6 +246,15 @@ export class GatewayTransport {
       if (this.pendingDispatchHandoffs.delete(handoff)) done();
     };
   }
+  stopPendingGroupTaskHandoffs(conversationId: string, messageId?: string): boolean {
+    let stopped = false;
+    for (const handoff of this.pendingGroupTaskHandoffs) {
+      if (handoff.conversationId !== conversationId || (messageId && handoff.messageId !== messageId) || handoff.stopped) continue;
+      handoff.stopped = true;
+      stopped = true;
+    }
+    return stopped;
+  }
   private async waitForPendingDispatchHandoffs(signal?: AbortSignal, deadlineAt?: number): Promise<void> {
     for (;;) {
       throwIfCallAborted(signal, deadlineAt);
@@ -314,14 +324,18 @@ export class GatewayTransport {
     }
     if (frame.type === "instance.message" || frame.type === "instance.queue") {
       const releaseHandoff = frame.type === "instance.message" ? this.beginDispatchHandoff() : undefined;
+      const groupTaskHandoff = frame.type === "instance.message" && frame.groupSession?.taskId
+        ? { conversationId: frame.conversation.id, messageId: frame.message.id, stopped: false } : undefined;
+      if (groupTaskHandoff) this.pendingGroupTaskHandoffs.add(groupTaskHandoff);
       try {
         await this.replay; await this.boot;
         // The replacement connection redelivers pending input. Do not let an
         // old callback cross the boot barrier after shutdown or reconnect.
         if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
         if (frame.type === "instance.queue") { this.onQueue?.(frame.conversationId); return; }
-        await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected); return;
+        await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected, groupTaskHandoff?.stopped); return;
       } finally {
+        if (groupTaskHandoff) this.pendingGroupTaskHandoffs.delete(groupTaskHandoff);
         releaseHandoff?.();
       }
     }

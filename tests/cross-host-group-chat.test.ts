@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { MAX_FRAME_BYTES, MAX_TEXT_BYTES, blocksText, conversationSchema, idSchema, messageSchema, type GroupReplyGuard } from "../src/client-protocol/index.js";
 import { groupDiscussionRunSchema, groupDiscussionViewSchema } from "../src/client-protocol/group-discussion.js";
+import { GROUP_PROJECT_TASKS_CAPABILITY } from "../src/client-protocol/group-handoff.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, groupMembersStateSchema } from "../src/client-protocol/group-members.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
@@ -19,6 +20,7 @@ import { groupMailSignaturePayload, HubCrossHostGroups } from "../src/hub/group-
 import { HubServer } from "../src/hub/server.js";
 import { HubStore } from "../src/hub/store.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
+import { omitWorkerCapabilities } from "./helpers/gateway-worker-capabilities.js";
 import { groupMentions } from "../client/src/group-mentions.js";
 import { groupRecipientOptions, insertScopedGroupMention } from "../client/src/group-recipient-options.js";
 
@@ -88,6 +90,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     botId: string,
     botName: string,
     handler: CoreBridgeLike["handleAuthorizedMessage"],
+    omittedCapabilities: string[] = [],
   ) {
     const secret = randomBytes(32).toString("base64url");
     const botDir = path.join(stateDir, "bots", botId);
@@ -97,21 +100,24 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       "INSERT OR REPLACE INTO bots(id,name,engine,secret_hash,online) VALUES(?,?,'codex',?,0)",
       [botId, botName, hashSecret(secret)],
     );
-    const channel = await attachGateway({
-      stateDir: botDir,
-      botId,
-      secret,
-      engine: "codex",
-      url: hub.instanceUrl.replace("http", "ws") + "/instance",
-      runtime: createCoreServiceRuntime(),
-      bridge: { handleAuthorizedMessage: handler },
-    });
-    gateways.push(channel);
-    await waitFor(
-      async () => (await hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id=?", [botId]))?.online,
-      (v) => v === 1,
-    );
-    return channel;
+    const hello = omittedCapabilities.length ? omitWorkerCapabilities(botId, ...omittedCapabilities) : undefined;
+    try {
+      const channel = await attachGateway({
+        stateDir: botDir,
+        botId,
+        secret,
+        engine: "codex",
+        url: hub.instanceUrl.replace("http", "ws") + "/instance",
+        runtime: createCoreServiceRuntime(),
+        bridge: { handleAuthorizedMessage: handler },
+      });
+      gateways.push(channel);
+      await waitFor(
+        async () => (await hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id=?", [botId]))?.online,
+        (v) => v === 1,
+      );
+      return channel;
+    } finally { hello?.mockRestore(); }
   }
 
   async function deliveryFixture() {
@@ -146,6 +152,167 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     while (dirs.length) {
       await fs.rm(dirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  it("runs two tasks on one remote Bot while its bound direct chat is busy, and returns the right reviews", async () => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const seen: string[] = [], keys: string[] = [];
+    const worker = await connectBot(b.hub, b.stateDir, "bot_remote", "Remote", async turn => {
+      if (turn.text.includes("Hold the direct chat")) { seen.push("direct"); await hold; seen.push("direct finished"); return { text: "Direct finished." }; }
+      keys.push(turn.conversationKey!);
+      if (turn.text.includes("Implement the first part")) { seen.push("first"); await hold; return { text: "First finished." }; }
+      seen.push("second"); return { text: "Second finished." };
+    });
+    const member = await addRemote();
+    const lead = await connectBot(a.hub, a.stateDir, "bot_local", "Local", async turn => {
+      if (turn.text.includes("Review the submitted work")) {
+        if (turn.text.includes("Second finished.")) seen.push("reviewed second");
+        return { text: "Reviewed." };
+      }
+      const source = /--context-message (msg_[a-z0-9]+)/.exec(turn.turnInstructions!)![1]!;
+      const base = { conversationId: group.id, inputId: source, speakerKey: "local:bot_local", toKey: member.memberKey };
+      await a.hub.groupHandoffs.assign({ ...base, requestId: "first-work", text: "Implement the first part" });
+      await a.hub.groupHandoffs.assign({ ...base, requestId: "second-work", text: "Implement the second part" });
+      return { text: "Assignments sent." };
+    });
+    try {
+      await b.hub.store.sendMessage("owner", { conversationId: member.sessionId, clientMsgId: "busy", text: "Hold the direct chat", attachments: [] });
+      await waitFor(() => seen.includes("direct"), Boolean);
+      await post("parallel", "Have Remote work on two tasks.");
+      await waitFor(() => seen.includes("reviewed second") && seen.includes("first"), Boolean);
+      expect(new Set(keys).size).toBe(2);
+      expect(seen).not.toContain("direct finished");
+      const states = await a.hub.store.db.all<{stage: string; brief:string}>(`SELECT s.stage,t.brief FROM group_project_tasks t
+        JOIN group_project_task_steps s ON s.task_id=t.id ORDER BY t.brief,s.stage`);
+      expect(states.filter(s => s.stage === "review").map(s => s.brief)).toEqual(["Implement the second part"]);
+      expect(await b.hub.store.db.get("SELECT COUNT(*) AS n FROM group_project_inbox")).toEqual({ n: 2 });
+    } finally {
+      release();
+      await waitFor(() => !worker.isBusy() && !lead.isBusy(), Boolean);
+    }
+  });
+
+  it("keeps signed project mail in an older Gateway's default direct FIFO without sending task fields", async () => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    let releaseDirect!: () => void, releaseFirst!: () => void;
+    const direct = new Promise<void>(resolve => { releaseDirect = resolve; });
+    const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const seen: string[] = [], keys: string[] = [], reviews: string[] = [];
+    const worker = await connectBot(b.hub, b.stateDir, "bot_remote", "Remote", async turn => {
+      if (turn.text.includes("Hold direct")) { seen.push("direct"); await direct; return { text: "Direct finished." }; }
+      keys.push(turn.conversationKey!);
+      expect(turn.authoredText).toBeUndefined();
+      if (turn.text.includes("First legacy task")) { seen.push("first"); await first; return { text: "Completed first legacy task." }; }
+      seen.push("second");
+      return { text: "Completed second legacy task." };
+    }, [GROUP_PROJECT_TASKS_CAPABILITY]);
+    const member = await addRemote();
+    const claimedPayloads: unknown[] = [];
+    const take = worker.transport.takeQueued.bind(worker.transport);
+    const takeSpy = vi.spyOn(worker.transport, "takeQueued").mockImplementation((id, accept) => take(id, payload => {
+      if (payload.message.botSource) claimedPayloads.push(payload.groupSession);
+      accept?.(payload);
+    }));
+    const lead = await connectBot(a.hub, a.stateDir, "bot_local", "Local", async turn => {
+      if (turn.text.includes("Review the submitted work")) { reviews.push(turn.text); return { text: "Accepted." }; }
+      const source = /--context-message (msg_[a-z0-9]+)/.exec(turn.turnInstructions!)![1]!;
+      const base = { conversationId: group.id, inputId: source, speakerKey: "local:bot_local", toKey: member.memberKey };
+      await a.hub.groupHandoffs.assign({ ...base, requestId: "legacy-first", text: "First legacy task" });
+      await waitFor(async () => (await b.hub.store.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM group_project_inbox"))?.n, n => n === 1);
+      await a.hub.groupHandoffs.assign({ ...base, requestId: "legacy-second", text: "Second legacy task" });
+      return { text: "Assigned." };
+    });
+    try {
+      await b.hub.store.sendMessage("owner", { conversationId: member.sessionId, clientMsgId: "legacy-direct", text: "Hold direct", attachments: [] });
+      await waitFor(() => seen.includes("direct"), Boolean);
+      await post("legacy-project-task", "Request two assignments.");
+      await waitFor(async () => (await b.hub.store.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM group_project_inbox"))?.n, n => n === 2);
+      expect(seen).toEqual(["direct"]);
+      expect(await b.hub.store.db.get(`SELECT COUNT(*) AS n FROM group_project_inbox t JOIN deliveries d ON d.message_id=t.message_id WHERE d.dispatched=1`)).toEqual({ n: 0 });
+      releaseDirect();
+      await waitFor(() => seen.includes("first"), Boolean);
+      expect(seen).toEqual(["direct", "first"]);
+      expect(await b.hub.store.db.get(`SELECT COUNT(*) AS n FROM group_project_inbox t JOIN deliveries d ON d.message_id=t.message_id WHERE d.dispatched=1`)).toEqual({ n: 1 });
+      releaseFirst();
+      await waitFor(() => reviews.length, n => n === 2);
+      expect(seen).toEqual(["direct", "first", "second"]);
+      expect(keys).toEqual([buildCoreConversationKey(member.sessionId), buildCoreConversationKey(member.sessionId)]);
+      expect(claimedPayloads).toEqual([undefined, undefined]);
+    } finally {
+      releaseDirect(); releaseFirst(); takeSpy.mockRestore();
+      await waitFor(() => !worker.isBusy() && !lead.isBusy(), Boolean);
+    }
+  }, 20_000);
+
+  it.each([false, true])("rechecks signed task grants after preparation and before the socket write (legacy Gateway=%s)", async legacy => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    const workerTurn = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>().mockResolvedValue({ text: "Unexpected execution." });
+    await connectBot(b.hub, b.stateDir, "bot_remote", "Remote", workerTurn, legacy ? [GROUP_PROJECT_TASKS_CAPABILITY] : []);
+    const member = await addRemote();
+    let deliveryId: string | undefined, release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const prepare = b.hub.groupHandoffs.deliveryMessage.bind(b.hub.groupHandoffs);
+    const spy = vi.spyOn(b.hub.groupHandoffs, "deliveryMessage").mockImplementation(async (bot, message) => {
+      if (bot === "bot_remote" && message.botSource && message.clientMsgId?.startsWith("gmail_")) {
+        deliveryId = message.id;
+        await held;
+      }
+      return prepare(bot, message);
+    });
+    try {
+      const { message } = await post("revoke-after-claim", "Have Remote review the report.");
+      await a.hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id='bot_local'", [message.id]);
+      const task = await a.hub.groupHandoffs.assign({ conversationId: group.id, inputId: message.id,
+        speakerKey: "local:bot_local", toKey: member.memberKey, text: "Read report", requestId: "revoke-review" });
+      await waitFor(() => deliveryId, Boolean);
+      await b.hub.store.db.transaction(() => b.hub.store.db.run(`UPDATE meta SET value=json_set(value,'$.revoked',json('true'))
+        WHERE key LIKE 'bot-messages:grant:%' AND json_extract(value,'$.sourceKey')=? AND json_extract(value,'$.targetBot')=?`, [a.hub.auth.publicKey, "bot_remote"]));
+      release();
+      await waitFor(() => b.hub.store.db.get<{ status: string }>("SELECT status FROM deliveries WHERE message_id=? AND bot_id='bot_remote'", [deliveryId!]), row => row?.status === "cancelled");
+      await waitFor(() => a.hub.store.db.get<{ status: string }>("SELECT status FROM group_handoffs WHERE id=?", [task.taskId]), row => row?.status === "stopped");
+      expect(workerTurn).not.toHaveBeenCalled();
+    } finally { release(); spy.mockRestore(); }
+  }, 20_000);
+
+  it.each([["not_found", 404, true], ["remote_bot_not_found", 404, false], ["uncertain", 503, false]] as const)(
+    "uses the old peer route only when the signed task endpoint is absent (%s)", async (error, status, fallback) => {
+      const { a, b, group, post, addRemote } = await deliveryFixture();
+      const member = await addRemote();
+      const transport = a.hub.crossHostGroups["transport"];
+      const attempts: { route: string; requestId: string }[] = [];
+      a.hub.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+        if (route === "/api/group-mail/task") {
+          attempts.push({ route, requestId: JSON.parse(body!).delivery.requestId });
+          return { status, json: { error } };
+        }
+        if (route === "/api/group-mail/deliver") attempts.push({ route, requestId: JSON.parse(body!).requestId });
+        return transport(peer, method, route, headers, body);
+      });
+      const { message } = await post("legacy-task", "Ask Remote to check the release note.");
+      await a.hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id='bot_local'", [message.id]);
+      const receipt = await a.hub.groupHandoffs.assign({ conversationId: group.id, inputId: message.id,
+        speakerKey: "local:bot_local", toKey: member.memberKey, text: "Check the note", requestId: "check-note" });
+      await waitFor(() => a.hub.store.db.get<{status:string}>("SELECT q.status FROM group_handoffs h JOIN group_remote_questions q ON q.id=h.question_id WHERE h.id=?", [receipt.taskId]), row => !!row && row.status !== "sending");
+      expect(attempts.map(item => item.route)).toEqual(fallback ? ["/api/group-mail/task", "/api/group-mail/deliver"] : ["/api/group-mail/task"]);
+      expect(new Set(attempts.map(item => item.requestId)).size).toBe(1);
+      expect(await b.hub.store.db.get("SELECT COUNT(*) AS n FROM group_mail_inbox")).toEqual({ n: Number(fallback) });
+    });
+
+  it.each(["engine failure", "missing Bot-source authority"])("records a failed remote project task without starting a successful review (%s)", async mode => {
+    const { a, b, group, post, addRemote } = await deliveryFixture();
+    const workerTurn = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>().mockRejectedValue(new Error("fixture failure"));
+    await connectBot(b.hub, b.stateDir, "bot_remote", "Remote", workerTurn,
+      mode === "missing Bot-source authority" ? [GROUP_PROJECT_TASKS_CAPABILITY, "bot-messages.v1"] : []);
+    const member = await addRemote();
+    const { message } = await post("failure", "Have Remote check the note.");
+    await a.hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id='bot_local'", [message.id]);
+    const task = await a.hub.groupHandoffs.assign({ conversationId: group.id, inputId: message.id,
+      speakerKey: "local:bot_local", toKey: member.memberKey, text: "Check", requestId: "fail-note" });
+    await waitFor(() => a.hub.store.db.get<{status:string}>("SELECT status FROM group_handoffs WHERE id=?", [task.taskId]), row => row?.status === "failed");
+    expect(await a.hub.store.db.get("SELECT COUNT(*) AS n FROM group_project_task_steps WHERE stage='review'")).toEqual({ n: 0 });
+    expect(workerTurn).toHaveBeenCalledTimes(mode === "engine failure" ? 1 : 0);
   });
 
   it("quotes only unread, visible, completed content from the addressed topic, including remote answers", async () => {

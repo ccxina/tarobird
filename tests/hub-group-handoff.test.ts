@@ -319,3 +319,90 @@ it("runs the chain over the real worker socket: publish + ack asks, the woken wo
     sockets.forEach(socket => socket.terminate());
   }
 });
+
+it("tracks a project assignment through progress, a deferred result, review and revision on the original task", async () => {
+  const root = await post("Please have Reviewer write a draft and check it.", ["a"]);
+  await turn("a", root, "[task] @Reviewer Draft a release note.\n[FYI] @Tester Testing is separate.");
+  const initial = (await handoffs()).find(h => h.kind === "question")!;
+  await turn("b", await line(initial.line_message_id), "[progress] Writing.");
+  await turn("c", await post("Can you report?", ["c"]), `[answer ${initial.id}] not my result`);
+  expect(await pending("a")).toEqual([]);
+  await turn("b", await post("Finish your draft.", ["b"]), `[answer ${initial.id}] Version one.`);
+  const review = (await handoffs()).at(-1)!;
+  expect(review.to_key).toBe("local:a");
+  await turn("a", await line(review.line_message_id), "[revise] Please include the supported versions.");
+  const revision = (await handoffs()).at(-1)!;
+  // A worker that labels its immediate delivery can only refer to its current step.
+  await turn("b", await line(revision.line_message_id), `[answer ${revision.id}] Version two includes the supported versions.`);
+  const final = (await handoffs()).at(-1)!;
+  await turn("a", await line(final.line_message_id), "Approved. @Tester appears in the changelog.");
+  const steps = (await hub.groupHandoffs.list("owner", room.id)).filter(h => h.task_id);
+  expect(steps).toHaveLength(4);
+  expect(new Set(steps.map(h => h.task_id))).toEqual(new Set([initial.id]));
+  expect(steps.map(h => h.task_stage).sort()).toEqual(["review", "review", "revision", "work"]);
+  expect(await pending("c")).toEqual([]);
+  const { readGroupWorkItems } = await import("../src/hub/group-work-items.js");
+  const items = (await readGroupWorkItems(hub.store, "owner", room.id, {})).sections.flatMap(s => s.items);
+  expect(items.filter(item => item.kind === "room" && item.handoffFrom)).toHaveLength(1);
+});
+
+it("keeps two separately requested tasks for one worker distinct and suppresses repeated mentions after dispatch", async () => {
+  const root = await post("Assign two independent checks.", ["a"]);
+  await hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id='a'", [root.id]);
+  const base = {conversationId: room.id, inputId: root.id, speakerKey: "local:a", toKey: "local:b"};
+  const first = await hub.groupHandoffs.assign({ ...base, text: "Check one.", requestId: "check-one" });
+  const second = await hub.groupHandoffs.assign({ ...base, text: "Check two.", requestId: "check-two" });
+  expect(first.taskId).not.toBe(second.taskId);
+  await turn("a", root, "I've assigned the drafts.\n[task] @Reviewer Check one.");
+  expect(await pending("b")).toHaveLength(2);
+  const [one,two] = await handoffs();
+  await turn("b", await line(one!.line_message_id), `[answer ${two!.id}] Wrong task.`);
+  expect(await pending("a")).toHaveLength(0);
+  await hub.groupHandoffs.stop([room.id]);
+  await turn("b", await line(two!.line_message_id), "Result after Stop.");
+  expect(await pending("a")).toHaveLength(0);
+});
+
+it("routes separate inline tasks to one worker and treats the rest of each brief as work, not recipients", async () => {
+  const root = await post("Have Reviewer write and verify two independent things.", ["a"]);
+  await turn("a", root, [
+    "[task] @Reviewer Compare the output with @Tester.",
+    "[任务] @Reviewer Check the version.",
+    "[任务] @Reviewer Check the version.",
+  ].join("\n"));
+  expect(await pending("b")).toHaveLength(2);
+  expect(await pending("c")).toHaveLength(0);
+  const tasks = await hub.store.db.all<{ brief: string }>("SELECT brief FROM group_project_tasks WHERE input_id=?", [root.id]);
+  expect(tasks.map(task => task.brief).sort()).toEqual(["Check the version.", "Compare the output with @Tester."]);
+});
+
+it("returns every submitted task and allows three revisions on that task even if its worker has other assignments", async () => {
+  const root = await post("Ask Reviewer for separate deliverables.", ["a"]);
+  await turn("a", root, Array.from({ length: 7 }, (_, i) => `[task] @Reviewer Deliver item ${i + 1}.`).join("\n"));
+  const assigned = await handoffs();
+  expect(assigned).toHaveLength(7);
+  for (const job of assigned) await turn("b", await line(job.line_message_id), "Draft delivered.");
+  expect(await pending("a")).toHaveLength(7);
+  let review = (await handoffs()).at(-1)!;
+  for (const changes of ["审阅完毕。\n【返工】改短标题", "[返工]补上测试", "[revise]Verify the numbers"]) {
+    await turn("a", await line(review.line_message_id), changes);
+    const revision = (await handoffs()).at(-1)!;
+    expect(revision.to_key).toBe("local:b");
+    await turn("b", await line(revision.line_message_id), "Here is the updated result.");
+    review = (await handoffs()).at(-1)!;
+    expect(review.to_key).toBe("local:a");
+  }
+  await turn("a", await line(review.line_message_id), "[revise] One more change.");
+  expect((await handoffs()).at(-1)).toMatchObject({ id: review.id, status: "stopped" });
+  expect(await pending("b")).toHaveLength(0);
+});
+
+it("caps new assignments per post without spending any review slots or counting cancelled work as complete", async () => {
+  const root = await post("Assign the batch.", ["a"]);
+  await turn("a", root, Array.from({ length: 13 }, (_, i) => `[task] @Reviewer Item ${i}.`).join("\n"));
+  const jobs = await handoffs();
+  expect(jobs).toHaveLength(12);
+  await turn("b", await line(jobs[0]!.line_message_id), "", "cancelled");
+  expect((await handoffs())[0]).toMatchObject({ id: jobs[0]!.id, status: "stopped" });
+  expect(await pending("a")).toHaveLength(0);
+});

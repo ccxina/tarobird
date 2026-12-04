@@ -72,6 +72,8 @@ export interface CoreChannelLike {
    * Hub can persist it alongside the delivery ack even if run-card publishing failed. */
   recordTurnOutcome?(outcome: import("../client-protocol/bot-messages.js").DeliveryTurnOutcome): void;
   canSteerConversation?(chatId: string): Promise<boolean>;
+  /** Room stop also cancels Hub-dispatched task inputs in their separate queues. */
+  stopGroupTaskTurns?(chatId: string, messageId?: string): boolean;
   conversationWorkspace?(conversationId: string): Promise<string | undefined>;
   profile?: import("./channel-profile.js").ChannelProfile;
   send(to: string, input: unknown, opts?: CoreSendOptions): Promise<{ messageId: string }>;

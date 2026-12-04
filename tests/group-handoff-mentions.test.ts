@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  blankUnaddressedProse, groupHandoffExcerpt, groupHandoffResult, groupReplyMentions, isGroupProgressReply,
+  blankUnaddressedProse, groupHandoffExcerpt, groupHandoffResult, groupReplyMentions, groupRevisionRequest, isGroupProgressReply,
 } from "../src/client-protocol/group-handoff.js";
 
 const members = [
@@ -33,6 +33,12 @@ describe("group reply mentions (Orca inline hand-off rules)", () => {
     // Markers inside code or quotes select nothing.
     expect(modes("`[ask]` @QA go")).toEqual([["remote:host_x:qa", "handoff"]]);
     expect(modes("```\n[ask]\n```\n@QA go")).toEqual([["remote:host_x:qa", "handoff"]]);
+  });
+
+  it("treats a revision directive on its own line as actionable and ignores quoted examples", () => {
+    expect(groupRevisionRequest("Review complete.\n【返工】补上测试")).toBe("补上测试");
+    expect(groupRevisionRequest("[revise]")).toBe("");
+    expect(groupRevisionRequest("Approved.\n> [revise] old request\n```\n[返工]示例\n```")).toBeUndefined();
   });
 
   it("reads CJK prose like the App composer", () => {

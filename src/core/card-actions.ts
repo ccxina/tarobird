@@ -1009,7 +1009,7 @@ export function stopCoreRunForMessage(runtime: CoreServiceRuntime, conversationK
   return { stopped: queued || runs.length > 0 };
 }
 
-export function renderCoreConversationStop(result: Awaited<ReturnType<typeof stopCoreConversation>>, locale: Locale): string | undefined {
+export function renderCoreConversationStop(result: Awaited<ReturnType<typeof stopCoreConversation>>, locale: Locale, relatedStopped = false): string | undefined {
   const { active, droppedBurst, backgroundStopped, backgroundSummary } = result;
   const notice = [
     backgroundStopped && !active?.hasRunCard ? backgroundSummary : "",
@@ -1018,7 +1018,7 @@ export function renderCoreConversationStop(result: Awaited<ReturnType<typeof sto
   // A live run card supplies its own acknowledgment. A dropped burst has no card.
   if (active?.hasRunCard) return notice || undefined;
   if (backgroundStopped && backgroundSummary) return [backgroundSummary, droppedBurst ? renderCoreDroppedBurstNotice(droppedBurst.members.length, locale) : ""].filter(Boolean).join("\n");
-  return [renderCoreStopResult(Boolean(active) || Boolean(droppedBurst) || result.cancelledQuestions > 0 || backgroundStopped, locale), notice].filter(Boolean).join("\n");
+  return [renderCoreStopResult(Boolean(active) || Boolean(droppedBurst) || result.cancelledQuestions > 0 || backgroundStopped || relatedStopped, locale), notice].filter(Boolean).join("\n");
 }
 
 export function isCoreApprovalTextCommand(text: string): boolean {

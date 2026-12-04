@@ -116,5 +116,7 @@ export async function mayDeliverRoomHandoff(db: HubDatabase, room: string, scope
     "SELECT root_message_id,status FROM group_handoffs WHERE line_message_id=? AND to_key=?", [sourceId, memberKey]);
   if (!line) return true;
   return (line.status === "queued" || line.status === "admitted") &&
-    (await roomHandoffParticipants(db, room, scope, line.root_message_id)).has(memberKey);
+    (await roomHandoffParticipants(db, room, scope, line.root_message_id)).has(memberKey) &&
+    !await db.get(`SELECT 1 FROM group_handoff_stops s JOIN messages root ON root.id=?
+      WHERE s.conversation_id=? AND s.member_key IN ('*',?) AND s.through_at>=root.created_at`, [line.root_message_id, room, memberKey]);
 }

@@ -36,10 +36,17 @@ const ROOM_WORK = `
            json_array(h.to_key),SUBSTR(COALESCE(json_extract(line.blocks_json,'$[0].text'),''),1,200),
            h.from_name,h.to_name,h.status,h.kind
     FROM group_handoffs h
+    LEFT JOIN group_project_task_steps step ON step.handoff_id=h.id
     JOIN visible_messages line ON line.id=h.line_message_id AND line.conversation_id=h.conversation_id
     JOIN visible_messages root ON root.id=h.root_message_id AND root.conversation_id=h.conversation_id
     JOIN group_room_posts p ON p.message_id=line.id CROSS JOIN access a
     WHERE h.group_id=a.group_id AND h.kind IN ('asked','question','answer')
+      AND (step.task_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM group_project_task_steps later JOIN group_handoffs next ON next.id=later.handoff_id
+        WHERE later.task_id=step.task_id AND next.rowid>h.rowid))
+      AND (step.task_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM group_project_tasks t JOIN message_deletions hide ON hide.message_id=t.input_id
+        WHERE t.id=step.task_id AND hide.user_id=a.user_id))
       AND NOT EXISTS(SELECT 1 FROM messages origin
         JOIN message_deletions hidden ON hidden.message_id=origin.id AND hidden.user_id=a.user_id
         WHERE origin.conversation_id=h.conversation_id AND (origin.id=h.source_input_id OR
@@ -77,10 +84,10 @@ const ROOM_WORK = `
     SELECT i.*,q.member_key,COALESCE(i.handoff_name,q.bot_name_snapshot) AS member_name,
            q.host_name, CASE
       WHEN i.handoff_status='progress' OR h.outcome='progress' THEN 'progress'
-      WHEN q.answer_message_id IS NOT NULL OR q.answered_at IS NOT NULL OR i.handoff_status='answered' THEN 'answered'
       WHEN i.handoff_status='stopped' OR q.stopped_unanswered=1 THEN 'stopped_waiting'
-      WHEN q.status='failed' THEN 'delivery_failed'
       WHEN i.handoff_status='failed' THEN 'failed'
+      WHEN q.answer_message_id IS NOT NULL OR q.answered_at IS NOT NULL OR i.handoff_status='answered' THEN 'answered'
+      WHEN q.status='failed' THEN 'delivery_failed'
       WHEN q.status='sending' THEN 'sending'
       WHEN q.status='delivered' THEN 'delivered'
       ELSE 'unknown' END AS status,

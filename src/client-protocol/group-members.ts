@@ -177,12 +177,16 @@ export const groupMailReplySchema = z.object({
   botId: id,
   sessionId: id,
   text: z.string().max(200 * 1024),
+  taskOutcome: z.enum(["failed","stopped"]).optional(),
 }).strict();
 export type GroupMailReply = z.infer<typeof groupMailReplySchema>;
 
 export const groupLocalSessionDispatchSchema = z.object({
+  projectAssignments: z.literal(true).optional(),
   roomMembers: z.array(z.string().max(256)).max(GROUP_MAX_TOTAL_MEMBERS).optional(),
   sessionId: id,
+  taskId: z.string().regex(/^gho_[a-f0-9]{32}$/).optional(),
+  peerTask: z.literal(true).optional(),
   sessionTitle: z.string().max(256),
   groupTitle: z.string().max(256),
   workspacePath: z.string().max(4096).optional(),

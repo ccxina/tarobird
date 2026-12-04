@@ -367,6 +367,10 @@ CREATE TABLE IF NOT EXISTS group_mail_inbox (
   reply_next_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS group_mail_inbox_delivered ON group_mail_inbox(delivered_message_id);
+CREATE TABLE IF NOT EXISTS group_project_inbox (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  local_task_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS group_mail_nonces (
   source_public_key TEXT NOT NULL,
   nonce TEXT NOT NULL,
@@ -399,6 +403,23 @@ CREATE TABLE IF NOT EXISTS group_handoffs (
 );
 CREATE INDEX IF NOT EXISTS group_handoffs_root ON group_handoffs(root_message_id, from_key, to_key);
 CREATE INDEX IF NOT EXISTS group_handoffs_room ON group_handoffs(conversation_id, created_at);
+-- Explicit assignments and their work/review rounds. Old inline hand-offs
+-- have no task row and retain their original room session and return policy.
+CREATE TABLE IF NOT EXISTS group_project_tasks (
+  id TEXT PRIMARY KEY,
+  input_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  requester_key TEXT NOT NULL,
+  worker_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  UNIQUE(input_id,requester_key,request_id)
+);
+CREATE TABLE IF NOT EXISTS group_project_task_steps (
+  handoff_id TEXT PRIMARY KEY REFERENCES group_handoffs(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES group_project_tasks(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL CHECK(stage IN ('work','review','revision'))
+);
+CREATE INDEX IF NOT EXISTS group_project_steps_task ON group_project_task_steps(task_id);
 CREATE TABLE IF NOT EXISTS group_handoff_turns (
   input_message_id TEXT NOT NULL,
   speaker_key TEXT NOT NULL,

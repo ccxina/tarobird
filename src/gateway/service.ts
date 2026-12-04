@@ -26,7 +26,7 @@ import { resolveCoreLocale } from "../core/locale.js";
 import { appendTimelineEventBestEffort } from "../runtime/timeline-events.js";
 import { withChannelProfile } from "./platform-profile.js";
 import { handleCoreMessage } from "../core/message-handler.js";
-import { buildCoreConversationKey, stableCoreNumericId } from "../core/message-normalizer.js";
+import { buildCoreConversationKey, buildCoreGroupTaskKey, stableCoreNumericId } from "../core/message-normalizer.js";
 import { gatewayCommands } from "./commands.js";
 import type { CoreServiceRuntime } from "../core/runtime.js";
 import type { CoreBridgeLike } from "../core/types.js";
@@ -65,7 +65,7 @@ import { mergeTurnInstructions } from "../core/agent-instructions.js";
 import { stripAlreadyDeliveredAppArtifacts, type AppDeliveryReceipt } from "./app-delivery.js";
 import { boundedReportText, groupDiscussionInstructions, groupDiscussionReference, isGroupDiscussionPrompt, parseGroupStance } from "./group-discussion.js";
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
-import { GROUP_ROOM_TURN_RULES } from "../client-protocol/group-handoff.js";
+import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
 export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; assertCliReadyForChildSpawn?: () => boolean; confirmEngineInputCommitted?: () => void }
@@ -250,6 +250,9 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         workerInstructions,
         workbenchGuide,
         canvasAgentGuide,
+        channel.currentGroupSession()?.projectAssignments && roomMembers && channel.currentMessageId()
+          ? `${GROUP_PROJECT_TASK_RULES} When a project task is requested and shell tools are available, run tarobot groups assign --to NAME --text "assignment" --context-message ${channel.currentMessageId()} --request-id UNIQUE_ID. Run once per task now; reuse the ID only to retry that assignment.`
+          : undefined,
         roomMembers ? `${GROUP_ROOM_TURN_RULES} Group member display names: ${JSON.stringify(roomMembers)}.`
           : ordinaryGroup ? "You are replying to the user in a group. Answer the user independently. Do not initiate discussion, delegation or replies to other Bots unless the user explicitly requests it. Other Bots' replies are not new user requests." : undefined,
         !workerInstructions && channel.currentMessageId() ? `Cross-Bot CLI context for THIS turn: append --context-message ${channel.currentMessageId()} to messages send. This is a message ID, not a credential. Use it only during this turn; the Hub rejects stale or foreign contexts.` : undefined,
@@ -262,12 +265,16 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       // prompt; repair prompts in the same turn do not repeat it.
       const groupSession = !discussionTurn ? channel.currentGroupSession() : undefined;
       const groupSessionKey = groupSession && groupSession.sessionId !== conversationId ? buildCoreConversationKey(groupSession.sessionId) : undefined;
-      const sessionConversationKey = groupSessionKey ?? input.conversationKey;
-      const sessionChatId = groupSessionKey ? stableCoreNumericId(groupSessionKey) : input.chatId;
+      const taskKey = groupSession?.taskId && conversationId && channel.currentGroupTaskBinding()
+        ? buildCoreGroupTaskKey(conversationId, groupSession.sessionId, groupSession.taskId) : undefined;
+      if (taskKey && input.conversationKey !== taskKey) throw new Error("group_task_turn_scope_mismatch");
+      const scopedSessionKey = taskKey ?? groupSessionKey;
+      const sessionConversationKey = scopedSessionKey ?? input.conversationKey;
+      const sessionChatId = scopedSessionKey ? stableCoreNumericId(scopedSessionKey) : input.chatId;
       let effectiveWorkspace = input.workspaceOverride;
       // Core already selected the Claude workspace for the prepared member
       // session. Keep that same directory for both the engine and delivery.
-      if (groupSession && groupSessionKey && config.engine !== "claude") {
+      if (!taskKey && groupSession && groupSessionKey && config.engine !== "claude") {
         const boundSession = await new SessionStore(path.join(options.stateDir, "session.json")).findByConversationKeySafe(groupSessionKey);
         const boundResume = boundSession.warning ? undefined : resolveConversationResume(boundSession.record, config.resume);
         effectiveWorkspace = boundResume?.workspacePath
@@ -286,7 +293,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       const lifetime = new AbortController();
       const delivered: AppDeliveryReceipt[] = [];
       const signal = input.abortSignal ? AbortSignal.any([input.abortSignal, lifetime.signal]) : lifetime.signal;
-      const appPlatformTools = conversationId && input.conversationKey === buildCoreConversationKey(conversationId)
+      const appPlatformTools = conversationId && (taskKey || input.conversationKey === buildCoreConversationKey(conversationId))
         ? createAppPlatformTools({ channel, stateDir: options.stateDir, conversationId, requestOutputDir: input.requestOutputDir,
           workspaceOverride: effectiveWorkspace, options: instructionOptions, receipts: appReceipts, signal,
           suppressDelivery: input.suppressAppDelivery,
@@ -304,6 +311,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         channel.markTurnConfigReady();
       };
       try {
+        if (taskKey) input.abortSignal?.throwIfAborted();
         const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
         // Only primary Hub message turns with rollbackable receipts opt into
         // pre-engine deferral; already-claimed cron jobs, card actions, and
@@ -392,6 +400,12 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     const groupSession = channel.currentConversationId() === conversationId && !channel.currentGroupDiscussion()
       ? channel.currentGroupSession() : undefined;
     const targetId = groupSession?.sessionId ?? conversationId;
+    const taskBinding = groupSession?.taskId ? channel.currentGroupTaskBinding() : undefined;
+    if (taskBinding) {
+      // The task borrows the member's settings but never adopts that native
+      // session or applies a pending native-session selection to the direct chat.
+      return { boundConversationId: taskBinding.id, workspacePath: groupSession?.workspacePath ?? taskBinding.workspacePath };
+    }
     const conversation = conversationSchema.parse(await channel.transport.request("conversation", { conversationId: targetId }));
     if (channel.currentMessageId() && channel.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
     await prepareGatewaySessionBinding(options.stateDir, conversation);
@@ -411,7 +425,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       dispatch: message.agentBus, runtime: messageRuntime, bridge, onWarning: options.onWarning }) : undefined;
     const groupSession = !message.groupDiscussion ? channel.currentGroupSession() : undefined;
     let sessionWorkspaceOverride: string | undefined;
-    if (groupSession && groupSession.sessionId !== message.chatId) {
+    if (groupSession && (message.groupTask || groupSession.sessionId !== message.chatId)) {
       const cfg = await loadInstanceConfig(options.stateDir);
       if (cfg.engine !== "claude") {
         const boundSession = await new SessionStore(path.join(options.stateDir, "session.json")).findByConversationKeySafe(buildCoreConversationKey(groupSession.sessionId));
@@ -419,7 +433,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         sessionWorkspaceOverride = boundResume?.workspacePath
           ?? message.workspaceOverride
           ?? groupSession.workspacePath
-          ?? await channel.conversationWorkspace(groupSession.sessionId)
+          ?? (message.groupTask ? undefined : await channel.conversationWorkspace(groupSession.sessionId))
           ?? resolveInstanceWorkspacePath(cfg);
       }
     }
@@ -529,15 +543,17 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "stop") {
       const { conversationId, userId, messageId } = z.object({ conversationId: idSchema, userId: idSchema.optional(), messageId: idSchema.optional() }).strict().parse(raw);
       const conversationKey = buildCoreConversationKey(conversationId);
-      // A Hub-scheduled Stop (group discussion End) names its exact input.
+      const taskStopped = channel.stopGroupTaskTurns(conversationId, messageId);
+      // An exact stop never interrupts another input in this room.
+      if (messageId && taskStopped) return { stopped: true };
       if (messageId) return stopCoreRunForMessage(runtime, conversationKey, messageId);
       const locale = await resolveCoreLocale(options.stateDir);
       const result = await stopCoreConversation(runtime, conversationKey, options.stateDir, bridge, locale);
-      const stopped = !!result.active || !!result.droppedBurst || result.cancelledQuestions > 0 || !!result.backgroundStopped;
+      const stopped = taskStopped || !!result.active || !!result.droppedBurst || result.cancelledQuestions > 0 || !!result.backgroundStopped;
       await appendTimelineEventBestEffort(options.stateDir, { type: "command.handled", channel: "gateway", conversationKey,
         chatId: stableCoreNumericId(conversationKey), ...(userId ? { userId: stableCoreNumericId(`user:gwuser_${userId}`) } : {}),
         outcome: stopped ? "success" : "noop", detail: "/stop", metadata: { source: "gateway.stop", cancelledPendingBurst: result.droppedBurst?.members.length ?? 0, cancelledQuestions: result.cancelledQuestions, backgroundStopped: result.backgroundStopped } });
-      const text = renderCoreConversationStop(result, locale);
+      const text = renderCoreConversationStop(result, locale, taskStopped);
       if (text) await channel.inConversation(conversationId, () => channel.send(conversationId, { text }));
       return { stopped };
     }
