@@ -8,6 +8,8 @@ const home = process.env.CODEX_HOME;
 const account = JSON.parse(readFileSync(path.join(home, "auth.json"), "utf8")).OPENAI_API_KEY;
 const models = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", `fixture-${account}-model`].map(model => ({
   model, supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", ...model === "gpt-6-luna" ? [] : ["ultra"]],
+  serviceTiers: [{ id: "priority", name: "Fast" }],
+  defaultServiceTier: null,
 }));
 const simulated = (() => { try { return readFileSync(path.join(home, "probe-mode"), "utf8"); } catch { return ""; } })();
 const respond = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
