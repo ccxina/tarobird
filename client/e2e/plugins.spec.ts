@@ -767,3 +767,179 @@ test("desktop header: one 插件 menu lists installed plugins, pins persist acro
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Issue #101 acceptance: Official vs Third-party sections, card size/capabilities, default-off warning, hash-mismatch block, Infinite Canvas lifecycle & desktop/phone zh/en", async ({ browser }) => {
+  const shotDir = process.env.TB_101_SCREENSHOT_DIR;
+  const maybeShot = async (page: Page, filename: string) => {
+    if (!shotDir) return;
+    await mkdir(shotDir, { recursive: true });
+    await page.screenshot({ path: path.join(shotDir, filename), animations: "disabled" });
+  };
+  const root = await mkdtemp(path.join(os.tmpdir(), "plugins-101-accept-"));
+  const hub = await HubServer.start({
+    stateDir: root,
+    clientDir: path.resolve("dist"),
+    pluginArtifactsDir: path.resolve("../dist/plugins"),
+  });
+  const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
+  const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+  const page = await desktopCtx.newPage();
+  const phonePage = await phoneCtx.newPage();
+  try {
+    await hub.profile.update({ name: "插件验收主机", revision: 0 });
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','助手','fixture',1)");
+    await hub.store.createConversation("owner", ["alpha"], "插件验收对话", "plugins-101-chat");
+
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await expect(page.getByRole("heading", { name: "插件验收对话", level: 1 })).toBeVisible();
+
+    // 1. Desktop Chinese: separate Official & Third-party sections, size & capabilities on cards
+    await openWorkspacePage(page, "插件市场");
+    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    await expect(modal).toBeVisible();
+    const officialSection = modal.locator('section[data-plugin-section="official"]');
+    const thirdPartySection = modal.locator('section[data-plugin-section="third-party"]');
+    await expect(officialSection).toBeVisible();
+    await expect(officialSection.getByRole("heading", { name: "官方插件", level: 4 })).toBeVisible();
+    await expect(thirdPartySection).toBeVisible();
+    await expect(thirdPartySection.getByRole("heading", { name: "第三方插件", level: 4 })).toBeVisible();
+
+    const canvasCard = officialSection.locator('[data-plugin-id="tarobird.infinite-canvas"]');
+    await expect(canvasCard).toBeVisible();
+    await expect(canvasCard.locator(".plugin-card-byline")).toContainText(/TaroBird · v1\.0\.0 · .*(KB|MB|B)/);
+    await expect(canvasCard.locator(".plugin-card-capabilities")).toContainText("工作台画布扩展");
+    const scratchCard = officialSection.locator('[data-plugin-id="tarobird.quick-scratchpad"]');
+    await expect(scratchCard.locator(".plugin-card-byline")).toContainText(/TaroBird · v1\.0\.1 · .*(KB|B)/);
+    await expect(scratchCard.locator(".plugin-card-capabilities")).toContainText("写入剪贴板");
+    await maybeShot(page, "desktop-zh-plugins.png");
+
+    // 1b. Search matches visible localized trust & capability labels (zh) as well as internal IDs
+    const searchBox = modal.getByRole("searchbox");
+    for (const term of ["官方插件", "工作台画布扩展", "canvas.agent"]) {
+      await searchBox.fill(term);
+      await expect(officialSection.locator('[data-plugin-id="tarobird.infinite-canvas"]')).toBeVisible();
+    }
+    await searchBox.fill("");
+
+    // 2. Third-party switch OFF by default with explicit security warning before turning ON
+    const thirdPartyToggle = thirdPartySection.getByRole("checkbox", { name: "允许第三方插件" });
+    await expect(thirdPartyToggle).not.toBeChecked();
+    await expect(thirdPartySection.locator(".plugins-off-banner")).toBeVisible();
+    await thirdPartyToggle.click();
+    const warning = thirdPartySection.locator(".plugins-warning-card");
+    await expect(warning).toBeVisible();
+    await expect(warning).toContainText("开启第三方插件前的安全提示");
+    await maybeShot(page, "desktop-zh-thirdparty-warning.png");
+    await warning.getByRole("button", { name: "保持关闭", exact: true }).click();
+    await expect(thirdPartyToggle).not.toBeChecked();
+    await thirdPartyToggle.click();
+    await warning.getByRole("button", { name: "已知晓，开启第三方插件", exact: true }).click();
+    await expect(thirdPartyToggle).toBeChecked();
+    await thirdPartyToggle.click();
+    await expect(thirdPartyToggle).not.toBeChecked();
+
+    // 3. Normal integrity check: tampered artifact with same byte length is blocked on hash mismatch
+    let tamperOnce = true;
+    await page.route("**/api/plugins/artifacts/tarobird.infinite-canvas/1.0.0/bundle.html", async (route) => {
+      if (!tamperOnce) {
+        await route.continue();
+        return;
+      }
+      tamperOnce = false;
+      const upstream = await route.fetch();
+      const body = await upstream.text();
+      const sameLenTampered = `<!--x-->${body.slice(8)}`;
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: sameLenTampered });
+    });
+    await canvasCard.getByRole("button", { name: "下载并安装", exact: true }).click();
+    const consent = modal.locator(".plugin-consent-box");
+    await consent.getByRole("button", { name: "确认并安装", exact: true }).click();
+    await expect(consent.locator(".plugins-feedback.is-error")).toContainText("SHA-256 哈希不匹配");
+    await consent.locator(".plugin-consent-actions").getByRole("button", { name: "取消", exact: true }).click();
+    await expect(canvasCard).not.toHaveAttribute("data-installed", "true");
+
+    // 4. Infinite Canvas full lifecycle: install -> Workbench -> disable -> enable -> uninstall
+    await canvasCard.getByRole("button", { name: "下载并安装", exact: true }).click();
+    await consent.getByRole("button", { name: "确认并安装", exact: true }).click();
+    await expect(canvasCard.getByRole("button", { name: "打开", exact: true })).toBeVisible();
+    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    const wbCanvas = page.locator('.workbench-start [data-workbench-plugin="tarobird.infinite-canvas"]');
+    await expect(wbCanvas).toBeVisible();
+
+    await openWorkspacePage(page, "插件市场");
+    await modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"] .plugin-card-open-link').click();
+    await modal.locator(".plugin-detail-actions").getByRole("button", { name: "停用", exact: true }).click();
+    await expect(modal.locator(".plugin-detail-actions").getByRole("button", { name: "启用", exact: true })).toBeVisible();
+    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await expect(wbCanvas).toHaveCount(0);
+
+    await openWorkspacePage(page, "插件市场");
+    await modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"] .plugin-card-open-link').click();
+    await modal.locator(".plugin-detail-actions").getByRole("button", { name: "启用", exact: true }).click();
+    await expect(modal.locator(".plugin-detail-actions").getByRole("button", { name: "停用", exact: true })).toBeVisible();
+    await modal.locator(".plugin-detail-actions").getByRole("button", { name: "卸载", exact: true }).click();
+    await modal.getByRole("button", { name: "卸载并删除数据", exact: true }).click();
+    await expect(modal.locator(".plugin-detail-actions").getByRole("button", { name: "下载并安装", exact: true })).toBeVisible();
+    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+
+    // 5. Desktop English: verify Official vs Third-party sections & capabilities in English
+    await openSettings(page, "general");
+    await page.locator("#language").selectOption("en");
+    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+    await page.getByRole("button", { name: "Close settings", exact: true }).click();
+    await openWorkspacePage(page, "Plugins");
+    await expect(modal).toBeVisible();
+    await expect(modal.locator('section[data-plugin-section="official"]').getByRole("heading", { name: "Official plugins", level: 4 })).toBeVisible();
+    await expect(modal.locator('section[data-plugin-section="third-party"]').getByRole("heading", { name: "Third-party plugins", level: 4 })).toBeVisible();
+    await expect(modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"] .plugin-card-capabilities')).toContainText("Workbench canvas extension");
+    await maybeShot(page, "desktop-en-plugins.png");
+    for (const term of ["Official plugins", "Workbench canvas extension"]) {
+      await searchBox.fill(term);
+      await expect(modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"]')).toBeVisible();
+    }
+    await searchBox.fill("");
+    await modal.getByRole("button", { name: "Close plugins", exact: true }).click();
+
+    // 6. Phone 390x844 (zh & en): desktop-only Infinite Canvas hidden; Official & Third-party sections clean
+    await phonePage.goto(hub.url);
+    await preparePairing(phonePage, hub);
+    await phonePage.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await phonePage.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await phonePage.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+
+    const pHome = mobileHome(phonePage);
+    await pHome.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "我的", exact: true }).click();
+    await pHome.getByRole("button", { name: /插件市场/ }).click();
+    const pModal = phonePage.locator("dialog.plugins-modal-dialog[open]");
+    await expect(pModal).toBeVisible();
+    await expect(pModal.locator('[data-plugin-id="tarobird.infinite-canvas"]')).toHaveCount(0);
+    await expect(pModal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.quick-scratchpad"]')).toBeVisible();
+    await expect(pModal.locator('section[data-plugin-section="third-party"] .plugins-off-banner')).toBeVisible();
+    await maybeShot(phonePage, "phone-zh-plugins.png");
+    await pModal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+
+    // Switch Phone to English
+    await pHome.getByRole("button", { name: "设置", exact: true }).click();
+    await phonePage.getByRole("navigation", { name: "设置分类" }).locator('button[data-section="general"]').click();
+    await phonePage.locator("#language").selectOption("en");
+    await expect(phonePage.locator("html")).toHaveAttribute("lang", "en");
+    await phonePage.getByRole("button", { name: "Back to settings categories", exact: true }).click();
+    await phonePage.getByRole("button", { name: "Close settings", exact: true }).click();
+    await pHome.getByRole("button", { name: /Plugins/ }).click();
+    await expect(pModal).toBeVisible();
+    await expect(pModal.locator('[data-plugin-id="tarobird.infinite-canvas"]')).toHaveCount(0);
+    await expect(pModal.locator('section[data-plugin-section="official"]').getByRole("heading", { name: "Official plugins", level: 4 })).toBeVisible();
+    await expect(pModal.locator('section[data-plugin-section="third-party"]').getByRole("heading", { name: "Third-party plugins", level: 4 })).toBeVisible();
+    await maybeShot(phonePage, "phone-en-plugins.png");
+  } finally {
+    await desktopCtx.close();
+    await phoneCtx.close();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
