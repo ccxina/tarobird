@@ -96,6 +96,12 @@ App 和 CLI 共用 owner 权限、保存冲突检查及 Bot 专用 `workspace/AG
 与 App 使用同一用户分组 API、权限和同步规则；需支持
 `conversation-folders.pin.v1` 的主机。参见[分组置顶](client/folder-pinning-2026-10-22.md)。
 
+## 创建单聊
+
+`tarobird conversations create --bot BOT_ID` 创建单聊。省略 `--title` 时，主机
+从 App 的首条可用用户消息起名。传入 `--title` 可在创建时指定名称。首条消息
+发送前改名也会保留手动名称。Bot 协作命令 `messages send` 不参与起名。
+
 ## 批量整理对话（源码新增）
 
 需支持 `conversations.batch.v1` 的主机：

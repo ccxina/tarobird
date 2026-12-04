@@ -195,13 +195,15 @@ export async function runConversationsCommand(client: Pick<LocalHostClient, 'req
       if (!botId) throw new Error('自动创建 Bot 失败。');
     }
 
-    const title = (flags.title?.trim() || `与 ${botName ?? botId} 的新对话`).slice(0, 256);
+    const explicitTitle = flags.title?.trim();
+    const title = (explicitTitle || `与 ${botName ?? botId} 的新对话`).slice(0, 256);
     const conversation = conversationSchema.parse(await client.request('/api/conversations', 'POST', {
       v: 1,
       type: 'conversation.create',
       conversationType: 'direct',
       botIds: [botId],
       title,
+      ...(!explicitTitle ? { titleFromFirstPrompt: true } : {}),
       clientActionId: requestId,
     }));
     return { host: profile.name ?? 'local', hostSelection: flags.host === 'auto' ? 'auto' : 'local', botId, createdBot, conversation };

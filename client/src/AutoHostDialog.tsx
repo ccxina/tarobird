@@ -353,8 +353,9 @@ export function AutoHostDialog({
         }
         if (!botId) throw new Error(t("自动创建 Bot 失败，请手动选择主机创建。"));
       }
-      const convTitle = (title.trim() || t("与 {0} 的新对话", botName ?? engine)).slice(0, 256);
-      const convCacheKey = JSON.stringify([entry.host.id, botId, convTitle]);
+      const explicitTitle = title.trim();
+      const convTitle = (explicitTitle || t("与 {0} 的新对话", botName ?? engine)).slice(0, 256);
+      const convCacheKey = JSON.stringify([entry.host.id, botId, convTitle, !explicitTitle]);
       let clientActionId = pendingConvActionsRef.current.get(convCacheKey);
       if (!clientActionId) {
         clientActionId = `auto_conv_${crypto.randomUUID()}`;
@@ -368,6 +369,7 @@ export function AutoHostDialog({
           conversationType: "direct",
           botIds: [botId],
           title: convTitle,
+          ...(!explicitTitle ? { titleFromFirstPrompt: true } : {}),
           clientActionId,
         });
         pendingConvActionsRef.current.delete(convCacheKey);

@@ -188,6 +188,17 @@ material so a copied slash command is not executed as a fresh command.
 same ID. The Hub's acknowledgement means the durable queue accepted the work.
 It does not claim that an engine completed it.
 
+New direct chats can send `titleFromFirstPrompt: true` on
+`conversation.create` alongside the display placeholder in `title`. The Hub
+persists the one-time choice and updates the title with the first usable
+ordinary user prompt in the same transaction that accepts the message.
+Conversation metadata includes `titleFromFirstPrompt: true` while the choice is
+pending. The existing `conversation.updated` frame carries the saved title and
+omits the flag once it is settled. Explicitly saving the displayed placeholder
+also settles it, so a client waits for the cleared flag before confirming a save.
+Legacy create requests without the flag keep their supplied title. Older Hubs
+ignore the optional flag and continue to display the supplied placeholder.
+
 Conversation rename/archive/bind, read cursors, stop, typing and command
 completion have explicit schema variants. Card callbacks carry only the action
 ID and form values; the Hub resolves callback code from the stored card. An

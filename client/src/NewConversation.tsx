@@ -30,8 +30,14 @@ export function NewConversation({ hostName, connection, bots, request, created, 
   const heading = request.kind === "topic" ? t("新建话题") : request.kind === "group" ? t("新建群组") : t("新建对话");
   const submit = async () => {
     if (busy) return; setBusy(true); setError("");
-    submitted.current ??= request.kind === "topic" ? { v: 1, type: "topic.create", groupId: request.group.id, title: title.trim() || t("新话题"), clientActionId: `create_${crypto.randomUUID()}` }
-      : { v: 1, type: "conversation.create", conversationType: request.kind, botIds: chosen, title: title.trim() || (request.kind === "group" ? t("新群组") : t("与 {0} 的新对话", labels.get(chosen[0] ?? "") ?? bots.find((b) => b.id === chosen[0])?.name ?? "Bot")), ...(workspaceOverride ? { workspacePath: workspaceOverride } : {}), clientActionId: `create_${crypto.randomUUID()}` };
+    const name = title.trim();
+    submitted.current ??= request.kind === "topic" ? { v: 1, type: "topic.create", groupId: request.group.id, title: name || t("新话题"), clientActionId: `create_${crypto.randomUUID()}` }
+      : {
+        v: 1, type: "conversation.create", conversationType: request.kind, botIds: chosen,
+        title: name || (request.kind === "group" ? t("新群组") : t("与 {0} 的新对话", labels.get(chosen[0] ?? "") ?? primaryBot?.name ?? "Bot").slice(0, 256)),
+        ...(!name && request.kind === "direct" ? { titleFromFirstPrompt: true } : {}),
+        ...(workspaceOverride ? { workspacePath: workspaceOverride } : {}), clientActionId: `create_${crypto.randomUUID()}`,
+      };
     try { created(await connection.createConversation(submitted.current)); }
     catch (error) {
       if (error instanceof HubHttpError && error.status >= 400 && error.status < 500) {

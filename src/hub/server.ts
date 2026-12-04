@@ -1433,7 +1433,7 @@ export class HubServer {
     }
     const conversation = frame.type === "topic.create"
       ? await this.store.createConversation(userId, [], frame.title, frame.clientActionId, { parentId: frame.groupId }, validate)
-      : await this.store.createConversation(userId, frame.botIds, frame.title, frame.clientActionId, { type: frame.conversationType, ...(workspacePath ? { workspacePath } : {}) }, validate);
+      : await this.store.createConversation(userId, frame.botIds, frame.title, frame.clientActionId, { type: frame.conversationType, workspacePath, titleFromFirstPrompt: frame.titleFromFirstPrompt }, validate);
     await this.broadcastConversation(
       conversation,
       c => c.session!.userId === userId || !!(conversation.parentId && c.conversationIds.has(conversation.parentId)),
@@ -1553,8 +1553,13 @@ export class HubServer {
           await this.workbench.validateContext(userId, frame.conversationId, frame.workbench, client.session!.deviceId);
         }
         const guarded = async () => { await validate(); if (frame.type === "message.send" && frame.workbench && !priorWorkbenchMessage) this.workbench.assertContextActive(userId, frame.conversationId, frame.workbench); };
-        const result = frame.type === "message.forward" ? await this.attachments.forward(userId, frame, validate) : await this.store.sendMessage(userId, { ...frame, parallelCapable: client.capabilities.includes(GROUP_PARALLEL_CAPABILITY), designatedCapable: client.capabilities.includes(CROSS_HOST_GROUPS_CAPABILITY) }, guarded);
-        const workbenchContextOmitted = "workbenchContextOmitted" in result ? result.workbenchContextOmitted : undefined;
+        const result: { message: Message; workbenchContextOmitted?: "history_limit"; titledConversation?: Conversation } =
+          frame.type === "message.forward" ? await this.attachments.forward(userId, frame, validate) : await this.store.sendMessage(userId, { ...frame, parallelCapable: client.capabilities.includes(GROUP_PARALLEL_CAPABILITY), designatedCapable: client.capabilities.includes(CROSS_HOST_GROUPS_CAPABILITY) }, guarded);
+        if (result.titledConversation) {
+          const conversation = result.titledConversation;
+          await this.broadcastConversation(conversation, c => c.conversationIds.has(conversation.id));
+        }
+        const workbenchContextOmitted = result.workbenchContextOmitted;
         await this.sendClient(client, { v: 1, type: "message.ack", clientMsgId: frame.clientMsgId, messageId: result.message.id, ...(workbenchContextOmitted ? { workbenchContextOmitted } : {}) });
         break;
       }
