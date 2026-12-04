@@ -1,4 +1,4 @@
-import { act, createElement, type ComponentProps } from "react";
+import { act, createElement, Profiler, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -94,4 +94,32 @@ it("uses the Host clock and exposes stale quota details through a disclosure", a
   const pane = document.getElementById(details.getAttribute("aria-controls")!)!;
   expect(pane.textContent).toContain("5 分钟后重置");
   expect(pane.textContent).toContain("上次读数");
+});
+
+it("ignores unrelated connection revisions while the conversation workspace is open", async () => {
+  type Listener = () => void;
+  const listeners = new Set<Listener>();
+  const conn = connection({
+    subscribe(listener: Listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  }, { latency: 5, cacheRevision: 0 });
+  const commit = vi.fn();
+  await act(async () => root.render(createElement(Profiler, { id: "workspace", onRender: commit }, workspace(conn))));
+  commit.mockClear();
+
+  for (let revision = 1; revision <= 100; revision++) {
+    await act(async () => {
+      conn.state = { ...conn.state, cacheRevision: revision };
+      listeners.forEach(listener => listener());
+    });
+  }
+  expect(commit).toHaveBeenCalledTimes(0);
+
+  await act(async () => {
+    conn.state = { ...conn.state, status: "offline" };
+    listeners.forEach(listener => listener());
+  });
+  expect(commit).toHaveBeenCalled();
 });

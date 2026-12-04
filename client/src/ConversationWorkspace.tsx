@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Ban,
   Bell,
@@ -37,6 +37,7 @@ import { useAvatarMotion } from "./avatar-motion.js";
 import { BotName } from "./BotName.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { DiffViewerTrigger } from "./DiffViewerTrigger.js";
+import { useConnectionSelection } from "./connection-selection.js";
 import { WorkspaceRunChanges } from "./WorkspaceRunChanges.js";
 import { engineTaskStatus } from "./EngineTasks.js";
 import {
@@ -290,7 +291,15 @@ export function ConversationWorkspace({
   onOpenSwarmBoard,
 }: ConversationWorkspaceProps) {
   const locale = useLocale();
-  const connState = useSyncExternalStore(cb => connection.subscribe(cb), () => connection.state);
+  const connState = useConnectionSelection(connection, current => ({
+    status: current.state.status,
+    latency: current.state.latency,
+    role: current.state.user?.role,
+    serverTimeOffset: current.state.serverTimeOffset,
+    engineTasksAvailable: current.state.engineTasksAvailable,
+    promptQueueAvailable: current.state.promptQueueAvailable,
+    readOnly: current.isReadOnly,
+  }));
   const animatedMotion = useAvatarMotion();
   const [tab, setTab] = useState<WorkspaceTab>("overview");
   const [commFilter, setCommFilter] = useState<"all" | "active" | "cross_host">("all");
@@ -456,7 +465,7 @@ export function ConversationWorkspace({
     return `${count}|${streaming}|${lastBot}`;
   }, [messages, conversation.id]);
 
-  const queueAvailable = online && !!directBot && !!connection.state.promptQueueAvailable;
+  const queueAvailable = online && !!directBot && !!connState.promptQueueAvailable;
   const queueNeedsPoll = queuedItems.length > 0 || (online && streamingBots.length > 0);
   const queueReaderRef = useRef<WorkspaceQueueReader | undefined>(undefined);
 
@@ -500,7 +509,7 @@ export function ConversationWorkspace({
 
   // The permission mode is a Bot setting, owner-only on the Host: read when the rail opens for a Bot and on a
   // manual refresh, not with every message.
-  const mayReadPermissions = online && connState.user?.role === "owner" && !!directBot?.online;
+  const mayReadPermissions = online && connState.role === "owner" && !!directBot?.online;
   useEffect(() => {
     if (!directBot || !mayReadPermissions) return;
     const abort = new AbortController();
@@ -512,7 +521,7 @@ export function ConversationWorkspace({
 
   type RunChangesNotice = { kind: "pending" | "unavailable" | "child_only"; message: Message; text: string };
   const { diffMessages, runChangesNotice } = useMemo(() => {
-    if (connState.user?.role !== "owner") return { diffMessages: [] as Message[], runChangesNotice: undefined as RunChangesNotice | undefined };
+    if (connState.role !== "owner") return { diffMessages: [] as Message[], runChangesNotice: undefined as RunChangesNotice | undefined };
     const found: Message[] = [];
     let activeNotice: RunChangesNotice | undefined;
     let latestCompletedNotice: RunChangesNotice | undefined;
@@ -553,7 +562,7 @@ export function ConversationWorkspace({
       }
     }
     return { diffMessages: found, runChangesNotice: activeNotice ?? latestCompletedNotice };
-  }, [messages, conversation.id, connState.user?.role, locale]);
+  }, [messages, conversation.id, connState.role, locale]);
 
   const activeTasks = useMemo(() => tasks.filter(task => task.status === "running"), [tasks]);
   const subagentTasks = useMemo(() => activeTasks.filter(task => task.kind === "subagent"), [activeTasks]);
@@ -1158,7 +1167,7 @@ export function ConversationWorkspace({
                               <button
                                 type="button"
                                 className="workspace-approve-btn"
-                                disabled={connection.isReadOnly || !online || approvingId === item.id}
+                                disabled={connState.readOnly || !online || approvingId === item.id}
                                 onClick={() => { void handleApprove(item); }}
                               >
                                 {approvingId === item.id ? t("正在同意…") : t("同意")}
@@ -1476,7 +1485,7 @@ export function ConversationWorkspace({
 
         {tab === "comms" && (
           <section ref={commSection} className="workspace-section workspace-comms-section" aria-label={t("Bot 间通信")}>
-            {connState.user?.role === "owner" && online && !connection.isReadOnly && (
+            {connState.role === "owner" && online && !connState.readOnly && (
               <AllLocalBotsMessaging connection={connection} active={tab === "comms"} refreshKey={refreshTick} onLayoutChange={fitCommSection} />
             )}
             <div className="workspace-filter-bar">
