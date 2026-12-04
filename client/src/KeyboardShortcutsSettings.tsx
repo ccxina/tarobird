@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Keyboard, RotateCcw, Search, ShieldAlert } from "lucide-react";
 import { t, useLocale } from "./i18n.js";
 import { isDesktop } from "./desktop-bridge.js";
@@ -94,9 +94,7 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
   const [capturing, setCapturing] = useState<ShortcutId | null>(null);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
-  const captureRef = useRef<ShortcutId | null>(null);
   const savingRef = useRef(false);
-  captureRef.current = capturing;
 
   useEffect(() => {
     if (!active && capturing) setCapturing(null);
@@ -119,54 +117,49 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
     });
   }, [query, shortcuts, isMac]);
 
-  useEffect(() => {
-    if (!active || !capturing) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      const id = captureRef.current;
-      if (!id) return;
-      event.preventDefault();
-      event.stopPropagation();
-      // Ignore key repeat and any keydown while a previous update/IPC ack is in flight.
-      if (event.repeat || savingRef.current) return;
-      const result = shortcutFromKeyboardEvent(event, isMac);
-      if (result.kind === "ignore") return;
-      if (result.kind === "cancel") {
-        setCapturing(null);
-        setFeedback({ kind: "status", code: "cancelled" });
-        return;
-      }
-      if (result.kind === "invalid") {
-        setFeedback({
-          kind: "error",
-          code: result.reason === "reserved" ? "reserved" : "modifier_required",
-        });
-        return;
-      }
-      savingRef.current = true;
-      setSaving(true);
-      void updateKeyboardShortcut(id, result.binding, isMac).then((updated) => {
-        if (updated.ok) {
-          setCapturing(null);
-          setFeedback({ kind: "status", code: "updated", id, binding: result.binding });
-        } else if (updated.reason === "superseded") {
-          return;
-        } else if (updated.reason === "conflict") {
-          setFeedback({ kind: "error", code: "conflict", binding: result.binding, conflictWith: updated.conflictWith });
-        } else if (updated.reason === "registration_failed") {
-          setFeedback({ kind: "error", code: "registration_failed", binding: result.binding });
-        } else if (updated.reason === "reserved") {
-          setFeedback({ kind: "error", code: "reserved" });
-        } else {
-          setFeedback({ kind: "error", code: "unavailable" });
-        }
-      }).finally(() => {
-        savingRef.current = false;
-        setSaving(false);
+  const handleCaptureKey = (event: ReactKeyboardEvent<HTMLButtonElement>, id: ShortcutId) => {
+    if (!active || capturing !== id) return;
+    if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+    const result = shortcutFromKeyboardEvent(event.nativeEvent, isMac);
+    if (result.kind === "ignore") return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Ignore repeats and any keydown while an update/IPC acknowledgement is in flight.
+    if (event.repeat || savingRef.current) return;
+    if (result.kind === "cancel") {
+      setCapturing(null);
+      setFeedback({ kind: "status", code: "cancelled" });
+      return;
+    }
+    if (result.kind === "invalid") {
+      setFeedback({
+        kind: "error",
+        code: result.reason === "reserved" ? "reserved" : "modifier_required",
       });
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [active, capturing, isMac]);
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    void updateKeyboardShortcut(id, result.binding, isMac).then((updated) => {
+      if (updated.ok) {
+        setCapturing(null);
+        setFeedback({ kind: "status", code: "updated", id, binding: result.binding });
+      } else if (updated.reason === "superseded") {
+        return;
+      } else if (updated.reason === "conflict") {
+        setFeedback({ kind: "error", code: "conflict", binding: result.binding, conflictWith: updated.conflictWith });
+      } else if (updated.reason === "registration_failed") {
+        setFeedback({ kind: "error", code: "registration_failed", binding: result.binding });
+      } else if (updated.reason === "reserved") {
+        setFeedback({ kind: "error", code: "reserved" });
+      } else {
+        setFeedback({ kind: "error", code: "unavailable" });
+      }
+    }).finally(() => {
+      savingRef.current = false;
+      setSaving(false);
+    });
+  };
 
   const handleResetOne = (def: ShortcutDefinition) => {
     if (savingRef.current) return;
@@ -328,9 +321,13 @@ export function KeyboardShortcutsSettings({ active }: { active: boolean }) {
                 <button
                   type="button"
                   className={isCapturing ? "primary" : "secondary"}
-                  disabled={saving}
-                  onClick={() => {
+                  disabled={saving && !isCapturing}
+                  aria-disabled={saving || undefined}
+                  onKeyDown={event => handleCaptureKey(event, def.id)}
+                  onBlur={() => setCapturing(current => current === def.id ? null : current)}
+                  onClick={event => {
                     if (savingRef.current) return;
+                    event.currentTarget.focus();
                     setFeedback(null);
                     setCapturing(isCapturing ? null : def.id);
                   }}

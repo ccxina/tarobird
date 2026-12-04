@@ -10,6 +10,7 @@ import {
   saveTeamworkRun,
   stopRemoteTeamworkRun,
   teamworkStorageTarget,
+  TeamworkLocalStorageError,
   updateTeamworkWorkflow,
   workflowConfig,
   type TeamworkStorageTarget,
@@ -34,6 +35,7 @@ type RunSession = {
 class TeamworkRuntimeManager {
   private readonly sessions = new Map<string, RunSession>();
   private readonly runs = new Map<string, TeamworkRun>();
+  private readonly runStorageFailures = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private hostsProvider: () => AdhdHost[] = () => [];
   private conversationBindHandlers = new Map<string, BindHandler>();
@@ -68,6 +70,10 @@ class TeamworkRuntimeManager {
 
   getRun(target: TeamworkStorageTarget, workflowId: string): TeamworkRun | undefined {
     return target.key ? this.runs.get(runKey(target, workflowId)) : undefined;
+  }
+
+  hasRunStorageFailure(target: TeamworkStorageTarget, workflowId: string): boolean {
+    return this.runStorageFailures.has(runKey(target, workflowId));
   }
 
   isRunning(target: TeamworkStorageTarget, workflowId: string): boolean {
@@ -115,8 +121,15 @@ class TeamworkRuntimeManager {
   }
 
   private storeRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub: boolean, retryClaimId?: string): void {
-    this.runs.set(runKey(target, run.workflowId), run);
-    void saveTeamworkRun(run.workflowId, run, target, sendToHub, retryClaimId);
+    const key = runKey(target, run.workflowId);
+    this.runs.set(key, run);
+    void saveTeamworkRun(run.workflowId, run, target, sendToHub, retryClaimId).then(() => {
+      if (this.runs.get(key) === run && this.runStorageFailures.delete(key)) this.emit();
+    }, (error: unknown) => {
+      if (this.runs.get(key) !== run || !(error instanceof TeamworkLocalStorageError) || this.runStorageFailures.has(key)) return;
+      this.runStorageFailures.add(key);
+      this.emit();
+    });
     this.emit();
   }
 

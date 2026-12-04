@@ -30,6 +30,31 @@ export interface TeamworkCrossHostPermissionCheck {
 const CROSS_HOST_GRANTS_ROUTE = "/api/bot-messages/cross-host-grants";
 const messageHostIdCache = new Map<string, string>();
 
+const connectionIds = new WeakMap<NonNullable<AdhdHost["connection"]>, number>();
+let nextConnectionId = 0;
+
+export function teamworkPermissionScope(
+  nodes: readonly TeamworkNode[],
+  edges: readonly TeamworkEdge[],
+  hosts: readonly AdhdHost[],
+  ownerScope: string | undefined,
+): string {
+  const directions = teamworkCrossHostDirections(nodes, edges);
+  const hostByPublicKey = new Map(hosts.map(host => [host.host.publicKey, host]));
+  const receivers = [...new Set(directions.map(direction => direction.targetHostPublicKey))].map(publicKey => {
+    const host = hostByPublicKey.get(publicKey);
+    const connection = host?.connection;
+    let id = connection && connectionIds.get(connection);
+    if (connection && id === undefined) {
+      id = ++nextConnectionId;
+      connectionIds.set(connection, id);
+    }
+    return [id, host?.blocked, connection?.isReadOnly, connection?.state.status,
+      connection?.state.user?.id, connection?.state.user?.role, connection?.sessionEpoch];
+  });
+  return JSON.stringify([ownerScope, directions, receivers]);
+}
+
 /** Browser-safe equivalent of `hub/bot-messages.ts::messageHostId(publicKey)`: `hub_<sha256(rawBase64Bytes)>`. */
 export async function computeMessageHostId(publicKeyBase64: string): Promise<string> {
   const cached = messageHostIdCache.get(publicKeyBase64);

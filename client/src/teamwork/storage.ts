@@ -19,6 +19,12 @@ const LOCAL_RUNS_KEY = "tarobird:teamwork:runs:v1";
 const LOCAL_SCOPE = "local";
 export type TeamworkStorageTarget = Readonly<{ key?: string; connection?: HubConnection; remote?: boolean }>;
 
+export class TeamworkLocalStorageError extends Error {
+  constructor(cause: unknown) {
+    super("teamwork_local_storage_failed", { cause });
+  }
+}
+
 export function primaryTeamworkHost(hosts: AdhdHost[], activeHostId: string): AdhdHost | undefined {
   const ready = hosts.filter(h => h.connection && !h.blocked && h.host.state === "ready" && !h.connection.isReadOnly);
   if (hosts.some(h => h.host.id === activeHostId)) return ready.find(h => h.host.id === activeHostId);
@@ -108,39 +114,56 @@ function readLocalWorkflows(scope: string): TeamworkWorkflow[] {
   }
 }
 
-function writeLocalWorkflows(scope: string, items: TeamworkWorkflow[]): void {
+function writeLocalWorkflows(scope: string, items: TeamworkWorkflow[], cacheOnly = false): void {
   try {
     localStorage.setItem(scopedKey(LOCAL_STORAGE_KEY, scope), JSON.stringify(items));
-  } catch {
-    /* Local fallback storage may be full or restricted. */
+  } catch (error) {
+    if (!cacheOnly) throw new TeamworkLocalStorageError(error);
   }
 }
 
-function readLocalRuns(scope: string, workflowId: string): TeamworkRun[] {
+function localRunMap(scope: string): Record<string, unknown> {
+  const raw = localStorage.getItem(scopedKey(LOCAL_RUNS_KEY, scope));
+  if (!raw) return {};
+  const map: unknown = JSON.parse(raw);
+  if (!map || typeof map !== "object" || Array.isArray(map)) throw new TypeError("invalid_teamwork_run_cache");
+  return map as Record<string, unknown>;
+}
+
+function readLocalRunMap(scope: string): Record<string, unknown> {
   try {
-    const raw = localStorage.getItem(scopedKey(LOCAL_RUNS_KEY, scope));
-    if (!raw) return [];
-    const map = JSON.parse(raw) as Record<string, unknown[]>;
-    const list = Array.isArray(map[workflowId]) ? map[workflowId]! : [];
-    return list
-      .map(item => teamworkRunSchema.safeParse(item))
-      .filter((r): r is { success: true; data: TeamworkRun } => r.success)
-      .map(r => r.data);
+    return localRunMap(scope);
   } catch {
-    return [];
+    return {};
   }
+}
+
+function readLocalRuns(map: Record<string, unknown>, workflowId: string): TeamworkRun[] {
+  const list = map[workflowId];
+  if (!Array.isArray(list)) return [];
+  return list
+    .map(item => teamworkRunSchema.safeParse(item))
+    .filter((r): r is { success: true; data: TeamworkRun } => r.success)
+    .map(r => r.data);
+}
+
+function withLatestLocalRun(workflow: TeamworkWorkflow, local?: TeamworkRun): TeamworkWorkflow {
+  const prior = workflow.latestRun;
+  if (!local || (prior && (prior.startedAt > local.startedAt ||
+    (prior.id === local.id && (prior.snapshotSequence ?? 0) > (local.snapshotSequence ?? 0))))) return workflow;
+  return { ...workflow, latestRun: local, updatedAt: Math.max(workflow.updatedAt, local.finishedAt ?? local.startedAt) };
 }
 
 function writeLocalRun(scope: string, workflowId: string, run: TeamworkRun): void {
   try {
-    const raw = localStorage.getItem(scopedKey(LOCAL_RUNS_KEY, scope));
-    const map = raw ? (JSON.parse(raw) as Record<string, TeamworkRun[]>) : {};
-    const existing = Array.isArray(map[workflowId]) ? map[workflowId]! : [];
-    const next = [run, ...existing.filter(item => item.id !== run.id)].slice(0, 20);
-    map[workflowId] = next;
+    const map = localRunMap(scope);
+    const existing = map[workflowId];
+    const history = Array.isArray(existing) ? existing : [];
+    map[workflowId] = [run, ...history.filter(item => item?.id !== run.id)].slice(0, 20);
+    // Persist once. The workflow list reads its latest run from this same record.
     localStorage.setItem(scopedKey(LOCAL_RUNS_KEY, scope), JSON.stringify(map));
-  } catch {
-    /* Ignore local quota failures. */
+  } catch (error) {
+    throw new TeamworkLocalStorageError(error);
   }
 }
 
@@ -161,14 +184,17 @@ export async function listTeamworkWorkflows(target = teamworkStorageTarget()): P
         .filter((r): r is { success: true; data: TeamworkWorkflow } => r.success)
         .map(r => r.data);
       if (!scopeIsCurrent(target)) return [];
-      writeLocalWorkflows(scope, items);
+      writeLocalWorkflows(scope, items, true);
       return items;
     } catch (error) {
       if (isHubAuthorizationError(error) || !scopeIsCurrent(target)) return [];
       // Fallback to local cache when connecting to an older Hub without /api/teamworks yet.
     }
   }
-  return readLocalWorkflows(scope);
+  const runs = readLocalRunMap(scope);
+  return readLocalWorkflows(scope)
+    .map(workflow => withLatestLocalRun(workflow, readLocalRuns(runs, workflow.id)[0]))
+    .sort((left, right) => right.updatedAt - left.updatedAt);
 }
 
 export async function readTeamworkDetail(workflowId: string, target = teamworkStorageTarget()): Promise<TeamworkDetail | undefined> {
@@ -186,7 +212,8 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
   }
   const local = readLocalWorkflows(scope).find(item => item.id === workflowId);
   if (!local) return undefined;
-  return { workflow: local, runs: readLocalRuns(scope, workflowId) };
+  const runs = readLocalRuns(readLocalRunMap(scope), workflowId);
+  return { workflow: withLatestLocalRun(local, runs[0]), runs };
 }
 
 export async function createTeamworkWorkflow(
@@ -204,7 +231,7 @@ export async function createTeamworkWorkflow(
     );
     requireScope(target);
     const local = readLocalWorkflows(scope).filter(item => item.id !== created.id);
-    writeLocalWorkflows(scope, [created, ...local]);
+    writeLocalWorkflows(scope, [created, ...local], true);
     notifyTeamworksChanged();
     return created;
   }
@@ -288,7 +315,7 @@ export async function updateTeamworkWorkflow(
     );
     requireScope(target);
     const local = readLocalWorkflows(scope).filter(item => item.id !== updated.id);
-    writeLocalWorkflows(scope, [updated, ...local]);
+    writeLocalWorkflows(scope, [updated, ...local], true);
     notifyTeamworksChanged();
     return updated;
   }
@@ -338,7 +365,7 @@ export async function deleteTeamworkWorkflow(
   const all = readLocalWorkflows(scope);
   const existing = all.find(item => item.id === id);
   if (!connection && existing && existing.revision !== revision) throw new HubHttpError(409, "teamwork_revision_conflict");
-  writeLocalWorkflows(scope, all.filter(item => item.id !== id));
+  writeLocalWorkflows(scope, all.filter(item => item.id !== id), !!connection);
   removeLocalRuns(scope, id);
   notifyTeamworksChanged();
 }
@@ -425,27 +452,32 @@ export async function saveTeamworkRun(
   retryClaimId?: string,
 ): Promise<void> {
   const scope = target.key;
-  if (!scope) return;
-  writeLocalRun(scope, workflowId, run);
-  const all = readLocalWorkflows(scope);
-  const workflow = all.find(item => item.id === workflowId);
-  if (workflow) {
-    writeLocalWorkflows(scope, [{ ...workflow, latestRun: run, updatedAt: Date.now() }, ...all.filter(item => item.id !== workflowId)]);
+  if (!scope || !scopeIsCurrent(target)) return;
+  const hubOnline = target.remote && !!onlineConnection(target);
+  let cacheError: TeamworkLocalStorageError | undefined;
+  try {
+    writeLocalRun(scope, workflowId, run);
+  } catch (error) {
+    if (!hubOnline || !(error instanceof TeamworkLocalStorageError)) throw error;
+    cacheError = error;
   }
 
-  if (!sendToHub || !isRemoteTeamwork(target)) {
+  if (!sendToHub || !target.remote) {
     notifyTeamworksChanged();
     return;
   }
   const key = JSON.stringify([scope, workflowId, run.id]);
   const prior = pendingRunWrites.get(key) ?? Promise.resolve();
   const body = JSON.stringify({ run, retryClaimId });
-  const next = prior.then(async () => {
+  const next = prior.catch(() => undefined).then(async () => {
     // The Hub stores one row per run. While a request is in flight, the newest
     // queued snapshot subsumes intermediate updates for that row.
     if (pendingRunWrites.get(key) !== next) return;
     const connection = onlineConnection(target);
-    if (!connection || !target.remote) return;
+    if (!connection) {
+      if (cacheError) throw cacheError;
+      return;
+    }
     try {
       await connection.http(`/api/teamworks/${workflowId}/runs`, {
         method: "POST",
@@ -453,7 +485,7 @@ export async function saveTeamworkRun(
         signal: AbortSignal.timeout(20_000),
       });
     } catch {
-      /* Local run cache already saved */
+      if (cacheError) throw cacheError;
     }
   });
   pendingRunWrites.set(key, next);

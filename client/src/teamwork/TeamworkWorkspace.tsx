@@ -9,6 +9,7 @@ import {
   useState,
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import {
   ArrowLeft,
@@ -83,6 +84,7 @@ import { teamworkRuntime } from "./runtime-manager.js";
 import {
   checkTeamworkCrossHostPermissions,
   setTeamworkCrossHostDirectionAllowed,
+  teamworkPermissionScope,
   type TeamworkCrossHostPermissionCheck,
 } from "./permissions.js";
 import {
@@ -92,11 +94,19 @@ import {
   listTeamworkWorkflows,
   readTeamworkDetail,
   type TeamworkStorageTarget,
+  TeamworkLocalStorageError,
   mergeTeamworkBindings,
   updateTeamworkDraft,
   workflowConfig,
 } from "./storage.js";
 import "./teamwork.css";
+
+const NO_PERMISSION_CHECKS: TeamworkCrossHostPermissionCheck[] = [];
+
+function workflowError(error: unknown, fallback: string): string {
+  if (error instanceof TeamworkLocalStorageError) return t("无法写入 Team work 本地存储。请检查此设备的存储空间后重试。");
+  return error instanceof Error ? error.message : fallback;
+}
 
 function runIsActive(run?: TeamworkRun): boolean {
   return run?.status === "running" || run?.status === "watching";
@@ -215,6 +225,7 @@ export function TeamworkWorkspace({
 
   // Edge drawing state (drag from any of the 4 side ports)
   const [connectingFrom, setConnectingFrom] = useState<{ nodeId: string; port: "top" | "right" | "bottom" | "left"; x: number; y: number } | undefined>(undefined);
+  const [keyboardConnectFrom, setKeyboardConnectFrom] = useState<string>();
   const [hoverTargetNodeId, setHoverTargetNodeId] = useState<string | undefined>(undefined);
 
   // Undo / Redo history & Space-pan & Unsaved leave confirmation (refs keep Undo/Redo atomic under React StrictMode)
@@ -238,13 +249,22 @@ export function TeamworkWorkspace({
   const [legacyBusHostId, setLegacyBusHostId] = useState<string>(primaryHost?.host.id ?? "");
 
   // Cross-host permissions state
-  const [permissionChecks, setPermissionChecks] = useState<TeamworkCrossHostPermissionCheck[]>([]);
+  const [permissionResult, setPermissionResult] = useState<{
+    scope: string;
+    checks: TeamworkCrossHostPermissionCheck[];
+  }>();
+  const permissionScope = teamworkPermissionScope(config.nodes, config.edges, hosts, target.key);
+  const ownerScopeRef = useRef(target.key);
+  ownerScopeRef.current = target.key;
+  const permissionRequestRef = useRef(0);
+  const permissionChecks = permissionResult?.scope === permissionScope ? permissionResult.checks : NO_PERMISSION_CHECKS;
   const [togglingPermKey, setTogglingPermKey] = useState<string | undefined>(undefined);
 
   // Execution state backed by App-global persistent teamworkRuntime (survives closing Team work!)
   const [goal, setGoal] = useState("");
   const [activeRun, setActiveRun] = useState<TeamworkRun | undefined>(undefined);
   const [runHistory, setRunHistory] = useState<TeamworkRun[]>([]);
+  const [runStorageFailure, setRunStorageFailure] = useState(false);
   const runningRun = runHistory.find(runIsActive) ?? (runIsActive(activeRun) ? activeRun : undefined);
   const workflowIsExecuting = currentWorkflow && teamworkRuntime.isRunning(target, currentWorkflow.id);
   const running = !!runningRun || !!workflowIsExecuting;
@@ -253,9 +273,13 @@ export function TeamworkWorkspace({
 
   useEffect(() => {
     const wfId = currentWorkflow?.id;
-    if (!wfId) return;
+    if (!wfId) {
+      setRunStorageFailure(false);
+      return;
+    }
     let lastLive: TeamworkRun | undefined;
     const syncLive = () => {
+      setRunStorageFailure(teamworkRuntime.hasRunStorageFailure(target, wfId));
       const liveRun = teamworkRuntime.getRun(target, wfId);
       if (liveRun === lastLive && !liveRun) return;
       lastLive = liveRun;
@@ -342,6 +366,7 @@ export function TeamworkWorkspace({
       setSelectedEdgeId(undefined);
       setGuides([]);
       setConnectingFrom(undefined);
+      setKeyboardConnectFrom(undefined);
       setGoal("");
       setErrorBanner("");
       const liveRun = teamworkRuntime.getRun(target, chosen.id);
@@ -383,17 +408,29 @@ export function TeamworkWorkspace({
     }
   }, [rightDrawer, paletteOpen, fitNodesToView]);
 
-  // Refresh cross-host exact-direction permissions whenever nodes/edges/hosts change.
+  // Position and other canvas edits leave the authorization inputs and timer intact.
   const refreshPermissions = useCallback(async () => {
-    const checks = await checkTeamworkCrossHostPermissions(config.nodes, config.edges, hostsRef.current);
-    setPermissionChecks(checks);
-  }, [config.nodes, config.edges]);
+    const { nodes, edges } = configRef.current;
+    const scope = teamworkPermissionScope(nodes, edges, hostsRef.current, ownerScopeRef.current);
+    const request = ++permissionRequestRef.current;
+    const checks = await checkTeamworkCrossHostPermissions(nodes, edges, hostsRef.current);
+    const current = configRef.current;
+    if (permissionRequestRef.current !== request ||
+      teamworkPermissionScope(current.nodes, current.edges, hostsRef.current, ownerScopeRef.current) !== scope) return;
+    setPermissionResult({ scope, checks });
+    return checks;
+  }, []);
 
   useEffect(() => {
     void refreshPermissions();
-    const timer = setInterval(() => { void refreshPermissions(); }, 8000);
-    return () => clearInterval(timer);
-  }, [refreshPermissions, hosts]);
+    const timer = setInterval(() => {
+      if (!startingRunRef.current) void refreshPermissions();
+    }, 8000);
+    return () => {
+      clearInterval(timer);
+      permissionRequestRef.current++;
+    };
+  }, [refreshPermissions, permissionScope]);
 
   const missingPermissions = useMemo(
     () => permissionChecks.filter(c => c.status !== "allowed"),
@@ -502,65 +539,64 @@ export function TeamworkWorkspace({
   }, [dirty]);
   useImperativeHandle(leaveGuard, () => guardUnsaved, [guardUnsaved]);
 
-  // Keyboard shortcuts: Delete/Backspace, Cmd/Ctrl+Z / Shift+Z / Y, Escape, Space pan
+  const handleStageKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (pendingLeaveAction || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key === "Escape" && keyboardConnectFrom) {
+      event.preventDefault();
+      setKeyboardConnectFrom(undefined);
+      return;
+    }
+    if ((event.target as Element).closest("input, textarea, select, [contenteditable], button, [role='button'], [role='tab'], a[href]")) return;
+    if (event.key === " " && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      setSpacePressed(true);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (connectingFrom) setConnectingFrom(undefined);
+      else {
+        setSelectedEdgeId(undefined);
+        setSelectedNodeId(undefined);
+      }
+      return;
+    }
+    if (event.metaKey || event.ctrlKey) {
+      const key = event.key.toLowerCase();
+      if (key !== "z" && key !== "y") return;
+      event.preventDefault();
+      if (key === "y" || event.shiftKey) handleRedo();
+      else handleUndo();
+      return;
+    }
+    if (event.key !== "Delete" && event.key !== "Backspace") return;
+    if (selectedEdgeId) {
+      event.preventDefault();
+      updateConfig(prev => ({ ...prev, edges: prev.edges.filter(edge => edge.id !== selectedEdgeId) }));
+      setSelectedEdgeId(undefined);
+    } else if (selectedNodeId) {
+      event.preventDefault();
+      updateConfig(prev => ({
+        ...prev,
+        nodes: prev.nodes.filter(n => n.id !== selectedNodeId),
+        edges: prev.edges.filter(edge => edge.fromNodeId !== selectedNodeId && edge.toNodeId !== selectedNodeId),
+      }));
+      setSelectedNodeId(undefined);
+      stageRef.current?.focus({ preventScroll: true });
+    }
+  };
+
   useEffect(() => {
-    const isEditable = (target: EventTarget | null) => {
-      const el = target as HTMLElement | null;
-      return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === " " && !isEditable(event.target)) {
-        event.preventDefault();
-        setSpacePressed(true);
-        return;
-      }
-      if (event.key === "Escape") {
-        if (pendingLeaveAction) { if (!savingRef.current) setPendingLeaveAction(undefined); return; }
-        if (connectingFrom) { setConnectingFrom(undefined); return; }
-        if (selectedEdgeId || selectedNodeId) { setSelectedEdgeId(undefined); setSelectedNodeId(undefined); }
-        return;
-      }
-      if (isEditable(event.target)) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
-        event.preventDefault();
-        if (event.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "y") {
-        event.preventDefault();
-        handleRedo();
-        return;
-      }
-      if (event.key === "Delete" || event.key === "Backspace") {
-        if (selectedEdgeId) {
-          event.preventDefault();
-          updateConfig(prev => ({ ...prev, edges: prev.edges.filter(edge => edge.id !== selectedEdgeId) }));
-          setSelectedEdgeId(undefined);
-        } else if (selectedNodeId) {
-          event.preventDefault();
-          updateConfig(prev => ({
-            ...prev,
-            nodes: prev.nodes.filter(n => n.id !== selectedNodeId),
-            edges: prev.edges.filter(edge => edge.fromNodeId !== selectedNodeId && edge.toNodeId !== selectedNodeId),
-          }));
-          setSelectedNodeId(undefined);
-        }
-      }
-    };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === " ") setSpacePressed(false);
     };
     const onBlur = () => setSpacePressed(false);
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [connectingFrom, handleRedo, handleUndo, pendingLeaveAction, selectedEdgeId, selectedNodeId, updateConfig]);
+  }, []);
 
   // Save workflow to Hub (with local fallback)
   const handleSave = useCallback(async (): Promise<TeamworkWorkflow | undefined> => {
@@ -572,6 +608,7 @@ export function TeamworkWorkspace({
     savingRef.current = true;
     setSaving(true);
     setErrorBanner("");
+    setStatusBanner("");
     try {
       const parsed = teamworkWorkflowConfigSchema.parse(config);
       let saved: TeamworkWorkflow;
@@ -592,7 +629,7 @@ export function TeamworkWorkspace({
       setWorkflows(list);
       return saved;
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : t("保存工作流失败"));
+      setErrorBanner(workflowError(err, t("保存工作流失败")));
       return undefined;
     } finally {
       savingRef.current = false;
@@ -615,6 +652,7 @@ export function TeamworkWorkspace({
     setSelectedNodeId(undefined);
     setGuides([]);
     setConnectingFrom(undefined);
+    setKeyboardConnectFrom(undefined);
     setGoal("");
     setUndoStack([]);
     setRedoStack([]);
@@ -644,7 +682,7 @@ export function TeamworkWorkspace({
         resetToBlankWorkflow();
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : t("删除工作流失败"));
+      setErrorBanner(workflowError(err, t("删除工作流失败")));
     }
   };
 
@@ -771,7 +809,8 @@ export function TeamworkWorkspace({
   const connectNodes = useCallback(
     (fromNodeId: string, toNodeId: string) => {
       if (fromNodeId === toNodeId) return;
-      const edges = configRef.current.edges;
+      const { edges, nodes } = configRef.current;
+      if (!nodes.some(node => node.id === fromNodeId) || !nodes.some(node => node.id === toNodeId)) return;
       if (edges.some(e => e.fromNodeId === fromNodeId && e.toNodeId === toNodeId)) return;
       if (edges.length >= TEAMWORK_MAX_EDGES) {
         setErrorBanner(t("画布最多支持 {0} 条连线。", TEAMWORK_MAX_EDGES));
@@ -820,6 +859,8 @@ export function TeamworkWorkspace({
     setSelectedEdgeId(undefined);
     setSelectedNodeId(undefined);
     setConnectingFrom(undefined);
+    setKeyboardConnectFrom(undefined);
+    if (event.button === 0) event.currentTarget.focus({ preventScroll: true });
     setPanning(true);
     panOrigin.current = { x: event.clientX, y: event.clientY, vx: viewport.x, vy: viewport.y };
   };
@@ -945,7 +986,9 @@ export function TeamworkWorkspace({
     setErrorBanner("");
     try {
       await setTeamworkCrossHostDirectionAllowed(hostsRef.current, check.direction, allowed);
-      await refreshPermissions();
+      const { nodes, edges } = configRef.current;
+      if (teamworkPermissionScope(nodes, edges, hostsRef.current, ownerScopeRef.current) !== permissionScope) return;
+      if (!(await refreshPermissions())) return;
       setStatusBanner(
         allowed
           ? t("已开启跨主机通信：{0} → {1}", `${check.direction.sourceHostName} · ${check.direction.sourceBotName}`, `${check.direction.targetHostName} · ${check.direction.targetBotName}`)
@@ -972,9 +1015,8 @@ export function TeamworkWorkspace({
     startingRunRef.current = true;
     const epoch = workflowEpochRef.current;
     try {
-      const checks = await checkTeamworkCrossHostPermissions(config.nodes, config.edges, hostsRef.current);
-      if (workflowEpochRef.current !== epoch) return;
-      setPermissionChecks(checks);
+      const checks = await refreshPermissions();
+      if (!checks || workflowEpochRef.current !== epoch) return;
       if (checks.some(check => check.status !== "allowed")) {
         setErrorBanner(t("存在未授权的跨主机连线，请先在上方勾选开启对应 Bot/Host 方向的跨主机通信。"));
         return;
@@ -1332,7 +1374,13 @@ export function TeamworkWorkspace({
         </div>
       )}
 
-      {(errorBanner || statusBanner) && (
+      {runStorageFailure && (
+        <div className="teamwork-perm-bar" role="alert">
+          {t("本次 Team work 运行记录未能保存到本地存储。")}
+        </div>
+      )}
+
+      {!pendingLeaveAction && (errorBanner || statusBanner) && (
         <div
           className="teamwork-perm-bar"
           style={{
@@ -1494,6 +1542,13 @@ export function TeamworkWorkspace({
         {/* Main Interactive Canvas Stage */}
         <div
           ref={stageRef}
+          tabIndex={0}
+          role="group"
+          aria-label={t("工作流画布")}
+          onKeyDown={handleStageKeyDown}
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setSpacePressed(false);
+          }}
           className={`teamwork-stage-wrap ${panning ? "is-panning" : ""} ${dropActive ? "is-drop-target" : ""}`}
           onDragOver={handleStageDragOver}
           onDragLeave={() => setDropActive(false)}
@@ -1502,6 +1557,11 @@ export function TeamworkWorkspace({
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
         >
+          {keyboardConnectFrom && (
+            <div className="teamwork-keyboard-connect-hint" role="status">
+              {t("选择目标节点，按 Enter 完成连线，或按 Esc 取消。")}
+            </div>
+          )}
           {config.nodes.length === 0 && (
             <div className="teamwork-empty-canvas">
               <Workflow size={34} strokeWidth={1.6} />
@@ -1652,12 +1712,35 @@ export function TeamworkWorkspace({
               return (
                 <article
                   key={node.id}
+                  tabIndex={0}
+                  role="group"
+                  aria-label={node.conversationTitle || node.botName}
+                  onFocus={event => {
+                    if (event.target === event.currentTarget) {
+                      setSelectedNodeId(node.id);
+                      setSelectedEdgeId(undefined);
+                    }
+                  }}
+                  onKeyDown={event => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key !== "Enter") return;
+                    event.preventDefault();
+                    if (keyboardConnectFrom && keyboardConnectFrom !== node.id) {
+                      connectNodes(keyboardConnectFrom, node.id);
+                      setKeyboardConnectFrom(undefined);
+                    } else {
+                      setSelectedNodeId(node.id);
+                      setSelectedEdgeId(undefined);
+                    }
+                  }}
                   className={`teamwork-node is-${status} ${isSelected ? "is-selected" : ""} ${animatingLayout && draggingNodeId !== node.id ? "is-animating-layout" : ""} ${isConnectTarget ? "is-connect-target" : ""}`}
                   style={{ left: node.x, top: node.y }}
                   onPointerDown={e => {
                     if (e.button !== 0) return;
                     if ((e.target as HTMLElement).closest("button, .teamwork-port")) return;
                     e.stopPropagation();
+                    e.currentTarget.focus({ preventScroll: true });
+                    setKeyboardConnectFrom(undefined);
                     setSelectedNodeId(node.id);
                     setSelectedEdgeId(undefined);
                     setDraggingNodeId(node.id);
@@ -1798,12 +1881,19 @@ export function TeamworkWorkspace({
                       setConnectingFrom({ nodeId: node.id, port: "top", x: node.x + NODE_WIDTH / 2, y: node.y - 20 });
                     }}
                   />
-                  <div
+                  <button
+                    type="button"
                     className="teamwork-port teamwork-port-right"
                     title={t("拖出连线到其他会话节点")}
+                    aria-label={t("从此节点开始连线")}
+                    aria-pressed={keyboardConnectFrom === node.id}
+                    onClick={event => {
+                      if (event.detail === 0) setKeyboardConnectFrom(current => current === node.id ? undefined : node.id);
+                    }}
                     onPointerDown={e => {
                       if (e.button !== 0) return;
                       e.stopPropagation();
+                      setKeyboardConnectFrom(undefined);
                       setConnectingFrom({ nodeId: node.id, port: "right", x: node.x + NODE_WIDTH + 20, y: node.y + NODE_HEIGHT / 2 });
                     }}
                   />
@@ -2346,6 +2436,7 @@ export function TeamworkWorkspace({
           showHost={false}
         >
           <p>{t("是否保存当前 Team work 画布的修改？后台正在运行的任务不会因为离开界面而中断。")}</p>
+          {errorBanner && <p className="error-text" role="alert">{errorBanner}</p>}
           <footer>
             <button type="button" disabled={saving} onClick={() => setPendingLeaveAction(undefined)}>{t("继续编辑")}</button>
             <button

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
 import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
@@ -6,6 +6,7 @@ import type { AdhdHost } from "../../src/AdhdBoard.js";
 import { botMessageHostId } from "../../src/bot-message-hosts.js";
 import type { Bot, HubConnection } from "../../src/connection.js";
 import { setLocale } from "../../src/i18n.js";
+import { KeyboardShortcutsSettings } from "../../src/KeyboardShortcutsSettings.js";
 import { teamworkRuntime } from "../../src/teamwork/runtime-manager.js";
 import { teamworkStorageTarget } from "../../src/teamwork/storage.js";
 import { TeamworkWorkspace } from "../../src/teamwork/TeamworkWorkspace.js";
@@ -18,6 +19,7 @@ import "../../src/porcelain-details.css";
 
 const query = new URLSearchParams(location.search);
 const watchRun = query.get("watchRun") === "1";
+const legacyStorage = query.get("legacyStorage") === "1";
 if (query.get("lang") === "en") setLocale("en");
 document.documentElement.dataset.theme = query.get("theme") ?? "light";
 document.documentElement.dataset.palette = query.get("palette") ?? "mono";
@@ -277,6 +279,10 @@ if (watchRun) {
   };
 }
 let workflowStore = [...seededWorkflows];
+let holdWinGrant: Promise<void> | undefined;
+window.addEventListener("teamwork-hold-grant", () => {
+  holdWinGrant = new Promise(resolve => window.addEventListener("teamwork-release-grant", () => resolve(), { once: true }));
+});
 
 function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnection {
   const bots = kind === "mac" ? macBots : kind === "win" ? winBots : srvBots;
@@ -319,7 +325,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
 
   const connection = {
     identity: { hubPublicKey: kind === "mac" ? pkMac : kind === "win" ? pkWin : pkSrv },
-    teamworkAvailable: true,
+    teamworkAvailable: !legacyStorage,
     isReadOnly: false,
     state: {
       status: online ? "online" : "offline",
@@ -521,8 +527,9 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
         return { workflow: wf, runs: wf?.latestRun ? [wf.latestRun] : [] };
       }
       if (route === "/api/bot-messages/cross-host-grants") {
+        window.dispatchEvent(new CustomEvent("teamwork-grant-read", { detail: kind }));
         if (kind === "win") {
-          return {
+          const snapshot = {
             revision: revHex(grantRev),
             host: { id: hostIdWin, name: "Build PC" },
             hosts: [
@@ -532,6 +539,11 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
             bots: [{ id: "bot_claude", name: "Claude 构建审阅", online: true }],
             grants: [...winGrants],
           };
+          const hold = holdWinGrant;
+          holdWinGrant = undefined;
+          if (hold) await hold;
+          window.dispatchEvent(new CustomEvent("teamwork-win-grant-reply", { detail: Boolean(hold) }));
+          return snapshot;
         }
         return {
           revision: revHex(grantRev),
@@ -630,17 +642,39 @@ const hosts: AdhdHost[] = [
 
 teamworkRuntime.setHostsProvider(() => hosts);
 const fixtureTarget = teamworkStorageTarget(hosts[0]?.connection);
+if (legacyStorage && fixtureTarget.key) {
+  const key = `tarobird:teamwork:workflows:v1:${fixtureTarget.key}`;
+  if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
+}
 
 function AppFixture() {
   const [closed, setClosed] = useState(false);
   const [opened, setOpened] = useState("");
+  const [canvasHosts, setCanvasHosts] = useState(hosts);
+  useEffect(() => {
+    const update = (event: Event) => {
+      const mode = (event as CustomEvent<string>).detail;
+      if (mode === "grant") winGrants.push({ sourceHost: hostIdMac, sourceBot: "bot_codex", targetBot: "bot_claude" });
+      if (mode === "revoke") winGrants.length = 0;
+      setCanvasHosts(previous => previous.map(host => {
+        if (host.host.id !== "host_win") return { ...host };
+        if (mode === "connection") return { ...host, connection: makeConnection("win", true) };
+        if (mode === "user") host.connection!.state.user = { ...host.connection!.state.user!, id: "other_owner" };
+        return { ...host };
+      }));
+    };
+    window.addEventListener("teamwork-refresh-fixture", update);
+    return () => window.removeEventListener("teamwork-refresh-fixture", update);
+  }, []);
+  if (query.get("shortcuts") === "1") return <KeyboardShortcutsSettings active />;
   if (closed) return <div data-testid="closed-state">closed</div>;
   return (
     <>
       {opened && <div data-testid="opened-conv" style={{ position: "fixed", top: 4, left: 4, zIndex: 99 }}>{opened}</div>}
+      {query.get("keyboard") === "1" && <button data-testid="outside-canvas" style={{ position: "fixed", zIndex: 99 }}>Outside canvas</button>}
       <TeamworkWorkspace
         target={fixtureTarget}
-        hosts={hosts}
+        hosts={canvasHosts}
         activeHostId="host_mac"
         initialWorkflowId={
           watchRun || query.get("liveRun") === "1"
