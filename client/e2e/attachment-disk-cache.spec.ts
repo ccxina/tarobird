@@ -89,6 +89,46 @@ test("concurrent large downloads share one disk-cache budget", async ({ browser 
   } finally { await context.close(); await server.close(); await rm(profile, { recursive: true, force: true }); }
 });
 
+test("a new download repairs residual metadata with missing or truncated data", async ({ browser }) => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), "attachment-cache-repair-"));
+  const context = await browser.browserType().launchPersistentContext(profile, { headless: true });
+  const server = await createServer({ server: { port: 0, host: "127.0.0.1" } }); await server.listen();
+  try {
+    const page = await context.newPage();
+    await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/download-buffer.html");
+    await page.waitForFunction(() => !!window.bufferFixture);
+    const results = await page.evaluate(async keys => {
+      const f = window.bufferFixture;
+      const bytes = new Uint8Array(17 * 1024 ** 2).fill(19);
+      const blob = new Blob([bytes], { type: "video/mp4" });
+      const read = async (id: string) => {
+        const source = await f.readCachedAttachment(id);
+        if (!source) return undefined;
+        try { return f.digest(new Uint8Array(await source.blob.arrayBuffer())); }
+        finally { await source.dispose(); }
+      };
+      const result = [];
+      for (const [index, id] of keys.entries()) {
+        await f.storeCachedAttachment(id, f.memoryAttachment(blob));
+        const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("tarocub-attachment-cache-v1");
+        const entry = await root.getDirectoryHandle(id);
+        if (index === 0) {
+          await entry.removeEntry("data");
+        } else {
+          const writer = await (await entry.getFileHandle("data")).createWritable();
+          await writer.write("truncated");
+          await writer.close();
+        }
+        const missed = (await read(id)) === undefined;
+        await f.storeCachedAttachment(id, f.memoryAttachment(blob));
+        result.push({ missed, repaired: (await read(id)) === f.digest(bytes) });
+      }
+      return result;
+    }, [key("a"), key("b")]);
+    expect(results).toEqual([{ missed: true, repaired: true }, { missed: true, repaired: true }]);
+  } finally { await context.close(); await server.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
 test("an already cached attachment does not wait for an unrelated disk copy", async ({ browser }) => {
   const profile = await mkdtemp(path.join(os.tmpdir(), "attachment-cache-hit-"));
   const context = await browser.browserType().launchPersistentContext(profile, { headless: true });

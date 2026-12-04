@@ -106,7 +106,10 @@ export async function storeCachedAttachment(key: string | undefined, source: Att
       const existing = await root.getDirectoryHandle(key).catch(() => undefined);
       // A duplicate download must release a complete entry immediately; holding
       // its key while waiting for an unrelated copy would delay cache readers.
-      if (existing && (await readMeta(existing))?.size === blob.size) return;
+      if (existing && (await readMeta(existing))?.size === blob.size) {
+        const cached = await existing.getFileHandle("data").then(handle => handle.getFile()).catch(() => undefined);
+        if (cached?.size === blob.size) return;
+      }
       await navigator.locks.request(`${ROOT}:budget`, async () => {
         if (!wanted()) return;
         if (!await makeRoom(root, blob.size, key, budget)) return;
