@@ -2223,9 +2223,17 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       setDetails(false); closeSearch(); setActivePluginPanel({ pluginId, contributionId, title }); setRightMode("plugin");
     }
   };
-  // Header plugin entry: pinned side-panel plugins as their own icons, every installed plugin in one 「插件」 menu.
+  // Pinned side panels get their own icons. Puzzle opens the enabled contributions or the market.
   const pluginLabel = (contribution: { title: string; titleZh?: string }) => locale === "zh" ? contribution.titleZh ?? contribution.title : contribution.title;
   const workbenchItemPlugins = pluginRuntimeAvailable && activePluginRegistry && !phone ? activePluginRegistry.enabledContributions("desktop", "workbench-item") : [];
+  const hasPluginMenuItems = sidePanelPlugins.length > 0 || workbenchItemPlugins.length > 0;
+  const pluginMenuOpen = hasPluginMenuItems && menu === "plugins";
+  useLayoutEffect(() => {
+    if (menu === "plugins" && !hasPluginMenuItems) {
+      setMenu(undefined);
+      pluginMenuTrigger.current?.focus({ preventScroll: true });
+    }
+  }, [hasPluginMenuItems, menu]);
   const pinnedPlugins = pinnedPluginKeys(sidePanelPlugins.map(({ plugin, contribution }) => ({ key: pluginEntryKey(plugin.manifest.id, contribution.id), installedAt: plugin.installedAt })), savedPluginPins(preferences, pluginScope));
   const toggleSidePanelPlugin = (pluginId: string, contributionId: string, label: string) => {
     const isOpen = pluginSideVisible && activePluginPanel?.pluginId === pluginId && activePluginPanel?.contributionId === contributionId;
@@ -2244,12 +2252,19 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     const next = togglePinnedPlugin(pinnedPlugins, key);
     if (next && pluginScope) setPreferences(storePluginPins(preferences, pluginScope, next));
   };
-  const pluginMenu = !pane && !phone && (sidePanelPlugins.length > 0 || workbenchItemPlugins.length > 0) && <span className="plugin-menu-anchor">
-    <button ref={pluginMenuTrigger} type="button" className={`icon-button plugin-menu-trigger${menu === "plugins" ? " is-open" : ""}`} aria-label={t("插件")} title={t("插件")} aria-haspopup="menu"
-      aria-expanded={menu === "plugins"} aria-controls={menu === "plugins" ? `${menuId}-plugins` : undefined} onClick={() => toggleMenu("plugins")}>
+  const openHeaderPluginMarket = () => {
+    pluginMenuTrigger.current?.focus({ preventScroll: true });
+    closeMenu();
+    setPluginsOpen(true);
+  };
+  const pluginHeaderLabel = hasPluginMenuItems ? t("插件") : t("打开插件市场");
+  const pluginMenu = !pane && !phone && <span className="plugin-menu-anchor">
+    <button ref={pluginMenuTrigger} type="button" className={`icon-button plugin-menu-trigger${pluginMenuOpen ? " is-open" : ""}`} aria-label={pluginHeaderLabel} title={pluginHeaderLabel}
+      aria-haspopup={hasPluginMenuItems ? undefined : "dialog"} aria-expanded={hasPluginMenuItems ? pluginMenuOpen : undefined}
+      aria-controls={pluginMenuOpen ? `${menuId}-plugins` : undefined} onClick={hasPluginMenuItems ? () => toggleMenu("plugins") : openHeaderPluginMarket}>
       <Puzzle size={16} aria-hidden="true"/>
     </button>
-    <DesktopMenu id={`${menuId}-plugins`} label={t("插件")} open={menu === "plugins"} close={closeMenu} trigger={pluginMenuTrigger} placement="down-end" className="plugin-menu">
+    <DesktopMenu id={`${menuId}-plugins`} label={t("插件")} open={pluginMenuOpen} close={closeMenu} trigger={pluginMenuTrigger} placement="down-end" className="plugin-menu">
       <p className="desktop-menu-heading"><span>{t("已装插件")}</span></p>
       {sidePanelPlugins.map(({ plugin, contribution }) => {
         const key = pluginEntryKey(plugin.manifest.id, contribution.id), label = pluginLabel(contribution), pinned = pinnedPlugins.includes(key);
@@ -2271,7 +2286,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         </button>;
       })}
       <hr/>
-      <button type="button" onClick={() => { closeMenu(); setPluginsOpen(true); }}><Store size={16} aria-hidden="true"/><span className="desktop-menu-label">{t("插件市场…")}</span></button>
+      <button type="button" onClick={openHeaderPluginMarket}><Store size={16} aria-hidden="true"/><span className="desktop-menu-label">{t("插件市场…")}</span></button>
     </DesktopMenu>
   </span>;
   const openFiles = () => {
