@@ -8,17 +8,17 @@ import { attachGateway } from '../../../src/gateway/service.js';
 import { createCoreServiceRuntime } from '../../../src/core/runtime.js';
 
 /** A real Hub/Gateway with an isolated, deterministic Codex input boundary. */
-export async function codexSendChoiceFixture() {
+export async function codexSendChoiceFixture(settings: { model?: string; effort?: string } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'codex-choice-'));
   const stateDir = path.join(root, 'bot'); await mkdir(stateDir);
-  await writeFile(path.join(stateDir, 'config.json'), JSON.stringify({ engine: 'codex', locale: 'zh' }));
+  await writeFile(path.join(stateDir, 'config.json'), JSON.stringify({ engine: 'codex', locale: 'zh', ...settings }));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
   const secret = randomBytes(32).toString('base64url');
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('bot','Codex',?,'codex')", [hashSecret(secret)]);
   const turns: string[] = [], inputs: string[] = [], gates = new Map<number, () => void>();
   const options = { supported: true, loseAdmission: false };
   let closing = false;
-  const gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace('http', 'ws') + '/instance', secret, botId: 'bot', engine: 'codex', runtime: createCoreServiceRuntime(), bridge: {
+  const gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace('http', 'ws') + '/instance', secret, botId: 'bot', engine: 'codex', ...settings, runtime: createCoreServiceRuntime(), bridge: {
     supportsSteering: () => options.supported,
     steerActiveTurn: async input => { inputs.push(input.text); if (options.loseAdmission) throw new Error('simulated lost admission'); return true; },
     handleAuthorizedMessage: async input => {
