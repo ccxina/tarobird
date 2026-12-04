@@ -193,6 +193,38 @@ it("accepts a final status with unchanged text on the inactivity deadline", asyn
   });
 });
 
+it.each(["before", "during", "stalled"] as const)("settles the deadline with a slow cache read (%s)", async timing => {
+  const { workflow, messages, start, callbacks, send } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const cache = callbacks.getHosts()[0]!.connection!.cache;
+  const read = cache.messages.bind(cache);
+  let slow = false;
+  vi.spyOn(cache, "messages").mockImplementation(async id => {
+    const snapshot = structuredClone(await read(id));
+    if (slow) {
+      if (timing === "stalled") return new Promise<Message[]>(() => {});
+      await new Promise(resolve => setTimeout(resolve, 1600));
+    }
+    return snapshot;
+  });
+  const started = start("initial task");
+  await vi.advanceTimersByTimeAsync(0);
+  const reply = message("slow_reply", "conv_a", { replyTo: messages.conv_a![0]!.id, status: "streaming" });
+  messages.conv_a!.push(reply);
+  await vi.advanceTimersByTimeAsync(1200);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 2400);
+  slow = true;
+  if (timing === "during") await vi.advanceTimersByTimeAsync(1400);
+  reply.status = "complete";
+  reply.version++;
+  await vi.advanceTimersByTimeAsync(timing === "stalled" ? 20_000 : 6000);
+  const node = (await started).nodeStates.a;
+  if (timing === "stalled") expect(node?.error).toBe("node_reply_timeout");
+  else expect(node?.status).toBe("completed");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it("does not resend the timed-out turn while it is active and admits one retry after terminal evidence", async () => {
   const { orchestrator, workflow, messages, send, callbacks, start } = fixture("manual");
   const started = start("initial task");

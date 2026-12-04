@@ -72,6 +72,8 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
 
 const UPSTREAM_QA_TIMEOUT_MS = 90_000;
 const POLL_INTERVAL_MS = 1200;
+// Bound a stalled local cache read without discarding an in-flight snapshot on a timer tick.
+const CACHE_READ_TIMEOUT_MS = 15_000;
 
 interface PendingQuestionCard {
   messageId: string;
@@ -426,7 +428,7 @@ export class TeamworkOrchestrator {
 
     return await new Promise<{ output: string; messageId?: string; artifacts: TeamworkArtifactRef[] }>((resolve, reject) => {
       let settled = false;
-      let readingMessages = false;
+      let cacheReadStartedAt: number | undefined;
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
@@ -445,20 +447,24 @@ export class TeamworkOrchestrator {
           finish(() => reject(new Error("node_host_disconnected")));
           return;
         }
-        if (readingMessages) {
-          if (!inactivity.remainingMs) finish(() => reject(new Error("node_reply_timeout")));
+        const checkingDeadline = !inactivity.remainingMs;
+        if (cacheReadStartedAt !== undefined) {
+          if (checkingDeadline && Date.now() - cacheReadStartedAt >= CACHE_READ_TIMEOUT_MS) {
+            finish(() => reject(new Error("node_reply_timeout")));
+          }
           return;
         }
 
-        readingMessages = true;
+        cacheReadStartedAt = Date.now();
         const messages = await conn.cache.messages(conversationId).catch(() => [] as Message[]);
-        readingMessages = false;
+        cacheReadStartedAt = undefined;
         if (settled) return;
         const newBotMessages = repliesToInput(messages, clientMsgId, input.node.botId);
         for (const reply of newBotMessages) {
           inactivity.observe(reply.id, reply.version, () => teamworkReplyContent(reply.blocks));
         }
-        const expired = !inactivity.remainingMs;
+        // A pending snapshot started before expiry can miss a reply saved while it was read.
+        const expired = checkingDeadline && !inactivity.remainingMs;
         const pendingQ = findPendingQuestionCard(newBotMessages);
         const pausedQuestionApproval: TeamworkPendingApproval | undefined =
           pendingQ && (input.workflow.questionPolicy === "pause_branch" || manualQuestions.has(pendingQ.messageId))
