@@ -25,10 +25,9 @@ export interface RelayServerOptions {
   localTls?: { serverName: string; targetPort: number };
   screenUdp?: z.infer<typeof relayScreenUdpSchema>;
 }
-/** One computer: where its devices arrive, the certificate its tunnel shows, and that tunnel's control channel.
- * `sockets` are its device connections and the tunnel connections that showed its certificate; the limits
- * apply to each computer on its own, so a busy or stalled one leaves the others their capacity. */
-type Host = { port: number; fingerprint: string; server: TcpServer; control?: TLSSocket; lastPong: number; sockets: Set<Socket>; handshakes: Map<string, number>; handshaking: number };
+/** Device sockets and their tunnel streams have separate per-computer limits.
+ * The authenticated control channel does not use either data slot. */
+type Host = { port: number; fingerprint: string; server: TcpServer; control?: TLSSocket; lastPong: number; publicSockets: Set<Socket>; dataSockets: Set<TLSSocket>; handshakes: Map<string, number>; handshaking: number };
 type Pending = { host: Host; socket: Socket; token: string; timer: ReturnType<typeof setTimeout>; hello: Buffer };
 export class RelayServer {
   private hosts: Host[];
@@ -48,7 +47,7 @@ export class RelayServer {
     if (options.localTls) { localTlsRouteSchema.parse(options.localTls); if (options.localTls.serverName.toLowerCase() === options.serverName.toLowerCase() || [options.publicPort, options.tunnelPort, options.healthPort].includes(options.localTls.targetPort)) throw new Error("invalid_local_tls_route"); }
     if (options.screenUdp) relayScreenUdpSchema.parse(options.screenUdp);
     this.hosts = hosts.map(({ publicPort, clientFingerprint256 }, index) => {
-      const host: Host = { port: index === 0 ? options.publicPort ?? 443 : publicPort, fingerprint: clientFingerprint256.toUpperCase(), lastPong: 0, sockets: new Set(), handshakes: new Map(), handshaking: 0, server: createTcpServer((socket) => this.acceptPublic(socket, host)) };
+      const host: Host = { port: index === 0 ? options.publicPort ?? 443 : publicPort, fingerprint: clientFingerprint256.toUpperCase(), lastPong: 0, publicSockets: new Set(), dataSockets: new Set(), handshakes: new Map(), handshaking: 0, server: createTcpServer((socket) => this.acceptPublic(socket, host)) };
       return host;
     });
     // Bound unauthenticated handshakes at the TLS layer. A timeout on the raw
@@ -82,10 +81,10 @@ export class RelayServer {
     } catch (error) { await relay.close(); throw error; }
   }
   private listen(server: TcpServer, port: number, host: string): Promise<void> { return new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, host, () => { server.off("error", reject); resolve(); }); }); }
-  private track(socket: Socket, owner: Set<Socket>): void { this.sockets.add(socket); owner.add(socket); socket.on("error", () => undefined); socket.once("close", () => { this.sockets.delete(socket); owner.delete(socket); }); }
+  private track(socket: Socket, owner?: Set<Socket>): void { this.sockets.add(socket); owner?.add(socket); socket.on("error", () => undefined); socket.once("close", () => { this.sockets.delete(socket); owner?.delete(socket); }); }
   private acceptPublic(socket: Socket, host: Host): void {
     const maximum = this.options.maxConnections ?? 256;
-    if (host.sockets.size >= maximum) { socket.destroy(); return; }
+    if (host.publicSockets.size >= maximum) { socket.destroy(); return; }
     // Before a complete ClientHello a socket is unauthenticated. Bound it by an
     // absolute deadline (each byte resets the inactivity timer), a per-source
     // cap and half of this computer's slots, so one slow sender cannot hold the
@@ -101,7 +100,7 @@ export class RelayServer {
       const count = (host.handshakes.get(source) ?? 1) - 1; if (count > 0) host.handshakes.set(source, count); else host.handshakes.delete(source);
     };
     socket.once("close", handshakeDone);
-    this.track(socket, host.sockets); socket.setTimeout(10_000, () => socket.destroy());
+    this.track(socket, host.publicSockets); socket.setTimeout(10_000, () => socket.destroy());
     const ipEndpoint = isIP(this.options.serverName) !== 0;
     const reader = new ClientHelloReader(ipEndpoint);
     const receive = (chunk: Buffer) => {
@@ -109,7 +108,7 @@ export class RelayServer {
         const name = reader.push(chunk); if (name === undefined) return;
         handshakeDone();
         const hello = reader.bytes();
-        if (name === this.options.localTls?.serverName.toLowerCase()) { socket.pause(); socket.off("data", receive); this.forwardLocal(socket, hello, this.options.localTls.targetPort, host); return; }
+        if (name === this.options.localTls?.serverName.toLowerCase()) { socket.pause(); socket.off("data", receive); this.forwardLocal(socket, hello, this.options.localTls.targetPort); return; }
         const control = host.control;
         if (!(name === this.options.serverName.toLowerCase() || ipEndpoint && name === "") || !control) { socket.destroy(); return; }
         socket.pause(); socket.off("data", receive);
@@ -124,8 +123,8 @@ export class RelayServer {
   }
   /** Only the configured sibling service may terminate its own TLS on the VPS.
    * The Hub route always uses the authenticated Mac tunnel, including outages. */
-  private forwardLocal(socket: Socket, hello: Buffer, port: number, host: Host): void {
-    const upstream = tcpConnect({ host: "127.0.0.1", port }); this.track(upstream, host.sockets);
+  private forwardLocal(socket: Socket, hello: Buffer, port: number): void {
+    const upstream = tcpConnect({ host: "127.0.0.1", port }); this.track(upstream);
     upstream.setTimeout(10_000, () => upstream.destroy());
     coupleSockets(socket, upstream);
     upstream.once("connect", () => {
@@ -138,8 +137,7 @@ export class RelayServer {
     // The certificate says which computer this is. Everything it may do from here on is that computer's alone.
     const fingerprint = socket.getPeerCertificate().fingerprint256?.toUpperCase();
     const host = socket.authorized && fingerprint ? this.hosts.find(candidate => candidate.fingerprint === fingerprint) : undefined;
-    if (!host || host.sockets.size >= (this.options.maxConnections ?? 256) * 2) { socket.destroy(); return; }
-    host.sockets.add(socket); socket.once("close", () => host.sockets.delete(socket));
+    if (!host) { socket.destroy(); return; }
     socket.setTimeout(0);
     if (socket.alpnProtocol === CONTROL_ALPN || hasRelaySource(socket.alpnProtocol)) {
       if (host.control && !host.control.destroyed) { socket.destroy(); return; }
@@ -164,7 +162,8 @@ export class RelayServer {
       if (udp) sendFrame(socket, { type: "screen-udp-ready", address: this.options.screenUdp!.address, port: udp.port });
       return;
     }
-    if (socket.alpnProtocol !== DATA_ALPN || !host.control) { socket.destroy(); return; }
+    if (socket.alpnProtocol !== DATA_ALPN || !host.control || host.dataSockets.size >= (this.options.maxConnections ?? 256)) { socket.destroy(); return; }
+    host.dataSockets.add(socket); socket.once("close", () => host.dataSockets.delete(socket));
     socket.setTimeout(10_000, () => socket.destroy()); let buffer = Buffer.alloc(0);
     const receive = (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]); const end = buffer.indexOf(10);
