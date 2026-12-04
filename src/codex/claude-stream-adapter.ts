@@ -509,7 +509,7 @@ type ClaudeWorker = {
   /** Native side questions asked on this parent worker. */
   side?: ClaudeSideQuestionChannel;
   sessionApprovedKeys: Set<string>;
-  pendingApprovalByKey: Map<string, Promise<EngineApprovalDecision>>;
+  pendingApprovalByKey: Map<string, { requestId: string; decision: Promise<EngineApprovalDecision> }>;
   control: ClaudeNativeControl;
   stopFence?: ClaudeStopFence;
   /** A turn held open while its not-yet-folded steer becomes the next native turn. */
@@ -3722,19 +3722,30 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         decision = { behavior: "allow", scope: "session" };
       } else {
         try {
-          const inFlight = worker.pendingApprovalByKey.get(key);
-          if (inFlight) {
-            decision = await inFlight;
-          } else {
-            reportAnswerProgress(taskNotificationOwner, { phase: "waiting_input" });
-            const decisionPromise = approvalHandler(request);
-            worker.pendingApprovalByKey.set(key, decisionPromise);
-            try {
-              decision = await decisionPromise;
-            } finally {
-              if (worker.pendingApprovalByKey.get(key) === decisionPromise) {
-                worker.pendingApprovalByKey.delete(key);
+          for (;;) {
+            if (request.abortSignal?.aborted || childRequest && !ownsChildApproval()) {
+              decision = { behavior: "deny" };
+              break;
+            }
+            const inFlight = worker.pendingApprovalByKey.get(key);
+            if (inFlight) {
+              decision = await inFlight.decision;
+              if (inFlight.requestId === requestId || decision.behavior === "deny"
+                || decision.scope === "session" && worker.sessionApprovedKeys.has(key)) break;
+              // An overlapping request must obtain its own approval after
+              // a one-time grant. Only an explicit session grant is shared.
+            } else {
+              reportAnswerProgress(taskNotificationOwner, { phase: "waiting_input" });
+              const entry = { requestId, decision: approvalHandler(request) };
+              worker.pendingApprovalByKey.set(key, entry);
+              try {
+                decision = await entry.decision;
+              } finally {
+                if (worker.pendingApprovalByKey.get(key) === entry) {
+                  worker.pendingApprovalByKey.delete(key);
+                }
               }
+              break;
             }
           }
           if (decision.behavior === "allow" && decision.scope === "session" && (!childRequest || ownsChildApproval())) {

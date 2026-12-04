@@ -1182,6 +1182,46 @@ describe("ClaudeStreamAdapter", () => {
     await expect(resultPromise).resolves.toMatchObject({ text: "DONE" });
   });
 
+  it.each(["once", "session"] as const)("applies a %s grant with the expected request scope", async scope => {
+    const { children, spawnFn } = createSpawnHarness();
+    let grant!: () => void;
+    const decision = new Promise<{ behavior: "allow"; scope: typeof scope }>(resolve => {
+      grant = () => resolve({ behavior: "allow", scope });
+    });
+    const approval = vi.fn().mockReturnValueOnce(decision).mockResolvedValue({ behavior: "deny" });
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+    const result = adapter.sendUserMessage("telegram-12345", {
+      text: "Read the fixture", files: [], onApprovalRequest: approval,
+    });
+    try {
+      await waitFor(() => children[0]?.stdin.lines.length === 1);
+      const child = children[0]!;
+      child.stdout.emitData('{"type":"system","subtype":"init","session_id":"session-123"}\n');
+      for (const requestId of ["first-read", "second-read"]) {
+        child.stdout.emitData(JSON.stringify({
+          type: "control_request", request_id: requestId, request: {
+            subtype: "can_use_tool", tool_name: "Read", tool_use_id: requestId,
+            input: { file_path: "/tmp/review-fixture.txt" },
+          },
+        }) + "\n");
+      }
+      await waitFor(() => approval.mock.calls.length === 1);
+      grant();
+      await waitFor(() => child.stdin.lines.length === 3);
+      const receipts = Object.fromEntries(child.stdin.lines.slice(1).map(line => {
+        const { response } = JSON.parse(line);
+        return [response.request_id, response.response.behavior];
+      }));
+      expect(receipts).toEqual({ "first-read": "allow", "second-read": scope === "once" ? "deny" : "allow" });
+      expect(approval).toHaveBeenCalledTimes(scope === "once" ? 2 : 1);
+      child.stdout.emitData('{"type":"result","subtype":"success","is_error":false,"result":"DONE","session_id":"session-123"}\n');
+      await expect(result).resolves.toMatchObject({ text: "DONE" });
+    } finally {
+      grant();
+      await adapter.destroy();
+    }
+  });
+
   it("routes AskUserQuestion through the callback even in full-auto mode", async () => {
     const { children, spawnFn } = createSpawnHarness();
     const root = await mkdtemp(path.join(os.tmpdir(), "cc-telegram-bridge-"));
