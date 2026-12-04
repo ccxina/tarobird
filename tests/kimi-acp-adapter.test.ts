@@ -10,6 +10,7 @@ import type { RunEntry, RunSummary } from "../src/client-protocol/run.js";
 import { backgroundTaskBody } from "../src/core/background-task-notice.js";
 import { classifyFailure } from "../src/runtime/error-classification.js";
 import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm as fsRm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { engineTaskSnapshotSchema } from "../src/client-protocol/engine-tasks.js";
@@ -144,6 +145,7 @@ class FakeWritable {
 }
 
 class FakeAcpServer {
+  agentVersion = "test";
   readonly clientMessages: JsonRpcMessage[] = [];
   readonly clientResponses = new Map<number | string, JsonRpcMessage>();
   readonly cancels: JsonRpcMessage[] = [];
@@ -285,6 +287,14 @@ class FakeAcpServer {
     this.send({ jsonrpc: "2.0", id, result });
   }
 
+  rejectPrompt(error: { code: number; message: string; data?: unknown }): void {
+    const id = this.pendingPrompts.keys().next().value;
+    if (id === undefined) throw new Error("No pending Kimi prompt to reject");
+    this.pendingPrompts.delete(id);
+    this.promptsWithTurnUpdates.delete(id);
+    this.send({ jsonrpc: "2.0", id, error });
+  }
+
   private notePromptUpdate(update: Record<string, unknown>, sessionId: string): void {
     if (!["agent_message_chunk", "agent_thought_chunk", "plan", "tool_call", "tool_call_update"].includes(String(update.sessionUpdate))) {
       return;
@@ -306,7 +316,7 @@ class FakeAcpServer {
     if (message.method === "initialize") {
       this.respond(message, {
         protocolVersion: 1,
-        agentInfo: { name: "Fake Kimi", version: "test" },
+        agentInfo: { name: "Fake Kimi", version: this.agentVersion },
         agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
         authMethods: [],
       });
@@ -604,6 +614,159 @@ afterEach(() => {
 });
 
 describe("KimiAcpAdapter", () => {
+  it("negotiates retry notices and shows progress without adding them to the response", async () => {
+    const harness = createHarness(), probe = nativeRunProbe();
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      const events: EngineStreamEvent[] = [];
+      const turn = adapter.sendUserMessage("tarobot-notice", { text: "run", files: [], onEngineEvent(event) { events.push(event); return probe.onEngineEvent(event); } });
+      void turn.catch(() => undefined);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0].server;
+      expect(server.requests("initialize")[0]?.params?.clientCapabilities).toMatchObject({ session: { notices: {} } });
+      server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First part. " } });
+      server.sendUpdate({ sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: "in 2s · RateLimitError · 429 · provider detail" });
+      await waitFor(() => events.some((event) => event.type === "engine_retry"));
+      expect(events).toContainEqual(expect.objectContaining({ type: "engine_retry", status: "waiting", attempt: 1, delayMs: 2000, reason: "rate-limit" }));
+      server.sendUpdate({ sessionUpdate: "notice", severity: "error", title: "Unrelated notice" });
+      server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Second part." } });
+      server.respondPrompt();
+      await expect(turn).resolves.toMatchObject({ text: "First part. Second part." });
+      expect(events.filter((event) => event.type === "engine_retry")).toHaveLength(2);
+      expect(events).toContainEqual(expect.objectContaining({ type: "engine_retry", status: "resumed", attempt: 1 }));
+      expect(JSON.stringify(events)).not.toMatch(/provider detail|Unrelated notice/);
+    } finally {
+      await adapter.destroy();
+    }
+  });
+
+  it.each([
+    [-32600, { code: "turn.agent_busy" }, "engine-busy"],
+    [-32600, { code: "session.stale" }, "unknown"],
+    [-32600, "turn.agent_busy", "unknown"],
+    [-32603, { code: "provider.api_error" }, "engine-request-rejected"],
+    [-32603, { code: "provider.rate_limit" }, "engine-rate-limit"],
+  ])("discriminates Kimi native prompt failures (%s %j)", async (code, data, category) => {
+    const harness = createHarness();
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      const outcome = adapter.sendUserMessage("tarobot-failure", { text: "run", files: [] }).catch((error: unknown) => error);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0].server;
+      server.rejectPrompt({ code, data, message: "another turn is already in progress" });
+      const error = await outcome;
+      expect(classifyFailure(error)).toBe(category);
+      const message = renderCoreUserFacingError(error, "engine", "en");
+      if (category === "engine-busy") expect(message).toMatch(/did not accept|was not accepted/i);
+      if (category === "engine-request-rejected") {
+        expect(message).toContain("provider.api_error");
+        expect(message).not.toMatch(/incomplete|completed actions/i);
+      }
+      expect(server.prompts).toHaveLength(1);
+    } finally {
+      await adapter.destroy();
+    }
+  });
+
+  it("preserves partial work when the ACP error follows assistant output and tool activity", async () => {
+    const harness = createHarness();
+    const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
+    try {
+      const events: EngineStreamEvent[] = [];
+      const outcome = adapter.sendUserMessage("tarobot-partial", { text: "run", files: [], onEngineEvent(event) { events.push(event); } }).catch((error: unknown) => error);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0].server;
+      server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Already did some work." } });
+      server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "turn-1:call-1", title: "Bash", status: "in_progress", rawInput: { command: "pwd" } });
+      server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "turn-1:call-1", status: "completed", rawOutput: "finished tool" });
+      server.rejectPrompt({ code: -32603, message: "Native provider report", data: { code: "provider.invalid_request" } });
+      const error = await outcome;
+      expect(classifyFailure(error)).toBe("engine-incomplete");
+      expect(error).toMatchObject({ nativeCode: "provider.invalid_request", cause: expect.objectContaining({ code: -32603 }) });
+      const message = renderCoreUserFacingError(error, "engine", "en");
+      expect(message).toMatch(/incomplete/i);
+      expect(message).toContain("provider.invalid_request");
+      expect(message).not.toContain("Native provider report");
+      expect(events.map((event) => event.type)).toEqual(expect.arrayContaining(["assistant_text", "tool_use", "tool_result"]));
+      expect(events.some((event) => event.type === "result")).toBe(false);
+      expect(server.prompts).toHaveLength(1);
+    } finally {
+      await adapter.destroy();
+    }
+  });
+
+  it.each(["run", "/help"])("quarantines unowned 2.9 output and approvals during %s on a native busy refusal", async (text) => {
+    const harness = createHarness((server) => { server.agentVersion = "2.9.0"; });
+    const adapter = new KimiAcpAdapter("kimi", { ...adapterOptions(harness), hookRelayEnabled: false });
+    const events: EngineStreamEvent[] = [];
+    const approval = vi.fn(async () => ({ behavior: "allow" as const }));
+    try {
+      const outcome = adapter.sendUserMessage("tarobot-native-busy", {
+        text, files: [], onApprovalRequest: approval, onEngineEvent(event) { events.push(event); },
+      }).catch((error: unknown) => error);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0].server;
+      server.sendUpdate({ sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 1)", description: "in 1s" });
+      server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Autonomous answer" } });
+      server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "99:tool", title: "Bash", status: "pending" });
+      const approvalResponse = await requestClientResponse(server, "session/request_permission", {
+        sessionId: "kimi-session-1", toolCall: { toolCallId: "99:tool", title: "Bash" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      });
+      expect(approvalResponse.result).toEqual({ outcome: { outcome: "cancelled" } });
+      server.rejectPrompt({ code: -32600, data: { code: "turn.agent_busy" }, message: "another turn is already in progress" });
+      expect(classifyFailure(await outcome)).toBe("engine-busy");
+      expect(events.map((event) => event.type)).toEqual(["session"]);
+      expect(approval).not.toHaveBeenCalled();
+      expect(server.prompts).toHaveLength(1);
+
+      // Same request can be explicitly sent after busy. An accepted prompt
+      // still retains all of its chunks when neither hooks nor wire are present.
+      const next = adapter.sendUserMessage("kimi-session-1", { text: "run", files: [], onEngineEvent(event) { events.push(event); } });
+      void next.catch(() => undefined);
+      await waitFor(() => server.prompts.length === 2);
+      const nextServer = server;
+      nextServer.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First " } }, "kimi-session-1");
+      nextServer.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second" } }, "kimi-session-1");
+      nextServer.respondPrompt();
+      await expect(next).resolves.toMatchObject({ text: "First second" });
+      expect(events.filter((event) => event.type === "assistant_text").map((event) => event.text)).toEqual(["First ", "second"]);
+    } finally {
+      await adapter.destroy();
+    }
+  });
+
+  it.each(["hook", "wire", "legacy"] as const)("streams confirmed foreground output before the native reply (%s)", async (receipt) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "kimi-scope-"));
+    const workspace = path.join(root, "work");
+    await mkdir(workspace);
+    const harness = createHarness((server) => { server.agentVersion = receipt === "legacy" ? "2.8.0" : "2.9.0"; });
+    const adapter = new KimiAcpAdapter("kimi", { ...adapterOptions(harness), workspacePath: workspace, engineHomePath: root, hookRelayEnabled: receipt === "hook" });
+    const events: EngineStreamEvent[] = [];
+    try {
+      const turn = adapter.sendUserMessage("tarobot-confirmed", { text: "stream the answer", files: [], onEngineEvent(event) { events.push(event); } });
+      void turn.catch(() => undefined);
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      const server = harness.children[0].server;
+      const sentPrompt = promptText(server);
+      if (receipt === "hook") {
+        await postKimiHook(harness, { hook_event_name: "TurnStarted", turn_id: "1", origin_kind: "user", prompt: sentPrompt });
+      } else if (receipt === "wire") {
+        const key = createHash("sha256").update(workspace).digest("hex").slice(0, 12);
+        const wireDirectory = path.join(root, "sessions", `wd_work_${key}`, "session_kimi-session-1", "agents", "main");
+        await mkdir(wireDirectory, { recursive: true });
+        await writeFile(path.join(wireDirectory, "wire.jsonl"), JSON.stringify({ agentId: "main", type: "turn.prompt", time: Date.now(), turnId: 1, origin: { kind: "user" }, input: [{ type: "text", text: sentPrompt }] }) + "\n");
+      }
+      server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Confirmed before result" } });
+      await waitFor(() => events.some((event) => event.type === "assistant_text"));
+      server.respondPrompt();
+      await expect(turn).resolves.toMatchObject({ text: "Confirmed before result" });
+    } finally {
+      await adapter.destroy();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])("serves ACP terminal receipts after release without conflating multiple terminals (%s)", async multiple => {
     const harness = createHarness(), probe = nativeRunProbe();
     const adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
@@ -618,6 +781,7 @@ describe("KimiAcpAdapter", () => {
       expect(server.requests("initialize")[0]?.params?.clientCapabilities).toEqual({
         terminal: true,
         elicitation: { form: {} },
+        session: { notices: {} },
       });
 
       const createId = server.requestClient("terminal/create", {

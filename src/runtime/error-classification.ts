@@ -4,7 +4,7 @@ import { OmpRpcCommandError, OmpStartupError } from "../codex/omp-rpc-client.js"
 import { OmpFrameError, OmpProtocolVersionError } from "../codex/omp-rpc-protocol.js";
 import { ENGINE_CONFIG_ERROR_CODE, EngineConfigError } from "../state/engine-config-error.js";
 import { FileWorkflowPreparationError } from "./file-workflow.js";
-import { CodexModelUnavailableError, EngineHistoryBusyError, EngineIncompleteResponseError } from "../codex/adapter.js";
+import { CodexModelUnavailableError, EngineHistoryBusyError, EngineIncompleteResponseError, KimiPromptBusyError, KimiPromptFailureError } from "../codex/adapter.js";
 import { hostT } from "../locales/index.js";
 import type { Locale } from "./locale.js";
 
@@ -189,6 +189,9 @@ function isKimiPromptNotProcessed(error: unknown): boolean {
 }
 
 export function renderEngineBusyError(locale: Locale, error?: unknown): string {
+  if (error instanceof KimiPromptBusyError) {
+    return hostT(locale, "Kimi 正在执行另一轮任务，未接收这条消息。请等待当前任务完成后再发送。");
+  }
   if (isKimiPromptNotProcessed(error)) {
     return hostT(locale, "Kimi 没有处理这条消息：它立即结束了本轮，没有任何输出，可能正忙于自己的后台任务。请稍后重新发送。");
   }
@@ -255,7 +258,13 @@ export function piProviderFailureCategory(error: unknown): "engine-request-rejec
 
 export function classifyFailure(error: unknown): FailureCategory {
   if (error instanceof SessionHistoryPendingError) return "workflow-state";
-  if (error instanceof EngineHistoryBusyError) return "engine-busy";
+  if (error instanceof EngineHistoryBusyError || error instanceof KimiPromptBusyError) return "engine-busy";
+  if (error instanceof KimiPromptFailureError) {
+    if (error.nativeCode === "provider.rate_limit") return "engine-rate-limit";
+    const causeCategory = classifyFailure(error.cause);
+    if (causeCategory === "auth" || causeCategory === "engine-quota" || causeCategory === "engine-rate-limit") return causeCategory;
+    return "engine-request-rejected";
+  }
   if (error instanceof CodexModelUnavailableError) return "engine-settings";
   if (error instanceof PiRpcCommandError) {
     if (error.kind === "no-model" || error.kind === "model-unavailable") return "engine-settings";
