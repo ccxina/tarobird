@@ -31,10 +31,11 @@ import {
   type RefObject,
   useId,
 } from 'react';
-import { CalendarClock, Archive as ArchiveIcon, ArrowLeft, Cpu, Settings, Bell, ShieldCheck, Wifi, WifiOff, RefreshCw, MonitorCog, Puzzle } from 'lucide-react';
+import { CalendarClock, Archive as ArchiveIcon, ArrowLeft, Cpu, LayoutGrid, Settings, Bell, ShieldCheck, Wifi, WifiOff, RefreshCw, MonitorCog, Puzzle } from 'lucide-react';
 import type { Conversation } from '../../src/client-protocol/index.js';
 import { Avatar, AvatarProvider, ConversationAvatar } from './Avatar.js';
 import { BotReferences, ReferencePreview } from './BotReferences.js';
+import { OverviewPhone, type OverviewSelection } from './ConversationOverview.js';
 import type { Bot, HubConnection } from './connection.js';
 import { useAnyHostResourcesAvailable } from './ResourcesPanel.js';
 import { t, useLocale } from './i18n.js';
@@ -56,8 +57,8 @@ const ListAvatarSize = createContext(48);
 export type MobileTab = 'messages' | 'bots' | 'me';
 export type MobileFilter = 'all' | 'unread' | 'attention' | 'groups';
 type BotScope = { hostId: string; botId: string };
-export type MobileInboxState = { query: string; filter: MobileFilter; botScope?: BotScope; botQuery?: string };
-export type MobileScrollPositions = Record<MobileTab, number>;
+export type MobileInboxState = { query: string; filter: MobileFilter; botScope?: BotScope; botQuery?: string; overview?: boolean };
+export type MobileScrollPositions = Record<MobileTab | 'overview', number>;
 export type MobileCreateKind = 'bot' | 'group' | 'direct' | 'schedule';
 export type MobileOpenTarget = 'settings' | 'connection' | 'screen' | 'devices' | 'notifications' | 'files' | 'capabilities' | 'operations' | 'resources' | 'schedules' | 'hosts' | 'archives' | 'plugins';
 type Locale = ReturnType<typeof useLocale>;
@@ -73,6 +74,7 @@ export type MobileHomeProps = {
   /** Total registered non-blocked hosts (keeps combined cross-host mode stable while another host transitions). */
   registeredHostCount?: number;
   activeHostId: string;
+  activeConversation?: OverviewSelection;
   tab: MobileTab;
   setTab: (value: MobileTab) => void;
   archived?: (hostId: string, ids: string[]) => void;
@@ -152,7 +154,7 @@ function titleOf(conversation: Conversation): string {
 // reconcile every conversation for each composer keystroke or stream update.
 // The visible transition always renders with the latest host data and callbacks.
 export const MobileHome = memo(function MobileHome(props: MobileHomeProps) {
-  return <ConversationBulkProvider hosts={props.hosts} visible={props.visible !== false && props.tab === 'messages'} scopeKey={props.tab} archived={(host, ids) => props.archived?.(host.id, ids)}><MobileHomeContent {...props}/></ConversationBulkProvider>;
+  return <ConversationBulkProvider hosts={props.hosts} visible={props.visible !== false && props.tab === 'messages' && !props.inbox?.overview} scopeKey={props.tab} archived={(host, ids) => props.archived?.(host.id, ids)}><MobileHomeContent {...props}/></ConversationBulkProvider>;
 }, (previous, next) => previous.visible === false && next.visible === false);
 
 const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
@@ -164,13 +166,15 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   // not the currently visible host's cached Workspace.
   const inbox = props.inbox ?? localInbox;
   const { filter, botScope } = inbox;
+  const overview = tab === 'messages' && !!inbox.overview;
+  const scrollKey: keyof MobileScrollPositions = overview ? 'overview' : tab;
   const query = tab === 'bots' ? inbox.botQuery ?? '' : inbox.query;
   const updateInbox = props.updateInbox ?? setLocalInbox;
-  const localScroll = useRef<MobileScrollPositions>({ messages: 0, bots: 0, me: 0 });
+  const localScroll = useRef<MobileScrollPositions>({ messages: 0, bots: 0, me: 0, overview: 0 });
   const positions = props.scrollPositions ?? localScroll;
   const body = useRef<HTMLDivElement>(null);
   const visible = props.visible ?? true;
-  useSceneMotion(body, tab, visible, 0);
+  useSceneMotion(body, scrollKey, visible, 0);
   const bulk = useConversationBulk();
   const actionTrigger = useRef<HTMLElement | null>(null);
   const [actionTarget, setActionTarget] = useState<{ hostId: string; conversationId: string }>();
@@ -195,13 +199,13 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     actionTrigger.current = row;
     setActionTarget({ hostId, conversationId });
   };
-  useConversationHold(body, `${tab}\0${query}\0${filter}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`, visible && tab === 'messages' && !bulk?.active, openActions);
-  useEffect(() => { setActionTarget(undefined); }, [visible, tab, query, filter, botScope?.hostId, botScope?.botId, props.groupByHost, props.showDisconnectedBots]);
+  useConversationHold(body, `${tab}\0${overview}\0${query}\0${filter}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`, visible && tab === 'messages' && !overview && !bulk?.active, openActions);
+  useEffect(() => { setActionTarget(undefined); }, [visible, tab, overview, query, filter, botScope?.hostId, botScope?.botId, props.groupByHost, props.showDisconnectedBots]);
   useEffect(() => { if (actionTarget && !actionHost) setActionTarget(undefined); }, [actionTarget, actionHost]);
   const [searchTab, setSearchTab] = useState<MobileTab>();
   const searchTrigger = useRef<HTMLButtonElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
-  const searching = tab !== 'me' && (searchTab === tab || !!query);
+  const searching = tab !== 'me' && !overview && (searchTab === tab || !!query);
   const focusSearch = useRef(false);
   useLayoutEffect(() => { setSearchTab(undefined); }, [tab]);
   const setQuery = (query: string) => {
@@ -218,21 +222,26 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     if (searching && focusSearch.current) { focusSearch.current = false; searchInput.current?.focus(); }
   }, [searching]);
   const setScope = (botScope?: BotScope) => { positions.current.messages = 0; updateInbox({ ...inbox, botScope }); };
+  const setOverview = (next: boolean) => {
+    if (next) setSearchTab(undefined);
+    updateInbox({ ...inbox, overview: next, ...(next ? { botScope: undefined } : {}) });
+  };
   const browseBot = (hostId: string, botId: string) => {
     setSearchTab(undefined);
     positions.current.messages = 0;
-    updateInbox({ ...inbox, query: '', filter: 'all', botScope: { hostId, botId } });
+    updateInbox({ ...inbox, overview: false, query: '', filter: 'all', botScope: { hostId, botId } });
     setTab('messages');
   };
   useBackAction(body, () => {
     if (visible && bulk?.active) { bulk.cancel(); return; }
     if (visible && searching) { closeSearch(); return; }
+    if (visible && overview) { setOverview(false); return; }
     if (!visible || tab !== 'messages' || !botScope) return false;
     setScope(undefined);
   });
   useLayoutEffect(() => {
-    if (visible && body.current) body.current.scrollTop = positions.current[tab];
-  }, [visible, tab, query, filter, botScope?.hostId, botScope?.botId, positions]);
+    if (visible && body.current) body.current.scrollTop = positions.current[scrollKey];
+  }, [visible, scrollKey, query, filter, botScope?.hostId, botScope?.botId, positions]);
   const showTickets = useTicketConversationsVisible();
   const rows = useMemo(() => buildMobileRows(hosts), [hosts, showTickets, locale]);
   const botCounts = useMemo(() => {
@@ -251,10 +260,11 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const activeHost = hosts.find((host) => host.id === activeHostId);
   const needle = query.trim().toLocaleLowerCase();
   const totalUnread = rows.reduce((sum, row) => sum + row.unread, 0);
-  const scoped = tab === 'messages' && !!botScope;
+  const scoped = tab === 'messages' && !overview && !!botScope;
   const filterUnread = scoped ? scopedRows.reduce((sum, row) => sum + row.unread, 0) : totalUnread;
   const totalAttention = scopedRows.reduce((sum, row) => sum + row.attention.length, 0);
-  const title = scoped ? scopeBot ? t('{0} 的对话', scopeBot.name) : t('Bot 已不可用')
+  const title = overview ? t('对话全览')
+    : scoped ? scopeBot ? t('{0} 的对话', scopeBot.name) : t('Bot 已不可用')
     : tab === 'messages' ? t('消息') : tab === 'bots' ? t('Bot') : t('我的');
   const noticeHost = scopeHost ?? activeHost;
   const episode = noticeHost && !noticeHost.viewingHistory ? offlineEpisode(noticeHost.connection) : undefined;
@@ -266,25 +276,27 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const header = (<>
       <header className="mh-header">
         <ConversationBulkToolbar mobile/>
-        <div className="mh-titlebar" data-scoped={scoped || undefined}>
-          {scoped && <button type="button" className="mh-icon-button" aria-label={t('显示全部 Bot 的对话')} onClick={() => setScope(undefined)}><ArrowLeft size={22}/></button>}
+        <div className="mh-titlebar" data-scoped={scoped || overview || undefined}>
+          {overview ? <button type="button" className="mh-icon-button" aria-label={t('返回消息列表')} onClick={() => setOverview(false)}><ArrowLeft size={22}/></button>
+            : scoped && <button type="button" className="mh-icon-button" aria-label={t('显示全部 Bot 的对话')} onClick={() => setScope(undefined)}><ArrowLeft size={22}/></button>}
           <div className="mh-heading">
             <h1 className="mh-title" title={title}>{title}</h1>
             {noticeHidden && tab !== 'me' && noticeHost && <button type="button" className="mh-offline-dot" aria-label={t('「{0}」未连接，显示连接提示', noticeHost.name)} title={t('「{0}」未连接，显示连接提示', noticeHost.name)} onClick={() => setNoticeDismissal(noticeHost.connection)}><i aria-hidden="true"/></button>}
             {scoped && hosts.length > 1 && scopeHost && <span className="mh-scope-host">{scopeHost.name}</span>}
           </div>
-          {tab !== 'me' && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
+          {tab === 'messages' && !scoped && <button type="button" className="mh-icon-button mh-overview-trigger" aria-label={t('对话全览')} title={t('对话全览')} aria-pressed={overview} onClick={() => setOverview(!overview)}><LayoutGrid size={20}/></button>}
+          {tab !== 'me' && !overview && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
             if (searching) closeSearch();
             else { focusSearch.current = true; setSearchTab(tab); }
           }}>{searching ? <CloseIcon size={22}/> : <SearchIcon size={22}/>}</button>}
-          {tab === 'messages' && scopeHost && scopeBot ? (
+          {tab === 'messages' && !overview && scopeHost && scopeBot ? (
             <button type="button" className="mh-icon-button" aria-label={t('与 {0} 新建对话', scopeBot.name)} onClick={() => props.newChat(scopeHost.id, scopeBot.id)}><PlusIcon size={22}/></button>
           ) : tab !== 'me' && (
             <CreateMenu hostName={hosts.length === 1 ? activeHost?.name : undefined} disabled={hosts.length === 0} onCreate={create} />
           )}
         </div>
         {searching && <SearchField key={tab} inputRef={searchInput} value={query} onChange={setQuery} close={closeSearch} scoped={tab === 'messages' && !!botScope} />}
-        {tab === 'messages' && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention}/><MobileListOptions
+        {tab === 'messages' && !overview && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention}/><MobileListOptions
           hosts={hosts} registeredHostCount={totalHosts} activeHostId={activeHostId} scopedHostId={botScope?.hostId} visible={visible} disabled={!!bulk?.active}
           groupByHost={props.groupByHost ?? false} changeGroupByHost={props.changeGroupByHost}
           showDisconnectedBots={props.showDisconnectedBots ?? false} changeShowDisconnectedBots={props.changeShowDisconnectedBots}
@@ -294,14 +306,16 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
       {tab !== 'me' && !noticeHidden && noticeHost && episode !== undefined && <HomeConnectionNotice key={noticeHost.id + ':' + episode} host={noticeHost} manage={() => props.open('hosts')} dismiss={() => setNoticeDismissal(noticeHost.connection, episode)}/>}
   </>);
   return (
-    <ListAvatarSize.Provider value={mobileListAvatarSizes[props.density ?? 'standard']}><div className="mobile-home" data-tab={tab} data-bulk={bulk?.active || undefined}>
+    <ListAvatarSize.Provider value={mobileListAvatarSizes[props.density ?? 'standard']}><div className="mobile-home" data-tab={tab} data-overview={overview || undefined} data-bulk={bulk?.active || undefined}>
       {tab !== 'me' && header}
-      <div className="mh-body" key={tab} ref={body} onScroll={(event) => { if (visible) positions.current[tab] = event.currentTarget.scrollTop; }}>
-        {tab === 'messages' && <MessagesPane {...pane} />}
+      <div className="mh-body" key={scrollKey} ref={body} onScroll={(event) => { if (visible) positions.current[scrollKey] = event.currentTarget.scrollTop; }}>
+        {tab === 'messages' && (overview
+          ? <OverviewPhone hosts={hosts} showDisconnectedBots={props.showDisconnectedBots ?? false} current={props.activeConversation} open={(hostId, conversationId) => props.select(hostId, conversationId)} />
+          : <MessagesPane {...pane} />)}
         {tab === 'bots' && <BotsPane {...pane} />}
         {tab === 'me' && <>{header}<MePane {...pane} /></>}
       </div>
-      {bulk?.active ? <ConversationBulkActions/> : <TabBar tab={tab} setTab={setTab} unread={totalUnread} />}
+      {bulk?.active ? <ConversationBulkActions/> : <TabBar tab={tab} setTab={(next) => { if (next === 'messages' && tab === 'messages' && overview) setOverview(false); else setTab(next); }} unread={totalUnread} />}
       {visible && actionTarget && actionHost && <MobileConversationActions key={`${actionTarget.hostId}\0${actionTarget.conversationId}`} host={actionHost} conversationId={actionTarget.conversationId} returnFocus={actionTrigger} close={() => setActionTarget(undefined)}/>}
     </div></ListAvatarSize.Provider>
   );
