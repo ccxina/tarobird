@@ -32,7 +32,12 @@ test.beforeAll(async () => {
   await server.listen(); url = server.resolvedUrls!.local[0]! + '__share-drafts';
 });
 test.afterAll(async () => { await server.close(); });
-test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 390, height: 844 }); await page.goto(url); });
+test.beforeEach(async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(url);
+  // The module exposes the fixture after both host caches finish opening.
+  await page.waitForFunction(() => Boolean((window as any).shareDrafts));
+});
 const pending = (page: Page) => page.getByRole('button', { name: '待发送分享 (1)', exact: true });
 const text = (page: Page) => page.getByLabel('分享内容', { exact: true });
 const target = (page: Page) => page.getByLabel('分享目标会话', { exact: true });
