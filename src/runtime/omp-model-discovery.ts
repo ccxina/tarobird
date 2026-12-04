@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { encodePiModel, parsePiModels, PI_THINKING_LEVELS, type PiModelChoice } from "../codex/pi-models.js";
 import { modelDiscoveryEnabled } from "./cli-model-discovery.js";
+import { ModelDiscoveryCache } from "./model-discovery-cache.js";
 import { queryOmpCatalog } from "../codex/omp-rpc-client.js";
 import { resolveOmpExecutable } from "./omp-executable.js";
 
@@ -14,21 +15,12 @@ export type OmpModelCatalog = {
 };
 
 const unavailable = (): OmpModelCatalog => ({ status: "unavailable", models: [] });
-const cache = new Map<string, { expires: number; promise: Promise<OmpModelCatalog> }>();
+const cache = new ModelDiscoveryCache<OmpModelCatalog>();
 
 export function discoverOmpModels(env: NodeJS.ProcessEnv = process.env, cwd?: string, reread = false): Promise<OmpModelCatalog> {
   if (!modelDiscoveryEnabled(env)) return Promise.resolve(unavailable());
   const key = createHash("sha256").update(JSON.stringify([resolveOmpExecutable(env), env, cwd])).digest("hex");
-  const current = cache.get(key);
-  if (current && (reread ? current.expires === Number.POSITIVE_INFINITY : current.expires > Date.now())) return current.promise;
-  const entry = { expires: Number.POSITIVE_INFINITY, promise: Promise.resolve(unavailable()) };
-  entry.promise = readOmpCatalog(env, cwd).catch(unavailable).then(result => {
-    entry.expires = Date.now() + 1000;
-    return result;
-  });
-  if (cache.size >= 16 && !current) cache.delete(cache.keys().next().value!);
-  cache.set(key, entry);
-  return entry.promise;
+  return cache.get(key, reread, () => readOmpCatalog(env, cwd).catch(unavailable));
 }
 
 async function readOmpCatalog(env: NodeJS.ProcessEnv, cwd?: string): Promise<OmpModelCatalog> {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { encodePiModel, parsePiModels, type PiModelChoice } from "../codex/pi-models.js";
 import { modelDiscoveryEnabled } from "./cli-model-discovery.js";
+import { ModelDiscoveryCache } from "./model-discovery-cache.js";
 import { queryPiCatalog } from "../codex/pi-rpc-client.js";
 import { resolvePiExecutable } from "./pi-executable.js";
 
@@ -13,7 +14,7 @@ export type PiModelCatalog = {
   defaultModel?: string;
 };
 const unavailable = (): PiModelCatalog => ({ status: "unavailable", models: [] });
-const cache = new Map<string, { expires: number; promise: Promise<PiModelCatalog> }>();
+const cache = new ModelDiscoveryCache<PiModelCatalog>();
 
 /** Native metadata only: no prompt, model switch, credentials readback, or
  * session file. Workspace participates in both discovery and the cache key.
@@ -21,18 +22,7 @@ const cache = new Map<string, { expires: number; promise: Promise<PiModelCatalog
 export function discoverPiModels(env: NodeJS.ProcessEnv = process.env, cwd?: string, reread = false): Promise<PiModelCatalog> {
   if (!modelDiscoveryEnabled(env)) return Promise.resolve(unavailable());
   const key = createHash("sha256").update(JSON.stringify([resolvePiExecutable(env), env, cwd])).digest("hex");
-  const current = cache.get(key);
-  // A read in progress has an infinite expiry until it answers.
-  if (current && (reread ? current.expires === Number.POSITIVE_INFINITY : current.expires > Date.now())) return current.promise;
-  const entry = { expires: Number.POSITIVE_INFINITY, promise: Promise.resolve(unavailable()) };
-  entry.promise = readPiCatalog(env, cwd).catch(unavailable).then(result => {
-    // Share overlapping reads, but let an explicit reread see recent native login/config changes.
-    entry.expires = Date.now() + 1000;
-    return result;
-  });
-  if (cache.size >= 16 && !current) cache.delete(cache.keys().next().value!);
-  cache.set(key, entry);
-  return entry.promise;
+  return cache.get(key, reread, () => readPiCatalog(env, cwd).catch(unavailable));
 }
 
 async function readPiCatalog(env: NodeJS.ProcessEnv, cwd?: string): Promise<PiModelCatalog> {
