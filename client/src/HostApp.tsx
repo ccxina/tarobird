@@ -41,6 +41,7 @@ import { cache, ClientCache, defaultPreferences, type Identity, type Preferences
 import type { Conversation } from "../../src/client-protocol/index.js";
 import type { Bot, HubConnection } from "./connection.js";
 import type { SidebarSlice } from "./ConversationList.js";
+import { SidebarBotSettingsProvider } from "./SidebarBotSettings.js";
 import { AvatarProvider } from "./Avatar.js";
 import { BotReferences } from "./BotReferences.js";
 import { BrandMark } from "./BrandScenes.js";
@@ -756,8 +757,18 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       const data = entry.host.id === currentId && !board ? current : directories[entry.host.id];
       return entry.connection && data ? [{ id: entry.host.id, name: entry.host.name, connection: entry.connection, conversations: data.conversations }] : [];
     });
+    const sidebarSettingsHosts = entries.flatMap(entry => {
+      const data = board
+        ? (directories[entry.host.id]?.registration === entry.host.registrationId ? directories[entry.host.id] : undefined)
+        : (entry.host.id === currentId ? current : directories[entry.host.id]);
+      return entry.connection && data ? [{ id: entry.host.id, name: entry.host.name, connection: entry.connection, conversations: data.conversations, bots: data.bots }] : [];
+    });
+    const sidebarVisible = board ? board.visible : !pairingVisible && currentId === activeId && !adhd && !overviewBoardOpen;
+    const selectedScope = board
+      ? `${board.focused?.hostId ?? ""}:${board.focused?.registrationId ?? ""}:${board.focused?.conversationId ?? ""}`
+      : `${activeId}:${activeId === currentId ? current.selected : selected[activeId] ?? ""}`;
     const combinedFolders = !preferences.sidebarGroupByHost && entries.length > 1;
-    const bulkScope = (children: ReactNode) => <ConversationBulkProvider hosts={bulkHosts} showGroupHint={layout !== "conversations"} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scopeKey={`${layout}:${board ? filter : hostFilter}:${!!board}`} archived={(host, ids) => { if (!board) conversationsArchived(host.id, ids); }}><div className="host-directory"><ConversationBulkToolbar/><FolderListOptions hosts={bulkHosts} combined={combinedFolders} defaultConnection={toolbarHost?.connection} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scope={`${layout}:${filter}:${!!board}:${preferences.sidebarGroupByHost}`} options={grouping}>{children}</FolderListOptions></div></ConversationBulkProvider>;
+    const bulkScope = (children: ReactNode) => <ConversationBulkProvider hosts={bulkHosts} showGroupHint={layout !== "conversations"} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scopeKey={`${layout}:${board ? filter : hostFilter}:${!!board}`} archived={(host, ids) => { if (!board) conversationsArchived(host.id, ids); }}><SidebarBotSettingsProvider hosts={sidebarSettingsHosts} visible={sidebarVisible} scope={`${layout}:${board ? filter : hostFilter}:${!!board}:${selectedScope}`}><ConversationBulkToolbar/><FolderListOptions hosts={bulkHosts} combined={combinedFolders} defaultConnection={toolbarHost?.connection} visible={board ? board.visible : !pairingVisible && currentId === activeId && !adhd} scope={`${layout}:${filter}:${!!board}:${preferences.sidebarGroupByHost}`} options={grouping}>{children}</FolderListOptions></SidebarBotSettingsProvider></ConversationBulkProvider>;
     if (board?.query && !entries.some(entry => dataFor(entry.host.id)?.conversations.some(c => !c.archived))) return bulkScope(<><p className="empty-sidebar">{t("没有找到对话，换个关键词试试。")}</p></>);
     const unavailable = (entry: ConnectedHost) => <button className="host-unavailable" onClick={() => setManaging(true)}>{entry.host.name} · {entry.host.state === "removing" ? t("等待完成移除") : entry.error ? t("无法打开主机，请重试") : localStopped && entry.host.publicKey === localHostKey ? t("本机主机已停用") : t("正在连接主机…")}</button>;
     if (combinedFolders) {
