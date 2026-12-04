@@ -224,14 +224,18 @@ test("a held old ACK cannot block or consume a newer click", async ({ page }) =>
   await page.evaluate(() => window.desktopNotificationFixture.release("desktop_notification_ack"));
   await expect.poll(async () => (await snapshot(page)).pending).toBeNull();
 });
-test("real HostApp accepts distinct hosts with the same conversation and message IDs", async ({ page }) => {
+test("real HostApp scopes notification navigation by host even with identical conversation and message IDs", async ({ page }) => {
   await page.evaluate(() => window.desktopNotificationFixture.mountHost());
   await expect(page.getByRole("button", { name: "添加主机", exact: true })).toBeVisible();
   await expect.poll(() => peeks(page)).toBeGreaterThan(0);
+  const hostFilter = page.locator(".host-workspace:not([hidden])").getByLabel("筛选运行主机", { exact: true });
+  await hostFilter.selectOption({ label: "Host a" });
+  await expect(hostFilter).toHaveValue(`hub_${"a".repeat(64)}`);
   for (const host of ["a", "b"]) {
     await page.evaluate((host) => window.desktopNotificationFixture.activate(host), host);
     await expect.poll(async () => (await snapshot(page)).commands.at(-1)?.hostId).toBe(`hub_${host.repeat(64)}`);
     await expect.poll(async () => (await snapshot(page)).pending).toBeNull();
+    await expect.soft(hostFilter).toHaveValue(host === "a" ? `hub_${host.repeat(64)}` : "");
   }
   expect((await snapshot(page)).commands.map((c) => c.messageId)).toEqual(["message", "message"]);
 });

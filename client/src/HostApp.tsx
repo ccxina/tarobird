@@ -685,7 +685,8 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
           setBoardNavigation({ hostId: entry.host.id, conversationId, messageId, serial: ++sequence.current });
           return;
         }
-        selectHost(entry.host.id); setFilter("");
+        selectHost(entry.host.id);
+        setFilter(current => current === entry.host.id ? current : "");
         setCommands((old) => ({ ...old, [entry.host.id]: { serial: ++sequence.current, kind: "select", conversationId, messageId } }));
       });
       event.preventDefault();

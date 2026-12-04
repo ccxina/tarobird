@@ -327,6 +327,41 @@ test('an unfinished candidate from a previous network is replaced only after its
   } finally { await page.close(); await fixture.close(); }
 });
 
+test('desktop host scope falls back to the remaining conversations after network access is revoked', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await appNetworkFixture(['Fixture Alpha', 'Fixture Bravo', 'Fixture Charlie']);
+  const [a, b, c] = fixture.hubs as [HubServer, HubServer, HubServer];
+  try {
+    await mutate(a, fixture.actors[0]!, { operation: 'create', name: 'Fixture network' });
+    await join(a, fixture.actors[0]!, b, fixture.actors[1]!);
+    await join(a, fixture.actors[0]!, c, fixture.actors[2]!);
+    await page.goto(fixture.origin);
+    await page.getByLabel('Hub 地址', { exact: true }).fill(a.url);
+    await preparePairing(page, a);
+    await page.getByRole('button', { name: '配对此设备', exact: true }).click();
+    await a.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
+    await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
+    await showDisconnectedBots(page);
+    await setListOption(page, '按主机分组', true);
+
+    const hostScope = visible(page).getByLabel('筛选运行主机', { exact: true });
+    const rows = visible(page).locator('.host-directory .conversation-row:visible');
+    await expect(rows).toHaveCount(3, { timeout: 30_000 });
+    await hostScope.selectOption({ label: 'Fixture Charlie' });
+    await expect(hostScope.locator('option:checked')).toHaveText('Fixture Charlie');
+    await expect(rows).toHaveCount(1);
+
+    await mutate(a, fixture.actors[0]!, { operation: 'remove', publicKey: c.auth.publicKey, expectedState: 'active' });
+    await expect.poll(async () => (await browserHosts(page)).find(host => host.publicKey === c.auth.publicKey)?.networkBlocked, { timeout: 30_000 }).toBe(true);
+    await expect(hostScope).toHaveValue('');
+    await expect(hostScope.getByRole('option', { name: 'Fixture Charlie', exact: true })).toHaveCount(0);
+    await expect(rows).toHaveCount(2);
+    for (const name of ['Fixture Alpha', 'Fixture Bravo']) {
+      await expect(visible(page).getByRole('region', { name: `主机：${name}`, exact: true }).locator('.conversation-row')).toBeVisible();
+    }
+  } finally { await page.close(); await fixture.close(); }
+});
+
 test('a phone first paired to C keeps A/B and its drafts after C leaves, then explicitly pairs C as an independent host', async ({ page }, info) => {
   test.setTimeout(180_000);
   const fixture = await appNetworkFixture(['主机 A', '主机 B', '主机 C'], true);
