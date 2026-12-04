@@ -131,6 +131,8 @@ interface ActiveOmpTurn {
   reject: (error: Error) => void;
 }
 
+type OmpAsideOptions = { recordId?: string; onDelta?: (delta: string) => void; signal?: AbortSignal; workspaceOverride?: string };
+
 interface OmpWorker {
   readonly sessionKey: string;
   readonly sessionDir: string;
@@ -149,6 +151,7 @@ interface OmpWorker {
   appliedEffortOverride: boolean;
   queue: { steering: string[]; followUp: string[] };
   readonly subagents: Map<string, SubagentRecord>;
+  pendingBtwOperations: number;
   readonly activeBtw: Map<string, { resolve: (rec: OmpBtwRecord) => void; reject: (err: Error) => void; onDelta?: (delta: string) => void }>;
   readonly bufferedBtwDeltas: Map<string, string[]>;
   readonly completedBtw: Map<string, OmpBtwRecord>;
@@ -332,6 +335,10 @@ function toCodexThreadGoal(
     createdAt: record.createdAt ?? record.created_at ?? now,
     updatedAt: record.updatedAt ?? record.updated_at ?? now,
   };
+}
+
+function hasPendingAside(worker: OmpWorker): boolean {
+  return worker.pendingBtwOperations > 0;
 }
 
 function isOmpStateBusy(state: OmpSessionState): boolean {
@@ -568,6 +575,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (this.starting.size > 0) return true;
     for (const worker of this.workers.values()) {
       if (worker.closed) continue;
+      if (hasPendingAside(worker)) return true;
       if (worker.activeTurn && !worker.activeTurn.settled) return true;
       if (worker.goalWatcher && !worker.goalWatcher.settled) return true;
       for (const sub of worker.subagents.values()) {
@@ -644,7 +652,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     const now = Date.now();
     for (const [, worker] of [...this.workers]) {
       if (worker.closed) continue;
-      if (worker.activeTurn || worker.goalWatcher || worker.activeBtw.size > 0 || worker.pendingUi.size > 0) continue;
+      if (worker.activeTurn || worker.goalWatcher || hasPendingAside(worker) || worker.pendingUi.size > 0) continue;
       let runningSub = false;
       for (const sub of worker.subagents.values()) {
         if (sub.status === "running") { runningSub = true; break; }
@@ -797,6 +805,7 @@ export class OmpRpcAdapter implements CodexAdapter {
           appliedEffortOverride: false,
           queue: { steering: [], followUp: [] },
           subagents: new Map(),
+          pendingBtwOperations: 0,
           activeBtw: new Map(),
           bufferedBtwDeltas: new Map(),
           completedBtw: new Map(),
@@ -1590,12 +1599,27 @@ export class OmpRpcAdapter implements CodexAdapter {
   }
 
   /** Queue 3: Ask an ephemeral side question (`aside` via OMP's native `/btw` command). */
-  async askAside(sessionId: string, question: string, options: { recordId?: string; onDelta?: (delta: string) => void; signal?: AbortSignal; workspaceOverride?: string } = {}): Promise<OmpBtwRecord> {
+  async askAside(sessionId: string, question: string, options: OmpAsideOptions = {}): Promise<OmpBtwRecord> {
     throwIfAborted(options.signal, "Side question aborted");
     const worker = await this.ensureWorkerForExistingSession(sessionId, options.workspaceOverride, options.signal);
     throwIfAborted(options.signal, "Side question aborted");
     if (!worker) throw new Error("no_main_session");
 
+    worker.pendingBtwOperations++;
+    const result = this.trackAside(worker, question, options).finally(() => { worker.pendingBtwOperations--; });
+    const signal = options.signal;
+    if (!signal) return result;
+    // The caller can stop waiting before OMP has issued the record ID. The
+    // native operation still owns a busy slot and is cancelled by ID once known.
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(abortError("Side question aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      void result.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  }
+
+  private async trackAside(worker: OmpWorker, question: string, options: OmpAsideOptions): Promise<OmpBtwRecord> {
     const { record } = await worker.client.btw(question, options.recordId);
     worker.lastUsedAt = Date.now();
 
@@ -1605,7 +1629,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (earlyDeltas) {
       worker.bufferedBtwDeltas.delete(record.id);
       streamed = earlyDeltas.join("");
-      if (options.onDelta) {
+      if (!options.signal?.aborted && options.onDelta) {
         for (const chunk of earlyDeltas) options.onDelta(chunk);
       }
     }
@@ -1619,35 +1643,28 @@ export class OmpRpcAdapter implements CodexAdapter {
       return rec.answer ? rec : { ...rec, answer: streamed };
     };
 
-    if (options.signal?.aborted) {
-      void worker.client.btwCancel(record.id).catch(() => undefined);
-      throw abortError("Side question aborted");
-    }
-
     const settled = worker.completedBtw.get(record.id) ?? record;
     const latest = settled.followUps?.at(-1) ?? settled;
     if (latest.status === "complete") { worker.completedBtw.delete(record.id); return withStreamedAnswer(settled); }
     if (latest.status === "cancelled") { worker.completedBtw.delete(record.id); throw new Error("Side question cancelled"); }
     if (latest.status === "error") { worker.completedBtw.delete(record.id); throw new Error(latest.error || "Side question failed"); }
+    if (latest.status === "interrupted") { worker.completedBtw.delete(record.id); throw new Error(latest.error || "Side question interrupted"); }
 
     return new Promise<OmpBtwRecord>((resolve, reject) => {
       const onAbort = () => {
         void worker.client.btwCancel(record.id).catch(() => undefined);
       };
-      if (options.signal?.aborted) {
-        onAbort();
-        reject(abortError("Side question aborted"));
-        return;
-      }
-      options.signal?.addEventListener("abort", onAbort, { once: true });
       worker.activeBtw.set(record.id, {
         onDelta: (delta) => {
+          if (options.signal?.aborted) return;
           streamed += delta;
           options.onDelta?.(delta);
         },
         resolve: (done) => { options.signal?.removeEventListener("abort", onAbort); resolve(withStreamedAnswer(done)); },
         reject: (err) => { options.signal?.removeEventListener("abort", onAbort); reject(err); },
       });
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -1667,23 +1684,31 @@ export class OmpRpcAdapter implements CodexAdapter {
       throw new Error("no_main_session");
     }
     let recordId: string | undefined;
+    let pendingSends = 0;
+    const disposed = new AbortController();
     const nativeId = `omp_btw_${randomUUID()}`;
     return {
       nativeId,
       send: async (req) => {
-        const record = await this.askAside(sessionKey, req.text, {
-          recordId,
-          workspaceOverride: input.workspaceOverride,
-          signal: req.abortSignal,
-          onDelta: (delta) => { void req.onEngineEvent({ type: "assistant_text", text: delta, delta: true }); },
-        });
-        recordId = record.id;
-        const latestTurn = record.followUps?.at(-1) ?? record;
-        return { text: latestTurn.answer };
+        const signal = req.abortSignal ? AbortSignal.any([req.abortSignal, disposed.signal]) : disposed.signal;
+        pendingSends++;
+        try {
+          const record = await this.askAside(sessionKey, req.text, {
+            recordId,
+            workspaceOverride: input.workspaceOverride,
+            signal,
+            onDelta: (delta) => { void req.onEngineEvent({ type: "assistant_text", text: delta, delta: true }); },
+          });
+          recordId = record.id;
+          const latestTurn = record.followUps?.at(-1) ?? record;
+          return { text: latestTurn.answer };
+        } finally { pendingSends--; }
       },
       dispose: async () => {
+        if (disposed.signal.aborted) return;
+        disposed.abort();
         const worker = this.workers.get(sessionKey);
-        if (recordId && worker?.client.alive) await worker.client.btwCancel(recordId).catch(() => undefined);
+        if (!pendingSends && recordId && worker?.client.alive) await worker.client.btwCancel(recordId).catch(() => undefined);
       },
     };
   }
@@ -1695,7 +1720,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     if (!worker || !worker.client.alive) {
       return { head: null, blocked: "source_missing" };
     }
-    if (worker.activeTurn && !worker.activeTurn.settled) {
+    if ((worker.activeTurn && !worker.activeTurn.settled) || hasPendingAside(worker)) {
       return { head: null, blocked: "busy" };
     }
     if (worker.goalWatcher && !worker.goalWatcher.settled) {
@@ -1705,7 +1730,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       const [state, entriesRes] = await Promise.all([worker.client.getState(), worker.client.getEntries()]);
       worker.state = state;
       worker.lastUsedAt = Date.now();
-      const busy = isOmpStateBusy(state) || worker.pendingUi.size > 0;
+      const busy = isOmpStateBusy(state) || hasPendingAside(worker) || worker.pendingUi.size > 0;
       const goal = toCodexThreadGoal(sessionId, state.goal);
       const goalActive = goal?.status === "active";
       const hasHistory = entriesRes.leafId !== null;
@@ -1741,11 +1766,11 @@ export class OmpRpcAdapter implements CodexAdapter {
 
     const worker = await this.ensureWorkerForExistingSession(sessionId, input.workspaceOverride, input.signal).catch(() => undefined);
     if (!worker || !worker.client.alive) return rejected("source_missing", "No omp session found to fork");
-    if (worker.activeTurn && !worker.activeTurn.settled) return rejected("busy");
+    if ((worker.activeTurn && !worker.activeTurn.settled) || hasPendingAside(worker)) return rejected("busy");
 
     try {
       const [stateBefore, entriesRes] = await Promise.all([worker.client.getState(), worker.client.getEntries()]);
-      if (isOmpStateBusy(stateBefore) || worker.pendingUi.size > 0) return rejected("busy");
+      if (isOmpStateBusy(stateBefore) || hasPendingAside(worker) || worker.pendingUi.size > 0) return rejected("busy");
       const currentHead = entriesRes.leafId ?? OMP_EMPTY_HISTORY_HEAD;
       if (input.expectedHead !== undefined && input.expectedHead !== currentHead) return rejected("source_changed");
       if (entriesRes.leafId === null) return rejected("not_ready", "Session has no history yet");
@@ -1847,12 +1872,12 @@ export class OmpRpcAdapter implements CodexAdapter {
 
     const worker = await this.ensureWorkerForExistingSession(sessionId, input.workspaceOverride, input.signal).catch(() => undefined);
     if (!worker || !worker.client.alive) return rejected("source_missing", "No omp session found to rewind");
-    if (worker.activeTurn && !worker.activeTurn.settled) return rejected("busy");
+    if ((worker.activeTurn && !worker.activeTurn.settled) || hasPendingAside(worker)) return rejected("busy");
 
     let rewindRequested = false;
     try {
       const [stateBefore, entriesBefore] = await Promise.all([worker.client.getState(), worker.client.getEntries()]);
-      if (isOmpStateBusy(stateBefore) || worker.pendingUi.size > 0) return rejected("busy");
+      if (isOmpStateBusy(stateBefore) || hasPendingAside(worker) || worker.pendingUi.size > 0) return rejected("busy");
       const currentHead = entriesBefore.leafId ?? OMP_EMPTY_HISTORY_HEAD;
       if (input.expectedHead !== undefined && input.expectedHead !== currentHead) return rejected("source_changed");
       const branch = activeEntryBranch(entriesBefore.entries, entriesBefore.leafId);
