@@ -2,6 +2,7 @@ import { PAIRING_INVITES_CAPABILITY, PAIRING_INVITES_PATH, PAIRING_INVITE_REVOKE
 import { chromeSettingsSchema, chromePatchSchema, type ChromePatch } from "../client-protocol/chrome.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../client-protocol/deepseek-catalog-timing.js";
 import { idSchema } from "../client-protocol/index.js";
 import { createBotSchema, deepseekSourcePatchSchema, deepseekSourceSettingsSchema, deleteBotSchema, renameBotSchema, type BotCatalog, type CreateBotInput, type DeleteBotInput, type RenameBotInput } from "../client-protocol/bots.js";
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
@@ -17,6 +18,7 @@ export class HostManagement {
   bots(): Bot[] { return this.client.bots; }
   async catalog(workspace?: string, source?: DeepSeekConfigSource): Promise<BotCatalog> {
     const params = new URLSearchParams({ includePi: "1", includeOmp: "1" });
+    if (process.platform === "win32") params.set(DEEPSEEK_CATALOG_INTERACTIVE_QUERY, "1");
     if (workspace) params.set("workspace", workspace);
     if (source) params.set("deepseekConfigSource", source);
     const catalog = await this.client.request<BotCatalog>(`/api/bots/catalog?${params}`);
@@ -27,7 +29,11 @@ export class HostManagement {
     return deepseekSourceSettingsSchema.parse(await this.client.request(`/api/bots/${idSchema.parse(id)}/deepseek-source`,
       patch ? "PUT" : "GET", patch ? deepseekSourcePatchSchema.parse(patch) : undefined));
   }
-  createBot(input: CreateBotInput): Promise<Bot> { return this.client.request("/api/bots", "POST", createBotSchema.parse(input)); }
+  createBot(input: CreateBotInput): Promise<Bot> {
+    const spec = createBotSchema.parse(input);
+    const route = spec.engine === "deepseek" && process.platform === "win32" ? `/api/bots?${DEEPSEEK_CATALOG_INTERACTIVE_QUERY}=1` : "/api/bots";
+    return this.client.request(route, "POST", spec);
+  }
   deleteBot(id: string, input: DeleteBotInput) { return this.client.request(`/api/bots/${idSchema.parse(id)}`, "DELETE", deleteBotSchema.parse(input)); }
   renameBot(id: string, input: RenameBotInput) { return this.client.request(`/api/bots/${idSchema.parse(id)}/name`, "PUT", renameBotSchema.parse(input)); }
   async restartBot(id: string, receiptId: string = randomUUID()) {

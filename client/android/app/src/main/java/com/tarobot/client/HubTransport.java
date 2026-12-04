@@ -152,7 +152,7 @@ final class HubTransport implements AutoCloseable {
             payload=bytes!=null?new UploadBody(bytes):Arrays.asList("POST","PUT","PATCH").contains(method)?new UploadBody(new byte[0]):null;
             Request httpRequest = request.method(method, payload).build();
             OkHttpClient client = waitsForDeepSeekCatalog(method, httpRequest.url())
-                ? route.client.newBuilder().readTimeout(100, TimeUnit.SECONDS).build() : route.client;
+                ? route.client.newBuilder().readTimeout(112, TimeUnit.SECONDS).build() : route.client;
             Call call=client.newCall(httpRequest); call.timeout().timeout(300,TimeUnit.SECONDS); track(slot,call);
             Response response=call.execute();
             boolean accepted=false;

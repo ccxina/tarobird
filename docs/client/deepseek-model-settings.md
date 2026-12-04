@@ -48,7 +48,9 @@ answered within two minutes for the same executable, environment, workspace
 and source configuration. If another read for that configuration is already
 in progress, creation waits for it. An expired, incomplete or missing catalog
 requires a new read. A provider, model or effort that the resulting catalog
-cannot verify prevents registration.
+cannot verify prevents registration. The catalog read runs outside the Bot
+mutation queue. Before registration, the Host checks authorization, shutdown
+and drain state, the request ID, and the current catalog inputs and revision.
 
 Reads of one configuration never overlap: a read that has not answered is
 joined, including by a refresh. A passive read may reuse a ready answer for 30
@@ -61,12 +63,16 @@ leaves the stored settings intact. Failed answers are retried on the next read. 
 exit and its private home to be removed; if that does not happen, it answers
 unavailable without starting another child.
 
-For New Bot on Windows, the lock wait and private profile preparation share a
-60-second budget. Once the mirror is ready, DSH gets a separate 30 seconds to
+For New Bot and CLI requests that opt into the longer Windows budget, the lock
+wait and private profile preparation share 60 seconds. Once the mirror is ready, DSH gets a separate 30 seconds to
 start and return the catalog, on both first open and explicit reload. A New Bot
 form on an updated Host defers the initial DSH probe until DeepSeek is selected.
 A deadline expiry prompts a retry. A provider-reported failure prompts the user
-to check that provider. Unknown errors retain neutral guidance.
+to check that provider. Unknown errors retain neutral guidance. Legacy and background reads retain the
+short budgets, including when a legacy caller joins a longer probe. An opted-in
+caller can reuse a short read that succeeds. A short deadline expiry can trigger
+one shared longer read after rechecking authorization and catalog inputs. The
+longer preparation window includes cleanup of the previous read.
 
 Existing Bot settings read through the Gateway RPC. Passive reads keep a
 seven-second budget and explicit refreshes or retries get twelve seconds.

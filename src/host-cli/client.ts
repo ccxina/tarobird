@@ -181,9 +181,10 @@ export class LocalHostClient {
   async request<T = unknown>(route: string, method = "GET", body?: unknown): Promise<T> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload && Buffer.byteLength(payload) > (route === "/api/bot-messages/local" ? 12 * 1024 * 1024 : MAX_REPLY_BYTES)) throw new HostCliError("cli_request_too_large");
+    const [pathname] = route.split("?", 1);
     const windowsCatalog = process.platform === "win32" && (
-      (method === "GET" && route.split("?", 1)[0] === "/api/bots/catalog") ||
-      (method === "POST" && route === "/api/bots" && body !== null && typeof body === "object" && "engine" in body && body.engine === "deepseek")
+      (method === "GET" && pathname === "/api/bots/catalog") ||
+      (method === "POST" && pathname === "/api/bots" && body !== null && typeof body === "object" && "engine" in body && body.engine === "deepseek")
     );
     const timeoutMs = route === "/api/bot-messages/local" ? BOT_LOCAL_REQUEST_TIMEOUT_MS : windowsCatalog ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : TIMEOUT_MS;
     return this.exchange<T>(route, method, payload === undefined ? undefined : Buffer.from(payload), "application/json", timeoutMs);

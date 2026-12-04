@@ -133,6 +133,7 @@ import { HOST_RESOURCES_PATH, HOST_RESOURCES_STOP_PATH, hostResourceStopRequestS
 import { HubHostResources, type OsProcessSample } from "./host-resources.js";
 import { BotManager, createBotSchema, type BotManagerOptions } from "./bot-manager.js";
 import { deepseekConfigSourceSchema } from "../state/deepseek-config-source.js";
+import { DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../client-protocol/deepseek-catalog-timing.js";
 import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, deepseekSourcePatchSchema, deepseekSourceResultSchema, deleteBotSchema, renameBotSchema } from "../client-protocol/bots.js";
 import { type RouteAlert } from "./route-monitor.js";
 import { createHash, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
@@ -3626,6 +3627,8 @@ export class HubServer {
         await requireOwner();
         if (!this.botManager) throw new HubError("bot_creation_unavailable", 503);
         const includeCatalogFailureReason = url.searchParams.get(BOT_CATALOG_FAILURE_REASON_QUERY) === "1";
+        // New Bot's opt-in clients already allow the Windows cold-read budget.
+        const interactiveDeepSeek = includeCatalogFailureReason || url.searchParams.get(DEEPSEEK_CATALOG_INTERACTIVE_QUERY) === "1";
         if (req.method === "GET") {
           // `refresh=<engine>` is the owner's "Refresh models": a new read of that engine, past the short retry
           // window that keeps an unanswered read from starting the CLI on every look.
@@ -3634,14 +3637,19 @@ export class HubServer {
           const deepseekConfigSource = deepseekConfigSourceSchema.optional().parse(url.searchParams.get("deepseekConfigSource") ?? undefined);
           const includeCustomAgents = url.searchParams.get("includeCustomAgents") === "1";
           const deferDeepseek = url.searchParams.get(BOT_CATALOG_DEFER_DEEPSEEK_QUERY) === "1";
-          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, deepseekConfigSource, includeCustomAgents, includeCatalogFailureReason, deferDeepseek });
+          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, deepseekConfigSource, includeCustomAgents, includeCatalogFailureReason, deferDeepseek, interactiveDeepSeek,
+            beforeDeepSeekRetry: async () => {
+              if (this.stopping) throw new HubError("hub_stopping", 503);
+              await validate();
+            },
+          });
           // Existing clients validate closed engine enums (five pre-Pi, six in v1.6.0).
           // Gate Pi on includePi=1, omp on includeOmp=1, and customAgents on includeCustomAgents=1 independently.
           const includePi = url.searchParams.get("includePi") === "1";
           const includeOmp = url.searchParams.get("includeOmp") === "1";
           await reply(200, { ...catalog, engines: catalog.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) });
         }
-        else await reply(201, await this.botManager.create(userId, createBotSchema.parse(await this.jsonBody(req)), validateInQueue, { includeCatalogFailureReason }));
+        else await reply(201, await this.botManager.create(userId, createBotSchema.parse(await this.jsonBody(req)), validateInQueue, { includeCatalogFailureReason, interactiveDeepSeek }));
         return;
       }
       const deleteBotRoute = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)$/);

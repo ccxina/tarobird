@@ -7,7 +7,7 @@ import { DeepSeekDesktopSourceError, resolveDeepSeekConfigHome } from "./deepsee
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { parseDeepSeekModelCatalog, type DeepSeekModelCatalog } from "../codex/deepseek-models.js";
 import { DEEPSEEK_HARNESS_PROFILE, prepareDeepSeekHarnessPrivateProfile, syncDeepSeekHarnessProfileRootFiles } from "../codex/deepseek-harness-profile.js";
-import { DEEPSEEK_CATALOG_PREPARATION_MS, DEEPSEEK_CATALOG_QUERY_MS } from "../client-protocol/deepseek-catalog-timing.js";
+import { DEEPSEEK_CATALOG_PREPARATION_MS, DEEPSEEK_CATALOG_QUERY_MS, DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS } from "../client-protocol/deepseek-catalog-timing.js";
 import { FileMutexTimeoutError, withFileMutex } from "../state/file-mutex.js";
 import { DeepSeekHarnessProtocolClient } from "../codex/deepseek-harness-protocol.js";
 import { stopChild, waitForStartupUrl, type DeepSeekHarnessChildProcess } from "../codex/deepseek-harness-host.js";
@@ -17,8 +17,8 @@ import { resolveDeepSeekExecutable } from "./deepseek-executable.js";
 import { modelDiscoveryEnabled } from "./cli-model-discovery.js";
 
 // Existing Bot settings run inside a short Gateway RPC. New Bot reads go directly to the Hub.
-const PASSIVE_DEADLINE_MS = 7000;
-export const DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS = 12_000;
+export const DEEPSEEK_CATALOG_PASSIVE_DEADLINE_MS = 7000;
+export { DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS };
 const REFRESH_DEADLINE_MS = DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS;
 // A replacing read first waits this long for the previous child to exit and its private home to go.
 const RECLAIM_WAIT_MS = 3000;
@@ -43,7 +43,7 @@ export type DeepSeekDiscoveryTiming = {
 };
 export function windowsDeepSeekCreationTiming(platform: NodeJS.Platform): DeepSeekDiscoveryTiming {
   if (platform !== "win32") return {};
-  return { preparationDeadlineMs: DEEPSEEK_CATALOG_PREPARATION_MS, deadlineMs: DEEPSEEK_CATALOG_QUERY_MS, refreshDeadlineMs: DEEPSEEK_CATALOG_QUERY_MS };
+  return { preparationDeadlineMs: DEEPSEEK_CATALOG_PREPARATION_MS, reclaimWaitMs: DEEPSEEK_CATALOG_PREPARATION_MS, deadlineMs: DEEPSEEK_CATALOG_QUERY_MS, refreshDeadlineMs: DEEPSEEK_CATALOG_QUERY_MS };
 }
 const settledWithin = (promise: Promise<void>, ms: number) => new Promise<boolean>(resolve => {
   const timer = setTimeout(() => resolve(false), Math.max(0, ms)); timer.unref?.();
@@ -97,7 +97,7 @@ export async function discoverDeepSeekModels(env: NodeJS.ProcessEnv = process.en
       const reclaimed = [...cache].find(([, entry]) => entry.answered && entry.reclaimed);
       if (reclaimed) cache.delete(reclaimed[0]); else return unavailable();
     }
-    const queryBudget = fresh || failed ? timing.refreshDeadlineMs ?? REFRESH_DEADLINE_MS : timing.deadlineMs ?? PASSIVE_DEADLINE_MS;
+    const queryBudget = fresh || failed ? timing.refreshDeadlineMs ?? REFRESH_DEADLINE_MS : timing.deadlineMs ?? DEEPSEEK_CATALOG_PASSIVE_DEADLINE_MS;
     const deadline = Date.now() + (timing.preparationDeadlineMs ?? queryBudget);
     let reclaim!: () => void;
     const entry: Entry = { promise: Promise.resolve(unavailable()), answered: false, expires: 0, reclaimed: false,

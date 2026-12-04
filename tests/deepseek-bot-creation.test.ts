@@ -129,3 +129,105 @@ it('persists a Desktop choice and switches legacy Bots with a fenced revision wi
     expect(await manager.deepseekSource('owner', newBot.id)).toMatchObject({ source: 'desktop' });
   } finally { await manager.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+it('keeps the mutation queue available during a cold DeepSeek read and creates one Bot for duplicate requests', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-create-queue-'));
+  const hub = await HubServer.start({ stateDir: root });
+  const manager = new BotManager(hub.store, root, { entrypoint: path.resolve('tests/fixtures/managed-bot-worker.mjs'), env: { ...process.env, CODEX_EXECUTABLE: process.execPath, DSH_EXECUTABLE: process.execPath, DSH_HOME: root } }, () => hub.instanceUrl, async () => {});
+  vi.spyOn(manager as any, 'launch').mockImplementation(() => {});
+  const catalog = { status: 'ready' as const, defaultModel: 'fixture/model', models: [{ id: 'fixture/model', provider: 'fixture', modelId: 'model', label: 'Fixture', efforts: [''] as ''[] }] };
+  const probe = Promise.withResolvers<typeof catalog>();
+  const readStarted = Promise.withResolvers<void>();
+  const discovery = vi.mocked(discoverDeepSeekModels);
+  discovery.mockReset().mockImplementation(() => { readStarted.resolve(); return probe.promise; });
+  const ordinary = { requestId: 'ordinary', name: 'Ordinary', engine: 'codex' as const, model: '', effort: '' as const };
+  const deepseek = { ...ordinary, requestId: 'deepseek_cold', engine: 'deepseek' as const, model: 'fixture/model' };
+  try {
+    const original = await manager.create('owner', ordinary);
+    const pending = manager.create('owner', deepseek);
+    await readStarted.promise;
+    const duplicate = manager.create('owner', deepseek);
+    const other = manager.create('owner', { ...ordinary, requestId: 'ordinary_next' });
+    const removal = manager.delete('owner', original.id, original.name);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const progressed = await Promise.race([
+      Promise.all([other, removal]).then(() => true),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+    ]);
+    clearTimeout(timer);
+    probe.resolve(catalog);
+    const [first, second] = await Promise.all([pending, duplicate, other, removal]);
+    expect(progressed).toBe(true);
+    expect(second.id).toBe(first.id);
+    expect(discovery).toHaveBeenCalledTimes(1);
+    await expect(manager.create('owner', { ...deepseek, name: 'Conflicting' })).rejects.toThrow('idempotency_conflict');
+    expect((await hub.store.bots('owner')).filter(bot => bot.engine === 'deepseek')).toHaveLength(1);
+  } finally {
+    probe.resolve(catalog);
+    await manager.close(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ['device revocation', 'device_revoked'],
+  ['configuration change', 'model_catalog_unavailable'],
+  ['request tombstone', 'bot_deleted'],
+  ['host drain', 'hub_draining'],
+  ['host shutdown', 'hub_draining'],
+])('fences cold DeepSeek creation after %s', async (interruption, errorCode) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-create-fence-'));
+  const settings = path.join(root, 'settings.yaml');
+  await writeFile(settings, 'model: original');
+  const hub = await HubServer.start({ stateDir: root });
+  const manager = new BotManager(hub.store, root, { entrypoint: path.resolve('tests/fixtures/managed-bot-worker.mjs'), env: { ...process.env, CODEX_EXECUTABLE: process.execPath, DSH_EXECUTABLE: process.execPath, DSH_HOME: root } }, () => hub.instanceUrl, async () => {});
+  vi.spyOn(manager as any, 'launch').mockImplementation(() => {});
+  const catalog = { status: 'ready' as const, defaultModel: 'fixture/model', models: [{ id: 'fixture/model', provider: 'fixture', modelId: 'model', label: 'Fixture', efforts: [''] as ''[] }] };
+  const probe = Promise.withResolvers<typeof catalog>();
+  const readStarted = Promise.withResolvers<void>();
+  const discovery = vi.mocked(discoverDeepSeekModels);
+  discovery.mockReset().mockImplementation(() => { readStarted.resolve(); return probe.promise; });
+  const spec = { requestId: 'deepseek_cold', name: 'Fixture', engine: 'deepseek' as const, model: 'fixture/model', effort: '' as const };
+  let started = false, revoked = false;
+  try {
+    const pending = manager.create('owner', spec, async () => {
+      if (revoked) throw new Error('device_revoked');
+      if (started && interruption === 'configuration change') await writeFile(settings, 'model: replacement');
+    });
+    const check = expect(pending).rejects.toThrow(errorCode);
+    await readStarted.promise;
+    started = true;
+    if (interruption === 'device revocation') revoked = true;
+    if (interruption === 'request tombstone') {
+      const winner = await manager.create('owner', { ...spec, engine: 'codex', model: '' });
+      await manager.delete('owner', winner.id, winner.name);
+    }
+    if (interruption === 'host drain') await manager.drain();
+    if (interruption === 'host shutdown') await manager.close();
+    if (interruption === 'host drain' || interruption === 'host shutdown') await check;
+    probe.resolve(catalog);
+    await check;
+    expect(await hub.store.bots('owner')).toHaveLength(0);
+  } finally {
+    probe.resolve(catalog);
+    await manager.close(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('applies Windows cold-read timing only when the caller opts in', async () => {
+  const { readModelCatalogAnswer } = await import('../src/runtime/model-catalog.js');
+  const native = await import('../src/runtime/deepseek-model-discovery.js');
+  const timing = vi.spyOn(native, 'windowsDeepSeekCreationTiming').mockReturnValue({
+    preparationDeadlineMs: 60_000, refreshDeadlineMs: 30_000, deadlineMs: 30_000,
+  });
+  const discovery = vi.mocked(discoverDeepSeekModels);
+  discovery.mockReset().mockResolvedValue({ status: 'unavailable', models: [] });
+  try {
+    await readModelCatalogAnswer('deepseek', {}, undefined, false, { reread: true });
+    expect(timing).not.toHaveBeenCalled();
+    expect(discovery.mock.calls[0]?.[3]).not.toHaveProperty('preparationDeadlineMs');
+
+    await readModelCatalogAnswer('deepseek', {}, undefined, false, { reread: true, interactiveDeepSeek: true });
+    expect(timing).toHaveBeenCalledTimes(1);
+    expect(discovery.mock.calls[1]?.[3]).toMatchObject({ preparationDeadlineMs: 60_000, deadlineMs: 30_000, refreshDeadlineMs: 30_000 });
+  } finally { timing.mockRestore(); }
+});

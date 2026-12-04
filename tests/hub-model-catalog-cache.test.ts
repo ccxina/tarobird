@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MODEL_CATALOG_FRESH_MS, MODEL_CATALOG_RETRY_MS, MODEL_CATALOG_STALE_MS, ModelCatalogCache } from "../src/hub/model-catalog-cache.js";
 import type { ModelCatalogOptions, ModelCatalogRead } from "../src/runtime/model-catalog.js";
 
@@ -193,3 +193,96 @@ it("checks DeepSeek creation with the requested workspace and executable metadat
   calls[2]!.resolve({ ...answer("web/updated"), status: "ready" });
   expect(await updated).toMatchObject({ choices: [{}, { id: "web/updated" }] });
 });
+
+it("lets an opted-in cold read use the longer budget while a legacy waiter keeps its deadline", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock);
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    const picker = cache.get("deepseek", env, "dsh", root, { interactiveDeepSeek: true });
+    expect(calls[0]?.options.interactiveDeepSeek).toBe(true);
+    const legacy = cache.get("deepseek", env, "dsh", root);
+    const legacyRefresh = cache.get("deepseek", env, "dsh", root, { refresh: true });
+    expect(timeout.mock.calls).toEqual([[7000], [12_000]]);
+    deadline.abort();
+    await expect(legacy).resolves.toMatchObject({ status: "unavailable", failureReason: "timeout" });
+    await expect(legacyRefresh).resolves.toMatchObject({ status: "unavailable", failureReason: "timeout" });
+    expect(calls).toHaveLength(1);
+
+    calls[0]!.resolve({ ...answer("web/model"), status: "ready" });
+    await expect(picker).resolves.toMatchObject({ status: "ready" });
+    await expect(cache.get("deepseek", env, "dsh", root)).resolves.toMatchObject({ status: "ready" });
+
+    clock += MODEL_CATALOG_FRESH_MS + 1;
+    const stale = await cache.get("deepseek", env, "dsh", root, { interactiveDeepSeek: true });
+    expect(stale.stale).toBe(true);
+    expect(calls[1]?.options).not.toHaveProperty("interactiveDeepSeek");
+    calls[1]!.resolve(unanswered);
+    await settle();
+  } finally { timeout.mockRestore(); }
+});
+
+it("fences a DeepSeek creation stamp after another refresh replaces its read", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock);
+  const pending = cache.get("deepseek", env, "dsh", root, { validateDeepSeekCreation: true });
+  calls[0]!.resolve({ ...answer("web/model"), status: "ready" });
+  const stamp = await pending;
+  await expect(cache.isCurrentDeepSeekCreation(stamp, env, "dsh", root)).resolves.toBe(true);
+  const refresh = cache.get("deepseek", env, "dsh", root, { refresh: true });
+  await expect(cache.isCurrentDeepSeekCreation(stamp, env, "dsh", root)).resolves.toBe(false);
+  calls[1]!.resolve({ ...answer("web/other-model"), status: "ready" });
+  await refresh;
+  await expect(cache.isCurrentDeepSeekCreation(stamp, env, "dsh", root)).resolves.toBe(false);
+});
+
+it("shares a successful short probe with opted-in callers without rerunning discovery", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, "win32");
+  const passive = cache.get("deepseek", env, "dsh", root);
+  const modern = cache.get("deepseek", env, "dsh", root, { refresh: true, interactiveDeepSeek: true });
+  calls[0]!.resolve({ ...answer("web/model"), status: "ready" });
+  await expect(passive).resolves.toMatchObject({ status: "ready" });
+  await expect(modern).resolves.toMatchObject({ status: "ready" });
+  expect(calls).toHaveLength(1);
+});
+
+it("upgrades a joined or freshly cached short timeout once and shares the long probe", async () => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, "win32");
+  const passive = cache.get("deepseek", env, "dsh", root);
+  const guard = Promise.withResolvers<void>();
+  const joined = cache.get("deepseek", env, "dsh", root, {
+    refresh: true, interactiveDeepSeek: true, beforeDeepSeekRetry: () => guard.promise,
+  });
+  calls[0]!.resolve({ ...unanswered, status: "unavailable", failureReason: "timeout" });
+  await expect(passive).resolves.toMatchObject({ failureReason: "timeout" });
+  // Open a second picker after the short timeout has already been cached.
+  const later = cache.get("deepseek", env, "dsh", root, { interactiveDeepSeek: true });
+  await settle();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.options.interactiveDeepSeek).toBe(true);
+  calls[1]!.resolve({ ...answer("web/model"), status: "ready" });
+  await expect(later).resolves.toMatchObject({ status: "ready" });
+  guard.resolve();
+  await expect(joined).resolves.toMatchObject({ status: "ready" });
+  expect(calls).toHaveLength(2);
+});
+
+it.each(["provider_failure", "authorization", "changed configuration", "long timeout"] as const)(
+  "does not start an unnecessary replacement after %s", async reason => {
+    const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, "win32");
+    const home = path.join(root, ".dsh");
+    await mkdir(home);
+    const passive = cache.get("deepseek", env, "dsh", root, { interactiveDeepSeek: reason === "long timeout" });
+    const modern = cache.get("deepseek", env, "dsh", root, {
+      refresh: true, interactiveDeepSeek: true,
+      beforeDeepSeekRetry: async () => {
+        if (reason === "authorization") throw new Error("device_revoked");
+        if (reason === "changed configuration") await writeFile(path.join(home, "settings.yaml"), "model: changed");
+      },
+    });
+    calls[0]!.resolve({ ...unanswered, status: "unavailable", failureReason: reason === "provider_failure" ? "provider_failure" : "timeout" });
+    await passive;
+    if (reason === "authorization") await expect(modern).rejects.toThrow("device_revoked");
+    else await expect(modern).resolves.toMatchObject({ status: "unavailable" });
+    expect(calls).toHaveLength(1);
+  },
+);

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { raceAbort } from "../runtime/abort-race.js";
+import { DEEPSEEK_CATALOG_PASSIVE_DEADLINE_MS, DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS } from "../runtime/deepseek-model-discovery.js";
 import { resolveDeepSeekConfigHome } from "../runtime/deepseek-config-source.js";
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { resolveDeepSeekHome } from "../config.js";
@@ -25,6 +27,8 @@ export type CachedModelCatalog = ModelCatalogRead & {
   readAt: number;
   /** Served from an answer older than the fresh window; a replacement is being read. */
   stale?: true;
+  /** Identifies the inputs and probe validated before a DeepSeek Bot mutation. */
+  creationStamp?: { key: string; read: symbol | undefined };
 };
 export type ModelCatalogRequest = {
   /** A new read is required: never serve a settled answer. */
@@ -33,10 +37,20 @@ export type ModelCatalogRequest = {
   after?: number;
   /** Require a recent complete answer or the actual result of one new or pending read. */
   validateDeepSeekCreation?: boolean;
+  interactiveDeepSeek?: boolean;
+  beforeDeepSeekRetry?: () => Promise<{ env: NodeJS.ProcessEnv; executable: string } | void>;
   deepseekConfigSource?: DeepSeekConfigSource;
 };
 type Reader = (engine: InstanceEngine, env: NodeJS.ProcessEnv, cwd: string | undefined, fresh: boolean, options: ModelCatalogOptions) => Promise<ModelCatalogRead>;
-type Entry = { value?: ModelCatalogRead; readAt: number; retryAt: number; inflight?: Promise<ModelCatalogRead> };
+type Probe = { promise: Promise<ModelCatalogRead>; interactive: boolean; stamp: symbol };
+type Entry = {
+  value?: ModelCatalogRead;
+  readAt: number;
+  retryAt: number;
+  inflight?: Probe;
+  latest?: Probe;
+  lastFailure?: ModelCatalogRead["failureReason"];
+};
 
 const fileSignature = (file: string): unknown => {
   try { const info = statSync(file); return [file, info.size, info.mtimeMs, info.ctimeMs, info.ino]; }
@@ -77,7 +91,7 @@ const sortedEnv = (env: NodeJS.ProcessEnv) => Object.keys(env).sort().map(key =>
 export class ModelCatalogCache {
   private entries = new Map<string, Entry>();
   private pending = new Map<string, Entry>();
-  constructor(private readonly options: { deepseekCatalogHome?: string } = {}, private readonly read: Reader = readModelCatalogAnswer, private readonly now: () => number = Date.now) {}
+  constructor(private readonly options: { deepseekCatalogHome?: string } = {}, private readonly read: Reader = readModelCatalogAnswer, private readonly now: () => number = Date.now, private readonly platform: NodeJS.Platform = process.platform) {}
 
   key(engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd?: string, source?: DeepSeekConfigSource, deepseekHome?: string): string {
     // Only Pi, omp, and DeepSeek read a workspace.
@@ -96,13 +110,43 @@ export class ModelCatalogCache {
     }
     const key = this.key(engine, env, executable, cwd, source, deepseekHome), entry = this.pending.get(key) ?? this.entries.get(key) ?? { readAt: 0, retryAt: 0 };
     const now = this.now(), answer = (): CachedModelCatalog => ({ ...entry.value!, readAt: entry.readAt });
+    const interactive = engine === "deepseek" && request.interactiveDeepSeek === true;
+    const canUpgrade = interactive && this.platform === "win32";
+    const shortTimeout = canUpgrade && !entry.inflight && entry.latest?.interactive === false
+      && now < entry.retryAt && entry.lastFailure === "timeout" ? entry.latest : undefined;
+    const readForCaller = async (fresh: boolean): Promise<{ result: ModelCatalogRead; probe?: Probe }> => {
+      const start = () => this.start(key, entry, engine, env, executable, cwd, fresh, source, deepseekHome, interactive);
+      const retry = async (short: Probe) => {
+        const current = await request.beforeDeepSeekRetry?.();
+        const latestEnv = current?.env ?? env;
+        const home = source === "desktop" ? await resolveDeepSeekConfigHome(latestEnv, source).catch(() => undefined) : deepseekHome;
+        if ((source === "desktop" && !home) || this.key(engine, latestEnv, current?.executable ?? executable, cwd, source, home) !== key) return undefined;
+        const latestEntry = this.pending.get(key) ?? this.entries.get(key);
+        if (latestEntry !== entry) return latestEntry?.latest;
+        // Multiple long callers can finish their guards at different times.
+        // Share the replacement even if it has already answered.
+        return entry.latest === short ? start() : entry.latest;
+      };
+
+      let probe = shortTimeout ? await retry(shortTimeout) : entry.inflight ?? start();
+      if (!probe) return { result: fallbackModelCatalog(engine) };
+      let result = await this.awaitRead(probe, interactive, fresh);
+      if (canUpgrade && !shortTimeout && !probe.interactive && result.failureReason === "timeout") {
+        probe = await retry(probe);
+        result = probe ? await probe.promise : fallbackModelCatalog(engine);
+      }
+      return { result, probe };
+    };
     if (engine === "deepseek" && request.validateDeepSeekCreation) {
-      if (!request.refresh && !entry.inflight && entry.value?.answered && entry.value.status === "ready"
-        && now - entry.readAt < DEEPSEEK_CREATION_CATALOG_MAX_AGE_MS) return answer();
-      const result = await (entry.inflight ?? this.start(key, entry, engine, env, executable, cwd, true, source, deepseekHome));
-      return { ...result, readAt: this.now() };
+      if (!shortTimeout && !request.refresh && !entry.inflight && entry.value?.answered && entry.value.status === "ready"
+        && now - entry.readAt < DEEPSEEK_CREATION_CATALOG_MAX_AGE_MS) {
+        return { ...answer(), creationStamp: { key, read: entry.latest?.stamp } };
+      }
+      const { result, probe } = await readForCaller(true);
+      return { ...result, readAt: this.now(), creationStamp: { key, read: probe?.stamp } };
     }
-    if (entry.value && !request.refresh) {
+    const joinShort = canUpgrade && entry.inflight?.interactive === false && !entry.value?.answered;
+    if (entry.value && !request.refresh && !shortTimeout && !joinShort) {
       if (request.after !== undefined) {
         // A follow-up waits for the replacement once; a replacement that went
         // unanswered leaves the earlier answer, which is returned unmarked.
@@ -114,10 +158,30 @@ export class ModelCatalogCache {
         return { ...answer(), stale: true };
       }
     }
-    const pending = entry.inflight ?? this.start(key, entry, engine, env, executable, cwd, !!request.refresh, source, deepseekHome);
-    const result = await pending;
+    const { result, probe } = await readForCaller(!!request.refresh);
     // An explicit reread reports what this read found; others what the cache now holds.
-    return request.refresh || !entry.value ? { ...result, readAt: entry.readAt || this.now() } : answer();
+    return request.refresh || !entry.value || !probe ? { ...result, readAt: entry.readAt || this.now() } : answer();
+  }
+
+  async isCurrentDeepSeekCreation(catalog: CachedModelCatalog, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, source: DeepSeekConfigSource = "web"): Promise<boolean> {
+    const stamp = catalog.creationStamp;
+    if (!stamp) return false;
+    const home = source === "desktop" ? await resolveDeepSeekConfigHome(env, source).catch(() => undefined) : undefined;
+    if (source === "desktop" && !home) return false;
+    const key = this.key("deepseek", env, executable, cwd, source, home);
+    const entry = this.entries.get(key);
+    return key === stamp.key && !!entry && !entry.inflight && entry.latest?.stamp === stamp.read
+      && this.now() - entry.readAt < DEEPSEEK_CREATION_CATALOG_MAX_AGE_MS;
+  }
+
+  private awaitRead(probe: Probe, interactive: boolean, fresh: boolean): Promise<ModelCatalogRead> {
+    if (interactive || !probe.interactive) return probe.promise;
+    // A legacy caller can share the result of a longer probe within its own
+    // deadline. Its timeout leaves that probe and the shared cache alone.
+    const deadline = fresh ? DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS : DEEPSEEK_CATALOG_PASSIVE_DEADLINE_MS;
+    return raceAbort(() => probe.promise, AbortSignal.timeout(deadline), () => ({
+      ...fallbackModelCatalog("deepseek"), failureReason: "timeout",
+    }));
   }
 
   /** Bound saved answers separately from native probes that have not returned. */
@@ -127,9 +191,9 @@ export class ModelCatalogCache {
     this.entries.set(key, entry);
   }
 
-  private start(key: string, entry: Entry, engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, explicit: boolean, source?: DeepSeekConfigSource, deepseekHome?: string): Promise<ModelCatalogRead> {
+  private start(key: string, entry: Entry, engine: InstanceEngine, env: NodeJS.ProcessEnv, executable: string, cwd: string | undefined, explicit: boolean, source?: DeepSeekConfigSource, deepseekHome?: string, interactive = false): Probe {
     this.file(key, entry);
-    const options: ModelCatalogOptions = { reread: true, ...(source ? { deepseekConfigSource: source } : {}), ...this.options.deepseekCatalogHome ? { deepseekCatalogHome: this.options.deepseekCatalogHome } : {} };
+    const options: ModelCatalogOptions = { reread: true, ...(interactive ? { interactiveDeepSeek: true } : {}), ...(source ? { deepseekConfigSource: source } : {}), ...this.options.deepseekCatalogHome ? { deepseekCatalogHome: this.options.deepseekCatalogHome } : {} };
     const promise = this.read(engine, env, cwd, explicit, options).catch(() => fallbackModelCatalog(engine)).then(async result => {
       const after = source === "desktop"
         ? await resolveDeepSeekConfigHome(env, source).then(home => this.key(engine, env, executable, cwd, source, home), () => undefined)
@@ -140,7 +204,8 @@ export class ModelCatalogCache {
         entry.value = undefined;
         result = { ...fallbackModelCatalog(engine), ...(after === undefined ? { deepseekSourceUnavailable: true } : {}) };
       }
-      if (entry.inflight === promise) entry.inflight = undefined;
+      if (entry.inflight === probe) entry.inflight = undefined;
+      entry.lastFailure = result.failureReason;
       // An explicit reread reports what the engine says now. A passive read
       // that went unanswered keeps an earlier answer and is retried later.
       if (result.answered || explicit || !entry.value?.answered) { entry.value = result; entry.readAt = this.now(); }
@@ -153,9 +218,10 @@ export class ModelCatalogCache {
       }
       return result;
     });
-    entry.inflight = promise;
+    const probe = { promise, interactive, stamp: Symbol() };
+    entry.latest = entry.inflight = probe;
     this.pending.set(key, entry);
-    return promise;
+    return probe;
   }
 
   clear(): void { this.entries.clear(); this.pending.clear(); }

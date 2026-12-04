@@ -32,14 +32,15 @@ import { saveDispatcherSettingsInTransaction } from "./dispatch.js";
 import type { RemoteTicketWorkspace } from "./dispatch-remote.js";
 import { CODEX_MODEL_CHOICES } from "../codex/model-capabilities.js";
 import { deepseekCatalogHome, fallbackModelCatalog, type ModelCatalogRead } from "../runtime/model-catalog.js";
-import { ModelCatalogCache, type ModelCatalogRequest } from "./model-catalog-cache.js";
+import { ModelCatalogCache, type CachedModelCatalog, type ModelCatalogRequest } from "./model-catalog-cache.js";
 import { antigravitySupportsAcp } from "../codex/antigravity-acp-support.js";
 import { findDeepSeekModel } from "../codex/deepseek-models.js";
 import { decodePiModel } from "../codex/pi-models.js";
 import { readEngineCapabilities } from "../runtime/bot-capabilities.js";
 import { applyEngineSelection, getEngineEffortValidationError, loadInstanceConfig, readValidatedConfigFile, resolveInstanceWorkspacePath, updateInstanceConfig, type InstanceEngine } from "../state/instance-config.js";
+import { raceAbort } from "../runtime/abort-race.js";
 import { hashSecret } from "./auth.js";
-import { HubError, type HubStore, type TransactionGuard } from "./store.js";
+import { HubError, type Bot, type HubStore, type TransactionGuard } from "./store.js";
 import { DEFAULT_UNCLEAN_BOOT_WINDOW_MS } from "../runtime/restart-loop-guard.js";
 import { appendServiceLifecycleEventSync } from "../runtime/service-lifecycle-log.js";
 import { GatewayReceipts } from "../gateway/receipts.js";
@@ -50,6 +51,8 @@ type Managed = { bot_id: string; owner_id: string; request_id: string; specifica
 type CatalogEngine = BotCatalog["engines"][number];
 /** Internal only: whether the list came from an earlier answer still being replaced. */
 type EngineRead = CatalogEngine & { stale?: true; readAt: number };
+type DeepSeekCreationCheck = { catalog: CachedModelCatalog; signal: AbortSignal };
+type DeepSeekCreationProbe = { probe: () => Promise<CachedModelCatalog | undefined>; signal: AbortSignal };
 export interface BotManagerOptions {
   entrypoint: string;
   env?: NodeJS.ProcessEnv;
@@ -110,6 +113,7 @@ export class BotManager {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private tail: Promise<unknown> = Promise.resolve();
   private stopping = false;
+  private creationAdmission = new AbortController();
   private draining = false;
   private drainTail: Promise<void> = Promise.resolve();
   private drainOperations = 0;
@@ -215,13 +219,22 @@ export class BotManager {
     if ((id === "antigravity" || id === "pi" || id === "omp" || id === "deepseek") && !available) return { ...this.engineEntry(id, available, placeholder), readAt: now };
     // A missing CLI cannot answer; its built-in list is what a failed read gives.
     if ((id === "claude" || id === "codex") && !available) return { ...this.engineEntry(id, available, fallbackModelCatalog(id)), readAt: now };
-    const result = await this.catalogs.get(id, env, bins[id], workspace, request);
+    const result = await this.catalogs.get(id, env, bins[id], workspace, {
+      ...request,
+      ...(id === "deepseek" && request.interactiveDeepSeek ? {
+        beforeDeepSeekRetry: async () => {
+          await request.beforeDeepSeekRetry?.();
+          const current = this.env;
+          return { env: current, executable: resolveDeepSeekExecutable(current) };
+        },
+      } : {}),
+    });
     // The choices describe what a Bot created now will get; see prepare().
     const runtime = id === "antigravity" && await this.antigravityAcp(env) ? "acp" as const : undefined;
     return { ...this.engineEntry(id, available, result, runtime), readAt: result.readAt, ...(result.stale ? { stale: true as const } : {}) };
   }
   /** Shared catalog for the App, CLI, and dispatch. New Bot may defer the DeepSeek model probe. */
-  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource; includeCatalogFailureReason?: boolean; deferDeepseek?: boolean } = {}): Promise<BotCatalog> {
+  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource; includeCatalogFailureReason?: boolean; deferDeepseek?: boolean; interactiveDeepSeek?: boolean; beforeDeepSeekRetry?: () => Promise<void> } = {}): Promise<BotCatalog> {
     const forceRefresh = !!freshEngine || !!options.forceRefresh;
     await this.refreshEnvironment(forceRefresh);
     void this.env;
@@ -235,7 +248,7 @@ export class BotManager {
         const entry = this.engineEntry(id, available, { choices: [{ id: "", efforts: [""] }] });
         return available ? { ...entry, catalogDeferred: true as const } : entry;
       }
-      const { readAt: _readAt, stale: _stale, catalogFailureReason, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource }, true);
+      const { readAt: _readAt, stale: _stale, catalogFailureReason, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource, interactiveDeepSeek: options.interactiveDeepSeek, beforeDeepSeekRetry: options.beforeDeepSeekRetry }, true);
       return options.includeCatalogFailureReason && catalogFailureReason ? { ...entry, catalogFailureReason } : entry;
     }));
     if (options.includeCustomAgents) {
@@ -259,10 +272,10 @@ export class BotManager {
       } catch { await this.store.audit("bot.start_failed", null, { botId: row.bot_id }); }
     }
   }
-  create(userId: string, input: CreateBotInput, validate?: TransactionGuard, options: { internal?: true; dispatcherId?: string; includeCatalogFailureReason?: boolean } = {}) {
+  create(userId: string, input: CreateBotInput, validate?: TransactionGuard, options: { internal?: true; dispatcherId?: string; includeCatalogFailureReason?: boolean; interactiveDeepSeek?: boolean } = {}): Promise<Bot> {
     const authorize = async () => { await validate?.(); await this.store.requireOwner(userId); };
-    const work = this.tail.then(async () => {
-      if (this.stopping || this.draining) throw new HubError("hub_draining", 503);
+    const attempt = async (checked?: DeepSeekCreationCheck): Promise<Bot | DeepSeekCreationProbe> => {
+      if (this.stopping || this.draining || checked?.signal.aborted) throw new HubError("hub_draining", 503);
       await this.store.db.serial(authorize);
       const spec = createBotSchema.parse(input);
       if (spec.role === "worker" && !options.internal) throw new HubError("bot_role_forbidden", 403);
@@ -286,24 +299,42 @@ export class BotManager {
           await this.ensureDiscovery({ allowStale: this.engineAvailable(spec.engine) });
           if (!this.engineAvailable(spec.engine)) throw new HubError("bot_engine_unavailable", 409);
         }
-        // Only the chosen engine's list, and only when a check below reads it:
-        // other CLIs are never started to create a Bot.
-        if (spec.engine !== "custom-acp" && (spec.engine === "deepseek" || (spec.engine === "pi" || spec.engine === "omp") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "antigravity"))) {
-          const workspace = spec.engine === "pi" || spec.engine === "omp" || spec.engine === "deepseek" ? spec.workspace || undefined : undefined;
-          let engine = await this.engineCatalog(spec.engine, workspace, { validateDeepSeekCreation: spec.engine === "deepseek", deepseekConfigSource: spec.deepseekConfigSource }, true);
-          // A stale list is fine to show, not to validate against: wait for its replacement.
-          if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt, deepseekConfigSource: spec.deepseekConfigSource }, true);
-          if (!engine.available) throw new HubError("bot_engine_unavailable", 409);
-          if (spec.engine === "deepseek") {
-            if (engine.deepseekSourceUnavailable) throw new HubError(DEEPSEEK_DESKTOP_SOURCE_UNAVAILABLE, 409);
-            if (engine.catalogStatus !== "ready" && engine.catalogStatus !== "no-models") {
-              const reason = options.includeCatalogFailureReason ? engine.catalogFailureReason : undefined;
-              throw new HubError(reason === "timeout" ? "model_catalog_timeout" : reason === "provider_failure" ? "model_catalog_provider_failure" : "model_catalog_unavailable", 409);
-            }
-            const selected = engine.catalogStatus === "ready" ? findDeepSeekModel(engine.models, spec.model) : undefined;
-            if (!selected?.provider || !selected.modelId) throw new HubError("model_unavailable", 409);
-            if (!selected.efforts.includes(spec.effort)) throw new HubError("bot_effort_incompatible");
+        if (spec.engine === "deepseek") {
+          const workspace = spec.workspace || undefined;
+          if (!checked) {
+            const env = this.env, executable = resolveDeepSeekExecutable(env), signal = this.creationAdmission.signal;
+            // No native catalog read belongs to the mutation queue. Re-enter it
+            // after the probe to recheck authorization, admission and idempotency.
+            const probe = () => raceAbort<CachedModelCatalog | undefined>(() => this.catalogs.get("deepseek", env, executable, workspace, {
+              validateDeepSeekCreation: true,
+              deepseekConfigSource: spec.deepseekConfigSource,
+              interactiveDeepSeek: options.interactiveDeepSeek,
+              beforeDeepSeekRetry: async () => {
+                if (signal.aborted) throw new HubError("hub_draining", 503);
+                await this.store.db.serial(authorize);
+                if (signal.aborted) throw new HubError("hub_draining", 503);
+                const current = this.env;
+                return { env: current, executable: resolveDeepSeekExecutable(current) };
+              },
+            }), signal, () => undefined);
+            return { probe, signal };
           }
+          const catalog = checked.catalog;
+          if (catalog.deepseekSourceUnavailable) throw new HubError(DEEPSEEK_DESKTOP_SOURCE_UNAVAILABLE, 409);
+          if (catalog.status !== "ready" && catalog.status !== "no-models") {
+            const reason = options.includeCatalogFailureReason ? catalog.failureReason : undefined;
+            throw new HubError(reason === "timeout" ? "model_catalog_timeout" : reason === "provider_failure" ? "model_catalog_provider_failure" : "model_catalog_unavailable", 409);
+          }
+          await this.requireCurrentDeepSeekCreation(spec, checked);
+          const selected = catalog.status === "ready" ? findDeepSeekModel(catalog.choices, spec.model) : undefined;
+          if (!selected?.provider || !selected.modelId) throw new HubError("model_unavailable", 409);
+          if (!selected.efforts.includes(spec.effort)) throw new HubError("bot_effort_incompatible");
+        } else if (spec.engine !== "custom-acp" && ((spec.engine === "pi" || spec.engine === "omp") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "antigravity"))) {
+          const workspace = spec.engine === "pi" || spec.engine === "omp" ? spec.workspace || undefined : undefined;
+          let engine = await this.engineCatalog(spec.engine, workspace, {}, true);
+          // A stale list is fine to show, not to validate against: wait for its replacement.
+          if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt }, true);
+          if (!engine.available) throw new HubError("bot_engine_unavailable", 409);
           if (spec.engine === "kimi" && engine.models.find(model => model.id === spec.model)?.efforts.includes(spec.effort) === false) throw new HubError("bot_effort_incompatible");
           if (spec.engine === "pi" || spec.engine === "omp") {
             const listed = engine.models.find(model => model.id === spec.model);
@@ -319,6 +350,7 @@ export class BotManager {
         const initialWorkspace = path.resolve(spec.workspace || path.join(this.directory, "bots", botId, "workspace"));
         await this.store.db.transaction(async () => {
           await authorize();
+          if (checked) await this.requireCurrentDeepSeekCreation(spec, checked);
           await this.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,role,workspace_path) VALUES(?,?,?,?,?,?,?,?)", [botId, spec.name, hashSecret(secret), spec.engine, spec.model, spec.effort, spec.role ?? "", initialWorkspace]);
           if (spec.role === "dispatcher") await saveDispatcherSettingsInTransaction(this.store.db, botId, spec.dispatcher ?? defaultDispatcherSettings());
           await this.store.db.run("INSERT INTO managed_bots VALUES(?,?,?,?)", [botId, userId, spec.requestId, row!.specification_json]);
@@ -338,8 +370,23 @@ export class BotManager {
         }
       }
       return (await this.store.bots(userId)).find((b) => b.id === botId)!;
-    });
-    this.tail = work.catch(() => undefined); return work;
+    };
+    const createInQueue = async (checked?: DeepSeekCreationCheck): Promise<Bot> => {
+      const work = this.tail.then(() => attempt(checked));
+      this.tail = work.catch(() => undefined);
+      const result = await work;
+      if (!("probe" in result)) return result;
+      const catalog = await result.probe();
+      if (!catalog) throw new HubError("hub_draining", 503);
+      return createInQueue({ catalog, signal: result.signal });
+    };
+    return createInQueue();
+  }
+  private async requireCurrentDeepSeekCreation(spec: CreateBotInput, check: DeepSeekCreationCheck): Promise<void> {
+    const env = this.env;
+    const current = await this.catalogs.isCurrentDeepSeekCreation(check.catalog, env, resolveDeepSeekExecutable(env), spec.workspace || undefined, spec.deepseekConfigSource);
+    if (check.signal.aborted) throw new HubError("hub_draining", 503);
+    if (!current) throw new HubError("model_catalog_unavailable", 409);
   }
   /** A dispatcher's hidden worker for one engine CLI: created on first use with
    * the CLI's own defaults and the dispatcher's workspace. Tickets choose their
@@ -839,7 +886,7 @@ export class BotManager {
   }
   beginShutdown(): void {
     clearTimeout(this.drainTimer); this.drainId = undefined;
-    this.stopping = true; this.cliWatcher.close();
+    this.stopping = true; this.creationAdmission.abort(); this.cliWatcher.close();
     this.cliUpdateRespawn.clear(); this.cliRespawnWait.clear(); this.knownCliBots.clear();
     for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear();
   }
@@ -889,6 +936,7 @@ export class BotManager {
       if (requestedId) idSchema.parse(requestedId);
       if (this.draining) { if (requestedId && requestedId !== this.drainId) throw new Error("host_drain_owned"); return; }
       this.draining = true;
+      this.creationAdmission.abort();
       this.drainBlockers.clear();
       this.drainCancelling = false;
       const drainId = this.drainId = requestedId ?? `drain_${randomUUID()}`;
@@ -911,6 +959,7 @@ export class BotManager {
       // IPC messages to each child remain ordered even across separate calls.
       await Promise.all([...this.children.values()].map(child => this.cancelWorkerDrain(child)));
       this.draining = false;
+      this.creationAdmission = new AbortController();
       this.drainBlockers.clear();
       this.drainId = undefined;
       await this.restore();
