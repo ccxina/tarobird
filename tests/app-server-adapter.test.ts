@@ -279,6 +279,27 @@ describe("preventive compaction completion deadlines", () => {
     } finally { f.adapter.destroy(); vi.useRealTimers(); }
   });
 
+  it("lets Stop settle even if neither compaction progress observer returns", async () => {
+    const f = fixture();
+    const stop = new AbortController();
+    const watch = f.engine.prepareThreadForTurn("original-context", "/tmp/compaction-deadline", undefined, event => {
+      f.events.push(event);
+      return new Promise<void>(() => undefined);
+    }, stop.signal);
+    const rejection = watch.catch(error => error);
+    try {
+      await waitFor(() => f.statuses().includes("started"));
+      stop.abort();
+      const outcome = vi.fn();
+      void rejection.then(outcome);
+      await waitFor(() => outcome.mock.calls.length > 0);
+      expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/aborted during context compaction/) }));
+      expect(f.statuses()).toEqual(["started", "unknown"]);
+      expect(f.methods()).toEqual([]);
+      expect(f.engine.isIdle()).toBe(true);
+    } finally { f.adapter.destroy(); }
+  });
+
   it.each([["forward", 3_600_000], ["backward", -3_600_000]] as const)("keeps the hard ceiling on elapsed time when the wall clock jumps %s", async (_direction, jump) => {
     vi.useFakeTimers();
     const f = fixture();
@@ -1301,6 +1322,31 @@ describe("CodexAppServerAdapter", () => {
     const result = await promise;
     expect(result.goal?.status).toBe("complete");
     expect(result.goal?.tokensUsed).toBe(1234);
+  });
+
+  it("ends an aborted goal setup when the initial session observer never returns", async () => {
+    const { child, spawnFn } = createSpawnHarness();
+    const adapter = new CodexAppServerAdapter("codex", "/tmp/default-workspace", spawnFn);
+    const stop = new AbortController();
+    const event = vi.fn(() => new Promise<void>(() => undefined));
+    const outcome = vi.fn();
+    const watch = adapter.watchThreadGoal("telegram-12345", {
+      objective: "work in a fixture", abortSignal: stop.signal, onEngineEvent: event,
+    });
+    void watch.then(outcome);
+    try {
+      await waitFor(() => child.stdin.lines.some(line => JSON.parse(line).method === "initialize"));
+      const init = child.stdin.lines.map(line => JSON.parse(line)).find(frame => frame.method === "initialize");
+      child.stdout.emitData(JSON.stringify({ id: init.id, result: { platformOs: "macos" } }) + "\n");
+      await waitFor(() => child.stdin.lines.some(line => JSON.parse(line).method === "thread/start"));
+      const started = child.stdin.lines.map(line => JSON.parse(line)).find(frame => frame.method === "thread/start");
+      child.stdout.emitData(JSON.stringify({ id: started.id, result: { thread: { id: "fixture-thread" } } }) + "\n");
+      await waitFor(() => event.mock.calls.length > 0);
+      stop.abort();
+      await waitFor(() => outcome.mock.calls.length > 0);
+      expect(outcome).toHaveBeenCalledWith({ goal: null, sessionId: "fixture-thread" });
+      expect(child.stdin.lines.some(line => JSON.parse(line).method.startsWith("thread/goal/"))).toBe(false);
+    } finally { adapter.destroy(); }
   });
 
   it("rejects goal watchers when the app-server child exits instead of reporting a normal goal end", async () => {

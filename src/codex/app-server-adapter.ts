@@ -1375,7 +1375,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
     let pollTimer: ReturnType<typeof setInterval> | undefined;
     let goalSetStarted = false;
     try {
-      await input.onEngineEvent?.({ type: "session", sessionId: threadId });
+      const announce = async () => { await input.onEngineEvent?.({ type: "session", sessionId: threadId }); };
+      if (input.abortSignal) await raceAbort(announce, input.abortSignal, () => undefined);
+      else await announce();
       if (input.abortSignal?.aborted) return { goal: null, sessionId: threadId };
       await this.assertCurrentGoalSession(sessionId, threadId, input.isCurrentSession);
       input.abortSignal?.throwIfAborted();
@@ -3804,8 +3806,15 @@ export class CodexAppServerAdapter implements CodexAdapter {
     // foreground sink. Report this actual maintenance step to the waiting card.
     const id = randomUUID();
     const report = async (status: "started" | "completed" | "failed" | "unknown"): Promise<void> => {
-      try { await onEngineEvent?.({ type: "context_compaction", id, status, sessionId: threadId }); }
-      catch { /* Progress delivery must not change compaction or turn recovery. */ }
+      const publish = async () => {
+        try { await onEngineEvent?.({ type: "context_compaction", id, status, sessionId: threadId }); }
+        catch { /* Progress delivery must not change compaction or turn recovery. */ }
+      };
+      // In particular, still deliver "unknown" after Stop. It no longer owns
+      // the stopped turn's completion, even if the observer never returns.
+      const delivery = publish();
+      if (abortSignal) await raceAbort(() => delivery, abortSignal, () => undefined);
+      else await delivery;
     };
     await report("started");
     try {
