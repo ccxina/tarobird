@@ -1,4 +1,3 @@
-import { StringDecoder } from "node:string_decoder";
 import type { PiAssistantMessage, PiImageContent, PiMessage, PiModel, PiQueueMode, PiSessionState, PiThinkingLevel, PiUsage } from "./pi-rpc-protocol.js";
 
 /**
@@ -431,18 +430,27 @@ export function selectOmpProtocolVersion(ready: OmpReadyFrame): {
   return {
     targetVersion,
     needsNegotiation: targetVersion === 2 && ready.protocolVersion !== 2,
-    maxFrameBytes: typeof ready.maxFrameBytes === "number" && ready.maxFrameBytes > 0 ? ready.maxFrameBytes : OMP_DEFAULT_MAX_FRAME_BYTES,
+    maxFrameBytes: physicalFrameLimit(ready),
     maxReassembledFrameBytes: typeof ready.maxReassembledFrameBytes === "number" && ready.maxReassembledFrameBytes > 0 ? ready.maxReassembledFrameBytes : OMP_DEFAULT_MAX_REASSEMBLED_BYTES,
   };
 }
 
+function physicalFrameLimit(ready: OmpReadyFrame): number {
+  const advertised = ready.maxFrameBytes;
+  return typeof advertised === "number" && Number.isSafeInteger(advertised) && advertised > 1
+    ? Math.min(advertised, OMP_DEFAULT_MAX_REASSEMBLED_BYTES)
+    : OMP_DEFAULT_MAX_FRAME_BYTES;
+}
+
 /**
  * Strict LF-delimited JSONL + protocol v2 `rpc_chunk` frame decoder.
- * Rejects interleaved/interrupted chunks and enforces `maxReassembledFrameBytes`.
+ * Bounds physical records and rejects interrupted or incomplete chunk sequences.
  */
 export class OmpFrameDecoder {
-  private readonly textDecoder = new StringDecoder("utf8");
-  private lineBuffer = "";
+  private lineParts: Buffer[] = [];
+  private lineBytes = 0;
+  private maxFrameBytes = OMP_DEFAULT_MAX_FRAME_BYTES;
+  private sawReady = false;
   private activeChunk: { chunkId: string; count: number; byteLength: number; nextIndex: number; parts: Buffer[]; receivedBytes: number } | undefined;
   private maxReassembledBytes = OMP_DEFAULT_MAX_REASSEMBLED_BYTES;
 
@@ -451,33 +459,49 @@ export class OmpFrameDecoder {
   }
 
   push(chunk: Buffer): OmpOutboundFrame[] {
-    this.lineBuffer += this.textDecoder.write(chunk);
-    return this.drainLines();
+    const frames: OmpOutboundFrame[] = [];
+    let start = 0;
+    // LF cannot occur within a multibyte UTF-8 sequence. Count the physical
+    // bytes, including LF, before decoding the complete line just once.
+    for (let end = chunk.indexOf(0x0a, start); end >= 0; end = chunk.indexOf(0x0a, start)) {
+      const frame = this.finishLine(chunk.subarray(start, end), 1);
+      if (frame) frames.push(frame);
+      start = end + 1;
+    }
+    if (start < chunk.length) {
+      const tail = chunk.subarray(start);
+      this.checkLineSize(tail.length);
+      this.lineParts.push(tail);
+      this.lineBytes += tail.length;
+    }
+    return frames;
   }
 
   end(): OmpOutboundFrame[] {
-    this.lineBuffer += this.textDecoder.end();
-    const frames = this.drainLines();
-    if (this.lineBuffer.trim()) {
-      const trailing = this.lineBuffer.trim();
-      this.lineBuffer = "";
-      const frame = this.decodeLine(trailing);
-      if (frame) frames.push(frame);
+    const trailing = this.lineBytes ? this.finishLine(Buffer.alloc(0), 0) : undefined;
+    if (this.activeChunk) {
+      const sequence = this.activeChunk;
+      this.activeChunk = undefined;
+      throw new OmpFrameError(`Incomplete omp rpc_chunk sequence at EOF (${sequence.nextIndex} of ${sequence.count} parts)`);
     }
-    return frames;
+    return trailing ? [trailing] : [];
   }
 
-  private drainLines(): OmpOutboundFrame[] {
-    const frames: OmpOutboundFrame[] = [];
-    let nl: number;
-    while ((nl = this.lineBuffer.indexOf("\n")) >= 0) {
-      const line = this.lineBuffer.slice(0, nl).trim();
-      this.lineBuffer = this.lineBuffer.slice(nl + 1);
-      if (!line) continue;
-      const frame = this.decodeLine(line);
-      if (frame) frames.push(frame);
-    }
-    return frames;
+  private checkLineSize(addedBytes: number): void {
+    if (this.lineBytes + addedBytes <= this.maxFrameBytes) return;
+    this.lineParts = [];
+    this.lineBytes = 0;
+    this.activeChunk = undefined;
+    throw new OmpFrameError(`omp physical RPC frame exceeds ${this.maxFrameBytes} bytes`);
+  }
+
+  private finishLine(tail: Buffer, delimiterBytes: number): OmpOutboundFrame | undefined {
+    this.checkLineSize(tail.length + delimiterBytes);
+    if (!this.lineBytes) return this.decodeLine(tail.toString("utf8").trim());
+    const line = Buffer.concat([...this.lineParts, tail], this.lineBytes + tail.length);
+    this.lineParts = [];
+    this.lineBytes = 0;
+    return this.decodeLine(line.toString("utf8").trim());
   }
 
   private decodeLine(line: string): OmpOutboundFrame | undefined {
@@ -498,6 +522,10 @@ export class OmpFrameDecoder {
       const interrupted = this.activeChunk.chunkId;
       this.activeChunk = undefined;
       throw new OmpFrameError(`Interrupted omp rpc_chunk sequence ${interrupted} by ${frame.type}`);
+    }
+    if (frame.type === "ready" && !this.sawReady) {
+      this.sawReady = true;
+      this.maxFrameBytes = physicalFrameLimit(frame as OmpReadyFrame);
     }
     return frame;
   }
