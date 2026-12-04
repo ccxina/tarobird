@@ -34,6 +34,7 @@ describe("global-event-hub", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("pools multiple subscribers into one native listener and detaches when empty", () => {
@@ -100,6 +101,50 @@ describe("global-event-hub", () => {
     off3();
   });
 
+  it("preserves later groups when a subscriber removes itself during dispatch", async () => {
+    const fake = createFakeTarget();
+    const target = fake as unknown as Document;
+    const calls: string[] = [];
+    const offFirst = addGlobalListener(target, "touchstart", () => {
+      calls.push("first");
+      offFirst();
+    }, { passive: true });
+    const offSecond = addGlobalListener(target, "touchstart", () => { calls.push("second"); });
+
+    fake.dispatch("touchstart", false, new Event("touchstart"));
+    expect(calls).toEqual(["first", "second"]);
+    // An immediate teardown and re-registration still use the latest bucket.
+    offSecond();
+    const offNew = addGlobalListener(target, "touchstart", () => { calls.push("new"); });
+    await Promise.resolve();
+    expect(getGlobalListenerStats(target).nativeCount).toBe(1);
+    fake.dispatch("touchstart", false, new Event("touchstart"));
+    expect(calls).toEqual(["first", "second", "new"]);
+    offNew();
+  });
+
+  it("reconciles after a native listener stops dispatch before the last pooled group", () => {
+    vi.useFakeTimers();
+    const native = new EventTarget();
+    const target = native as unknown as Document;
+    const calls: string[] = [];
+    const offFirst = addGlobalListener(target, "wheel", () => {
+      calls.push("first");
+      offFirst();
+    }, { passive: true });
+    native.addEventListener("wheel", event => event.stopImmediatePropagation(), { once: true });
+    const offLast = addGlobalListener(target, "wheel", () => { calls.push("last"); });
+
+    native.dispatchEvent(new Event("wheel"));
+    expect(calls).toEqual(["first"]);
+    vi.runOnlyPendingTimers();
+    expect(getGlobalListenerStats(target).nativeCount).toBe(1);
+    native.dispatchEvent(new Event("wheel"));
+    expect(calls).toEqual(["first", "last"]);
+    offLast();
+    expect(getGlobalListenerStats(target).nativeCount).toBe(0);
+  });
+
   it("shares one MediaQueryList listener per query across subscribers", () => {
     const mqlListeners = new Set<() => void>();
     const matchMediaMock = vi.fn(() => ({
@@ -125,14 +170,14 @@ describe("global-event-hub", () => {
     expect(mqlListeners.size).toBe(0);
   });
 
-  it("passes explicit passive: false on direct active registration and passive-to-active upgrade", () => {
+  it("keeps mixed passive and active listeners separate and pools homogeneous listeners", () => {
     const fake = createFakeTarget();
     const target = fake as unknown as Window;
 
     const offTouch = addGlobalListener(target, "touchstart", () => {}, { passive: false });
     expect(fake.attachments).toEqual([{ type: "touchstart", options: { capture: false, passive: false } }]);
     offTouch();
-    expect(fake.detachments).toEqual([{ type: "touchstart", options: undefined }]);
+    expect(fake.detachments).toEqual([{ type: "touchstart", options: { capture: false } }]);
 
     fake.attachments.length = 0;
     fake.detachments.length = 0;
@@ -141,15 +186,17 @@ describe("global-event-hub", () => {
     expect(fake.attachments).toEqual([{ type: "wheel", options: { capture: true, passive: true } }]);
 
     const offActive = addGlobalListener(target, "wheel", () => {}, { capture: true, passive: false });
-    expect(fake.detachments).toEqual([{ type: "wheel", options: { capture: true } }]);
+    expect(fake.detachments).toEqual([]);
+    expect(getGlobalListenerStats(target).nativeCount).toBe(2);
     expect(fake.attachments).toEqual([
       { type: "wheel", options: { capture: true, passive: true } },
       { type: "wheel", options: { capture: true, passive: false } },
     ]);
 
-    // Removing the active subscriber downgrades the shared bucket back to passive.
+    // Removing the active subscriber leaves the original passive DOM listener attached.
     offActive();
-    expect(fake.attachments.at(-1)).toEqual({ type: "wheel", options: { capture: true, passive: true } });
+    expect(fake.detachments).toEqual([{ type: "wheel", options: { capture: true } }]);
+    expect(getGlobalListenerStats(target).nativeCount).toBe(1);
 
     offPassive();
     expect(fake.native.get("wheel:1")?.size).toBe(0);
