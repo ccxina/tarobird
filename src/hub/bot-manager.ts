@@ -228,15 +228,16 @@ export class BotManager {
     // refreshEnvironment() just did the one registry query this re-detect needs.
     await this.ensureDiscovery({ forceRefresh, registryRefreshed: true, allowStale: true });
     const ids = Object.keys(this.engineBinaries()) as Exclude<InstanceEngine, "custom-acp">[];
-    const deepseekConfigSource: options.deepseekConfigSource ?? "web", engines = await Promise.all(ids.map(async id => {
+    const deepseekConfigSource = options.deepseekConfigSource ?? "web";
+    const engines = await Promise.all(ids.map(async id => {
       const { readAt: _readAt, stale: _stale, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource }, true);
       return entry;
     }));
     if (options.includeCustomAgents) {
       const customAgents = this.customAgents.list().agents;
-      return { engines, customAgents };
+      return { engines, customAgents, deepseekConfigSource };
     }
-    return { engines };
+    return { engines, deepseekConfigSource };
   }
   async restore(): Promise<void> {
     await this.refreshEnvironment();

@@ -366,10 +366,12 @@ export class WorkbenchBroker {
       ? workbenchTargetSchema.safeParse({ ...receipt.target, tabId: body.tabId }) : undefined;
     const opened = request.operation === "design.open" && receipt.status === "applied" ? workbenchDesignOpenResultSchema.safeParse(body) : undefined;
     const creation = createdTarget?.success && createdTarget.data.tabId ? { result: { tabId: createdTarget.data.tabId } } : opened?.success ? { result: opened.data } : {};
-    if (inserted) const value = JSON.stringify({ ...journal, receipt: { ...summary, ...creation }, ...(screenshotId ? {screenshotId} : {}) } satisfies Journal);
-    if (!journal.readOnly && !journal.sourceMessageId && receipt.status === "applied" && receipt.saved) {
-      await this.store.db.transaction(() => settleSavedWorkbenchMutation(this.store.db, journalKey, value));
-    } else await this.run("UPDATE meta SET value=? WHERE key=?", [value, journalKey]);
+    if (inserted) {
+      const value = JSON.stringify({ ...journal, receipt: { ...summary, ...creation }, ...(screenshotId ? {screenshotId} : {}) } satisfies Journal);
+      if (!journal.readOnly && !journal.sourceMessageId && receipt.status === "applied" && receipt.saved) {
+        await this.store.db.transaction(() => settleSavedWorkbenchMutation(this.store.db, journalKey, value));
+      } else await this.run("UPDATE meta SET value=? WHERE key=?", [value, journalKey]);
+    }
     await actor.validate(); return receipt;
   }
 }

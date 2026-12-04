@@ -17,6 +17,7 @@ import {
   effectiveConversationModel,
   formatConversationEffortOption,
   useConversationEffortState,
+  type PreparedConversationCatalog,
 } from "./ConversationEffortDialog.js";
 import { t, useLocale } from "./i18n.js";
 import "./composer-model-controls.css";
@@ -27,6 +28,13 @@ import { ComposerSpeedButton } from "./SpeedControl.js";
 type Picker = "model" | "effort";
 const CODEX_PICKER_REFRESH_MS = 5_000;
 type ModelChoice = Pick<ModelSettings, "model" | "effort">;
+
+function codexCatalogError(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  if (error.message === "codex_catalog_unsupported") return t("此主机或 Bot 尚不支持读取 Codex CLI 模型目录。");
+  if (error.message === "model_catalog_unavailable") return t("未能完整读取主机的 Codex CLI 模型目录。请检查 Codex 配置后重试。");
+  return undefined;
+}
 
 /** Quick model & reasoning effort controls in the composer (#343).
  * When `globalChanges` is OFF (default), edits apply strictly to the current conversation.
@@ -98,10 +106,63 @@ export function ComposerModelControls({
       : modelTitle;
 
   function open(next: Picker) {
-    if (!owner || !online || saving) return;
+    if (!owner || saving) return;
     setNotice("");
     setOpenedAt(performance.now());
     setPicker(previous => previous === next ? undefined : next);
+  }
+
+  function renderConversationMenu(catalog?: PreparedConversationCatalog) {
+    return <>
+    {picker === "model" && owner && perConversationModel && conversation && (
+      <ConversationModelMenu
+        key={`conv-model:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
+        catalog={catalog}
+        id={id}
+        connection={connection}
+        conversation={conversation}
+        bot={bot}
+        online={online}
+        globalChanges={globalChanges}
+        trigger={modelTrigger}
+        close={() => setPicker(undefined)}
+        onSaving={setSaving}
+        saved={(next) => {
+          restoreFocus.current = modelTrigger.current;
+          setNotice(globalChanges
+            ? t("已全局将此 Bot 及全部对话模型设为 {0}", next || t("引擎默认模型"))
+            : next
+              ? t("此对话模型已设为 {0}", next)
+              : t("此对话已恢复使用 Bot 默认模型"));
+        }}
+      />
+    )}
+
+    {picker === "effort" && owner && perConversationEffort && conversation && (
+      <ConversationEffortMenu
+        key={`conv-effort:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
+        catalog={catalog}
+        id={id}
+        connection={connection}
+        conversation={conversation}
+        bot={bot}
+        online={online}
+        globalChanges={globalChanges}
+        trigger={effortTrigger}
+        close={() => setPicker(undefined)}
+        onSaving={setSaving}
+        saved={(next) => {
+          restoreFocus.current = effortTrigger.current;
+          setNotice(globalChanges
+            ? t("已全局将此 Bot 及全部对话思考强度设为 {0}", next || t("跟随引擎默认"))
+            : next
+              ? t("此对话思考强度已设为 {0}", next)
+              : t("此对话已恢复使用 Bot 默认思考强度"));
+        }}
+      />
+    )}
+
+    </>;
   }
 
   return <div className="composer-model-controls" role="group" aria-label={t("Bot 设置")}>
@@ -136,58 +197,23 @@ export function ComposerModelControls({
     <ComposerSpeedButton connection={connection} bot={bot} conversationId={conversationId} online={online} owner={owner} available={speedAvailable} refreshKey={speedRefreshKey}/>
     <span className="screen-reader-only" role="status">{notice}</span>
 
-    {picker === "model" && owner && perConversationModel && conversation && (
-      <ConversationModelMenu
-        key={`conv-model:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
-        id={id}
-        connection={connection}
-        conversation={conversation}
-        bot={bot}
-        online={online}
-        globalChanges={globalChanges}
-        trigger={modelTrigger}
-        close={() => setPicker(undefined)}
-        onSaving={setSaving}
-        saved={(next) => {
-          restoreFocus.current = modelTrigger.current;
-          setNotice(globalChanges
-            ? t("已全局将此 Bot 及全部对话模型设为 {0}", next || t("引擎默认模型"))
-            : next
-              ? t("此对话模型已设为 {0}", next)
-              : t("此对话已恢复使用 Bot 默认模型"));
-        }}
-      />
+    {bot.engine !== "codex" && renderConversationMenu()}
+    {owner && (bot.engine === "codex" || (picker && !(picker === "model" ? perConversationModel : perConversationEffort))) && (
+      <ComposerModelMenu
+        key={bot.engine === "codex" ? `codex:${connection.state.user?.id}:${bot.id}` : picker}
+        id={id} picker={picker} openedAt={openedAt ?? 0} connection={connection} bot={bot} online={online}
+        renderScoped={picker && (picker === "model" ? perConversationModel : perConversationEffort) ? renderConversationMenu : undefined}
+        trigger={picker === "model" ? modelTrigger : effortTrigger} close={() => setPicker(undefined)} onSaving={setSaving}
+        saved={data => {
+          restoreFocus.current = (picker === "model" ? modelTrigger : effortTrigger).current;
+          setNotice(t("已切换为 {0} · {1}", data.model || t("引擎默认模型"), botEffortLabel(data) || t("跟随默认")));
+        }}/>
     )}
-
-    {picker === "effort" && owner && perConversationEffort && conversation && (
-      <ConversationEffortMenu
-        key={`conv-effort:${conversation.id}:${bot.id}:${globalChanges ? "g" : "c"}`}
-        id={id}
-        connection={connection}
-        conversation={conversation}
-        bot={bot}
-        online={online}
-        globalChanges={globalChanges}
-        trigger={effortTrigger}
-        close={() => setPicker(undefined)}
-        onSaving={setSaving}
-        saved={(next) => {
-          restoreFocus.current = effortTrigger.current;
-          setNotice(globalChanges
-            ? t("已全局将此 Bot 及全部对话思考强度设为 {0}", next || t("跟随引擎默认"))
-            : next
-              ? t("此对话思考强度已设为 {0}", next)
-              : t("此对话已恢复使用 Bot 默认思考强度"));
-        }}
-      />
-    )}
-
-    {owner && (picker || bot.engine === "codex") &&
-      <ComposerModelMenu key={bot.engine === "codex" ? `codex:${connection.state.user?.id}:${bot.id}` : picker} id={id} picker={((picker === "model" && perConversationModel) || (picker === "effort" && perConversationEffort)) ? undefined : picker} openedAt={openedAt ?? 0} connection={connection} bot={bot} online={online} trigger={picker === "model" ? modelTrigger : effortTrigger} close={() => setPicker(undefined)} onSaving={setSaving} saved={data => { restoreFocus.current = (picker === "model" ? modelTrigger : effortTrigger).current; setNotice(t("已切换为 {0} · {1}", data.model || t("引擎默认模型"), botEffortLabel(data) || t("跟随默认"))); }}/>}
   </div>;
 }
 
-function ConversationModelMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved }: {
+function ConversationModelMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved, catalog }: {
+  catalog?: PreparedConversationCatalog;
   id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean; globalChanges: boolean;
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (model: string) => void;
 }) {
@@ -196,6 +222,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
     conversation,
     bot,
     online,
+    catalog,
   });
   const [search, setSearch] = useState("");
   useEffect(() => { onSaving(saving); return () => onSaving(false); }, [saving, onSaving]);
@@ -258,7 +285,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
           type="button"
           data-menu-keep=""
           aria-pressed={globalChanges ? (settings?.model ?? botDefault) === "" && !override : !override}
-          disabled={saving || (globalChanges ? (!online || defaultUnavailable) : (!online && !override))}
+          disabled={saving || (online && error !== undefined) || (globalChanges ? (!online || defaultUnavailable) : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
@@ -276,7 +303,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
             type="button"
             data-menu-keep=""
             aria-pressed={pressed}
-            disabled={busy || !online}
+            disabled={busy || !online || error !== undefined}
             onClick={() => void choose(option.id)}
           >
             <span className="quick-setting-check">{pressed && <Check size={14}/>}</span>
@@ -285,10 +312,10 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
         );
       })}
       {settings && !shownOptions.length && !catalogBlocked && <p className="desktop-menu-note" role="status">{t("没有匹配的模型")}</p>}
-      {busy && <p className="desktop-menu-note" role="status"><LoaderCircle size={14} className="spin"/>{saving ? t("保存中…") : t("正在读取…")}</p>}
+      {busy && <p className="desktop-menu-note" role="status">{(saving || !catalog) && <LoaderCircle size={14} className="spin"/>}{saving ? t("保存中…") : t("正在读取…")}</p>}
       {error !== undefined && (
         <>
-          <p className="quick-setting-error" role="alert">{conversationModelErrorText(error)}</p>
+          <p className="quick-setting-error" role="alert">{(catalog && codexCatalogError(error)) ?? conversationModelErrorText(error)}</p>
           <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
         </>
       )}
@@ -305,7 +332,8 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
   </DesktopMenuPortalContext.Provider>;
 }
 
-function ConversationEffortMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved }: {
+function ConversationEffortMenu({ id, connection, conversation, bot, online, globalChanges, trigger, close, onSaving, saved, catalog }: {
+  catalog?: PreparedConversationCatalog;
   id: string; connection: HubConnection; conversation: Conversation; bot: Bot; online: boolean; globalChanges: boolean;
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (effort: EffortValue) => void;
 }) {
@@ -314,6 +342,7 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
     conversation,
     bot,
     online,
+    catalog,
   });
   useEffect(() => { onSaving(saving); return () => onSaving(false); }, [saving, onSaving]);
   useEffect(() => {
@@ -401,10 +430,10 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
         <p className="desktop-menu-note" role="status">{t("当前模型不支持调节思考强度")}</p>
       )}
-      {busy && <p className="desktop-menu-note" role="status"><LoaderCircle size={14} className="spin"/>{saving ? t("保存中…") : t("正在读取…")}</p>}
+      {busy && <p className="desktop-menu-note" role="status">{(saving || !catalog) && <LoaderCircle size={14} className="spin"/>}{saving ? t("保存中…") : t("正在读取…")}</p>}
       {error !== undefined && (
         <>
-          <p className="quick-setting-error" role="alert">{conversationEffortErrorText(error)}</p>
+          <p className="quick-setting-error" role="alert">{(catalog && codexCatalogError(error)) ?? conversationEffortErrorText(error)}</p>
           <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
         </>
       )}
@@ -421,7 +450,8 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
   </DesktopMenuPortalContext.Provider>;
 }
 
-function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trigger, close, onSaving, saved: announce }: {
+function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trigger, close, onSaving, saved: announce, renderScoped }: {
+  renderScoped?: (catalog: PreparedConversationCatalog) => React.ReactNode;
   id: string; picker?: Picker; openedAt: number; connection: HubConnection; bot: Bot; online: boolean;
   trigger: RefObject<HTMLButtonElement | null>; close: () => void; onSaving: (value: boolean) => void; saved: (data: ModelSettings) => void;
 }) {
@@ -487,10 +517,14 @@ function ComposerModelMenu({ id, picker, openedAt, connection, bot, online, trig
   }, [confirmingSave, data]);
 
   if (!picker) return null;
+  if (renderScoped && catalogView) {
+    return renderScoped({ view: catalogView, settings: usable?.data,
+      busy: online && !usable && error === undefined, error, reload: () => read(true) });
+  }
   return <ComposerModelChoices key={picker} {...{ id, picker, bot, online, trigger, close, attempt, saving, error }}
     data={codex ? usable?.data : data ?? undefined}
     busy={codex ? saving || online && !usable && error === undefined : busy}
-    load={() => read(codex)}
+    load={() => read(codex || bot.engine === "deepseek")}
     save={(next) => {
       if (codex) setChecked({ scope, advertised, refresh: false });
       return save(next);
@@ -543,10 +577,9 @@ function ComposerModelChoices({ id, picker, bot, online, trigger, close, data, b
       {data && picker === "model" && !shownOptions.length && <p className="desktop-menu-note" role="status">{t("没有匹配的模型")}</p>}
       {data && picker === "effort" && (defaultOnly ? <p className="desktop-menu-note" role="status">{t("由模型决定")}</p> : levels.map(level => <button key={level} type="button" data-menu-keep="" aria-pressed={effort === level} disabled={disabled || defaultUnavailable && selected?.id === ""} onClick={() => choose(level === effort ? { model: data.model, effort: data.effort } : selectModelEffort(selected, data.model, level))}><span className="quick-setting-check">{effort === level && <Check size={14}/>}</span><span className="desktop-menu-label">{data.engine === "deepseek" && level === "off" ? t("关闭推理（off）") : level || t("跟随默认")}</span></button>))}
       {busy && <p className="desktop-menu-note" role="status">{(saving || bot.engine !== "codex") && <LoaderCircle size={14} className="spin"/>}{saving ? t("保存中…") : t("正在读取…")}</p>}
-      {error !== undefined && <><p className="quick-setting-error" role="alert">{error instanceof Error && error.message === "codex_catalog_unsupported" ? t("此主机或 Bot 尚不支持读取 Codex CLI 模型目录。") :
-        bot.engine === "codex" && error instanceof Error && error.message === "model_catalog_unavailable" ? t("未能完整读取主机的 Codex CLI 模型目录。请检查 Codex 配置后重试。") :
-        modelSettingsErrorText(error, data && attempt.current ? { engine: data.engine, ...attempt.current, choices: data.choices } : undefined)}</p><button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(bot.engine === "deepseek")}>{t("重新读取")}</button></>}
-      {error === undefined && (data?.engine === "pi" || data?.engine === "omp" || data?.engine === "deepseek") && data.catalogStatus !== "ready" && <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(bot.engine === "deepseek")}>{t("重新读取")}</button>}
+      {error !== undefined && <><p className="quick-setting-error" role="alert">{(bot.engine === "codex" ? codexCatalogError(error) : undefined) ??
+        modelSettingsErrorText(error, data && attempt.current ? { engine: data.engine, ...attempt.current, choices: data.choices } : undefined)}</p><button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button></>}
+      {error === undefined && (data?.engine === "pi" || data?.engine === "omp" || data?.engine === "deepseek") && data.catalogStatus !== "ready" && <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>}
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
       <p className="quick-setting-scope">{bot.engine === "pi" ? t("修改 Bot 默认会用于后续任务；/model 只调整当前对话") : t("{0} · 所有对话共用，下次任务生效", bot.name)}</p>
     </DesktopMenu>

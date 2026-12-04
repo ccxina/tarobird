@@ -125,7 +125,16 @@ export function activeModelConversationEffortLevels(
   return nonEmpty;
 }
 
-export function useConversationEffortState({ connection, conversation, bot, online, active = true }: {
+export type PreparedConversationCatalog = {
+  settings?: ModelSettings;
+  view: string;
+  busy: boolean;
+  error?: unknown;
+  reload: () => Promise<void>;
+};
+
+export function useConversationEffortState({ connection, conversation, bot, online, active = true, catalog }: {
+  catalog?: PreparedConversationCatalog;
   connection: HubConnection;
   conversation: Conversation;
   bot: Bot;
@@ -200,9 +209,9 @@ export function useConversationEffortState({ connection, conversation, bot, onli
   }, [active, bot.id, connection]);
 
   useEffect(() => {
-    if (!active || !online) return;
+    if (!active || !online || catalog) return;
     void load();
-  }, [active, online, load]);
+  }, [active, online, load, catalog]);
 
   const saveModel = useCallback(async (model: string, scope: ConversationSettingScope = "conversation"): Promise<Conversation | undefined> => {
     if (saving) return undefined;
@@ -211,6 +220,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     try {
       return await connection.setConversationModel(conversation.id, bot.id, model, {
         scope,
+        ...(catalog?.settings ? { catalog: { view: catalog.view, revision: catalog.settings.revision } } : {}),
         signal: timeoutSignal(20_000),
       });
     } catch (err) {
@@ -219,7 +229,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving]);
+  }, [bot.id, connection, conversation.id, saving, catalog]);
 
   const save = useCallback(async (effort: EffortValue, scope: ConversationSettingScope = "conversation"): Promise<Conversation | undefined> => {
     if (saving) return undefined;
@@ -228,6 +238,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     try {
       return await connection.setConversationEffort(conversation.id, bot.id, effort, {
         scope,
+        ...(catalog?.settings ? { catalog: { view: catalog.view, revision: catalog.settings.revision } } : {}),
         signal: timeoutSignal(20_000),
       });
     } catch (err) {
@@ -236,9 +247,9 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving]);
+  }, [bot.id, connection, conversation.id, saving, catalog]);
 
-  return { settings, botModelOverrides, loading, saving, error, load, save, saveModel };
+  return { settings: catalog ? catalog.settings : settings, botModelOverrides, loading: catalog ? catalog.busy : loading, saving, error: error ?? catalog?.error, load: catalog ? () => { setError(undefined); return catalog.reload(); } : load, save, saveModel };
 }
 
 export function ConversationModelDialog({ connection, conversation, bot, online, globalChanges = false, returnFocus, close }: {

@@ -583,7 +583,7 @@ export class RemoteScreenViewer {
     return this.sendInput(event);
   }
   private sendInput(event: ScreenInputEvent) {
-    if (!this.canReleaseInput(event) && !this.canInput()) return false;
+    if (!this.lease || !this.picture || (!this.canReleaseInput(event) && !this.canInput())) return false;
     if (event.kind === "key") { if (event.down) this.heldKeys.add(event.code); else this.heldKeys.delete(event.code); }
     else if (event.kind === "button") { if (event.down) this.heldButtons.add(event.button); else this.heldButtons.delete(event.button); }
     if (this.leaseInputTransport === "udp_datachannel") {

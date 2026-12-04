@@ -90,7 +90,7 @@ import { PI_SESSION_CAPABILITY, piSessionChangeSchema, piSessionSnapshotSchema, 
 import { SPEED_SETTINGS_CAPABILITY, speedPatchSchema, speedResultSchema } from "../client-protocol/speed.js";
 import { deviceActionProofSchema } from "../client-protocol/device-actions.js";
 import { conversationEffortPatchSchema, effortPatchSchema, effortResultSchema, type EffortValue } from "../client-protocol/effort.js";
-import { MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, conversationModelPatchSchema, deepSeekDefaultUnavailable, modelPatchSchema, modelResultSchema, type ModelSettings } from "../client-protocol/model.js";
+import { MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, codexPickerResultSchema, conversationModelPatchSchema, deepSeekDefaultUnavailable, modelPatchSchema, modelResultSchema, type ModelSettings } from "../client-protocol/model.js";
 import { HubAvatars } from "./avatars.js";
 import { avatarTargetSchema } from "../client-protocol/avatars.js";
 import { readCollaboration, saveCollaboration } from "./collaboration.js";
@@ -1804,6 +1804,39 @@ export class HubServer {
         await this.store.appendBotEvent(botId, action.conversation_id, "turn.state", { actionId: action.id, result });
       }
     } finally { this.actionDispatch.delete(botId); }
+  }
+  private conversationSettingsRpc(botId: string, owner: string, query: URLSearchParams, token?: string | null) {
+    const viewId = query.get("view");
+    const revision = query.get("catalogRevision");
+    type Method = "model.get" | "model.set" | "effort.get" | "effort.set";
+    type Patch = { revision?: string; model?: string; effort?: EffortValue };
+    if (viewId === null && revision === null) {
+      return (method: Method, patch: Patch) => this.callBot(botId, method, patch, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS);
+    }
+    if (!token || !z.uuid().safeParse(viewId).success || !modelPatchSchema.shape.revision.safeParse(revision).success) {
+      throw new HubError("model_conflict", 409);
+    }
+    const view = hashSecret(JSON.stringify([token, viewId]));
+    const gateway = this.bots.get(botId);
+    let latest: ModelSettings | undefined;
+    return async (method: Method, patch: Patch): Promise<Json> => {
+      if (!gateway?.ready || this.bots.get(botId) !== gateway) throw new HubError("bot_offline", 503);
+      if (!gateway.codexPicker) throw new HubError("codex_catalog_unsupported", 409);
+      const write = method.endsWith(".set");
+      const params = write
+        ? { owner, view, patch: { ...patch, model: patch.model ?? latest?.model } }
+        : { owner, view, verifyForWrite: !latest };
+      const result = codexPickerResultSchema.parse(await this.callBot(botId,
+        write ? "model.codexCatalog.set" : "model.codexCatalog.get", params, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+      if (this.bots.get(botId) !== gateway) throw new HubError("bot_offline", 503);
+      if (!result.ok) throw new HubError(result.error, 409);
+      if (!result.settings || (!latest && result.settings.revision !== revision)) throw new HubError("model_conflict", 409);
+      latest = result.settings;
+      if (method.startsWith("model.")) return { ok: true, settings: latest };
+      const { scope, revision: nextRevision, engine, model, effort, activeTurns } = latest;
+      const choices = latest.choices.find(choice => choice.id === model)?.efforts ?? latest.customEfforts;
+      return { ok: true, settings: { scope, revision: nextRevision, engine, model, effort, activeTurns, choices } };
+    };
   }
   private callBot(botId: string, method: string, params: unknown, timeoutMs = BOT_RPC_TIMEOUT_MS): Promise<Json> {
     const connection = this.bots.get(botId);
@@ -3895,7 +3928,7 @@ export class HubServer {
           await reply(200, result.settings); return;
         }
         const patch = modelPatchSchema.parse(await this.jsonBody(req));
-        const operation = (this.effortOperations.get(botId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        await this.runBotSettingsOperation(botId, async () => {
           await validate();
           if (this.bots.get(botId) !== connection) throw new HubError("bot_offline", 503);
           const result = codexPickerResultSchema.parse(await this.callBot(botId, "model.codexCatalog.set",
@@ -3907,9 +3940,7 @@ export class HubServer {
           await this.broadcastBotStatus(botId);
           await this.store.audit("bot.model_updated", session.deviceId, { botId, model: value, effort });
           await reply(200, result.settings);
-        });
-        this.effortOperations.set(botId, operation);
-        try { await operation; } finally { if (this.effortOperations.get(botId) === operation) this.effortOperations.delete(botId); }
+        }, true, true);
         return;
       }
       const model = route.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/model$/);
@@ -4001,6 +4032,7 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
+        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token);
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
@@ -4012,7 +4044,7 @@ export class HubServer {
           };
 
           if (scope === "global") {
-            const getRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            const getRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!getRes.ok) throw new HubError(getRes.error, 409);
             const settings = getRes.settings;
             if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
@@ -4031,19 +4063,14 @@ export class HubServer {
             // overwrite another Bot's concurrent group-chat edits (#343).
             let setRes: Extract<z.infer<typeof modelResultSchema>, { ok: true }>;
             try {
-              const rawSet = modelResultSchema.parse(await this.callBot(
-                botId,
-                "model.set",
-                { revision: settings.revision, model: input.model, effort: nextBotEffort },
-                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-              ));
+              const rawSet = modelResultSchema.parse(await settingsRpc("model.set", { revision: settings.revision, model: input.model, effort: nextBotEffort }));
               if (!rawSet.ok) throw new HubError(rawSet.error, 409);
               setRes = rawSet;
             } catch (err) {
               if (err instanceof HubError && (err.status >= 400 && err.status < 500 || this.confirmedGatewayTimeouts.has(err))) throw err;
               // Lost/unknown Gateway ack: probe live Gateway state once to distinguish
               // committed vs uncommitted before deciding whether to finalize SQLite.
-              const probe = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+              const probe = await settingsRpc("model.get", {})
                 .then((raw) => modelResultSchema.parse(raw))
                 .catch(() => undefined);
               if (probe?.ok && probe.settings.revision !== settings.revision
@@ -4077,12 +4104,7 @@ export class HubServer {
             } catch (dbErr) {
               // SQLite rolled back cleanly (bots & conversations untouched); compensate Gateway
               // back to its prior committed model/effort so config.json stays consistent.
-              await this.callBot(
-                botId,
-                "model.set",
-                { revision: setRes.settings.revision, model: settings.model, effort: settings.effort },
-                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-              ).catch(() => undefined);
+              await settingsRpc("model.set", { revision: setRes.settings.revision, model: settings.model, effort: settings.effort }).catch(() => undefined);
               throw dbErr;
             }
             await this.broadcastBotStatus(botId);
@@ -4101,7 +4123,7 @@ export class HubServer {
 
           let isEffortSupported: ((eff: Exclude<EffortValue, "">) => boolean) | undefined;
           if (input.model) {
-            const getRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            const getRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!getRes.ok) throw new HubError(getRes.error, 409);
             const settings = getRes.settings;
             if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
@@ -4127,7 +4149,7 @@ export class HubServer {
             // compatible with the Bot's default model when the Bot is online.
             const currentConv = await this.store.conversation(userId, conversationId);
             if (currentConv.effortOverrides?.[botId]) {
-              const getRes = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+              const getRes = await settingsRpc("model.get", {})
                 .then((raw) => modelResultSchema.parse(raw))
                 .catch(() => undefined);
               if (getRes?.ok) {
@@ -4160,6 +4182,7 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
+        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token);
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
@@ -4167,7 +4190,7 @@ export class HubServer {
           if (!bot) throw new HubError("bot_forbidden", 403);
 
           if (scope === "global") {
-            const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!modelRes.ok) throw new HubError(modelRes.error, 409);
             const settings = modelRes.settings;
             if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
@@ -4193,17 +4216,12 @@ export class HubServer {
             }
             let setRes: Extract<z.infer<typeof effortResultSchema>, { ok: true }>;
             try {
-              const rawSet = effortResultSchema.parse(await this.callBot(
-                botId,
-                "effort.set",
-                { revision: settings.revision, effort: input.effort },
-                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-              ));
+              const rawSet = effortResultSchema.parse(await settingsRpc("effort.set", { revision: settings.revision, effort: input.effort }));
               if (!rawSet.ok) throw new HubError(rawSet.error, 409);
               setRes = rawSet;
             } catch (err) {
               if (err instanceof HubError && (err.status >= 400 && err.status < 500 || this.confirmedGatewayTimeouts.has(err))) throw err;
-              const probe = await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
+              const probe = await settingsRpc("effort.get", {})
                 .then((raw) => effortResultSchema.parse(raw))
                 .catch(() => undefined);
               if (probe?.ok && probe.settings.revision !== settings.revision && probe.settings.effort === input.effort) {
@@ -4231,12 +4249,7 @@ export class HubServer {
               );
               await this.store.db.run("DELETE FROM meta WHERE key=?", [`pending-global-clear:${botId}:effort`]).catch(() => undefined);
             } catch (dbErr) {
-              await this.callBot(
-                botId,
-                "effort.set",
-                { revision: setRes.settings.revision, effort: settings.effort },
-                BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS,
-              ).catch(() => undefined);
+              await settingsRpc("effort.set", { revision: setRes.settings.revision, effort: settings.effort }).catch(() => undefined);
               throw dbErr;
             }
             await this.broadcastBotStatus(botId);
@@ -4260,7 +4273,7 @@ export class HubServer {
             // Validate against this conversation's EFFECTIVE model (model override or Bot default),
             // not only the Bot default model (#343).
             if (effectiveOverrideModel) {
-              const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+              const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
               if (!modelRes.ok) throw new HubError(modelRes.error, 409);
               if (modelRes.settings.engine === "deepseek" && modelRes.settings.catalogStatus === "unavailable") {
                 throw new HubError("effort_catalog_unavailable", 409);
@@ -4271,7 +4284,7 @@ export class HubServer {
                 throw new HubError("effort_incompatible", 409);
               }
             } else {
-              const result = effortResultSchema.parse(await this.callBot(botId, "effort.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+              const result = effortResultSchema.parse(await settingsRpc("effort.get", {}));
               if (!result.ok) throw new HubError(result.error, 409);
               if (result.settings.engine === "deepseek" && result.settings.catalogStatus === "unavailable") {
                 throw new HubError("effort_catalog_unavailable", 409);
@@ -4284,7 +4297,7 @@ export class HubServer {
             // Resetting to "Use Bot default" makes this conversation inherit the Bot's current
             // default effort: validate that inherited effort against this conversation's model
             // override so resetting cannot leave an unrunnable combination (#343).
-            const modelRes = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+            const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!modelRes.ok) throw new HubError(modelRes.error, 409);
             const inheritedEffort = modelRes.settings.effort;
             if (inheritedEffort) {

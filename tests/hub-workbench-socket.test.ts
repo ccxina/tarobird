@@ -142,7 +142,7 @@ describe('workbench signed socket and API boundary',()=>{
     peer.send({type:'message.send',conversationId,clientMsgId:'prior-context',text:'Earlier board',attachments:[],workbench:{target}});await peer.next('message.ack');
     const previous=await receive('take-prior');expect(previous.workbench.target).toEqual(target);
     worker.send({type:'instance.request',id:'finish-prior',method:'ack',params:{messageId:previous.message.id}});await worker.next('instance.result');
-    await hub.store.db.run('UPDATE meta SET value=? WHERE key=?',[JSON.stringify({entries:WORKBENCH_HISTORY_LIMITS.maxEntries,bytes:1000,cleanedAt:Date.now()}),'workbench-history-budget-v1']);
+    await hub.store.db.run('UPDATE meta SET value=? WHERE key=?',[JSON.stringify({version:2,entries:WORKBENCH_HISTORY_LIMITS.maxEntries,bytes:1000,cleanedAt:Date.now()}),'workbench-history-budget-v1']);
     const frame={type:'message.send',conversationId,clientMsgId:'full-budget',text:'Please send this',attachments:[],workbench:{target}};
     peer.send(frame);
     const ack=await peer.next('message.ack');expect(ack).toMatchObject({clientMsgId:frame.clientMsgId,workbenchContextOmitted:'history_limit'});

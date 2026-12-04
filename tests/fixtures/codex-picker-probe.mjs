@@ -16,6 +16,7 @@ for await (const line of createInterface({input:process.stdin})) {
   if (request.method === "initialize") respond(request.id, {userAgent: "tarocub/0.173.0 fixture"});
   if (request.method !== "model/list") continue;
   appendFileSync(path.join(home, "probe-count"), "list\n");
+  appendFileSync(path.join(home, "probe-cwds"), JSON.stringify(process.cwd()) + "\n");
   if (simulated === "error" || (simulated === "partial" && request.params?.cursor)) {
     process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: request.id, error: {code: -32001, message: "Fixture listing failed"}}) + "\n");
     continue;

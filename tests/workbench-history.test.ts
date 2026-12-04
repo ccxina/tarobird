@@ -47,7 +47,7 @@ it('updates the accounting row without rescanning historical rows on every ordin
 
 it('sends chat without context at capacity, retaining the omission receipt and exact retry identity across restart',async()=>{
   const workbench={target:{deviceId:'desktop',windowId:'window',tabId:'board'},kind:'whiteboard' as const};
-  await store.db.run('INSERT INTO meta(key,value) VALUES(?,?)',['workbench-history-budget-v1',JSON.stringify({entries:WORKBENCH_HISTORY_LIMITS.maxEntries,bytes:1000,cleanedAt:Date.now()})]);
+  await store.db.run('INSERT INTO meta(key,value) VALUES(?,?)',['workbench-history-budget-v1',JSON.stringify({version:2,entries:WORKBENCH_HISTORY_LIMITS.maxEntries,bytes:1000,cleanedAt:Date.now()})]);
   const input={conversationId,clientMsgId:'full-history',text:'Send this message',attachments:[],workbench};
   const sent=await store.sendMessage('owner',input);
   expect(sent).toMatchObject({duplicate:false,workbenchContextOmitted:'history_limit'});

@@ -124,7 +124,7 @@ it("keeps workspaces apart only for the engines that read one, and passes the De
   expect(calls).toHaveLength(3);
   calls[1]!.resolve(answer("pa")); calls[2]!.resolve(answer("pb")); await Promise.all([pa, pb]);
   const ds = cache.get("deepseek", env, "dsh", undefined); await settle();
-  expect(calls[3]!.options).toEqual({ reread: true, deepseekCatalogHome: path.join(root, "catalog") });
+  expect(calls[3]!.options).toEqual({ reread: true, deepseekCatalogHome: path.join(root, "catalog"), deepseekConfigSource: "web" });
   calls[3]!.resolve(answer("d")); await ds;
 });
 

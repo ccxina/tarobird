@@ -16,7 +16,7 @@ const menu = (page: Page) => page.locator(".composer-settings-menu");
 const trigger = (page: Page) => page.locator(".host-workspace:not([hidden]) .composer-model-trigger");
 const alternatives = (page: Page) => menu(page).locator("button[aria-pressed]:enabled");
 const choice = (page: Page, model: string) => menu(page).getByRole("button", { name: new RegExp(`^${model}(?: |$)`) });
-const routePattern = "**/api/bots/alpha/codex-model*";
+const routePattern = /\/api\/(?:bots\/alpha\/codex-model|conversations\/[^/?]+\/model)(?:\?|$)/;
 
 test("a held first read opens a quiet cold Codex menu and submits no speculative write", async ({page}) => {
   const release = Promise.withResolvers<void>();
@@ -40,7 +40,8 @@ test("a held first read opens a quiet cold Codex menu and submits no speculative
     await expect(choice(page, "fixture-alpha-model")).toBeEnabled();
     await choice(page, "gpt-6-luna").click();
     await expect(menu(page)).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna", effort:"high"});
+    expect((await f.hub.store.conversation("owner", f.direct.id)).modelOverrides?.alpha).toBe("gpt-6-luna");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol", effort:"high"});
     expect({writes, inactive}).toEqual({writes:1, inactive:0});
     expect(await f.probes()).toBe(1);
   } finally { release.resolve(); await f.dispose(); }
@@ -79,7 +80,8 @@ test("a saved provider catalog is usable in a new chat and after reloading with 
     await trigger(page).click();
     await choice(page, "fixture-alpha-model").click();
     await expect(menu(page)).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:"fixture-alpha-model"});
+    expect((await f.hub.store.conversation("owner", chat.id)).modelOverrides?.alpha).toBe("fixture-alpha-model");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol"});
     expect(await f.probes()).toBe(1);
   } finally { await f.dispose(); release.resolve(); }
 });
@@ -115,7 +117,8 @@ test("an opaque account gets a fresh catalog in each composer and can still save
     await expect(choice(page, "fixture-alpha-model")).toBeEnabled();
     await choice(page, "fixture-alpha-model").click();
     await expect(menu(page)).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:"fixture-alpha-model"});
+    expect((await f.hub.store.conversation("owner", chat.id)).modelOverrides?.alpha).toBe("fixture-alpha-model");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol"});
   } finally { release.resolve(); await f.dispose(); }
 });
 
@@ -189,6 +192,7 @@ test("a newly empty native list clears a saved list and rejects an already submi
     release.resolve();
     await expect(menu(page).getByRole("alert")).toBeVisible();
     expect(status).toBe(409);
+    expect((await f.hub.store.conversation("owner", f.direct.id)).modelOverrides?.alpha).toBeUndefined();
     expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol", effort:"high"});
   } finally { release.resolve(); await peer.close(); await f.dispose(); }
 });
@@ -265,7 +269,8 @@ test("a held warm read cannot overwrite a confirmed save", async ({page}) => {
     await started.promise;
     await choice(page, "gpt-6-luna").click();
     await expect(menu(page)).toHaveCount(0);
-    expect(await f.config("alpha")).toMatchObject({model:"gpt-6-luna"});
+    expect((await f.hub.store.conversation("owner", f.direct.id)).modelOverrides?.alpha).toBe("gpt-6-luna");
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.1-sol"});
     release.resolve();
     await returned.promise;
     await trigger(page).click();
@@ -311,7 +316,8 @@ test("another paired Host with the same Bot ID starts without the previous Host'
     await expect(alternatives(page)).toHaveCount(0);
     expect(await f.probes()).toBe(1);
     release.resolve();
-    await expect(choice(page, "gpt-6-sol")).toHaveAttribute("aria-pressed", "true");
+    await expect(menu(page).getByRole("button", { name: /使用 Bot 默认.*gpt-6-sol/ })).toHaveAttribute("aria-pressed", "true");
+    await expect(choice(page, "gpt-6-sol")).toBeEnabled();
     expect(await f.probes()).toBe(2);
   } finally {
     release.resolve();

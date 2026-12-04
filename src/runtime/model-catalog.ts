@@ -98,7 +98,7 @@ async function legacyModelCatalog(engine: InstanceEngine, env: NodeJS.ProcessEnv
     for (const level of choice.efforts) discoveredEffortUnion.add(level);
   }
   const defaultEfforts = engine === "codex" && discoveredChoices.length > 0
-    ? (defaultDiscovered?.efforts ?? fixed[0]!.efforts.filter((level) => discoveredEffortUnion.has(level)))
+    ? fixed[0]!.efforts.filter(level => defaultDiscovered ? defaultDiscovered.efforts.includes(level) : discoveredEffortUnion.has(level))
     : fixed[0]!.efforts;
   const choices: ModelSettings["choices"] = [
     { id: "", ...(discovered.defaultLabel ? { label: discovered.defaultLabel } : {}), efforts: defaultEfforts },

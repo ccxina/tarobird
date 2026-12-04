@@ -2107,8 +2107,7 @@ export class HubDispatch {
     this.sweeping = this.sweepOnce().finally(() => { this.sweeping = undefined; });
     return this.sweeping;
   }
-  private async sweepOnce(): Promise<void> {
-    const generation = this.generation;
+  private async reconcileUncertainSweepPage(): Promise<void> {
     const { uncertainStopKeys, uncertainStatusKeys } = await this.db.serial(async () => {
       // Prioritize explicit pause/cancel uncertain starts on their own rotating bounded page
       // so retained read-only uncertain markers can never starve stop retries (#88).
@@ -2146,17 +2145,28 @@ export class HubDispatch {
     if (uncertainStatusKeys.length) {
       await Promise.allSettled(uncertainStatusKeys.map(row => this.reconcileUncertainStart(row.key.slice(UNCERTAIN_REMOTE_START_PREFIX.length))));
     }
-    const { rows, hasPendingNotices, hasPendingSummaries, hasQueuedBatches } = await this.db.serial(async () => {
+  }
+  private readSweepWork() {
+    return this.db.serial(async () => {
       const batch = await this.db.all<TicketRow>("SELECT * FROM dispatch_tickets WHERE status='working' AND id>? ORDER BY id LIMIT 64", [this.sweepCursor]);
       const rows = batch.length || !this.sweepCursor ? batch : await this.db.all<TicketRow>("SELECT * FROM dispatch_tickets WHERE status='working' ORDER BY id LIMIT 64");
       // One cheap existence probe for the rest of the sweep's work, so an idle
       // Host skips the source lookup, the summary scan and auto-advance.
-      const pending = await this.db.get<{ notices: number; summaries: number; queued: number }>(
-        "SELECT EXISTS(SELECT 1 FROM meta WHERE key LIKE ?) AS notices, EXISTS(SELECT 1 FROM meta WHERE key LIKE ?) AS summaries, EXISTS(SELECT 1 FROM dispatch_tickets WHERE batch_id IS NOT NULL AND status='queued' AND paused=0) AS queued",
-        [`${PENDING_NOTICE_PREFIX}%`, `${PENDING_BATCH_SUMMARY_PREFIX}%`],
+      const pending = await this.db.get<{ notices: number; summaries: number; queued: number; uncertain: number }>(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key LIKE ?) AS notices, EXISTS(SELECT 1 FROM meta WHERE key LIKE ?) AS summaries, EXISTS(SELECT 1 FROM dispatch_tickets WHERE batch_id IS NOT NULL AND status='queued' AND paused=0) AS queued, EXISTS(SELECT 1 FROM meta WHERE key GLOB ?) AS uncertain",
+        [`${PENDING_NOTICE_PREFIX}%`, `${PENDING_BATCH_SUMMARY_PREFIX}%`, `${UNCERTAIN_REMOTE_START_PREFIX}*`],
       );
-      return { rows, hasPendingNotices: !!pending?.notices, hasPendingSummaries: !!pending?.summaries, hasQueuedBatches: !!pending?.queued };
+      return { rows, uncertain: !!pending?.uncertain, hasPendingNotices: !!pending?.notices, hasPendingSummaries: !!pending?.summaries, hasQueuedBatches: !!pending?.queued };
     });
+  }
+  private async sweepOnce(): Promise<void> {
+    const generation = this.generation;
+    let work = await this.readSweepWork();
+    if (work.uncertain) {
+      await this.reconcileUncertainSweepPage();
+      work = await this.readSweepWork();
+    }
+    const { rows, hasPendingNotices, hasPendingSummaries, hasQueuedBatches } = work;
     this.sweepCursor = rows.at(-1)?.id ?? "";
     if (!rows.length && !hasPendingNotices && !hasPendingSummaries && !hasQueuedBatches) return;
     const source = await this.options.source();

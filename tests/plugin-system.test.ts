@@ -181,7 +181,8 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
     const prepared = await registry.prepareLocalDev(JSON.stringify(entry.manifest), entry.bundleHtml!);
     const id = prepared.manifest.id;
     await registry.installPreparedLocalDev(prepared);
-    await bundleStore.putBundle("scope-b", id, "Retain the other scope");
+    const retainedHash = await sha256Hex("Retain the other scope");
+    await bundleStore.putBundle("scope-b", id, "Retain the other scope", retainedHash);
 
     const started = completionGate();
     const write = completionGate();
@@ -203,8 +204,8 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
     expect(await rejectAfterAdmission).toMatchObject({ message: "plugin_uninstalling" });
     expect(registry.getPlugin(id)).toBeUndefined();
     expect(new PluginRegistry({ storage, bundleStore, scopeId: "scope-a" }).getPlugin(id)).toBeUndefined();
-    expect(await bundleStore.getBundle("scope-a", id)).toBeNull();
-    expect(await bundleStore.getBundle("scope-b", id)).toBe("Retain the other scope");
+    expect(await bundleStore.getBundle("scope-a", id, prepared.manifest.artifact.sha256)).toBeNull();
+    expect(await bundleStore.getBundle("scope-b", id, retainedHash)).toBe("Retain the other scope");
   });
 
   it("invalidates a one-step local install while its manifest is still being prepared", async () => {

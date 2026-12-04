@@ -56,7 +56,7 @@ export const speedSettingsSchema = z.object({
   supported: z.boolean(),
   scope: z.enum(["bot", "conversation"]),
   revision: z.string().regex(/^[a-f0-9]{64}$/),
-  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"]),
+  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "custom-acp"]),
   /** Model currently governing speed eligibility (live session model if available, else Bot config). */
   model: z.string().max(512),
   /** Configured override in TaroBird (`""` = follow default, `"default"` = explicit off, or native tier id). */

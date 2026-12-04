@@ -726,18 +726,6 @@ export class PluginRegistry {
     }
   }
 
-  private async readStoredBundle(scope: string, manifest: PluginManifest): Promise<string | null> {
-    if (!this.bundleStore) return null;
-    const id = manifest.id;
-    const hash = manifest.artifact.sha256;
-    const artifact = await this.bundleStore.getBundle(scope, id, hash).catch(() => null);
-    if (artifact !== null) return artifact;
-    // Older installs have one mutable slot. A failed update may already have
-    // left that slot with bytes from a different manifest.
-    const legacy = await this.bundleStore.getBundle(scope, id).catch(() => null);
-    return legacy !== null && await verifyPluginArtifactHash(legacy, hash) ? legacy : null;
-  }
-
   private parseStoreJson(raw: string): { state: PluginStoreState; idbIds: Set<string> } | null {
     try {
       const parsed = JSON.parse(raw) as {

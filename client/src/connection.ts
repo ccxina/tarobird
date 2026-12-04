@@ -139,6 +139,10 @@ function isPermanentPinRejection(error: unknown): boolean {
   if (error.status === 413 && error.code === "body_too_large") return true;
   return false;
 }
+function conversationCatalogQuery(catalog?: { view: string; revision: string }): string {
+  return catalog ? "?" + new URLSearchParams({ view: catalog.view, catalogRevision: catalog.revision }) : "";
+}
+
 export class HubConnection {
   private readonly codexCatalogVersions = new Map<string, number>();
   codexCatalogVersion(botId: string): number { return this.codexCatalogVersions.get(botId) ?? 0; }
@@ -157,9 +161,10 @@ export class HubConnection {
     conversationId: string,
     botId: string,
     model: string,
-    options?: { scope?: ConversationSettingScope; signal?: AbortSignal },
+    options?: { scope?: ConversationSettingScope; signal?: AbortSignal; catalog?: { view: string; revision: string } },
   ): Promise<Conversation> {
-    const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/model`, {
+    const query = conversationCatalogQuery(options?.catalog);
+    const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/model${query}`, {
       method: "PUT",
       body: JSON.stringify({ botId, model, ...(options?.scope ? { scope: options.scope } : {}) }),
       signal: options?.signal,
@@ -173,10 +178,11 @@ export class HubConnection {
     conversationId: string,
     botId: string,
     effort: EffortValue,
-    signalOrOptions?: AbortSignal | { scope?: ConversationSettingScope; signal?: AbortSignal },
+    signalOrOptions?: AbortSignal | { scope?: ConversationSettingScope; signal?: AbortSignal; catalog?: { view: string; revision: string } },
   ): Promise<Conversation> {
     const opts = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
-    const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/effort`, {
+    const query = conversationCatalogQuery(opts.catalog);
+    const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/effort${query}`, {
       method: "PUT",
       body: JSON.stringify({ botId, effort, ...(opts.scope ? { scope: opts.scope } : {}) }),
       signal: opts.signal,

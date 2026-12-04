@@ -3920,7 +3920,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
           this.codexSupportsRpcServiceTier = false;
           result = (await this.request("thread/resume", baseResumeParams, resumeRequestOptions)) as typeof result;
         }
-      }; model?: unknown; reasoningEffort?: unknown else {
+      } else {
         result = (await this.request("thread/resume", baseResumeParams, resumeRequestOptions)) as typeof result;
       }
     } catch (error) {

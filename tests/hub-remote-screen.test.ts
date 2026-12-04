@@ -534,7 +534,12 @@ it("poor-link Hub safeguards: delta confirms pending control, stale move/renew t
   screen.serviceStatus(epoch, desktop);
   screen.tick();
   expect((await screen.status(remote.session)).sessions[0]?.state).toBe("controlling");
-  liveFrame(epoch, j, 7, 3, false);
+  // A new frame can arrive before its viewer ACK and service confirmation.
+  expect(screen.frame(epoch, j.session.id, j.session.generation, header(7, 3), new Uint8Array([1, 2]))).toBe(true);
+  screen.tick();
+  expect((await screen.status(remote.session)).sessions[0]?.state).toBe("controlling");
+  screen.viewerCommand(j.session.id, { type: "ack", sessionId: j.session.id, generation: j.session.generation, frameSequence: 7 });
+  screen.serviceFrameConfirmed(epoch, j.session.id, 7, clock, 3);
   screen.viewerCommand(j.session.id, { ...key(j, lease2, 1), frameSequence: 7, expiresAt: clock + 2000, event: { kind: "key", code: "ShiftLeft", down: true } });
   clock += 2050; // with ShiftLeft held -> zero grace, released immediately on tick
   screen.serviceStatus(epoch, desktop);

@@ -1285,6 +1285,7 @@ export class OmpRpcAdapter implements CodexAdapter {
     turn: ActiveOmpTurn,
     status: "applied" | "dropped",
     reason?: "stopped" | "turn_failed" | "not_started" | "engine_exit",
+    meta?: { live: boolean },
   ): void {
     for (const steer of turn.pendingSteers) {
       if (steer.settled || (status === "dropped" && !steer.confirmed)) continue;
@@ -1292,7 +1293,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       if (status === "applied") {
         steer.onOutcome?.({ status: "applied", via: "fold" }, { live: false });
       } else {
-        steer.onOutcome?.({ status: "dropped", reason: reason ?? "stopped" });
+        steer.onOutcome?.({ status: "dropped", reason: reason ?? "stopped" }, meta);
       }
     }
   }
@@ -2832,7 +2833,7 @@ export class OmpRpcAdapter implements CodexAdapter {
       } catch {
         // Non-fatal metadata refresh.
       } finally {
-        this.settlePendingSteers(turn, "dropped", "not_started");
+        this.settlePendingSteers(turn, "dropped", "not_started", { live: false });
         turn.settled = true;
         if (worker.activeTurn === turn) worker.activeTurn = undefined;
         worker.lastUsedAt = Date.now();

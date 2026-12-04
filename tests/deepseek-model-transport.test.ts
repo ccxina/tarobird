@@ -1,8 +1,5 @@
-import { vi } from "vitest";
 import { z } from "zod";
 import { WebSocket } from "ws";
-import { attachGateway } from "../src/gateway/service.js";
-import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import * as catalog from "../src/runtime/model-catalog.js";
 import { enrollTrusted, loginFor, testDevice } from "./helpers/pairing-invite.js";
 import { randomBytes } from "node:crypto";

@@ -8,7 +8,7 @@ import { removeTempRoot } from "./helpers/temp-files.js";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/codex/process-tree.js", () => ({
-  killProcessTree: vi.fn(),
+  killProcessTree: vi.fn(async () => undefined),
 }));
 
 import { killProcessTree } from "../src/codex/process-tree.js";

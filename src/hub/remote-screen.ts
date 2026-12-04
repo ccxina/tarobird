@@ -383,7 +383,13 @@ export class HubRemoteScreen {
   }
 
   private pruneFrames(live: Live): void {
-    for (const [seq, frame] of live.frames) if (this.now() - frame.captureMs > SCREEN_FRAME_FRESH_MS || live.frames.size > 480) live.frames.delete(seq);
+    const now = this.now();
+    for (const [seq, frame] of live.frames) {
+      // Retain confirmation across the idle lease grace while its successor is in flight.
+      // Input admission and held-key expiry still enforce the strict freshness deadline.
+      const retention = SCREEN_FRAME_FRESH_MS + (frame.confirmed ? SCREEN_IDLE_FRAME_GRACE_MS : 0);
+      if (now - frame.captureMs > retention || live.frames.size > 480) live.frames.delete(seq);
+    }
   }
 
   /** This session's viewer named a capacity and the registered target understands it. */

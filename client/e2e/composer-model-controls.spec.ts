@@ -197,15 +197,16 @@ test("quick settings hold saves, block uncertain retries, and recover on reload"
     const menu=page.getByRole("group",{name:"此对话模型",exact:true});
     let writes=0, release: (()=>void)|undefined;
     const held=new Promise<void>(resolve=>{release=resolve;});
-    await page.route(`**/api/conversations/${f.direct.id}/codex-model*`,async route=>{
+    await page.route(`**/api/conversations/${f.direct.id}/model*`,async route=>{
       if(route.request().method()==="PUT") {writes++;await held;await route.abort("failed");} else await route.continue();
     });
     await model.click();await menu.getByRole("button",{name:/^gpt-6-luna\b/}).click();
     await expect(menu.getByRole("status")).toHaveText("保存中…");await expect(effort).toBeDisabled();
     await page.keyboard.press("Escape");await expect(menu).toBeVisible();
     release!();await expect(menu.getByRole("alert")).toContainText("未能保存模型设置");expect(writes).toBe(1);
+    await expect(menu.getByRole("button",{name:/^gpt-6-luna\b/})).toBeDisabled();
     await expect(model).toHaveText("gpt-6.1-sol");
-    await page.unroute(`**/api/conversations/${f.direct.id}/model`);
+    await page.unroute(`**/api/conversations/${f.direct.id}/model*`);
     await menu.getByRole("button",{name:"重新读取",exact:true}).click();
     await menu.getByRole("button",{name:/^gpt-6-luna\b/}).click();await expect(menu).toHaveCount(0);
     expect((await f.hub.store.conversation("owner", f.direct.id)).modelOverrides).toEqual({alpha:"gpt-6-luna"});

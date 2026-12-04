@@ -35,7 +35,16 @@ test("per-conversation model & effort with Settings Global changes switch work o
   const root = await mkdtemp(path.join(os.tmpdir(), "tb-conv-effort-e2e-"));
   const codexDir = path.join(root, "codex");
   const haikuDir = path.join(root, "haiku");
-  await mkdir(codexDir, { recursive: true });
+  const codexHome = path.join(root, "cli");
+  const keys = ["CODEX_HOME", "CODEX_EXECUTABLE", "TAROBOT_MODEL_DISCOVERY", "CLAUDE_EXECUTABLE"] as const;
+  const previous = keys.map(key => process.env[key]);
+  await mkdir(codexHome);
+  await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "fixture" }));
+  process.env.CODEX_HOME = codexHome;
+  process.env.CODEX_EXECUTABLE = path.resolve("../tests/fixtures/codex-picker-probe.mjs");
+  process.env.CLAUDE_EXECUTABLE = path.join(root, "missing-claude");
+  process.env.TAROBOT_MODEL_DISCOVERY = "1";
+  await mkdir(path.join(codexDir, "workspace"), { recursive: true });
   await mkdir(haikuDir, { recursive: true });
   const codexInitial = { engine: "codex", model: "gpt-6.1-sol", effort: "medium", locale: "zh" };
   const haikuInitial = { engine: "claude", model: "haiku", locale: "zh" };
@@ -226,6 +235,10 @@ test("per-conversation model & effort with Settings Global changes switch work o
     await gwCodex.disconnect();
     await gwHaiku.disconnect();
     await hub.close();
+    for (const [i, key] of keys.entries()) {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

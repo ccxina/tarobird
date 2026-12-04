@@ -241,8 +241,7 @@ type LoadedScopeKey = { key: Buffer; persisted: boolean };
  * follow or overwrite symlinks/directories; if persistence still fails, report
  * `persisted: false` so capture fails closed (`scope_unverifiable`) instead of
  * emitting a ready snapshot with an ephemeral revision that wipes on restart. */
-function loadOrCreateScopeKey(configPath: string | undefined): LoadedScopeKey {
-  if (!configPath) return { key: randomBytes(QUOTA_SCOPE_KEY_BYTES), persisted: true };
+function loadOrCreateScopeKey(configPath: string): LoadedScopeKey {
   const dir = path.dirname(configPath);
   const keyPath = path.join(dir, QUOTA_SCOPE_KEY_FILE);
   const existing = readScopeKeyFile(keyPath);
@@ -313,7 +312,7 @@ export class AdapterQuotaCache {
   private scopeKeyPersisted: boolean;
   private cached?: { revision: string; snapshot: QuotaSnapshot; proof?: QuotaAccountProof; proofKeyHex?: string };
   constructor(private readonly engine: "codex" | "claude" | "antigravity" | "kimi", private readonly executable: string, private readonly env: NodeJS.ProcessEnv, private readonly cwd?: string, private readonly configPath?: string, private readonly platform: NodeJS.Platform = process.platform, readonly proofKey: Buffer = randomBytes(32)) {
-    const loaded = loadOrCreateScopeKey(configPath);
+    const loaded = configPath ? loadOrCreateScopeKey(configPath) : { key: proofKey, persisted: true };
     this.scopeKey = loaded.key;
     this.scopeKeyPersisted = loaded.persisted;
   }

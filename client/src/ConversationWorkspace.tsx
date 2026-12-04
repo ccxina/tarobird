@@ -296,6 +296,7 @@ export function ConversationWorkspace({
     latency: current.state.latency,
     role: current.state.user?.role,
     serverTimeOffset: current.state.serverTimeOffset,
+    syncProgress: Boolean(current.state.syncProgress),
     engineTasksAvailable: current.state.engineTasksAvailable,
     promptQueueAvailable: current.state.promptQueueAvailable,
     readOnly: current.isReadOnly,

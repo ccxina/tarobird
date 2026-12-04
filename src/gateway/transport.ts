@@ -322,7 +322,7 @@ export class GatewayTransport {
       }
     }
     if (frame.type === "instance.call") {
-      const isSettingsMutation = frame.method === "model.set" || frame.method === "effort.set";
+      const isSettingsMutation = frame.method === "model.set" || frame.method === "model.codexCatalog.set" || frame.method === "effort.set";
       let callAbort: AbortController | undefined;
       let deadlineAt: number | undefined;
       let callTimer: ReturnType<typeof setTimeout> | undefined;

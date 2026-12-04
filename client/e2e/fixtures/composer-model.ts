@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Page } from "@playwright/test";
@@ -22,7 +22,11 @@ export async function composerModelFixture(page: Page, alpha: { engine: Instance
   process.env.TAROBOT_MODEL_DISCOVERY = "1";
   const setAccount = async (id: string) => writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: id }), {mode:0o600});
   await setAccount("alpha");
-  const probes = async () => (await readFile(path.join(codexHome, "probe-count"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+  // The speed control independently reads CLI capabilities from the temporary directory.
+  // Count native picker calls from every Bot workspace on the paired fixture Hosts.
+  const prefix = await realpath(root) + path.sep;
+  const probes = async () => (await readFile(path.join(codexHome, "probe-cwds"), "utf8").catch(() => ""))
+    .trim().split("\n").filter(line => line && String(JSON.parse(line)).startsWith(prefix)).length;
   const hub=await HubServer.start({stateDir:path.join(root,"hub"),clientDir:path.resolve("dist")});
   await hub.profile.update({name:"测试主机",revision:(await hub.profile.read()).revision});
   const gateways=[];let calls=0;

@@ -803,7 +803,7 @@ describe("Agent Bus runs through the real Gateway and local Bus", () => {
       paused.mockRestore(); transport.open();
       await until(async () => aborted === 1, 3_000);
       await until(async () => !channel!.isBusy());
-      expect(onCall.mock.calls.filter(([method]) => method === "agentBus.stop")).toEqual([["agentBus.stop", { runId: run.id, messageId: run.messageId, onlyIfProcessing: true }]]);
+      expect(onCall.mock.calls.filter(([method]) => method === "agentBus.stop").map(([method, params]) => [method, params])).toEqual([["agentBus.stop", { runId: run.id, messageId: run.messageId, onlyIfProcessing: true }]]);
       expect(calls.get("beta")).toHaveLength(1);
       expect(calls.get("gamma")).toBeUndefined();
       expect((await detail(bus.id)).runs[0]).toMatchObject({ status: "interrupted", error: "agent_bus_wait_abandoned" });

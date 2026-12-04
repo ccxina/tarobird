@@ -23,16 +23,19 @@ function snapshot(config: ConfigFile, engine: InstanceEngine, activeTurns: numbe
 }
 /** Same config/mutex as /model. Persist model and its compatible effort together;
  * leave sessions and active workers intact for the next native task boundary. */
+type SettingsCancellation = { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void };
+
 export async function modelSettings(
   stateDir: string,
   engine: InstanceEngine,
   activeTurns: number | (() => number),
   patch?: unknown,
-  cancelOrRefresh?: boolean | CodexPickerCatalogRead | { signal?: AbortSignal; deadlineAt?: number; onCommitStart?: () => () => void },
+  cancelOrRefresh?: boolean | CodexPickerCatalogRead | SettingsCancellation,
   refresh = false,
+  writeCancellation?: SettingsCancellation,
 ) {
   const verifiedCatalog = typeof cancelOrRefresh === "object" && "current" in cancelOrRefresh ? cancelOrRefresh : undefined;
-  const cancel = typeof cancelOrRefresh === "object" && !("current" in cancelOrRefresh) ? cancelOrRefresh : undefined;
+  const cancel = writeCancellation ?? (typeof cancelOrRefresh === "object" && !("current" in cancelOrRefresh) ? cancelOrRefresh : undefined);
   if (typeof cancelOrRefresh === "boolean") refresh = cancelOrRefresh;
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   const assertNotCancelled = () => {

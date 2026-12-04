@@ -3946,7 +3946,7 @@ export class KimiAcpAdapter implements CodexAdapter {
         }).then((result) => ({ result }), (error: unknown) => ({ error })),
         pending.failurePromise,
       ]);
-      usage = usageFromPromptResult(result);
+      usage = "result" in reply ? usageFromPromptResult(reply.result) : undefined;
       pending.promptReturned = true;
       // A terminal error can follow useful accepted updates. Drain them
       // before deciding whether the prompt ran or showing its final status.
@@ -4001,9 +4001,9 @@ export class KimiAcpAdapter implements CodexAdapter {
       ]);
       return { text, usage };
     } catch (error) {
-      if (pending.stopRequested || this.destroyed || error instanceof EngineTurnCancelledError) throw pending.stopError ?? error;
+      if (pending.stopRequested || this.destroyed || error instanceof EngineTurnCancelledError) throw withFailedTurnUsage(pending.stopError ?? error, usage);
       const effectiveError = normalizeKimiPromptError(pending.stopError ?? error, pending.observedWork);
-      if (effectiveError instanceof KimiPromptBusyError || effectiveError instanceof KimiPromptFailureError || effectiveError instanceof KimiTurnFailedError) throw effectiveError;
+      if (effectiveError instanceof KimiPromptBusyError || effectiveError instanceof KimiPromptFailureError || effectiveError instanceof KimiTurnFailedError) throw withFailedTurnUsage(effectiveError, usage);
       throw withFailedTurnUsage(this.withDiagnostics(worker, effectiveError), usage);
     } finally {
       this.finishPendingTurn(worker, pending);

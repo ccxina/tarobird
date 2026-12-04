@@ -67,6 +67,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
           defaultModel: "",
           defaultEffort: "",
           catalogStatus: undefined,
+          deepseekSourceUnavailable: false,
           permissions: { defaultChoice: "normal" as PermissionChoice, choices: permissionOptions("custom-acp") },
         }
       : undefined

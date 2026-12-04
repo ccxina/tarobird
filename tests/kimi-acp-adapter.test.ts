@@ -1,4 +1,4 @@
-import { failedTurnUsage } from "../src/codex/adapter.js";
+import { EngineTurnCancelledError, KimiTurnFailedError, failedTurnUsage } from "../src/codex/adapter.js";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { nativeRunProbe } from "./helpers/native-run.js";
 import { runEntryTitle, runDiff, runPlan } from "../client/src/run-presentation.js";
@@ -1253,9 +1253,14 @@ describe("KimiAcpAdapter", () => {
     } finally { await adapter.destroy(); }
   });
 
-  it.each([true, false])("keeps confirmed ACP usage on an unsuccessful prompt (metered=%s)", async metered => {
+  it.each([
+    { metered: true, partial: false, stopReason: "max_turn_requests" },
+    { metered: false, partial: false, stopReason: "max_turn_requests" },
+    { metered: true, partial: true, stopReason: "max_turn_requests" },
+    { metered: true, partial: true, stopReason: "cancelled" },
+  ])("keeps confirmed ACP usage for $stopReason (partial=$partial, metered=$metered)", async ({ metered, partial, stopReason }) => {
     const expected = metered ? { inputTokens: 50, outputTokens: 9, cachedTokens: 12 } : undefined;
-    const result = { stopReason: "max_turn_requests", ...(metered ? { usage: {
+    const result = { stopReason, ...(metered ? { usage: {
       inputTokens: 50, outputTokens: 9, cachedReadTokens: 12, totalTokens: 59,
     } } : {}) };
     const harness = createHarness(), adapter = new KimiAcpAdapter("kimi", adapterOptions(harness));
@@ -1263,8 +1268,12 @@ describe("KimiAcpAdapter", () => {
       const turn = adapter.sendUserMessage("telegram-54", { text: "Sample", files: [] });
       const error = turn.catch(cause => cause);
       await waitFor(() => harness.children[0]?.server.prompts.length === 1);
-      harness.children[0]!.server.respondPrompt(result);
-      expect(failedTurnUsage(await error)).toEqual(expected);
+      const server = harness.children[0]!.server;
+      if (partial) server.sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working" } });
+      server.respondPrompt(result);
+      const reason = await error;
+      if (partial) expect(reason).toBeInstanceOf(stopReason === "cancelled" ? EngineTurnCancelledError : KimiTurnFailedError);
+      expect(failedTurnUsage(reason)).toEqual(expected);
     } finally { await adapter.destroy(); }
   });
 

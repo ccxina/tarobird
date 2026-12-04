@@ -26,7 +26,10 @@ describe("dispatcher ticket engine override", () => {
     const message: Message = { id: "msg_1", conversationId: "chat", authorId: "owner", authorType: "user", status: "complete", version: 1, createdAt: 1, blocks: [{ type: "text", text: "Do it" }] };
     const received: NormalizedMessage[] = [];
     let queued: { message: Message; conversation: Conversation } | undefined;
-    const channel = new GatewayChannel({ capabilities: [], options: { stateDir, botId: "bot" }, takeQueued: async () => queued, request: async () => null, deliverySettled: () => {}, refreshStatus: async () => {}, isBusy: () => false } as unknown as GatewayTransport);
+    const channel = new GatewayChannel({ capabilities: [], options: { stateDir, botId: "bot" }, takeQueued: async (_id: string, onAccepted?: Parameters<GatewayTransport["takeQueued"]>[1]) => {
+      if (queued) onAccepted?.(queued);
+      return queued ?? null;
+    }, request: async () => null, deliverySettled: () => {}, refreshStatus: async () => {}, isBusy: () => false } as unknown as GatewayTransport);
     channel.on("message", value => { received.push(value); });
     const take = async (conversation: Conversation, id: string) => { queued = { message: { ...message, id }, conversation }; await channel.takeQueued("chat"); return received.at(-1)!; };
     const ticket = { id: "tkt_1", dispatcherBotId: "dispatcher" };

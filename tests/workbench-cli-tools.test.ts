@@ -148,7 +148,14 @@ describe('workbench standalone CLI and engine tools',()=>{
     const message=(id:string)=>({id,conversationId:'chat',authorId:'owner',authorType:'user' as const,blocks:[{type:'text' as const,text:'continue'}],status:'complete' as const,version:1,createdAt:1});
     const prior={target:{deviceId:'d',windowId:'w',tabId:'old-board'},revision:3};
     await transport.onMessage!(message('prior'),conversation,undefined,undefined,prior);await vi.waitFor(()=>expect(tools).toHaveLength(1));
-    if(queued){vi.mocked(transport.takeQueued).mockResolvedValue({message:message('omitted'),conversation,workbenchContextOmitted:'history_limit'});await channel.takeQueued('chat');}
+    if (queued) {
+      vi.mocked(transport.takeQueued).mockImplementation(async (_id, onAccepted) => {
+        const payload = { message: message('omitted'), conversation, workbenchContextOmitted: 'history_limit' as const };
+        onAccepted?.(payload);
+        return payload;
+      });
+      await channel.takeQueued('chat');
+    }
     else await transport.onMessage!(message('omitted'),conversation,undefined,undefined,undefined,'history_limit');
     await vi.waitFor(()=>expect(tools).toHaveLength(2));
     expect(contexts).toEqual([prior,undefined]);expect(guides[1]).toContain('workbenchContextOmitted');expect(guides[1]).toContain('Do not reuse a previous turn');expect(guides[1]).not.toContain('old-board');
