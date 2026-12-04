@@ -423,6 +423,19 @@ it("an unrelated state report while waiting does not end the wait", async () => 
   r.viewer.dispose();
 });
 
+it("late UDP confirmations cannot revive a Start click after the negotiation deadline", async () => {
+  const r = await rig();
+  r.viewer.control();
+  await r.answer();
+  const first = r.udp();
+  r.deliver({ type: "frame-ready", ...stamp, streamGeneration: 1, frameSequence: first, expiresAt: baseJoin.serverTime + 100 });
+  await vi.advanceTimersByTimeAsync(BUDGET_MS);
+  r.udpReady(r.udp());
+  expect(r.posts("control")).toEqual([]);
+  expect(r.viewer.state.pending).toBe(false);
+  r.viewer.dispose();
+});
+
 it("a UDP picture that is presented but never confirmed ends the request with the fallback reason, and the next click works on TCP", async () => {
   const r = await rig();
   r.viewer.control();

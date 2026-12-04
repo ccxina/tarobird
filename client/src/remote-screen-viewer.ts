@@ -92,7 +92,7 @@ export class RemoteScreenViewer {
    * attempt is in flight (see `control`). Nothing is requested, no lease exists
    * and no input is accepted while it is set. `timer` is the TCP deadline; it is
    * gone once a UDP picture has been presented. */
-  private controlWait?: { timer?: ReturnType<typeof setTimeout> };
+  private controlWait?: { timer: ReturnType<typeof setTimeout> };
   /** When the current UDP attempt began, and whether it is still undecided. */
   private rtcAttemptAt = -Infinity; private rtcAttemptOpen = false;
   private minimumGeneration = 1; private streamEpoch = 0;
@@ -264,9 +264,7 @@ export class RemoteScreenViewer {
       }
       if (!stamp || stamp.streamGeneration !== this.minimumGeneration) return;
       this.rtcActive = true; this.rtcStartedAt = performance.now(); this.rtcAttemptOpen = false;
-      // From here the TCP picture is gone: the held request is sent against the
-      // first confirmed UDP picture, or dropped with it in `fallbackRtc`.
-      if (this.controlWait) { clearTimeout(this.controlWait.timer); this.controlWait.timer = undefined; }
+      // Keep the original deadline until the Host confirms a fresh UDP picture.
       this.clearKeyframeTimer(); this.recoveringKeyframe = false; this.decodeErrors = 0;
       this.clearMove(); this.picture = undefined; this.frames.clear(); this.closeDecoder(); this.stream = undefined; ++this.streamEpoch;
       this.metricsTracker.resetStream(this.minimumGeneration);
@@ -494,7 +492,12 @@ export class RemoteScreenViewer {
     // TCP otherwise, and never again after a lease existed.
     const wait = this.rtc && !this.rtcActive && this.rtcAttemptOpen ? this.rtcAttemptAt + SCREEN_CONTROL_UPGRADE_WAIT_MS - performance.now() : 0;
     if (wait > 0) {
-      this.controlWait = { timer: setTimeout(() => this.settleControlWait(), wait) };
+      this.controlWait = { timer: setTimeout(() => {
+        // The first painted UDP frame replaced TCP, but may still be awaiting
+        // confirmation. Retire the unconfirmed route before ending the request.
+        if (this.rtcActive && !this.pictureFresh(performance.now())) this.rtc?.stop("media");
+        this.settleControlWait();
+      }, wait) };
       this.update({ controlling: false, pending: true, reason: undefined });
       return;
     }
