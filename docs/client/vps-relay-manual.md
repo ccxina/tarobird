@@ -456,6 +456,17 @@ running as the account that owns the Hub. Its refresh action must:
    and check its last exit status. An SSH key needing an unavailable interactive
    unlock will prevent unattended refresh; arrange that authentication first.
 
+If the Hub job downloads the public chain over HTTPS, preserve its exact
+download URL across **every** active Nginx configuration, including temporary
+and restored configurations installed by renewal pre/post hooks. Put the
+download location in a persistent include used by each template, or add it to
+each template. During an authorized renewal rehearsal on a shared VPS, check
+Nginx configuration before each reload, fetch the original URL with normal TLS
+verification after each switch, and check that it returns the chain intended
+for this Hub. Check again after issuance to ensure the URL serves the new leaf.
+If the Hub job uses verified SSH, keep that transfer and test it under the
+same unattended account.
+
 The relay installer does **not** install this host refresh job. The exact service
 paths and manager vary by installation; use the [Agent instructions](remote-access.en.md#ask-an-agent-to-configure-it)
 to create it for your host if you do not maintain local scheduled jobs. Until
@@ -503,8 +514,28 @@ Verify all of these, keeping the scope of each result explicit:
 - Switching the phone from Wi-Fi to cellular still connects through the VPS.
 - Restart only the relay service; its tunnel and phone connection recover.
 - Existing VPS sites/services and original LAN routes still work.
-- Public certificate renewal and host loading jobs are scheduled and their
-  current executions succeed. Record whether a real rotation has occurred.
+- Public issuance and Hub loading jobs are scheduled. Verify a real rotation
+  from outside the VPS and Hub. Privately retain the previous chain before
+  rotation and get the new chain directly from the issuance output over
+  verified SSH. Use the Hub public key recorded from the original pairing or
+  trusted local state before renewal. After the refresh job loads the new
+  chain, run this read-only check from a source checkout with dependencies
+  installed:
+
+  ```sh
+  npx --no-install tsx scripts/check-relay-certificate-renewal.ts \
+    "$PUBLIC_ORIGIN" "$ORIGINAL_HUB_PUBLIC_KEY" \
+    "$PREVIOUS_CHAIN" "$ISSUED_CHAIN" "$HTTPS_CHAIN_URL"
+  ```
+
+  For SSH distribution, omit the final argument. For HTTPS distribution, pass
+  the exact download URL used by the Hub job. With that URL, the check
+  requires HTTP 200 over trusted TLS and compares the downloaded leaf with the
+  issuance output. Both modes verify current validity and a later expiry, then
+  check the actual public TLS leaf and original Hub public key via `/health`.
+  Record the expiry and result
+  alongside the per-template download checks. A successful timer exit alone
+  is insufficient. If no new leaf was issued, record rotation as unverified.
 
 Only process health is confirmed by `connected: false`; even `connected: true`
 does not prove a physical phone completed authentication. The VPS must remain
@@ -539,6 +570,11 @@ computer's configuration, ports and routes stay as they are.
    address in `origins`.
 6. **VPS:** restart the relay when the other computers are idle. Their tunnels
    drop and reconnect on their own.
+
+Certificates for the same public IP or domain can share the CA's exact-set
+issuance limit across computers. Coordinate the renewal jobs, avoid repeatedly
+forcing issuance to test download or loading, and wait until the CA's indicated
+retry time if rate limited. [Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/)
 
 Verify: `/health` on the relay's loopback health port lists every computer under
 `hosts` as connected; each public port answers `/health` with the public key of

@@ -203,6 +203,16 @@ public port 80. An existing TLS service on port 80 can coexist through Nginx
 the original service. Preserve the existing certificate hooks and verify both
 protocols after changing the listener arrangement.
 
+When the Hub job uses HTTPS to download the public certificate chain, put the
+original download location in a shared include referenced by every Nginx
+configuration the renewal hooks can activate, or configure it in each template.
+Test the exact URL through normal TLS after each template switch. Relays that
+distribute the chain through verified SSH can keep that transfer unchanged.
+Once the Hub job has loaded a newly issued chain, use the
+[renewal acceptance procedure](vps-relay-manual.md#7-phone-connection-and-acceptance)
+to compare the issued and publicly served leaf, verify current and extended
+validity, and confirm the original paired Hub identity.
+
 See [live IP relay evidence and phone setup](ip-relay-2026-10-12.md). Official
 references: [Let's Encrypt IP certificates with Certbot](https://letsencrypt.org/2026/03/11/shorter-certs-certbot),
 [Certbot CSR options](https://eff-certbot.readthedocs.io/en/stable/using.html),
