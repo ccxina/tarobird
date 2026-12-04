@@ -1,6 +1,6 @@
 import { raceAbort } from "../runtime/abort-race.js";
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { hostT } from "../locales/index.js";
@@ -28,6 +28,7 @@ import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { AdapterQuotaCache, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { cancelOwnedAntigravityQuotaReads, readOwnedAntigravityQuota, type AntigravityQuotaSpawn } from "./antigravity-account-quota.js";
 import { antigravitySupportsSwarm } from "./antigravity-acp-support.js";
+import { AcpHistoryReplay } from "./acp-history-replay.js";
 import {
   applySwarmAcpUpdate,
   emptyParsedSwarmFiles,
@@ -64,6 +65,10 @@ import type {
   EngineTaskSnapshot,
   EngineSessionRestartOptions,
   EngineSessionRestartResult,
+  NativeHistoryAnchor,
+  NativeHistoryRejection,
+  NativeHistoryResult,
+  NativeHistoryState,
 } from "./adapter.js";
 import { EngineIncompleteResponseError, EngineSteeringRejectedError } from "./adapter.js";
 import { killProcessTree } from "./process-tree.js";
@@ -282,6 +287,33 @@ type Worker = {
   exited: boolean;
   failure?: Error;
 };
+
+type HistoryOptions = { workspaceOverride?: string; signal?: AbortSignal };
+type HistoryConnection = {
+  connection: ClientConnection;
+  call<T>(request: () => Promise<T>): Promise<T>;
+  load(sessionId: string): Promise<string>;
+  opened: Set<string>;
+  close(sessionId: string): Promise<void>;
+};
+
+type OpenHistoryConnection = <T>(operate: (native: HistoryConnection) => Promise<T>) => Promise<T>;
+
+class AcpHistoryError extends Error {
+  constructor(readonly reason: NativeHistoryRejection) { super(`Antigravity history ${reason}`); }
+}
+
+function historyRejection(error: unknown): NativeHistoryRejection {
+  if (error instanceof AcpHistoryError) return error.reason;
+  if (asRecord(error)?.code === -32601) return "unsupported";
+  return "not_ready";
+}
+
+function supportsHistoryFork(initialized: InitializeResponse): boolean {
+  const capabilities = initialized.agentCapabilities;
+  const session = capabilities?.sessionCapabilities;
+  return !!(capabilities?.loadSession && session?.list && session.fork && session.resume && session.close);
+}
 
 const MAX_ACP_LINE_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR_TAIL_CHARS = 8_000;
@@ -695,6 +727,7 @@ function rpcErrorMessage(error: unknown): string {
 export class AntigravityAcpAdapter implements CodexAdapter {
   readonly bridgeInstructionMode = "output-directory" as const;
   readonly supportsTurnScopedEnv = false;
+  readonly canInterruptHistorySnapshot = true;
   /** A message sent during a reply can join it as another session/prompt. */
   readonly inFlightSendBehavior = "steer" as const;
 
@@ -705,6 +738,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private readonly workers = new Map<string, Worker>();
   private readonly sessionRestarts = new EngineSessionRestarts();
   private readonly pendingWorkers = new Map<string, Promise<Worker>>();
+  private readonly historySessions = new Map<string, { cancel: AbortController; done: Promise<unknown> }>();
   private readonly initializeTimeoutMs: number;
   private readonly closeTimeoutMs: number;
   private readonly cancelGraceMs: number;
@@ -760,6 +794,220 @@ export class AntigravityAcpAdapter implements CodexAdapter {
 
   async createSession(chatId: number): Promise<CodexSessionHandle> {
     return { sessionId: `tarobot-${chatId}` };
+  }
+
+  async getHistoryState(sessionId: string, input: HistoryOptions = {}): Promise<NativeHistoryState> {
+    try {
+      const head = await this.withHistorySource(sessionId, input, async (workspace, open, assertCurrent) =>
+        open(async native => {
+          await this.findHistorySession(native, sessionId, workspace);
+          assertCurrent();
+          const head = await native.load(sessionId);
+          await native.close(sessionId);
+          assertCurrent();
+          return head;
+        }));
+      return { head, fork: { whole: true, anchored: false } };
+    } catch (error) {
+      const reason = historyRejection(error);
+      if (reason === "unsupported") return { head: null };
+      return { head: null, blocked: reason === "busy" || reason === "background_work" || reason === "source_missing" ? reason : "not_ready" };
+    }
+  }
+
+  async forkHistory(sessionId: string, input: HistoryOptions & { anchor?: NativeHistoryAnchor; expectedHead?: string | null } = {}): Promise<NativeHistoryResult> {
+    if (input.anchor) return { outcome: "rejected", reason: "unsupported" };
+    let submitted = false;
+    let candidateSessionId: string | undefined;
+    try {
+      return await this.withHistorySource(sessionId, input, async (workspace, open, assertCurrent) => {
+        const { head, destination } = await open(async native => {
+          await this.findHistorySession(native, sessionId, workspace);
+          const head = await native.load(sessionId);
+          await native.close(sessionId);
+          if (input.expectedHead !== undefined && input.expectedHead !== head) throw new AcpHistoryError("source_changed");
+          const fork = await native.call(() => {
+            assertCurrent();
+            submitted = true;
+            return native.connection.agent.request(acpMethods.agent.session.fork, { sessionId, cwd: workspace, mcpServers: [] });
+          });
+          const destination = fork.sessionId;
+          if (!destination || typeof destination !== "string" || destination === sessionId || isLogicalSessionId(destination)) throw new AcpHistoryError("not_ready");
+          candidateSessionId = destination;
+          native.opened.add(destination);
+          await native.close(destination);
+          return { head, destination };
+        });
+        // A fresh process must find the durable fork in the same workspace and
+        // replay the same context. Also recheck the source after the native write.
+        await open(async native => {
+          await this.findHistorySession(native, destination, workspace);
+          const copied = await native.load(destination);
+          await native.close(destination);
+          if (copied !== head) throw new AcpHistoryError("not_ready");
+          await this.findHistorySession(native, sessionId, workspace);
+          const source = await native.load(sessionId);
+          await native.close(sessionId);
+          if (source !== head) throw new AcpHistoryError("source_changed");
+        });
+        assertCurrent();
+        return { outcome: "applied", sessionId: destination, head, boundary: "whole" };
+      });
+    } catch (error) {
+      if (submitted) return { outcome: "unknown", ...(candidateSessionId ? { candidateSessionId } : {}) };
+      return { outcome: "rejected", reason: input.signal?.aborted ? "cancelled" : historyRejection(error) };
+    }
+  }
+
+  private async withHistorySource<T>(sessionId: string, input: HistoryOptions,
+    operate: (workspace: string, open: OpenHistoryConnection, assertCurrent: () => void) => Promise<T>): Promise<T> {
+    if (isLogicalSessionId(sessionId) || this.destroyed) throw new AcpHistoryError("not_ready");
+    if (this.historySessions.has(sessionId)) throw new AcpHistoryError("busy");
+    const worker = this.liveWorker(sessionId);
+    if (worker?.initialized && !supportsHistoryFork(worker.initialized)) throw new AcpHistoryError("unsupported");
+    const workspace = path.resolve(input.workspaceOverride ?? worker?.workspacePath ?? this.options.workspacePath);
+    const cancel = new AbortController();
+    const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal;
+    const assertCurrent = () => {
+      if (signal.aborted || this.destroyed) throw new AcpHistoryError("cancelled");
+      if (this.pendingWorkers.has(sessionId) || this.sessionRestartPending(sessionId)
+        || this.liveWorker(sessionId) !== worker || worker?.turn || worker?.reserved || worker?.closing || worker?.pendingPermissions) throw new AcpHistoryError("busy");
+      if (worker && (worker.wake || this.hasOpenBackgroundTools(worker))) throw new AcpHistoryError("background_work");
+      const swarmFiles = worker ? this.syncSwarmFromFilesSync(worker) : readSwarmBoardFilesSync(this.brainDir, sessionId).parsed;
+      const swarm = mergeSwarmSnapshots(worker?.swarm, swarmFiles, { sessionId });
+      if (swarm && !this.endedSwarmSessions.has(sessionId) && hasActiveSwarmExecution(swarm)) throw new AcpHistoryError("background_work");
+    };
+    const helpers = new Set<Promise<void>>();
+    const open: OpenHistoryConnection = task => this.withHistoryConnection(workspace, signal, helpers, task);
+    const done = Promise.resolve().then(async () => {
+      assertCurrent();
+      if (worker && !await this.sameHistoryWorkspace(worker.workspacePath, workspace)) throw new AcpHistoryError("source_changed");
+      assertCurrent();
+      return operate(workspace, open, assertCurrent);
+    });
+    this.historySessions.set(sessionId, { cancel, done });
+    try {
+      return await done;
+    } finally {
+      // Termination can time out or fail while native work is still live. Keep
+      // the source reserved until every exact helper for it has exited.
+      const release = () => { this.historySessions.delete(sessionId); };
+      if (helpers.size) void Promise.all(helpers).then(release);
+      else release();
+    }
+  }
+
+  private async sameHistoryWorkspace(left: string, right: string): Promise<boolean> {
+    if (!path.isAbsolute(left)) return false;
+    const physical = (value: string) => realpath(value).catch(() => path.resolve(value));
+    const [a, b] = await Promise.all([physical(left), physical(right)]);
+    return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  }
+
+  private async findHistorySession(native: HistoryConnection, sessionId: string, workspace: string): Promise<void> {
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const list = await native.call(() => native.connection.agent.request(acpMethods.agent.session.list, { cwd: workspace, ...(cursor ? { cursor } : {}) }));
+      // Some agy versions return sessions from other workspaces despite the
+      // filter. Use only the exact bound id and verify its native cwd.
+      const match = list.sessions.find(session => session.sessionId === sessionId);
+      if (match) {
+        if (!await this.sameHistoryWorkspace(match.cwd, workspace)) throw new AcpHistoryError("source_changed");
+        return;
+      }
+      if (!list.nextCursor) throw new AcpHistoryError("source_missing");
+      if (cursors.has(list.nextCursor)) break;
+      cursor = list.nextCursor;
+      cursors.add(cursor);
+    }
+    throw new AcpHistoryError("not_ready");
+  }
+
+  private async withHistoryConnection<T>(workspace: string, signal: AbortSignal, helpers: Set<Promise<void>>, operate: (native: HistoryConnection) => Promise<T>): Promise<T> {
+    if (signal.aborted) throw new AcpHistoryError("cancelled");
+    const invocation = buildCommandInvocation(this.executable, ["acp", "--add-dir", workspace]);
+    const child = this.spawnFn(invocation.command, invocation.args, {
+      stdio: ["pipe", "pipe", "pipe"], shell: invocation.shell, env: this.childEnv, cwd: workspace, windowsHide: true,
+    });
+    const exited = observeEngineProcessExit(child);
+    helpers.add(exited);
+    let processExited = false;
+    let fail!: (reason: Error) => void;
+    const failed = new Promise<never>((_resolve, reject) => { fail = reject; });
+    void failed.catch(() => undefined);
+    child.once("error", fail);
+    void exited.then(() => {
+      processExited = true;
+      helpers.delete(exited);
+      fail(new AcpHistoryError("not_ready"));
+    });
+    const cancelled = () => fail(new AcpHistoryError("cancelled"));
+    signal.addEventListener("abort", cancelled, { once: true });
+    const opened = new Set<string>();
+    let connection: ClientConnection | undefined;
+    const timeout = Math.min(this.initializeTimeoutMs, 5_000);
+    try {
+      if (!child.stdin || !child.stdout || !child.stderr) throw new AcpHistoryError("not_ready");
+      child.stderr.on("data", () => undefined);
+      child.stdin.on?.("error", fail);
+      let replay: AcpHistoryReplay | undefined;
+      const stream = createAcpStream(child.stdout, child.stdin, () => {}, fail);
+      const connected = acpClient()
+        .onNotification(acpMethods.client.session.update, ({ params }) => {
+          if (replay?.sessionId === params.sessionId) replay.add(params.update);
+        })
+        .onRequest(acpMethods.client.session.requestPermission, () => ({ outcome: { outcome: "cancelled" } }))
+        .onRequest(acpMethods.client.elicitation.create, () => ({ action: "decline" }))
+        .connect(stream);
+      connection = connected;
+      const call = async <R>(request: () => Promise<R>): Promise<R> => {
+        if (signal.aborted) throw new AcpHistoryError("cancelled");
+        return withTimeout(Promise.race([failed, request()]), timeout, "Antigravity history request timed out");
+      };
+      const initialized = await call(() => connected.agent.request(acpMethods.agent.initialize, {
+        protocolVersion: PROTOCOL_VERSION,
+        clientInfo: { name: "tarobird", version: "1" },
+        clientCapabilities: {},
+      }));
+      if (initialized.protocolVersion !== PROTOCOL_VERSION || !supportsHistoryFork(initialized)) throw new AcpHistoryError("unsupported");
+      return await operate({
+        connection: connected,
+        opened,
+        call,
+        load: async sessionId => {
+          const capture = new AcpHistoryReplay(sessionId, () => new AcpHistoryError("not_ready"));
+          replay = capture;
+          opened.add(sessionId);
+          try {
+            const result = await call(() => connected.agent.request(acpMethods.agent.session.load, { sessionId, cwd: workspace, mcpServers: [] }));
+            const returnedId = asRecord(result)?.sessionId;
+            if (returnedId !== undefined && returnedId !== sessionId) throw new AcpHistoryError("source_changed");
+            return capture.digest();
+          } finally { replay = undefined; }
+        },
+        close: async sessionId => {
+          await call(() => connected.agent.request(acpMethods.agent.session.close, { sessionId }));
+          opened.delete(sessionId);
+        },
+      });
+    } finally {
+      signal.removeEventListener("abort", cancelled);
+      const closing = connection;
+      if (closing && !processExited) {
+        await Promise.all([...opened].map(sessionId => withTimeout(
+          closing.agent.request(acpMethods.agent.session.close, { sessionId }),
+          this.closeTimeoutMs, "Antigravity history session/close timed out",
+        ).catch(() => undefined)));
+      }
+      try { child.stdin?.end?.(); } catch { /* The process is ended below. */ }
+      try {
+        await withTimeout(exited, 250, "Antigravity history helper did not exit after EOF");
+      } catch {
+        void Promise.resolve().then(() => this.killProcessTreeFn(child.pid, { graceMs: 250 })).catch(() => undefined);
+        await withTimeout(exited, 1_500, "Antigravity history helper exit unconfirmed");
+      }
+    }
   }
 
   /** Quota belongs to the login, not to the runtime: prefers the running `agy acp` / local Antigravity
@@ -843,6 +1091,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   }
 
   hasPendingNativeWork(): boolean {
+    if (this.historySessions.size) return true;
     const now = Date.now();
     for (const worker of new Set(this.workers.values())) {
       if (worker.removed || worker.closing) continue;
@@ -1083,6 +1332,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const launchMode = wholeTurnApproval ? "full-auto" : config.approvalMode;
     const launchKey = JSON.stringify({ workspace, flags: permissionFlags(launchMode) });
     const worker = await this.startedWorker(sessionId, workspace, launchKey, launchMode, input.abortSignal);
+    if (this.historySessions.has(sessionId)) throw new AcpHistoryError("busy");
     if (worker.turn || worker.reserved) throw new Error("Antigravity session already has an in-flight turn");
     worker.reserved = true;
     let prompt: ContentBlock[];
@@ -1140,6 +1390,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   }
 
   private async getOrCreateWorker(requestedId: string, workspace: string, launchKey: string, approvalMode: ApprovalMode): Promise<Worker> {
+    if (this.historySessions.has(requestedId)) throw new AcpHistoryError("busy");
     if (this.sessionRestartPending(requestedId)) throw new Error("Antigravity's old process is still exiting");
     let sessionId = requestedId;
     const existing = this.liveWorker(sessionId);
@@ -2375,13 +2626,13 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     try {
       const now = Date.now();
       for (const worker of new Set(this.workers.values())) {
-        if (worker.removed || worker.turn || worker.reserved) continue;
+        if (worker.removed || worker.turn || worker.reserved || worker.sessionId && this.historySessions.has(worker.sessionId)) continue;
         if (worker.swarm?.active && !worker.swarm.stoppedByUser && !worker.swarm.timedOut && !this.isSwarmWithinHardCap(worker.swarm, now)) {
           await this.onSwarmHardTimeout(worker, worker.swarm.startedAt);
           continue;
         }
         if (now - worker.lastActivityAt < this.idleWorkerTtlMs) continue;
-        if (!await this.isReapable(worker)) continue;
+        if (!await this.isReapable(worker) || worker.sessionId && this.historySessions.has(worker.sessionId)) continue;
         if (worker.swarm?.active && !worker.swarm.stoppedByUser && !worker.swarm.timedOut) {
           this.markSwarmEnded(worker.swarm, "timeout", worker.sessionId);
           this.clearSwarmCeilingTimer(worker);
@@ -2412,6 +2663,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
 
   private async destroyInternal(): Promise<void> {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
+    const historyReads = [...this.historySessions.values()];
+    for (const history of historyReads) history.cancel.abort();
     const quotaReads = cancelOwnedAntigravityQuotaReads(this.quotaCache).catch(() => undefined);
     this.quotaCache.invalidate();
     // A process that is still starting is ended now; its start then fails at once instead of timing out.
@@ -2422,6 +2675,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     await Promise.all([...workers].map((worker) => this.closeWorker(worker, new Error("Adapter destroyed"))));
     this.workers.clear();
     this.pendingWorkers.clear();
+    await Promise.allSettled(historyReads.map(history => history.done));
     await quotaReads;
   }
 }

@@ -3892,7 +3892,10 @@ session, Gateway, Bus and scoped App-tool suites listed in the audit.
   A conversation started in one runtime
   continues in the other (checked both ways against agy 1.5.14 on 2026-11-22).
   One process per session; `session/resume`
-  (never `session/load`, which replays history); model/effort/mode through session
+  for normal turns. Whole-conversation history fork uses a separate ACP process
+  to load and hash replay without emitting it into App chat. It verifies the
+  native workspace and the durable fork. See [native conversation history](client/native-conversation-history.md).
+  Model/effort/mode go through session
   config; new ACP Bots in Normal request approval per tool. A migrated Normal Bot
   asks once before each turn, launches with the terminal sandbox after approval,
   and queues new input for its own approval. Its command routing keeps `/compact`
