@@ -29,6 +29,8 @@ function encodeMinute(minute: number) {
 export class ManagedUsage {
   private closedThrough = -1;
   private sealedThrough = -1;
+  private countRevision = 0;
+  private savedCheckpoint?: { revision: number; closedThrough: number };
   private readonly pending = new Map<number, Map<string, Counter>>();
   private readonly checkpoint: JsonStore<z.infer<typeof currentSchema>>;
 
@@ -43,6 +45,7 @@ export class ManagedUsage {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const sealed = new Set(await readdir(this.directory));
     const stored = await this.checkpoint.read({ closedThrough: -1, minutes: [] });
+    this.savedCheckpoint = undefined;
     this.closedThrough = stored.closedThrough;
     this.sealedThrough = stored.closedThrough;
     for (const { minute, rows } of stored.minutes) {
@@ -64,6 +67,7 @@ export class ManagedUsage {
     counter.up += BigInt(bytesUp);
     counter.down += BigInt(bytesDown);
     counters.set(hostId, counter);
+    this.countRevision++;
   }
 
   private storeMinute(minute: number) {
@@ -87,9 +91,15 @@ export class ManagedUsage {
       await this.storeMinute(minute).write({ rows: this.rows(counters) });
       this.pending.delete(minute);
     }
-    const active = [...this.pending].map(([minute, counters]) => ({ minute, rows: this.rows(counters) }));
-    await this.checkpoint.write({ closedThrough: this.closedThrough, minutes: active });
-    this.sealedThrough = this.closedThrough;
+    const revision = this.countRevision;
+    const closedThrough = this.closedThrough;
+    if (this.savedCheckpoint?.revision !== revision || this.savedCheckpoint.closedThrough !== closedThrough) {
+      const active = [...this.pending].map(([minute, counters]) => ({ minute, rows: this.rows(counters) }));
+      await this.checkpoint.write({ closedThrough, minutes: active });
+      // Count updates arriving during the write belong to the next checkpoint.
+      this.savedCheckpoint = { revision, closedThrough };
+    }
+    this.sealedThrough = closedThrough;
   }
 
   async report(send: (rows: ManagedUsageEntry[]) => Promise<void>) {
