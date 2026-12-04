@@ -1836,6 +1836,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     for (const entry of turn.prompts) entry.admission?.(undefined);
     worker.lastActivityAt = Date.now();
     this.syncSwarmCeilingTimer(worker);
+    if (error && turn.stopRequested) {
+      // The native prompt has settled. A blocked progress sink cannot keep its Stop open.
+      turn.reject(error);
+      return;
+    }
     const text = reply ?? turn.text.trim();
     if (!error) this.emit(turn, { type: "result", text, sessionId: worker.sessionId! });
     void turn.eventChain.then(() => {
@@ -2448,7 +2453,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const turn = worker.turn;
     // A request made while no turn owns this session (an idle wake-up or post-turn
     // worker) has no owner who could answer it: it is declined, never borrowed by another turn.
-    if (!turn || turn.done || turn.stopRequested || !turn.onApprovalRequest) {
+    const ask = turn?.onApprovalRequest;
+    if (!turn || turn.done || turn.stopRequested || !ask) {
       return reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } };
     }
     const toolCall = request.toolCall as unknown as Record<string, unknown>;
@@ -2504,7 +2510,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     this.armInactivity(turn);
     let decision: EngineApprovalDecision;
     try {
-      decision = await turn.onApprovalRequest(approval);
+      decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
     } catch {
       decision = { behavior: "deny" };
     } finally {
@@ -2535,7 +2541,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const turn = worker.turn;
     // An elicitation request arriving while no turn owns this session has no
     // owner who could answer it: decline cleanly rather than borrowing a previous turn's handler.
-    if (!turn || turn.done || turn.stopRequested || !turn.onApprovalRequest) return { action: "decline" };
+    const ask = turn?.onApprovalRequest;
+    if (!turn || turn.done || turn.stopRequested || !ask) return { action: "decline" };
     const workerName = extractWorkerAttribution(request);
 
     const properties = request.requestedSchema.properties ?? {};
@@ -2691,7 +2698,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     this.armInactivity(turn);
     let decision: EngineApprovalDecision;
     try {
-      decision = await turn.onApprovalRequest(approval);
+      decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
     } catch {
       decision = { behavior: "deny" };
     } finally {

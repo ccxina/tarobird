@@ -1036,6 +1036,43 @@ describe("PiRpcAdapter turns", () => {
     expect(stopped.spawner.last().uiResponses).toContainEqual({ type: "extension_ui_response", id: "o", cancelled: true });
   });
 
+  it.each(["approval", "progress"])("cancels a timed extension dialog even when its %s observer never returns", async blocked => {
+    const r = await rig({ pi: { onPrompt: run => {
+      run.process.ui({ id: "timed", method: "confirm", title: "Quick?", message: "", timeout: 50 });
+      run.process.once("ui-response", () => { run.reply("continued"); run.finish(); });
+    } } });
+    const { sessionId } = await r.adapter.createSession(1);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let observed = false;
+    const ask = vi.fn(async (): Promise<EngineApprovalDecision> => {
+      observed = true;
+      await held;
+      return allow("once");
+    });
+    const turn = r.adapter.sendUserMessage(sessionId, message("go", {
+      onEngineEvent: event => {
+        if (blocked === "progress" && event.type === "permission_request") {
+          observed = true;
+          return held;
+        }
+      },
+      onApprovalRequest: ask,
+    }));
+    void turn.catch(() => {});
+    try {
+      await waitFor(() => observed);
+      await waitFor(() => r.spawner.last().uiResponses.length === 1, 350);
+      expect(r.spawner.last().uiResponses).toEqual([{ type: "extension_ui_response", id: "timed", cancelled: true }]);
+      if (blocked === "progress") expect(ask).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await turn.catch(() => {});
+    }
+    expect((await turn).text).toBe("continued");
+    expect(r.spawner.last().uiResponses).toHaveLength(1);
+  });
+
   it("returns what an extension command said when it starts no run", async () => {
     const r = await rig({ pi: { commands: [{ name: "mcp", source: "extension" }], onCommand: (command, process) => {
       if (command.type !== "prompt" || command.message !== "/mcp") return false;

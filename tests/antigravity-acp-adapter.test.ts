@@ -742,6 +742,65 @@ describe("AntigravityAcpAdapter core", () => {
     await expect(adapter.sendUserMessage(SESSION_A, { text: "do it", files: [] })).rejects.toThrow("requires an approval handler");
   });
 
+  it("settles a confirmed stop while the progress observer is blocked", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness));
+    const controller = new AbortController();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let observed = false;
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "go", files: [], abortSignal: controller.signal,
+      onEngineEvent: event => {
+        if (event.type === "assistant_text") { observed = true; return held; }
+      },
+    });
+    void reply.catch(() => {});
+    try {
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      harness.children[0]!.server.text("progress");
+      await waitFor(() => observed);
+      controller.abort();
+      await expect(settleWithin(reply, 350)).rejects.toThrow("Task was stopped by user");
+      expect(harness.log).toEqual([`cancel:${SESSION_A}`]);
+    } finally {
+      release();
+      await reply.catch(() => {});
+    }
+  });
+
+  it("answers cancelled ACP requests without waiting for the approval observer", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "normal" }));
+    const controller = new AbortController();
+    const seen: AbortSignal[] = [];
+    let answer!: (decision: { behavior: "allow"; scope: "once" }) => void;
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "go", files: [], abortSignal: controller.signal,
+      onApprovalRequest: request => {
+        seen.push(request.abortSignal!);
+        return new Promise(resolve => { answer = resolve; });
+      },
+    });
+    void reply.catch(() => {});
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    const id = server.requestPermission("pending", { CommandLine: "echo sample" });
+    try {
+      await waitFor(() => seen.length === 1);
+      controller.abort();
+      await expect(settleWithin(reply)).rejects.toThrow("Task was stopped by user");
+      await waitFor(() => server.clientResponses.has(id), 350);
+      expect(server.clientResponses.get(id)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+      expect(seen[0]?.aborted).toBe(true);
+    } finally {
+      answer?.({ behavior: "allow", scope: "once" });
+      await reply.catch(() => {});
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(server.clientMessages.filter(frame => frame.id === id && !frame.method)).toHaveLength(1);
+  });
+
   it("stops with session/cancel and keeps the live session for the next turn", async () => {
     const harness = createHarness();
     const adapter = track(await adapterFor(harness));
