@@ -57,6 +57,11 @@ export type GroupPeerEndpoint = {
 };
 
 type PeerFetchResult = { status: number; json: unknown };
+type GroupRoomReceipt = {
+  room: Conversation;
+  memberSessions: Array<{ memberKey: string; sessionId: string; sessionTitle: string }>;
+};
+type GroupRoomRequest = { payload_hash: string; roster_hash: string; title: string; receipt_json: string | null };
 export type GroupPeerTransport = (
   peer: GroupPeerEndpoint,
   method: "GET" | "POST",
@@ -73,6 +78,12 @@ const SENDING_SWEEP_GRACE_MS = 1_000;
 export const MAX_GROUP_MAIL_REQUEST_BYTES = 2 * MAX_FRAME_BYTES;
 const MAX_GROUP_MAIL_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_NONCE_ROWS = 16_384;
+
+function groupRoomRosterHash(members: GroupMemberSession[]): string {
+  return hashSecret(JSON.stringify(members.map(member =>
+    JSON.stringify([member.memberKey, member.hostPublicKey ?? null]),
+  ).sort()));
+}
 const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 function groupMailOrigin(input: GroupMailDeliver): string {
@@ -1793,43 +1804,59 @@ export class HubCrossHostGroups {
     return { designatedMemberKey: committed.designatedMemberKey };
   }
 
-  /** Creates a new room/topic inside the group where every active member gets its own fresh room-scoped session WITHOUT revoking root group or sibling rooms. */
+  /** Creates a topic with fresh room-scoped sessions for the active roster. */
   async createRoom(
     userId: string,
     groupId: string,
     rawInput: CreateGroupRoomInput | unknown = {},
     validate?: TransactionGuard,
-  ): Promise<{
-    room: Conversation;
-    memberSessions: Array<{ memberKey: string; sessionId: string; sessionTitle: string }>;
-  }> {
+    requestId?: string,
+  ): Promise<GroupRoomReceipt> {
     await this.init();
     const input = createGroupRoomInputSchema.parse(rawInput);
     const localHostName = await this.localHostNameProvider();
+    const requestKey = requestId ? [userId, groupId, requestId] : undefined;
+    const payloadHash = hashSecret(JSON.stringify(input.title ?? null));
+    const readRequest = () => requestKey ? this.store.db.get<GroupRoomRequest>(
+      "SELECT payload_hash,roster_hash,title,receipt_json FROM group_room_requests WHERE owner_id=? AND group_id=? AND request_id=?",
+      requestKey,
+    ) : undefined;
 
-    // Phase 1: Validate and snapshot root group active members inside DB serial.
-    const preflight = await this.store.db.serial(async () => {
+    // Record the admission before contacting peers so restarts preserve the
+    // original title and roster, including a generated title.
+    const admitRoom = async () => {
       await validate?.();
       const { group } = await this.requireMutableGroupOwnerInTransaction(userId, groupId);
+      const previous = await readRequest();
+      if (previous && previous.payload_hash !== payloadHash) throw new HubError("idempotency_conflict", 409);
+      if (previous?.receipt_json) return { receipt: JSON.parse(previous.receipt_json) as GroupRoomReceipt };
       if (!group.botIds.length) throw new HubError("bots_required", 400);
       const members = await this.readMembersInTransaction(group, localHostName);
       if (!members.length) throw new HubError("bots_required", 400);
-      return { group, members };
-    });
+      const rosterHash = groupRoomRosterHash(members);
+      if (previous && previous.roster_hash !== rosterHash) throw new HubError("group_member_changed", 409);
+      const roomTitle = previous?.title ?? input.title ?? `${group.title} · Room ${new Date().toISOString().slice(11, 16)}`;
+      if (requestKey && !previous) await this.store.db.run(
+        "INSERT INTO group_room_requests(owner_id,group_id,request_id,payload_hash,roster_hash,title) VALUES(?,?,?,?,?,?)",
+        [...requestKey, payloadHash, rosterHash, roomTitle],
+      );
+      return { members, rosterHash, roomTitle };
+    };
+    const preflight = requestKey ? await this.store.db.transaction(admitRoom) : await this.store.db.serial(admitRoom);
+    if (preflight.receipt) return preflight.receipt;
 
-    const roomTitle = input.title ?? `${preflight.group.title} · Room ${new Date().toISOString().slice(11, 16)}`;
-
-    // Phase 2: Allocate fresh remote sessions BEFORE creating the room in SQLite so partial remote failure leaves zero orphaned rooms!
+    const { roomTitle } = preflight;
     const remoteAllocated = new Map<string, GroupSessionCandidate>();
     for (const member of preflight.members) {
       if (member.kind !== "remote") continue;
       const peer = await this.findPeer(member.hostId);
       if (!peer) throw new HubError("peer_host_offline", 503);
+      if (member.hostPublicKey && peer.publicKey !== member.hostPublicKey) throw new HubError("group_member_changed", 409);
       const sessionTitle = groupAutoSessionTitle(roomTitle, member.nameSnapshot);
       const createdRes = await this.callPeer(peer, "POST", "/api/group-mail/sessions", {
         botId: member.botId,
         title: sessionTitle,
-        requestId: randomUUID(),
+        requestId: requestKey ? hashSecret(JSON.stringify(["group-room", ...requestKey, member.memberKey])) : randomUUID(),
       }).catch(() => {
         throw new HubError("peer_host_offline", 503);
       });
@@ -1843,8 +1870,11 @@ export class HubCrossHostGroups {
     const committed = await this.store.db.transaction(async () => {
       await validate?.();
       const { group } = await this.requireMutableGroupOwnerInTransaction(userId, groupId);
+      const previous = await readRequest();
+      if (previous?.receipt_json) return { receipt: JSON.parse(previous.receipt_json) as GroupRoomReceipt, createdConvs: [] };
       if (!group.botIds.length) throw new HubError("bots_required", 400);
       const currentMembers = await this.readMembersInTransaction(group, localHostName);
+      if (groupRoomRosterHash(currentMembers) !== preflight.rosterHash) throw new HubError("group_member_changed", 409);
       const room = await this.store.createConversationInTransaction(
         userId,
         group.botIds,
@@ -1883,11 +1913,16 @@ export class HubCrossHostGroups {
         );
         memberSessions.push({ memberKey: member.memberKey, sessionId: nextSession.sessionId, sessionTitle: nextSession.title });
       }
-      return { room, memberSessions, createdConvs };
+      const receipt = { room, memberSessions };
+      if (requestKey) await this.store.db.run(
+        "UPDATE group_room_requests SET receipt_json=? WHERE owner_id=? AND group_id=? AND request_id=?",
+        [JSON.stringify(receipt), ...requestKey],
+      );
+      return { receipt, createdConvs };
     });
 
-    this.onConversationsChanged?.(userId, committed.createdConvs);
-    return { room: committed.room, memberSessions: committed.memberSessions };
+    if (committed.createdConvs.length) this.onConversationsChanged?.(userId, committed.createdConvs);
+    return committed.receipt;
   }
 
   /** Caller holds store.db.serial / transaction.

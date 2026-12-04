@@ -234,7 +234,8 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   groups remove-member GROUP --member KEY 移出成员并回收会话访问权限（原会话历史保留）
   groups switch-session GROUP --member KEY [--session SESSION | --new-session]
     为成员切换到另一个或全新会话（旧会话归入 formerSessionIds）
-  groups room GROUP [--title TITLE]       新建讨论房间并为全体成员分配独立新会话
+  groups room GROUP [--title TITLE] [--request-id ID]
+                                         新建讨论房间。重试同一次创建时沿用请求编号
   groups stop GROUP                       停止整群进行中的任务与讨论，并标记未回复跨主机提问
   groups status CONVERSATION              查看群或话题当前/最近一次讨论（只读）
   groups start CONVERSATION --text-file FILE --revision REV [--file FILE]... [--request-id ID]

@@ -56,6 +56,7 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
   const [addHistory, setAddHistory] = useState<"none" | "recent:20" | "all">("recent:20");
   const [memberBusy, setMemberBusy] = useState(false);
   const saving = useRef(false), alive = useRef(false), pickerInitialized = useRef(false), titleInput = useRef<HTMLInputElement>(null), members = useRef<HTMLFieldSetElement>(null);
+  const pendingRoom = useRef<{ key: string; id: string } | undefined>(undefined);
   const settingsRead = useRef(0), appliedSettingsRead = useRef(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const allowed = state.status === "online" && state.user?.id === group.ownerId && !group.archived;
@@ -231,15 +232,30 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
   const handleNewRoom = async () => {
     if (memberBusy || !allowed) return;
     setMemberBusy(true); setMemberFeedback(""); setError("");
+    const key = `group-room-request:${connection.identity.hubPublicKey}:${state.user?.id}:${group.id}`;
+    let requestId = pendingRoom.current?.key === key ? pendingRoom.current.id : undefined;
+    if (!requestId) {
+      try { requestId = sessionStorage.getItem(key) ?? undefined; } catch { /* In-memory retry remains available. */ }
+    }
+    requestId ||= crypto.randomUUID();
+    pendingRoom.current = { key, id: requestId };
+    try { sessionStorage.setItem(key, requestId); } catch { /* In-memory retry remains available. */ }
+    const clearRequest = () => {
+      if (pendingRoom.current?.id === requestId) pendingRoom.current = undefined;
+      try { if (sessionStorage.getItem(key) === requestId) sessionStorage.removeItem(key); } catch { /* Storage is optional. */ }
+    };
     try {
-      await connection.http(`/api/groups/${group.id}/rooms`, {
+      // The old room endpoint ignores query parameters and still accepts {}.
+      await connection.http(`/api/groups/${group.id}/rooms?requestId=${encodeURIComponent(requestId)}`, {
         method: "POST",
         signal: timeoutSignal(20_000),
         body: JSON.stringify({}),
       });
+      clearRequest();
       await loadMemberState();
       if (alive.current) setMemberFeedback(t("已新建讨论房间，所有成员已切换到新会话。"));
-    } catch {
+    } catch (error) {
+      if (error instanceof HubHttpError && ["group_member_changed", "idempotency_conflict"].includes(error.code)) clearRequest();
       if (alive.current) setError(t("新建讨论房间失败，请稍后重试。"));
     } finally {
       if (alive.current) setMemberBusy(false);
