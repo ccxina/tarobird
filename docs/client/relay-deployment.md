@@ -195,6 +195,11 @@ restart during active work, retain the previous chain for rollback, and do not
 start a host the user has stopped. Short-lived certificates require this full
 renewal path, not just a one-time successful HTTPS request.
 
+Base renewal checks on the existing Hub identity, its selected public HTTPS
+origin, and the certificate SAN and existing public TLS private key. Keep its
+current signed routes and Direct CA. A Direct address that moved after initial
+setup can remain in use while the public certificate renews.
+
 On a shared VPS, inventory existing services and listeners before installation.
 Use a separate public port and a separate tunnel port instead of applying the
 dedicated-VPS firewall policy above. HTTP-01 validation must remain available on

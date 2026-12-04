@@ -456,6 +456,13 @@ running as the account that owns the Hub. Its refresh action must:
    and check its last exit status. An SSH key needing an unavailable interactive
    unlock will prevent unattended refresh; arrange that authentication first.
 
+Use the existing Hub identity and the public HTTPS origin selected for this
+Hub. Match the new certificate's SAN against the origin's IP or hostname and
+check it against the Hub's existing public TLS private key. DHCP or a network
+change can legitimately move a Direct route after setup. Keep the current
+signed routes and their Direct CA. Continue renewing when the LAN address
+differs from the setup snapshot, without restoring that older address.
+
 If the Hub job downloads the public chain over HTTPS, preserve its exact
 download URL across **every** active Nginx configuration, including temporary
 and restored configurations installed by renewal pre/post hooks. Put the
