@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
+import { messageHistoryLineage } from "./message-lru-cache.js";
 import { markSendTimingHistoryRead } from "./send-timing.js";
 
 const emptyMessages: Message[] = [];
 const emptyDeletedClientMsgIds: ReadonlySet<string> = new Set();
 type FilteredHistory = { visible: Message[]; deletedClientMsgIds: ReadonlySet<string> };
-type View = { connection: HubConnection; conversationId: string; messages: Message[]; deletedClientMsgIds: ReadonlySet<string>; failed: boolean; readRevision: number };
+type View = { connection: HubConnection; conversationId: string; lineage?: string; messages: Message[]; deletedClientMsgIds: ReadonlySet<string>; failed: boolean; readRevision: number };
 // Leave decoding room between reads, but a stalled read must not impose an
 // equally long second wait after storage has recovered.
 export const MIN_HISTORY_READ_GAP_MS = 80;
@@ -64,9 +65,8 @@ function rememberReadRevision(connection: HubConnection, conversationId: string,
   }
 }
 
-/** Every IDB read returns fresh objects. Keep the previous object for a message
- * whose version and status are unchanged (versions advance on every content
- * change), so memoised rows only re-render for messages that actually changed.
+/** Within one lineage, keep the previous object for a message whose version
+ * and status are unchanged, so memoised rows only render changes.
  * Returns `previous` itself when nothing changed. */
 export function shareMessages(previous: readonly Message[], next: Message[]): Message[] {
   if (!previous.length || !next.length) return next;
@@ -141,6 +141,7 @@ export function useConversationMessages(connection: HubConnection, conversationI
             reading = connection.cache.messages(conversationId);
             inFlight.set(conversationId, reading);
             const messages = await reading;
+            const lineage = messageHistoryLineage(messages);
             rememberReadRevision(connection, conversationId, readRevision);
             // Publish each completed read so a continuous stream cannot starve
             // rendering. A revision received during it requests one fresh read.
@@ -149,23 +150,22 @@ export function useConversationMessages(connection: HubConnection, conversationI
               const readEndAt = performance.now();
               markSendTimingHistoryRead(conversationId, visibleMessages, readEndAt, gapWaitedMs, readEndAt - started);
               setView(previous => {
-                const sameScope = previous?.connection === connection && previous.conversationId === conversationId;
-                const shared = sameScope ? shareMessages(previous.messages, visibleMessages) : visibleMessages;
-                const sameDeleted = sameScope && sameSet(previous.deletedClientMsgIds, deletedClientMsgIds);
+                // Restore can reuse message IDs and versions for different content.
+                const sameHistory = previous?.connection === connection && previous.conversationId === conversationId && previous.lineage === lineage;
+                const shared = sameHistory ? shareMessages(previous.messages, visibleMessages) : visibleMessages;
+                const sameDeleted = sameHistory && sameSet(previous.deletedClientMsgIds, deletedClientMsgIds);
                 const sharedDeleted = sameDeleted ? previous.deletedClientMsgIds : deletedClientMsgIds;
-                if (sameScope && !previous.failed && previous.readRevision === readRevision && shared === previous.messages && sameDeleted) {
+                if (sameHistory && !previous.failed && previous.readRevision === readRevision && shared === previous.messages && sameDeleted) {
                   return previous;
                 }
-                return { connection, conversationId, failed: false, readRevision, messages: shared, deletedClientMsgIds: sharedDeleted };
+                return { connection, conversationId, lineage, failed: false, readRevision, messages: shared, deletedClientMsgIds: sharedDeleted };
               });
             }
           } catch {
-            if (!disposed) setView(previous => ({ connection, conversationId,
-              messages: previous?.connection === connection && previous.conversationId === conversationId ? previous.messages : emptyMessages,
-              deletedClientMsgIds: previous?.connection === connection && previous.conversationId === conversationId ? previous.deletedClientMsgIds : emptyDeletedClientMsgIds,
-              readRevision: previous?.connection === connection && previous.conversationId === conversationId ? previous.readRevision : -1,
-              failed: true,
-            }));
+            if (!disposed) setView(previous => {
+              if (previous?.connection === connection && previous.conversationId === conversationId) return { ...previous, failed: true };
+              return { connection, conversationId, messages: emptyMessages, deletedClientMsgIds: emptyDeletedClientMsgIds, readRevision: -1, failed: true };
+            });
           } finally {
             if (reading && inFlight.get(conversationId) === reading) inFlight.delete(conversationId);
             lastEnd = performance.now(); lastCost = lastEnd - started;
@@ -195,7 +195,7 @@ export function useConversationMessages(connection: HubConnection, conversationI
     if (peeked) {
       const readRevision = lastReadRevisions.get(connection)?.get(conversationId) ?? connection.state.cacheRevision;
       const { visible: visibleMessages, deletedClientMsgIds } = filterRawHistory(peeked);
-      current = { connection, conversationId, messages: visibleMessages, deletedClientMsgIds, failed: false, readRevision };
+      current = { connection, conversationId, lineage: messageHistoryLineage(peeked), messages: visibleMessages, deletedClientMsgIds, failed: false, readRevision };
     }
   }
   return { readRevision: current?.readRevision ?? -1, messages: current?.messages ?? emptyMessages, deletedClientMsgIds: current?.deletedClientMsgIds ?? emptyDeletedClientMsgIds, failed: current?.failed ?? false, ready: !!current && !current.failed, retry };

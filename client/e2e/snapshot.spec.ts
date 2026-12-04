@@ -347,6 +347,48 @@ test("the App replaces ghost messages after official restore and resumes the com
 });
 
 
+test("an open conversation replaces a same-version message after Hub restore", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "snapshot-open-restore-"));
+  const stateDir = path.join(root, "hub"), backup = path.join(root, "backup");
+  const clientDir = path.resolve("dist");
+  let hub = await HubServer.start({ stateDir, clientDir });
+  const url = hub.url, port = Number(new URL(url).port);
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','恢复验收',?)", [hashSecret("synthetic-restore-secret")]);
+    const conversation = await hub.store.createConversation("owner", ["alpha"], "打开的会话", "open-restore");
+    const original = await hub.store.publishBotMessage("alpha", { conversationId: conversation.id, blocks: [{ type: "text", text: "备份时的回复" }] });
+    const update = (text: string) => hub.store.publishBotMessage("alpha", { id: original.id, conversationId: conversation.id, blocks: [{ type: "text", text }] });
+    const message = (text: string) => page.locator(".message").getByText(text, { exact: true });
+
+    await page.goto(url);
+    await page.getByLabel("Hub 地址", { exact: true }).fill(url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden", timeout: 20_000 });
+    await expect(message("备份时的回复")).toBeVisible();
+
+    await hub.close();
+    await backupHubState(stateDir, backup);
+    hub = await HubServer.start({ stateDir, port, clientDir });
+    const discarded = await update("丢弃分支的回复");
+    await expect(message("丢弃分支的回复")).toBeVisible();
+
+    await hub.close();
+    await rename(stateDir, path.join(root, "discarded"));
+    await restoreHubState(backup, stateDir);
+    hub = await HubServer.start({ stateDir, port, clientDir });
+    const restored = await update("恢复分支的回复");
+    expect(restored).toMatchObject({ id: discarded.id, version: discarded.version, status: discarded.status, createdAt: discarded.createdAt });
+    expect(restored.blocks).toHaveLength(discarded.blocks.length);
+    await expect.poll(async () => (await inspect(page)).messages).toContainEqual(restored);
+    await expect(message("恢复分支的回复")).toBeVisible();
+    await expect(message("丢弃分支的回复")).toHaveCount(0);
+    await update("恢复后的实时回复");
+    await expect(message("恢复后的实时回复")).toBeVisible();
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("socket lineage fences reject stale event drains and late snapshot starts without rolling back a concurrent restored head", async ({ page }) => {
   const server = await createServer({ server: { port: 0, strictPort: false, host: "127.0.0.1" } }); await server.listen();
   try {
