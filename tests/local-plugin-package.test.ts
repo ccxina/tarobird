@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
+  compareLocalPluginVersions,
   LOCAL_PLUGIN_TRUSTED_PURPOSE,
   MAX_LOCAL_PLUGIN_MANIFEST_BYTES,
   MAX_LOCAL_PLUGIN_SIGNATURE_BYTES,
@@ -160,4 +161,14 @@ describe("local plugin packages", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+
+it("orders locally distributed preview versions before the stable release", () => {
+  const versions = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.2", "1.0.0-alpha.10", "1.0.0-beta-test", "1.0.0", "2.0.0"];
+  for (let index = 1; index < versions.length; index++) {
+    expect(compareLocalPluginVersions(versions[index - 1]!, versions[index]!)).toBeLessThan(0);
+    expect(compareLocalPluginVersions(versions[index]!, versions[index - 1]!)).toBeGreaterThan(0);
+  }
+  expect(compareLocalPluginVersions("1.0.0", "1.0.0")).toBe(0);
 });

@@ -58,3 +58,29 @@ export function parseLocalPluginManifestJson(manifestJson: string) {
 export function localPluginManifestSigningBytes(manifest: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(pluginManifestSchema.parse(manifest)));
 }
+
+/** File previews can have prerelease versions. Compare numeric identifiers as
+ * integers and text identifiers in ASCII order, including hyphens inside them. */
+export function compareLocalPluginVersions(left: string, right: string): number {
+  const split = (version: string) => {
+    const [core, ...suffix] = version.split("-");
+    return { core: core!.split(".").map(BigInt), pre: suffix.length ? suffix.join("-").split(".") : [] };
+  };
+  const a = split(left), b = split(right);
+  for (let index = 0; index < a.core.length; index++) {
+    if (a.core[index] !== b.core[index]) return a.core[index]! < b.core[index]! ? -1 : 1;
+  }
+  if (!a.pre.length || !b.pre.length) return Number(!a.pre.length) - Number(!b.pre.length);
+  for (let index = 0; index < Math.min(a.pre.length, b.pre.length); index++) {
+    const x = a.pre[index]!, y = b.pre[index]!;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      if (BigInt(x) === BigInt(y)) continue;
+      return BigInt(x) < BigInt(y) ? -1 : 1;
+    }
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
+}

@@ -224,6 +224,8 @@ function isCatalogTrustError(code: string | undefined): boolean {
 function filePackageError(error: unknown): string {
   switch (error instanceof Error ? error.message : undefined) {
     case "local_plugin_invalid": return t("无法读取插件文件。请选择完整的 .tarobird-plugin 或 .html 文件。");
+    case "plugin_catalog_unverified": return t("官方插件目录尚未通过签名校验，请刷新目录后重试。");
+    case "plugin_catalog_mismatch": return t("插件文件与目录不匹配。请刷新目录或重新获取插件文件。");
     case "local_plugin_too_large": return t("插件包超过大小限制。请选择较小的插件包。");
     case "local_plugin_untrusted": return t("无法验证插件包的来源。请使用官方发布的插件包。");
     case "local_plugin_verifier_unavailable": return t("当前无法验证插件包签名。请连接支持插件验证的主机后重试。");

@@ -1,5 +1,5 @@
 import "./plugin-crypto.js";
-import { localPluginPackageSchema, MAX_LOCAL_PLUGIN_FILE_BYTES, MAX_LOCAL_PLUGIN_MANIFEST_BYTES, MAX_LOCAL_PLUGIN_SIGNATURE_BYTES } from "../../src/client-protocol/local-plugin-package.js";
+import { compareLocalPluginVersions, localPluginPackageSchema, MAX_LOCAL_PLUGIN_FILE_BYTES, MAX_LOCAL_PLUGIN_MANIFEST_BYTES, MAX_LOCAL_PLUGIN_SIGNATURE_BYTES } from "../../src/client-protocol/local-plugin-package.js";
 import { version as CLIENT_APP_VERSION } from "../package.json";
 import { isElectron } from "./desktop-bridge.js";
 import canvasArtifact from "./infinite-canvas-artifact.json";
@@ -1190,7 +1190,7 @@ export class PluginRegistry {
     if (!manifest.official || ["constructor", "prototype", "__proto__"].includes(manifest.id)) throw new Error("local_plugin_untrusted");
     const published = this.officialCatalog.entries.find(entry => entry.manifest.id === manifest.id);
     if (this.catalog.some(entry => entry.manifest.id === manifest.id)
-        || (published && comparePluginVersions(manifest.version, published.manifest.version) <= 0)) {
+        || (published && compareLocalPluginVersions(manifest.version, published.manifest.version) <= 0)) {
       return this.resolvePinnedCatalogEntry(manifest, options);
     }
     if (published) {
@@ -1235,7 +1235,8 @@ export class PluginRegistry {
     const matched = this.matchFileManifest(manifest, options);
     const key = JSON.stringify(manifest);
     const previous = this.state.installed[manifest.id];
-    if (previous && comparePluginVersions(manifest.version, previous.manifest.version) < 0) throw new Error("local_plugin_older_version");
+    const versionOrder = previous && compareLocalPluginVersions(manifest.version, previous.manifest.version);
+    if (versionOrder !== undefined && versionOrder < 0) throw new Error("local_plugin_older_version");
     if (new TextEncoder().encode(html).byteLength !== manifest.artifact.sizeBytes) throw new Error("plugin_size_mismatch");
     if (!await verifyPluginArtifactHash(html, manifest.artifact.sha256)) throw new Error("plugin_hash_mismatch");
     if (!matched && !signature) throw new Error("local_plugin_untrusted");
@@ -1244,7 +1245,7 @@ export class PluginRegistry {
       await verifyProof(manifestJson, signature);
     }
     if (epoch !== this.scopeEpoch) throw new Error("plugin_scope_changed");
-    if (previous?.manifest.version === manifest.version) {
+    if (previous && versionOrder === 0) {
       if (JSON.stringify(previous.manifest) !== key) throw new Error("local_plugin_version_conflict");
       // Re-importing the same valid file can repair a missing or corrupt stored bundle.
       if (previous.bundleHtml === html && previous.sourceKind === "official") throw new Error("local_plugin_already_installed");
@@ -1274,11 +1275,13 @@ export class PluginRegistry {
     const scope = this.scopeId;
     // Catalog entries may have advanced after this installation. Revalidate the
     // signed installed version, independently of what is offered for a new install.
-    if (this.catalog.some(entry => entry.manifest.id === record.manifest.id)
+    if (record.manifest.id === OFFICIAL_CANVAS_PLUGIN_ID
         || record.manifest.requiresHost || record.manifest.capabilities.some(cap => cap === "canvas.agent" || cap === "workbench.canvas")) {
       throw new Error("local_plugin_untrusted");
     }
-    const signed = pluginManifestSchema.parse(JSON.parse(record.fileManifestJson));
+    let signed: PluginManifest;
+    try { signed = pluginManifestSchema.parse(JSON.parse(record.fileManifestJson)); }
+    catch { throw new Error("local_plugin_untrusted"); }
     if (JSON.stringify(signed) !== JSON.stringify(record.manifest)) throw new Error("local_plugin_untrusted");
     await verifyProof(record.fileManifestJson, record.fileSignature);
     if (scope !== this.scopeId || !this.isActive(record)) return;

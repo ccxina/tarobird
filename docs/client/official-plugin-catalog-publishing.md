@@ -169,7 +169,7 @@ Online catalog discovery lives behind `src/client-protocol/plugin-catalog.ts`, `
 On desktop Electron or supported desktop Chromium, open **Plugin Marketplace → Install from file**, select the file, review the plugin name, version, permissions and domains, then confirm. The plugin appears under **Installed**, where it can be opened, disabled or removed. Selecting or cancelling a file does not install it.
 
 - For a plugin already in the built-in or verified catalog, send the exact released standalone HTML. The App checks its byte length and SHA-256 against the catalog. An HTML file that matches multiple entries needs a package with an explicit manifest.
-- For a private preview, the publisher can send one signed `.tarobird-plugin` file. The tester does not need repository access or a published catalog entry. Their paired Host must support local file verification and have the desktop update public key. Only the manifest and signature go to that Host. The HTML stays on the receiving device.
+- For a private preview, the publisher can send one signed `.tarobird-plugin` file. The tester does not need repository access or a published catalog entry. Their paired Host must support local file verification and have the desktop update public key. Only the manifest and signature go to that Host. The HTML stays on the receiving device. Version checks use the installed copy and any available verified catalog entries. A fresh device without catalog data can install a signed preview without checking the latest public version.
 - The incoming file limit is 64 MiB. The existing HTML sandbox and supported runtime checks apply. Each installation, including a file update, shows the requested permissions before it changes the installed copy.
 
 ### Package a private preview
@@ -180,7 +180,7 @@ Build a standalone UTF-8 HTML entry and its TaroBird manifest. The size and SHA-
 npm run build
 node scripts/pack-local-plugin.mjs signing-bytes --manifest manifest.json --bundle plugin.html --out manifest.to-sign.json
 minisign -S -s "$SIGNING_KEY_FILE" -m manifest.to-sign.json -x manifest.sig -t 'purpose:tarobird-local-plugin-v1'
-node scripts/pack-local-plugin.mjs pack --manifest manifest.to-sign.json --bundle plugin.html --signature manifest.sig --out preview.tarobird-plugin
+node scripts/pack-local-plugin.mjs pack --manifest manifest.to-sign.json --bundle plugin.html --signature manifest.sig --pubkey-file "$UPDATER_PUBLIC_KEY_FILE" --out preview.tarobird-plugin
 ```
 
-Send only `preview.tarobird-plugin`. The registered publisher must review the HTML and declared capabilities before signing. The signed JSON envelope contains `schemaVersion: 1`, the original signed UTF-8 manifest text in `manifestJson`, the HTML string in `bundleHtml`, and the detached minisign signature. The signature binds every manifest field, including the artifact digest. New unlisted previews use the ordinary HTML sandbox and do not register native code or privileged Host integrations.
+The public key file in this example lets the publisher check the signature while packaging. Send only `preview.tarobird-plugin`. The registered publisher must review the HTML and declared capabilities before signing. The signed JSON envelope contains `schemaVersion: 1`, the original signed UTF-8 manifest text in `manifestJson`, the HTML string in `bundleHtml`, and the detached minisign signature. The signature binds every manifest field, including the artifact digest. New unlisted previews use the ordinary HTML sandbox and do not register native code or privileged Host integrations.

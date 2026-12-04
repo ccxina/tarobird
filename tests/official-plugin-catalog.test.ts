@@ -1073,8 +1073,29 @@ describe("local file installation", () => {
     await expect(registry.prepareFilePackage(file(bundle), verified, options)).rejects.toThrow("local_plugin_already_installed");
     const changedPermissions = { ...bundle, manifestJson: JSON.stringify({ ...manifest, capabilities: ["files.export"] }) };
     await expect(registry.prepareFilePackage(file(changedPermissions), verified, options)).rejects.toThrow("local_plugin_version_conflict");
-    const old = { ...bundle, manifestJson: JSON.stringify({ ...manifest, version: "0.9.0" }) };
-    await expect(registry.prepareFilePackage(file(old), verified, options)).rejects.toThrow("local_plugin_older_version");
+    for (const version of ["0.9.0", "1.0.0-beta.12"]) {
+      const old = { ...bundle, manifestJson: JSON.stringify({ ...manifest, version }) };
+      await expect(registry.prepareFilePackage(file(old), verified, options)).rejects.toThrow("local_plugin_older_version");
+    }
+  });
+
+  it("preserves the previous installed bytes after an update fails to save", async () => {
+    const storage = createMemoryStorage();
+    const bundleStore = createMemoryBundleStore();
+    const registry = new PluginRegistry({ storage, bundleStore });
+    const initial = await registry.prepareFilePackage(file(bundle), verified, options);
+    const installed = await registry.installFilePackage(initial, options, verified);
+    const nextHtml = "<main>Updated</main>";
+    const nextManifest = makeTestPluginEntry({ id: manifest.id, version: "1.1.0", name: "Updated", html: nextHtml, downloadUrl: "" }).manifest;
+    const nextFile = file({ ...bundle, manifestJson: JSON.stringify(nextManifest), bundleHtml: nextHtml });
+    const update = await registry.prepareFilePackage(nextFile, verified, options);
+    storage.setItem = () => { throw new Error("quota"); };
+    await expect(registry.installFilePackage(update, options, verified)).rejects.toThrow("quota");
+    expect(registry.getPlugin(manifest.id)).toBe(installed);
+    const restored = new PluginRegistry({ storage, bundleStore });
+    await expect.poll(() => restored.getPlugin(manifest.id)?.bundleHtml).toBe(html);
+    await restored.recheckInstalledFile(restored.getPlugin(manifest.id)!, verified);
+    expect(restored.isVerifiedOfficialRecord(restored.getPlugin(manifest.id)!)).toBe(true);
   });
 
   it("binds permission review to the installation and Host that opened it", async () => {
@@ -1100,6 +1121,11 @@ describe("local file installation", () => {
       id: manifest.id, version: "1.1.0", name: "Published", html: "<main>Published</main>",
       downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/sample-v1.1.0/sample.html",
     });
+    const bundledLater = new PluginRegistry({ storage, bundleStore, catalog: [{ manifest: entry.manifest }] });
+    await expect.poll(() => bundledLater.getPlugin(manifest.id)?.bundleHtml).toBe(html);
+    const previouslyInstalled = bundledLater.getPlugin(manifest.id)!;
+    await bundledLater.recheckInstalledFile(previouslyInstalled, verified);
+    expect(bundledLater.isVerifiedOfficialRecord(previouslyInstalled)).toBe(true);
     restored.applyOfficialCatalogResponse({
       schemaVersion: 1, source: "remote", catalogVersion: 1, hostVersion: "1.7.0", hostCapabilities: [], entries: [entry],
     });

@@ -7220,6 +7220,7 @@
   "当前无法验证插件包签名。请连接支持插件验证的主机后重试。": "The plugin package signature could not be checked. Connect to a host that supports plugin verification and try again.",
   "此插件包的版本低于已安装的版本。请选择较新的插件包。": "This package is older than the installed version. Choose a newer package.",
   "无法安装本地插件。请重新选择插件包后重试。": "Could not install the local plugin. Choose the plugin file again and retry.",
+  "插件文件与目录不匹配。请刷新目录或重新获取插件文件。": "The file does not match the plugin catalog. Refresh the catalog or get a new copy of the file.",
   "插件签名验证失败，无法打开。": "Could not open this plugin because its signature could not be verified.",
   "请连接支持插件文件验签的主机，再打开此插件。": "Connect to a host that verifies plugin file signatures, then open this plugin again.",
   "本地文件 · 已验签": "Local file · Signature verified",

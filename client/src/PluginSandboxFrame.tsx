@@ -26,7 +26,8 @@ export { handlePluginHostMessage, isPluginSandboxSupported } from "./plugin-sand
 /** Until arbitrary HTML has an independently verified runtime, only known
  * reviewed official artifacts may execute: either compiled-in SHA-256-pinned
  * plugins or entries from a minisign-verified official catalog whose exact
- * manifest, sizeBytes, and SHA-256 were verified by the Host and client.
+ * manifest, sizeBytes, and SHA-256 were verified, or an independently signed
+ * local package whose original manifest was verified by the paired Host.
  * Local-dev folders, unsigned third-party HTML, and unverified localStorage
  * records receive no guest frame. */
 function isReviewedPlugin(plugin: InstalledPluginRecord, registry: PluginRegistry): boolean {
@@ -83,13 +84,15 @@ export function PluginSandboxFrame({
 
   const canVerifyFile = connectionState?.status === "online"
     && connectionState.hostCapabilities?.includes(LOCAL_PLUGIN_PROOF_CAPABILITY);
-  const [fileError, setFileError] = useState(false);
+  const [fileError, setFileError] = useState<"invalid" | "unavailable">();
   useEffect(() => {
-    setFileError(false);
+    setFileError(undefined);
     if (admitted || !supported || !plugin.enabled || !plugin.bundleHtml || !plugin.fileSignature || !connection || !canVerifyFile) return;
     let cancelled = false;
     void activeRegistry.recheckInstalledFile(plugin, (manifestJson, signature) => connection.verifyLocalPluginProof(manifestJson, signature))
-      .catch(() => { if (!cancelled) setFileError(true); });
+      .catch((error: unknown) => {
+        if (!cancelled) setFileError(error instanceof Error && error.message === "local_plugin_untrusted" ? "invalid" : "unavailable");
+      });
     return () => { cancelled = true; };
   }, [admitted, supported, plugin, connection, canVerifyFile, activeRegistry]);
 
@@ -340,7 +343,9 @@ export function PluginSandboxFrame({
 
   if (bundleReady && !admitted && plugin.fileSignature) {
     return <div className="plugin-sandbox-unavailable" role="status">{
-      fileError ? t("插件签名验证失败，无法打开。") : canVerifyFile || connectionState?.status === "connecting"
+      fileError === "invalid" ? t("插件签名验证失败，无法打开。")
+        : fileError === "unavailable" ? t("当前无法验证插件包签名。请连接支持插件验证的主机后重试。")
+        : canVerifyFile || connectionState?.status === "connecting"
         ? t("正在加载插件沙箱…") : t("请连接支持插件文件验签的主机，再打开此插件。")
     }</div>;
   }
