@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -169,18 +170,21 @@ describe("same-purpose registrations", () => {
 class FakeStream extends EventEmitter { emitData(chunk: string) { this.emit("data", chunk); } }
 class FakeWritable {
   lines: string[] = [];
+
+  constructor(private readonly emit: (chunk: string) => void) {}
   writes: string[] = [];
   write(chunk: string, callback?: (error?: Error | null) => void): boolean {
     this.writes.push(chunk.toString());
     const text = chunk.toString().trim();
-    if (text) this.lines.push(text);
+    if (text && !answerFakeCodexModelList(text, this.emit)) this.lines.push(text);
     callback?.(null);
     return true;
   }
   end() {}
 }
 class FakeChild extends EventEmitter {
-  stdin = new FakeWritable(); stdout = new FakeStream(); stderr = new FakeStream();
+  stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data)); stderr = new FakeStream();
   pid = 4242;
   kill() { return true; }
   close(code: number | null) { this.emit("close", code); }

@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
@@ -3368,7 +3369,7 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
         lines: [] as string[],
         write: (chunk: string, cb?: (error?: Error | null) => void) => {
           const text = chunk.toString().trim();
-          if (text) this.stdin.lines.push(text);
+          if (text && !answerFakeCodexModelList(text, data => this.stdout.emit("data", data))) this.stdin.lines.push(text);
           cb?.(null);
           return true;
         },
@@ -3507,8 +3508,9 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
       await until(() => children[0]!.stdin.lines.length >= 2, 5_000, "writer_c_resume1");
       children[0]!.stdout.emit("data", `{"id":${JSON.parse(children[0]!.stdin.lines[1]!).id},"result":{"thread":{"id":"thr-writer-c"}}}\n`);
-      await until(() => children[0]!.stdin.lines.length >= 3, 5_000, "writer_c_turn1");
-      const turn1 = JSON.parse(children[0]!.stdin.lines[2]!);
+      const turnRequests1 = () => children[0]!.stdin.lines.map(line => JSON.parse(line)).filter(frame => frame.method === "turn/start");
+      await until(() => turnRequests1().length === 1, 5_000, "writer_c_turn1");
+      const [turn1] = turnRequests1();
       expect(turn1.method).toBe("turn/start");
       expect(committed).toBe(1);
 
@@ -3520,8 +3522,9 @@ describe("automatic idle restart on local engine CLI update (end-to-end Hub + Bo
       children[1]!.stdout.emit("data", `{"id":${JSON.parse(children[1]!.stdin.lines[0]!).id},"result":{"platformOs":"macos"}}\n`);
       await until(() => children[1]!.stdin.lines.length >= 2, 5_000, "writer_c_resume2");
       children[1]!.stdout.emit("data", `{"id":${JSON.parse(children[1]!.stdin.lines[1]!).id},"result":{"thread":{"id":"thr-writer-c"}}}\n`);
-      await until(() => children[1]!.stdin.lines.length >= 3, 5_000, "writer_c_turn2");
-      const turn2 = JSON.parse(children[1]!.stdin.lines[2]!);
+      const turnRequests2 = () => children[1]!.stdin.lines.map(line => JSON.parse(line)).filter(frame => frame.method === "turn/start");
+      await until(() => turnRequests2().length === 1, 5_000, "writer_c_turn2");
+      const [turn2] = turnRequests2();
       expect(turn2.method).toBe("turn/start");
       children[1]!.stdout.emit("data", `{"id":${turn2.id},"result":{"turn":{"id":"turn-c-recovered"}}}\n`);
       children[1]!.stdout.emit("data", `{"method":"item/agentMessage/delta","params":{"threadId":"thr-writer-c","turnId":"turn-c-recovered","delta":"RECOVERED_AFTER_COMMIT"}}\n`);

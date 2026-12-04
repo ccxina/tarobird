@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { EventEmitter } from "node:events";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
@@ -38,9 +39,11 @@ class FakeStream extends EventEmitter {
 class FakeWritable {
   lines: string[] = [];
 
+  constructor(private readonly emit: (chunk: string) => void) {}
+
   write(chunk: string, callback?: (error?: Error | null) => void): boolean {
     const text = chunk.toString().trim();
-    if (text) {
+    if (text && !answerFakeCodexModelList(text, this.emit)) {
       this.lines.push(text);
     }
     callback?.(null);
@@ -54,8 +57,8 @@ class FakeWritable {
 
 class FakeChildProcess extends EventEmitter {
   pid: number | undefined;
-  stdin = new FakeWritable();
   stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data));
   stderr = new FakeStream();
   killCalls = 0;
 

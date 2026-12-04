@@ -1,3 +1,4 @@
+import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { EngineSteeringRejectedError } from "../src/codex/adapter.js";
 import { EventEmitter } from "node:events";
 import { mkdtemp, writeFile } from "node:fs/promises";
@@ -28,11 +29,13 @@ class FakeStream extends EventEmitter {
 
 class FakeWritable {
   lines: string[] = [];
+
+  constructor(private readonly emit: (chunk: string) => void) {}
   nextError: Error | null = null;
 
   write(chunk: string, callback?: (error?: Error | null) => void): boolean {
     const text = chunk.toString().trim();
-    if (text) {
+    if (text && (this.nextError || !answerFakeCodexModelList(text, this.emit))) {
       this.lines.push(text);
     }
     const error = this.nextError;
@@ -44,8 +47,8 @@ class FakeWritable {
 
 class FakeChildProcess extends EventEmitter {
   pid: number | undefined;
-  stdin = new FakeWritable();
   stdout = new FakeStream();
+  stdin = new FakeWritable(data => this.stdout.emitData(data));
   stderr = new FakeStream();
   killCalls = 0;
 
@@ -116,7 +119,7 @@ describe("app-server abort interrupts the engine (turn/interrupt)", () => {
 
     await driveTurnStart(child);
     // turn/start responds immediately with the turn object; the turn keeps running.
-    child.stdout.emitData('{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: {"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}} }) + "\n");
     await waitFor(() =>
       parsedStdinLines(child).some((line) => line.method === "turn/interrupt") ||
       // wait until the response microtask captured the turn id
@@ -193,7 +196,7 @@ describe("app-server abort interrupts the engine (turn/interrupt)", () => {
     });
 
     await driveTurnStart(child);
-    child.stdout.emitData('{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: {"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}} }) + "\n");
 
     await expect(promise).rejects.toThrow("Codex app-server turn became inactive");
     const interrupt = parsedStdinLines(child).find((line) => line.method === "turn/interrupt");
@@ -585,7 +588,7 @@ describe("app-server mid-turn steering (turn/steer)", () => {
     });
 
     await driveTurnStart(child);
-    child.stdout.emitData('{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: {"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}} }) + "\n");
     await waitFor(() =>
       Boolean((adapter as unknown as { pendingTurns: Map<string, { turnId?: string }> }).pendingTurns.get("thread-123")?.turnId),
     );
@@ -629,7 +632,7 @@ describe("app-server mid-turn steering (turn/steer)", () => {
     });
 
     await driveTurnStart(child);
-    child.stdout.emitData('{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: {"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}} }) + "\n");
     await waitFor(() =>
       Boolean((adapter as unknown as { pendingTurns: Map<string, { turnId?: string }> }).pendingTurns.get("thread-123")?.turnId),
     );
@@ -652,7 +655,7 @@ describe("app-server mid-turn steering (turn/steer)", () => {
     const controller = new AbortController();
     const promise = adapter.sendUserMessage("telegram-12345", { text: "Rewrite the README", files: [], abortSignal: controller.signal });
     await driveTurnStart(child);
-    child.stdout.emitData('{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}}}\n');
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: {"turn":{"id":"turn-1","items":[],"status":"inProgress","error":null}} }) + "\n");
     await waitFor(() => Boolean((adapter as unknown as { pendingTurns: Map<string, { turnId?: string }> }).pendingTurns.get("thread-123")?.turnId));
     const steerPromise = adapter.steerActiveTurn("thread-123", { text: "late follow-up", throwOnError: true });
     steerPromise.catch(() => undefined);
