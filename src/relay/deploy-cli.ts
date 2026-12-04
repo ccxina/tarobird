@@ -144,7 +144,7 @@ ${screenChoices}`);
     return;
   }
 
-  const { output, health } = await deployRelayWithReceipt(host, plan);
+  const { output, health, signedRelease } = await deployRelayWithReceipt(host, plan);
   if (!human && !json) console.log(output);
   const reachable = udp ? await probeScreenUdp(udp.address, udp.port) : null;
   const screenUdp = {
@@ -154,7 +154,7 @@ ${screenChoices}`);
     media: "not-tested",
   };
   if (json) {
-    console.log(JSON.stringify({ host, revision, health, screenTransport, screenUdp }, null, 2));
+    console.log(JSON.stringify({ host, revision, health, signedRelease, screenTransport, screenUdp }, null, 2));
     return;
   }
   if (!human && udp) console.log(JSON.stringify({ screenUdpReachableFromOperator: reachable, port: udp.port }));
@@ -164,6 +164,7 @@ ${screenChoices}`);
   }
   const message = [
     `Relay deployed (revision ${revision}). Host tunnel: ${health.connected ? "connected" : "not connected"}.`,
+    ...(signedRelease === undefined ? [] : [`Active signed relay release: ${signedRelease}.`]),
     `Configured screen transport: ${mode}.`,
     viewerEntry,
     ...(udp ? [

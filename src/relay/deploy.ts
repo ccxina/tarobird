@@ -120,7 +120,7 @@ export async function prepareRelayDeployment(configFile: string, bundleFile: str
 Description=TaroBird TLS passthrough relay
 After=network-online.target
 Wants=network-online.target
-[Service]
+${config.updates ? "Requires=tarocub-relay-recover.service\n" : ""}[Service]
 Type=simple
 User=tarocub-relay
 Group=tarocub-relay
@@ -146,7 +146,10 @@ WantedBy=multi-user.target
 `;
   const watchdog = relayWatchdog("tarocub-relay.service", healthPort,
     { name: "tarocub-relay-health", script: `${root}/check-health`, lock: `${root}/deploy.lock` }, companions.health);
-  const updateUnit = `[Unit]\nDescription=Install a signed TaroBird relay release\nAfter=network-online.target\n[Service]\nType=oneshot\nExecStart=${root}/current/node ${root}/updater.mjs update --config ${root}/updates.json\nTimeoutStartSec=180\nSuccessExitStatus=75\nUMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=${root}\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n`;
+  const updateCommand = `${root}/current/node ${root}/updater.mjs update --config ${root}/updates.json`;
+  const updateHardening = `UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=${root}\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n`;
+  const updateUnit = `[Unit]\nDescription=Install a signed TaroBird relay release\nAfter=network-online.target\n[Service]\nType=oneshot\nExecStart=${updateCommand}\nExecStopPost=${updateCommand} --recover-only\nTimeoutStartSec=320\nTimeoutStopSec=60\nSuccessExitStatus=75\n${updateHardening}`;
+  const recoveryUnit = `[Unit]\nDescription=Recover an interrupted TaroBird relay update before startup\nBefore=tarocub-relay.service\nConditionPathExists=${root}/update-pending.json\n[Service]\nType=oneshot\nExecStart=${updateCommand} --recover-only --before-start\nTimeoutStartSec=60\n${updateHardening}`;
   const updateTimer = "[Unit]\nDescription=Daily signed TaroBird relay updates\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=24h\nRandomizedDelaySec=1h\nPersistent=true\n[Install]\nWantedBy=timers.target\n";
   const firewallService = "[Unit]\nDescription=TaroBird dedicated relay firewall\nBefore=tarocub-relay.service\nAfter=network-pre.target\nWants=network-pre.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/tarocub-relay/apply-firewall\n[Install]\nWantedBy=multi-user.target\n";
   // Atomic nft transaction replaces only our own table. It never flushes the host ruleset.
@@ -172,12 +175,16 @@ if test -L ${root} || test -L ${root}/releases || test -L ${root}/deploy.lock ||
 if ! test -d ${root}; then install -d -o root -g root -m 0755 ${root}; fi
 exec 9>>${root}/deploy.lock
 flock -n 9 || { echo 'Another relay deployment is running' >&2; exit 1; }
+if test -e ${root}/update-pending.json || test -L ${root}/update-pending.json; then
+ echo 'An interrupted signed update needs recovery. Start tarocub-relay-update.service before deploying.' >&2; exit 1
+fi
 ${checkInstalledTransport}stage=$(mktemp -d)
 settings_stage=
-trap 'if test -n "$settings_stage"; then rm -rf -- "$settings_stage"; fi; rm -rf -- "$stage"' EXIT
+release_stage=
+trap 'if test -n "$settings_stage"; then rm -rf -- "$settings_stage"; fi; if test -n "$release_stage"; then rm -rf -- "$release_stage"; fi; rm -rf -- "$stage"' EXIT
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl iproute2 xz-utils nftables unattended-upgrades util-linux
+apt-get -o DPkg::Lock::Timeout=120 install -y -qq ca-certificates curl iproute2 xz-utils nftables unattended-upgrades util-linux
 install -d -o root -g root -m 0755 ${root} ${root}/releases ${settingsRoot}
 service_account() {
  local account="$1"
@@ -220,38 +227,63 @@ ${companions.ntfySettings?.install ?? ""}
 ${encodedFile("relay.service", unit)}${encodedFile("health", watchdog.check)}${encodedFile("health.service", watchdog.service)}${encodedFile("health.timer", watchdog.timer)}${encodedFile("firewall.service", firewallService)}${encodedFile("firewall-apply", firewallApply)}
 ${Object.entries(companions.transient).map(([name, value]) => encodedFile(name, value)).join("")}
 ${Object.entries(companions.units).map(([name, value]) => encodedFile(name, value)).join("")}
-${config.updates ? encodedFile("updates.json", JSON.stringify(config.updates) + "\n") + encodedFile("update.service", updateUnit) + encodedFile("update.timer", updateTimer) : ""}
+${config.updates ? encodedFile("updates.json", JSON.stringify(config.updates) + "\n") + encodedFile("update.service", updateUnit) + encodedFile("recover.service", recoveryUnit) + encodedFile("update.timer", updateTimer) : ""}
 revision=${revision}
 version=${runtime.version}
 case "$(uname -m)" in x86_64) arch=x64; checksum=${runtime.x64};; aarch64|arm64) arch=arm64; checksum=${runtime.arm64};; *) echo 'Supported VPS architectures: x64, arm64' >&2; exit 1;; esac
+previous=$(readlink ${root}/current || true)
+if test -n "$previous"; then
+ case "$previous" in ${root}/releases/*) test "$(dirname "$previous")" = ${root}/releases;; *) echo 'Unexpected current release path' >&2; exit 1;; esac
+ test ! -L "$previous" && test -f "$previous/.complete" || { echo 'Previous release is incomplete' >&2; exit 1; }
+ ${!config.ntfy ? `test ! -f "$previous/ntfy" && test ! -f "$previous/ntfy.json" || { echo 'Existing ntfy must stay in the deployment configuration; decommission it separately' >&2; exit 1; }` : ""}
+ ${!config.peerRelay ? `test ! -f "$previous/peer-relay.json" || { echo 'Existing peer relay must stay in the deployment configuration; decommission it separately' >&2; exit 1; }` : ""}
+fi
 release=${root}/releases/$revision
+bundle="$stage/relay.mjs"
+signed_release=none
+if test -f ${root}/update-state.json; then
+ test -n "$previous" || { echo 'Signed relay state exists but its installed release is missing' >&2; exit 1; }
+ read -r signed_release signed_hash < <("$previous/node" -e '
+   const state = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+   if (!Number.isSafeInteger(state.release) || state.release < 1 || !/^[a-f0-9]{64}$/.test(state.sha256)) process.exit(1);
+   console.log(state.release, state.sha256);
+ ' ${root}/update-state.json) || { echo 'Cannot read the signed relay release receipt' >&2; exit 1; }
+ bundle=
+ for candidate in "$previous" ${root}/releases/update-"$signed_release"-*; do
+  if test -L "$candidate" || test -L "$candidate/relay.mjs" || ! test -f "$candidate/.complete" || ! test -f "$candidate/relay.mjs"; then continue; fi
+  actual=$(sha256sum -- "$candidate/relay.mjs")
+  if test "\${actual%% *}" = "$signed_hash"; then bundle="$candidate/relay.mjs"; break; fi
+ done
+ if test -z "$bundle"; then
+  echo 'The installed signed relay bundle is missing. Restore the bundle matching the signed receipt before deploying.' >&2; exit 1
+ fi
+ release="$release-$signed_hash"
+fi
+if test -L "$release"; then echo 'Unexpected release symlink' >&2; exit 1; fi
 if ! test -f "$release/.complete"; then
   final_release="$release"
-  release="$stage/release"
-  install -d -m 0750 "$release"
+  if test -e "$final_release" || test -L "$final_release"; then echo 'Incomplete existing release requires operator inspection' >&2; exit 1; fi
+  release_stage=$(mktemp -d ${root}/releases/.stage.XXXXXXXX)
+  release="$release_stage"
   curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 300 --output "$stage/node.tar.xz" "https://nodejs.org/dist/v$version/node-v$version-linux-$arch.tar.xz"
   printf '%s  %s\n' "$checksum" "$stage/node.tar.xz" | sha256sum --check --status
   tar -xJf "$stage/node.tar.xz" -C "$stage" --strip-components=2 "node-v$version-linux-$arch/bin/node"
   test "$("$stage/node" --version)" = "v$version"
-  "$stage/node" --check "$stage/relay.mjs"
+  "$stage/node" --check "$bundle"
   install -d -o root -g root -m 0755 "$release"
-  for file in ${Object.keys(files).join(" ")}; do install -o root -g tarocub-relay -m 0640 "$stage/$file" "$release/$file"; done
+  for file in ${Object.keys(files).filter(name => name !== "relay.mjs").join(" ")}; do install -o root -g tarocub-relay -m 0640 "$stage/$file" "$release/$file"; done
+  install -o root -g tarocub-relay -m 0640 "$bundle" "$release/relay.mjs"
   install -o root -g tarocub-relay -m 0750 "$stage/node" "$release/node"
   ${companions.stage}
   touch "$release/.separated-layout"
   touch "$release/.complete"
-  if test -e "$final_release"; then echo 'Incomplete existing release requires operator inspection' >&2; exit 1; fi
-  mv "$release" "$final_release"
+  mv -T "$release" "$final_release"
+  release_stage=
   release="$final_release"
+elif ! test -f "$release/.separated-layout" || ! cmp -s "$bundle" "$release/relay.mjs"; then
+ echo 'Installed relay release differs from the selected bundle' >&2; exit 1
 fi
-previous=$(readlink ${root}/current || true)
-if test -n "$previous"; then
- case "$previous" in ${root}/releases/*) test "$(dirname "$previous")" = ${root}/releases;; *) echo 'Unexpected current release path' >&2; exit 1;; esac
- ${!config.ntfy ? `test ! -f "$previous/ntfy" && test ! -f "$previous/ntfy.json" || { echo 'Existing ntfy must stay in the deployment configuration; decommission it separately' >&2; exit 1; }` : ""}
- ${!config.peerRelay ? `test ! -f "$previous/peer-relay.json" || { echo 'Existing peer relay must stay in the deployment configuration; decommission it separately' >&2; exit 1; }` : ""}
- test -f "$previous/.complete" || { echo 'Previous release is incomplete' >&2; exit 1; }
-fi
-managed_files='${["/etc/systemd/system/tarocub-relay.service", "/etc/systemd/system/tarocub-relay-health.service", "/etc/systemd/system/tarocub-relay-health.timer", "/etc/systemd/system/tarocub-relay-firewall.service", "/etc/systemd/system/tarocub-relay-update.service", "/etc/systemd/system/tarocub-relay-update.timer", "/etc/systemd/system/tarocub-ntfy.service", "/etc/systemd/system/tarocub-tailscaled.service", `${root}/check-health`, `${root}/apply-firewall`, `${root}/firewall.nft`, `${root}/updates.json`, `${root}/updater.mjs`].join(" ")}'
+managed_files='${["/etc/systemd/system/tarocub-relay.service", "/etc/systemd/system/tarocub-relay-health.service", "/etc/systemd/system/tarocub-relay-health.timer", "/etc/systemd/system/tarocub-relay-firewall.service", "/etc/systemd/system/tarocub-relay-update.service", "/etc/systemd/system/tarocub-relay-recover.service", "/etc/systemd/system/tarocub-relay-update.timer", "/etc/systemd/system/tarocub-ntfy.service", "/etc/systemd/system/tarocub-tailscaled.service", `${root}/check-health`, `${root}/apply-firewall`, `${root}/firewall.nft`, `${root}/updates.json`, `${root}/updater.mjs`].join(" ")}'
 managed_services='tarocub-relay.service tarocub-relay-health.timer tarocub-relay-firewall.service tarocub-relay-update.timer tarocub-ntfy.service tarocub-tailscaled.service'
 new_health_timer=0
 if ! test -e /etc/systemd/system/tarocub-relay-health.timer; then new_health_timer=1; fi
@@ -295,7 +327,7 @@ install_changed() { if ! cmp -s "$1" "$2"; then install -o root -g root -m "$3" 
 install_changed "$stage/relay.service" /etc/systemd/system/tarocub-relay.service 0644
 install_changed "$stage/firewall.service" /etc/systemd/system/tarocub-relay-firewall.service 0644
 install_changed "$stage/firewall-apply" ${root}/apply-firewall 0755
-${config.updates ? `install_changed "$stage/updates.json" ${root}/updates.json 0600\ninstall_changed "$stage/relay.mjs" ${root}/updater.mjs 0600\ninstall_changed "$stage/update.service" /etc/systemd/system/tarocub-relay-update.service 0644\ninstall_changed "$stage/update.timer" /etc/systemd/system/tarocub-relay-update.timer 0644` : "systemctl disable --now tarocub-relay-update.timer >/dev/null 2>&1 || true"}
+${config.updates ? `install_changed "$stage/updates.json" ${root}/updates.json 0600\ninstall_changed "$stage/relay.mjs" ${root}/updater.mjs 0600\ninstall_changed "$stage/update.service" /etc/systemd/system/tarocub-relay-update.service 0644\ninstall_changed "$stage/recover.service" /etc/systemd/system/tarocub-relay-recover.service 0644\ninstall_changed "$stage/update.timer" /etc/systemd/system/tarocub-relay-update.timer 0644` : "systemctl disable --now tarocub-relay-update.timer >/dev/null 2>&1 || true"}
 ${Object.keys(companions.units).map((name) => `install_changed "$stage/${name}" /etc/systemd/system/${name} 0644`).join("\n")}
 cat > "$stage/firewall.nft" <<NFT
 table inet tarocub_relay {
@@ -333,15 +365,19 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do if systemctl is-active --quiet tarocub-r
 test "$healthy" = 1
 ${companions.verify}
 trap - ERR
-# Old revisions may still contain credentials readable by the former shared
-# account. Keep them for recovery, accessible only through the root operator.
+# Old revisions, including interrupted copies, may contain credentials readable
+# by the former shared account. Preserve them for the root operator.
 for old in ${root}/releases/*; do
- if test -d "$old" && test ! -L "$old" && test -f "$old/.complete" && test ! -f "$old/.separated-layout"; then chmod 0700 "$old"; fi
+ if test "$old" = "$release"; then continue; fi
+ if test -d "$old" && test ! -L "$old" && test ! -f "$old/.separated-layout"; then
+  chown root:root "$old"
+  chmod 0700 "$old"
+ fi
 done
 # Distribution security updates use the OS-signed repositories. Application
 # updates use an optional pinned Ed25519 release feed; Node updates use redeploy.
 printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' > /etc/apt/apt.conf.d/52tarocub-security-updates
-printf 'TAROCUB_DEPLOYED revision=%s changed=%s firewallChanged=%s\n' "$revision" "$changed" "$firewall_changed"
+printf 'TAROCUB_DEPLOYED revision=%s changed=%s firewallChanged=%s signedRelease=%s\n' "$revision" "$changed" "$firewall_changed" "$signed_release"
 cat "$stage/status.json"
 `;
   const udpCheck = relay.screenUdp ? { address: relay.screenUdp.address, port: relay.tunnelPort } : undefined;
@@ -374,8 +410,10 @@ export async function deployRelayWithReceipt(host: string, plan: Awaited<ReturnT
   const output = await runner(host, "set -- $SSH_CONNECTION; test -n \"$4\" || exit 1; if test \"$(id -u)\" = 0; then TAROCUB_SSH_PORT=$4 bash -s; else sudo -n env TAROCUB_SSH_PORT=$4 bash -s; fi", plan.script);
   const marker = output.indexOf(`TAROCUB_DEPLOYED revision=${plan.summary.revision} `);
   if (marker < 0) throw new Error("Relay installation returned no verified receipt");
-  const health = relayHealthSchema.parse(JSON.parse(output.slice(output.indexOf("\n", marker) + 1)));
-  return { output, health };
+  const endOfReceipt = output.indexOf("\n", marker);
+  const signedRelease = Number(/\bsignedRelease=(\d+)(?:\s|$)/.exec(output.slice(marker, endOfReceipt))?.[1]);
+  const health = relayHealthSchema.parse(JSON.parse(output.slice(endOfReceipt + 1)));
+  return { output, health, ...(Number.isSafeInteger(signedRelease) && signedRelease > 0 ? { signedRelease } : {}) };
 }
 const relayHealthSchema = z.object({ service: z.literal("tarocub-relay"), connected: z.boolean(), pending: z.number().int().min(0), connections: z.number().int().min(0), publicPort: z.number().int().min(1).max(65535), tunnelPort: z.number().int().min(1).max(65535),
   hosts: z.array(z.object({ publicPort: z.number().int().min(1).max(65535), connected: z.boolean() })).max(RELAY_MAX_HOSTS).optional(),

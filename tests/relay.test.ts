@@ -1,8 +1,8 @@
 import { RelayTunnels } from "../src/relay/tunnels.js";
 import { hubConfigSchema } from "../src/hub/config.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { X509Certificate, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { X509Certificate, createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { Agent, request, createServer as createHttpsServer } from "node:https";
 import { createServer, connect as tcpConnect, type Socket } from "node:net";
 import os from "node:os";
@@ -1339,9 +1339,12 @@ test("companion deployment installs once, preserves credentials and restores fai
   execFileSync("bash", ["-n"], { input: plan.script });
   const harness = await installerHarness(await mkdtemp(path.join(root, "installer-")));
   const legacy = path.join(harness.root, "releases", "legacy");
+  const interrupted = path.join(harness.root, "releases", "interrupted");
   await mkdir(legacy, { recursive: true, mode: 0o750 });
+  await mkdir(interrupted, { mode: 0o750 });
   await writeFile(path.join(legacy, ".complete"), "");
   await writeFile(path.join(legacy, "ntfy-key.pem"), "previous credential");
+  await writeFile(path.join(interrupted, "ntfy-key.pem"), "private interrupted staging file");
   const first = await harness.run(plan.script); expect(first.stdout).toContain("TAROCUB_DEPLOYED");
   const original = await readlink(path.join(harness.root, "current"));
   const ntfyUnit = await readFile(path.join(harness.box, "etc/systemd/system/tarocub-ntfy.service"), "utf8");
@@ -1352,6 +1355,7 @@ test("companion deployment installs once, preserves credentials and restores fai
   expect((await stat(ntfy["key-file"])).mode & 0o777).toBe(0o640);
   expect((await stat(path.dirname(ntfyConfig))).mode & 0o777).toBe(0o750);
   expect((await stat(legacy)).mode & 0o777).toBe(0o700);
+  expect((await stat(interrupted)).mode & 0o777).toBe(0o700);
   await expect(stat(path.join(original, "ntfy-key.pem"))).rejects.toMatchObject({ code: "ENOENT" });
   await expect(stat(path.join(original, "server.key"))).rejects.toMatchObject({ code: "ENOENT" });
   expect((await harness.commands()).some(({ tool, args }) => tool === "install" && args.includes("tarocub-ntfy") && args.at(-1)?.endsWith("/ntfy-key.pem"))).toBe(true);
@@ -1386,7 +1390,29 @@ test("companion deployment installs once, preserves credentials and restores fai
   await writeFile(configFile, another(8444)); expect((await prepareRelayDeployment(configFile, bundleFile)).summary.ports).toMatchObject({ public: 443, additionalPublic: [8444] });
   await writeFile(configFile, JSON.stringify({ ...config, peerRelay: { ...config.peerRelay, staticEndpoints: ["host;bad:443"] } }));
   await expect(prepareRelayDeployment(configFile, bundleFile)).rejects.toThrow();
-}, 120_000); // Four installer executions; the harness still bounds each child at 30 s.
+
+  // The failed rollout can stop at peer activation before the relay restart.
+  await rm(path.join(harness.box, "fail-restart-tarocub-relay.service"), { force: true });
+  const signedBundle = "console.log('accepted signed release');\n";
+  const sha256 = createHash("sha256").update(signedBundle).digest("hex");
+  const signed = path.join(harness.root, "releases", `update-12-${sha256.slice(0, 24)}-123-456`);
+  const current = path.join(harness.root, "current");
+  const receipt = JSON.stringify({ release: 12, sha256, version: "1.0.12" });
+  const receiptPath = path.join(harness.root, "update-state.json");
+  await cp(original, signed, { recursive: true });
+  await writeFile(path.join(signed, "relay.mjs"), signedBundle);
+  await writeFile(receiptPath, receipt);
+  await rm(current);
+  await symlink(signed, current);
+  const redeployed = await harness.run(plan.script);
+  expect(redeployed.stdout).toContain("signedRelease=12");
+  expect(await readFile(path.join(current, "relay.mjs"), "utf8")).toBe(signedBundle);
+  expect(await readFile(receiptPath, "utf8")).toBe(receipt);
+  expect((await harness.run(plan.script)).stdout).toContain("changed=0");
+  await writeFile(path.join(harness.root, "update-pending.json"), "interrupted update fixture");
+  await expect(harness.run(plan.script)).rejects.toThrow("needs recovery");
+  expect(await readFile(path.join(current, "relay.mjs"), "utf8")).toBe(signedBundle);
+}, 120_000);
 
 test("a source trickling ClientHello bytes cannot hold relay capacity past an absolute deadline", async () => {
   const target = createHttpsServer(hubPair, (_req, res) => res.end("complete"));

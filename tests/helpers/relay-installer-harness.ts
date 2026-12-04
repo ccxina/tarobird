@@ -24,7 +24,10 @@ if(tool==='id'){
 }
 else if(tool==='getent')console.log(args.at(-1)+':x:999:999::/nonexistent:/usr/sbin/nologin');
 else if(tool==='uname')console.log('x86_64');
-else if(['apt-get','useradd','flock','sleep','sha256sum','chown'].includes(tool)){}
+else if(tool==='sha256sum'){
+ if(args[0]==='--')console.log(require('crypto').createHash('sha256').update(fs.readFileSync(args[1])).digest('hex')+'  '+args[1]);
+}
+else if(['apt-get','useradd','flock','sleep','chown'].includes(tool)){}
 else if(tool==='install'){
  log();let mode='755',dirs=false,files=[];for(let i=0;i<args.length;i++){if(args[i]==='-m')mode=args[++i];else if(['-o','-g'].includes(args[i]))i++;else if(args[i]==='-d')dirs=true;else files.push(args[i])}
  if(dirs){for(const f of files){fs.mkdirSync(f,{recursive:true,mode:parseInt(mode,8)});fs.chmodSync(f,parseInt(mode,8))}}else{fail('fail-install-'+p.basename(files[1]));copy(files[0],files[1]);fs.chmodSync(files[1],parseInt(mode,8))}

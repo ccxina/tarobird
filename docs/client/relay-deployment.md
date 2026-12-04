@@ -126,8 +126,9 @@ same configuration.
 
 Unchanged application and configuration content does not restart services. A
 failed health check restores the previous managed files, program, service states,
-firewall and peer-relay settings. After a successful migration, historical releases
-with bundled credentials are retained with root-only access. The deployment
+firewall and peer-relay settings. The installer stages programs on the release
+filesystem for an atomic move. After a successful migration, historical releases
+and interrupted legacy copies are retained with root-only access. The deployment
 receipt requires a healthy service. `connected: false` means the relay is healthy
 and is still waiting for its Host tunnel.
 
@@ -242,8 +243,13 @@ companion binaries and their individual permissions; it restarts only the TLS
 relay. In the isolated layout the timer calls the root-owned `updater.mjs`
 installed by SSH deploy, independent of `current/relay.mjs`. Update that tool
 and Node through SSH redeploy. To run the installed updater manually, use
-`sudo systemctl start tarocub-relay-update.service`. The signed release number
-continues across changes to the program layout.
+`sudo systemctl start tarocub-relay-update.service`. An interrupted activation
+keeps a recovery record until the service has passed health checks and the new
+receipt is durable. systemd restores an unverified switch after an updater
+failure or before the next relay start. SSH redeploy preserves the last accepted
+signed bundle and its release number while applying runtime or configuration
+changes. Publish a higher numbered signed release to change the app bundle on
+a node that has accepted a signed update.
 
 Prepare a signed feed locally after testing a bundle:
 

@@ -56,6 +56,42 @@ it("rolls back failed health/startup without advancing the release counter", asy
   const startup = hooks(); startup.restart.mockRejectedValueOnce(new Error("start_failed")); await expect(updateRelay(root, config, startup)).rejects.toThrow("start_failed"); expect(await readlink(path.join(root, "current"))).toBe(previous);
   const syntax = hooks(); syntax.checkBundle.mockRejectedValue(new Error("syntax_failed")); await expect(updateRelay(root, config, syntax)).rejects.toThrow("syntax_failed"); expect(syntax.restart).not.toHaveBeenCalled();
 });
+it("recovers an interrupted switch before contacting the feed, even if its release was already accepted", async () => {
+  const name = `update-10-${hash.slice(0, 24)}-123-456`;
+  const candidate = path.join(root, "releases", name);
+  await mkdir(candidate);
+  await rm(path.join(root, "current"));
+  await symlink(candidate, path.join(root, "current"));
+  const state = { release: 10, sha256: hash, version: "1.0.1" };
+  await writeFile(path.join(root, "update-state.json"), JSON.stringify(state));
+  await writeFile(path.join(root, "update-pending.json"), JSON.stringify({ previous: path.basename(previous), candidate: name, state }));
+  const restart = vi.fn(async () => undefined);
+  await expect(updateRelay(root, config, { restart, fetcher: async () => { throw new Error("offline"); } })).rejects.toThrow("offline");
+  expect(restart).toHaveBeenCalledTimes(1);
+  expect(await readlink(path.join(root, "current"))).toBe(previous);
+  await expect(stat(candidate)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(path.join(root, "update-pending.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(JSON.parse(await readFile(path.join(root, "update-state.json"), "utf8"))).toEqual(state);
+});
+
+it("retains a verified release with an already committed receipt after an interrupted cleanup", async () => {
+  await updateRelay(root, config, hooks());
+  const active = await readlink(path.join(root, "current"));
+  const state = JSON.parse(await readFile(path.join(root, "update-state.json"), "utf8"));
+  await writeFile(path.join(root, "update-pending.json"), JSON.stringify({ previous: path.basename(previous), candidate: path.basename(active), state }));
+  const next = hooks();
+  expect(await updateRelay(root, config, next)).toMatchObject({ updated: false, release: 10 });
+  expect(next.restart).not.toHaveBeenCalled();
+  expect(await readlink(path.join(root, "current"))).toBe(active);
+  await expect(stat(path.join(root, "update-pending.json"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("can restore the same signed artifact after an older SSH deployment replaced it", async () => {
+  await writeFile(path.join(root, "update-state.json"), JSON.stringify({ release: 10, sha256: hash, version: "1.0.1" }));
+  expect(await updateRelay(root, config, hooks())).toMatchObject({ updated: true, release: 10 });
+  const active = await readlink(path.join(root, "current"));
+  expect(await readFile(path.join(active, "relay.mjs"))).toEqual(bundle);
+});
 it("rejects arbitrary current paths and rolls back if the durable update receipt cannot be stored", async () => {
   const h = hooks(); await mkdir(path.join(root, "update-state.json.tmp")); await expect(updateRelay(root, config, h)).rejects.toThrow(); expect(await readlink(path.join(root, "current"))).toBe(previous); expect(h.restart).toHaveBeenCalledTimes(2);
   await rm(path.join(root, "current")); await symlink(root, path.join(root, "current")); await expect(updateRelay(root, config, hooks())).rejects.toThrow("current_path_invalid");
