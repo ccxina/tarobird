@@ -600,7 +600,10 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     expect(layoutCheck).toEqual({ oneLine: true, hasMore: true, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
     const labels = (nodes: Element[]) => nodes.map(node => node.querySelector("span")?.textContent ?? "");
     const shownFilters = await filterGroup.locator(".sidebar-filter-chip:not(.sidebar-filter-more)").evaluateAll(labels);
-    await filterGroup.locator(".sidebar-filter-more").click();
+    const more = filterGroup.locator(".sidebar-filter-more");
+    await expect(more).not.toHaveAttribute("aria-haspopup");
+    await more.click();
+    await expect(more).toHaveAttribute("aria-expanded", "true");
     const moreMenu = page.getByRole("group", { name: "更多筛选", exact: true });
     await expect(moreMenu).toBeVisible();
     const foldedFilters = await moreMenu.getByRole("button").evaluateAll(labels);

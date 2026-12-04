@@ -111,7 +111,7 @@ export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, working
   return <>
     <div ref={group} className={`sidebar-unread-filter${currentHost ? " has-host-scope" : ""}`} role="group" aria-label={t("筛选会话")}>
       {visible.map(chip)}
-      {!!folded.length && <button ref={moreTrigger} type="button" className="sidebar-filter-chip sidebar-filter-more" aria-pressed={!!foldedSelected} aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined} aria-label={foldedSelected ? `${foldedSelected.label}${t("，")}${t("更多筛选")}` : t("更多筛选")} title={t("更多筛选")} onClick={() => setMenuOpen(open => !open)}>
+      {!!folded.length && <button ref={moreTrigger} type="button" className="sidebar-filter-chip sidebar-filter-more" aria-pressed={!!foldedSelected} aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined} aria-label={foldedSelected ? `${foldedSelected.label}${t("，")}${t("更多筛选")}` : t("更多筛选")} title={t("更多筛选")} onClick={() => setMenuOpen(open => !open)}>
         {foldedSelected ? <><FilterLabel item={foldedSelected}/><ChevronDown size={11} aria-hidden="true"/></> : <MoreHorizontal size={14} aria-hidden="true"/>}
       </button>}
       <DesktopMenuPortalContext.Provider value>
