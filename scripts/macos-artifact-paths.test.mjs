@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, symlinkSync, rmSync, existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { noIndexDirectory, macosBuildEnvironment, physicalPath } from './macos-artifact-paths.mjs';
 import { finalizeMacosArtifacts } from './finalize-macos-artifacts.mjs';
 
@@ -75,11 +76,12 @@ test('the workspace helper exports Electron output, cache and target inside phys
   const tmp=mkdtempSync(path.join(os.tmpdir(),'artifact-workspace-'));
   try {
     const root=path.join(tmp,'labs.noindex'), target=path.join(tmp,'target.noindex');
-    const result=JSON.parse(execFileSync(process.execPath,[new URL('./macos-artifact-workspace.mjs', import.meta.url).pathname,'--name','release-test-1','--root',root,'--target',target],{encoding:'utf8'}));
+    const helper=fileURLToPath(new URL('./macos-artifact-workspace.mjs', import.meta.url));
+    const result=JSON.parse(execFileSync(process.execPath,[helper,'--name','release-test-1','--root',root,'--target',target],{encoding:'utf8'}));
     const script=execFileSync('/bin/sh',['-c','. "$1" && printf "%s\\n" "$TAROBOT_DESKTOP_OUTPUT" "$TAROBOT_ELECTRON_CACHE" "$TAROBOT_DESKTOP_TARGET" "$CARGO_TARGET_DIR"','sh',path.join(result.lab,'build-env.sh')],{encoding:'utf8'}).trim().split('\n');
     assert.deepEqual(script,[result.electron.output,result.electron.cache,result.electron.target,result.cargoTarget]);
     for (const value of script) assert.ok(value.split(path.sep).some(part=>part.endsWith('.noindex')));
     assert.ok(result.electron.output.startsWith(result.lab+path.sep));
-    assert.throws(()=>execFileSync(process.execPath,[new URL('./macos-artifact-workspace.mjs', import.meta.url).pathname,'--name','release-test-1','--root',root,'--target',target],{stdio:'pipe'}));
+    assert.throws(()=>execFileSync(process.execPath,[helper,'--name','release-test-1','--root',root,'--target',target],{stdio:'pipe'}));
   } finally { rmSync(tmp,{recursive:true,force:true}); }
 });

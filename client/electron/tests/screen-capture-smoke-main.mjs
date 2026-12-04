@@ -2,6 +2,7 @@
 import * as electron from 'electron';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SCHEMES } from '../assets.mjs';
 import { ScreenCaptureHost } from '../screen-capture-host.mjs';
 import { readScreenFrame } from '../../../src/client-protocol/screen-wire.ts';
@@ -11,7 +12,7 @@ const arg = name => process.argv.find(a => a.startsWith(`--${name}=`))?.slice(na
 protocol.registerSchemesAsPrivileged(SCHEMES);
 app.setPath('userData', arg('smoke-profile'));
 app.dock?.hide();
-const here = path.dirname(new URL(import.meta.url).pathname);
+const here = path.dirname(fileURLToPath(import.meta.url));
 const report = { failures: [], frames: [], streams: [], decoded: 0, decodeErrors: [], mainGapMaxMs: 0, events: [] };
 const fail = text => { if (!report.failures.includes(text)) report.failures.push(text); };
 const finish = () => { writeFileSync(arg('smoke-result'), JSON.stringify(report)); app.exit(0); };
