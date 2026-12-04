@@ -15,6 +15,9 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 protocol.registerSchemesAsPrivileged(SCHEMES);
 app.setPath('userData', path.join(dir, 'profile.noindex'));
 app.dock?.hide();
+// This test's TURN server is on the loopback interface. Electron on Windows
+// omits that interface from ICE unless the isolated fixture opts in.
+if (process.argv.includes('--fixture-loopback-turn')) app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 
 app.whenReady().then(async () => {
   const [width, height] = process.argv[3] === 'qhd' ? [2560, 1440] : process.argv[3] === 'sharp' ? [3072, 1920] : [640, 360];

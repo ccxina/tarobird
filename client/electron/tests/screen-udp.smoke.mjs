@@ -178,7 +178,8 @@ try {
   }
   stop = await startHubControl(hostDir, () => ({ running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey }),
     () => {}, { screenServiceTicket: id => hub.remoteScreen.serviceTicket(id) });
-  child = spawn(values.electron, [app, hostDir, quality ?? 'balanced', ...(duration ? ['--sample-cpu'] : [])], { env: helperEnvironment(), stdio: ['ignore', 'inherit', 'inherit'] });
+  child = spawn(values.electron, [app, hostDir, quality ?? 'balanced', ...(duration ? ['--sample-cpu'] : []),
+    ...(process.platform === 'win32' && mode === 'relay' ? ['--fixture-loopback-turn'] : [])], { env: helperEnvironment(), stdio: ['ignore', 'inherit', 'inherit'] });
   let status;
   await wait(async () => {
     if (child.exitCode !== null || child.signalCode) throw new Error(`Electron target exited: ${child.exitCode ?? child.signalCode}`);
