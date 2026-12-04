@@ -535,9 +535,9 @@
    and delivery receipts when a bubble reaches the composer. */
 /* Monochrome Bot replies are white cards on white; the palette preview keeps an outline so the bar stays visible. */
 .palette-preview[data-palette=mono] .palette-preview-bot{box-shadow:inset 0 0 0 1px var(--border)}
-/* Monochrome: a checked box is an outlined tick on white, not a solid black square. */
-:root[data-palette=mono] input[type=checkbox]:checked{border-color:color-mix(in srgb,var(--text) 78%,var(--bg));background:var(--raised)}
-:root[data-palette=mono] input[type=checkbox]:checked::before{background:var(--text)}
+/* Monochrome: checked and indeterminate boxes are outlined marks on white, not solid black squares. */
+:root[data-palette=mono] input[type=checkbox]:is(:checked,:indeterminate){border-color:color-mix(in srgb,var(--text) 78%,var(--bg));background:var(--raised)}
+:root[data-palette=mono] input[type=checkbox]:is(:checked,:indeterminate)::before{background:var(--text)}
 :root[data-palette=mono] .adhd-picker-check input:checked+span{border-color:color-mix(in srgb,var(--text) 78%,var(--bg));background:var(--raised);color:var(--text)}
 
 /* Desktop lists use a quiet red dot instead of the count pill. Keep the count

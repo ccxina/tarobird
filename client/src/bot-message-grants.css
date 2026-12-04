@@ -35,6 +35,8 @@
   .cross-grants-more>.text-button{min-height:44px;margin-block:-4px}
   .cross-host-message-grants .message-grants-actions>button{min-height:44px;min-width:44px}
   .cross-grants-edge>button{min-width:44px;min-height:44px}
+  .cross-grants-select-page{min-height:44px;padding-block:0}
+  .cross-grants-select-page input[type="checkbox"]{width:18px;height:18px;flex:0 0 18px}
 }
 .message-grants-entry { width: 100%; margin-top: 12px; text-align: left; }
 .message-grants-intro { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -45,9 +47,13 @@
 .message-grants-source-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 20px; }
 .message-grants-source-title small { color: var(--accent); font-size: 11px; font-weight: 500; }
 .message-grants-feedback:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 8px; }
-.message-grants-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 20px; }
+.message-grants-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; margin-top: 20px; }
 .message-grants-heading h4, .message-grants-incoming h4 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; }
-.message-grants-heading > span { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.message-grants-heading > span, .message-grants-count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.message-grants-heading-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-left: auto; }
+.cross-grants-select-page { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--text); cursor: pointer; user-select: none; white-space: nowrap; }
+.cross-grants-select-page:has(input:disabled) { color: var(--muted); cursor: default; }
+.cross-grants-select-page input[type="checkbox"] { width: 16px; height: 16px; flex: 0 0 16px; accent-color: var(--accent); margin: 0; }
 .message-grants-targets { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .message-grants-target { display: flex; align-items: center; gap: 10px; padding: 10px 12px; cursor: pointer; }
 .message-grants-target + .message-grants-target { border-top: 1px solid var(--border); }
