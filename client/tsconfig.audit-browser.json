@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vite/client"],
+    "allowJs": true,
+    "paths": {
+      "/src/*": ["./src/*"],
+      "zod": ["./node_modules/zod"]
+    }
+  },
+  "include": [
+    "playwright.webkit.config.ts",
+    "e2e/directory-performance.spec.ts",
+    "e2e/storage-memory.spec.ts",
+    "e2e/deletion-result-sync.spec.ts",
+    "e2e/fixtures/stream.ts"
+  ]
+}
