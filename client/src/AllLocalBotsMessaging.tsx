@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Network } from "lucide-react";
 import { botMessageGrantsSnapshotSchema, type BotMessageGrantsSnapshot } from "../../src/client-protocol/bot-message-grants.js";
 import { errorText } from "./BotMessageGrants.js";
@@ -12,7 +12,12 @@ const route = "/api/bot-messages/grants";
  * It uses the existing per-source `local-message-grants` command with the Host's current revision, adds only the
  * missing grants (existing ones and self-grants are untouched), and confirms the result with a fresh read.
  * Revoking stays in Settings → Bot 消息授权. Owner-only; the caller decides when to show it. */
-export function AllLocalBotsMessaging({ connection, active, refreshKey }: { connection: HubConnection; active: boolean; refreshKey: number }) {
+export function AllLocalBotsMessaging({ connection, active, refreshKey, onLayoutChange }: {
+  connection: HubConnection;
+  active: boolean;
+  refreshKey: number;
+  onLayoutChange?: () => void;
+}) {
   const [view, setView] = useState<BotMessageGrantsSnapshot>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
@@ -40,7 +45,13 @@ export function AllLocalBotsMessaging({ connection, active, refreshKey }: { conn
     });
     return () => controller.abort();
   }, [active, busy, read, refreshKey]);
-  if (!view || view.bots.length < 2) return null;
+  const visibleMesh = !!view && view.bots.length >= 2;
+  const meshDone = visibleMesh && localMeshCounts(view).allowed === localMeshCounts(view).total;
+  useLayoutEffect(() => {
+    if (!visibleMesh) return;
+    onLayoutChange?.();
+  }, [visibleMesh, meshDone, error, notice, onLayoutChange]);
+  if (!visibleMesh) return null;
   const run = async () => {
     if (running.current) return;
     running.current = true;
