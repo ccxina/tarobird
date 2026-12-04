@@ -87,6 +87,7 @@ export function createPushSender(config: PushConfig, request: typeof fetch = fet
       // A declared topic later removed from the allowlist waits for the
       // configuration; it is never sent under another topic or discarded.
       if (subscription.provider === "apns" && (!config.apns || subscription.topic !== undefined && !allowedApnsTopics(config).includes(subscription.topic))) return "unconfigured";
+      if (subscription.provider === "unifiedpush" && !config.unifiedpush) return "unconfigured";
       validatePushDestination(subscription, config);
       if (subscription.provider === "apns") {
         if (!config.apns) return "unconfigured";
@@ -120,7 +121,6 @@ export function createPushSender(config: PushConfig, request: typeof fetch = fet
         try { await webpush.sendNotification(subscription, JSON.stringify(payload), { TTL: 86400, urgency: "high", timeout: 10_000, vapidDetails: { subject: config.webpush.subject, publicKey: config.webpush.publicKey, privateKey: (await readFile(config.webpush.privateKeyFile, "utf8")).trim() } }); return "sent"; }
         catch (error) { const status = (error as { statusCode?: number }).statusCode; return status === 404 || status === 410 ? "gone" : "retry"; }
       }
-      if (!config.unifiedpush) return "unconfigured";
       const encrypted = subscription.keys ? webpush.generateRequestDetails({ endpoint: subscription.endpoint, keys: subscription.keys }, JSON.stringify(payload), { TTL: 86400, urgency: "high" }) : undefined;
       const response = await request(subscription.endpoint, { method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000), headers: { ...(encrypted?.headers as Record<string, string> | undefined), "Content-Type": "application/octet-stream", "X-UnifiedPush": "1" }, body: encrypted?.body ? new Uint8Array(encrypted.body) : JSON.stringify(payload) });
       return response.ok ? "sent" : response.status === 404 || response.status === 410 ? "gone" : "retry";
