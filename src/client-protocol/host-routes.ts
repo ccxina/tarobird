@@ -6,6 +6,7 @@ import { localRoutesSchema, MAX_LOCAL_ROUTES, routeSchema, type Route } from "./
  * self-route view below. Older Hubs omit it; clients then keep their routes. */
 export const HOST_ROUTES_CAPABILITY = "host-routes.v1";
 export const HOST_LAN_SELECTION_CAPABILITY = "host-routes.select-lan.v1";
+export const HOST_SHARED_DIRECT_CAPABILITY = "host-routes.share-direct.v1";
 export const HOST_LAN_SELECTION_PATH = "/api/network/host-routes/select-lan";
 export const managedLanSelectionSchema = z.object({ route: routeSchema }).strict();
 export const HOST_ROUTES_PATH = "/api/network/host-routes";

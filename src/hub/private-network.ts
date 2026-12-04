@@ -9,7 +9,7 @@ import {
   type SignedNetworkProposal,
 } from "../client-protocol/private-network.js";
 import { deviceActionProofText, type DeviceActionProof } from "../client-protocol/device-actions.js";
-import type { Route } from "../client-protocol/routes.js";
+import { isDirectRoute, isRelayRoute, type Route } from "../client-protocol/routes.js";
 import { hashSecret, HubAuth, parsePublicKey, type AuthSession } from "./auth.js";
 import { HubError, type Device, type HubStore } from "./store.js";
 import type { HostProfile } from "./host-profile.js";
@@ -28,7 +28,7 @@ const stateSchema = z.object({
 }).strict();
 type NetworkState = z.infer<typeof stateSchema>;
 export type NetworkExchange = (host: NetworkHost, request: SignedNetworkPeerRequest) => Promise<SignedNetworkManifest>;
-export type PrivateNetworkOptions = { exchange?: NetworkExchange; now?: () => number };
+export type PrivateNetworkOptions = { exchange?: NetworkExchange; now?: () => number; verifyManagedDirect?: (route: Route) => boolean };
 export const hostGeneration = (host: { generation?: number }) => host.generation ?? 1;
 export const deviceGeneration = (device: { generation?: number }) => device.generation ?? 1;
 export const deviceOriginGeneration = (device: { originGeneration?: number }) => device.originGeneration ?? 1;
@@ -621,7 +621,7 @@ export class PrivateNetwork {
       const commandHash = hashSecret(networkCanonical(command));
       const statement = await this.auth.consumeNetworkAction(session, commandHash, proof);
       const state = await this.load();
-      if (["routes", "attest", "reinstate", "remove", "leave"].includes(command.operation) && "networkId" in command && command.networkId !== (state.membership?.manifest.id ?? "")) throw new HubError("network_identity_mismatch", 403);
+      if (["routes", "share-direct", "attest", "reinstate", "remove", "leave"].includes(command.operation) && "networkId" in command && command.networkId !== (state.membership?.manifest.id ?? "")) throw new HubError("network_identity_mismatch", 403);
       let proposal: SignedNetworkProposal | undefined, departure: SignedNetworkManifest | undefined;
       if (command.operation === "create") {
         if (state.membership) throw new HubError("network_already_joined", 409);
@@ -632,9 +632,25 @@ export class PrivateNetwork {
         this.recordPeerCapabilities(state, manifest);
         delete state.proposal; delete state.accepted;
       } else if (command.operation === "routes") {
+        if (command.expectedRoutesHash !== undefined && hashSecret(networkCanonical(state.routes)) !== command.expectedRoutesHash) throw new HubError("network_routes_changed", 409);
         state.routes = command.routes;
         if (state.membership?.manifest.authorityKey === this.auth.publicKey) await this.refreshAuthority(state, name, revoked);
         else if (state.membership) state.waiting = true;
+      } else if (command.operation === "share-direct") {
+        if (!this.options.verifyManagedDirect?.(command.route)) throw new HubError("managed_direct_route_unavailable", 409);
+        const existingDirect = state.routes.find(isDirectRoute);
+        const alreadyShared = !!existingDirect
+          && existingDirect.name === command.route.name
+          && existingDirect.url === command.route.url
+          && existingDirect.certificateAuthority === command.route.certificateAuthority;
+        if (!alreadyShared) {
+          state.routes = sharedRoutesSchema.parse([
+            command.route,
+            ...state.routes.filter(route => isRelayRoute(route) && route.url !== command.route.url),
+          ]);
+          if (state.membership?.manifest.authorityKey === this.auth.publicKey) await this.refreshAuthority(state, name, revoked);
+          else if (state.membership) state.waiting = true;
+        }
       } else if (command.operation === "propose") {
         if (state.imported[session.deviceId]) throw new HubError("network_local_owner_required", 403);
         if (command.authorityKey === this.auth.publicKey) throw new HubError("network_invalid_destination", 409);

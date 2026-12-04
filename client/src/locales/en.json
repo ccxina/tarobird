@@ -7625,5 +7625,22 @@
   "收起主机": "Hide Hosts",
   "选择目标主机": "Choose target Host",
   "开始前可切换到其他可用主机": "Redirect to another eligible Host before it starts",
-  "正在读取主机状态…": "Checking Host status..."
+  "正在读取主机状态…": "Checking Host status...",
+  "本机入口已准备，原有的全网共享线路已保留。自动同步局域网与 Tailscale 多条线路需要先更新本机主机。": "The host endpoint is ready and the existing shared network route was kept. Update this host before syncing both LAN and Tailscale routes automatically.",
+  "已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。": "Switched the shared direct network route to Tailscale; relay fallbacks were kept.",
+  "已将向网络共享的直连线路切换为局域网，备用中转保持不变。": "Switched the shared direct network route to LAN; relay fallbacks were kept.",
+  "未能切换向网络共享的直连线路，请重试；原线路保持不变。": "Could not switch the shared direct network route. Try again; the existing route was kept.",
+  "其他网络主机当前通过局域网访问本机；Tailscale 线路已就绪，可供本机配对码和已配对设备使用。": "Other hosts in this network currently reach this computer over LAN; Tailscale is ready for pairing codes and paired devices.",
+  "其他网络主机当前通过 Tailscale 访问本机；局域网线路已就绪，可供本机配对码和已配对设备使用。": "Other hosts in this network currently reach this computer over Tailscale; LAN is ready for pairing codes and paired devices.",
+  "改为向网络共享 Tailscale 线路": "Share Tailscale route with network",
+  "改为向网络共享局域网线路": "Share LAN route with network",
+  "选择向网络共享的直连线路": "Choose the direct route shared with the network",
+  "向网络共享的直连线路": "Direct route shared with the network",
+  "本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。": "Saved Tailscale as this host’s preferred shared direct route (relay fallbacks kept). Waiting for the coordinating host to sync it to other network members.",
+  "本机已将首选共享直连线路保存为局域网（备用中转保持不变），正在等待协调主机同步给其他网络成员。": "Saved LAN as this host’s preferred shared direct route (relay fallbacks kept). Waiting for the coordinating host to sync it to other network members.",
+  "本机连接地址已变化或尚未就绪，已刷新最新状态，请核对后再切换。": "This host’s address changed or is not ready yet. The latest status was refreshed; verify it before switching.",
+  "网络线路已被其他设备更新，已刷新最新状态，请核对后再切换。": "Network routes were updated on another device. The latest status was refreshed; verify it before switching.",
+  "如需将全网共享的直连线路切换为此线路，请先更新本机主机，或在「同步主机地址」中核对后确认。": "To switch the direct route shared with the network to this route, update this host first or review and confirm it in Sync host addresses.",
+  "未收到完整确认，当前读到的共享直连线路尚未切换（延迟送达的请求仍可能生效）。请稍后点击「刷新状态」再次核对，勿盲目重复提交。": "No final confirmation was received, and the shared direct route read right now has not switched yet (a delayed request may still take effect). Click Refresh status shortly to check again before retrying.",
+  "未收到完整确认，暂无法确认共享直连线路是否已切换。请点击「刷新状态」核对最新线路，勿盲目重复提交。": "No final confirmation was received, so it is unclear whether the shared direct route switched. Click Refresh status to check the latest routes before retrying."
 }

@@ -111,20 +111,23 @@ test("the same pairing choices and failure guidance are translated", async ({ pa
 });
 
 
-test("a LAN invitation keeps the legacy signed directory compatible while preserving Tailscale", async ({ page }) => {
+test("a LAN invitation keeps the legacy signed directory compatible while preserving Tailscale without rewriting it", async ({ page }) => {
   await page.evaluate(() => (window.tailscaleFixture as any).renderNetwork("pairing"));
   await page.getByRole("button", { name: "生成局域网二维码", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).networkCalls.length)).toBe(1);
-  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls[0].routes.map((r: any) => r.name))).toEqual(["Tailscale"]);
+  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls.length)).toBe(1);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared.map((r: any) => r.name))).toEqual(["Tailscale"]);
 });
 
-test("network LAN preparation preserves Tailscale without a destructive replacement choice", async ({ page }) => {
+test("network LAN preparation preserves Tailscale without a destructive replacement choice or spurious directory write", async ({ page }) => {
   await page.evaluate(() => (window.tailscaleFixture as any).renderNetwork());
   await expect(page.getByRole("button", { name: "准备局域网线路", exact: true })).toBeEnabled();
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await page.getByRole("button", { name: "准备局域网线路", exact: true }).click();
   await expect(page.getByText("本机线路已共享，可以继续确认加入。", { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toMatchObject([{ operation: "routes", routes: [{ name: "Tailscale", url: "https://100.101.102.103:8788" }] }]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls)).toMatchObject([{ name: "Direct", url: "https://192.168.10.20:8788" }]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toMatchObject([{ name: "Tailscale", url: "https://100.101.102.103:8788" }]);
 });
 
  test("a route publication acknowledged after the waiting notice clears that notice without a second request", async ({ page }) => {
@@ -346,7 +349,8 @@ test("connection settings auto-select a plausible candidate and require consent 
   await expect(page.getByRole("button", { name: "关闭本机对外连接", exact: true })).toBeEnabled();
   expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
   await selector.selectOption("1");
-  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).networkCalls.length)).toBe(1);
+  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls.length)).toBe(1);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
   await expect(page.locator(".pair-qr")).toHaveCount(0);
 });
 
@@ -398,7 +402,8 @@ test("a sole surviving LAN candidate is automatically selected even when other c
   });
   await page.getByRole("button", { name: "生成局域网二维码", exact: true }).click();
   await expect(page.getByRole("img", { name: "连接二维码", exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).networkCalls.length)).toBe(1);
+  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls.length)).toBe(1);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
 });
 
 for (const keepTailscale of [false, true]) for (const locale of ["zh", "en"] as const) test(`reopened LAN settings finish address selection (${locale}, Tailscale=${keepTailscale})`, async ({ page }) => {
@@ -427,7 +432,10 @@ for (const keepTailscale of [false, true]) for (const locale of ["zh", "en"] as 
   const selector = page.getByRole("combobox");
   await expect(selector).toHaveValue("-1");
   await selector.selectOption("1");
-  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).networkCalls.length)).toBe(1);
+  await expect.poll(() => page.evaluate(keep => keep
+    ? (window.tailscaleFixture as any).selectLanCalls.length
+    : (window.tailscaleFixture as any).networkCalls.length, keepTailscale)).toBe(1);
+  if (keepTailscale) expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
   const ready = locale === "zh" ? "本机入口已就绪" : "Host endpoint ready";
   await expect(body.getByText(ready, { exact: true })).toBeVisible();
   await expect(body.locator("code").filter({ hasText: "https://172.17.0.1:8788" })).toBeVisible();
@@ -523,4 +531,283 @@ test("WindowsFirewallNotice stacks vertically inside LocalConnectionSettings and
   expect(privateLayout.display).toBe("grid");
   expect(privateLayout.headBottom).toBeLessThanOrEqual(privateLayout.paragraphTop + 1);
   expect(privateLayout.paragraphBottom).toBeLessThanOrEqual(privateLayout.cmdTop + 1);
+});
+
+test("Issue #369: preparing Tailscale in DeviceInviteCode preserves signed [LAN, VPS] across reopen without writing directory", async ({ page }) => {
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+    f.state.local = { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } };
+    f.renderDeviceInvite();
+  }, certificateAuthority);
+  await expect(page.getByRole("img", { name: "连接二维码", exact: true })).toBeVisible();
+  await page.getByText("其他连接方式", { exact: true }).click();
+  await page.getByRole("button", { name: "设置其他连接方式", exact: true }).click();
+  await page.getByRole("button", { name: "Tailscale 异地连接", exact: true }).click();
+  await page.getByRole("button", { name: "生成 Tailscale 二维码", exact: true }).click();
+  await expect(page.getByRole("img", { name: "连接二维码", exact: true })).toBeVisible();
+  await expect.poll(async () => parsePairingLink(await page.evaluate(() => window.tailscaleFixture.decode()))).toMatchObject({
+    v: 1,
+    kind: "connect",
+    routes: [
+      { name: "Tailscale", url: "https://100.101.102.103:8788", certificateAuthority },
+      { name: "VPS", url: "https://relay.example.test" },
+    ],
+  });
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+  const routeSelect = page.getByRole("combobox", { name: "新设备通过什么网络连接？" });
+  await expect(routeSelect.locator("option")).toHaveCount(3);
+
+  // Reopen DeviceInviteCode: both LAN and Tailscale remain discoverable, and signed [LAN, VPS] stays intact.
+  await page.evaluate(() => (window.tailscaleFixture as any).renderDeviceInvite());
+  await expect(page.getByRole("combobox", { name: "新设备通过什么网络连接？" }).locator("option")).toHaveCount(3);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+});
+
+test("Issue #369: older host without host-routes preserves signed [LAN, VPS] while still showing a Tailscale QR", async ({ page }) => {
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+    f.state.legacy = true;
+    f.renderNetwork("pairing");
+  }, certificateAuthority);
+  await page.getByRole("button", { name: "Tailscale 异地连接", exact: true }).click();
+  await page.getByRole("button", { name: "生成 Tailscale 二维码", exact: true }).click();
+  await expect(page.getByRole("img", { name: "连接二维码", exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("自动同步局域网与 Tailscale 多条线路需要先更新本机主机");
+  const payload = parsePairingLink(await page.evaluate(() => window.tailscaleFixture.decode()));
+  expect(payload).toMatchObject({
+    v: 1,
+    kind: "connect",
+    routes: [
+      { name: "Tailscale", url: "https://100.101.102.103:8788", certificateAuthority },
+      { name: "VPS", url: "https://relay.example.test" },
+    ],
+  });
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+});
+
+test("Issue #369: LocalConnectionSettings preserves [LAN, VPS] on Tailscale enable and allows deliberate owner switch preserving VPS", async ({ page }) => {
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+    f.state.local = { lan: { enabled: true, listening: true }, tailscale: { enabled: false, listening: false } };
+    f.renderSettings();
+  }, certificateAuthority);
+  await expect(page.getByRole("button", { name: "局域网 本机已就绪", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Tailscale 未开启", exact: true }).click();
+  await page.getByRole("button", { name: "开启 Tailscale 访问", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true })).toBeVisible();
+  await expect(page.getByLabel("连接地址 1", { exact: true })).toHaveText("https://100.101.102.103:8788");
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).selectLanCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+
+  const switchToTs = page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true });
+  await expect(switchToTs).toBeVisible();
+  for (const width of [320, 390, 1360]) {
+    await page.setViewportSize({ width, height: 820 });
+    await switchToTs.scrollIntoViewIfNeeded();
+    await expect(switchToTs).toBeInViewport();
+    expect(await page.locator(".local-connection-settings").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+
+  // Deliberate owner switch to Tailscale uses atomic share-direct and preserves VPS fallback.
+  await switchToTs.click();
+  await expect(page.getByText("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Tailscale", url: "https://100.101.102.103:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([{
+    operation: "share-direct",
+    networkId: "network-fixture",
+    route: { name: "Tailscale", url: "https://100.101.102.103:8788", certificateAuthority },
+  }]);
+
+  // Switch back deliberately to LAN while preserving VPS.
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  const switchToLan = page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true });
+  await expect(switchToLan).toBeVisible();
+  await switchToLan.click();
+  await expect(page.getByText("已将向网络共享的直连线路切换为局域网，备用中转保持不变。", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay.example.test" },
+  ]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toHaveLength(2);
+});
+
+test("Issue #369 R2: blocks switching during replacement_pending, shows waiting notice on non-coordinator, preserves concurrent VPS and [VPS, LAN] order", async ({ page }) => {
+  // 1. replacement_pending hides the switch button so stale addresses cannot be published.
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "VPS", url: "https://relay.example.test" },
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+    );
+    f.state.local = { lan: { enabled: true, listening: true }, tailscale: { enabled: true, listening: true } };
+    f.state.replacementPending = true;
+    f.renderSettings();
+  }, certificateAuthority);
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await expect(page.getByText("主机地址正在更新，以下地址可能尚未生效。", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true })).toHaveCount(0);
+
+  // 2. Re-preparing LAN when signed directory order is [VPS, LAN] performs ZERO directory writes.
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  await page.getByText("连接说明与排查", { exact: true }).click();
+  await page.getByRole("button", { name: "重新准备线路", exact: true }).click();
+  await expect(page.getByRole("button", { name: "局域网 本机已就绪", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "VPS", url: "https://relay.example.test" },
+    { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority },
+  ]);
+
+  // 3. If address becomes stale between render and click (or server rejects managed_direct_route_unavailable),
+  //    refreshes cleanly with honest guidance and leaves directory untouched.
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.replacementPending = false;
+  });
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  const switchBtn = page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true });
+  await expect(switchBtn).toBeVisible();
+  await page.evaluate(() => { (window.tailscaleFixture.state as any).replacementPending = true; });
+  await switchBtn.click();
+  await expect(page.getByRole("alert")).toContainText("本机连接地址已变化或尚未就绪");
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+
+  // 4. Non-coordinator Hub returning sync="waiting" reports waiting-for-coordinator rather than network-wide completion,
+  //    and atomic share-direct preserves a VPS added concurrently while the request is held.
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.replacementPending = false;
+    f.state.syncStatus = "waiting";
+    f.holdRoutes();
+  });
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window.tailscaleFixture as any).networkCalls.length)).toBe(1);
+  // Another owner updates VPS while switch is in flight:
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay-concurrent.example.test" },
+    );
+    f.releaseRoutes();
+  }, certificateAuthority);
+  await expect(page.getByText("本机已将首选共享直连线路保存为 Tailscale（备用中转保持不变），正在等待协调主机同步给其他网络成员。", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).shared)).toEqual([
+    { name: "Tailscale", url: "https://100.101.102.103:8788", certificateAuthority },
+    { name: "VPS", url: "https://relay-concurrent.example.test" },
+  ]);
+});
+
+test("Issue #369 R3: older Host without share-direct hides switch button with upgrade guidance, and lost ack reconciles honestly", async ({ page }) => {
+  // 1. Older Host with host-routes.v1 but without host-routes.share-direct.v1:
+  //    never offers the non-atomic switch button; shows honest upgrade guidance.
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+    f.state.local = { lan: { enabled: true, listening: true }, tailscale: { enabled: true, listening: true } };
+    f.state.sharedDirectAvailable = false;
+    f.renderSettings();
+  }, certificateAuthority);
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true })).toHaveCount(0);
+  await expect(page.getByText(/请先更新本机主机，或在「同步主机地址」中核对后确认/)).toBeVisible();
+  expect(await page.evaluate(() => (window.tailscaleFixture as any).networkCalls)).toEqual([]);
+
+  // 2. Lost ack after Hub commit when reconciliation read succeeds -> reports switched, NEVER "原线路保持不变".
+  await page.getByRole("button", { name: "关闭本机对外连接", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.sharedDirectAvailable = true;
+    f.state.dropAckAfterCommit = true;
+    f.state.failRefreshAfterDrop = false;
+    f.renderSettings();
+  });
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true }).click();
+  await expect(page.getByText("已将向网络共享的直连线路切换为 Tailscale，备用中转保持不变。", { exact: true })).toBeVisible();
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+
+  // 3. Lost ack after Hub commit when reconciliation read also fails -> reports uncertain with refresh guidance, NEVER "原线路保持不变".
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.dropAckAfterCommit = true;
+    f.state.failRefreshAfterDrop = true;
+  });
+  await page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，暂无法确认共享直连线路是否已切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "刷新状态", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true })).toHaveCount(0);
+
+  // 4. Post-commit 401 device_revoked (session invalidated between commit and reply) -> reconciles / stays uncertain, NEVER claims "原线路保持不变".
+  await page.getByRole("button", { name: "Tailscale 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.switchHttpError = { status: 401, code: "device_revoked", afterCommit: true };
+    f.state.failRefreshAfterDrop = true;
+  });
+  await page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，暂无法确认共享直连线路是否已切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享 Tailscale 线路", exact: true })).toHaveCount(0);
+
+  // 5. Proxy returns 502 early before delayed forwarded commit -> first reconciliation still sees old route;
+  //    MUST NOT assert "原线路保持不变", and a later refresh sees the delayed commit cleanly.
+  await page.getByRole("button", { name: "局域网 本机已就绪", exact: true }).click();
+  await page.evaluate(() => {
+    const f = window.tailscaleFixture as any;
+    f.state.switchHttpError = { status: 502, code: "bad_gateway", afterCommit: false };
+  });
+  await page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("未收到完整确认，当前读到的共享直连线路尚未切换");
+  await expect(page.getByText(/原线路保持不变/)).toHaveCount(0);
+  // Delayed forwarded POST commits on Hub afterwards:
+  await page.evaluate(ca => {
+    const f = window.tailscaleFixture as any;
+    f.shared.splice(0, f.shared.length,
+      { name: "Direct", url: "https://192.168.10.20:8788", certificateAuthority: ca },
+      { name: "VPS", url: "https://relay.example.test" },
+    );
+  }, certificateAuthority);
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.getByRole("button", { name: "改为向网络共享局域网线路", exact: true })).toHaveCount(0);
 });

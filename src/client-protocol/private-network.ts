@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isEdgeTlsRoute, MAX_CLOUDFLARE_ROUTES, routesSchema, routeSchema, type Route } from "./routes.js";
+import { isDirectRoute, isEdgeTlsRoute, MAX_CLOUDFLARE_ROUTES, routesSchema, routeSchema, type Route } from "./routes.js";
 import { hostNameSchema, hostProfileSchema } from "./host-profile.js";
 import { deviceActionProofSchema, deviceActionStatementSchema } from "./device-actions.js";
 import { isLoopbackOrUnspecified } from "./loopback-address.js";
@@ -106,7 +106,12 @@ export const signedNetworkProposalSchema = z.object({ proposal: networkProposalS
 export type SignedNetworkProposal = z.infer<typeof signedNetworkProposalSchema>;
 export const networkCommandSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("create"), name: hostNameSchema }).strict(),
-  z.object({ operation: z.literal("routes"), networkId: z.union([id, z.literal("")]), routes: sharedRoutesSchema }).strict(),
+  z.object({ operation: z.literal("routes"), networkId: z.union([id, z.literal("")]), routes: sharedRoutesSchema, expectedRoutesHash: z.string().length(64).regex(/^[a-f0-9]{64}$/).optional() }).strict(),
+  z.object({
+    operation: z.literal("share-direct"),
+    networkId: z.union([id, z.literal("")]),
+    route: routeSchema.refine(route => isDirectRoute(route) && sharedRoutesSchema.safeParse([route]).success, { message: "direct_route_required" }),
+  }).strict(),
   z.object({ operation: z.literal("propose"), networkId: id, authorityKey: key, seenManifestHash: z.string().length(64).regex(/^[a-f0-9]{64}$/), generation: z.number().int().min(2).safe().optional(), recover: z.literal(true).optional() }).strict()
     .refine(v => Boolean(v.recover) === Boolean(v.generation), { message: "invalid_network_recover_propose" }),
   z.object({ operation: z.literal("admit"), proposal: signedNetworkProposalSchema }).strict(),
@@ -117,7 +122,7 @@ export const networkCommandSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("leave"), networkId: z.union([id, z.literal("")]), expectedState: z.enum(["standalone", "pending", "active"]) }).strict(),
 ]);
 export type NetworkCommand = z.infer<typeof networkCommandSchema>;
-export type NetworkCommandInput = NetworkCommand extends infer C ? C extends NetworkCommand ? C["operation"] extends "routes" | "attest" | "reinstate" | "remove" | "leave" ? Omit<C, "networkId" | "expectedState"> & { networkId?: string } & (C extends { expectedState: infer S } ? { expectedState?: S } : {}) : C : never : never;
+export type NetworkCommandInput = NetworkCommand extends infer C ? C extends NetworkCommand ? C["operation"] extends "routes" | "share-direct" | "attest" | "reinstate" | "remove" | "leave" ? Omit<C, "networkId" | "expectedState"> & { networkId?: string } & (C extends { expectedState: infer S } ? { expectedState?: S } : {}) : C : never : never;
 export const networkViewSchema = z.object({ host: networkHostSchema, membership: signedNetworkManifestSchema.optional(),
   sync: z.enum(["standalone", "current", "waiting", "removed"]), lastSyncedAt: z.number().int().nonnegative(),
   hostCapabilities: networkHostCapabilitiesSchema.optional(),

@@ -90,13 +90,17 @@ export function observeHostRoutes(previous: HostRoutesRecord, listeners: readonl
     const preferred = mode === "tailscale" && live.some(listener => isIPv4(listener.host)) ? live.filter(listener => isIPv4(listener.host)) : live;
     const routeListeners = new Map(preferred.map(listener => [managedOrigin(listener.host, listener.port), listener]));
     const routes = [...routeListeners.values()].map(listener => managedRoute(mode, listener));
-    // An explicit shared LAN route wins over co-resident VM/VPN interfaces.
+    // An explicit shared direct route that is currently listening wins over
+    // co-resident VM/VPN interfaces or an outdated recorded managed address.
     // If that configured origin is absent, do not seed from a different adapter.
-    const selected = mode === "lan" ? shared.find(route => route.name === "Direct" && managedRouteMode(new URL(route.url).hostname) === "lan") : undefined;
+    const selected = shared.find(route =>
+      route.name === (mode === "tailscale" ? "Tailscale" : "Direct")
+      && managedRouteMode(new URL(route.url).hostname.replace(/^\[|\]$/g, "")) === mode,
+    );
     const chosen = selected && routes.find(route => route.url === selected.url && route.certificateAuthority === selected.certificateAuthority);
     // Remember ambiguity across disconnects/restarts. A bridge becoming the
     // only remaining adapter is not evidence that the owner selected it.
-    if (chosen) delete record.lanNeedsSelection;
+    if (mode === "lan" && chosen) delete record.lanNeedsSelection;
     if (mode === "lan" && !entry && !chosen && (routes.length > 1 || record.lanNeedsSelection)) {
       record.lanNeedsSelection = true;
       notices.push("lan_selection_required");
@@ -179,6 +183,20 @@ export class HostRoutes {
   refresh(): Promise<void> {
     return this.running ??= this.serialize(() => this.observe()).finally(() => { this.running = undefined; });
   }
+  /** Commit-time check that a direct route matches an actually listening managed
+   * LAN or Tailscale listener and its live trust anchor (never a stale or
+   * pending-replacement route). */
+  isListeningManagedDirect(route: Route): boolean {
+    if (!isDirectRoute(route) || !route.certificateAuthority) return false;
+    const expectedMode: HostRouteMode = route.name === "Tailscale" ? "tailscale" : "lan";
+    return this.options.listeners().some(listener =>
+      listener.listening
+      && !!listener.authority
+      && managedRouteMode(listener.host) === expectedMode
+      && managedOrigin(listener.host, listener.port) === route.url
+      && listener.authority === route.certificateAuthority
+    );
+  }
   /** Owner choice among already-listening managed LAN routes. Never changes
    * listeners, trust anchors, the signed directory or the shared Tailscale route. */
   selectLan(raw: unknown, validate?: () => Promise<unknown>): Promise<void> {
@@ -226,14 +244,19 @@ export class HostRoutes {
   }
   /** Owner-scoped disclosure of this host's own routes; not an authorization. */
   async view(validate?: () => Promise<unknown>): Promise<HostRoutesView> {
+    await this.running?.catch(() => undefined);
     const shared = await this.options.network.sharedRoutes(validate);
     const record = await this.options.store.db.serial(() => this.read());
     const listeners = this.options.listeners(), enabled = await this.enabled(listeners);
-    const { notices } = observeHostRoutes(record, listeners, enabled, this.now(), shared);
-    if (MODES.some(mode => enabled[mode] && record.modes[mode]?.candidate) && !notices.includes("replacement_pending")) notices.push("replacement_pending");
+    const { record: observed, notices } = observeHostRoutes(record, listeners, enabled, this.now(), shared);
+    const adoptedShared = (mode: HostRouteMode) => {
+      const candidate = observed.modes[mode];
+      return !!candidate && shared.some(route => route.url === candidate.route.url && route.certificateAuthority === candidate.route.certificateAuthority);
+    };
+    if (MODES.some(mode => enabled[mode] && record.modes[mode]?.candidate && !adoptedShared(mode)) && !notices.includes("replacement_pending")) notices.push("replacement_pending");
     const routes: HostRoutesView["routes"] = shared.map(route => ({ source: "shared", route }));
     for (const mode of MODES) {
-      const entry = record.modes[mode];
+      const entry = adoptedShared(mode) ? observed.modes[mode] : (record.modes[mode] ?? observed.modes[mode]);
       if (enabled[mode] && entry && !routes.some(item => item.route.url === entry.route.url)) routes.push({ source: "managed", route: entry.route });
     }
     const config = await readHubConfig(this.options.stateDir);

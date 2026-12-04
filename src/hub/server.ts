@@ -438,6 +438,7 @@ export class HubServer {
     this.profile = new HostProfile(store.db);
     this.network = new PrivateNetwork(store, auth, this.profile, {
       exchange: options.networkExchange ?? ((host, request) => exchangeNetworkPeer(host, request, { signal: this.networkAbort.signal })),
+      verifyManagedDirect: route => this.hostRoutes.isListeningManagedDirect(route),
     });
     this.hostRoutes = new HostRoutes({ store, network: this.network, publicKey: auth.publicKey, stateDir: options.stateDir, listeners: () => this.managedListeners() });
     this.hostResources = new HubHostResources({

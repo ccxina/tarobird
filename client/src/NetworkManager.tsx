@@ -5,7 +5,8 @@ import { DesktopHostInvite } from "./DesktopHostInvite.js";
 import { HostAddressSyncHelp } from "./HostAddressSyncHelp.js";
 import { ConnectionPanel } from "./ConnectionPanel.js";
 import { RuntimeHostContext } from "./RuntimeHost.js";
-import { mergeNetworkInviteRoute } from "./network-routes.js";
+import { projectNetworkSyncRoutes } from "./network-routes.js";
+import { isDirectRoute } from "../../src/client-protocol/routes.js";
 import { canOfferDesktopJoin } from "./desktop-join-intent.js";
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { LocalHostStartButton, LocalHostStartError, type LocalHostStartControl } from "./LocalHostStart.js";
@@ -136,6 +137,8 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
   const [discardRename, setDiscardRename] = useState(false), [leaveDetails, setLeaveDetails] = useState(false);
   const overviewHeading = useRef<HTMLHeadingElement>(null), detailsWereOpen = useRef(false);
   const [routesFor, setRoutesFor] = useState<string>();
+  const [preferredDirectUrl, setPreferredDirectUrl] = useState("");
+  useEffect(() => { setPreferredDirectUrl(""); }, [routesFor]);
   // The overview chooses a host explicitly, without following a different
   // network if membership changes while the address review is open.
   const [routesOverview, setRoutesOverview] = useState<{ id: string; authorityKey: string }>();
@@ -221,9 +224,19 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
   const connectionEntry = entries.find(entry => entry.host.publicKey === connectionFor && !entry.host.networkBlocked && entry.connection);
   const changedEntry = entries.find(entry => entry.host.publicKey === networkChange?.sourceKey);
   const changedManifest = networkChange?.view.sync === "removed" ? undefined : networkChange?.view.membership?.manifest;
-  let routeMergeError = false;
-  const routes = (() => { try { return routesEntry ? eligibleRoutes(routesEntry).reduce((all, route) => mergeNetworkInviteRoute(all, route), connectionOf(routesEntry)?.state.network?.host.routes ?? []) : []; } catch { routeMergeError = true; return []; } })();
   const publicRoutes = (entry: ConnectedHost | undefined) => connectionOf(entry)?.state.network?.host.routes ?? [];
+  const directCandidates = (() => {
+    if (!routesEntry) return [];
+    const seen = new Set<string>();
+    return [...eligibleRoutes(routesEntry), ...publicRoutes(routesEntry)].filter(route => {
+      if (!isDirectRoute(route) || seen.has(route.url)) return false;
+      seen.add(route.url);
+      return true;
+    });
+  })();
+  let routeMergeError = false;
+  const routes = (() => { try { return routesEntry ? projectNetworkSyncRoutes(publicRoutes(routesEntry), eligibleRoutes(routesEntry), preferredDirectUrl || undefined) : []; } catch { routeMergeError = true; return []; } })();
+  const selectedDirectUrl = routes.find(isDirectRoute)?.url ?? "";
   const replacedRoutes = publicRoutes(routesEntry).filter(old => !routes.some(route => route.url === old.url));
   const initialJoinApplied = useRef("");
   useEffect(() => {
@@ -778,6 +791,15 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
         {routeMergeError && <p role="alert">{t("合并后超过线路数量上限。原线路未改变，请先在连接设置中整理线路。")}</p>}
         <p className="network-note">{t("把下列主机地址同步给同一 TaroBird 网络的其他成员，供它们连接这台主机。请先核对地址，再确认同步。")}</p>
         {routesEntry.host.publicKey === localHostKey && !routes.length ? <DesktopHostInvite hubKey={routesEntry.host.publicKey} connection={connectionOf(routesEntry)} purpose="network" disabled={busy || !!routesOverview && !canManage(routesEntry)} busyChange={setPreparingLocal}/> : routes.length ? <>
+          {directCandidates.length > 1 && <div className="network-direct-choice" role="radiogroup" aria-label={t("选择向网络共享的直连线路")}>
+            <span className="network-direct-choice-label">{t("向网络共享的直连线路")}</span>
+            <div className="network-direct-choice-options">
+              {directCandidates.map(route => <button key={route.url} type="button" role="radio" aria-checked={route.url === selectedDirectUrl} disabled={busy || preparingLocal || !canManage(routesEntry)} onClick={() => { setPreferredDirectUrl(route.url); setError(""); }}>
+                <strong>{route.name === "Tailscale" ? "Tailscale" : t("局域网")}</strong>
+                <span>{route.url}</span>
+              </button>)}
+            </div>
+          </div>}
           {!!replacedRoutes.length && <div className="network-sync-replacement"><h4>{t("将被替换的已共享地址")}</h4><ul className="network-route-list">{replacedRoutes.map(route => <li key={route.url}>{route.url}</li>)}</ul><p className="network-note">{t("这些已共享地址会被下方地址替换。请核对，避免把此设备保存的过期地址重新同步到网络。")}</p></div>}
           {!!replacedRoutes.length && <h4 className="network-sync-result-label">{t("确认后同步的地址")}</h4>}
           <ul className="network-route-list">{routes.map(route => <li key={route.url}>{route.url}</li>)}</ul>
