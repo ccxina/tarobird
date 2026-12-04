@@ -1,6 +1,6 @@
 import { ExplanationList } from "./ExplanationList.js";
 import { deviceOperationError } from "./device-errors.js";
-import { routeDiagnosisMessage, routeHealthStatusLabel } from "./route-diagnostics.js";
+import { isPrivateLanHost, isTailscaleIp, routeDiagnosisMessage, routeHealthStatusLabel } from "./route-diagnostics.js";
 import { isDirectRoute, isRelayRoute, orderedRoutes } from "../../src/client-protocol/routes.js";
 import { DeploymentGuide } from "./DeploymentGuide.js";
 import { multipathConfiguration } from "./connection-routes.js";
@@ -49,6 +49,19 @@ export function RoutesEditor({ connection, dirtyChange, busyChange, localHost = 
     return probe ? routeHealthStatusLabel(probe) : undefined;
   };
   const summaryError = state.routeDiagnosis ? routeDiagnosisMessage(state.routeDiagnosis) : state.error;
+  const unanchoredPrivateDirect = editing && direct.some((route) => {
+    const raw = route.url.trim();
+    if (!raw) return false;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase();
+      if (!isTailscaleIp(host) && !isPrivateLanHost(host)) return false;
+      return !connection.identity.routes.some((saved) => saved.url === parsed.origin && !!saved.certificateAuthority);
+    } catch {
+      return false;
+    }
+  });
   return <div className="routes-settings">
     <div className="connection-summary" data-status={state.status}>
       <span className="connection-dot" aria-hidden="true"/>
@@ -86,6 +99,7 @@ export function RoutesEditor({ connection, dirtyChange, busyChange, localHost = 
         <DirectRouteFields routes={direct} change={value => { setDirect(value); changed(); }} disabled={busy}/>
         <VpsRouteFields routes={relays} change={(value) => { setRelays(value); changed(); }} current={state.status === "online" ? state.route?.url : undefined} health={state.routeHealth} disabled={busy}/>
         <DeploymentGuide/>
+        {unanchoredPrivateDirect && <p className="settings-warning">{t("手动填写的局域网或 Tailscale IP 不会携带主机的私有 TLS 证书，保存后原生 App 会提示「主机证书不受信任」。建议点「取消」，改用「扫描二维码更新连接」扫描主机「添加设备」中对应网络（局域网或 Tailscale）的二维码。")}</p>}
         {error && <p role="alert" className="error-text">{error}</p>}
         <div className="route-save-bar"><span>{dirty ? t("有未保存的修改") : t("尚未修改")}</span><button type="button" disabled={busy} onClick={() => { reset(); setEditing(false); setStatus(""); }}>{t("取消")}</button><button className="primary" type="submit" disabled={busy}>{busy ? t("正在保存…") : t("保存线路")}</button></div>
       </form>}

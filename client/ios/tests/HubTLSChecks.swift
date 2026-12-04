@@ -5,9 +5,9 @@ import CryptoKit
 final class Fixture {
     let process = Process(), input = Pipe(), output = Pipe()
     let peers: [String: String]
-    init(repo: String, scratch: String) throws {
+    init(repo: String, scratch: String, script: String = "tests/helpers/native-tls-fixture.ts") throws {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["node", "--import", "tsx", "tests/helpers/native-tls-fixture.ts", scratch]
+        process.arguments = ["node", "--import", "tsx", script, scratch]
         process.currentDirectoryURL = URL(fileURLWithPath: repo)
         process.standardInput = input; process.standardOutput = output
         try process.run()
@@ -148,9 +148,12 @@ private final class SocketProbe: HubTaskHandler, @unchecked Sendable {
         try checkClassify(status(errSecCertificateExpired), "native_tls_cert_expired", "classifyTrustExpired")
         try checkClassify(status(errSecCertificateNotValidYet), "native_tls_cert_expired", "classifyTrustNotYetValid")
         try checkClassify(status(errSecInvalidExtendedKeyUsage), "native_tls_cert_policy_rejected", "classifyTrustPolicy")
+        try checkClassify(status(errSecCertificatePolicyNotAllowed), "native_tls_cert_policy_rejected", "classifyTrustPolicyNotAllowed")
         try check(HubNetworkError.classify(status(errSecNotTrusted), fallback: "native_tls_untrusted") == "native_tls_untrusted", "classifyTrustOtherUntrusted")
         try checkClassify(URLError(.appTransportSecurityRequiresSecureConnection), "native_ats_blocked", "classifyAtsError")
         try checkClassify(URLError(.clientCertificateRequired), "native_tls_handshake_failed", "classifyHandshakeError")
+        try checkClassify(URLError(.serverCertificateHasBadDate), "native_tls_cert_expired", "classifyUrlBadDateExpired")
+        try checkClassify(URLError(.serverCertificateNotYetValid), "native_tls_cert_expired", "classifyUrlNotYetValidExpired")
         // URL-level TLS errors keep main's single untrusted code.
         try checkClassify(URLError(.secureConnectionFailed), "native_tls_untrusted", "classifySecureConnectionFailedUntrusted")
     }
@@ -265,6 +268,7 @@ private final class SocketProbe: HubTaskHandler, @unchecked Sendable {
             try check(stats["sensitive"] as? Int == 0, "zeroProxySensitiveRequests")
             try classifyErrorChecks()
             try await prepareTimeoutCheck(key: key, ca: ca)
+            try await desktopTlsTailscaleChecks(repo: repo, scratch: scratch)
             results["proxy"] = stats; results["ok"] = true
         } catch { results["ok"] = false; results["error"] = String(describing: error); print("FAILED", error) }
         queue.sync { sessions.forEach { $0.cancelAll() } }

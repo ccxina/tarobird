@@ -270,4 +270,145 @@ extension HubTLSChecks {
         _ = try await allocate(manager, document)
         try check(true, "managerResetReleasesQuotas")
     }
+
+    /// Exercises real desktopTls ECDSA P-256 certificates and production-mode
+    /// HubTransport(anchors: nil) per-route CA scoping across Flow A (direct
+    /// Tailscale pairing + IPv4/IPv6 reconnect) and Flow B (LAN-first -> manual
+    /// Tailscale rejection -> QR repair recovery). Runs on macOS Foundation/Security.
+    static func desktopTlsTailscaleChecks(repo: String, scratch: String) async throws {
+        let tsScratch = scratch + "/desktop-tls-ts"
+        try FileManager.default.createDirectory(atPath: tsScratch, withIntermediateDirectories: true)
+        let peer = try Fixture(repo: repo, scratch: tsScratch, script: "tests/helpers/ios-tailscale-tls-fixture.ts")
+        defer { peer.stop() }
+
+        func loadCert(_ name: String) throws -> SecCertificate {
+            let data = try Data(contentsOf: URL(fileURLWithPath: tsScratch + "/" + name))
+            guard let cert = SecCertificateCreateWithData(nil, data as CFData) else { throw HubNetworkError("cert_decode_failed_" + name) }
+            return cert
+        }
+        func evaluateSecTrust(leaf: SecCertificate, ca: SecCertificate?, host: String) -> (Bool, String) {
+            let policy = SecPolicyCreateSSL(true, host as CFString)
+            var trust: SecTrust?
+            let certs: [SecCertificate] = ca.map { [leaf, $0] } ?? [leaf]
+            guard SecTrustCreateWithCertificates(certs as CFArray, policy, &trust) == errSecSuccess, let evaluated = trust else {
+                return (false, "native_tls_untrusted")
+            }
+            if let ca = ca {
+                SecTrustSetAnchorCertificates(evaluated, [ca] as CFArray)
+                SecTrustSetAnchorCertificatesOnly(evaluated, true)
+                SecTrustSetNetworkFetchAllowed(evaluated, false)
+            }
+            var error: CFError?
+            let trusted = SecTrustEvaluateWithError(evaluated, &error)
+            let code = error.map { HubNetworkError.classify($0, fallback: "native_tls_untrusted") } ?? "ok"
+            return (trusted, code)
+        }
+
+        let tsLeaf = try loadCert("ts_leaf.der"), tsCa = try loadCert("ts_ca.der")
+        let otherCa = try loadCert("other_ca.der")
+        let lanOnlyLeaf = try loadCert("lan_only_leaf.der"), lanOnlyCa = try loadCert("lan_only_ca.der")
+        let tsIpv4 = peer.peers["tsIpv4"]!, tsIpv6 = peer.peers["tsIpv6"]!, tsDns = peer.peers["tsDns"]!
+
+        try check(evaluateSecTrust(leaf: tsLeaf, ca: tsCa, host: tsIpv4).0, "desktopTlsSecTrustTailscaleIpv4")
+        try check(evaluateSecTrust(leaf: tsLeaf, ca: tsCa, host: tsIpv6).0, "desktopTlsSecTrustTailscaleIpv6")
+        try check(evaluateSecTrust(leaf: tsLeaf, ca: tsCa, host: tsDns).0, "desktopTlsSecTrustTailscaleDns")
+        let noCaEval = evaluateSecTrust(leaf: tsLeaf, ca: nil, host: tsIpv4)
+        try check(!noCaEval.0 && noCaEval.1 == "native_tls_untrusted", "desktopTlsSecTrustMissingCaUntrusted")
+        let wrongCaEval = evaluateSecTrust(leaf: tsLeaf, ca: otherCa, host: tsIpv4)
+        try check(!wrongCaEval.0 && wrongCaEval.1 == "native_tls_untrusted", "desktopTlsSecTrustWrongCaUntrusted")
+        let sanEval = evaluateSecTrust(leaf: lanOnlyLeaf, ca: lanOnlyCa, host: tsIpv4)
+        try check(!sanEval.0 && sanEval.1 == "native_tls_hostname_mismatch", "desktopTlsSecTrustSanMismatch")
+
+        // Production-mode HubTransport with anchors: nil (only per-route certificateAuthority).
+        let events = EventLog(), manager = HubTransport(anchors: nil, events: { events.add($0) })
+        defer { manager.reset(destroy: true); manager.queue.sync {} }
+        var document = try await call(manager, "document")["value"] as! String
+
+        let lanUrl = peer.peers["lanUrl"]!, tsV4Url = peer.peers["tsV4Url"]!, tsV6Url = peer.peers["tsV6Url"]!
+        let sanMismatchUrl = peer.peers["sanMismatchUrl"]!, wrongKeyUrl = peer.peers["wrongKeyUrl"]!
+        let hubKey = peer.peers["hubKey"]!, sanMismatchKey = peer.peers["sanMismatchKey"]!
+        let caB64 = peer.peers["caB64"]!, otherCaB64 = peer.peers["otherCaB64"]!, lanOnlyCaB64 = peer.peers["lanOnlyCaB64"]!
+
+        func openHttp(_ origin: String, path: String, key: String, authority: String?, body: Data? = nil) async throws -> Data {
+            let id = try await allocate(manager, document)
+            var input: [String: Any] = [
+                "origin": origin, "hubKey": key, "path": path,
+                "method": body == nil ? "GET" : "POST",
+                "body": body?.base64EncodedString() ?? NSNull(),
+                "headers": body == nil ? [[String]]() : [["Content-Type", "application/json"]],
+            ]
+            if let authority = authority { input["certificateAuthority"] = authority }
+            _ = try await call(manager, "httpOpen", ["id": id, "input": input])
+            var collected = Data()
+            while true {
+                let chunk = try HubTLS.decode(await call(manager, "httpRead", ["id": id])["data"] as! String)
+                if chunk.isEmpty { break }
+                collected.append(chunk)
+            }
+            return collected
+        }
+        func openAndAuthSocket(_ origin: String, key: String, authority: String?, deviceId: String, privateKey: Curve25519.Signing.PrivateKey) async throws {
+            let id = try await allocate(manager, document, "socket")
+            var args: [String: Any] = ["id": id, "origin": origin, "hubKey": key]
+            if let authority = authority { args["certificateAuthority"] = authority }
+            _ = try await call(manager, "socketOpen", args)
+            _ = try await events.wait(id, kind: "open")
+            let nonce = String(repeating: "t", count: 43)
+            let hello = String(data: try JSONSerialization.data(withJSONObject: ["v": 1, "type": "hello", "deviceId": deviceId, "nonce": nonce, "protocolVersions": [1], "capabilities": [], "cursors": [:]]), encoding: .utf8)!
+            _ = try await call(manager, "socketSend", ["id": id, "text": hello])
+            let challengeMsg = try await events.wait(id, kind: "message", count: 1)
+            let challenge = try JSONSerialization.jsonObject(with: Data((challengeMsg[0]["data"] as! String).utf8)) as! [String: Any]
+            let signed = Data("tarocub/device/v1\0\(deviceId)\0\(challenge["nonce"] as! String)\0\(nonce)".utf8)
+            let auth = String(data: try JSONSerialization.data(withJSONObject: ["v": 1, "type": "auth", "signature": privateKey.signature(for: signed).base64EncodedString()]), encoding: .utf8)!
+            _ = try await call(manager, "socketSend", ["id": id, "text": auth])
+            let readyMsg = try await events.wait(id, kind: "message", count: 2)
+            let ready = try JSONSerialization.jsonObject(with: Data((readyMsg[1]["data"] as! String).utf8)) as! [String: Any]
+            guard ready["type"] as? String == "ready" else { throw HubNetworkError("tailscale_socket_not_ready") }
+            _ = try await call(manager, "socketClose", ["id": id, "code": 1000, "reason": "done"])
+            _ = try await events.wait(id, kind: "close")
+        }
+
+        // Flow A: direct Tailscale first-time pairing (no LAN route configured), IPv4 + IPv6 + reopen reconnect.
+        let tsHealth = try JSONSerialization.jsonObject(with: await openHttp(tsV4Url, path: "/health", key: hubKey, authority: caB64)) as! [String: Any]
+        try check(tsHealth["publicKey"] as? String == hubKey, "desktopTlsDirectTailscaleV4Health")
+        let tsV6Health = try JSONSerialization.jsonObject(with: await openHttp(tsV6Url, path: "/health", key: hubKey, authority: caB64)) as! [String: Any]
+        try check(tsV6Health["publicKey"] as? String == hubKey, "desktopTlsDirectTailscaleV6Health")
+        let deviceKeyObj = Curve25519.Signing.PrivateKey()
+        let deviceKey = (HubTLS.spkiPrefix + deviceKeyObj.publicKey.rawRepresentation).base64EncodedString()
+        let reqId = Data(SHA256.hash(data: HubTLS.spkiPrefix + deviceKeyObj.publicKey.rawRepresentation)).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let pairPayload = try JSONSerialization.data(withJSONObject: ["deviceId": "ios-ts-direct", "name": "iOS TS Direct", "platform": "ios", "publicKey": deviceKey, "invite": peer.peers["invite"]!, "requestId": reqId])
+        let paired = try JSONSerialization.jsonObject(with: await openHttp(tsV4Url, path: "/api/pair", key: hubKey, authority: caB64, body: pairPayload)) as! [String: Any]
+        try check(try peer.command("approve:" + (paired["code"] as! String)) == "ok", "desktopTlsDirectTailscalePairApprove")
+        try await openAndAuthSocket(tsV4Url, key: hubKey, authority: caB64, deviceId: "ios-ts-direct", privateKey: deviceKeyObj)
+        try check(true, "desktopTlsDirectTailscaleV4SocketAuth")
+        try await openAndAuthSocket(tsV6Url, key: hubKey, authority: caB64, deviceId: "ios-ts-direct", privateKey: deviceKeyObj)
+        try check(true, "desktopTlsDirectTailscaleV6SocketAuth")
+        // Simulate App close/reopen via document rotation; reconnect with same per-route CA must succeed.
+        document = try await call(manager, "document")["value"] as! String
+        try await openAndAuthSocket(tsV4Url, key: hubKey, authority: caB64, deviceId: "ios-ts-direct", privateKey: deviceKeyObj)
+        try check(true, "desktopTlsDirectTailscaleReconnectAfterReopen")
+
+        // Flow A/B negative controls: wrong CA, wrong Hub key, SAN mismatch all fail with exact codes.
+        let wrongCaCode = await outcome { _ = try await openHttp(tsV4Url, path: "/health", key: hubKey, authority: otherCaB64) }
+        try check(wrongCaCode == "native_tls_untrusted", "desktopTlsWrongCaRejectedUntrusted")
+        let wrongKeyCode = await outcome { _ = try await openHttp(wrongKeyUrl, path: "/health", key: hubKey, authority: caB64) }
+        try check(wrongKeyCode == "tls_identity_mismatch", "desktopTlsWrongHubIdentityRejected")
+        let sanMismatchCode = await outcome { _ = try await openHttp(sanMismatchUrl, path: "/health", key: sanMismatchKey, authority: lanOnlyCaB64) }
+        try check(sanMismatchCode == "native_tls_hostname_mismatch", "desktopTlsSanMismatchRejected")
+
+        // Flow B: LAN-first with per-route CA -> manually added Tailscale without CA rejected -> QR repair with CA recovers immediately.
+        let lanHealth = try JSONSerialization.jsonObject(with: await openHttp(lanUrl, path: "/health", key: hubKey, authority: caB64)) as! [String: Any]
+        try check(lanHealth["publicKey"] as? String == hubKey, "desktopTlsLanControlWithPerRouteCa")
+        let manualTsCode = await outcome { _ = try await openHttp(tsV4Url, path: "/health", key: hubKey, authority: nil) }
+        try check(manualTsCode == "native_tls_untrusted", "desktopTlsManualTailscaleNoCaRejectedUntrusted")
+        // LAN control stays unaffected after failed manual Tailscale attempt.
+        let lanStillWorks = try JSONSerialization.jsonObject(with: await openHttp(lanUrl, path: "/health", key: hubKey, authority: caB64)) as! [String: Any]
+        try check(lanStillWorks["publicKey"] as? String == hubKey, "desktopTlsLanUnaffectedByManualTailscaleFailure")
+        // Supplying Tailscale QR per-route CA immediately succeeds without stale cache poisoning.
+        let repairedHealth = try JSONSerialization.jsonObject(with: await openHttp(tsV4Url, path: "/health", key: hubKey, authority: caB64)) as! [String: Any]
+        try check(repairedHealth["publicKey"] as? String == hubKey, "desktopTlsTailscaleRecoversAfterQrRepair")
+        try await openAndAuthSocket(tsV4Url, key: hubKey, authority: caB64, deviceId: "ios-ts-direct", privateKey: deviceKeyObj)
+        try check(true, "desktopTlsTailscaleSocketRecoversAfterQrRepair")
+    }
 }

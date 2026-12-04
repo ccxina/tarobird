@@ -193,6 +193,7 @@ export function LocalConnectionSettings({ connection, busyChange }: { connection
           </button>
         </div>)}
         {!addresses.length && <p className="muted">{t("当前没有此方式的连接地址。")}</p>}
+        {addresses.length > 0 && <p className="muted">{mode === "tailscale" ? t("手机或平板请勿仅复制此地址手动填入「编辑线路」：私有 IP 地址不携带主机 TLS 证书。支持线路同步的主机上仅所有者设备可通过局域网自动同步；普通成员设备或旧主机请在「添加设备」切换到「Tailscale」生成二维码供手机扫描更新。") : t("手机或平板请勿仅复制此地址手动填入「编辑线路」：私有 IP 地址不携带主机 TLS 证书。请在「添加设备」生成二维码供手机扫描更新。")}</p>}
         {copy?.key === hubKey && copy.failed && addresses.some(({ route }) => route.url === copy.url) && <p role="alert">{t("复制失败，请选择地址手动复制。")}</p>}
       </div>}
       {otherSharedDirect && listening && !needsSelection && !replacementPending && managedTarget && <div className="local-access-shared">

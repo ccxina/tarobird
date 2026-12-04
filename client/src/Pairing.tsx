@@ -83,7 +83,10 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
   const reviewing = phone && !!expectedKey && !pending;
   const trimmedAddress = address.trim();
   const parsedAddress = (() => { try { return trimmedAddress ? new URL(trimmedAddress) : undefined; } catch { return undefined; } })();
-  const matchedLegacyDirect = legacyDirect && parsedAddress && legacyDirect.url === parsedAddress.origin ? legacyDirect : undefined;
+  const matchedLegacyDirect = parsedAddress
+    ? (importedDirects.find((route) => route.url === parsedAddress.origin)
+      ?? (legacyDirect && legacyDirect.url === parsedAddress.origin ? legacyDirect : undefined))
+    : undefined;
   const directHost = parsedAddress?.hostname ?? "";
   const directRouteKind = trimmedAddress ? classifyRouteKind({ name: matchedLegacyDirect?.name ?? "Direct", url: trimmedAddress }) : undefined;
   const routeHosts = [
@@ -222,7 +225,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
         && deployment !== "vps-relay";
       const { routes, deployment: routeDeployment } = keepImportedDirects
         ? multipathConfiguration(importedDirects, relays, importedRoutes, deployment)
-        : connectionConfiguration(address, relays, deployment, legacyDirect);
+        : connectionConfiguration(address, relays, deployment, matchedLegacyDirect ?? legacyDirect);
       if (usesPinnedTransport() && routes.some((route) => route.url.startsWith("https:")) && !trustedKey) throw new Error(t("请扫描可信设备上的 Hub 二维码，或填写主机身份公钥。"));
       if (usesPinnedTransport() && trustedKey && !validHubPublicKey(trustedKey)) throw new Error("invalid_hub_key");
       rememberRouteTrust(routes, trustedKey);

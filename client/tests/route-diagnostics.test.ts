@@ -196,6 +196,105 @@ describe("route-diagnostics", () => {
       expect(sanMismatch.actionRequired).toBe(true);
     }
   });
+
+  it("distinguishes Flow A (direct Tailscale pairing) vs Flow B (paired LAN->Tailscale) and missing-CA vs present-CA tls-untrusted across locales (#370)", () => {
+    const lan = { name: "Direct" as const, url: "https://192.168.1.100:8788", certificateAuthority: "A".repeat(120) };
+    const tsNoCa = { name: "Tailscale" as const, url: "https://100.64.0.1:8788" };
+    const tsWithCa = { name: "Tailscale" as const, url: "https://100.64.0.1:8788", certificateAuthority: "B".repeat(120) };
+    const tsV6NoCa = { name: "Tailscale" as const, url: "https://[fd7a:115c:a1e0::1]:8788" };
+
+    for (const locale of ["zh", "en", "ja"] as const) {
+      setLocale(locale);
+
+      // Flow A (pairing) + Tailscale IP without CA -> guides to Add Device -> Tailscale QR / full pairing info.
+      const pairNoCa = diagnoseRouteFailures([{ route: tsNoCa, error: "native_tls_untrusted" }], { context: "pairing", online: true });
+      expect(pairNoCa.code).toBe("tls-untrusted");
+      expect(pairNoCa.actionRequired).toBe(true);
+      expect(pairNoCa.message).toMatch(/Tailscale/);
+      expect(pairNoCa.message).not.toMatch(/扫描二维码更新连接|Scan QR to update connection|QR コードをスキャンして接続を更新/);
+
+      // Flow A (pairing) + Tailscale IP WITH CA -> does NOT blame manual URL entry; guides to fresh Tailscale QR & listener check.
+      const pairWithCa = diagnoseRouteFailures([{ route: tsWithCa, error: "native_tls_untrusted" }], { context: "pairing", online: true });
+      expect(pairWithCa.code).toBe("tls-untrusted");
+      expect(pairWithCa.actionRequired).toBe(true);
+      expect(pairWithCa.message).not.toBe(pairNoCa.message);
+      expect(pairWithCa.message).not.toMatch(/手动输入|manually|手動入力/);
+
+      // Flow B (paired) + mixed LAN timeout + manual Tailscale IP (no CA) -> surfaces tls-untrusted with Add Device -> Tailscale + QR update / owner-only LAN sync.
+      const pairedMixedNoCa = diagnoseRouteFailures([
+        { route: lan, error: "native_request_timeout" },
+        { route: tsV6NoCa, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "macmini", online: true });
+      expect(pairedMixedNoCa.code).toBe("tls-untrusted");
+      expect(pairedMixedNoCa.actionRequired).toBe(true);
+      expect(pairedMixedNoCa.message).toMatch(/扫描二维码更新连接|Scan QR to update connection|QR コードをスキャンして接続を更新/);
+      expect(pairedMixedNoCa.message).toMatch(/所有者|owner|所有者/);
+      expect(pairedMixedNoCa.message).toMatch(/成员|member|メンバー/);
+
+      // Flow B (paired) + Tailscale WITH CA (e.g. host CA rotated / stale saved CA) -> guides to fresh Tailscale QR update without blaming manual edit.
+      const pairedWithCa = diagnoseRouteFailures([
+        { route: lan, error: "native_request_timeout" },
+        { route: tsWithCa, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "macmini", online: true });
+      expect(pairedWithCa.code).toBe("tls-untrusted");
+      expect(pairedWithCa.actionRequired).toBe(true);
+      expect(pairedWithCa.message).not.toBe(pairedMixedNoCa.message);
+      expect(pairedWithCa.message).toMatch(/扫描二维码更新连接|Scan QR to update connection|QR コードをスキャンして接続を更新/);
+      expect(pairedWithCa.message).not.toMatch(/手动填写|manually entered|手動入力/);
+
+      // Dual-probe v2 QR: LAN local_network_permission_denied MUST NOT hide observed Tailscale tls-untrusted + QR recovery.
+      const lanDeniedPlusTsUntrusted = diagnoseRouteFailures([
+        { route: lan, error: "local_network_permission_denied" },
+        { route: tsWithCa, error: "native_tls_untrusted" },
+      ], { context: "pairing", online: true });
+      expect(lanDeniedPlusTsUntrusted.code).toBe("local-network-denied");
+      expect(lanDeniedPlusTsUntrusted.actionRequired).toBe(true);
+      expect(lanDeniedPlusTsUntrusted.message).toMatch(/本地网络|Local Network|ローカルネットワーク/);
+      expect(lanDeniedPlusTsUntrusted.message).toMatch(/Tailscale/);
+      expect(lanDeniedPlusTsUntrusted.message).toMatch(/证书不受信任|TLS certificate is not trusted|TLS 証明書が信頼されていません/);
+
+      // Paired dual-probe: LAN local_network_permission_denied + manual Tailscale IP (no CA) preserves BOTH causes & owner/member guidance.
+      const pairedLanDeniedPlusTsNoCa = diagnoseRouteFailures([
+        { route: lan, error: "local_network_permission_denied" },
+        { route: tsNoCa, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "macmini", online: true });
+      expect(pairedLanDeniedPlusTsNoCa.code).toBe("local-network-denied");
+      expect(pairedLanDeniedPlusTsNoCa.message).toMatch(/本地网络|Local Network|ローカルネットワーク/);
+      expect(pairedLanDeniedPlusTsNoCa.message).toMatch(/扫描二维码更新连接|Scan QR to update connection|QR コードをスキャンして接続を更新/);
+      expect(pairedLanDeniedPlusTsNoCa.message).toMatch(/所有者|owner|所有者/);
+
+      // Confirmed host identity mismatch keeps highest priority even when LAN local network permission is denied.
+      const identityWins = diagnoseRouteFailures([
+        { route: lan, error: "local_network_permission_denied" },
+        { route: tsWithCa, error: "tls_identity_mismatch" },
+      ], { context: "pairing", online: true });
+      expect(identityWins.code).toBe("identity-mismatch");
+
+      // Three-route mix: LAN local_network_permission_denied + Tailscale tls-untrusted + VPS tls-untrusted
+      // MUST retain Tailscale QR recovery alongside LAN permission and relay/public untrusted notice.
+      const vps = { name: "VPS" as const, url: "https://relay.example.test" };
+      const threeRouteMix = diagnoseRouteFailures([
+        { route: lan, error: "local_network_permission_denied" },
+        { route: tsWithCa, error: "native_tls_untrusted" },
+        { route: vps, error: "native_tls_untrusted" },
+      ], { context: "pairing", online: true });
+      expect(threeRouteMix.code).toBe("local-network-denied");
+      expect(threeRouteMix.actionRequired).toBe(true);
+      expect(threeRouteMix.message).toMatch(/本地网络|Local Network|ローカルネットワーク/);
+      expect(threeRouteMix.message).toMatch(/Tailscale/);
+      expect(threeRouteMix.message).toMatch(/中转|relay|中継/);
+
+      // Paired Tailscale (no CA) + LAN both tls-untrusted keeps Tailscale QR recovery AND notes LAN untrusted.
+      const tsAndLanUntrusted = diagnoseRouteFailures([
+        { route: lan, error: "native_tls_untrusted" },
+        { route: tsNoCa, error: "native_tls_untrusted" },
+      ], { context: "paired", hostName: "macmini", online: true });
+      expect(tsAndLanUntrusted.code).toBe("tls-untrusted");
+      expect(tsAndLanUntrusted.message).toMatch(/Tailscale/);
+      expect(tsAndLanUntrusted.message).toMatch(/扫描二维码更新连接|Scan QR to update connection|QR コードをスキャンして接続を更新/);
+      expect(tsAndLanUntrusted.message).toMatch(/局域网|LAN/);
+    }
+  });
 });
 
 describe("HubConnection route diagnostics", () => {

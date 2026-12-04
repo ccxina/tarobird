@@ -27,7 +27,7 @@ export type RouteDiagnosisSnapshot = {
   hostName?: string;
   online: boolean;
   verificationFailure?: ConnectionVerificationFailure;
-  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure }>;
+  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure; missingPrivateCa?: boolean }>;
   unprobedTailscale: boolean;
   unprobedVps: boolean;
 };
@@ -40,7 +40,7 @@ export type RouteDiagnosis = {
 };
 
 export type RouteFailureAttempt = {
-  route: Pick<Route, "name" | "url">;
+  route: Pick<Route, "name" | "url"> & { certificateAuthority?: string };
   error: unknown;
 };
 
@@ -58,14 +58,14 @@ function parseHostname(url: string): string {
   }
 }
 
-function isTailscaleIp(host: string): boolean {
+export function isTailscaleIp(host: string): boolean {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ip = ipv4Octets(bare);
   if (ip) return ip[0] === 100 && ip[1]! >= 64 && ip[1]! <= 127;
   return bare.startsWith("fd7a:115c:a1e0:");
 }
 
-function isPrivateLanHost(host: string): boolean {
+export function isPrivateLanHost(host: string): boolean {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ip = ipv4Octets(bare);
   if (ip) {
@@ -224,6 +224,35 @@ function lanUnreachableMessage(
     : t("无法通过局域网连接「{0}」，正在自动重试。你似乎已离开该 Wi-Fi / 局域网，或主机处于休眠、未运行 TaroBird。外出使用可在主机开启 Tailscale 后扫码添加，或在「编辑线路」中配置 VPS 中转。", hostName);
 }
 
+function tlsUntrustedMessage(
+  untrusted: ReadonlyArray<{ kind: RouteKind; missingPrivateCa?: boolean }>,
+  context: "pairing" | "paired",
+): string {
+  const tailscaleUntrusted = untrusted.filter((entry) => entry.kind === "tailscale");
+  if (tailscaleUntrusted.length > 0) {
+    const missingCa = tailscaleUntrusted.some((entry) => entry.missingPrivateCa);
+    const tailscaleGuidance = context === "pairing"
+      ? (missingCa
+        ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
+        : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
+      : (missingCa
+        ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；仅当主机支持自动线路同步且此设备具有所有者权限时，才可通过局域网重连自动同步（普通成员设备请直接扫码更新）。")
+        : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。"));
+    const otherUntrusted = untrusted.filter((entry) => entry.kind !== "tailscale");
+    if (!otherUntrusted.length) return tailscaleGuidance;
+    const hasOtherLan = otherUntrusted.some((entry) => entry.kind === "lan" || entry.kind === "loopback");
+    const hasOtherRemote = otherUntrusted.some((entry) => entry.kind === "vps" || entry.kind === "public");
+    if (hasOtherLan && hasOtherRemote) {
+      return t("{0} 其他已尝试的局域网与中转或公网线路也因证书不受信任被拒绝，请同时核对对应地址与证书设置。", tailscaleGuidance);
+    }
+    if (hasOtherLan) {
+      return t("{0} 已尝试的局域网线路也因证书不受信任被拒绝，请同时重新扫描局域网二维码或核对证书设置。", tailscaleGuidance);
+    }
+    return t("{0} 其他已尝试的中转或公网线路也因证书不受信任被拒绝，请同时核对对应地址与证书设置。", tailscaleGuidance);
+  }
+  return t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。");
+}
+
 function resolveRouteDiagnosis(
   snapshot: RouteDiagnosisSnapshot,
   hostNameOverride?: string,
@@ -240,7 +269,19 @@ function resolveRouteDiagnosis(
     };
   }
 
+  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
   if (parsed.some((entry) => entry.reason === "local-network-denied" && entry.kind === "lan")) {
+    const nonLanUntrusted = untrusted.filter((entry) => entry.kind !== "lan" && entry.kind !== "loopback");
+    if (nonLanUntrusted.length > 0) {
+      return {
+        code: "local-network-denied",
+        message: t(
+          "TaroBird 没有获得“本地网络”权限，无法访问局域网主机（请在设备的「设置 → 隐私与安全性 → 本地网络」中允许 TaroBird）；同时，{0}",
+          tlsUntrustedMessage(nonLanUntrusted, context),
+        ),
+        actionRequired: true,
+      };
+    }
     const hasNonLan = parsed.some((entry) => entry.kind !== "lan" && entry.kind !== "loopback");
     return {
       code: "local-network-denied",
@@ -251,17 +292,13 @@ function resolveRouteDiagnosis(
     };
   }
 
-  const untrusted = parsed.filter((entry) => entry.reason === "tls-untrusted");
   if (untrusted.length > 0) {
-    const allTailscaleUntrusted = untrusted.every((entry) => entry.kind === "tailscale");
     const allRemoteUntrusted = untrusted.every((entry) => entry.kind === "public" || entry.kind === "vps");
     return {
       code: "tls-untrusted",
-      message: allTailscaleUntrusted
-        ? t("Tailscale 线路证书不受信任：手动修改局域网地址为 Tailscale IP 不会继承主机私有 CA。请在主机开启 Tailscale 后使用「扫描二维码更新连接」导入专用邀请，或先在局域网连上主机同步线路。")
-        : allRemoteUntrusted
+      message: allRemoteUntrusted
           ? t("转发或公网线路证书不受信任：请确认目标地址提供受系统信任的完整 HTTPS 证书链；若使用 Lucky 等端口转发/反向代理，TLS 透传需要主机证书覆盖该域名/IP，而反向代理终止 TLS 请改用 Tailscale、VPS 中转或 Cloudflare Tunnel。")
-          : t("主机证书不受信任，无法建立安全连接。请重新扫描主机上的二维码，或核对连接地址与证书设置。"),
+          : tlsUntrustedMessage(untrusted, context),
       actionRequired: true,
     };
   }
@@ -393,10 +430,15 @@ export function diagnoseRouteFailures(
 ): RouteDiagnosis {
   const online = options.online ?? (typeof navigator === "undefined" ? true : navigator.onLine);
   const verificationFailure = preferredVerificationFailure(attempts.map((attempt) => connectionVerificationFailure(attempt.error)));
-  const parsed = attempts.map((attempt) => ({
-    kind: classifyRouteKind(attempt.route),
-    reason: classifyRouteTransportFailure(attempt.error, attempt.route),
-  }));
+  const parsed = attempts.map((attempt) => {
+    const host = parseHostname(attempt.route.url);
+    const missingPrivateCa = (isTailscaleIp(host) || isPrivateLanHost(host)) && !attempt.route.certificateAuthority;
+    return {
+      kind: classifyRouteKind(attempt.route),
+      reason: classifyRouteTransportFailure(attempt.error, attempt.route),
+      ...(missingPrivateCa ? { missingPrivateCa: true } : {}),
+    };
+  });
   const attemptedUrls = new Set(attempts.map((attempt) => attempt.route.url));
   const unprobed = (options.configuredRoutes ?? []).filter((route) => !attemptedUrls.has(route.url));
   const snapshot: RouteDiagnosisSnapshot = {
