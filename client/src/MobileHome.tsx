@@ -10,7 +10,8 @@ import { DraftPreviewText, useDraftPreviewText } from "./DraftPreview.js";
 import { FolderSections } from "./ConversationFolders.js";
 import { resolveCrossHostFolderOrder, visibleCrossHostFolders } from "./cross-host-folder-order.js";
 import { buildCrossHostFolderSources, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
-import { DisconnectedBotsSwitch } from "./SidebarLayoutSwitch.js";
+import { DisconnectedBotsSwitch, emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
+import { isWorkingConversation } from './conversation-unread.js';
 import { botAgentSignal, buildConversationRows as buildMobileRows, folderSectionHosts, navigationItems, retainsOfflineNavigation, unreadFor, formatRowTime, type InboxHost as MobileHost, type InboxRow as MobileConversationRow } from './conversation-inbox.js';
 export { buildConversationRows as buildMobileRows, unreadFor, formatRowTime, type InboxHost as MobileHost, type InboxRow as MobileConversationRow } from './conversation-inbox.js';
 import { MobileListOptions } from "./MobileListOptions.js";
@@ -44,7 +45,7 @@ import { useLocalDay } from './local-day.js';
 import { useBackAction } from './back-navigation.js';
 import { useConversationHold } from './useConversationHold.js';
 import { MobileFilterSwipeViewport } from './MobileFilterSwipeViewport.js';
-import { MOBILE_INBOX_FILTERS } from './mobile-filter-swipe.js';
+import { MOBILE_INBOX_FILTERS, type MobileInboxFilter } from './mobile-filter-swipe.js';
 import { MobileConversationActions } from './MobileConversationActions.js';
 import { mobileListAvatarSizes, type LayoutDensity } from './layout-density.js';
 import { getPluginRegistry, resolvePluginScopeId, type PluginStoreState } from './plugin-registry.js';
@@ -57,7 +58,7 @@ const ListAvatarSize = createContext(48);
 // Hidden on desktop by mobile-im.css; the desktop sidebar is untouched.
 
 export type MobileTab = 'messages' | 'bots' | 'me';
-export type MobileFilter = 'all' | 'unread' | 'attention' | 'groups';
+export type MobileFilter = MobileInboxFilter;
 type BotScope = { hostId: string; botId: string };
 export type MobileInboxState = { query: string; filter: MobileFilter; botScope?: BotScope; botQuery?: string; overview?: boolean };
 export type MobileScrollPositions = Record<MobileTab | 'overview', number>;
@@ -253,6 +254,7 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   }, [visible, scrollKey, query, filter, botScope?.hostId, botScope?.botId, positions]);
   const showTickets = useTicketConversationsVisible();
   const rows = useMemo(() => buildMobileRows(hosts), [hosts, showTickets, locale]);
+  const workingRows = useMemo(() => buildMobileRows(hosts, isWorkingConversation), [hosts, showTickets, locale]);
   const botCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const row of rows) for (const id of row.conversation.botIds) {
@@ -264,8 +266,12 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const scopeHost = hosts.find(host => host.id === botScope?.hostId);
   const scopeBot = scopeHost?.bots.find(bot => bot.id === botScope?.botId);
   const visibleKeys = new Set(hosts.flatMap(host => navigationItems(host, props.showDisconnectedBots).conversations.map(chat => botScopeKey(host.id, chat.id))));
-  const scopedAllRows = botScope ? rows.filter(row => row.hostId === botScope.hostId && row.conversation.botIds.includes(botScope.botId)) : rows;
-  const scopedRows = scopedAllRows.filter(row => visibleKeys.has(botScopeKey(row.hostId, row.conversation.id)));
+  const inBotScope = (row: MobileConversationRow) => !botScope
+    || row.hostId === botScope.hostId && row.conversation.botIds.includes(botScope.botId);
+  const isVisible = (row: MobileConversationRow) => visibleKeys.has(botScopeKey(row.hostId, row.conversation.id));
+  const scopedAllRows = rows.filter(inBotScope);
+  const scopedRows = scopedAllRows.filter(isVisible);
+  const scopedWorkingRows = workingRows.filter(row => inBotScope(row) && isVisible(row));
   const activeHost = hosts.find((host) => host.id === activeHostId);
   const needle = query.trim().toLocaleLowerCase();
   const totalUnread = rows.reduce((sum, row) => sum + row.unread, 0);
@@ -280,7 +286,7 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const noticeHidden = useSyncExternalStore(subscribeNoticeDismissals,
     () => !!noticeHost && episode !== undefined && dismissedNotices.get(noticeHost.connection)?.episode === episode,
     () => false);
-  const pane: PaneProps = { ...props, rows: scopedRows, hiddenConversations: scopedRows.length < scopedAllRows.length, activeHost, needle, query, filter, locale, botScope, browseBot, botCounts, openActions };
+  const pane: PaneProps = { ...props, rows: scopedRows, workingRows: scopedWorkingRows, hiddenConversations: scopedRows.length < scopedAllRows.length, activeHost, needle, query, filter, locale, botScope, browseBot, botCounts, openActions };
 
   const header = (<>
       <header className="mh-header">
@@ -305,7 +311,7 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
           )}
         </div>
         {searching && <SearchField key={tab} inputRef={searchInput} value={query} onChange={setQuery} close={closeSearch} scoped={tab === 'messages' && !!botScope} />}
-        {tab === 'messages' && !overview && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention}/><MobileListOptions
+        {tab === 'messages' && !overview && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention} working={scopedWorkingRows.length}/><MobileListOptions
           hosts={hosts} registeredHostCount={totalHosts} activeHostId={activeHostId} scopedHostId={botScope?.hostId} visible={visible} disabled={!!bulk?.active}
           groupByHost={props.groupByHost ?? false} changeGroupByHost={props.changeGroupByHost}
           showDisconnectedBots={props.showDisconnectedBots ?? false} changeShowDisconnectedBots={props.changeShowDisconnectedBots}
@@ -392,6 +398,7 @@ function HomeConnectionNotice({ host, manage, dismiss }: { host?: MobileHost; ma
 
 type PaneProps = MobileHomeProps & {
   rows: MobileConversationRow[];
+  workingRows: MobileConversationRow[];
   hiddenConversations: boolean;
   activeHost: MobileHost | undefined;
   needle: string;
@@ -406,7 +413,7 @@ type PaneProps = MobileHomeProps & {
 };
 
 function MessagesPane({
-  hosts, registeredHostCount, rows, hiddenConversations, activeHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true, preview = false,
+  hosts, registeredHostCount, rows, workingRows, hiddenConversations, activeHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true, preview = false,
 }: PaneProps) {
   useHostFolderUpdates(hosts);
   const crossHostOrder = useCrossHostFolderOrder();
@@ -418,7 +425,7 @@ function MessagesPane({
   const connectedBotAvailable = hosts.some(host => (!botScope || host.id === botScope.hostId)
     && host.connection.state.status === 'online' && host.bots.some(bot => bot.online && (!botScope || bot.id === botScope.botId)));
   const hostById = new Map(hosts.map((host) => [host.id, host] as const));
-  const visible = rows.filter((row) => matchesRow(row, needle) && passesFilter(row, filter));
+  const visible = (filter === 'working' ? workingRows : rows).filter((row) => matchesRow(row, needle) && passesFilter(row, filter));
   const globalRows = visible.filter(row => row.globallyPinned);
   const ordinary = visible.filter(row => !row.globallyPinned);
   const bots = !botScope && needle && filter === 'all' ? matchingBots(hosts, needle, showDisconnectedBots) : [];
@@ -455,7 +462,9 @@ function MessagesPane({
         ? t('没有未读会话')
         : filter === 'attention'
           ? t('暂无待处理请求')
-          : t('没有群组');
+          : filter === 'working'
+            ? emptyInboxFilterMessage('working')
+            : t('没有群组');
 
   return (
     <>
@@ -972,45 +981,36 @@ function SearchField({ value, onChange, scoped, close, inputRef }: { value: stri
   );
 }
 
-/** Owner-picked mockup 30 A: the same red 未读 and amber 待处理 counts as the desktop sidebar filter. */
-function FilterBar({ value, onChange, unread, attention }: { value: MobileFilter; onChange: (value: MobileFilter) => void; unread: number; attention: number }) {
+function FilterBar({ value, onChange, unread, attention, working }: { value: MobileFilter; onChange: (value: MobileFilter) => void; unread: number; attention: number; working: number }) {
   const labels: Record<MobileFilter, string> = {
     all: t('全部'),
     unread: t('未读'),
     attention: t('待处理'),
+    working: t('工作中'),
     groups: t('群组'),
   };
-  const items: Array<[MobileFilter, string]> = MOBILE_INBOX_FILTERS.map((id) => [id, labels[id]]);
-  const stripRef = useRef<HTMLDivElement>(null);
   const descriptionId = useId();
-  const counts: Partial<Record<MobileFilter, number>> = { unread, attention };
-  useEffect(() => {
-    const strip = stripRef.current;
-    if (!strip || strip.scrollWidth <= strip.clientWidth + 1) return;
-    const active = strip.querySelector<HTMLElement>(".mh-chip[aria-pressed='true']");
-    if (!active) return;
-    const stripRect = strip.getBoundingClientRect();
-    const chipRect = active.getBoundingClientRect();
-    if (chipRect.left < stripRect.left) {
-      strip.scrollLeft += chipRect.left - stripRect.left - 8;
-    } else if (chipRect.right > stripRect.right) {
-      strip.scrollLeft += chipRect.right - stripRect.right + 8;
-    }
-  }, [value]);
-  // The count is a description, so each chip keeps its plain name (未读 / 待处理) for screen readers and tests.
+  const badges: Partial<Record<MobileFilter, { count: number; className: string }>> = {
+    unread: { count: unread, className: 'sidebar-unread-total' },
+    attention: { count: attention, className: 'sidebar-pending-total' },
+    working: { count: working, className: 'sidebar-working-total' },
+  };
+  // Counts are accessible descriptions so the buttons keep their plain names.
   return (
-    <div ref={stripRef} className="mh-filters" data-tauri-drag-region="false" role="group" aria-label={t('筛选会话')}>
-      {items.map(([id, label]) => {
-        const count = counts[id] ?? 0;
+    <div className="mh-filters" data-tauri-drag-region="false" role="group" aria-label={t('筛选会话')}>
+      {MOBILE_INBOX_FILTERS.map(id => {
+        const badge = badges[id];
+        const showBadge = badge && badge.count > 0;
         return (
-          <button key={id} type="button" className="mh-chip" aria-pressed={value === id} aria-describedby={count > 0 ? `${descriptionId}-${id}` : undefined} onClick={() => onChange(id)}>
-            {label}
-            {count > 0 && <span className={id === 'unread' ? 'sidebar-unread-total' : 'sidebar-pending-total'} aria-hidden="true">{badgeText(count)}</span>}
+          <button key={id} type="button" className="mh-chip" aria-pressed={value === id} aria-describedby={showBadge ? `${descriptionId}-${id}` : undefined} onClick={() => onChange(id)}>
+            {labels[id]}
+            {showBadge && <span className={badge.className} aria-hidden="true">{badgeText(badge.count)}</span>}
           </button>
         );
       })}
       {unread > 0 && <span id={`${descriptionId}-unread`} className="mh-sr-only">{t('{0} 条未读', String(unread))}</span>}
       {attention > 0 && <span id={`${descriptionId}-attention`} className="mh-sr-only">{t('{0} 项待你处理', String(attention))}</span>}
+      {working > 0 && <span id={`${descriptionId}-working`} className="mh-sr-only">{t('{0} 个对话工作中', working)}</span>}
     </div>
   );
 }

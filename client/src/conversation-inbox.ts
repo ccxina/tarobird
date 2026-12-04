@@ -113,9 +113,10 @@ export function unreadFor(activity: ConversationActivity | undefined): number {
 /**
  * Flat cross-host list: one row per live direct conversation and per live
  * top-level group. Topics fold into their parent (newest preview, summed
- * unread); archived parents hide their topics, orphan topics are skipped.
+ * unread). An activity filter instead lists each matching conversation on
+ * its own, including topics. Archived parents and orphans are always skipped.
  */
-export function buildConversationRows(hosts: InboxHost[]): InboxRow[] {
+export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activity: ConversationActivity | undefined) => boolean): InboxRow[] {
   const rows: InboxRow[] = [];
   for (const host of hosts) {
     const conversations = listedConversations(host.conversations, host.activity);
@@ -124,16 +125,19 @@ export function buildConversationRows(hosts: InboxHost[]): InboxRow[] {
     const globals = new Set(host.globalPins);
     const liveParents = new Set(conversations.filter(c => !c.archived && !c.parentId).map(c => c.id));
     const topicsByParent = new Map<string, Conversation[]>();
-    for (const conversation of conversations) {
-      if (!conversation.parentId || conversation.archived) continue;
-      const siblings = topicsByParent.get(conversation.parentId);
-      if (siblings) siblings.push(conversation);
-      else topicsByParent.set(conversation.parentId, [conversation]);
+    if (!matchActivity) {
+      for (const conversation of conversations) {
+        if (!conversation.parentId || conversation.archived) continue;
+        const siblings = topicsByParent.get(conversation.parentId);
+        if (siblings) siblings.push(conversation);
+        else topicsByParent.set(conversation.parentId, [conversation]);
+      }
     }
     for (const conversation of conversations) {
-      if (conversation.archived || conversation.parentId && (!globals.has(conversation.id) || !liveParents.has(conversation.parentId))) continue;
-      const topics = (topicsByParent.get(conversation.id) ?? []).filter(topic => !globals.has(topic.id));
+      if (conversation.archived || conversation.parentId && (!liveParents.has(conversation.parentId) || !matchActivity && !globals.has(conversation.id))) continue;
       const own = host.activity[conversation.id];
+      if (matchActivity && !matchActivity(own)) continue;
+      const topics = (topicsByParent.get(conversation.id) ?? []).filter(topic => !globals.has(topic.id));
       let latest = own;
       let sortAt = conversationSortAt(own, conversation.createdAt);
       let latestTopic: Conversation | undefined;

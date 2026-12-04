@@ -278,25 +278,18 @@
   .mobile-home .mh-filters {
     display: flex;
     flex-wrap: wrap;
-    width: max-content;
-    max-width: 100%;
-    gap: 4px;
+    flex: 1;
+    min-width: 0;
+    column-gap: 4px;
     margin-top: 0;
     padding: 0;
-    /* Longer translations can wrap without clipping keyboard focus. */
-    overflow: visible;
     border-radius: 0;
     background: transparent;
-    scrollbar-width: none;
   }
 
-  .mobile-home .mh-filters::-webkit-scrollbar {
-    display: none;
-  }
-
-  .mobile-home .mh-filter-toolbar { display:flex; align-items:center; gap:4px; min-width:0; }
-  .mobile-home .mh-filter-toolbar .mh-filters { flex:1; min-width:0; width:auto; flex-wrap:nowrap; overflow-x:auto; }
-  .mobile-home .mh-filter-toolbar .mh-chip { min-width:44px; padding-inline:8px; }
+  /* Keep every chip and the list options reachable on narrow phones. */
+  .mobile-home .mh-filter-toolbar { display:flex; align-items:flex-start; gap:4px; min-width:0; }
+  :root .mobile-home .mh-filter-toolbar .mh-chip { min-width:44px; padding-inline:8px; }
   .mobile-home .mh-list-more { background:transparent; color:var(--muted); box-shadow:none; }
   .mobile-home .mh-list-options-dialog { width:100%; max-width:100%; }
   .mobile-home .mh-list-preferences .sidebar-host-grouping { margin:0; gap:12px; min-height:48px; font-size:14px; }
@@ -342,14 +335,10 @@
     background-color: var(--hover);
   }
 
-  /* Counts reuse the desktop sidebar badges (sidebar-layout.css), set beside the label. A chip with a count
-     gives back some side padding so the four filters still fit a 320px phone in English. */
-  .mobile-home .mh-chip > :is(.sidebar-unread-total, .sidebar-pending-total) {
+  /* Counts reuse the desktop sidebar badges (sidebar-layout.css). */
+  .mobile-home .mh-chip > :is(.sidebar-unread-total, .sidebar-pending-total, .sidebar-working-total) {
     margin-left: 3px;
     vertical-align: 1px;
-  }
-  :root .mobile-home .mh-filters > .mh-chip:has(> .sidebar-unread-total, > .sidebar-pending-total) {
-    padding-inline: 8px;
   }
 
   .mobile-home .mh-attention-help {

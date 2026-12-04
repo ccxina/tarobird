@@ -1,7 +1,6 @@
-export type MobileInboxFilter = 'all' | 'unread' | 'attention' | 'groups';
-
-/** Exact order of mobile inbox filters (All -> Unread -> Pending -> Groups). */
-export const MOBILE_INBOX_FILTERS: readonly MobileInboxFilter[] = ['all', 'unread', 'attention', 'groups'] as const;
+/** Shared order for the phone filter buttons and swipe pager. */
+export const MOBILE_INBOX_FILTERS = ['all', 'unread', 'attention', 'working', 'groups'] as const;
+export type MobileInboxFilter = typeof MOBILE_INBOX_FILTERS[number];
 
 /** Strictly wider than iOS KeyboardInsetGeometry.isBackEdge (24pt) and covers
  * Android left/right system gesture navigation edges. */
