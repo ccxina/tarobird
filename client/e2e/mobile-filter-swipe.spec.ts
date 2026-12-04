@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { HubServer } from '../../src/hub/server.js';
 import type { Block } from '../../src/client-protocol/index.js';
-import { mobileHome, openMobileSearch, showDisconnectedBots, waitForClientOnline } from './fixtures/mobile.js';
+import { mobileHome, openMobileSearch, openWorkspacePage, setListOption, showDisconnectedBots, waitForClientOnline } from './fixtures/mobile.js';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 }, hasTouch: true });
 
@@ -32,6 +32,7 @@ async function setupPhoneInbox(page: Page, options: {
   seedUnread?: boolean;
   seedAttention?: boolean;
   seedGroup?: boolean;
+  seedWorkingCases?: boolean;
   extraRows?: number;
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-filter-swipe-'));
@@ -82,6 +83,11 @@ async function setupPhoneInbox(page: Page, options: {
     const grpSeqRow = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events WHERE conversation_id=?', [groupChat.id]);
     if (grpSeqRow?.seq) await hub.store.markRead('owner', groupChat.id, grpSeqRow.seq);
   }
+  const workingCases = options.seedWorkingCases && groupChat ? {
+    queued: await hub.store.createConversation('owner', ['alpha'], '仍在排队', 'queued-only'),
+    topic: await hub.store.createConversation('owner', [], '群内确认话题', 'working-topic', { parentId: groupChat.id }),
+  } : undefined;
+  if (workingCases) await hub.profile.update({ name: '示例主机 A', revision: (await hub.profile.read()).revision });
 
   for (let i = 0; i < (options.extraRows ?? 0); i++) {
     const extra = await hub.store.createConversation('owner', ['alpha'], `长列表对话 ${i}`, `extra-${i}`);
@@ -108,6 +114,7 @@ async function setupPhoneInbox(page: Page, options: {
     unreadChat,
     attentionChat,
     groupChat,
+    workingCases,
     close: async () => {
       await page.close();
       await hub.close();
@@ -173,7 +180,7 @@ async function cdpSwipe(
   });
 }
 
-test('swiping across the messages list slides directionally between All -> Unread -> Pending -> Groups and back, keeping chip and list synced', async ({ page }) => {
+test('swiping through All, Unread, Pending, Working and Groups keeps chip and list synced', async ({ page }) => {
   const h = await setupPhoneInbox(page);
   const cdp = await page.context().newCDPSession(page);
   try {
@@ -260,7 +267,12 @@ test('swiping across the messages list slides directionally between All -> Unrea
     await expect(activeFilterChip(page)).toContainText('待处理');
     await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
 
-    // 4. From Pending, swipe left -> Groups slides in from right.
+    // 4. From Pending, swipe left twice to visit Working and Groups.
+    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toHaveText('工作中1');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
+
     await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 360 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('群组');
@@ -272,7 +284,11 @@ test('swiping across the messages list slides directionally between All -> Unrea
     await expect(activeFilterChip(page)).toContainText('群组');
     await expect(pager(page)).toHaveAttribute('data-filter', 'groups');
 
-    // 6. Swipe right: Groups -> Pending -> Unread -> All (adjacent enters from LEFT!).
+    // 6. Swipe right: Groups -> Working -> Pending -> Unread -> All.
+    await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(pager(page)).toHaveAttribute('data-filter', 'working');
+
     await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('待处理');
@@ -373,8 +389,8 @@ test('empty filters remain swipeable across full list area; short, cancelled, re
       },
     });
     expect(reducedMidDrag).toEqual({ tx: 0, adjacentCount: 0 });
-    await expect(activeFilterChip(page)).toContainText('群组');
-    await expect(mobileHome(page).getByText('没有群组', { exact: true })).toBeVisible();
+    await expect(activeFilterChip(page)).toHaveText('工作中');
+    await expect(mobileHome(page).getByText('没有工作中的对话', { exact: true })).toBeVisible();
     expect(await pager(page).locator('.mh-filter-pane[data-role="adjacent"]').count()).toBe(0);
     expect(await readTrackTranslateX(page)).toBe(0);
   } finally {
@@ -471,7 +487,7 @@ test('handles scrolled-down commits, rapid consecutive/reverse swipes, multi-tou
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('未读');
 
-    // 3. Rapid consecutive & reverse swipes interrupting mid-transition: Unread -> Pending -> Groups -> Pending.
+    // 3. Rapid consecutive & reverse swipes interrupting mid-transition: Unread -> Pending -> Working -> Pending.
     await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 }, { steps: 4, stepDelayMs: 6 });
     await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 }, { steps: 4, stepDelayMs: 6 });
     await cdpSwipe(cdp, page, { x: 100, y: 400 }, { x: 290, y: 400 }, { steps: 4, stepDelayMs: 6 });
@@ -499,12 +515,132 @@ test('handles scrolled-down commits, rapid consecutive/reverse swipes, multi-tou
 
     await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+    await expect(activeFilterChip(page)).toHaveText('工作中');
+    await expect(mobileHome(page).getByText('没有工作中的对话', { exact: true })).toBeVisible();
+
+    await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
+    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('群组');
     await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
   } finally {
     await cdp.detach();
     await h.close();
   }
+});
+
+test.describe('phone Working filter', () => {
+  test.use({ isMobile: true });
+
+  test('updates individual conversations across hosts and keeps all filters tappable at 320px', async ({ page }, info) => {
+    const h = await setupPhoneInbox(page, { seedAttention: false, seedWorkingCases: true });
+    const remoteRoot = await mkdtemp(path.join(os.tmpdir(), 'mobile-working-remote-'));
+    const remote = await HubServer.start({ stateDir: remoteRoot, origins: [h.hub.url] });
+    const { hub, readChat, groupChat } = h;
+    const { queued, topic } = h.workingCases!;
+    const home = mobileHome(page);
+    const chip = (name: string) => home.getByRole('group', { name: '筛选会话', exact: true }).getByRole('button', { name, exact: true });
+    const rows = home.locator('.mh-filter-pane[data-role="current"] .mh-row');
+    const row = (title: string) => rows.filter({ has: page.getByText(title, { exact: true }) });
+    const working = chip('工作中');
+    const empty = home.getByText('没有工作中的对话', { exact: true });
+    const approval = home.getByText('远端审批对话', { exact: true });
+
+    try {
+      await expect(home.locator('.mh-chip')).toHaveText(['全部', /未读/, '待处理', '工作中', '群组']);
+      await working.tap();
+      await expect(working).toHaveAttribute('aria-pressed', 'true');
+      await expect(empty).toBeVisible();
+
+      await hub.store.publishBotMessage('alpha', { conversationId: queued.id, blocks: [], status: 'pending' });
+      const run = await hub.store.publishBotMessage('alpha', {
+        conversationId: readChat.id, status: 'streaming', blocks: [{ type: 'text', text: '正在整理示例报告…' }],
+      });
+      const question = await hub.store.publishBotMessage('alpha', {
+        conversationId: topic.id, blocks: [{ type: 'card', title: '确认报告范围', elements: [
+          { type: 'button', text: '提交', actionId: 'askq_submit', value: { cctb_lark: 'ask_user_question', action: 'form_submit', requestId: 'working_question' } },
+        ] }],
+      });
+      await expect(row(readChat.title)).toBeVisible();
+      await expect(row(topic.title)).toBeVisible();
+      // The parent group, same-Bot siblings and the queued-only conversation are absent.
+      await expect(rows).toHaveCount(2);
+
+      await remote.profile.update({ name: '示例主机 B', revision: (await remote.profile.read()).revision });
+      await remote.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','审核助手','fixture')");
+      const remoteChat = await remote.store.createConversation('owner', ['alpha'], '远端审批对话', 'remote-approval');
+      const remoteApproval = await remote.store.publishBotMessage('alpha', { conversationId: remoteChat.id, blocks: approvalCard('确认导出') });
+      await openWorkspacePage(page, '设备与网络');
+      await page.getByRole('dialog', { name: '设备与网络', exact: true }).getByRole('button', { name: /^此设备连接另一台主机/ }).click();
+      await page.getByLabel('主机名称', { exact: true }).fill('示例主机 B');
+      await page.getByLabel('Hub 地址', { exact: true }).fill(remote.url);
+      await preparePairing(page, remote);
+      await page.getByRole('button', { name: '配对此设备', exact: true }).click();
+      await remote.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
+      await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
+      await showDisconnectedBots(page);
+      await working.tap();
+      await expect(approval).toBeVisible();
+      await expect(rows).toHaveCount(3);
+      await expect(working).toHaveAccessibleDescription('3 个对话工作中');
+      await setListOption(page, '按主机分组', true);
+      await expect(home.getByRole('heading', { name: '示例主机 B', exact: true })).toBeVisible();
+      await expect(rows).toHaveCount(3);
+      await setListOption(page, '按主机分组', false);
+
+      await openMobileSearch(page);
+      const search = home.getByRole('searchbox');
+      await search.fill('群内确认');
+      await expect(row(topic.title)).toBeVisible();
+      await expect(rows).toHaveCount(1);
+      await search.fill(queued.title);
+      await expect(home.getByText('没有匹配的会话', { exact: true })).toBeVisible();
+      await home.getByRole('button', { name: '关闭搜索', exact: true }).tap();
+      await expect(rows).toHaveCount(3);
+      await expect(row(readChat.title).locator('.host-source-badge')).toHaveText('示例主机 A');
+      await page.screenshot({ path: info.outputPath('phone-working-zh.png'), animations: 'disabled' });
+
+      await page.setViewportSize({ width: 320, height: 740 });
+      const controls = home.locator('.mh-filter-toolbar button');
+      await expect(controls).toHaveCount(6);
+      expect(await controls.evaluateAll(buttons => buttons.every(button => {
+        const { x, y, width, height, right } = button.getBoundingClientRect();
+        const target = document.elementFromPoint(x + width / 2, y + height / 2);
+        return width >= 44 && height >= 44 && x >= 0 && right <= innerWidth && button.contains(target);
+      }))).toBe(true);
+      for (const [name, title] of [
+        ['全部', queued.title], ['未读', h.unreadChat!.title], ['待处理', groupChat!.title],
+        ['群组', groupChat!.title], ['工作中', topic.title],
+      ]) {
+        await chip(name).tap();
+        await expect(chip(name)).toHaveAttribute('aria-pressed', 'true');
+        await expect(row(title)).toBeVisible();
+      }
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        await cdpSwipe(cdp, page, { x: 240, y: 390 }, { x: 80, y: 390 });
+        await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+        await expect(chip('群组')).toHaveAttribute('aria-pressed', 'true');
+        await cdpSwipe(cdp, page, { x: 80, y: 390 }, { x: 240, y: 390 });
+        await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+        await expect(working).toHaveAttribute('aria-pressed', 'true');
+      } finally {
+        await cdp.detach();
+      }
+
+      await hub.store.publishBotMessage('alpha', { id: run.id, conversationId: readChat.id, blocks: [{ type: 'text', text: '示例报告完成' }] });
+      await expect(row(readChat.title)).toHaveCount(0);
+      await hub.store.publishBotMessage('alpha', { id: question.id, conversationId: topic.id, blocks: [{ type: 'text', text: '已回答' }] });
+      await remote.store.publishBotMessage('alpha', { id: remoteApproval.id, conversationId: remoteChat.id, blocks: [{ type: 'text', text: '已批准' }] });
+      await expect(rows).toHaveCount(0);
+      await expect(empty).toBeVisible();
+      await expect(working).toHaveText('工作中');
+      await expect(working).toHaveAttribute('aria-pressed', 'true');
+    } finally {
+      await h.close();
+      await remote.close();
+      await rm(remoteRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 test('remains compatible when :modal is unsupported, blocks swipes under open overlays, abandons stale drags on search close, and preserves empty-list pinch-zoom', async ({ page }) => {
