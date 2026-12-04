@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Shared by the containing app and its Share extension. No device keys enter this container.
@@ -15,6 +16,7 @@ final class ShareInboxStore {
         guard value > 0, value <= 9007199254740991 else { throw failure("share_limit_invalid") }
         try JSONSerialization.data(withJSONObject: ["maxFileBytes": value]).write(to: root.appendingPathComponent(".limits.json"), options: .atomic)
     }
+    private static let admissionLock = ".admission.lock"
     private let root: URL
     private let fm = FileManager.default
     init(root: URL? = nil) throws {
@@ -30,18 +32,50 @@ final class ShareInboxStore {
         return root.appendingPathComponent(id, isDirectory: true)
     }
     func list() throws -> [[String: Any]] {
-        var items = [[String: Any]]()
-        for url in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles) {
-            let created = try url.resourceValues(forKeys: [.creationDateKey]).creationDate ?? .distantPast
-            if created.timeIntervalSinceNow < -86400 { try fm.removeItem(at: url); continue }
-            if let item = try? read(url.lastPathComponent) { items.append(item) }
-        }
+        let directories = try withAdmissionLock { try activeDirectories() }
+        let items = directories.compactMap { try? read($0.lastPathComponent) }
         return items.sorted { ($0["createdAt"] as? Double ?? 0) < ($1["createdAt"] as? Double ?? 0) }
     }
     func create() throws -> String {
-        guard try list().count < 16 else { throw failure("share_inbox_full") }
-        let id = UUID().uuidString.lowercased(); try fm.createDirectory(at: directory(id), withIntermediateDirectories: false)
-        return id
+        try withAdmissionLock {
+            // The UUID directory reserves a slot even before the extension
+            // finishes copying files and publishes item.json.
+            guard try activeDirectories().count < 16 else { throw failure("share_inbox_full") }
+            let id = UUID().uuidString.lowercased()
+            try fm.createDirectory(at: directory(id), withIntermediateDirectories: false)
+            return id
+        }
+    }
+    private func withAdmissionLock<T>(_ operation: () throws -> T) throws -> T {
+        let lock = root.appendingPathComponent(Self.admissionLock)
+        let fd = open(lock.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try operation()
+    }
+    private func activeDirectories() throws -> [URL] {
+        let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey]
+        let expiresBefore = Date().addingTimeInterval(-86400)
+        var active: [URL] = []
+        for url in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles) {
+            guard UUID(uuidString: url.lastPathComponent) != nil else { continue }
+            do {
+                let values = try url.resourceValues(forKeys: keys)
+                guard values.isDirectory == true else { continue }
+                if let created = values.creationDate, created < expiresBefore {
+                    try fm.removeItem(at: url)
+                } else {
+                    active.append(url)
+                }
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                // The App can consume an item while the extension scans.
+                continue
+            }
+        }
+        return active
     }
     func read(_ id: String) throws -> [String: Any] {
         let url = try directory(id).appendingPathComponent("item.json")
@@ -134,5 +168,12 @@ final class ShareInboxStore {
         guard data.count == length else { throw failure("share_file_changed") }; return data.base64EncodedString()
     }
     func remove(_ id: String) throws { let url = try directory(id); if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) } }
-    func clear() throws { for url in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) { try fm.removeItem(at: url) } }
+    func clear() throws {
+        try withAdmissionLock {
+            // Keep the lock inode so every process serializes on the same file.
+            for url in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) where url.lastPathComponent != Self.admissionLock {
+                try fm.removeItem(at: url)
+            }
+        }
+    }
 }
