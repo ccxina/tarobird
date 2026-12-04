@@ -1,10 +1,12 @@
 import { expect, it } from 'vitest';
-import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, isUnreadSelectionTarget, pendingQuestionsFor } from '../client/src/conversation-unread.js';
+import { conversationPendingQuestionTotal, conversationUnreadTotal, filterUnreadHostItems, isUnreadSelectionTarget, isWorkingConversation, pendingAttentionFor, sidebarWorkingTotal } from '../client/src/conversation-unread.js';
+import type { InboxHost } from '../client/src/conversation-inbox.js';
+import type { Bot, HubConnection } from '../client/src/connection.js';
 import { setTicketConversationsVisible } from '../client/src/dispatcher.js';
 import type { Conversation } from '../src/client-protocol/index.js';
 import type { ConversationActivity } from '../client/src/storage.js';
 const chat = (id: string, archived = false, parentId?: string, type: Conversation['type'] = 'direct', botIds: string[] = []) =>
-  ({ id, archived, parentId, type, botIds } as Conversation);
+  ({ id, title: id, archived, parentId, type, botIds } as Conversation);
 const activity = (count: number): ConversationActivity => ({ preview: '', at: 1, lastContentSeq: 1, unread: Object.fromEntries(Array.from({ length: count }, (_, i) => [`m${i}`, 100 + i])) });
 
 it('excludes 53 archived unread messages without erasing their state, and restores them with the conversation', () => {
@@ -124,7 +126,7 @@ it('detects unread selection targets accurately for bots and conversations layou
   expect(isUnreadSelectionTarget(chats, state, [], 'tArchivedParent', 'bots')).toBe(false);
 });
 
-it('the 待处理 filter lists conversations with a question waiting for the owner, never command approvals', () => {
+it('the 待处理 filter lists conversations with a question or command approval waiting for the owner', () => {
   const chats = [
     chat('asks', false, undefined, 'direct', ['botA']),
     chat('approves', false, undefined, 'direct', ['botB']),
@@ -142,13 +144,13 @@ it('the 待处理 filter lists conversations with a question waiting for the own
     g1: activity(0),
     topicAsk: { ...activity(0), attention: question('q4') },
   };
-  expect(pendingQuestionsFor(state.asks)).toBe(2);
-  expect(pendingQuestionsFor(state.approves)).toBe(0);
-  expect(conversationPendingQuestionTotal(chats, state)).toBe(3);
+  expect(pendingAttentionFor(state.asks)).toBe(2);
+  expect(pendingAttentionFor(state.approves)).toBe(1);
+  expect(conversationPendingQuestionTotal(chats, state)).toBe(4);
 
   const pending = filterUnreadHostItems(chats, state, [], undefined, 'pending');
-  expect([...pending.matchingIds].sort()).toEqual(['asks', 'topicAsk']);
-  expect([...pending.botIds]).toEqual(['botA']);
+  expect([...pending.matchingIds].sort()).toEqual(['approves', 'asks', 'topicAsk']);
+  expect([...pending.botIds].sort()).toEqual(['botA', 'botB']);
   expect([...pending.groupIds]).toEqual(['g1']);
   // The Unread filter is unchanged: approvals and questions alone do not make a chat unread.
   expect([...filterUnreadHostItems(chats, state).matchingIds]).toEqual(['unreadOnly']);
@@ -158,5 +160,98 @@ it('the 待处理 filter lists conversations with a question waiting for the own
   expect(filterUnreadHostItems(chats, answered, [], undefined, 'pending').matchingIds.has('asks')).toBe(false);
   expect(filterUnreadHostItems(chats, answered, [], 'asks', 'pending').matchingIds.has('asks')).toBe(true);
   expect(isUnreadSelectionTarget(chats, state, [], 'asks', 'bots', 'pending')).toBe(true);
-  expect(isUnreadSelectionTarget(chats, state, [], 'approves', 'bots', 'pending')).toBe(false);
+  expect(isUnreadSelectionTarget(chats, state, [], 'approves', 'bots', 'pending')).toBe(true);
+});
+
+it('the 工作中 filter matches Conversation Overview per-conversation state, isolates idle siblings, and exits immediately without retention', () => {
+  const chats = [
+    chat('active', false, undefined, 'direct', ['botA']),
+    chat('idleSibling', false, undefined, 'direct', ['botA']),
+    chat('asking', false, undefined, 'direct', ['botB']),
+    chat('approving', false, undefined, 'direct', ['botB']),
+    chat('queuedOnly', false, undefined, 'direct', ['botC']),
+    chat('doneUnread', false, undefined, 'direct', ['botC']),
+    chat('legacyStream', false, undefined, 'direct', ['botD']),
+    chat('pinnedWork', false, undefined, 'direct', ['botPinned']),
+    chat('archivedWork', true, undefined, 'direct', ['botArchived']),
+    { ...chat('hiddenStream', false, undefined, 'direct', ['botWorker']), hidden: true } as Conversation,
+    { ...chat('hiddenWait', false, undefined, 'direct', ['botWorker']), hidden: true } as Conversation,
+    chat('g1', false, undefined, 'group', ['botA']),
+    chat('topicWork', false, 'g1', 'group'),
+    chat('topicIdle', false, 'g1', 'group'),
+  ];
+  const state: Record<string, ConversationActivity> = {
+    active: { ...activity(0), workingReplies: { m1: 100 } },
+    idleSibling: { ...activity(0), workingReplies: {} },
+    asking: { ...activity(0), workingReplies: {}, attention: { q1: { kind: 'question', at: 200 } } },
+    approving: { ...activity(0), workingReplies: {}, attention: { a1: { kind: 'approval', at: 210 } } },
+    queuedOnly: { ...activity(0), workingReplies: {}, replies: { botC: { id: 'p1', status: 'pending', createdAt: 100, at: 100 } } },
+    doneUnread: { ...activity(2), workingReplies: {}, replies: { botC: { id: 'm0', status: 'complete', createdAt: 100, at: 100 } } },
+    legacyStream: { ...activity(0), replies: { botD: { id: 'l1', status: 'streaming', createdAt: 100, at: 100 } } },
+    pinnedWork: { ...activity(0), workingReplies: { mPin: 300 } },
+    archivedWork: { ...activity(0), workingReplies: { mArch: 400 } },
+    hiddenStream: { ...activity(0), workingReplies: { mHid: 500 } },
+    hiddenWait: { ...activity(0), workingReplies: {}, attention: { aHid: { kind: 'approval', at: 510 } } },
+    g1: { ...activity(0), workingReplies: {} },
+    topicWork: { ...activity(0), workingReplies: { mTopic: 600 } },
+    topicIdle: { ...activity(0), workingReplies: {} },
+  };
+
+  expect(isWorkingConversation(state.active)).toBe(true);
+  expect(isWorkingConversation(state.idleSibling)).toBe(false);
+  expect(isWorkingConversation(state.asking)).toBe(true);
+  expect(isWorkingConversation(state.approving)).toBe(true);
+  expect(isWorkingConversation(state.queuedOnly)).toBe(false);
+  expect(isWorkingConversation(state.doneUnread)).toBe(false);
+  expect(isWorkingConversation(state.legacyStream)).toBe(true);
+
+  const working = filterUnreadHostItems(chats, state, ['pinnedWork'], undefined, 'working');
+  expect([...working.matchingIds].sort()).toEqual(['active', 'approving', 'asking', 'hiddenWait', 'legacyStream', 'pinnedWork', 'topicWork']);
+  // Same-Bot idle sibling and idle group topic never leak into conversations.
+  expect(working.conversations.map(c => c.id).sort()).toEqual(['active', 'approving', 'asking', 'g1', 'hiddenWait', 'legacyStream', 'pinnedWork', 'topicWork']);
+  // Globally pinned working chat stays out of botIds; botC (queued/done only) stays out too.
+  expect([...working.botIds].sort()).toEqual(['botA', 'botB', 'botD', 'botWorker']);
+  expect([...working.groupIds]).toEqual(['g1']);
+
+  // Paused-for-question and paused-for-approval conversations remain accessible in 待处理 as well.
+  expect(filterUnreadHostItems(chats, state, ['pinnedWork'], undefined, 'pending').matchingIds.has('asking')).toBe(true);
+  expect(filterUnreadHostItems(chats, state, ['pinnedWork'], undefined, 'pending').matchingIds.has('approving')).toBe(true);
+
+  // Finishing a turn exits Working immediately even if passed as retainedId (no stale open-chat retention).
+  const finished = { ...state, active: { ...activity(1), workingReplies: {}, replies: { botA: { id: 'm1', status: 'complete', createdAt: 100, at: 700 } } } };
+  expect(filterUnreadHostItems(chats, finished, ['pinnedWork'], 'active', 'working').matchingIds.has('active')).toBe(false);
+  expect(isUnreadSelectionTarget(chats, state, ['pinnedWork'], 'active', 'bots', 'working')).toBe(false);
+  expect(isUnreadSelectionTarget(chats, state, ['pinnedWork'], 'g1', 'conversations', 'working')).toBe(false);
+});
+
+it('sidebarWorkingTotal counts globally pinned working topics as distinct visible rows and honors disconnected-Bot visibility', () => {
+  const connection = { state: { status: 'online' }, isClosed: false, isReadOnly: false } as unknown as HubConnection;
+  const bots = [
+    { id: 'botOn', name: 'Online Bot', online: true },
+    { id: 'botOff', name: 'Offline Bot', online: false },
+  ] as Bot[];
+  const conversations = [
+    chat('g1', false, undefined, 'group', ['botOn']),
+    chat('t1', false, 'g1', 'group'),
+    chat('t2', false, 'g1', 'group'),
+    chat('dOff', false, undefined, 'direct', ['botOff']),
+  ];
+  const hostActivity: Record<string, ConversationActivity> = {
+    g1: { ...activity(0), workingReplies: {} },
+    t1: { ...activity(0), workingReplies: { m1: 100 } },
+    t2: { ...activity(0), workingReplies: { m2: 200 } },
+    dOff: { ...activity(0), workingReplies: { mOff: 300 } },
+  };
+  const makeHost = (globalPins: string[]): InboxHost => ({
+    id: 'h1', name: 'macmini', connection, conversations, activity: hostActivity, pins: [], globalPins, bots,
+  });
+
+  // Unpinned topics fold into their single parent group row.
+  expect(sidebarWorkingTotal(makeHost([]), false)).toBe(1);
+  // One globally pinned topic + one unpinned topic inside the parent group -> 2 visible rows.
+  expect(sidebarWorkingTotal(makeHost(['t1']), false)).toBe(2);
+  // Two globally pinned working topics of the same group render 2 top-level pinned rows, not 1 folded group.
+  expect(sidebarWorkingTotal(makeHost(['t1', 't2']), false)).toBe(2);
+  // Showing disconnected Bots adds the offline Bot's working direct conversation.
+  expect(sidebarWorkingTotal(makeHost(['t1', 't2']), true)).toBe(3);
 });

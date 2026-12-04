@@ -1,5 +1,6 @@
 import { beginPinFocus, cancelPinFocus, restorePinFocus } from "./conversation-pin-focus.js";
 import { SidebarListHeading, SidebarListSettings } from "./SidebarListOptions.js";
+import { emptyInboxFilterMessage } from "./SidebarLayoutSwitch.js";
 import { GlobalPinSection } from "./GlobalPinSection.js";
 import { ConversationBulkCheck, useConversationBulk } from './ConversationBulkSelection.js';
 import { useBotConversationFolds, useGroupTopicFolds } from "./bot-conversation-folds.js";
@@ -141,8 +142,10 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     [inboxFilter, conversations, activity, globalPins, retainedConversationId, showTickets],
   );
   const retainedIds = useMemo(
-    () => unreadMatch ? (selection?.selected ? new Set([...selection.selected, ...unreadMatch.matchingIds]) : unreadMatch.matchingIds) : selection?.selected,
-    [unreadMatch, selection?.selected],
+    () => unreadMatch && inboxFilter !== "working"
+      ? (selection?.selected ? new Set([...selection.selected, ...unreadMatch.matchingIds]) : unreadMatch.matchingIds)
+      : selection?.selected,
+    [unreadMatch, inboxFilter, selection?.selected],
   );
   // A selected topic may remain in a manually folded group. Mode changes and
   // mounted hidden sidebars must not overwrite the owner's disclosure choice.
@@ -271,7 +274,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     {!!unassigned.length && <section><SidebarListHeading>{t("对话")}</SidebarListHeading>{unassigned.map((c) => row(c))}</section>}
     {!!groups.length && <section><SidebarListHeading>{t("群组")}</SidebarListHeading>{groups.map((c) => groupRow(c))}</section>}
     </>}
-    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter === "pending" ? t("没有等你回答的问题") : inboxFilter ? t("没有未读会话") : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
+    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter ? emptyInboxFilterMessage(inboxFilter) : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
     </>}
     {actionError && <p className="error-text" role="alert">{actionError}</p>}
     {visible && menu && menuTarget && <DesktopMenu id={`${prefix}_actions`} label={isGroup(menuTarget) ? t("群组操作") : t("对话操作")} open point={menu.point} placement="down-start" trigger={trigger} close={() => setMenu(undefined)}>

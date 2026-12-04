@@ -1,9 +1,12 @@
 import type { Conversation } from '../../src/client-protocol/index.js';
 import type { ConversationActivity, SidebarLayout } from './storage.js';
+import { agentSignal } from './agent-state.js';
+import { buildConversationRows, navigationItems, type InboxHost } from './conversation-inbox.js';
+import { overviewGroup } from './conversation-overview-groups.js';
 import { listedConversations } from './dispatcher.js';
 
 export type UnreadHostMatch = {
-  /** Live conversation IDs with unread > 0 or matching retainedId. */
+  /** Live conversation IDs matching the active filter (or retainedId for unread/pending). */
   matchingIds: Set<string>;
   /** Live conversations needed to render matching items and resolve parent titles. */
   conversations: Conversation[];
@@ -13,16 +16,24 @@ export type UnreadHostMatch = {
   groupIds: Set<string>;
 };
 
-/** The desktop sidebar's filters beside 全部: unread messages, or questions a Bot is waiting on the owner to answer. */
-export type InboxFilter = 'unread' | 'pending';
+/** The desktop sidebar's filters beside 全部: unread messages, pending questions/approvals, or working turns. */
+export type InboxFilter = 'unread' | 'pending' | 'working';
 
-/** Questions (AskUserQuestion forms) waiting for the owner's answer in one conversation. Command approvals are not counted. */
-export function pendingQuestionsFor(activity: ConversationActivity | undefined): number {
-  return Object.values(activity?.attention ?? {}).filter(item => item.kind === 'question').length;
+/** Open questions and command approvals waiting for the owner in one conversation. */
+export function pendingAttentionFor(activity: ConversationActivity | undefined): number {
+  return Object.keys(activity?.attention ?? {}).length;
+}
+
+/** Whether a single conversation is classified as Working by Conversation Overview
+ * (an active streaming turn, or a turn paused for a question or approval). */
+export function isWorkingConversation(activity: ConversationActivity | undefined): boolean {
+  return overviewGroup(agentSignal([activity]).state) === 'working';
 }
 
 function filterCount(filter: InboxFilter, activity: ConversationActivity | undefined): number {
-  return filter === 'pending' ? pendingQuestionsFor(activity) : Object.keys(activity?.unread ?? {}).length;
+  if (filter === 'pending') return pendingAttentionFor(activity);
+  if (filter === 'working') return isWorkingConversation(activity) ? 1 : 0;
+  return Object.keys(activity?.unread ?? {}).length;
 }
 
 function liveUnreadConversations(all: readonly Conversation[], activity: Readonly<Record<string, ConversationActivity>>): Conversation[] {
@@ -44,18 +55,29 @@ export function conversationUnreadTotal(all: readonly Conversation[], activity: 
   return count;
 }
 
-/** The 待处理 badge: questions waiting for the owner across live conversations,
+/** The 待处理 badge: questions and approvals waiting for the owner across live conversations,
  * with the same live/archived and topic rules as `conversationUnreadTotal`. */
 export function conversationPendingQuestionTotal(all: readonly Conversation[], activity: Readonly<Record<string, ConversationActivity>>): number {
   let count = 0;
-  for (const chat of liveUnreadConversations(all, activity)) count += pendingQuestionsFor(activity[chat.id]);
+  for (const chat of liveUnreadConversations(all, activity)) count += pendingAttentionFor(activity[chat.id]);
   return count;
 }
 
+/** The 工作中 badge for one Host: counts the exact visible sidebar Working entries,
+ * preserving globally pinned topics as distinct rows while applying the same
+ * per-conversation working classification and disconnected-Bot visibility as Conversation Overview. */
+export function sidebarWorkingTotal(host: InboxHost, showDisconnectedBots: boolean): number {
+  const match = filterUnreadHostItems(host.conversations, host.activity, host.globalPins, undefined, 'working');
+  const listed = navigationItems({ ...host, conversations: match.conversations }, showDisconnectedBots);
+  return buildConversationRows([{ ...host, conversations: listed.conversations }]).filter(
+    row => match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id),
+  ).length;
+}
+
 /** Determine which conversations, Bots, and groups remain visible under the
- * desktop Unread (or Pending) filter, using the exact same live/archived rules as
- * `conversationUnreadTotal`. Keeps `retainedId` visible while it is being read
- * so the row does not vanish mid-read until the user navigates away. */
+ * desktop Unread, Pending, or Working filter, using the same live/archived rules as
+ * `conversationUnreadTotal`. Keeps `retainedId` visible while an unread or pending
+ * chat is being read; Working updates live as turns start and finish without retention. */
 export function filterUnreadHostItems(
   all: readonly Conversation[],
   activity: Readonly<Record<string, ConversationActivity>>,
@@ -65,9 +87,10 @@ export function filterUnreadHostItems(
 ): UnreadHostMatch {
   const live = liveUnreadConversations(all, activity);
   const globals = new Set(globalPins);
+  const retain = filter === 'working' ? undefined : retainedId;
   const matchingIds = new Set<string>();
   for (const chat of live) {
-    if (filterCount(filter, activity[chat.id]) > 0 || retainedId !== undefined && chat.id === retainedId) {
+    if (filterCount(filter, activity[chat.id]) > 0 || retain !== undefined && chat.id === retain) {
       matchingIds.add(chat.id);
     }
   }
@@ -94,7 +117,8 @@ export function filterUnreadHostItems(
 }
 
 /** Whether opening `conversationId` targets an unread (or pending) item in the current layout
- * (so it should stay retained in the filtered list while being read). */
+ * (so it should stay retained in the filtered list while being read). Working never retains
+ * completed conversations so finished turns leave the list immediately. */
 export function isUnreadSelectionTarget(
   all: readonly Conversation[],
   activity: Readonly<Record<string, ConversationActivity>>,
@@ -103,7 +127,7 @@ export function isUnreadSelectionTarget(
   layout: SidebarLayout,
   filter: InboxFilter = 'unread',
 ): boolean {
-  if (!conversationId) return false;
+  if (!conversationId || filter === 'working') return false;
   const match = filterUnreadHostItems(all, activity, globalPins, undefined, filter);
   if (match.matchingIds.has(conversationId)) return true;
   return layout === 'conversations' && match.groupIds.has(conversationId);
