@@ -10,9 +10,10 @@ import {
 
 export interface ImportSource {
   manifest: MigrationManifest;
-  /** Main verified the previous snapshot before replacing it. Only its
-   * uncommitted database claims may be superseded; committed data never is. */
+  /** Main verified these snapshots before replacing them. Only their
+   * uncommitted database claims may be superseded. */
   replacesExportId?: string;
+  replacesExportIds?: readonly string[];
   part(index: number): Promise<string>;
   blob(sha256: string): Promise<Uint8Array>;
 }
@@ -71,11 +72,12 @@ export async function importDesktopData(source: ImportSource, target: ImportTarg
     expected.set(database.name, new Map(Object.entries(database.stores)));
   }
   if (!expected.has("tarocub-v1") && (await target.inspect("tarocub-v1")).records > 0) return { state: "target_not_empty", reason: "legacy_identity", database: "tarocub-v1" };
+  const replaceable = new Set([source.replacesExportId, ...(source.replacesExportIds ?? [])].filter(isExportId));
   for (const name of expected.keys()) {
     if (name === REGISTRY_DATABASE) continue;
     const existing = await target.inspect(name);
     if (existing.records > 0 && existing.marker !== manifest.exportId
-      && !(isExportId(source.replacesExportId) && existing.marker === source.replacesExportId)) return { state: "target_not_empty", reason: "database_in_use", database: name };
+      && !(existing.marker && replaceable.has(existing.marker))) return { state: "target_not_empty", reason: "database_in_use", database: name };
   }
   const registry = manifest.databases.find(database => database.name === REGISTRY_DATABASE) ?? fail("migration_manifest_invalid");
   // v10 adds workbench stores, v11 notes v12 design documents and v13 design comments/history. Existing

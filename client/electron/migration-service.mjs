@@ -15,6 +15,14 @@ const schemas = {
 export const MIGRATION_COMMANDS = Object.freeze(Object.keys(schemas));
 const absent = async file => { try { await lstat(file); return false; } catch (error) { if (error.code === 'ENOENT') return true; throw error; } };
 
+function replacementIds(binding) {
+  return [...new Set([binding?.replacesExportId, ...(binding?.replacesExportIds ?? [])].filter(Boolean))];
+}
+
+function replacementFields(ids) {
+  return ids.length ? { replacesExportId: ids[0], ...(ids.length > 1 ? { replacesExportIds: ids } : {}) } : {};
+}
+
 /** This check runs before the helper can create an installation marker. Native
  * state stays in the Tauri location; only Chromium's profile has a new folder. */
 export async function legacyDesktopPresent(stateDir, webviewDirs = []) {
@@ -26,7 +34,7 @@ export async function legacyDesktopPresent(stateDir, webviewDirs = []) {
 }
 
 export class DesktopMigration {
-  #manifest; #cached; #pending; #established; #ready = false; #previous; #replaces; #rebind;
+  #manifest; #cached; #pending; #established; #ready = false; #previous = []; #replaces = []; #rebind;
   constructor({ stateDir, profile, legacyRequired, reader, legacyWebviewDirs = [], sourceFingerprint, store = new MigrationStore(stateDir) }) {
     this.profile = profile; this.required = legacyRequired; this.store = store;
     this.reader = reader;
@@ -42,7 +50,9 @@ export class DesktopMigration {
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024) throw new Error('migration_profile_invalid');
     const binding = JSON.parse(await readFile(this.sourceMarker, 'utf8'));
     if (binding.version !== 1 || !exportId.safeParse(binding.exportId).success || !/^[a-f0-9]{64}$/.test(binding.fingerprint)
-      || binding.replacesExportId !== undefined && !exportId.safeParse(binding.replacesExportId).success) throw new Error('migration_profile_invalid');
+      || binding.replacesExportId !== undefined && !exportId.safeParse(binding.replacesExportId).success
+      || binding.replacesExportIds !== undefined && (!Array.isArray(binding.replacesExportIds)
+        || binding.replacesExportIds.some(id => !exportId.safeParse(id).success))) throw new Error('migration_profile_invalid');
     for (const files of [binding.files, binding.acknowledged]) if (files !== undefined && (!Array.isArray(files) || files.length > 200000
       || files.some(entry => !Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== 'string' || entry[0].length > 32768
         || !/^\d+$/.test(entry[1]) || !/^\d+$/.test(entry[2])))) throw new Error('migration_profile_invalid');
@@ -91,17 +101,17 @@ export class DesktopMigration {
       // installation-bound snapshot. Main validates every part and blob.
       const manifest = await this.store.verify(id);
       if (!active()) throw new Error('native_document_retired');
-      this.#replaces = this.#previous?.exportId;
+      this.#replaces = this.#previous.filter(previousId => previousId !== id);
+      const replacements = replacementFields(this.#replaces);
       if (this.fingerprint) {
         const snapshot = await stableLegacySnapshot(() => this.sourceSnapshot());
         await this.reader.assertSourceIdle?.();
         if (!active()) throw new Error('native_document_retired');
-        await this.writeSourceBinding({ version: 1, exportId: id, ...snapshot,
-          ...(this.#replaces ? { replacesExportId: this.#replaces } : {}) });
+        await this.writeSourceBinding({ version: 1, exportId: id, ...snapshot, ...replacements });
       }
       this.#manifest = manifest;
       this.#cached = undefined;
-      return { state: 'ready', manifest, ...(this.#replaces ? { replacesExportId: this.#replaces } : {}) };
+      return { state: 'ready', manifest, ...replacements };
     }
     if (command === 'desktop_migration_inspect') {
       this.#rebind = undefined;
@@ -124,6 +134,8 @@ export class DesktopMigration {
         return { state: 'profile', ...marker, ...(sourceChanged ? { sourceChanged: true } : {}) };
       }
       if (args.committedExportId) return this.#committedImport(args.committedExportId, active);
+      this.#previous = [];
+      this.#replaces = [];
       const status = await this.store.inspect();
       if (status.manifest) {
         if (this.fingerprint && this.reader) {
@@ -133,13 +145,24 @@ export class DesktopMigration {
           // If the source was removed, retain its last verified export. Access
           // failure is different: it may conceal newer data, so keep retryable.
           if (!binding || binding.exportId !== status.manifest.exportId || !current.missing && binding.fingerprint !== current.fingerprint) {
-            this.#previous = status.manifest; this.#manifest = undefined; this.#cached = undefined;
+            const prior = binding?.exportId === status.manifest.exportId ? replacementIds(binding) : [];
+            if (binding && binding.exportId !== status.manifest.exportId) {
+              // The helper may have finished a snapshot before main saved its
+              // binding. Keep the older chain only if it still verifies here.
+              const bound = await this.store.verify(binding.exportId).catch(() => undefined);
+              if (!active()) throw new Error('native_document_retired');
+              if (bound?.installation && bound.installation === status.manifest.installation) {
+                prior.push(binding.exportId, ...replacementIds(binding));
+              }
+            }
+            this.#previous = [...new Set([status.manifest.exportId, ...prior])];
+            this.#manifest = undefined; this.#cached = undefined;
             return { state: 'transition_required' };
           }
-          this.#replaces = binding.replacesExportId;
+          this.#replaces = replacementIds(binding);
         }
         this.#manifest = status.manifest;
-        return { state: 'ready', manifest: status.manifest, ...(this.#replaces ? { replacesExportId: this.#replaces } : {}) };
+        return { state: 'ready', manifest: status.manifest, ...replacementFields(this.#replaces) };
       }
       return { state: status.state === 'invalid' ? 'invalid' : this.required ? 'transition_required' : 'fresh' };
     }

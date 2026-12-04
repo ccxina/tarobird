@@ -294,6 +294,25 @@ describe("desktop migration export and import", () => {
 });
 
 describe("desktop migration target safety and contracts", () => {
+  it("reclaims an interrupted oldest snapshot after two verified refreshes", async () => {
+    const oldest = new MemorySink();
+    const latest = new MemorySink();
+    await exportDesktopData(sampleSource(), oldest, { appVersion: "1.0.119" });
+    await exportDesktopData(sampleSource(), latest, { appVersion: "1.0.121" });
+    const middle = randomUUID();
+    const refreshed = { ...latest.source(), replacesExportId: middle, replacesExportIds: [middle, oldest.id] };
+
+    const interrupted = new MemoryTarget();
+    interrupted.failCommit = 1;
+    await expect(importDesktopData(oldest.source(), interrupted)).rejects.toThrow("simulated_crash");
+    expect(await importDesktopData(refreshed, interrupted)).toMatchObject({ state: "imported", exportId: latest.id });
+    expect(interrupted.dbs.get(HOST_DB)!.get("outbox")!.size).toBe(1);
+
+    const committed = new MemoryTarget();
+    await importDesktopData(oldest.source(), committed);
+    expect(await importDesktopData(refreshed, committed)).toMatchObject({ state: "target_not_empty", reason: "previous_import" });
+  });
+
   it("a refreshed verified snapshot may replace only its predecessor's uncommitted claims", async () => {
     const old = new MemorySink(); await exportDesktopData(sampleSource(), old, { appVersion: "1.0.119" });
     const fresh = new MemorySink(); await exportDesktopData(sampleSource(), fresh, { appVersion: "1.0.120" });

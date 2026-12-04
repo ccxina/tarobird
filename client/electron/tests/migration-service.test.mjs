@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
@@ -102,6 +102,50 @@ test('old exports are refreshed after legacy writes; a committed profile never s
   fingerprint = 'c'.repeat(64);
   assert.equal((await restart.request('desktop_migration_inspect', {})).state, 'profile');
   assert.equal(JSON.parse(await readFile(restart.marker)).exportId, fresh.exportId);
+});
+
+test('preserves all verified replacement claims through successive snapshots and restart', async t => {
+  const generations = Array.from({ length: 3 }, () => ({ exportId: randomUUID() }));
+  let index = 0, fingerprint = 'a'.repeat(64);
+  const store = {
+    inspect: async () => ({ state: 'ready', manifest: generations[index] }),
+    verify: async id => { assert.equal(id, generations[index].exportId); return generations[index]; },
+  };
+  const f = await fixture(true, store);
+  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const reader = { run: async () => generations[++index].exportId };
+  const restart = () => new DesktopMigration({
+    stateDir: f.root, profile: f.profile, legacyRequired: true, store, reader, sourceFingerprint: async () => fingerprint,
+  });
+  await f.service.writeSourceBinding({ version: 1, exportId: generations[0].exportId, fingerprint });
+  fingerprint = 'b'.repeat(64);
+  const second = await restart().request('desktop_migration_prepare', {});
+  assert.equal(second.replacesExportId, generations[0].exportId);
+  fingerprint = 'c'.repeat(64);
+  const third = await restart().request('desktop_migration_prepare', {});
+  assert.equal(third.replacesExportId, generations[1].exportId);
+  assert.deepEqual(third.replacesExportIds, [generations[1].exportId, generations[0].exportId]);
+  assert.deepEqual(await restart().request('desktop_migration_inspect', {}), third);
+});
+
+test('retains an older verified binding after the helper saved a newer snapshot without a binding', async t => {
+  const installation = 'a'.repeat(64);
+  const [first, unbound, latest] = Array.from({ length: 3 }, () => ({ exportId: randomUUID(), installation }));
+  let manifest = unbound;
+  const f = await fixture(true, {
+    inspect: async () => ({ state: 'ready', manifest }),
+    verify: async id => {
+      const match = [first, unbound, latest].find(entry => entry.exportId === id);
+      if (!match) throw new Error('migration_export_invalid');
+      return match;
+    },
+  });
+  t.after(() => rm(f.root, { recursive: true, force: true }));
+  f.service.fingerprint = async () => 'c'.repeat(64);
+  f.service.reader = { run: async () => { manifest = latest; return latest.exportId; } };
+  await f.service.writeSourceBinding({ version: 1, exportId: first.exportId, fingerprint: 'a'.repeat(64) });
+  const ready = await f.call('prepare');
+  assert.deepEqual(ready.replacesExportIds, [unbound.exportId, first.exportId]);
 });
 
 test('an old desktop starting during source binding cannot authorize the exported snapshot', async () => {

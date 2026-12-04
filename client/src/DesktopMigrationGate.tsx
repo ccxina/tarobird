@@ -7,7 +7,7 @@ import { BrandMark } from "./BrandScenes.js";
 import { t, useLocale } from "./i18n.js";
 import "./desktop-migration.css";
 
-type Inspection = { state: "fresh" | "profile" | "ready" | "committed" | "transition_required" | "invalid"; mode?: string; exportId?: string; manifest?: MigrationManifest; replacesExportId?: string; sourceChanged?: boolean };
+type Inspection = { state: "fresh" | "profile" | "ready" | "committed" | "transition_required" | "invalid"; mode?: string; exportId?: string; manifest?: MigrationManifest; replacesExportId?: string; replacesExportIds?: string[]; sourceChanged?: boolean };
 let legacyNoticeExportId: string | undefined;
 const sizeErrors = new Set(['migration_too_large', 'migration_blob_too_large', 'migration_value_too_large', 'migration_too_many_skipped', 'migration_too_many_blobs']);
 async function readBytes(exportId: string, kind: "part" | "blob", identifier: number | string): Promise<Uint8Array> {
@@ -52,7 +52,7 @@ async function electronStartup(): Promise<void> {
   }
   if (status.state === "ready" && status.manifest) {
     const manifest = status.manifest;
-    const result = await importDesktopData({ manifest, replacesExportId: status.replacesExportId,
+    const result = await importDesktopData({ manifest, replacesExportId: status.replacesExportId, replacesExportIds: status.replacesExportIds,
       part: async index => new TextDecoder("utf-8", { fatal: true }).decode(await readBytes(manifest.exportId, "part", index)),
       blob: sha => readBytes(manifest.exportId, "blob", sha),
     }, target);
