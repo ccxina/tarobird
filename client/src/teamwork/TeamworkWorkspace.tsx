@@ -187,6 +187,7 @@ export function TeamworkWorkspace({
   const [config, setConfig] = useState<TeamworkWorkflowConfig>(() => emptyWorkflowConfig());
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [statusBanner, setStatusBanner] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
 
@@ -514,7 +515,7 @@ export function TeamworkWorkspace({
         return;
       }
       if (event.key === "Escape") {
-        if (pendingLeaveAction) { setPendingLeaveAction(undefined); return; }
+        if (pendingLeaveAction) { if (!savingRef.current) setPendingLeaveAction(undefined); return; }
         if (connectingFrom) { setConnectingFrom(undefined); return; }
         if (selectedEdgeId || selectedNodeId) { setSelectedEdgeId(undefined); setSelectedNodeId(undefined); }
         return;
@@ -563,10 +564,12 @@ export function TeamworkWorkspace({
 
   // Save workflow to Hub (with local fallback)
   const handleSave = useCallback(async (): Promise<TeamworkWorkflow | undefined> => {
+    if (savingRef.current) return undefined;
     if (!config.name.trim()) {
       setErrorBanner(t("请输入工作流名称"));
       return undefined;
     }
+    savingRef.current = true;
     setSaving(true);
     setErrorBanner("");
     try {
@@ -592,6 +595,7 @@ export function TeamworkWorkspace({
       setErrorBanner(err instanceof Error ? err.message : t("保存工作流失败"));
       return undefined;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }, [config, currentWorkflow, target]);
@@ -2337,14 +2341,16 @@ export function TeamworkWorkspace({
         <CreationDialog
           title={t("有未保存的工作流修改")}
           close={() => setPendingLeaveAction(undefined)}
+          busy={saving}
           closeLabel={t("关闭")}
           showHost={false}
         >
           <p>{t("是否保存当前 Team work 画布的修改？后台正在运行的任务不会因为离开界面而中断。")}</p>
           <footer>
-            <button type="button" onClick={() => setPendingLeaveAction(undefined)}>{t("继续编辑")}</button>
+            <button type="button" disabled={saving} onClick={() => setPendingLeaveAction(undefined)}>{t("继续编辑")}</button>
             <button
               type="button"
+              disabled={saving}
               className="text-danger"
               onClick={() => {
                 const run = pendingLeaveAction.run;
@@ -2357,6 +2363,7 @@ export function TeamworkWorkspace({
             </button>
             <button
               type="button"
+              disabled={saving}
               className="primary"
               onClick={() => {
                 const run = pendingLeaveAction.run;

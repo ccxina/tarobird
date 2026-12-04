@@ -582,15 +582,17 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     }
     const payload = incoming.payload;
     if (!payload) return;
-    const matchingPending = state.hosts.find((entry) => entry.host.publicKey === payload.hubPublicKey && entry.connection?.identity.pendingPairing);
-    setAdhd(false); setManaging(false); setConnections(false);
-    if (matchingPending?.connection) {
-      setPairingFocus(matchingPending.connection.identity.deviceId);
-      selectHost(matchingPending.host.id);
-    }
-    setPairing(true);
-    setDeliveredBrowserImport(incoming);
-  }, [loading, capturedBrowserImport, pairingVisible, state.hosts, selectHost]);
+    leaveTeamworkForNavigation(() => {
+      const matchingPending = entriesRef.current.find(entry => entry.host.publicKey === payload.hubPublicKey && entry.connection?.identity.pendingPairing);
+      setAdhd(false); setManaging(false); setConnections(false);
+      if (matchingPending?.connection) {
+        setPairingFocus(matchingPending.connection.identity.deviceId);
+        selectHost(matchingPending.host.id);
+      }
+      setPairing(true);
+      setDeliveredBrowserImport(incoming);
+    });
+  }, [loading, capturedBrowserImport, pairingVisible, state.hosts, selectHost, leaveTeamworkForNavigation]);
   useEffect(() => {
     if (loading) return;
     const ready = state.hosts.filter((entry) => entry.connection && (!networkHostBlocked(entry, localHostKey) || entry.host.id === historyHostId));
@@ -675,7 +677,10 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       const { conversationId, messageId } = target;
       leaveTeamworkForNavigation(() => {
         if (!entriesRef.current.some(current => current.host.registrationId === entry.host.registrationId
-          && current.connection === entry.connection && !networkHostBlocked(current, pool.localHostKey))) return;
+          && current.connection === entry.connection && !networkHostBlocked(current, pool.localHostKey))) {
+          setError(t("目标主机尚未连接，请在主机管理中重试。"));
+          return;
+        }
         if (adhdRef.current) {
           setBoardNavigation({ hostId: entry.host.id, conversationId, messageId, serial: ++sequence.current });
           return;

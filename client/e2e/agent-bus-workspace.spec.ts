@@ -1,5 +1,6 @@
 import { setListOption } from "./fixtures/mobile.js";
-import { preparePairing } from "./fixtures/pairing-invite.js";
+import { browserPairingLink } from "../src/web-browser.js";
+import { fixtureInvitation, preparePairing } from "./fixtures/pairing-invite.js";
 import { expectOneDisclosure } from "./fixtures/disclosure-assertions.js";
 import { test, expect, type Page } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -181,7 +182,8 @@ test("the desktop Team work entry saves to the paired Hub and reopens from the s
   try {
     const workflowName = "发布检查";
     await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
-    const canvas = page.getByRole("region", { name: "Team work", exact: true });
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
     await expect(canvas).toBeVisible();
     await canvas.getByRole("textbox", { name: "工作流名称" }).fill(workflowName);
     const stored = page.waitForResponse(response =>
@@ -208,7 +210,8 @@ test("notification navigation from Team work preserves an unsaved canvas until t
       cancelable: true, detail: { conversationId: "chat_review" },
     })));
     await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
-    const canvas = page.getByRole("region", { name: "Team work", exact: true });
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
     const name = canvas.getByRole("textbox", { name: "工作流名称" });
     await name.fill("发布草稿");
     await notify();
@@ -216,7 +219,20 @@ test("notification navigation from Team work preserves an unsaved canvas until t
     await prompt.getByRole("button", { name: "继续编辑" }).click({ timeout: 5000 });
     await expect(name).toHaveValue("发布草稿");
     await notify();
-    await prompt.getByRole("button", { name: "保存并离开" }).click();
+    let resumeSave!: () => void;
+    const pausedSave = new Promise<void>(resolve => { resumeSave = resolve; });
+    let saves = 0;
+    await page.route("**/api/teamworks", async route => {
+      if (route.request().method() === "POST") { saves++; await pausedSave; }
+      await route.continue();
+    });
+    const saveAndLeave = prompt.getByRole("button", { name: "保存并离开" });
+    await saveAndLeave.click();
+    try {
+      await expect(saveAndLeave).toBeDisabled();
+      await expect(prompt.getByRole("button", { name: "放弃修改" })).toBeDisabled();
+      await expect.poll(() => saves).toBe(1);
+    } finally { resumeSave(); }
     await expect(canvas).toBeHidden();
     await expect(page.getByRole("article").getByText("测试主机 · 审阅助手的独立记录", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "打开 Team work：发布草稿", exact: true }).click();
@@ -224,6 +240,30 @@ test("notification navigation from Team work preserves an unsaved canvas until t
     await notify();
     await expect(canvas).toBeHidden();
     await expect(prompt).toHaveCount(0);
+    expect(saves).toBe(1);
+  } finally { await f.close(); }
+});
+
+test("an incoming pairing link lets the owner keep an unsaved Team work draft", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const name = page.getByRole("textbox", { name: "工作流名称" });
+    await name.fill("保留草稿");
+    const { invite } = await fixtureInvitation(f.hub);
+    const link = browserPairingLink(f.hub.url, {
+      v: 1, kind: "connect", hubPublicKey: f.hub.auth.publicKey,
+      routes: [{ name: "Direct", url: f.hub.url }], invite,
+    });
+    const openInvite = () => page.evaluate(hash => { window.location.hash = hash; }, new URL(link).hash);
+    await openInvite();
+    const prompt = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    await prompt.getByRole("button", { name: "继续编辑" }).click();
+    await expect(name).toHaveValue("保留草稿");
+    await openInvite();
+    await prompt.getByRole("button", { name: "放弃修改" }).click();
+    await expect(page.getByRole("button", { name: "配对此设备", exact: true })).toBeVisible();
+    await expect(name).toBeHidden();
   } finally { await f.close(); }
 });
 
