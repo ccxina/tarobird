@@ -1075,7 +1075,15 @@ export function renderCoreNotificationCard(
     : ["running", "in_progress"].includes(status ?? "") ? "running" : "unknown";
   return {
     schema: "2.0",
-    ...(background && channelProfile() === "gateway" ? { appBackgroundTask: { version: 1, origin: background.origin, status: backgroundStatus, contentKind: background.contentKind, conversationWork: background.conversationWork } } : {}),
+    ...(background && channelProfile() === "gateway" ? {
+      appBackgroundTask: {
+        version: 1,
+        origin: background.origin,
+        status: backgroundStatus,
+        ...(background.contentKind ? { contentKind: background.contentKind } : {}),
+        ...(background.conversationWork ? { conversationWork: true } : {}),
+      },
+    } : {}),
     config: { update_multi: true, summary: { content: headerText } },
     body: {
       direction: "vertical",
