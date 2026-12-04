@@ -909,6 +909,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private stderrSeenChars = 0;
   private stdoutDiagnosticTail = "";
   private childGeneration = 0;
+  private historyLegacyItemsGeneration?: number;
   private readonly interactiveRequests = new Map<JsonRpcId, { threadId: string; controller: AbortController; resolved: boolean }>();
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRequest>();
@@ -1578,10 +1579,25 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private async listHistoryTurns(threadId: string, signal?: AbortSignal): Promise<Array<{ id: string; status: string }>> {
     const turns: Array<{ id: string; status: string }> = [];
     let cursor: string | undefined;
+    const generation = this.childGeneration;
+    const options = { timeoutMs: this.threadReadTimeoutMs, ...(signal ? { signal } : {}) };
     for (let page = 0; page < HISTORY_TURN_MAX_PAGES; page++) {
-      const result = await this.request("thread/turns/list", {
-        threadId, sortDirection: "asc", limit: HISTORY_TURN_PAGE_SIZE, ...(cursor ? { cursor } : {}),
-      }, { timeoutMs: this.threadReadTimeoutMs, ...(signal ? { signal } : {}) }) as { data?: unknown; nextCursor?: unknown } | null;
+      const params = { threadId, sortDirection: "asc", limit: HISTORY_TURN_PAGE_SIZE, ...(cursor ? { cursor } : {}) };
+      const read = (includeItemsView: boolean) => this.request("thread/turns/list", {
+        ...params, ...(includeItemsView ? { itemsView: "notLoaded" } : {}),
+      }, options) as Promise<{ data?: unknown; nextCursor?: unknown } | null>;
+      let result;
+      if (this.historyLegacyItemsGeneration === generation) result = await read(false);
+      else {
+        try { result = await read(true); }
+        catch (error) {
+          // Only a native invalid-parameter reply can opt a legacy child out.
+          if (this.childGeneration !== generation || signal?.aborted || !(error instanceof CodexAppServerReplyError)
+            || error.jsonRpcCode !== -32602 && !/unknown field.*itemsView/i.test(error.message)) throw error;
+          result = await read(false);
+          if (this.childGeneration === generation) this.historyLegacyItemsGeneration = generation;
+        }
+      }
       if (!Array.isArray(result?.data)) throw new Error("Invalid Codex thread/turns/list response");
       for (const turn of result.data as Array<{ id?: unknown; status?: unknown } | null>) {
         if (typeof turn?.id !== "string" || !turn.id || typeof turn.status !== "string") throw new Error("Invalid Codex thread/turns/list response");
