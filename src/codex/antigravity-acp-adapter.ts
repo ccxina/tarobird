@@ -204,6 +204,11 @@ type PromptEntry = {
   admission?: (result: Admission | undefined) => void;
 };
 
+type TurnWatchdog = {
+  kind: "foreground" | "silent_wait";
+  timer: ReturnType<typeof setTimeout>;
+};
+
 type Turn = {
   wholeTurnApproval: boolean;
   worker: Worker;
@@ -237,7 +242,7 @@ type Turn = {
   stopKillOptions?: { graceMs: number };
   stopTimer?: ReturnType<typeof setTimeout>;
   totalTimer?: ReturnType<typeof setTimeout>;
-  inactivityTimer?: ReturnType<typeof setTimeout>;
+  watchdog?: TurnWatchdog;
   abortCleanup?: () => void;
   timeoutsDisabled: boolean;
   done: boolean;
@@ -347,6 +352,7 @@ const DEFAULT_IDLE_WORKER_TTL_MS = 2 * 60 * 60_000;
 const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60_000;
 export const ANTIGRAVITY_ACP_TURN_TIMEOUT_MS = 6 * 60 * 60_000;
 export const ANTIGRAVITY_ACP_INACTIVITY_TIMEOUT_MS = 30 * 60_000;
+const ANTIGRAVITY_ACP_SILENT_WAIT_TIMEOUT_MS = ANTIGRAVITY_ACP_TURN_TIMEOUT_MS;
 export const ANTIGRAVITY_ACP_SWARM_MAX_DURATION_MS = 6 * 60 * 60_000;
 const STOPPED_BY_USER = "Task was stopped by user";
 const DEFAULT_STEER_ADMISSION_TIMEOUT_MS = 10_000;
@@ -355,6 +361,7 @@ const MAX_NATIVE_COMMANDS = 500;
 const MAX_FINISHED_TOOLS_PER_WORKER = 512;
 /** Orchestration tools whose child agents/workflows/timers run inside `agy` without emitting parent ACP updates. */
 const SILENT_LONG_RUNNING_TOOLS = new Set(["run_workflow", "invoke_subagent", "schedule"]);
+const QUESTION_TOOLS = new Set(["AskUserQuestion", "ask_user_question", "ask_question"]);
 
 /** True only when a tool carries explicit async/background/delegation evidence so an ordinary
  * foreground tool followed by the turn's first `usage_update` never pauses inactivity monitoring. */
@@ -369,7 +376,7 @@ function isExplicitBackgroundTool(tool: ToolState): boolean {
 
 function spawnsReactiveSubagent(tool: ToolState): boolean {
   const name = tool.name || tool.title || "";
-  // Swarm lifecycle is tracked separately via `worker.swarm` + `onInactivityTimeout`
+  // Swarm lifecycle is tracked separately via `worker.swarm` + `onTurnWatchdog`
   // so permanently paused/waiting swarms still time out instead of bypassing inactivity.
   return name === "invoke_subagent";
 }
@@ -2146,7 +2153,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private armTimers(turn: Turn): void {
     if (turn.timeoutsDisabled) return;
     this.armTotalTimeout(turn);
-    this.resetInactivity(turn);
+    this.syncTurnWatchdog(turn, true);
   }
 
   private armTotalTimeout(turn: Turn): void {
@@ -2169,18 +2176,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     await this.closeWorker(turn.worker, new Error(`Antigravity ACP turn timed out after ${Math.max(1, Math.round(this.turnTimeoutMs! / 60_000))} minutes`));
   }
 
-  /**
-   * True when this turn is legitimately waiting without parent ACP stream updates:
-   * awaiting a user permission decision, waiting on its own background tools /
-   * multi-agent orchestration tools (`run_workflow`, `invoke_subagent`, `schedule`),
-   * or sitting in `agy`'s reactive wakeup wait after spawning an async subagent.
-   * Unrelated background tools from earlier turns do not suppress this turn's watchdog.
-   */
+  /** The longer quiet window is for this turn's own delegated work. */
   private hasSilentLongRunningWait(turn: Turn): boolean {
-    const worker = turn.worker;
-    if (worker.pendingPermissions > 0) return true;
     let hasForegroundTool = false;
-    for (const tool of worker.tools.values()) {
+    for (const tool of turn.worker.tools.values()) {
       if (tool.status !== "pending" && tool.status !== "in_progress") continue;
       if (tool.turn !== turn) continue;
       if (tool.background || SILENT_LONG_RUNNING_TOOLS.has(tool.name || tool.title || "")) return true;
@@ -2189,37 +2188,40 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     return !hasForegroundTool && turn.hasAsyncSubagent && turn.awaitingReactiveWake;
   }
 
-  /** Start or restart the inactivity countdown from zero (only on verifiable turn progress or wait exit). */
-  private resetInactivity(turn: Turn): void {
-    if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
-    turn.inactivityTimer = undefined;
-    if (turn.done || turn.timeoutsDisabled || !this.inactivityTimeoutMs || this.inactivityTimeoutMs <= 0) return;
-    if (this.hasSilentLongRunningWait(turn)) return;
-    turn.inactivityTimer = setTimeout(() => {
-      void this.onInactivityTimeout(turn);
-    }, this.inactivityTimeoutMs);
-    turn.inactivityTimer.unref?.();
+  private clearTurnWatchdog(turn: Turn): void {
+    if (turn.watchdog) clearTimeout(turn.watchdog.timer);
+    turn.watchdog = undefined;
   }
 
-  /** Pause inactivity during legitimate silent waits and resume when exiting one,
-   * without extending an already-running countdown on non-progress notifications. */
-  private syncInactivity(turn: Turn): void {
-    if (turn.done || turn.timeoutsDisabled || !this.inactivityTimeoutMs || this.inactivityTimeoutMs <= 0 || this.hasSilentLongRunningWait(turn)) {
-      if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
-      turn.inactivityTimer = undefined;
+  /** Select the foreground or silent-wait budget. Only verified progress or
+   * entering a different wait state starts a new countdown. User decisions
+   * pause both watchdogs. The wall-clock and swarm ceilings are independent. */
+  private syncTurnWatchdog(turn: Turn, restart = false): void {
+    if (turn.done || turn.stopRequested || turn.timeoutsDisabled || turn.worker.pendingPermissions > 0 ||
+      !this.inactivityTimeoutMs || this.inactivityTimeoutMs <= 0) {
+      this.clearTurnWatchdog(turn);
       return;
     }
-    if (!turn.inactivityTimer) {
-      this.resetInactivity(turn);
-    }
+    const kind = this.hasSilentLongRunningWait(turn) ? "silent_wait" : "foreground";
+    if (!restart && turn.watchdog?.kind === kind) return;
+    this.clearTurnWatchdog(turn);
+    const timeoutMs = kind === "silent_wait" ? ANTIGRAVITY_ACP_SILENT_WAIT_TIMEOUT_MS : this.inactivityTimeoutMs;
+    const watchdog: TurnWatchdog = { kind, timer: setTimeout(() => {
+      void this.onTurnWatchdog(turn, watchdog, timeoutMs);
+    }, timeoutMs) };
+    turn.watchdog = watchdog;
+    watchdog.timer.unref?.();
   }
 
-  /** Pause inactivity only while swarm work is genuinely executing and within the hard total ceiling.
-   * Permanently `paused` (quota-exhausted) or all-`waiting` idle swarms do not bypass inactivity timeout. */
-  private async onInactivityTimeout(turn: Turn): Promise<void> {
-    if (turn.done || turn.stopRequested || turn.worker.removed) return;
-    if (await this.hasGenuinelyActiveSwarmWithinCap(turn.worker)) {
-      this.resetInactivity(turn);
+  private async onTurnWatchdog(turn: Turn, watchdog: TurnWatchdog, timeoutMs: number): Promise<void> {
+    const current = () => !turn.done && !turn.stopRequested && !turn.worker.removed && !turn.worker.closing
+      && turn.worker.turn === turn && turn.watchdog === watchdog;
+    if (!current()) return;
+    const swarmWorking = await this.hasGenuinelyActiveSwarmWithinCap(turn.worker);
+    // The swarm read can overlap verified progress, an approval, or Stop.
+    if (!current()) return;
+    if (swarmWorking) {
+      this.syncTurnWatchdog(turn, true);
       return;
     }
     if (turn.worker.swarm?.active && !turn.worker.swarm.stoppedByUser && !turn.worker.swarm.timedOut) {
@@ -2231,17 +2233,20 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         return;
       }
     }
-    await this.closeWorker(turn.worker, new Error(`Antigravity ACP turn became inactive after ${Math.max(1, Math.round(this.inactivityTimeoutMs! / 60_000))} minutes`));
+    const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
+    const detail = watchdog.kind === "silent_wait" ? " without progress during background or delegated work" : "";
+    await this.closeWorker(turn.worker, new Error(`Antigravity ACP turn became inactive after ${minutes} minutes${detail}`));
   }
 
   private clearTimers(turn: Turn): void {
-    for (const timer of [turn.totalTimer, turn.inactivityTimer, turn.stopTimer]) if (timer) clearTimeout(timer);
-    turn.totalTimer = turn.inactivityTimer = turn.stopTimer = undefined;
+    this.clearTurnWatchdog(turn);
+    for (const timer of [turn.totalTimer, turn.stopTimer]) if (timer) clearTimeout(timer);
+    turn.totalTimer = turn.stopTimer = undefined;
   }
 
   private markTurnProgress(worker: Worker, turn: Turn | null | undefined): void {
     worker.lastActivityAt = Date.now();
-    if (turn && worker.turn === turn && !turn.done) this.resetInactivity(turn);
+    if (turn && worker.turn === turn && !turn.done) this.syncTurnWatchdog(turn, true);
   }
 
   protected emit(turn: Turn, event: EngineStreamEvent): void {
@@ -2394,7 +2399,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       // Only verifiable turn progress resets the inactivity countdown; non-progress
       // notifications (e.g. heartbeats or unchanged status) only sync wait pauses.
       if (madeProgress) this.markTurnProgress(worker, turn);
-      else this.syncInactivity(turn);
+      else this.syncTurnWatchdog(turn);
     }
   }
 
@@ -2645,25 +2650,33 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const toolCall = request.toolCall as unknown as Record<string, unknown>;
     const trackedTool = typeof toolCall.toolCallId === "string" ? worker.tools.get(toolCall.toolCallId) : undefined;
     const workerName = extractWorkerAttribution(request, trackedTool?.workerName);
-    const rawName = typeof toolCall.name === "string" && toolCall.name ? toolCall.name : typeof toolCall.title === "string" && toolCall.title ? toolCall.title : "Antigravity tool";
-    const rawInputRecord = asRecord(toolCall.rawInput);
-    const isQuestion = rawName === "AskUserQuestion" || rawName === "ask_user_question" || Array.isArray(rawInputRecord?.questions);
-    const toolName = isQuestion ? "AskUserQuestion" : rawName;
+    const trackedName = trackedTool?.turn === turn ? trackedTool.name : undefined;
+    const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+    const name = (typeof toolCall.name === "string" && toolCall.name) || trackedName || title || "Antigravity tool";
+    const isQuestion = QUESTION_TOOLS.has(name);
+    const nativeQuestion = isQuestion && Array.isArray(asRecord(toolCall.rawInput)?.questions);
+    const toolName = isQuestion ? "AskUserQuestion" : name;
     const allow = option("allow_once");
-    const questionInput = isQuestion && !Array.isArray(rawInputRecord?.questions)
-      ? {
-          questions: [{
-            question: (typeof toolCall.title === "string" && toolCall.title.trim()) || "Choose an option.",
-            header: workerName ? `${workerName}` : "Question",
-            multi_select: false,
-            options: request.options.filter((opt) => opt.kind === "allow_once" || opt.kind === "allow_always").map((opt) => ({ label: opt.name })),
-          }],
-        }
-      : (toolCall.rawInput ?? {});
+    const choicePrompt = isQuestion && !nativeQuestion ? title || "Choose an option." : undefined;
+    const choices = choicePrompt ? request.options.filter(opt =>
+      (opt.kind === "allow_once" || opt.kind === "allow_always") && Boolean(opt.name.trim()),
+    ) : [];
+    if (choicePrompt && !choices.length) {
+      return reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } };
+    }
+    const questionInput = choicePrompt ? {
+      questions: [{
+        question: choicePrompt,
+        header: workerName ?? "Question",
+        multi_select: false,
+        allowFreeText: false,
+        options: choices.map(opt => ({ label: opt.name })),
+      }],
+    } : (toolCall.rawInput ?? {});
     const approval: EngineApprovalRequest = {
       engine: "antigravity",
       toolName,
-      toolInput: isQuestion ? questionInput : (toolCall.rawInput ?? {}),
+      toolInput: questionInput,
       ...(workerName ? { workerName } : {}),
       cwd: worker.workspacePath,
       sessionId: worker.sessionId!,
@@ -2692,7 +2705,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       this.emit(turn, { type: "permission_request", toolName, toolInput: approval.toolInput, toolUseId: toolCall.toolCallId, sessionId: worker.sessionId! });
     }
     worker.pendingPermissions += 1;
-    this.syncInactivity(turn);
+    this.syncTurnWatchdog(turn);
     let decision: EngineApprovalDecision;
     try {
       decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
@@ -2704,14 +2717,21 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     if (turn.done || turn.stopRequested || worker.removed || worker.closing) return { outcome: { outcome: "cancelled" } };
     if (decision.behavior === "allow") {
-      if (isQuestion) {
+      let selected = allow;
+      if (choicePrompt) {
         const answers = asRecord(asRecord(decision.updatedInput)?.answers);
-        const firstAnswer = answers ? Object.values(answers).find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim() : undefined;
-        const matched = firstAnswer ? request.options.find((opt) => opt.name.trim().toLowerCase() === firstAnswer.toLowerCase()) : undefined;
-        if (matched) return { outcome: { outcome: "selected", optionId: matched.optionId }, ...(decision.updatedInput !== undefined ? { _meta: { updatedInput: decision.updatedInput } } : {}) } as RequestPermissionResponse;
-        if (allow) return { outcome: { outcome: "selected", optionId: allow }, ...(decision.updatedInput !== undefined ? { _meta: { updatedInput: decision.updatedInput } } : {}) } as RequestPermissionResponse;
-      } else if (allow) {
-        return { outcome: { outcome: "selected", optionId: allow } };
+        const answer = answers && Object.hasOwn(answers, choicePrompt) ? answers[choicePrompt] : undefined;
+        const label = typeof answer === "string" ? answer.trim().toLowerCase() : "";
+        const matching = label ? choices.filter(opt => opt.name.trim().toLowerCase() === label) : [];
+        selected = matching.length === 1 ? matching[0]!.optionId : undefined;
+      }
+      // On a native questionnaire, allow_once submits the form. Its labels
+      // are transport verbs and bear no relationship to the answer text.
+      if (selected) {
+        return {
+          outcome: { outcome: "selected", optionId: selected },
+          ...(isQuestion && decision.updatedInput !== undefined ? { _meta: { updatedInput: decision.updatedInput } } : {}),
+        } as RequestPermissionResponse;
       }
     }
     if (decision.behavior === "deny") turn.declinedAt = turn.text.length;
@@ -2880,7 +2900,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       abortSignal: turn.approvals.signal,
     };
     worker.pendingPermissions += 1;
-    this.syncInactivity(turn);
+    this.syncTurnWatchdog(turn);
     let decision: EngineApprovalDecision;
     try {
       decision = await raceAbort<EngineApprovalDecision>(() => ask(approval), turn.approvals.signal, () => ({ behavior: "deny" }));
