@@ -345,6 +345,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
     : state.rtcHdDecoderUnavailable ? t("此查看端未确认当前尺寸的高清 UDP 解码")
     : hdNotNegotiated ? t("本次会话未协商高清 UDP")
     : udpConnected ? t("已连通")
+    : state.controlling && state.inputTransport === "tcp" && state.rtcProgress === "waiting" ? t("本轮控制使用 TCP")
     : udpProgressLabel(state.rtcProgress);
   useEffect(() => {
     viewer.current?.setRoute(activeRoute, { udpRequested: udpEnabled });
@@ -393,7 +394,7 @@ export function RemoteScreenPanel({connection,hostName,visible,close,openSetting
             :<button key="control-start" data-screen-control="start" className="screen-rail-labeled screen-rail-control" aria-label={t("开始控制")} disabled={!state.fresh} onMouseDown={onControlStartMouseDown} onKeyDown={()=>{syntheticStartMouseDown.current=false;}} onClick={e=>activateControlStart(e,wakeLabel)}><span className="screen-rail-icon"><MousePointer2 size={19}/></span><span className="screen-rail-label" aria-hidden="true">{rail.control}</span></button>)}
       </div>
     </div>}
-    <p className={landscape?"screen-state screen-status-label":"screen-state"} role="status" data-faded={landscape&&calm&&!labelAwake?"":undefined} data-alert={landscape&&attention?"":undefined}>{landscape?statusLabel:<>{fullscreen.error??stateText}{!error&&!statusError&&!state.reason&&state.fresh&&state.width&&<span className="screen-resolution"> · {state.width} × {state.height}</span>}{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}</>}</p>
+    <p className={landscape?"screen-state screen-status-label":"screen-state"} role="status" data-faded={landscape&&calm&&!labelAwake?"":undefined} data-alert={landscape&&attention?"":undefined}>{landscape?statusLabel:<>{fullscreen.error??stateText}{!mobile&&state.controlling&&state.inputTransport&&<span className="screen-resolution"> · {state.inputTransport==="udp_datachannel"?"UDP":"TCP"}</span>}{!error&&!statusError&&!state.reason&&state.fresh&&state.width&&<span className="screen-resolution"> · {state.width} × {state.height}</span>}{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}</>}</p>
     {!landscape&&settingsShown&&<p className="screen-state"><button onClick={openSettings}>{t("屏幕控制设置")}</button></p>}
     {landscape&&(error==="screen_quality_unsupported"||settingsShown)&&<div className="screen-status-actions">{error==="screen_quality_unsupported"&&<button onClick={legacyConnect}>{t("以默认画质连接")}</button>}{settingsShown&&<button onClick={openSettings}>{t("屏幕控制设置")}</button>}</div>}
     {tools&&<div className="screen-tools-popover" role="region" aria-label={t("屏幕更多操作")}>

@@ -667,6 +667,21 @@ test("viewer distinguishes an enabled UDP policy from an idle or TCP-only qualit
   await expect(overlay).not.toContainText("UDP 未连通");
 });
 
+test("early control over TCP shows its transport even with the overlay closed", async ({ page }) => {
+  await page.getByRole("button", { name: "断开", exact: true }).click();
+  await page.evaluate(() => {
+    const fixture = (window as any).screenFixture;
+    fixture.hostUdpStatus = { enabled: true, state: "fallback_tcp", route: "tcp_vps_relay" };
+    fixture.holdRelayLease = true;
+  });
+  await page.getByRole("button", { name: "连接屏幕", exact: true }).click();
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+  await expect(page.locator(".screen-state[role=status]")).toContainText("TCP");
+  await page.getByRole("button", { name: "屏幕更多操作", exact: true }).click();
+  await expect(page.getByText("本轮控制使用 TCP", { exact: true })).toBeVisible();
+});
+
 for (const quality of ["balanced", "qhd", "sharp"]) {
 test(`watching at ${quality} distinguishes UDP negotiation in progress from a relay lease rejection`, async ({ page }) => {
   await page.getByRole("button", { name: "断开", exact: true }).click();
