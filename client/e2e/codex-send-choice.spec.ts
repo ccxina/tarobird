@@ -203,3 +203,82 @@ test('receipt recovery owns submission so repeated Enter cannot create duplicate
     await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
   } finally { release(); await page.close(); await f.close(); }
 });
+
+test('opening a Workbench whiteboard keeps Codex Add selectable, preserves board context, and still queues attachments', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const f = await codexSendChoiceFixture();
+  try {
+    const input = await open(page, f), send = page.getByRole('button', { name: '发送消息', exact: true });
+    const current = page.getByRole('radio', { name: /^(补充当前|补充)$/ });
+    const next = page.getByRole('radio', { name: /^(排到下一轮|排队)$/ });
+    const draftText = '请直接更新当前打开的白板标题';
+
+    // With Workbench closed, plain text leaves Add and Queue both selectable.
+    await input.fill(draftText);
+    await expect(current).toBeEnabled();
+    await expect(next).toBeEnabled();
+    await expect(next).toBeChecked();
+
+    // Open Workbench and open a whiteboard tab without altering the turn or draft.
+    await page.getByRole('button', { name: '工作台', exact: true }).click();
+    const panel = page.getByRole('complementary', { name: '工作台', exact: true });
+    await expect(panel).toBeVisible();
+    await panel.getByRole('button', { name: '白板', exact: true }).click();
+    await expect(panel.locator('.workbench-canvas')).toBeVisible();
+    await expect(input).toHaveValue(draftText);
+
+    // Add stays selectable alongside Queue; choosing Add delivers once into the current turn with board context.
+    await expect(current).toBeEnabled();
+    await expect(next).toBeEnabled();
+    await current.check();
+    await expect(current).toBeChecked();
+    await send.click();
+    await expect(input).toHaveValue('');
+    await expect.poll(() => f.inputs.length).toBe(1);
+    expect(f.turns).toHaveLength(1);
+    await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
+    expect(f.inputs[0]).toContain('"kind":"whiteboard"');
+    expect(f.inputs[0]).toContain('"tabId":');
+    expect(f.inputs[0]).toContain(draftText);
+
+    // Verify the Hub froze the matching open whiteboard context on the steering record.
+    const stored = await f.hub.store.db.get<{ value: string }>(
+      "SELECT value FROM meta WHERE key LIKE 'workbench-context:%' ORDER BY rowid DESC LIMIT 1",
+    );
+    expect(stored).toBeTruthy();
+    expect(JSON.parse(stored!.value)).toMatchObject({ kind: 'whiteboard', target: { tabId: expect.any(String), windowId: expect.any(String) } });
+
+    // Queue still sends to the next turn when explicitly selected with the whiteboard open.
+    await next.check();
+    await input.fill('下一轮再整理白板摘要');
+    await send.click();
+    await expect(input).toHaveValue('');
+    await expect(page.getByRole('button', { name: '管理待执行消息，共 1 条', exact: true })).toBeVisible();
+    expect(f.inputs).toHaveLength(1);
+    expect(f.turns).toHaveLength(1);
+
+    // Inputs that genuinely require queuing (e.g., attachments) still disable Add and force Queue.
+    await current.check();
+    await expect(current).toBeChecked();
+    await page.locator('input.attachment-picker-input').setInputFiles({ name: 'spec.txt', mimeType: 'text/plain', buffer: Buffer.from('attachment requires next turn') });
+    await expect(current).toBeDisabled();
+    await expect(next).toBeChecked();
+    await page.getByRole('button', { name: /移除.*spec\.txt/ }).click();
+    await expect(current).toBeEnabled();
+
+    // Closing Workbench keeps Add selectable and delivers plain text without board context metadata.
+    await page.getByRole('button', { name: '工作台', exact: true }).click();
+    await expect(panel).toBeHidden();
+    await expect(current).toBeEnabled();
+    await current.check();
+    await input.fill('关闭白板后的普通补充');
+    await send.click();
+    await expect.poll(() => f.inputs.length).toBe(2);
+    expect(f.inputs[1]).toBe('关闭白板后的普通补充');
+
+    // Finishing turn 1 advances to the queued turn 2.
+    f.finish();
+    await expect.poll(() => f.turns.length).toBe(2);
+    expect(f.turns[1]).toContain('下一轮再整理白板摘要');
+  } finally { await page.close(); await f.close(); }
+});

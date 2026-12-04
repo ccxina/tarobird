@@ -20,7 +20,7 @@ import { WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, workbenchRequestSc
 import { WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY } from "../client-protocol/workbench-design.js";
 import { PAIRING_INVITES_PATH, PAIRING_INVITE_REVOKE_PATH } from "../client-protocol/pairing-invites.js";
 import { ConversationBatchOperations } from './conversation-batch.js';
-import { nativeInputControlRequestSchema } from "../client-protocol/steering.js";
+import { nativeInputControlRequestSchema, STEERING_WORKBENCH_CAPABILITY } from "../client-protocol/steering.js";
 import { NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, nativeInputControlResultSchema } from "../client-protocol/native-input.js";
 import { STEERING_OUTCOME_CAPABILITY } from "../client-protocol/steering-outcome.js";
 import { HubEngineSettings } from "./engine-settings.js";
@@ -180,7 +180,7 @@ function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(me
   const { workbench, ...rest } = metadata, { openTarget: _opener, ...context } = workbench;
   return (workbenchOpenerOnly(workbench) ? rest : { ...rest, workbench: context }) as T;
 }
-type BotConnection = { canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
+type BotConnection = { canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
 type Rpc = { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
 export interface HubTlsListener { exposure?: ListenerExposure; host: string; port: number; tls: TlsOptions; managed?: boolean }
 export interface HubServerOptions { pluginArtifactsDir?: string; voiceSettings?: HubVoiceSettings; asrSetup?: QwenAsrSetup; /** Internal lease duration override for isolated tests. */ drainLeaseMs?: number; /** Max silence before a foreground client socket stops suppressing pushes. */ foregroundTimeoutMs?: number; relaySources?: RelaySources; screenUdpRelay?: ConstructorParameters<typeof HubRemoteScreen>[4]; exposure?: ListenerExposure; maxFileBytes?: number; managedBots?: BotManagerOptions; hostResourcesSampler?: () => Promise<OsProcessSample[]>; hostResourcesBotPids?: () => Map<string, number>; hostResourcesTurnPids?: (botId: string) => ReadonlyMap<string, readonly number[]> | undefined; hostResourcesKillPid?: (pid: number) => Promise<void>; hostResourcesStopBotTurn?: (botId: string, conversationId: string, userId: string) => Promise<boolean>; hostResourcesDesktopAppPid?: number | (() => number | undefined); hostResourcesSampleCacheTtlMs?: number; hostResourcesNow?: () => number; hostTerminalSpawner?: (options: { cwd: string; cols: number; rows: number }) => Promise<TerminalProcessHandle>; hostTerminalDefaultWorkspace?: string; hostTerminalIdleTimeoutMs?: number; stateDir: string; host?: string; port?: number; tls?: TlsOptions; instancePort?: number; edgePort?: number; tlsListeners?: HubTlsListener[]; push?: PushConfig; origins?: string[]; clientDir?: string; googleDocs?: () => Promise<GoogleDocs>; onWarning?: (code: string) => void; networkExchange?: typeof exchangeNetworkPeer }
@@ -241,7 +241,7 @@ export class HubServer {
   readonly canvasAgent: CanvasAgentBroker;
   /** /steer calls awaiting their Bot, by steering record. A review turn may
    * begin once, only while its own call is in flight on the same socket. */
-  private readonly steersInFlight = new Map<string, { botId: string; conversationId: string; connection: BotConnection; calls: number; begun: boolean; ended: boolean }>();
+  private readonly steersInFlight = new Map<string, { botId: string; conversationId: string; connection: BotConnection; calls: number; begun: boolean; ended: boolean; openWorkbench?: boolean }>();
   /** Native review turns started from a steering record: live until the
    * Gateway ends them or its socket closes. Records never self-authorize. */
   private readonly nativeTurns = new Map<string, { botId: string; conversationId: string; connection: BotConnection }>();
@@ -1714,7 +1714,7 @@ export class HubServer {
           botId = frame.botId; if (frame.capabilities?.includes(FRAGMENT_CAPABILITY)) this.fragmentSockets.add(ws); clearTimeout(timeout); this.bots.get(botId)?.ws.close(4000, "replaced");
           const queueAdvertised = frame.capabilities?.includes(PROMPT_QUEUE_CAPABILITY) ?? false;
           const queueCapable = queueAdvertised && supportsPromptQueueEngine(frame.engine);
-          const connection: BotConnection = { canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
+          const connection: BotConnection = { canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
           // Reserve socket ownership before awaiting SQLite. Concurrent hellos
           // must replace this exact socket, not both replace its predecessor.
           this.bots.set(botId, connection);
@@ -1722,7 +1722,7 @@ export class HubServer {
           const ownsConnection = () => active() && this.bots.get(botId!) === connection;
           if (!await new HubPromptQueue(this.store).registerWorker(botId, queueCapable, ownsConnection, frame) || !ownsConnection()) return;
           connection.ready = true;
-          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, SWARM_TASKS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY] });
+          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, SWARM_TASKS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY] });
           // Never await RPC results in this socket's frame chain: its result
           // frames are handled by that same chain after hello completes.
           if (connection.history) this.trackTask(this.conversationHistory.recoverBot(botId).catch(() => this.options.onWarning?.("history_recovery_failed")));
@@ -1837,6 +1837,32 @@ export class HubServer {
     if (truncated) throw new HubError("workbench_input_pending", 409);
     return actor.context;
   }
+  /** Latest non-opener Workbench context frozen by an accepted explicit steer
+   * bound to this live run (issue #336), so mid-turn follow-ups preserve an
+   * open board target for workbench.context and target-less workbench.command.
+   * Fails closed with workbench_input_pending while an open-board steer is
+   * in flight or its outcome is uncertain so queries never fall back to an old board. */
+  private async latestSteeringWorkbenchContext(botId: string, actor: WorkbenchActor): Promise<WorkbenchContext | undefined> {
+    for (const [id, flight] of this.steersInFlight) {
+      if (flight.botId === botId && flight.conversationId === actor.conversationId && id !== actor.sourceMessageId && flight.openWorkbench) {
+        throw new HubError("workbench_input_pending", 409);
+      }
+    }
+    const { inputs, truncated } = await this.store.runInputs(actor.sourceMessageId!);
+    for (const input of inputs.reverse()) {
+      const control = input.blocks.find(block => block.type === "steering");
+      if (!control || control.botId !== botId || control.mode || control.outcome === "rejected" || control.application?.status === "dropped") continue;
+      if (input.authorId !== actor.userId || input.conversationId !== actor.conversationId) continue;
+      const metadata = await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, input.id));
+      if (!metadata.workbenchContextOmitted && (!metadata.workbench || workbenchOpenerOnly(metadata.workbench))) continue;
+      if (control.outcome !== "accepted") throw new HubError("workbench_input_pending", 409);
+      if (input.status === "deleted" || await this.store.db.serial(() => this.store.db.get("SELECT 1 FROM message_deletions WHERE message_id=? AND user_id=?", [input.id, actor.userId]))) throw new HubError("workbench_context_unavailable", 409);
+      if (metadata.workbenchContextOmitted) throw new HubError("workbench_context_unavailable", 409);
+      return metadata.workbench;
+    }
+    if (truncated) throw new HubError("workbench_input_pending", 409);
+    return undefined;
+  }
   /** Called in the database queue on both the HTTP and authenticated worker paths. */
   private async authorizePiSession(botId: string, conversationId: string, userId: string): Promise<boolean> {
     await this.store.requireOwner(userId);
@@ -1890,10 +1916,11 @@ export class HubServer {
       const input = z.object({ conversationId: idSchema, contextMessageId: idSchema, requestId: idSchema.optional(), request: workbenchRequestSchema.optional() }).strict().parse(params);
       const actor = await this.workbenchBotActor(botId, input.conversationId, input.contextMessageId);
       if (method === "workbench.cancel") { if (!input.requestId) throw new HubError("invalid_request"); await this.workbench.cancelRequest(actor, input.requestId); return null; }
-      if (method === "workbench.context") return actor.context ?? null;
+      if (method === "workbench.context") return (await this.latestSteeringWorkbenchContext(botId, actor)) ?? actor.context ?? null;
       if (method === "workbench.targets") return this.workbench.list(actor);
       if (!input.request) throw new HubError("invalid_request");
       if (input.request.operation === "design.open") actor.context = await this.adoptedOpenContext(botId, actor);
+      else if (!input.request.target) actor.resolveContext = async () => (await this.latestSteeringWorkbenchContext(botId, actor)) ?? actor.context;
       return this.workbench.request(actor, input.request);
     }
     if (method === "queue.take") {
@@ -2801,11 +2828,13 @@ export class HubServer {
           const { nativeInput, targetKind: _targetKind, ...legacy } = status;
           await reply(200, this.bots.get(botId)?.nativeInput ? status : legacy); return;
         }
-        // Only a new native input freezes the sender's own visible opener; a
-        // retry of a saved input keeps its original context unvalidated.
+        // A new native input (`mode: "message"`) freezes only the sender's visible
+        // opener; an explicit in-turn steer may also freeze an open Workbench tab
+        // (never an explicit `imageEdit` payload). Retries keep saved context unvalidated.
         const context = input.workbench;
         if (context && !await serial(() => this.store.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [userId, input.requestId]))) {
-          if (!workbenchOpenerOnly(context) || Object.keys(context).length !== 2) throw new HubError("invalid_workbench_context", 400);
+          if (context.imageEdit) throw new HubError("invalid_workbench_context", 400);
+          if (input.mode === "message" && (!workbenchOpenerOnly(context) || Object.keys(context).length !== 2)) throw new HubError("invalid_workbench_context", 400);
           await this.workbench.validateContext(userId, conversationId, context, session.deviceId);
         }
         const { message, created } = await this.store.beginSteeringRecord(userId, { ...input, conversationId }, async created => { await validateInQueue(); if (created && context) this.workbench.assertContextActive(userId, conversationId, context); });
@@ -2821,18 +2850,24 @@ export class HubServer {
         // A review-capable worker gets this exact record's ID: an input to a
         // background-review target becomes a new turn replying to it.
         const exact = prior.mode && this.bots.get(botId)?.nativeReviewInput ? { messageId: message.id } : {};
-        // In flight until its run binding is durable: design.open waits meanwhile.
+        const storedWorkbench = context ? await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)) : undefined;
+        const openSteerContext = !prior.mode && storedWorkbench?.workbench && !workbenchOpenerOnly(storedWorkbench.workbench) && !storedWorkbench.workbenchContextOmitted ? storedWorkbench.workbench : undefined;
+        const hasOpenWorkbench = Boolean(openSteerContext || !prior.mode && storedWorkbench?.workbenchContextOmitted);
+        // In flight until its run binding is durable: design.open and open-board
+        // workbench queries wait meanwhile rather than falling back to an old board.
         const connection = this.bots.get(botId), current = this.steersInFlight.get(message.id);
-        const flight = current && current.connection === connection ? current : { botId, conversationId, connection: connection!, calls: 0, begun: false, ended: false };
+        const flight = current && current.connection === connection ? current : { botId, conversationId, connection: connection!, calls: 0, begun: false, ended: false, openWorkbench: hasOpenWorkbench };
+        if (hasOpenWorkbench) flight.openWorkbench = true;
         if (connection) { flight.calls++; this.steersInFlight.set(message.id, flight); }
+        const steerWorkbench = connection?.steeringWorkbench && openSteerContext ? { workbench: openSteerContext } : {};
         try {
-          try { result = steerResultSchema.parse(await this.callBot(botId, "steer", { conversationId, userId, requestId: input.requestId, targetId: input.targetId, text: input.text, ...(prior.mode ? { mode: prior.mode } : {}), ...exact })); }
+          try { result = steerResultSchema.parse(await this.callBot(botId, "steer", { conversationId, userId, requestId: input.requestId, targetId: input.targetId, text: input.text, ...(prior.mode ? { mode: prior.mode } : {}), ...exact, ...steerWorkbench })); }
           catch { result = { outcome: "unknown", reason: "uncertain" } as const; }
           const { sourceMessageId: runSource, ...outcome } = result;
           // design.open must not reach the run's old device once this input may
-          // be part of it. A reported run, or without one every live run of
-          // this Bot here, remembers it; adoption is proven separately.
-          if (connection?.designOpen && outcome.outcome !== "rejected") {
+          // be part of it; open-panel steering also binds its frozen board context
+          // to the live run so workbench.context / workbench.command stay current.
+          if (connection && (connection.designOpen || openSteerContext || storedWorkbench?.workbenchContextOmitted) && outcome.outcome !== "rejected") {
             for (const parent of runSource ? [runSource] : await this.liveRunSources(botId, conversationId)) if (parent !== message.id && await this.liveRunSource(botId, conversationId, parent, connection)) await this.store.bindRunInput(parent, message.id);
           }
           await reply(200, await this.store.finishSteering(message.id, outcome)); return;

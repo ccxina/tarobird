@@ -1857,7 +1857,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const codexSendChoice = useCodexSendChoice(connection, selected, current?.botIds[0], steerTargets.length === 1 && steerTargets[0] === directBotId && (!transcribingActive || !!replying) ? steeringCapability : { idle: true });
   const codexChoice = codexDirect && !!activeBot?.online && !!replying && steeringAvailable && !nativeInput && !!steeringCapability.targetId;
   const richNextTurn = !!files.length || !!reply;
-  const codexLockedToNext = richNextTurn || workbenchVisible || !!workbenchDraft || !!steerExplicit.length;
+  const codexLockedToNext = richNextTurn || (workbenchVisible && !state.steeringWorkbenchAvailable) || !!workbenchDraft || !!steerExplicit.length;
   const codexSupplement = codexDirect && !!codexSendChoice.targetId && !codexLockedToNext && !draft.trimStart().startsWith("/");
   const queueChosen = !draft.trimStart().startsWith("/") && (current?.type === "direct" && (activeBot?.engine === "claude" || activeBot?.engine === "pi" || activeBot?.engine === "omp" || activeBot?.engine === "antigravity") && sendChoice.next || codexChoice && !codexSupplement);
   const showSendChoice = (claudeChoice || piChoice || agyChoice || codexChoice || codexSupplement) && !connection.isReadOnly && !recording && !draft.trimStart().startsWith("/");

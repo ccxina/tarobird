@@ -12,10 +12,10 @@ export interface WorkbenchPeer {
   active(): boolean; validate(): Promise<unknown>;
   send(frame: WorkbenchCommandFrame | WorkbenchCancelFrame): Promise<unknown>;
 }
-export interface WorkbenchActor { actor?:{kind:"bot"|"user";id:string;name:string}; sourceMessageId?: string; userId: string; conversationId: string; validate(): Promise<unknown>; context?: WorkbenchContext }
+export interface WorkbenchActor { actor?:{kind:"bot"|"user";id:string;name:string}; sourceMessageId?: string; userId: string; conversationId: string; validate(): Promise<unknown>; context?: WorkbenchContext; resolveContext?: () => Promise<WorkbenchContext | undefined> }
 type Window = { peer: WorkbenchPeer; registration: WorkbenchRegistration };
 type Pending = { actor: WorkbenchActor; window: Window; request: WorkbenchRequest; target: WorkbenchTarget; deadline: number; admitted: boolean; timer: ReturnType<typeof setTimeout>; finish(receipt: WorkbenchReceipt): void };
-type Journal = { createdAt?: number; readOnly?: boolean; sourceMessageId?: string; screenshotId?: string; fingerprint: string; target: WorkbenchTarget; receipt?: WorkbenchReceipt };
+type Journal = { createdAt?: number; readOnly?: boolean; sourceMessageId?: string; screenshotId?: string; fingerprint: string; requestFingerprint?: string; target: WorkbenchTarget; receipt?: WorkbenchReceipt };
 const key = (deviceId: string, windowId: string) => `${deviceId}:${windowId}`;
 const cancelKey = (actor: WorkbenchActor, requestId: string) => [actor.userId, actor.conversationId, actor.sourceMessageId ?? "", requestId].join("\0");
 const MAX_EARLY_CANCELS_PER_USER = 64, MAX_EARLY_CANCELS = 1024;
@@ -34,7 +34,7 @@ const pureOpener = (context: WorkbenchContext) => workbenchOpenerOnly(context) &
 export class WorkbenchBroker {
   private readonly windows = new Map<string, Window>();
   private readonly pending = new Map<string, Pending>();
-  private readonly flights = new Map<string, { fingerprint: string; sourceMessageId?: string; promise: Promise<WorkbenchReceipt> }>();
+  private readonly flights = new Map<string, { staticFingerprint?: string; requestFingerprint: string; sourceMessageId?: string; promise: Promise<WorkbenchReceipt> }>();
   /** Requests the broker has received, by cancel key: a cancel binds to them. */
   private readonly intakes = new Map<string, Set<Intake>>();
   /** Cancels that overtook their command before it reached the broker, for one deadline. */
@@ -239,13 +239,23 @@ export class WorkbenchBroker {
     this.intakeCount++; this.userIntakes.set(actor.userId, users + 1);
     try {
       await actor.validate(); await this.member(actor.userId, actor.conversationId);
-      const fingerprint = createHash("sha256").update(JSON.stringify({ request, context: actor.context ?? null })).digest("hex");
+      const requestFingerprint = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+      const staticFingerprint = actor.resolveContext ? undefined : createHash("sha256").update(JSON.stringify({ request, context: actor.context ?? null })).digest("hex");
       const journalKey = `workbench-command:${actor.userId}:${actor.conversationId}:${request.requestId}`;
       const flight = this.flights.get(journalKey);
-      if (flight) { if (flight.fingerprint !== fingerprint || request.operation.startsWith("design.") && flight.sourceMessageId !== actor.sourceMessageId) throw new HubError("request_id_conflict", 409); return await flight.promise; }
+      if (flight) {
+        const mismatch = actor.resolveContext || flight.staticFingerprint === undefined
+          ? flight.requestFingerprint !== requestFingerprint
+          : flight.staticFingerprint !== staticFingerprint;
+        if (mismatch || request.operation.startsWith("design.") && flight.sourceMessageId !== actor.sourceMessageId) throw new HubError("request_id_conflict", 409);
+        return await flight.promise;
+      }
       if (this.flights.size >= 64) throw new HubError("workbench_busy", 429);
-      const promise = this.execute(actor, request, fingerprint, journalKey, intake); this.flights.set(journalKey, { fingerprint, sourceMessageId: actor.sourceMessageId, promise });
-      try { return await promise; } finally { this.flights.delete(journalKey); }
+      // Reserve the flight synchronously before any durable lookup or async context resolution
+      // so concurrent calls sharing requestId serialize onto one promise and never race on meta.
+      const promise = this.runFlight(actor, request, requestFingerprint, journalKey, intake);
+      this.flights.set(journalKey, { staticFingerprint, requestFingerprint, sourceMessageId: actor.sourceMessageId, promise });
+      try { return await promise; } finally { if (this.flights.get(journalKey)?.promise === promise) this.flights.delete(journalKey); }
     } finally {
       if (!intake.released) {
         intake.released = true; intakes.delete(intake); if (!intakes.size && this.intakes.get(id) === intakes) this.intakes.delete(id);
@@ -272,13 +282,26 @@ export class WorkbenchBroker {
     const window = this.windows.get(key(openTarget.deviceId, openTarget.windowId));
     return !!window && (window.peer.userId !== userId || window.registration.conversationId !== conversationId || !isWorkbenchOpener(window.registration));
   }
-  private async execute(actor: WorkbenchActor, request: WorkbenchRequest, fingerprint: string, journalKey: string, intake: Intake): Promise<WorkbenchReceipt> {
+  private async runFlight(actor: WorkbenchActor, request: WorkbenchRequest, requestFingerprint: string, journalKey: string, intake: Intake): Promise<WorkbenchReceipt> {
+    // Check saved receipts before resolving a floating steered context so a
+    // committed command's original requestId can still be reconciled during or
+    // after a mid-turn board switch without hitting workbench_input_pending or
+    // request_id_conflict. New requestIds always resolve the live context below.
     const old = await this.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [journalKey]);
     if (old) {
       const journal = JSON.parse(old.value) as Journal;
-      if (journal.fingerprint !== fingerprint || request.operation.startsWith("design.") && journal.sourceMessageId !== actor.sourceMessageId) throw new HubError("request_id_conflict", 409);
+      const mismatch = actor.resolveContext && journal.requestFingerprint
+        ? journal.requestFingerprint !== requestFingerprint
+        : journal.fingerprint !== createHash("sha256").update(JSON.stringify({ request, context: (actor.resolveContext ? await actor.resolveContext() : actor.context) ?? null })).digest("hex");
+      if (mismatch || request.operation.startsWith("design.") && journal.sourceMessageId !== actor.sourceMessageId) throw new HubError("request_id_conflict", 409);
       return journal.receipt ?? { requestId: request.requestId, target: journal.target, status: "unknown", error: "workbench_previous_outcome_unknown" };
     }
+    const resolvedContext = actor.resolveContext ? await actor.resolveContext() : actor.context;
+    const resolvedActor = resolvedContext === actor.context ? actor : { ...actor, context: resolvedContext };
+    const fingerprint = createHash("sha256").update(JSON.stringify({ request, context: resolvedContext ?? null })).digest("hex");
+    return await this.execute(resolvedActor, request, fingerprint, requestFingerprint, journalKey, intake);
+  }
+  private async execute(actor: WorkbenchActor, request: WorkbenchRequest, fingerprint: string, requestFingerprint: string, journalKey: string, intake: Intake): Promise<WorkbenchReceipt> {
     if (workbenchDesignError(request) === "design_canvas_removed") throw new HubError("design_canvas_removed", 400);
     // design.open goes only to the turn's frozen opener (a Bot), or to the
     // owner's explicit opener; never to another window. A context frozen with
@@ -316,7 +339,8 @@ export class WorkbenchBroker {
     } };
     this.pending.set(dispatchId, pending);
     if (cancelled) pending.finish({ requestId: request.requestId, target, status: "not_executed", error: "workbench_cancelled" });
-    const journal: Journal = { createdAt: Date.now(), readOnly: ["tabs.list", "whiteboard.read", "markdown.read", ...designReadOperations].includes(request.operation), fingerprint, target, ...(actor.sourceMessageId ? {sourceMessageId: actor.sourceMessageId} : {}) };
+    const journal: Journal = { createdAt: Date.now(), readOnly: ["tabs.list", "whiteboard.read", "markdown.read", ...designReadOperations].includes(request.operation), fingerprint, requestFingerprint, target, ...(actor.sourceMessageId ? {sourceMessageId: actor.sourceMessageId} : {}) };
+    let inserted = false;
     try {
       await this.validatePending(pending);
       await this.store.db.transaction(async () => {
@@ -324,6 +348,7 @@ export class WorkbenchBroker {
         if (!await reserveWorkbenchHistory(this.store.db, journalKey, value, this.historyLimits)) throw new HubError("workbench_history_limit", 429);
         await this.store.db.run("INSERT INTO meta(key,value) VALUES(?,?)", [journalKey, value]);
       });
+      inserted = true;
       // Settled before dispatch (cancel, closed target, disconnect, deadline):
       // never sent, and its outcome is recorded below like any other.
       if (this.pending.get(dispatchId) === pending) await window.peer.send({ v: 1, type: "workbench.command", dispatchId, deadline, userId: actor.userId, conversationId: actor.conversationId, generation: chosen.generation, request, target, ...(actor.actor && (chosen.capabilities.includes("design.history.v1") || chosen.capabilities.includes("design.comments.v1")) ? {actor:actor.actor} : {}) });
@@ -341,7 +366,7 @@ export class WorkbenchBroker {
       ? workbenchTargetSchema.safeParse({ ...receipt.target, tabId: body.tabId }) : undefined;
     const opened = request.operation === "design.open" && receipt.status === "applied" ? workbenchDesignOpenResultSchema.safeParse(body) : undefined;
     const creation = createdTarget?.success && createdTarget.data.tabId ? { result: { tabId: createdTarget.data.tabId } } : opened?.success ? { result: opened.data } : {};
-    await this.run("UPDATE meta SET value=? WHERE key=?", [JSON.stringify({ ...journal, receipt: { ...summary, ...creation }, ...(screenshotId ? {screenshotId} : {}) } satisfies Journal), journalKey]);
+    if (inserted) await this.run("UPDATE meta SET value=? WHERE key=?", [JSON.stringify({ ...journal, receipt: { ...summary, ...creation }, ...(screenshotId ? {screenshotId} : {}) } satisfies Journal), journalKey]);
     await actor.validate(); return receipt;
   }
 }

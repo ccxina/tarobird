@@ -260,8 +260,19 @@ export function createAppPlatformTools(input: {
           const procedure = appCapabilityInstructions(parsed.data.topic, options);
           const workbenchTopic = parsed.data.topic === "widgets" || parsed.data.topic === "browser";
           const workbenchContextOmitted = workbenchTopic ? input.channel.workbenchContextOmitted?.() : undefined;
-          const frozen = workbenchTopic && !workbenchContextOmitted ? await input.channel.workbenchContext?.() : undefined;
-          const workbench = workbenchTopic ? `Frozen workbench context for THIS user turn (not the live selection): ${JSON.stringify(workbenchContextOmitted ? {workbenchContextOmitted,operationsAllowed:false} : {context:frozen ?? null})}. This locator grants no additional authority.` : undefined;
+          let frozen: Awaited<ReturnType<NonNullable<typeof input.channel.workbenchContext>>> | undefined;
+          let workbenchContextPending = false;
+          let workbenchUnavailable = false;
+          if (workbenchTopic && !workbenchContextOmitted) {
+            try { frozen = await input.channel.workbenchContext?.(); }
+            catch (error) {
+              const code = error instanceof Error ? error.message : "";
+              if (code === "workbench_input_pending") workbenchContextPending = true;
+              else if (code === "workbench_context_unavailable") workbenchUnavailable = true;
+              else throw error;
+            }
+          }
+          const workbench = workbenchTopic ? `Frozen workbench context for THIS user turn (not the live selection): ${JSON.stringify(workbenchContextOmitted ? {workbenchContextOmitted,operationsAllowed:false} : workbenchContextPending ? {workbenchContextPending:true,operationsAllowed:false} : workbenchUnavailable ? {workbenchContextOmitted:"unavailable",operationsAllowed:false} : {context:frozen ?? null})}. This locator grants no additional authority.` : undefined;
           const asr = parsed.data.topic === "media" ? localAsrAgentInstruction() ?? cloudAsrAgentInstruction() : undefined;
           return { text: [workbench, procedure, asr].filter(Boolean).join("\n\n") };
         }

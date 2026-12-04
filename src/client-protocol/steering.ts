@@ -9,16 +9,19 @@ export const steerReasonSchema = z.enum(["unsupported", "idle", "stale", "bindin
 /** `background-review` is only an input target: Claude is reviewing a finished
  * background task and no foreground run exists. It carries no Stop authority. */
 export const steerStatusSchema = z.object({ supported: z.boolean(), targetId: idSchema.optional(), targetKind: z.literal("background-review").optional(), reason: steerReasonSchema.optional(), sendBehavior: z.literal("steer").optional(), nativeInput: nativeInputCapabilitySchema.optional() });
-/** `workbench` (workbench.design.open.v1 Hosts only) is the sending chat's
- * opener-only context. The Hub stores it on the new record; it never reaches
- * a Gateway in the steer call. */
+/** Re-exported from steering-outcome.ts so client-protocol/index.ts stays acyclic. */
+export { STEERING_WORKBENCH_CAPABILITY } from "./steering-outcome.js";
+/** `workbench`: opener-only context for native inputs (`mode: "message"`), or
+ * either opener-only or an open Workbench panel context (never `imageEdit`)
+ * for explicit in-turn steering. Opener-only contexts never reach a Gateway. */
 export const steerRequestSchema = z.object({ botId: idSchema, requestId: idSchema, targetId: idSchema, mode: z.literal("message").optional(), text: textSchema.refine((text) => !!text.trim(), "empty_message"), workbench: workbenchContextSchema.optional() }).strict();
 /** Hub → Gateway. The Hub adds `backgroundReview` only for a client that asked
  * for review targets and a worker advertising NATIVE_REVIEW_INPUT_CAPABILITY. */
 export const steerStatusCallSchema = z.object({ conversationId: idSchema, backgroundReview: z.literal(true).optional() }).strict();
 /** Hub → Gateway. `messageId` (the Hub steering record) is sent only to a
- * worker advertising NATIVE_REVIEW_INPUT_CAPABILITY. */
-export const steerCallSchema = steerRequestSchema.omit({ botId: true, workbench: true }).extend({ conversationId: idSchema, userId: idSchema, messageId: idSchema.optional() }).strict();
+ * worker advertising NATIVE_REVIEW_INPUT_CAPABILITY; `workbench` (non-opener
+ * open panel context) is sent only to a worker advertising STEERING_WORKBENCH_CAPABILITY. */
+export const steerCallSchema = steerRequestSchema.omit({ botId: true }).extend({ conversationId: idSchema, userId: idSchema, messageId: idSchema.optional() }).strict();
 /** `sourceMessageId`: the source of the live run that admitted (or may have
  * admitted) the input. The Hub keeps it off the record's visible receipt. */
 export const steerResultSchema = z.object({ outcome: z.enum(["accepted", "rejected", "unknown"]), reason: steerReasonSchema.optional(), sourceMessageId: idSchema.optional() });

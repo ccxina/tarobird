@@ -1,5 +1,6 @@
 import { WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, isSlidesRequest, designOperationCapability, workbenchDesignError } from "../client-protocol/workbench-design.js";
 import { WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, workbenchReceiptSchema, workbenchPublishedSource, workbenchContextSchema, workbenchContextOmittedSchema, type WorkbenchSource, type WorkbenchRequest, type WorkbenchContext, type WorkbenchContextOmitted } from "../client-protocol/workbench.js";
+import { STEERING_WORKBENCH_CAPABILITY } from "../client-protocol/steering.js";
 import { widgetsEnabled } from "../runtime/widget-policy.js";
 import { CANVAS_AGENT_HOST_CAPABILITY } from "../client-protocol/infinite-canvas.js";
 import { backgroundTaskSchema } from "../client-protocol/background-task.js";
@@ -203,6 +204,15 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   async workbenchContext(): Promise<WorkbenchContext | undefined> {
     const turn = context.getStore();
     if (!turn?.messageId || !this.transport.capabilities.includes(WORKBENCH_CAPABILITY) || turn.botSource || turn.groupDiscussion) return undefined;
+    if (this.transport.capabilities.includes(STEERING_WORKBENCH_CAPABILITY)) {
+      try {
+        const live = await this.transport.requestLive("workbench.context", { conversationId: turn.conversationId, contextMessageId: turn.messageId }, AbortSignal.timeout(5_000));
+        return live == null ? undefined : workbenchContextSchema.parse(live);
+      } catch (error) {
+        if (error instanceof Error && error.message === "workbench_input_pending") throw error;
+        throw new Error("workbench_context_unavailable");
+      }
+    }
     return turn.workbench;
   }
   async workbench(request: WorkbenchRequest, signal?: AbortSignal) {
