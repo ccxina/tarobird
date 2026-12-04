@@ -130,7 +130,6 @@ export function matchesRow(row: MobileConversationRow, needle: string): boolean 
 function passesFilter(row: MobileConversationRow, filter: MobileFilter): boolean {
   if (filter === 'unread') return row.unread > 0;
   if (filter === 'attention') return row.attention.length > 0;
-  if (filter === 'groups') return row.conversation.type === 'group';
   return true;
 }
 
@@ -469,7 +468,7 @@ function MessagesPane({
           ? t('暂无待处理请求')
           : filter === 'working'
             ? emptyInboxFilterMessage('working')
-            : t('没有群组');
+            : t('还没有会话');
 
   return (
     <>
@@ -992,7 +991,6 @@ function FilterBar({ value, onChange, unread, attention, working }: { value: Mob
     unread: t('未读'),
     attention: t('待处理'),
     working: t('工作中'),
-    groups: t('群组'),
   };
   const descriptionId = useId();
   const badges: Partial<Record<MobileFilter, { count: number; className: string }>> = {

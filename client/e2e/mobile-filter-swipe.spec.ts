@@ -271,28 +271,19 @@ test('swiping through All, Unread, Pending, Working and Groups keeps chip and li
     await expect(activeFilterChip(page)).toContainText('待处理');
     await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
 
-    // 4. From Pending, swipe left twice to visit Working and Groups.
+    // 4. From Pending, swipe left to Working (the last filter; 群组 is no longer a separate filter).
     await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 360 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toHaveText('工作中1');
     await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
 
-    await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 110, y: 360 });
-    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
-    await expect(activeFilterChip(page)).toContainText('群组');
-    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
-
-    // 5. At Groups (right boundary), outward left swipe stays on Groups.
+    // 5. At Working (right boundary), outward left swipe stays on Working.
     await cdpSwipe(cdp, page, { x: 290, y: 360 }, { x: 100, y: 360 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
-    await expect(activeFilterChip(page)).toContainText('群组');
-    await expect(pager(page)).toHaveAttribute('data-filter', 'groups');
-
-    // 6. Swipe right: Groups -> Working -> Pending -> Unread -> All.
-    await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
-    await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(pager(page)).toHaveAttribute('data-filter', 'working');
+    await expect(mobileHome(page).getByRole('group', { name: '筛选会话', exact: true }).getByRole('button', { name: '群组', exact: true })).toHaveCount(0);
 
+    // 6. Swipe right: Working -> Pending -> Unread -> All.
     await cdpSwipe(cdp, page, { x: 100, y: 360 }, { x: 290, y: 360 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
     await expect(activeFilterChip(page)).toContainText('待处理');
@@ -327,12 +318,11 @@ test('swiping through All, Unread, Pending, Working and Groups keeps chip and li
     await expect(mobileHome(page).locator('.mh-row')).toHaveCount(4);
 
     // 7. Tapping a filter chip still works and updates both chip and list; tapping a row immediately after (without waiting for settle) opens cleanly with zero duplicate rows.
-    await mobileHome(page).getByRole('button', { name: '群组', exact: true }).tap();
-    await expect(activeFilterChip(page)).toContainText('群组');
-    await expect(mobileHome(page).locator('.mh-row')).toHaveCount(1);
-    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
-    await mobileHome(page).locator('.mh-row').filter({ has: page.getByText('核心研发群', { exact: true }) }).tap();
-    await expect(page.getByRole('heading', { name: '核心研发群', exact: true, level: 1 })).toBeVisible();
+    await mobileHome(page).getByRole('button', { name: '待处理', exact: true }).tap();
+    await expect(activeFilterChip(page)).toContainText('待处理');
+    await expect(mobileHome(page).locator('.mh-row')).toContainText('待审批工单');
+    await mobileHome(page).locator('.mh-row').filter({ has: page.getByText('待审批工单', { exact: true }) }).tap();
+    await expect(page.getByRole('heading', { name: '待审批工单', exact: true, level: 1 })).toBeVisible();
   } finally {
     await cdp.detach();
     await h.close();
@@ -522,10 +512,10 @@ test('handles scrolled-down commits, rapid consecutive/reverse swipes, multi-tou
     await expect(activeFilterChip(page)).toHaveText('工作中');
     await expect(mobileHome(page).getByText('没有工作中的对话', { exact: true })).toBeVisible();
 
+    // 工作中 is the last filter: an outward swipe stays there.
     await cdpSwipe(cdp, page, { x: 290, y: 400 }, { x: 100, y: 400 });
     await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
-    await expect(activeFilterChip(page)).toContainText('群组');
-    await expect(mobileHome(page).locator('.mh-row')).toContainText('核心研发群');
+    await expect(activeFilterChip(page)).toHaveText('工作中');
   } finally {
     await cdp.detach();
     await h.close();
@@ -552,7 +542,7 @@ test.describe('phone Working filter', () => {
     const approval = home.getByText('远端审批对话', { exact: true });
 
     try {
-      await expect(home.locator('.mh-chip')).toHaveText(['全部', /未读/, '待处理', '工作中', '群组']);
+      await expect(home.locator('.mh-chip')).toHaveText(['全部', /未读/, '待处理', '工作中']);
       await working.tap();
       await expect(working).toHaveAttribute('aria-pressed', 'true');
       await expect(empty).toBeVisible();
@@ -627,7 +617,7 @@ test.describe('phone Working filter', () => {
 
       await page.setViewportSize({ width: 320, height: 740 });
       const controls = home.locator('.mh-filter-toolbar button');
-      await expect(controls).toHaveCount(6);
+      await expect(controls).toHaveCount(5);
       expect(await controls.evaluateAll(buttons => buttons.every(button => {
         const { x, y, width, height, right } = button.getBoundingClientRect();
         const target = document.elementFromPoint(x + width / 2, y + height / 2);
@@ -635,7 +625,7 @@ test.describe('phone Working filter', () => {
       }))).toBe(true);
       for (const [name, title] of [
         ['全部', queued.title], ['未读', h.unreadChat!.title], ['待处理', groupChat!.title],
-        ['群组', groupChat!.title], ['工作中', topic.title],
+        ['工作中', topic.title],
       ]) {
         await chip(name).tap();
         await expect(chip(name)).toHaveAttribute('aria-pressed', 'true');
@@ -643,10 +633,14 @@ test.describe('phone Working filter', () => {
       }
       const cdp = await page.context().newCDPSession(page);
       try {
+        // 工作中 is the last filter: an outward swipe stays there, a swipe back reaches 待处理.
         await cdpSwipe(cdp, page, { x: 240, y: 390 }, { x: 80, y: 390 });
         await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
-        await expect(chip('群组')).toHaveAttribute('aria-pressed', 'true');
+        await expect(working).toHaveAttribute('aria-pressed', 'true');
         await cdpSwipe(cdp, page, { x: 80, y: 390 }, { x: 240, y: 390 });
+        await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
+        await expect(chip('待处理')).toHaveAttribute('aria-pressed', 'true');
+        await cdpSwipe(cdp, page, { x: 240, y: 390 }, { x: 80, y: 390 });
         await expect(pager(page)).toHaveAttribute('data-swipe-phase', 'idle');
         await expect(working).toHaveAttribute('aria-pressed', 'true');
       } finally {
