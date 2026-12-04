@@ -65,8 +65,8 @@ it("compares previews by content and resolves a row's own preview text", () => {
   expect(samePreviews({ a: { text: "x", files: 1, reply: false } }, { a: { text: "x", files: 1, reply: false } })).toBe(true);
   expect(samePreviews({ a: { text: "x", files: 1, reply: false } }, { a: { text: "x", files: 2, reply: false } })).toBe(false);
   expect(samePreviews({ a: { text: "x", files: 0, reply: false } }, {})).toBe(false);
-  const group = { id: "g", type: "group", title: "群", ownerId: "o", botIds: [], archived: false, createdAt: 1 } as const;
-  const topic = { ...group, id: "t", type: "group", title: "话题", parentId: "g" } as const;
+  const group = { id: "g", type: "group" as const, title: "群", ownerId: "o", botIds: [], archived: false, createdAt: 1 };
+  const topic = { ...group, id: "t", title: "话题", parentId: "g" };
   expect(listDraftPreview(group, [group, topic], { t: { text: "草稿内容", files: 0, reply: false } }, true)).toContain("草稿内容");
   expect(listDraftPreview(group, [group, topic], { t: { text: "草稿内容", files: 0, reply: false } }, false)).toBeUndefined();
 });

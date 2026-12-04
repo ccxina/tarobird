@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { Block, Message } from "../../src/client-protocol/index.js";
+import type { Block, Json, Message } from "../../src/client-protocol/index.js";
 import { isAgentBusRecord } from "../src/agent-bus-record.js";
 
 const marker = { runId: "run_one", workspaceId: "bus_one", stageId: "s1", status: "running" };
-const card = (value: unknown): Block => ({ type: "card", elements: [], extra: { agentBusStage: value } });
-const record = (value: unknown): Pick<Message, "authorType" | "blocks"> => ({ authorType: "bot", blocks: [card(value)] });
+const card = (value: Json | undefined): Block => ({ type: "card", elements: [], extra: value === undefined ? {} : { agentBusStage: value } });
+const record = (value: Json | undefined): Pick<Message, "authorType" | "blocks"> => ({ authorType: "bot", blocks: [card(value)] });
 
 describe("independent Agent Bus record classification", () => {
   it("recognizes validated stage records throughout their real lifecycle, including terminal result text", () => {

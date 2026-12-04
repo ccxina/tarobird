@@ -14,7 +14,7 @@ vi.mock("../src/widget-compose.js", () => ({ WidgetComposeProvider: ({ children 
 
 import { WorkspaceMessageRow, type WorkspaceMessageRowProps } from "../src/WorkspaceMessageRow.js";
 
-type RowOverrides = Partial<WorkspaceMessageRowProps> & { message?: Partial<Message> };
+type RowOverrides = Partial<Omit<WorkspaceMessageRowProps, "message">> & { message?: Partial<Message> };
 
 function renderRow(overrides: RowOverrides): string {
   const { message: messagePatch, ...propOverrides } = overrides;
@@ -31,6 +31,7 @@ function renderRow(overrides: RowOverrides): string {
   };
   const props: WorkspaceMessageRowProps = {
     message,
+    rowKey: message.id,
     index: 0,
     start: 0,
     measureRef: () => {},

@@ -58,7 +58,7 @@ function workspace(conn: HubConnection, options: Partial<WorkspaceProps> = {}) {
     id: "workspace",
     connection: conn,
     conversation: { id: "example", type: "direct", botIds: ["bot_example"] } as WorkspaceProps["conversation"],
-    bots: [{ id: "bot_example", name: "Example Bot", engine: "codex", online: true }] as WorkspaceProps["bots"],
+    bots: [{ id: "bot_example", name: "Example Bot", engine: "codex", online: 1 }] as WorkspaceProps["bots"],
     botLabels: new Map(),
     hostName: "Example Host",
     connectionSummary: "5ms",

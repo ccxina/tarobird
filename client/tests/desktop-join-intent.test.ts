@@ -2,12 +2,19 @@ import { describe, expect, it } from "vitest";
 import type { NetworkView } from "../../src/client-protocol/private-network.js";
 import { canOfferDesktopJoin } from "../src/desktop-join-intent.js";
 
-const member = (publicKey: string, state = "active", revoked = false, expiresAt?: number) => ({ publicKey, state, revoked, expiresAt });
-const view = (authorityKey: string, hosts: ReturnType<typeof member>[]) => ({ sync: "synced", membership: { manifest: { authorityKey, hosts } } }) as NetworkView;
+const member = (publicKey: string, state: NetworkView["host"]["state"] = "active", revoked = false, expiresAt?: number): NetworkView["host"] =>
+  ({ publicKey, name: publicKey, routes: [], state, revoked, expiresAt });
+const view = (authorityKey: string, hosts: ReturnType<typeof member>[]): NetworkView => ({
+  host: hosts[0]!,
+  sync: "current",
+  lastSyncedAt: 0,
+  membership: { signature: "fixture", manifest: { v: 1, id: "network", name: "Example", authorityKey, genesisNonce: "fixture",
+    revision: 1, hosts, devices: [], revokedMembers: [], blockedBindings: [] } },
+});
 describe("pairing without silently proposing a network move", () => {
   it("offers an explicit join review for a standalone or new local host", () => {
     expect(canOfferDesktopJoin(undefined, "local", "target")).toBeUndefined();
-    expect(canOfferDesktopJoin({ sync: "standalone" } as NetworkView, "local", "target")).toBe(true);
+    expect(canOfferDesktopJoin({ sync: "standalone", host: member("local"), lastSyncedAt: 0 }, "local", "target")).toBe(true);
     expect(canOfferDesktopJoin(view("local", [member("local")]), "local", "target")).toBe(true);
   });
   it("only saves the connection when the local network already has a second host", () => {
