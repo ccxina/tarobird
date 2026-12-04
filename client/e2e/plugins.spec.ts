@@ -700,7 +700,7 @@ async function savedPluginPins(page: Page): Promise<string[] | null> {
   });
 }
 
-test("desktop header: one 插件 menu lists installed plugins, pins persist across reload, and opens the market", async ({ page }) => {
+test("desktop header: Puzzle opens the market or lists enabled plugins and preserves pins", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const root = await mkdtemp(path.join(os.tmpdir(), "plugins-menu-"));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist"), pluginArtifactsDir: path.resolve("../dist/plugins") });
@@ -715,12 +715,27 @@ test("desktop header: one 插件 menu lists installed plugins, pins persist acro
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     await expect(page.getByRole("heading", { name: "插件菜单对话", level: 1 })).toBeVisible();
     const header = page.locator(".conversation-header");
+    const marketButton = header.getByRole("button", { name: "打开插件市场", exact: true });
     const menuButton = header.getByRole("button", { name: "插件", exact: true });
-    // Nothing installed: no plugin menu in the header.
-    await expect(menuButton).toHaveCount(0);
+    const menu = header.getByRole("group", { name: "插件", exact: true });
+    const modal = page.getByRole("dialog", { name: "插件市场", exact: true });
+    const closeMarket = modal.getByRole("button", { name: "关闭插件页", exact: true });
 
-    await openWorkspacePage(page, "插件市场");
-    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    await expect(marketButton).toBeVisible();
+    await expect(marketButton).toHaveAttribute("aria-haspopup", "dialog");
+    await expect(marketButton).not.toHaveAttribute("aria-expanded");
+    await marketButton.press("Enter");
+    await expect(modal).toBeVisible();
+    await expect(closeMarket).toBeFocused();
+    await expect(menu).toHaveCount(0);
+    await expect(modal.getByRole("button", { name: "从文件安装", exact: true })).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await expect(modal).toHaveCount(0);
+    await expect(marketButton).toBeFocused();
+
+    await marketButton.click();
+    await expect(modal).toBeVisible();
+
     const scratchCard = modal.locator('[data-plugin-id="tarobird.quick-scratchpad"]').first();
     await scratchCard.getByRole("button", { name: "安装" }).click();
     await modal.locator(".plugin-consent-box").getByRole("button", { name: "确认并安装" }).click();
@@ -730,9 +745,16 @@ test("desktop header: one 插件 menu lists installed plugins, pins persist acro
 
     const pinned = header.locator(".plugin-panel-trigger.is-pinned");
     await expect(pinned).toHaveCount(1);
-    await expect(menuButton).toBeVisible();
+    await expect(menuButton).toBeFocused();
+    await expect(menuButton).not.toHaveAttribute("aria-haspopup");
+    await expect(menuButton).toHaveAttribute("aria-expanded", "false");
+    await menuButton.press("Space");
+    await expect(menuButton).toHaveAttribute("aria-expanded", "true");
+    await expect(menu.getByRole("button", { name: "速记面板", exact: true })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(menuButton).toBeFocused();
     await menuButton.click();
-    const menu = page.getByRole("menu", { name: "插件" }).or(page.locator(".desktop-menu.plugin-menu"));
     await expect(menu).toContainText("已装插件");
     await expect(menu).toContainText("速记面板");
     const pin = menu.getByRole("button", { name: "取消固定「速记面板」", exact: true });
@@ -759,8 +781,43 @@ test("desktop header: one 插件 menu lists installed plugins, pins persist acro
 
     // The market is the last item.
     await menuButton.click();
+    await page.keyboard.press("End");
+    await expect(menu.getByRole("button", { name: "插件市场…", exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(modal).toBeVisible();
+    await expect(menu).toHaveCount(0);
+    await closeMarket.click();
+    await expect(menuButton).toBeFocused();
+
+    await menuButton.click();
     await menu.getByRole("button", { name: "插件市场…", exact: true }).click();
-    await expect(page.locator("dialog.plugins-modal-dialog[open]")).toBeVisible();
+    const scratchDetails = scratchCard.getByRole("button", { name: "查看插件详情：速记面板", exact: true });
+    const detailActions = modal.locator(".plugin-detail-actions");
+    await scratchDetails.click();
+    await detailActions.getByRole("button", { name: "停用", exact: true }).click();
+    await expect(detailActions.getByRole("button", { name: "启用", exact: true })).toBeVisible();
+    await closeMarket.click();
+    await expect(marketButton).toBeFocused();
+    await marketButton.press("Space");
+    await expect(modal).toBeVisible();
+    await expect(menu).toHaveCount(0);
+
+    await scratchDetails.click();
+    await detailActions.getByRole("button", { name: "启用", exact: true }).click();
+    await expect(detailActions.getByRole("button", { name: "停用", exact: true })).toBeVisible();
+    await closeMarket.click();
+    await menuButton.click();
+    await expect(menu.getByRole("button", { name: "速记面板", exact: true })).toBeVisible();
+    await menu.getByRole("button", { name: "插件市场…", exact: true }).click();
+    await scratchDetails.click();
+    await detailActions.getByRole("button", { name: "卸载", exact: true }).click();
+    await modal.getByRole("button", { name: "卸载并删除数据", exact: true }).click();
+    await expect(detailActions.getByRole("button", { name: "安装", exact: true })).toBeVisible();
+    await closeMarket.click();
+    await expect(marketButton).toBeFocused();
+    await marketButton.click();
+    await expect(modal).toBeVisible();
+    await expect(menu).toHaveCount(0);
   } finally {
     await page.close();
     await hub.close();
