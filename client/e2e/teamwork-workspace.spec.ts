@@ -21,6 +21,138 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await server.close();
   });
 
+  test("grant reads ignore drag and equivalent host rerenders, but react to authorization inputs and poll", async ({ page }) => {
+    await page.clock.install();
+    await page.addInitScript(() => {
+      const reads: string[] = [];
+      Object.assign(window, { teamworkGrantReads: reads });
+      window.addEventListener("teamwork-grant-read", event => reads.push((event as CustomEvent<string>).detail));
+    });
+    await page.goto(`${baseUrl}?seeded=1&srvOffline=1`);
+    const checkbox = page.getByRole("region", { name: "跨主机通信权限检查" }).locator('input[type="checkbox"]').first();
+    await expect(checkbox).not.toBeChecked();
+    await expect(checkbox).toBeVisible();
+    const count = () => page.evaluate(() => (window as unknown as { teamworkGrantReads: string[] }).teamworkGrantReads.filter(host => host === "win").length);
+    const change = (mode: string) => page.evaluate(detail => window.dispatchEvent(new CustomEvent("teamwork-refresh-fixture", { detail })), mode);
+    const node = page.locator(".teamwork-node").first();
+    const header = await node.locator(".teamwork-node-head").boundingBox();
+    expect(header).not.toBeNull();
+    const originalLeft = await node.evaluate(element => element.style.left);
+    const baseline = await count();
+    await page.mouse.move(header!.x + 30, header!.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(header!.x + 95, header!.y + 35, { steps: 9 });
+    await page.mouse.up();
+    await expect.poll(() => node.evaluate(element => element.style.left)).not.toBe(originalLeft);
+    await change("rerender");
+    expect(await count()).toBe(baseline);
+
+    await node.getByTitle("从画布移除节点（不删除原对话）").click();
+    await expect(page.locator(".teamwork-edge-pill")).toHaveCount(2);
+    await page.getByRole("button", { name: /撤销/ }).first().click();
+    await expect(page.locator(".teamwork-edge-pill")).toHaveCount(4);
+    await expect.poll(count).toBe(baseline + 1);
+
+    await change("user");
+    await expect.poll(count).toBe(baseline + 2);
+    await page.evaluate(() => window.dispatchEvent(new Event("teamwork-hold-grant")));
+    await page.clock.fastForward(8100);
+    await expect.poll(count).toBe(baseline + 3);
+    await change("grant");
+    expect(await count()).toBe(baseline + 3);
+    await change("connection");
+    await expect.poll(count).toBe(baseline + 4);
+    await expect(checkbox).toBeChecked();
+    await page.evaluate(() => window.dispatchEvent(new Event("teamwork-release-grant")));
+    await page.clock.runFor(150);
+    await expect(checkbox).toBeChecked();
+
+    // Keep the connection unchanged and resolve an older poll after a newer poll.
+    await page.evaluate(() => window.dispatchEvent(new Event("teamwork-hold-grant")));
+    await page.clock.fastForward(8100);
+    await expect.poll(count).toBe(baseline + 5);
+    await change("revoke");
+    await page.clock.fastForward(8100);
+    await expect.poll(count).toBe(baseline + 6);
+    await expect(checkbox).not.toBeChecked();
+    await page.evaluate(() => window.dispatchEvent(new Event("teamwork-release-grant")));
+    await page.clock.runFor(150);
+    await expect(checkbox).not.toBeChecked();
+  });
+
+  test("Space activates buttons outside the stage and inside the unsaved changes dialog", async ({ page }) => {
+    await page.goto(`${baseUrl}?seeded=1&srvOffline=1`);
+    await expect(page.locator(".teamwork-node")).toHaveCount(4);
+    const toggle = page.getByRole("button", { name: "收起左侧会话栏" });
+    await toggle.focus();
+    await page.keyboard.press("Space");
+    await expect(page.getByRole("button", { name: "展开左侧会话栏" })).toBeVisible();
+
+    await page.locator(".teamwork-node").first().getByTitle("从画布移除节点（不删除原对话）").click();
+    const back = page.getByRole("button", { name: "返回聊天" });
+    await back.focus();
+    await page.keyboard.press("Space");
+    const dialog = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "继续编辑" }).focus();
+    await page.keyboard.press("Space");
+    await expect(dialog).toBeHidden();
+  });
+
+  test("keyboard selects and inspects nodes, connects them, and deletes only within the stage", async ({ page }) => {
+    await page.goto(`${baseUrl}?seeded=1&srvOffline=1&keyboard=1`);
+    const nodes = page.locator(".teamwork-node");
+    await expect(nodes).toHaveCount(4);
+    const source = nodes.last();
+    await source.focus();
+    await expect(source).toBeFocused();
+    await page.keyboard.press("Enter");
+    const inspector = page.getByRole("region", { name: "节点职责设置" });
+    await expect(inspector).toBeVisible();
+    const port = source.getByRole("button", { name: "从此节点开始连线" });
+    for (let key = 0; key < 3; key++) await page.keyboard.press("Tab");
+    await expect(port).toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(port).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Escape");
+    await expect(port).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Enter");
+    await expect(port).toHaveAttribute("aria-pressed", "true");
+    await nodes.first().focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".teamwork-edge-pill")).toHaveCount(5);
+
+    await source.focus();
+    await page.keyboard.press("Enter");
+    await page.getByTestId("outside-canvas").focus();
+    await page.keyboard.press("Delete");
+    await expect(nodes).toHaveCount(4);
+    await source.focus();
+    await page.keyboard.press("Delete");
+    await expect(nodes).toHaveCount(3);
+  });
+
+  test("shortcut recording lets Tab and Shift+Tab leave and sends typing to the newly focused input", async ({ page }) => {
+    await page.goto(`${baseUrl}?shortcuts=1`);
+    const row = page.locator("[data-shortcut-id='show_app']");
+    const search = page.getByRole("searchbox", { name: "搜索快捷键" });
+    for (const key of ["Tab", "Shift+Tab"]) {
+      const change = row.getByRole("button", { name: "修改", exact: true });
+      await change.focus();
+      await page.keyboard.press("Enter");
+      const cancel = row.getByRole("button", { name: "取消", exact: true });
+      await expect(cancel).toBeFocused();
+      await page.keyboard.press(key);
+      await expect(cancel).toHaveCount(0);
+      await expect(change).not.toBeFocused();
+      await expect(page.locator(".shortcuts-settings [role='alert']")).toHaveCount(0);
+    }
+    await row.getByRole("button", { name: "修改", exact: true }).click();
+    await search.focus();
+    await page.keyboard.type("window");
+    await expect(search).toHaveValue("window");
+  });
+
   test("adds conversations & Bots across hosts, connects edges, authorizes cross-host checkbox inline, switches layouts, uses Undo/Redo & MiniMap, and opens Legacy Agent Bus", async ({ page }) => {
     const errors: string[] = [];
     page.on("pageerror", err => errors.push(err.message));

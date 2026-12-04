@@ -723,6 +723,7 @@
 /* Connector Port Handle */
 .teamwork-port {
   position: absolute;
+  padding: 0;
   width: 14px;
   height: 14px;
   border-radius: 999px;
@@ -737,7 +738,9 @@
 .teamwork-node.is-selected .teamwork-port {
   opacity: 1;
 }
-.teamwork-port:hover {
+.teamwork-port:hover,
+.teamwork-port:focus-visible,
+.teamwork-port[aria-pressed="true"] {
   transform: scale(1.25);
   background: var(--accent, #2563eb);
 }
@@ -1085,4 +1088,22 @@
   fill: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
   stroke: color-mix(in srgb, var(--accent, #2563eb) 65%, transparent);
   stroke-width: 1.5;
+}
+
+.teamwork-stage-wrap:focus-visible,
+.teamwork-node:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
+}
+
+.teamwork-keyboard-connect-hint {
+  position: absolute;
+  z-index: 7;
+  inset: 12px auto auto 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+  pointer-events: none;
 }
