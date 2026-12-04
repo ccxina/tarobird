@@ -184,6 +184,10 @@ function platformsSummary(platforms: readonly PluginPlatform[]): string {
   return t("仅手机端");
 }
 
+function installedPublisherLabel(manifest: PluginManifest, installed?: InstalledPluginRecord): string {
+  return installed?.fileSignature ? t("本地文件 · 已验签") : pluginPublisherLabel(manifest, installed?.sourceKind);
+}
+
 type MarketplaceEntry = {
   manifest: PluginManifest;
   catalogEntry?: PluginCatalogEntry;
@@ -191,13 +195,12 @@ type MarketplaceEntry = {
 };
 
 type PendingInstallReview =
-  | {
-      kind: "catalog";
+  | ({
       entry: PluginCatalogEntry;
       sanitizedDomains: string[];
       blockedDomains: string[];
       fromVersion?: string;
-    }
+    } & ({ kind: "catalog" } | { kind: "file"; registry: PluginRegistry }))
   | {
       kind: "local-dev";
       prepared: PreparedLocalDevPlugin;
@@ -216,6 +219,21 @@ function isCatalogTrustError(code: string | undefined): boolean {
     || code === "catalog_invalid_json"
     || code === "catalog_public_key_invalid"
   );
+}
+
+function filePackageError(error: unknown): string {
+  switch (error instanceof Error ? error.message : undefined) {
+    case "local_plugin_invalid": return t("无法读取插件文件。请选择完整的 .tarobird-plugin 或 .html 文件。");
+    case "local_plugin_too_large": return t("插件包超过大小限制。请选择较小的插件包。");
+    case "local_plugin_untrusted": return t("无法验证插件包的来源。请使用官方发布的插件包。");
+    case "local_plugin_verifier_unavailable": return t("当前无法验证插件包签名。请连接支持插件验证的主机后重试。");
+    case "local_plugin_older_version": return t("此插件包的版本低于已安装的版本。请选择较新的插件包。");
+    case "local_plugin_version_conflict": return t("同一版本的插件内容或权限与已安装版本不同。请选择较新的插件包。");
+    case "plugin_size_mismatch": return t("校验失败：插件构建产物的体积与声明不符，已阻止安装。");
+    case "plugin_hash_mismatch": return t("校验失败：插件构建产物的 SHA-256 哈希不匹配，已阻止安装。");
+    case "plugin_incompatible": return t("当前客户端、主机或运行环境不兼容此插件版本，已阻止安装。");
+    default: return t("无法安装本地插件。请重新选择插件包后重试。");
+  }
 }
 
 function splitDeclaredDomains(domains: readonly string[]): {
@@ -248,6 +266,7 @@ export function PluginsView({
   backActionRef?: RefObject<(() => boolean) | null>;
 }) {
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const activeRegistry = registry === undefined ? defaultPluginRegistry : registry;
   const locale = useLocale();
   const sandboxSupported = isPluginSandboxSupported();
@@ -268,11 +287,14 @@ export function PluginsView({
   const [consentError, setConsentError] = useState<string>();
   const [confirmThirdParty, setConfirmThirdParty] = useState(false);
   const [busyId, setBusyId] = useState<string>();
+  const [filePreparing, setFilePreparing] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
   const [catalogNotice, setCatalogNotice] = useState<{ text: string; error?: boolean }>();
   const autoRefreshedKeyRef = useRef<string>("");
   const mountedRef = useRef(true);
+  const activeRegistryRef = useRef(activeRegistry);
+  useLayoutEffect(() => { activeRegistryRef.current = activeRegistry; }, [activeRegistry]);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -388,7 +410,9 @@ export function PluginsView({
     if (!initialInstallId || !sandboxSupported) return;
     const match = catalog.find((item) => item.manifest.id === initialInstallId);
     if (match && !state.installed[match.manifest.id]) {
-      setReviewTarget({ kind: "catalog", entry: match, ...splitDeclaredDomains(match.manifest.domains) });
+      setReviewTarget((current) => current?.kind === "file"
+        ? current
+        : { kind: "catalog", entry: match, ...splitDeclaredDomains(match.manifest.domains) });
     }
   }, [initialInstallId, catalog, state.installed, sandboxSupported]);
 
@@ -432,7 +456,7 @@ export function PluginsView({
     const uiTerms = [
       isOfficial ? t("官方插件") : entry.installed?.sourceKind === "local-dev" ? t("本地开发") : t("第三方插件"),
       isOfficial ? t("官方") : t("第三方"),
-      pluginPublisherLabel(entry.manifest, entry.installed?.sourceKind),
+      installedPublisherLabel(entry.manifest, entry.installed),
       categoryLabel(pluginMarketplaceCategory(entry.manifest)),
       ...(entry.manifest.capabilities.length > 0
         ? entry.manifest.capabilities.map(capabilityLabel)
@@ -486,6 +510,53 @@ export function PluginsView({
     setReviewTarget(undefined);
   };
 
+  const verifyLocalPluginProof = connection
+    ? (manifestJson: string, signature: string) => connection.verifyLocalPluginProof(manifestJson, signature)
+    : undefined;
+  const compatibilityContext = { ...compatibilityOverrides, platform };
+
+  const showInstalledPlugins = () => {
+    setSelectedPluginId(undefined);
+    setCategory("all");
+    setQuery("");
+    setTab("installed");
+  };
+
+  const showAlreadyInstalled = () => {
+    closeReview();
+    showInstalledPlugins();
+    setFeedback({ text: t("此插件已安装。") });
+  };
+
+  const prepareFilePackage = async (file: File | undefined) => {
+    if (!file || !sandboxSupported || !activeRegistry) return;
+    setFilePreparing(true);
+    setFeedback(undefined);
+    setConsentError(undefined);
+    try {
+      const entry = await activeRegistry.prepareFilePackage(file, verifyLocalPluginProof, { compatibilityContext });
+      if (!mountedRef.current || activeRegistryRef.current !== activeRegistry) return;
+      const current = activeRegistry.getSnapshot().installed[entry.manifest.id];
+      setReviewTarget({
+        kind: "file",
+        registry: activeRegistry,
+        entry,
+        ...splitDeclaredDomains(entry.manifest.domains),
+        fromVersion: current && current.manifest.version !== entry.manifest.version ? current.manifest.version : undefined,
+      });
+    } catch (error) {
+      if (mountedRef.current && activeRegistryRef.current === activeRegistry) {
+        if (error instanceof Error && error.message === "local_plugin_already_installed") {
+          showAlreadyInstalled();
+        } else {
+          setFeedback({ text: filePackageError(error), error: true });
+        }
+      }
+    } finally {
+      if (mountedRef.current) setFilePreparing(false);
+    }
+  };
+
   const performInstall = async (target: PendingInstallReview) => {
     if (!sandboxSupported) return;
     if (!activeRegistry) {
@@ -494,31 +565,40 @@ export function PluginsView({
       setFeedback({ text: msg, error: true });
       return;
     }
-    const manifest = target.kind === "catalog" ? target.entry.manifest : target.prepared.manifest;
+    if (target.kind === "file" && target.registry !== activeRegistry) {
+      closeReview();
+      setFeedback({ text: t("账号已切换。请重新选择插件包。"), error: true });
+      return;
+    }
+    const manifest = target.kind === "local-dev" ? target.prepared.manifest : target.entry.manifest;
     setBusyId(manifest.id);
     setConsentError(undefined);
     setFeedback(undefined);
     try {
-      if (target.kind === "catalog") {
+      if (target.kind !== "local-dev") {
         const isUpdate = !!target.fromVersion;
-        await activeRegistry.install(target.entry, {
+        const grantOptions = {
           grantedCapabilities: manifest.capabilities,
           grantedDomains: target.sanitizedDomains,
-          compatibilityContext: {
-            platform,
-            hostCapabilities: connectionState?.hostCapabilities ?? activeRegistry.getOfficialCatalogState().hostCapabilities,
-            sandboxSupported,
-          },
-          loadArtifact: connection
-            ? (item) => connection.fetchOfficialPluginArtifact(
-              item.manifest.id,
-              item.manifest.version,
-              item.manifest.artifact.sizeBytes,
-              item.manifest.artifact.sha256,
-            )
-            : undefined,
-          loadCanvasBundle: connection ? () => connection.fetchInfiniteCanvasArtifact() : undefined,
-        });
+          compatibilityContext,
+        };
+        if (target.kind === "file") {
+          await activeRegistry.installFilePackage(target.entry, grantOptions, verifyLocalPluginProof);
+          showInstalledPlugins();
+        } else {
+          await activeRegistry.install(target.entry, {
+            ...grantOptions,
+            loadArtifact: connection
+              ? (item) => connection.fetchOfficialPluginArtifact(
+                item.manifest.id,
+                item.manifest.version,
+                item.manifest.artifact.sizeBytes,
+                item.manifest.artifact.sha256,
+              )
+              : undefined,
+            loadCanvasBundle: connection ? () => connection.fetchInfiniteCanvasArtifact() : undefined,
+          });
+        }
         setReviewTarget(undefined);
         setConsentError(undefined);
         setFeedback({
@@ -537,7 +617,11 @@ export function PluginsView({
       }
     } catch (error) {
       const code = error instanceof Error ? error.message : "install_failed";
-      const message = code === "canvas_agent_unavailable"
+      if (target.kind === "file" && code === "local_plugin_already_installed") {
+        showAlreadyInstalled();
+        return;
+      }
+      const message = target.kind === "file" ? filePackageError(error) : code === "canvas_agent_unavailable"
         ? t("请更新主机以安装无限画布扩展。")
         : code === "plugin_size_mismatch"
           ? t("校验失败：插件构建产物的体积与声明不符，已阻止安装。")
@@ -731,7 +815,7 @@ export function PluginsView({
     const isOfficial = installed ? installed.sourceKind === "official" : manifest.official;
     const title = displayTitle(manifest, locale);
     const description = displayDescription(manifest, locale);
-    const publisher = pluginPublisherLabel(manifest, installed?.sourceKind);
+    const publisher = installedPublisherLabel(manifest, installed);
     const cat = pluginMarketplaceCategory(manifest);
     const updateEntry = installed && activeRegistry
       ? activeRegistry.hasUpdate(manifest.id, platform, compatibilityOverrides)
@@ -925,27 +1009,31 @@ export function PluginsView({
   );
 
   const reviewManifest = reviewTarget
-    ? (reviewTarget.kind === "catalog" ? reviewTarget.entry.manifest : reviewTarget.prepared.manifest)
+    ? (reviewTarget.kind === "local-dev" ? reviewTarget.prepared.manifest : reviewTarget.entry.manifest)
     : undefined;
   const reviewSanitizedDomains = reviewTarget
-    ? (reviewTarget.kind === "catalog" ? reviewTarget.sanitizedDomains : reviewTarget.prepared.sanitizedDomains)
+    ? (reviewTarget.kind === "local-dev" ? reviewTarget.prepared.sanitizedDomains : reviewTarget.sanitizedDomains)
     : [];
   const reviewBlockedDomains = reviewTarget
-    ? (reviewTarget.kind === "catalog" ? reviewTarget.blockedDomains : reviewTarget.prepared.blockedDomains)
+    ? (reviewTarget.kind === "local-dev" ? reviewTarget.prepared.blockedDomains : reviewTarget.blockedDomains)
     : [];
 
-  const reviewIsUpdate = reviewTarget?.kind === "catalog" && !!reviewTarget.fromVersion;
+  const reviewIsUpdate = !!(reviewTarget && reviewTarget.kind !== "local-dev" && reviewTarget.fromVersion);
+  const fileInstallDisabled = !activeRegistry || filePreparing || !!reviewTarget || !!busyId;
 
   const consentOverlay = reviewTarget && reviewManifest && (
     <div className="plugin-consent-backdrop" role="presentation">
       <section className="plugin-consent-box" role="alertdialog" aria-label={reviewIsUpdate ? t("更新前权限确认") : t("安装前权限确认")}>
         <header>
           <strong>
-            {reviewTarget.kind === "catalog" && reviewTarget.fromVersion
+            {reviewTarget.kind !== "local-dev" && reviewTarget.fromVersion
               ? t("确认更新「{0}」v{1} → v{2}", displayTitle(reviewManifest, locale), reviewTarget.fromVersion, reviewManifest.version)
               : t("确认安装「{0}」v{1}", displayTitle(reviewManifest, locale), reviewManifest.version)}
             {reviewTarget.kind === "local-dev" && (
               <>{" "}<span className="plugin-badge is-dev">{t("本地开发")}</span></>
+            )}
+            {reviewTarget.kind === "file" && (
+              <>{" "}<span className="plugin-badge"><ShieldCheck size={13} aria-hidden="true"/>{t("已验证本地插件包")}</span></>
             )}
           </strong>
           <button type="button" className="icon-button" aria-label={t("取消")} onClick={closeReview}><X size={16}/></button>
@@ -1010,7 +1098,7 @@ export function PluginsView({
     const isOfficial = installed ? installed.sourceKind === "official" : manifest.official;
     const title = displayTitle(manifest, locale);
     const description = displayDescription(manifest, locale);
-    const publisher = pluginPublisherLabel(manifest, installed?.sourceKind);
+    const publisher = installedPublisherLabel(manifest, installed);
 
     return (
       <div className="plugins-view" data-platform={platform}>
@@ -1250,6 +1338,32 @@ export function PluginsView({
             <RefreshCw size={14} className={catalogRefreshing ? "is-spinning" : undefined} aria-hidden="true"/>
             {catalogRefreshing ? t("正在刷新…") : t("刷新目录")}
           </button>
+        )}
+        {sandboxSupported && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".tarobird-plugin,.html,.htm"
+              aria-label={t("选择本地插件包")}
+              hidden
+              disabled={fileInstallDisabled}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                void prepareFilePackage(file);
+              }}
+            />
+            <button
+              type="button"
+              className="secondary plugins-refresh-button"
+              disabled={fileInstallDisabled}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <FolderOpen size={14} aria-hidden="true"/>
+              {filePreparing ? t("正在验证插件包…") : t("从文件安装")}
+            </button>
+          </>
         )}
       </div>
 

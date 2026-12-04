@@ -9,6 +9,7 @@ import { WorkbenchHostCopies } from "./workbench-host-copy.js";
 import { WORKBENCH_HOST_COPY_BODY_BYTES, workbenchHostCopyDeleteSchema, workbenchHostCopyWriteSchema } from "../client-protocol/workbench-host-copy.js";
 import { DesignShareBroker, metaDesignShareRepository, type DesignSharePeer } from "./workbench-design-sharing.js";
 import { DESIGN_SHARE_CLIENT_CAPABILITY } from "../client-protocol/workbench-design-sharing.js";
+import { localPluginProofSchema } from "../client-protocol/local-plugin-package.js";
 import { OfficialPluginCatalogService, type OfficialPluginCatalogOptions } from "./official-plugin-catalog.js";
 import { CanvasAgentBroker } from "./canvas-agent.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentTokenRequestSchema } from "../client-protocol/infinite-canvas.js";
@@ -2631,6 +2632,13 @@ export class HubServer {
           await reply(200, { deleted: true }); return;
         }
         throw new HubError("method_not_allowed", 405);
+      }
+      if (route === "/api/plugins/local-file-proof") {
+        if (req.method !== "POST") throw new HubError("method_not_allowed", 405);
+        await requireOwner();
+        const { manifestJson, signature } = localPluginProofSchema.parse(await this.jsonBody(req, 512 * 1024));
+        const manifestSha256 = await this.officialPluginCatalog.verifyFileManifest(manifestJson, signature);
+        await reply(200, { manifestSha256 }); return;
       }
       if (route === "/api/plugins/official-catalog") {
         if (req.method !== "GET") throw new HubError("method_not_allowed", 405);
