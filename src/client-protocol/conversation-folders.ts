@@ -16,6 +16,7 @@ export const folderCreateSchema = z.object({ type: z.literal('create'), revision
 export const folderMoveSchema = z.object({ type: z.literal('move'), revision, conversationId: idSchema, folderId: idSchema.nullable() }).strict();
 export const folderChangeSchema = z.discriminatedUnion('type', [
   folderCreateSchema,
+  folderCreateSchema.omit({ conversationId: true }).extend({ type: z.literal('rename-unfiled') }),
   z.object({ type: z.literal('rename'), revision, id: idSchema, name: folderNameSchema }).strict(),
   z.object({ type: z.literal('delete'), revision, id: idSchema }).strict(),
   folderMoveSchema,

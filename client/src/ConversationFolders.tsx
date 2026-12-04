@@ -1,8 +1,9 @@
 import { useConversationBulk } from './ConversationBulkSelection.js';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
+import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpToLine, Check, ChevronDown, ChevronRight, Folder, Pencil, Pin, PinOff, Plus } from 'lucide-react';
 import { conversationFolderOrder, emptyConversationFolders, isFolderPinned, type FolderEdit } from '../../src/client-protocol/conversation-folders.js';
-import type { HubConnection } from './connection.js';
+import { RENAME_UNFILED_CAPABILITY, type Conversation } from '../../src/client-protocol/index.js';
+import type { ConnectionState, HubConnection } from './connection.js';
 import type { InboxRow } from './conversation-inbox.js';
 import {
   applyCrossHostFolderMove,
@@ -55,7 +56,50 @@ function useFolderSave(connection: HubConnection) {
   return { busy, error, setError, save };
 }
 
-export type FolderHost = { id: string; name: string; connection: HubConnection };
+export type FolderHost = { id: string; name: string; connection: HubConnection; conversations: readonly Conversation[] };
+
+function supportsUnfiledRename(state: ConnectionState): boolean {
+  return state.hostCapabilities?.includes(RENAME_UNFILED_CAPABILITY) ?? false;
+}
+
+function hasUnfiledConversations(state: ConnectionState, conversations: readonly Conversation[]): boolean {
+  const folders = state.conversationFolders ?? emptyConversationFolders();
+  const known = new Set(folders.folders.map(folder => folder.id));
+  const assigned = new Set(folders.assignments.filter(item => known.has(item.folderId)).map(item => item.conversationId));
+  return conversations.some(chat => !chat.archived && !chat.parentId && !assigned.has(chat.id));
+}
+
+const UnfiledRenameContext = createContext<((connection: HubConnection, heading: HTMLElement | null) => void) | undefined>(undefined);
+
+/** Keep confirmation mounted if another device moves the last conversation,
+ * or if a committed update removes the heading before the HTTP reply. */
+export function UnfiledRenameProvider({ hosts, visible, scope, children }: {
+  hosts: FolderHost[]; visible: boolean; scope: string; children: ReactNode;
+}) {
+  const bulk = useConversationBulk();
+  const trigger = useRef<HTMLElement | null>(null);
+  const [target, setTarget] = useState<HubConnection>();
+  const host = hosts.find(host => host.connection === target);
+  useEffect(() => { setTarget(undefined); }, [visible, scope, bulk?.active]);
+  const hostAvailable = !!host;
+  useEffect(() => { if (!hostAvailable) setTarget(undefined); }, [hostAvailable]);
+  useEffect(() => {
+    const layout = matchMedia('(max-width:760px)'), close = () => setTarget(undefined);
+    layout.addEventListener('change', close);
+    return () => layout.removeEventListener('change', close);
+  }, []);
+  const open = (connection: HubConnection, heading: HTMLElement | null) => {
+    if (!visible || bulk?.active) return;
+    trigger.current = heading;
+    setTarget(connection);
+  };
+  return <UnfiledRenameContext.Provider value={open}>
+    {children}
+    {host && visible && !bulk?.active && createPortal(<RuntimeHostContext.Provider value={host.name}>
+      <FolderManager connection={host.connection} initialView="rename" initialFolder={{ id: null, name: '' }} returnFocus={trigger} close={() => setTarget(undefined)}/>
+    </RuntimeHostContext.Provider>, document.body)}
+  </UnfiledRenameContext.Provider>;
+}
 export function FolderListOptions({ children, options, hosts, defaultConnection, visible, scope, combined = false }: {
   children: ReactNode; options: ReactNode; hosts: FolderHost[]; defaultConnection?: HubConnection; visible: boolean; scope: string; combined?: boolean;
 }) {
@@ -85,13 +129,13 @@ export function FolderListOptions({ children, options, hosts, defaultConnection,
     if (!host) return;
     setManager({ mode: 'single', host });
   } : undefined;
-  return <><SidebarListOptions options={options} visible={visible} disabled={bulk?.active} scope={scope} manageFolders={manageFolders}>{children}</SidebarListOptions>
-    {visible && !bulk?.active && manager?.mode === 'single' && current && createPortal(<RuntimeHostContext.Provider value={current.name}><FolderManager connection={current.connection} initialView="manage" returnFocus={trigger} close={() => setManager(undefined)}/></RuntimeHostContext.Provider>, document.body)}
+  return <UnfiledRenameProvider hosts={hosts} visible={visible} scope={scope}><SidebarListOptions options={options} visible={visible} disabled={bulk?.active} scope={scope} manageFolders={manageFolders}>{children}</SidebarListOptions>
+    {visible && !bulk?.active && manager?.mode === 'single' && current && createPortal(<RuntimeHostContext.Provider value={current.name}><FolderManager connection={current.connection} conversations={current.conversations} initialView="manage" returnFocus={trigger} close={() => setManager(undefined)}/></RuntimeHostContext.Provider>, document.body)}
     {visible && !bulk?.active && manager?.mode === 'cross' && hosts.length > 0 && createPortal(<CrossHostFolderManager hosts={hosts} defaultHostId={manager.defaultHostId} returnFocus={trigger} close={() => setManager(undefined)}/>, document.body)}
-  </>;
+  </UnfiledRenameProvider>;
 }
 
-type RenameFolder = { id: string; name: string; revision?: number };
+type RenameFolder = { id: string | null; name: string; revision?: number };
 /** Collapsed folders per host. A tab switch remounts the phone list and the
  * App can restart; neither should silently re-expand a folder the user closed.
  * Only presentation state (host key + folder IDs) is kept, in localStorage. */
@@ -126,9 +170,10 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
   const collapsed = useSyncExternalStore(subscribeCollapsedFolders, () => readCollapsedFolders()[collapseHost] ?? noCollapsedFolders);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLElement | null>(null);
   const [renaming, setRenaming] = useState<RenameFolder>();
+  const renameUnfiled = useContext(UnfiledRenameContext);
   const [action, setAction] = useState<{ id: string | null; point?: { x: number; y: number } }>();
   const folders = state.conversationFolders?.folders ?? [];
-  useConversationHold(root, `${filtered}`, visible && !bulk?.active && holdActions && (!!folders.length || !!crossHost), heading => {
+  useConversationHold(root, `${filtered}`, visible && !bulk?.active && holdActions, heading => {
     trigger.current = heading;
     setAction({ id: heading.dataset.renameFolderId || null });
   }, '.folder-heading[data-rename-folder-id]');
@@ -146,10 +191,7 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
     if (!visible || bulk?.active) return;
     trigger.current = heading; setAction({ id, point: holdActions ? undefined : point });
   };
-  // Combined lists that identify sources on folder headings also need the
-  // system Unfiled heading for a host with no custom folders. This creates no
-  // folder metadata and keeps every action bound to the original connection.
-  if (!folders.length && !showHostBadge && folderFilter === undefined) return <>{rows.map(row => <div key={row.key}>{renderRow(row)}</div>)}</>;
+  if (!state.foldersAvailable && !folders.length && !showHostBadge && folderFilter === undefined) return <>{rows.map(row => <div key={row.key}>{renderRow(row)}</div>)}</>;
   const assignments = new Map(state.conversationFolders?.assignments.map(a => [a.conversationId, a.folderId]));
   const known = new Set(folders.map(f => f.id));
   const ids = folderFilter !== undefined
@@ -159,7 +201,7 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
     const folder = id === null ? { id: '', name: t('未分组') } : folders.find(item => item.id === id);
     if (!folder) return null;
     const children = rows.filter(row => (known.has(assignments.get(row.conversation.id) ?? '') ? assignments.get(row.conversation.id) : '') === folder.id);
-    if ((filtered || !folders.length && folderFilter !== undefined) && !children.length) return null;
+    if (!children.length && (id === null || filtered)) return null;
     const collapseKey = id === null ? 'unfiled' : folder.id === 'unfiled' ? 'folder:unfiled' : folder.id;
     const sectionKey = id === null ? '__system_unfiled__' : `folder:${folder.id}`;
     const folded = !filtered && !!collapsed[collapseKey];
@@ -174,7 +216,11 @@ export function FolderSections({ connection, hostId, rows, renderRow, filtered =
       </button>
       <div id={`${prefix}_${collapseKey}`} hidden={folded}>{children.length ? children.map(row => <div key={row.key}>{renderRow(row)}</div>) : <p className="folder-empty">{t('暂无对话')}</p>}</div>
     </section>;
-  })}{visible && action && <RuntimeHostContext.Provider value={hostName}><FolderActions key={action.id ?? "unfiled"} connection={connection} folderId={action.id} hostName={hostName} showHostBadge={showHostBadge} crossHost={crossHost} point={action.point} returnFocus={trigger} close={() => setAction(undefined)} rename={folder => { setAction(undefined); setRenaming(folder); }}/></RuntimeHostContext.Provider>}{visible && renaming && <RuntimeHostContext.Provider value={hostName}><FolderManager connection={connection} initialView="rename" initialFolder={renaming} returnFocus={trigger} close={() => setRenaming(undefined)}/></RuntimeHostContext.Provider>}</div>;
+  })}{visible && action && <RuntimeHostContext.Provider value={hostName}><FolderActions key={action.id ?? "unfiled"} connection={connection} folderId={action.id} hostName={hostName} showHostBadge={showHostBadge} crossHost={crossHost} point={action.point} returnFocus={trigger} close={() => setAction(undefined)} rename={folder => {
+    setAction(undefined);
+    if (folder.id === null) renameUnfiled?.(connection, trigger.current);
+    else setRenaming(folder);
+  }}/></RuntimeHostContext.Provider>}{visible && renaming && <RuntimeHostContext.Provider value={hostName}><FolderManager connection={connection} initialView="rename" initialFolder={renaming} returnFocus={trigger} close={() => setRenaming(undefined)}/></RuntimeHostContext.Provider>}</div>;
 }
 
 function FolderActions({ connection, folderId, hostName, showHostBadge = false, crossHost, point, returnFocus, close, rename }: {
@@ -264,6 +310,9 @@ function FolderActions({ connection, folderId, hostName, showHostBadge = false, 
     }, folders.revision);
   };
 
+  const renameTarget = folder
+    ? { ...folder, revision: folders.revision }
+    : folderId === null && supportsUnfiledRename(state) ? { id: null, name: '' } : undefined;
   const contents = <>
     {showHostBadge && hostName
       ? <div className="folder-action-header"><p className="folder-action-name">{name}</p><HostSourceBadge name={hostName}/></div>
@@ -272,7 +321,7 @@ function FolderActions({ connection, folderId, hostName, showHostBadge = false, 
     <button type="button" data-menu-keep disabled={!canReorder || busy || index === first} onClick={() => move('up')}><ArrowUp size={18}/><span>{t('上移一位')}</span></button>
     <button type="button" data-menu-keep disabled={!canReorder || busy || index === last} onClick={() => move('down')}><ArrowDown size={18}/><span>{t('下移一位')}</span></button>
     <button type="button" data-menu-keep disabled={!canReorder || busy || index === first} onClick={() => move('top')}><ArrowUpToLine size={18}/><span>{hasPinned ? t('移到同类分组最上面') : t('移到最上面')}</span></button>
-    {folder && <button type="button" disabled={!allowed || busy} onClick={() => rename({ ...folder, revision: folders.revision })}><Pencil size={18}/><span>{t('重命名分组')}</span></button>}
+    {renameTarget && <button type="button" disabled={!allowed || busy} onClick={() => rename(renameTarget)}><Pencil size={18}/><span>{t('重命名分组')}</span></button>}
     {!crossHost && !canReorder && <p className="folder-action-note">{state.status !== 'online' ? t('连接恢复后可调整分组顺序。') : t('此主机尚未支持调整分组顺序，请更新运行 Bot 的电脑上的 TaroBird。')}</p>}
     {crossHost && !allowed && <p className="folder-action-note">{t('连接恢复或主机升级后可编辑分组')}</p>}
     {allowed && !state.folderPinAvailable && <p className="folder-action-note">{t('此主机尚未支持置顶分组，请更新运行 Bot 的电脑上的 TaroBird。')}</p>}
@@ -303,19 +352,24 @@ export function MoveToFolder({ connection, conversationId, showLayoutHint = fals
 }
 
 function imeEnter(event: React.KeyboardEvent<HTMLInputElement>) { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault(); }
-export function FolderManager({ connection, initialView, initialFolder, returnFocus, close }: { connection: HubConnection; initialView: 'manage' | 'rename'; initialFolder?: RenameFolder; returnFocus: RefObject<HTMLElement | null>; close: () => void }) {
+export function FolderManager({ connection, conversations = [], initialView, initialFolder, returnFocus, close }: { connection: HubConnection; conversations?: readonly Conversation[]; initialView: 'manage' | 'rename'; initialFolder?: RenameFolder; returnFocus: RefObject<HTMLElement | null>; close: () => void }) {
   const state = useFolders(connection), { busy, error, setError, save } = useFolderSave(connection);
   const ordering = useFolderOrder(connection);
   const [view, setView] = useState<'create' | 'manage' | 'rename' | 'delete'>(initialView);
-  const [name, setName] = useState(initialFolder?.name ?? ''), [target, setTarget] = useState(initialFolder?.id ?? ''), [revision, setRevision] = useState(initialFolder?.revision);
+  const [name, setName] = useState(initialFolder?.name ?? ''), [target, setTarget] = useState(initialFolder ? initialFolder.id : ''), [revision, setRevision] = useState(initialFolder?.revision);
   const input = useRef<HTMLInputElement>(null);
   const folders = state.conversationFolders?.folders ?? [], folder = folders.find(f => f.id === target);
   const allowed = state.status === 'online' && !!state.foldersAvailable;
+  const renamingUnfiled = view === 'rename' && target === null;
+  const canRenameUnfiled = supportsUnfiledRename(state);
+  const nameAllowed = allowed && (view !== 'rename' || (renamingUnfiled ? canRenameUnfiled : !!folder));
   const canEdit = allowed && !busy && !ordering.stale;
   const canReorder = canEdit && !!state.folderReorderAvailable;
   const back = () => { if (initialView === 'rename') { close(); return; } setError(''); setView('manage'); setTarget(''); setRevision(undefined); };
   const edit = (change: FolderEdit) => {
-    const expected = revision ?? ordering.base.revision;
+    const expected = change.type === 'rename-unfiled'
+      ? connection.state.conversationFolders?.revision ?? 0
+      : revision ?? ordering.base.revision;
     const hostKey = folderHostIdentity(connection.identity);
     void save(change, () => {
       if (change.type === 'delete' && hostKey) pruneCrossHostDeletedFolder(hostKey, change.id);
@@ -330,6 +384,7 @@ export function FolderManager({ connection, initialView, initialFolder, returnFo
       <p className="folder-order-hint muted">{t('拖动手柄排序后保存；点“…”重命名或删除分组。')}</p>
       {!!ordering.base.pinnedFolderIds?.length && <p className="folder-order-hint muted">{t('置顶分组始终在前；可在置顶或普通分组内排序。')}</p>}
       <FolderOrderEditor ordering={ordering} canEdit={canEdit} canReorder={canReorder} canPin={canEdit && !!state.folderPinAvailable}
+        renameUnfiled={canRenameUnfiled && hasUnfiledConversations(state, conversations)}
         pin={(id, pinned) => {
           const expected = ordering.base.revision;
           const hostKey = folderHostIdentity(connection.identity);
@@ -361,17 +416,24 @@ export function FolderManager({ connection, initialView, initialFolder, returnFo
           close();
         }, ordering.base.revision);
       }}>{busy ? t('正在保存…') : t('保存')}</button></div>
-    </> : view === 'delete' ? <><p>{folder ? t('删除「{0}」分组？', folder.name) : t('此分组已删除，请重新选择')}</p><p className="muted">{t('对话将移回“未分组”，聊天记录保留。')}</p><div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="button" className="danger" disabled={busy || !allowed || !folder} onClick={() => edit({ type: 'delete', id: target })}>{t('删除分组')}</button></div></>
-      : <form onSubmit={event => { event.preventDefault(); if (!name.trim()) return; if (view === 'rename' && !folder) return; edit(view === 'create' ? { type: 'create', id: crypto.randomUUID(), name: name.trim() } : { type: 'rename', id: target, name: name.trim() }); }}>
+    </> : view === 'delete' ? <><p>{folder ? t('删除「{0}」分组？', folder.name) : t('此分组已删除，请重新选择')}</p><p className="muted">{t('对话将移回“未分组”，聊天记录保留。')}</p><div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="button" className="danger" disabled={busy || !allowed || !folder} onClick={() => { if (folder) edit({ type: 'delete', id: folder.id }); }}>{t('删除分组')}</button></div></>
+      : <form onSubmit={event => {
+        event.preventDefault();
+        const value = name.trim();
+        if (!nameAllowed || !value) return;
+        if (view === 'create' || renamingUnfiled) edit({ type: renamingUnfiled ? 'rename-unfiled' : 'create', id: crypto.randomUUID(), name: value });
+        else if (folder) edit({ type: 'rename', id: folder.id, name: value });
+      }}>
+        {renamingUnfiled && <p className="muted">{t('本主机当前所有未分组的对话都会移入这个新分组，包括列表中未显示的对话。')}</p>}
         <label>{t('分组名称')}<input ref={input} value={name} maxLength={48} required disabled={busy} onChange={e => setName(e.target.value)} onKeyDown={imeEnter}/></label>
-        <div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="submit" className="primary" disabled={busy || !allowed || !name.trim() || view === 'rename' && !folder}>{busy ? t('正在保存…') : t('保存')}</button></div>
+        <div className="folder-dialog-actions"><button type="button" disabled={busy} onClick={back}>{t('取消')}</button><button type="submit" className="primary" disabled={busy || !nameAllowed || !name.trim()}>{busy ? t('正在保存…') : t('保存')}</button></div>
       </form>}
     {!allowed && <p className="muted" role="status">{t('连接恢复或主机升级后可编辑分组')}</p>}
     {error && <p className="error-text" role="alert">{error}</p>}
   </CreationDialog>;
 }
 
-type CrossHostEditTarget = { hostId: string; folderId: string; revision: number };
+type CrossHostEditTarget = { hostId: string; folderId: string | null; revision: number };
 /** Unified folder manager for the combined multi-host view. Reordering updates
  * App-local cross-host display order without migrating folders or altering per-host
  * Hub sync contracts; create/rename/delete/pin route strictly to the owning host. */
@@ -408,7 +470,9 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
   const targetHost = target ? hostById.get(target.hostId) : undefined;
   const targetState = targetHost?.connection.state;
   const targetAllowed = targetState?.status === 'online' && !!targetState.foldersAvailable;
-  const targetFolder = target ? targetState?.conversationFolders?.folders.find(item => item.id === target.folderId) : undefined;
+  const targetFolder = targetState?.conversationFolders?.folders.find(item => item.id === target?.folderId);
+  const renamingUnfiled = view === 'rename' && target?.folderId === null;
+  const canRename = targetAllowed && (renamingUnfiled ? supportsUnfiledRename(targetState) : !!targetFolder);
   const createHost = hostById.get(createHostId) ?? editableHosts[0];
   const createAllowed = createHost?.connection.state.status === 'online' && !!createHost.connection.state.foldersAvailable;
 
@@ -452,6 +516,7 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
       hostName: item.hostName,
       pinned: item.pinned,
       canEdit: allowed && !busy,
+      renameUnfiled: item.folderId === null && !!host && !!state && supportsUnfiledRename(state) && hasUnfiledConversations(state, host.conversations),
       canPin: allowed && !!state?.folderPinAvailable && !busy,
     };
   });
@@ -492,9 +557,9 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
           rename={row => {
             const item = displayedItems.find(entry => entry.key === row.key);
             const host = item ? hostById.get(item.hostId) : undefined;
-            if (!item || !host || item.folderId === null) return;
+            if (!item || !host) return;
             setError('');
-            setName(row.name);
+            setName(item.folderId === null ? '' : row.name);
             setTarget({ hostId: host.id, folderId: item.folderId, revision: host.connection.state.conversationFolders?.revision ?? 0 });
             setView('rename');
           }}
@@ -520,9 +585,9 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
         <div className="folder-dialog-actions">
           <button type="button" disabled={busy} onClick={back}>{t('取消')}</button>
           <button type="button" className="danger" disabled={busy || !targetAllowed || !targetFolder || !targetHost || !target} onClick={() => {
-            if (!targetHost || !target) return;
+            if (!targetHost || !target || !targetFolder) return;
             const hostKey = folderHostIdentity(targetHost.connection.identity, targetHost.id);
-            const deletedId = target.folderId;
+            const deletedId = targetFolder.id;
             void runHostEdit(targetHost.connection, { type: 'delete', id: deletedId }, target.revision, () => {
               if (hostKey) pruneCrossHostDeletedFolder(hostKey, deletedId);
               back();
@@ -538,10 +603,16 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
           void runHostEdit(createHost.connection, { type: 'create', id: crypto.randomUUID(), name: name.trim() }, undefined, back);
           return;
         }
-        if (!targetHost || !target || !targetAllowed || !targetFolder) return;
-        void runHostEdit(targetHost.connection, { type: 'rename', id: target.folderId, name: name.trim() }, target.revision, back)
+        if (!targetHost || !target || !canRename) return;
+        if (renamingUnfiled) {
+          void runHostEdit(targetHost.connection, { type: 'rename-unfiled', id: crypto.randomUUID(), name: name.trim() }, undefined, back);
+          return;
+        }
+        if (!targetFolder) return;
+        void runHostEdit(targetHost.connection, { type: 'rename', id: targetFolder.id, name: name.trim() }, target.revision, back)
           .then(() => { if (alive.current) setTarget(old => old ? { ...old, revision: targetHost.connection.state.conversationFolders?.revision ?? old.revision } : old); });
       }}>
+        {renamingUnfiled && <p className="muted">{t('本主机当前所有未分组的对话都会移入这个新分组，包括列表中未显示的对话。')}</p>}
         {view === 'create' && <><label htmlFor={createHostSelectId}>{t('所属主机')}</label><select id={createHostSelectId} value={createHost?.id ?? ''} disabled={busy} onChange={e => setCreateHostId(e.target.value)}>{hosts.map(host => {
           const ready = host.connection.state.status === 'online' && !!host.connection.state.foldersAvailable;
           return <option key={host.id} value={host.id} disabled={!ready}>{ready ? host.name : t('{0}（不可用）', host.name)}</option>;
@@ -550,7 +621,7 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
         {(view === 'create' ? !createAllowed : !targetAllowed) && <p className="muted" role="status">{t('连接恢复或主机升级后可编辑分组')}</p>}
         <div className="folder-dialog-actions">
           <button type="button" disabled={busy} onClick={back}>{t('取消')}</button>
-          <button type="submit" className="primary" disabled={busy || !name.trim() || (view === 'create' ? !createAllowed : !targetAllowed || !targetFolder)}>{busy ? t('正在保存…') : t('保存')}</button>
+          <button type="submit" className="primary" disabled={busy || !name.trim() || (view === 'create' ? !createAllowed : !canRename)}>{busy ? t('正在保存…') : t('保存')}</button>
         </div>
       </form>}
       {(error || writeError) && <p className="error-text" role="alert">{error || t('未能保存跨主机分组顺序，请检查浏览器存储权限后重试。')}</p>}

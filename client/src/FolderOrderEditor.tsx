@@ -13,6 +13,7 @@ export type FolderOrderRow = {
   hostName?: string;
   pinned: boolean;
   canEdit: boolean;
+  renameUnfiled?: boolean;
   canPin: boolean;
 };
 
@@ -113,8 +114,8 @@ export function FolderOrderList({
           <button type="button" disabled={!canReorder || atSectionStart} aria-label={t('上移 {0}', label)} onClick={() => move(index, index - 1)}><ArrowUp size={16}/>{t('上移一位')}</button>
           <button type="button" disabled={!canReorder || atSectionEnd} aria-label={t('下移 {0}', label)} onClick={() => move(index, index + 1)}><ArrowDown size={16}/>{t('下移一位')}</button>
           {showMoveTop && <button type="button" disabled={!canReorder || atSectionStart} aria-label={hasPinned ? t('将 {0} 移到同类分组最上面', label) : t('将 {0} 移到最上面', label)} onClick={() => move(index, 0)}><ArrowUpToLine size={16}/><span>{hasPinned ? t('移到同类分组最上面') : t('移到最上面')}</span></button>}
-          {row.folderId !== null && <><button type="button" disabled={!row.canEdit} aria-label={t('重命名分组「{0}」', label)} onClick={() => rename(row)}><Pencil size={16}/>{t('重命名分组')}</button>
-            <button type="button" className="text-danger" disabled={!row.canEdit} aria-label={t('删除分组「{0}」', label)} onClick={() => remove(row)}><Trash2 size={16}/>{t('删除分组')}</button></>}
+          {(row.folderId !== null || row.renameUnfiled) && <button type="button" disabled={!row.canEdit} aria-label={t('重命名分组「{0}」', label)} onClick={() => rename(row)}><Pencil size={16}/>{t('重命名分组')}</button>}
+          {row.folderId !== null && <button type="button" className="text-danger" disabled={!row.canEdit} aria-label={t('删除分组「{0}」', label)} onClick={() => remove(row)}><Trash2 size={16}/>{t('删除分组')}</button>}
         </div>}
       </li>;
     })}</ol>
@@ -122,10 +123,10 @@ export function FolderOrderList({
   </>;
 }
 
-export function FolderOrderEditor({ ordering, canEdit, canReorder, canPin, pin, rename, remove }: {
-  ordering: ReturnType<typeof useFolderOrder>; canEdit: boolean; canReorder: boolean; canPin: boolean;
+export function FolderOrderEditor({ ordering, canEdit, canReorder, canPin, renameUnfiled, pin, rename, remove }: {
+  ordering: ReturnType<typeof useFolderOrder>; canEdit: boolean; canReorder: boolean; canPin: boolean; renameUnfiled: boolean;
   pin: (id: string | null, pinned: boolean) => void;
-  rename: (id: string, name: string) => void; remove: (id: string) => void;
+  rename: (id: string | null, name: string) => void; remove: (id: string) => void;
 }) {
   useLocale();
   const { base, order, setOrder } = ordering;
@@ -135,6 +136,7 @@ export function FolderOrderEditor({ ordering, canEdit, canReorder, canPin, pin, 
     name: id === null ? t('未分组') : base.folders.find(folder => folder.id === id)!.name,
     pinned: isFolderPinned(base, id),
     canEdit,
+    renameUnfiled,
     canPin,
   }));
   return <FolderOrderList
@@ -142,7 +144,7 @@ export function FolderOrderEditor({ ordering, canEdit, canReorder, canPin, pin, 
     canReorder={canReorder}
     reorder={nextKeys => setOrder(nextKeys.map(key => key || null))}
     pin={(row, value) => pin(row.folderId, value)}
-    rename={row => { if (row.folderId !== null) rename(row.folderId, row.name); }}
+    rename={row => rename(row.folderId, row.folderId === null ? '' : row.name)}
     remove={row => { if (row.folderId !== null) remove(row.folderId); }}
   />;
 }

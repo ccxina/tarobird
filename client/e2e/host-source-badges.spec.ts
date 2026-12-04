@@ -28,7 +28,7 @@ async function bounded(row: Locator, badge: Locator) {
     const box = el.getBoundingClientRect(), tag = source!.getBoundingClientRect();
     const title = el.matches('.conversation-header') ? el.querySelector('.header-title')!.getBoundingClientRect() : undefined;
     return { left: box.left, right: box.right, midpoint: box.left + box.width / 2,
-      badgeLeft: tag.left, badgeRight: tag.right, titleRight: title?.right,
+      badgeLeft: tag.left, badgeRight: tag.right, titleRight: title?.right, isFolder: el.matches('.folder-heading'),
       scroll: el.scrollWidth, width: el.clientWidth,
       children: Array.from(el.children).map(child => ({ class: child.className, width: child.getBoundingClientRect().width })) };
   }, source);
@@ -36,7 +36,7 @@ async function bounded(row: Locator, badge: Locator) {
     // Header actions reserve the right edge. A long host name may cross the
     // midpoint, but must stay after the title without overlapping it.
     expect(layout.badgeLeft).toBeGreaterThanOrEqual(layout.titleRight);
-  } else expect(layout.badgeLeft).toBeGreaterThan(layout.midpoint);
+  } else if (!layout.isFolder) expect(layout.badgeLeft).toBeGreaterThan(layout.midpoint);
   expect(layout.badgeRight).toBeLessThanOrEqual(layout.right + 1);
   expect(layout.scroll, JSON.stringify(layout)).toBeLessThanOrEqual(layout.width + 1);
 }
@@ -76,15 +76,20 @@ test("source hosts stay on the right and same-name rows keep their owner across 
     await workspace(page).getByRole("button", { name: "按对话", exact: true }).click();
     const divider = workspace(page).getByRole("separator", { name: "调整侧栏宽度" });
     await divider.focus(); await page.keyboard.press("Home");
-    // Add unread activity to the inactive chat while the other chat is selected.
-    // A source badge plus an unread count must not create a third metadata row.
+    // Unfiled shows one source badge on each Host's heading. Conversation
+    // previews and unread indicators stay within their two-row layout.
+    const unfiled = (root: Locator, name: string) => root.locator('.conversation-folder[data-folder-id=""]')
+      .filter({ has: page.locator('.folder-heading .host-source-badge', { hasText: name }) });
+    const desktop = workspace(page).locator('.sidebar');
     await a.store.publishBotMessage("alpha", { conversationId: "same", blocks: [{ type: "text", text: "A 主机的新回复" }], status: "complete" });
-    const unreadRow = workspace(page).locator('.sidebar .conversation-row').filter({ has: page.locator(".host-source-badge", { hasText: hostNames[0] }) });
-    await expect(unreadRow.locator(".unread-badge")).toBeVisible();
+    await expect(unfiled(desktop, hostNames[0]!).locator('.conversation-row .unread-badge')).toBeVisible();
     const metadataGeometry: Array<{ height: number; timeOffset: number; titleOffset: number }> = [];
     for (const name of hostNames) {
-      const row = workspace(page).locator('.sidebar .conversation-row').filter({ has: page.locator(".host-source-badge", { hasText: name }) });
-      await bounded(row, row.locator(".host-source-badge"));
+      const section = unfiled(desktop, name);
+      const heading = section.locator('.folder-heading');
+      await bounded(heading, heading.locator(".host-source-badge"));
+      const row = section.locator('.conversation-row');
+      await expect(row.locator(".host-source-badge")).toHaveCount(0);
       metadataGeometry.push(await row.evaluate(el => {
         const box = el.getBoundingClientRect();
         const time = el.querySelector(".inbox-row-meta time")!.getBoundingClientRect();
@@ -98,8 +103,11 @@ test("source hosts stay on the right and same-name rows keep their owner across 
     await page.setViewportSize({ width: 320, height: 740 });
     await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
     for (const [index, name] of hostNames.entries()) {
-      const row = workspace(page).locator('.mobile-home .mh-row').filter({ has: page.locator(".host-source-badge", { hasText: name }) });
-      await bounded(row, row.locator(".host-source-badge"));
+      const section = unfiled(workspace(page).locator('.mobile-home'), name);
+      const heading = section.locator('.folder-heading');
+      const row = section.locator('.mh-row');
+      await bounded(heading, heading.locator(".host-source-badge"));
+      await expect(row.locator(".host-source-badge")).toHaveCount(0);
       await expect(row.locator(".mh-row-tag")).not.toContainText(name);
       await row.click();
       await expect(workspace(page).locator(".message-blocks").filter({ hasText: `${index ? "B" : "A"} 主机的回复` })).toHaveCount(1);

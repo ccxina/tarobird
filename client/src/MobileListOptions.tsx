@@ -52,7 +52,7 @@ export function MobileListOptions({ hosts, registeredHostCount, activeHostId, sc
     </CreationDialog>}
     {visible && open && managedTarget === 'cross' && combinedFolders && <CrossHostFolderManager hosts={hosts} defaultHostId={activeHostId} returnFocus={trigger} close={close}/>}
     {visible && open && managedHost && <RuntimeHostContext.Provider value={managedHost.name}>
-      <FolderManager key={managedHost.id} connection={managedHost.connection} initialView="manage" returnFocus={trigger} close={close}/>
+      <FolderManager key={managedHost.id} connection={managedHost.connection} conversations={managedHost.conversations} initialView="manage" returnFocus={trigger} close={close}/>
     </RuntimeHostContext.Provider>}
   </>;
 }

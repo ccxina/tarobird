@@ -193,28 +193,81 @@ describe('conversation folders', () => {
     expect(result.filter(r => r.status === 'fulfilled')).toHaveLength(1);
     expect((await folders.read('owner')).revision).toBe(2);
   });
-  it('rejects direct rename or delete targeting system Unfiled while preserving custom rename and membership (#334)', async () => {
-    const seeded = await folders.change('owner', { type: 'create', id: 'work', name: 'Work', conversationId: chat, revision: 0 });
-    const unfiledChat = (await store.createConversation('owner', ['bot'], 'Still Unfiled', 'unfiled-chat')).id;
+  it('files every current top-level unfiled conversation on the owning Host and persists assignments (#334)', async () => {
+    const named = await store.createConversation('owner', ['bot'], 'Already filed', 'named');
+    const group = await store.createConversation('owner', ['bot'], 'Group', 'group', { type: 'group' });
+    await store.createConversation('owner', [], 'Topic', 'topic', { parentId: group.id });
+    const archived = await store.createConversation('owner', ['bot'], 'Archived', 'archived');
+    await store.updateConversation('owner', archived.id, { archived: true });
+    await db.run("INSERT INTO conversations(id,type,title,owner_id,created_at) VALUES('other-chat','direct','Separate member','other',0)");
+    await db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES('other-chat','user','other')");
+    await folders.change('owner', { type: 'create', id: 'work', name: 'Work', conversationId: named.id, revision: 0 });
+    await db.run(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<600)
+      INSERT INTO conversations(id,type,title,owner_id,created_at)
+      SELECT 'page-' || n,'direct','Older conversation','owner',n FROM numbers`);
+    await db.run(`INSERT INTO conversation_members(conversation_id,member_type,member_id)
+      SELECT id,'user','owner' FROM conversations WHERE id LIKE 'page-%'`);
 
-    // Direct protocol/service rename and delete requests targeting null, empty string, or synthetic "unfiled" are rejected without mutation.
-    for (const badId of [null, '', 'unfiled']) {
-      await expect(folders.change('owner', { type: 'rename', id: badId, name: 'Hijacked', revision: seeded.revision })).rejects.toThrow();
-      await expect(folders.change('owner', { type: 'delete', id: badId, revision: seeded.revision })).rejects.toThrow();
+    const change = { type: 'rename-unfiled', id: 'projects', name: ' Projects ', revision: 1 };
+    const result = await folders.change('owner', change);
+    expect(result.folders).toEqual([{ id: 'work', name: 'Work' }, { id: 'projects', name: 'Projects' }]);
+    expect(result.assignments).toHaveLength(603);
+    expect(result.assignments).toEqual(expect.arrayContaining([
+      { conversationId: named.id, folderId: 'work' }, { conversationId: chat, folderId: 'projects' },
+      { conversationId: group.id, folderId: 'projects' }, { conversationId: 'page-1', folderId: 'projects' },
+      { conversationId: 'page-600', folderId: 'projects' },
+    ]));
+    expect(conversationFolderOrder(result)).toEqual(['work', 'projects', null]);
+    const later = await store.createConversation('owner', ['bot'], 'New conversation', 'later');
+    await expect(folders.change('owner', change)).rejects.toThrow('folders_changed');
+    await db.close(); db = await HubDatabase.open(root); folders = new ConversationFolders(db);
+    expect(await folders.read('owner')).toEqual(result);
+    expect(result.assignments.some(item => item.conversationId === later.id)).toBe(false);
+    expect((await folders.read('other')).assignments).toEqual([]);
+  });
+
+  it('honors the current revision and never overwrites an earlier move while including new unfiled conversations', async () => {
+    await folders.change('owner', { type: 'create', id: 'work', name: 'Work', revision: 0 });
+    const change = { type: 'rename-unfiled', id: 'projects', name: 'Projects', revision: 1 };
+    const moved = folders.change('owner', { type: 'move', conversationId: chat, folderId: 'work', revision: 1 });
+    const staleRename = expect(folders.change('owner', change)).rejects.toThrow('folders_changed');
+    const before = await moved;
+    await staleRename;
+    await expect(folders.change('owner', { ...change, revision: 2 })).rejects.toThrow('unfiled_empty');
+    expect(await folders.read('owner')).toEqual(before);
+
+    const arriving = await store.createConversation('owner', ['bot'], 'Arriving', 'arriving');
+    const result = await folders.change('owner', { ...change, revision: 2 });
+    expect(result.assignments).toEqual([
+      { conversationId: chat, folderId: 'work' }, { conversationId: arriving.id, folderId: 'projects' },
+    ]);
+  });
+
+  it('rolls back Unfiled rename on a name conflict, assignment limit, or database failure', async () => {
+    const before = await folders.change('owner', { type: 'create', id: 'work', name: 'Work', revision: 0 });
+    const change = { type: 'rename-unfiled', id: 'projects', name: 'Projects', revision: 1 };
+    await expect(folders.change('owner', { ...change, name: ' work ' })).rejects.toThrow('folder_name_exists');
+    expect(await folders.read('owner')).toEqual(before);
+    await db.exec(`CREATE TRIGGER refuse_folder_write BEFORE UPDATE ON meta
+      WHEN NEW.key='conversation-folders:owner' BEGIN SELECT RAISE(ABORT,'folder write failed'); END;`);
+    await expect(folders.change('owner', change)).rejects.toThrow('folder write failed');
+    expect(await folders.read('owner')).toEqual(before);
+    await db.exec('DROP TRIGGER refuse_folder_write');
+    const full = { ...before, assignments: Array.from({ length: 2048 }, (_, index) => ({ conversationId: 'archived-' + index, folderId: 'work' })) };
+    await db.run('UPDATE meta SET value=? WHERE key=?', [JSON.stringify(full), 'conversation-folders:owner']);
+    await expect(folders.change('owner', change)).rejects.toThrow('folder_assignment_limit');
+    expect(await folders.read('owner')).toEqual(full);
+  });
+
+  it('retains ordinary rename and rejects treating the system slot as a stored folder ID', async () => {
+    const before = await folders.change('owner', { type: 'create', id: 'work', name: 'Work', conversationId: chat, revision: 0 });
+    for (const id of [null, '', 'unfiled']) {
+      await expect(folders.change('owner', { type: 'rename', id, name: 'Projects', revision: 1 })).rejects.toThrow();
+      await expect(folders.change('owner', { type: 'delete', id, revision: 1 })).rejects.toThrow();
     }
-    expect(await folders.read('owner')).toEqual(seeded);
-    expect(conversationFolderOrder(await folders.read('owner'))).toEqual(['work', null]);
-
-    // Ordinary custom folder rename still succeeds and preserves assignments and single Unfiled identity across reopen.
-    const renamed = await folders.change('owner', { type: 'rename', id: 'work', name: 'Projects', revision: seeded.revision });
+    expect(await folders.read('owner')).toEqual(before);
+    const renamed = await folders.change('owner', { type: 'rename', id: 'work', name: 'Projects', revision: 1 });
     expect(renamed.folders).toEqual([{ id: 'work', name: 'Projects' }]);
-    expect(renamed.assignments).toEqual([{ conversationId: chat, folderId: 'work' }]);
-    expect(renamed.assignments.some(a => a.conversationId === unfiledChat)).toBe(false);
-    expect(conversationFolderOrder(renamed).filter(id => id === null)).toHaveLength(1);
-
-    await db.close(); db = await HubDatabase.open(root); store = new HubStore(db); folders = new ConversationFolders(db);
-    const reloaded = await folders.read('owner');
-    expect(reloaded).toEqual(renamed);
-    expect(conversationFolderOrder(reloaded).filter(id => id === null)).toHaveLength(1);
+    expect(renamed.assignments).toEqual(before.assignments);
   });
 });

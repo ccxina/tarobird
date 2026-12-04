@@ -76,7 +76,7 @@ function parseConversationEffortOverrides(raw: string | null | undefined): Recor
     return Object.keys(out).length ? out : undefined;
   } catch { return undefined; }
 }
-const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id
+export const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_members m ON c.id=m.conversation_id
   WHERE m.member_type='user' AND m.member_id=?
   AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
 type ConversationCreateOptions = { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string; titleFromFirstPrompt?: true };

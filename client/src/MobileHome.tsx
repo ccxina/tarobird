@@ -7,7 +7,7 @@ import { GlobalPinSection } from "./GlobalPinSection.js";
 import { ConversationBulkProvider, ConversationBulkToolbar, ConversationBulkActions, ConversationBulkCheck, useConversationBulk } from './ConversationBulkSelection.js';
 import { useSceneMotion } from "./use-scene-motion.js";
 import { DraftPreviewText, useDraftPreviewText } from "./DraftPreview.js";
-import { FolderSections } from "./ConversationFolders.js";
+import { FolderSections, UnfiledRenameProvider } from "./ConversationFolders.js";
 import { resolveCrossHostFolderOrder, visibleCrossHostFolders } from "./cross-host-folder-order.js";
 import { buildCrossHostFolderSources, buildHostFolderRowCounts, useCrossHostFolderOrder, useHostFolderUpdates } from "./use-cross-host-folder-order.js";
 import { DisconnectedBotsSwitch } from "./SidebarLayoutSwitch.js";
@@ -328,7 +328,9 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
             bodyRef={body}
             onSelectFilter={setFilter}
             renderPane={(paneFilter, active) => (
-              <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+              <UnfiledRenameProvider hosts={hosts} visible={visible && active} scope={`${paneFilter}:${scrollKey}:${props.groupByHost}`}>
+                <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+              </UnfiledRenameProvider>
             )}
           />
         )}

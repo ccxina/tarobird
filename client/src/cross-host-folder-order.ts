@@ -45,7 +45,6 @@ export type CrossHostFolderItem = {
   /** Raw custom folder name; undefined for system Unfiled (localized at render time). */
   name?: string;
   pinned: boolean;
-  hasCustomFolders: boolean;
 };
 
 export function folderHostIdentity(identity: { hubPublicKey?: string } | undefined, fallbackHostId = ''): string {
@@ -117,7 +116,6 @@ function collectLiveTiers(sources: readonly CrossHostFolderSource[]) {
     if (!source.hostKey || seenHosts.has(source.hostKey)) continue;
     seenHosts.add(source.hostKey);
     const names = new Map(source.folders.folders.map(folder => [folder.id, folder.name]));
-    const hasCustomFolders = source.folders.folders.length > 0;
     const hostPinned: string[] = [];
     const hostOrdinary: string[] = [];
     for (const folderId of conversationFolderOrder(source.folders)) {
@@ -134,7 +132,6 @@ function collectLiveTiers(sources: readonly CrossHostFolderSource[]) {
         folderId,
         name: folderId === null ? undefined : names.get(folderId),
         pinned: isPinned,
-        hasCustomFolders,
       };
       if (isPinned) {
         pinned.push(item);
@@ -432,10 +429,8 @@ export function pruneCrossHostFolderOrderHost(
 
 /** Filter resolved cross-host folder items down to the ones that should render
  * in the sidebar or mobile inbox, matching existing single-host rules:
- * - Hosts with custom folders show every folder when unfiltered, and only
- *   non-empty folders when filtered.
- * - Folder-free hosts only show their synthetic Unfiled section while they
- *   have at least one matching ordinary conversation row. */
+ * - Unfiled appears only when it has a matching conversation row.
+ * - Custom folders also appear empty in the unfiltered list. */
 export function visibleCrossHostFolders(
   items: readonly CrossHostFolderItem[],
   rowCountFor: (hostId: string, folderId: string | null) => number,
@@ -443,8 +438,7 @@ export function visibleCrossHostFolders(
 ): CrossHostFolderItem[] {
   return items.filter(item => {
     const count = rowCountFor(item.hostId, item.folderId);
-    if (!item.hasCustomFolders) return count > 0;
-    return !filtered || count > 0;
+    return count > 0 || item.folderId !== null && !filtered;
   });
 }
 

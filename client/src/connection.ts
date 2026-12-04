@@ -98,7 +98,7 @@ import { PRIVATE_NETWORK_CAPABILITY, PRIVATE_NETWORK_RECOVERY_CAPABILITY, networ
 import { hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
 import { verifyNetworkMembership } from "./network-identity.js";
 import { z } from "zod";
-import { AUDIO_RECORDING_CAPABILITY, CAPABILITIES, CUSTOM_ACP_AGENTS_CAPABILITY, REQUEST_LOCALES_CAPABILITY, MAX_FRAME_BYTES, MAX_FILE_BYTES, uploadLimitsSchema, clientFrameSchema, conversationSchema, eventSchema, type ClientFrame, type Conversation, type Json } from "../../src/client-protocol/index.js";
+import { AUDIO_RECORDING_CAPABILITY, CAPABILITIES, CUSTOM_ACP_AGENTS_CAPABILITY, RENAME_UNFILED_CAPABILITY, REQUEST_LOCALES_CAPABILITY, MAX_FRAME_BYTES, MAX_FILE_BYTES, uploadLimitsSchema, clientFrameSchema, conversationSchema, eventSchema, type ClientFrame, type Conversation, type Json } from "../../src/client-protocol/index.js";
 import { CONVERSATION_SYNC_CAPABILITY, SNAPSHOT_ACTIVITY_CAPABILITY, SYNC_LINEAGE_CAPABILITY, snapshotFrameSchema } from "../../src/client-protocol/snapshot.js";
 import { cache as legacyCache, type ClientCache, type OutboxEntry, type Identity, type Route, type PendingPairing, type PendingPinChange } from "./storage.js";
 import type { WatchEnqueue } from "./apple-watch-contract.js";
@@ -1339,6 +1339,7 @@ export class HubConnection {
   async changeConversationFolders(edit: FolderEdit, expectedRevision?: number): Promise<void> {
     if (this.state.status !== "online" || !this.state.foldersAvailable) throw new Error(t("连接恢复或主机升级后可编辑分组"));
     if (edit.type === "pin" && !this.state.folderPinAvailable) throw new Error(t("此主机尚未支持置顶分组，请更新运行 Bot 的电脑上的 TaroBird。"));
+    if (edit.type === "rename-unfiled" && !this.state.hostCapabilities?.includes(RENAME_UNFILED_CAPABILITY)) throw new Error(t("此主机尚未支持重命名“未分组”，请更新运行 Bot 的电脑上的 TaroBird。"));
     const generation = this.generation;
     try {
       const value = conversationFoldersSchema.parse(await this.http("/api/conversation-folders", { method: "PATCH", body: JSON.stringify({ ...edit, revision: expectedRevision ?? (this.state.conversationFolders ?? emptyConversationFolders()).revision }), signal: timeoutSignal(20_000) }));
@@ -1349,9 +1350,14 @@ export class HubConnection {
       if (!this.closed && generation === this.generation) {
         const observedVersion = this.folderVersion;
         try { await this.acceptConversationFolders(conversationFoldersSchema.parse(await this.http("/api/conversation-folders")), generation, true, observedVersion); } catch { /* keep the last confirmed view */ }
+        // The new folder's unique ID proves the write committed even if its
+        // PATCH reply was lost. Never run a second sweep to recover a receipt.
+        if (edit.type === "rename-unfiled" && !(error instanceof HubHttpError && error.status < 500)
+          && !this.closed && generation === this.generation
+          && this.state.conversationFolders?.folders.some(folder => folder.id === edit.id)) return;
       }
       const code = error instanceof HubHttpError ? error.code : "";
-      throw new Error(code === "folder_name_exists" ? t("已有同名分组，请换一个名称") : code === "folders_changed" ? t("分组已在其他设备更新，请重试") : code === "folder_not_found" ? t("此分组已删除，请重新选择") : code === "conversation_not_available" ? t("此对话已不可用") : code === "folder_limit" ? t("分组数量已达上限") : code === "folder_assignment_limit" ? t("已分组对话数量已达上限，包含已归档对话。可先恢复部分归档对话，再将其移回“未分组”以释放额度。") : t("未能确认操作结果，请核对最新状态后再试。"));
+      throw new Error(code === "folder_name_exists" ? t("已有同名分组，请换一个名称") : code === "folders_changed" ? t("分组已在其他设备更新，请重试") : code === "folder_not_found" ? t("此分组已删除，请重新选择") : code === "unfiled_empty" ? t("“未分组”已没有对话") : code === "conversation_not_available" ? t("此对话已不可用") : code === "folder_limit" ? t("分组数量已达上限") : code === "folder_assignment_limit" ? t("已分组对话数量已达上限，包含已归档对话。可先恢复部分归档对话，再将其移回“未分组”以释放额度。") : t("未能确认操作结果，请核对最新状态后再试。"));
     }
   }
   private acceptBot(bot: Bot): void {
