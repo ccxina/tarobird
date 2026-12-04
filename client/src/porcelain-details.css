@@ -232,7 +232,7 @@
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .inbox-row-bot{--inbox-bot-pad:0px;--inbox-bot-bg:transparent}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.inbox-row-bot,.mobile-home .mh-row-tag) .bot-name-label{padding-inline:0;background:transparent;color:var(--muted)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-row-tag:not(:has(.bot-name)){padding-inline:0;background:transparent;color:var(--muted)}
-:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-row[data-unread] .mh-row-time{color:var(--muted)}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home :is(.mh-row,.mh-preview-row)[data-unread] .mh-row-time{color:var(--muted)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .profile-avatar-group.profile-avatar-composite{background:transparent}
 
 /* Selecting messages: the hover actions step aside, and the bar's buttons match the app's. */

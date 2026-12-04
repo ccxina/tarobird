@@ -40,7 +40,7 @@
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-titlebar[data-scoped] .mh-title{font-size:min(var(--density-home-title),24px)}
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-header{padding-bottom:var(--density-header-bottom)}
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-chip{font-size:var(--density-chip-font)}
-  :root[data-density]:not([data-density=standard]) .mobile-home :is(.mh-row,.mh-bot-main){min-height:var(--density-row-height);padding-block:var(--density-row-padding);gap:var(--density-row-gap)}
+  :root[data-density]:not([data-density=standard]) .mobile-home :is(.mh-row,.mh-preview-row,.mh-bot-main){min-height:var(--density-row-height);padding-block:var(--density-row-padding);gap:var(--density-row-gap)}
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-row-title{font-size:var(--density-row-title)}
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-row-preview{font-size:var(--density-row-preview)}
   :root[data-density]:not([data-density=standard]) .mobile-home .mh-row-time{font-size:var(--density-row-time)}
