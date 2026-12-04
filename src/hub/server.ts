@@ -1,3 +1,4 @@
+import { acceptsGzip, StaticEncoding } from "./static-encoding.js";
 import { HISTORY_RELEASE_AFTER_MS, HubConversationHistory } from "./conversation-history.js";
 import { LocaleSchema } from "../runtime/locale.js";
 import { CONVERSATION_HISTORY_CAPABILITY, HISTORY_SIDE_REASON_QUERY, compatHistoryReason, historyChangeSchema } from "../client-protocol/conversation-history.js";
@@ -189,6 +190,7 @@ export class HubServer {
   private readonly fragmentSockets = new WeakSet<WebSocket>();
   private readonly requestGuards = new WeakMap<IncomingMessage, () => Promise<void>>();
   private readonly downloads = new Map<AbortController, AuthSession>();
+  private readonly staticEncoding = new StaticEncoding();
   readonly http: Server;
   readonly hostTerminal: HubHostTerminal;
   readonly hostResources: HubHostResources;
@@ -2183,7 +2185,7 @@ export class HubServer {
     if ((route === "/api/bot-messages/grant" || route === "/api/bot-messages/local") && (!instanceAllowed || !isLoopback(req.socket.remoteAddress ?? ""))) {
       throw new HubError("local_controller_required", 403);
     }
-    if (!route.startsWith("/api/")) { await this.staticFile(route, res); return; }
+    if (!route.startsWith("/api/")) { await this.staticFile(route, req, res); return; }
     const token = req.headers.authorization?.replace(/^Bearer /, "");
     const session = await this.auth.authorize(token, source);
     const userId = session.userId;
@@ -3627,7 +3629,7 @@ export class HubServer {
     } catch (error) { await this.store.audit("http.rejected", session.deviceId, { code: error instanceof HubError ? error.code : "invalid_request" }); throw error; }
     finally { this.requestGuards.delete(req); }
   }
-  private async staticFile(route: string, res: ServerResponse): Promise<void> {
+  private async staticFile(route: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.options.clientDir) throw new HubError("not_found", 404);
     const relative = route === "/" ? "index.html" : decodeURIComponent(route.slice(1));
     const root = path.resolve(this.options.clientDir); const file = path.resolve(root, relative);
@@ -3657,7 +3659,17 @@ export class HubServer {
       res.end(await readFile(file)); return;
     }
     const localConnect = this.options.tls ? "" : " http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*";
-    res.writeHead(200, { "Content-Type": mime, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": `default-src 'self'; connect-src 'self' https: wss:${localConnect}; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob: data:; font-src 'self' data:; frame-ancestors 'none'` }); res.end(await readFile(file));
+    const compressible = req.method === "GET" && relative.startsWith("assets/") && [".js", ".mjs", ".css"].includes(path.extname(file))
+      && metadata.size >= 4 * 1024 && metadata.size <= 4 * 1024 * 1024;
+    const encoding = req.headers["accept-encoding"];
+    const compressed = compressible && acceptsGzip(encoding) ? await this.staticEncoding.gzip(file, metadata) : undefined;
+    const bytes = compressed ?? await readFile(file);
+    res.writeHead(200, { "Content-Type": mime, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": `default-src 'self'; connect-src 'self' https: wss:${localConnect}; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob: data:; font-src 'self' data:; frame-ancestors 'none'`,
+      ...(compressible ? { Vary: "Accept-Encoding", "Content-Length": bytes.length } : {}),
+      ...(compressed ? { "Content-Encoding": "gzip" } : {}),
+    });
+    res.end(bytes);
   }
   private async instanceHttp(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
     if (!isLoopback(req.socket.remoteAddress ?? "")) throw new HubError("instance_unauthorized", 401);
