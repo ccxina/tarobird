@@ -89,19 +89,20 @@ export function evaluateNodeForEngine(
   let score = 0;
   const reasons: string[] = [];
 
+  // Split planning uses this reason to keep warning nodes as fallback.
+  if (cap.quotaState === "warning") {
+    score -= 40;
+    reasons.push("quota_warning");
+  } else if (cap.quotaState === "ok") {
+    score += 10;
+  }
+
   if (node.preference === "prefer") {
     score += 30;
     reasons.push("preferred");
   } else if (node.preference === "less_often") {
     score -= 30;
     reasons.push("less_often");
-  }
-
-  if (cap.quotaState === "warning") {
-    score -= 40;
-    reasons.push("quota_warning");
-  } else if (cap.quotaState === "ok") {
-    score += 10;
   }
 
   const freeSlots = Math.max(0, node.maxConcurrent - node.activeOnNode);

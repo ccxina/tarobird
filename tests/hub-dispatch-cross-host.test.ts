@@ -1344,6 +1344,23 @@ it.each([
   }
 });
 
+it("keeps the quota warning visible on preferred nodes and uses them only as split fallback", () => {
+  const healthy = makeNode(`hub_${"a".repeat(64)}`, "healthy");
+  const preferred = makeNode(`hub_${"b".repeat(64)}`, "preferred", { preference: "prefer" });
+  preferred.load.engines = preferred.load.engines.map(engine =>
+    engine.engine === "codex" ? { ...engine, quotaState: "warning" } : engine);
+  const input = {
+    requestId: "warning-plan", request: "Four review items", totalItems: 4, engine: "codex" as const,
+  };
+  const withHealthy = planSplitBatches(input, [preferred, healthy], defaultDispatcherSettings(), "mixed");
+  expect(withHealthy.batches.length).toBeGreaterThan(0);
+  expect(withHealthy.batches.every(batch => batch.hostId === healthy.hostId)).toBe(true);
+
+  const fallback = planSplitBatches(input, [preferred], defaultDispatcherSettings(), "warn-only");
+  expect(fallback.batches.length).toBeGreaterThan(0);
+  expect(fallback.batches.every(batch => batch.hostId === preferred.hostId && batch.reason === "quota_warning")).toBe(true);
+});
+
 it("preserves the unsafe remote worker 409 across signed Host transport and keeps recovery details local", async () => {
   await authorizeStudioFromMac();
   const warning = vi.fn();
