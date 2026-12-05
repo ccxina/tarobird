@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { GROUP_ATTENTION_PAGE_SIZE, groupAttentionDetailSchema, groupAttentionPageSchema } from "../src/client-protocol/group-attention.js";
 import type { Block } from "../src/client-protocol/index.js";
 import { readGroupAttention, readGroupAttentionCard } from "../src/hub/group-attention.js";
@@ -107,6 +107,43 @@ test("pages active group requests by their exact source without repeating or ski
   }
 });
 
+test("seeks the candidate index on open and idle polls of a large text-only group", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-group-attention-empty-"));
+  const store = await HubStore.open(root);
+  try {
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('writer','Writer','fixture')");
+    const group = await store.createConversation("owner", ["writer"], "Group", "ordinary", { type: "group" });
+    await store.db.run(`WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<50000)
+      INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,created_at)
+      SELECT printf('ordinary_%05d',n),?,'writer','bot',?,'complete',1,n FROM rows`,
+    [group.id, JSON.stringify([{ type: "text", text: "Ordinary output" }])]);
+
+    const query = store.db.all.bind(store.db);
+    const lists = vi.spyOn(store.db, "all");
+    const lookups = vi.spyOn(store.db, "get");
+    for (const attempt of ["open", "idle poll", "next idle poll"]) {
+      lists.mockClear();
+      lookups.mockClear();
+      expect(await readGroupAttention(store, "owner", group.id, {}), attempt).toEqual({ groupId: group.id, items: [] });
+      const messageQueries = lists.mock.calls.filter(([sql]) => /\b(?:FROM|JOIN) messages\b/.test(sql));
+      expect(messageQueries, attempt).toHaveLength(1);
+      expect(lookups.mock.calls.some(([sql]) => /\bFROM messages\b/.test(sql)), attempt).toBe(false);
+      const [sql, params] = messageQueries[0]!;
+      const plan = await query<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, params);
+      expect(plan.map(row => row.detail), attempt).toEqual([
+        expect.stringMatching(/SEARCH messages USING (?:COVERING )?INDEX messages_group_attention \(conversation_id=\?.*created_at/),
+      ]);
+      // The partial index evaluates its predicate on writes. The hot read
+      // must have no body predicate left to evaluate row by row.
+      const bytecode = await query<{ p4: string | null }>(`EXPLAIN ${sql}`, params);
+      expect(bytecode.some(op => /^(?:instr|json_\w+)\(/i.test(op.p4 ?? "")), attempt).toBe(false);
+    }
+  } finally {
+    await store.db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("bounds reads through disabled cards and follows empty pages to an old authorized approval", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-group-attention-bounds-"));
   const store = await HubStore.open(root);
@@ -128,11 +165,24 @@ test("bounds reads through disabled cards and follows empty pages to an old auth
       SELECT printf('ordinary_%04d',n),?,?,'bot',?,'complete',1,? FROM rows`,
     [topic.id, "writer", JSON.stringify([{ type: "text", text: "Ordinary output" }]), old.createdAt + 1]);
 
-    let page = await readGroupAttention(store, "viewer", group.id, {});
+    const query = store.db.all.bind(store.db);
+    const lists = vi.spyOn(store.db, "all");
+    const lookups = vi.spyOn(store.db, "get");
+    const first = await readGroupAttention(store, "viewer", group.id, {});
+    expect(lookups.mock.calls.filter(([sql]) => /\bFROM messages\b/.test(sql))).toHaveLength(0);
+    const bodyReads = lists.mock.calls.filter(([sql]) => /^\s*SELECT [^\n]*m\.blocks_json\s+FROM messages m\b/.test(sql));
+    expect(bodyReads).toHaveLength(1);
+    const [sql, params] = bodyReads[0]!;
+    expect(params?.slice(3)).toEqual(Array.from({ length: 64 }, (_, i) => `disabled_${String(i + 1).padStart(3, "0")}`));
+    const plan = await query<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, params);
+    expect(plan[0]?.detail).toMatch(/SEARCH m USING (?:COVERING )?INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
+
+    let page = first;
     for (let n = 1; n <= 8; n++) {
       expect(page).toEqual({ groupId: group.id, items: [], next: { afterAt: old.createdAt - 1, afterId: `disabled_${String(n * 64).padStart(3, "0")}` } });
       page = await readGroupAttention(store, "viewer", group.id, page.next);
     }
+    expect(lookups.mock.calls.some(([sql]) => /\bFROM messages\b/.test(sql))).toBe(false);
     expect(page.items.map(entry => entry.messageId)).toEqual([old.id]);
     expect(page.next).toBeUndefined();
     expect(await readGroupAttentionCard(store, "viewer", group.id, old.id)).toMatchObject({ message: { id: old.id } });
