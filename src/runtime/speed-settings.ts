@@ -701,7 +701,7 @@ export async function speedSettings(
       if (config.model !== initial.model || configWorkspace(config) !== configuredWorkspace) throw new Error("speed_conflict");
     };
     const assertFreshObservation = () => {
-      if (options.sessionBridge?.getSpeedState && Date.now() - observedAt >= SPEED_OBSERVATION_MS) throw new Error("speed_conflict");
+      if (options.sessionBridge?.getSpeedState && Date.now() - observedAt >= SPEED_OBSERVATION_MS) throw new Error("speed_session_unavailable");
     };
 
     // Conversation-scoped OMP speed applies through the session bridge (live RPC + per-session store)
