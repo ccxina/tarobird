@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
-import { selectConversation, showDisconnectedBots } from "./fixtures/mobile.js";
+import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { clickAppAction } from "./fixtures/desktop-actions.js";
 
 // Synthetic two-Host fixture: a room Host with two local Bots and one Bot on a
 // paired peer Host that joined the group by session.
-async function fixture(root: string) {
-  const hub = await HubServer.start({ stateDir: path.join(root, "room"), clientDir: path.resolve("dist") });
-  const peer = await HubServer.start({ stateDir: path.join(root, "peer") });
+async function fixture(root: string, clientDir = path.resolve("dist")) {
+  const hub = await HubServer.start({ stateDir: path.join(root, "room"), clientDir });
+  const peer = await HubServer.start({ stateDir: path.join(root, "peer"), origins: [hub.url] });
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','研究助手','fixture'),('beta','写作助手','fixture')");
   await peer.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('shared','远端助手','fixture',1)");
   const localProfile = await hub.profile.read();
@@ -24,6 +25,60 @@ async function fixture(root: string) {
   const member = await hub.crossHostGroups.addMember("owner", group.id, { hostId: "example_peer", botId: "shared" });
   return { hub, peer, group, member };
 }
+
+test("desktop group items remain fully clickable beside the source Host on a crowded header", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 622 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "group-items-header-"));
+  const { hub, peer } = await fixture(root, process.env.TAROBIRD_HEADER_TEST_CLIENT_DIR);
+  try {
+    const title = "跨主机协作示例群 · 年度专题校对与制作协调";
+    const group = await hub.store.createConversation("owner", ["alpha", "beta"], title, "busy_header", { type: "group" });
+    const short = await hub.store.createConversation("owner", ["alpha"], "校对组", "short_header", { type: "group" });
+    for (let i = 1; i <= 7; i++) await hub.store.createConversation("owner", [], `制作话题 ${i}`, `layout_topic_${i}`, { parentId: group.id });
+    await pairAndOpenGroup(page, hub, group.title);
+    await clickAppAction(page, "连接另一台主机");
+    await page.getByLabel("主机名称", { exact: true }).fill("示例远端");
+    await page.getByLabel("Hub 地址", { exact: true }).fill(peer.url);
+    await preparePairing(page, peer);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await peer.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await waitForClientOnline(page);
+    const active = page.locator(".host-workspace:not([hidden])");
+    const button = active.getByRole("button", { name: "打开全群事项", exact: true });
+    const openItems = async (id: string, title: string) => {
+      await active.locator(`.sidebar .conversation-row[data-conversation-id="${id}"]`).click();
+      const heading = active.getByRole("heading", { name: title, exact: true, level: 1 });
+      await expect(heading).toBeAttached();
+      await expect(active.locator(".conversation-header > .header-host-source")).toContainText("项目主机");
+      const geometry = await button.evaluate(button => {
+        const bounds = button.getBoundingClientRect();
+        const badge = button.closest(".conversation-header")!.querySelector(".header-host-source")!.getBoundingClientRect();
+        return {
+          hits: [0.12, 0.5, 0.88].map(ratio => button.contains(document.elementFromPoint(bounds.left + bounds.width * ratio, bounds.top + bounds.height / 2))),
+          overlapsBadge: Math.min(bounds.right, badge.right) > Math.max(bounds.left, badge.left)
+            && Math.min(bounds.bottom, badge.bottom) > Math.max(bounds.top, badge.top),
+        };
+      });
+      expect(geometry).toEqual({ hits: [true, true, true], overlapsBadge: false });
+      await expect(heading).toBeVisible();
+      await button.click();
+      const panel = active.getByRole("dialog", { name: "群组活动", exact: true });
+      await expect(panel.getByRole("region", { name: "全群事项", exact: true })).toBeVisible();
+      await panel.getByRole("button", { name: "关闭群组活动", exact: true }).click();
+    };
+    await openItems(short.id, short.title);
+    await openItems(group.id, group.title);
+    const resize = active.getByRole("separator", { name: "调整侧栏宽度", exact: true });
+    await resize.press("End");
+    await expect(resize).toHaveAttribute("aria-valuenow", "480");
+    await openItems(group.id, group.title);
+  } finally {
+    await page.close();
+    await Promise.all([hub.close(), peer.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function pairAndOpenGroup(page: Page, hub: HubServer, title: string) {
   await page.goto(hub.url);
