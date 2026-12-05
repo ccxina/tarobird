@@ -98,7 +98,11 @@ The Hub attaches the automatic-question policy to the exact input of a local hea
   a retained request ID returns a conflict.
 - `tarobot teamwork stop` stops scheduling future handoffs. It returns the
   existing outcome for a finished run. Work already accepted by a Bot can
-  continue in its conversation.
+  continue in its conversation. Stopped snapshots retain completed nodes,
+  outputs, and delivery receipts. Interrupted nodes and edges use the existing
+  idle wire status with the `teamwork_stopped` reason for older clients.
+  The canvas distinguishes them from nodes that never started, and history
+  shows the run outcome. Older stopped snapshots are normalized when read.
 - Start persistent Watch from the App. It keeps running when you leave the
   canvas while the App session stays active. Hub-side manual runs continue
   independently of the App process while the Hub stays up.

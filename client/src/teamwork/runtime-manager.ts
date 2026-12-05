@@ -1,4 +1,4 @@
-import type { TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
+import { settleStoppedTeamworkRun, type TeamworkRun, type TeamworkWorkflow, type TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { TeamworkOrchestrator } from "./orchestrator.js";
 import {
@@ -108,7 +108,7 @@ class TeamworkRuntimeManager {
     }
   }
 
-  private publishRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub = true, retryClaimId?: string): TeamworkRun {
+  private publishRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub = true, retryClaimId?: string) {
     const key = runKey(target, run.workflowId);
     const prior = this.runs.get(key);
     const previousSequence = prior?.id === run.id ? prior.snapshotSequence : undefined;
@@ -116,14 +116,13 @@ class TeamworkRuntimeManager {
       ...structuredClone(run),
       snapshotSequence: Math.max(previousSequence ?? 0, run.snapshotSequence ?? 0) + 1,
     };
-    this.storeRun(target, snapshot, sendToHub, retryClaimId);
-    return snapshot;
+    return { snapshot, saved: this.storeRun(target, snapshot, sendToHub, retryClaimId) };
   }
 
-  private storeRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub: boolean, retryClaimId?: string): void {
+  private storeRun(target: TeamworkStorageTarget, run: TeamworkRun, sendToHub: boolean, retryClaimId?: string): Promise<void> {
     const key = runKey(target, run.workflowId);
     this.runs.set(key, run);
-    void saveTeamworkRun(run.workflowId, run, target, sendToHub, retryClaimId).then(() => {
+    const saved = saveTeamworkRun(run.workflowId, run, target, sendToHub, retryClaimId).then(() => {
       if (this.runs.get(key) === run && this.runStorageFailures.delete(key)) this.emit();
     }, (error: unknown) => {
       if (this.runs.get(key) !== run || !(error instanceof TeamworkLocalStorageError) || this.runStorageFailures.has(key)) return;
@@ -131,6 +130,7 @@ class TeamworkRuntimeManager {
       this.emit();
     });
     this.emit();
+    return saved;
   }
 
   private beginSession(target: TeamworkStorageTarget, workflowId: string, workflow: TeamworkWorkflowConfig) {
@@ -191,7 +191,7 @@ class TeamworkRuntimeManager {
         const current = this.runs.get(key);
         this.endSession(key);
         if (current?.id === run.id) {
-          this.publishRun(session.target, { ...current, status: "stopped", finishedAt: Date.now() }, false);
+          this.publishRun(session.target, settleStoppedTeamworkRun(current, Date.now()), false);
         }
         return;
       }
@@ -243,24 +243,40 @@ class TeamworkRuntimeManager {
     const current = this.runs.get(key);
     const ownsRun = session && current?.id === run.id;
     const origin = ownsRun ? session.target : target;
+    const remote = isRemoteTeamwork(origin);
     if (ownsRun) {
       this.endSession(key);
       if (current.status === "running" || current.status === "watching") {
-        this.publishRun(origin, { ...current, status: "stopped", finishedAt: Date.now() }, false);
+        // Publish the App's last observed completions before asking the Hub
+        // to stop. The normal terminal outbox covers an offline Host.
+        const { snapshot, saved } = this.publishRun(origin, settleStoppedTeamworkRun(current, Date.now()), remote, session.retryClaimId);
+        if (!remote) return snapshot;
+        await saved;
       } else {
         this.emit();
       }
     }
-    if (isRemoteTeamwork(origin)) {
+    if (remote) {
       const stopped = await stopRemoteTeamworkRun(workflowId, run.id, origin);
-      // A newer local run may have started while the stop was pending.
-      if (!this.sessions.has(key)) this.storeRun(origin, stopped, false);
+      const latest = this.runs.get(key);
+      // A delayed receipt describes only this run, including after a newer
+      // run has already settled and released its session.
+      if (!this.sessions.has(key) && (!latest || latest.id === run.id || latest.startedAt < stopped.startedAt)) {
+        this.storeRun(origin, stopped, false);
+      } else {
+        await saveTeamworkRun(workflowId, stopped, origin, false);
+      }
       return stopped;
     }
     const stopped = this.getRun(origin, workflowId);
     if (stopped?.id === run.id && stopped.status === "stopped") return stopped;
     if (run.status !== "running" && run.status !== "watching") return run;
-    return this.publishRun(origin, { ...run, status: "stopped", finishedAt: Date.now() }, false);
+    const settled = settleStoppedTeamworkRun(run, Date.now());
+    if (stopped && stopped.id !== run.id && stopped.startedAt >= run.startedAt) {
+      await saveTeamworkRun(workflowId, settled, origin, false);
+      return settled;
+    }
+    return this.publishRun(origin, settled, false).snapshot;
   }
 
   async retryNode(target: TeamworkStorageTarget, workflow: TeamworkWorkflow, run: TeamworkRun, nodeId: string): Promise<void> {

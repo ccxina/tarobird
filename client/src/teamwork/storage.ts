@@ -162,8 +162,11 @@ function writeLocalRun(scope: string, workflowId: string, run: TeamworkRun): voi
   try {
     const map = localRunMap(scope);
     const existing = map[workflowId];
-    const history = Array.isArray(existing) ? existing : [];
-    map[workflowId] = [run, ...history.filter(item => item?.id !== run.id)].slice(0, 20);
+    const history: Partial<TeamworkRun>[] = Array.isArray(existing) ? existing : [];
+    const previous = history.find(item => item?.id === run.id);
+    if (previous?.status === "stopped" && (run.status === "running" || run.status === "watching")) return;
+    const updated = previous ? history.map(item => item?.id === run.id ? run : item) : [run, ...history];
+    map[workflowId] = updated.sort((left, right) => (right?.startedAt ?? 0) - (left?.startedAt ?? 0)).slice(0, 20);
     // Persist once. The workflow list reads its latest run from this same record.
     localStorage.setItem(scopedKey(LOCAL_RUNS_KEY, scope), JSON.stringify(map));
   } catch (error) {
@@ -208,7 +211,16 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
   if (connection && target.remote) {
     try {
       const raw = await connection.http(`/api/teamworks/${workflowId}`);
-      return scopeIsCurrent(target) ? teamworkDetailSchema.parse(raw) : undefined;
+      if (!scopeIsCurrent(target)) return undefined;
+      const detail = teamworkDetailSchema.parse(raw);
+      if (!detail.runs.some(run => run.status === "running" || run.status === "watching")) return detail;
+      // A detail poll may return while the local stop is still being written.
+      const local = new Map(readLocalRuns(readLocalRunMap(scope), workflowId).map(run => [run.id, run]));
+      const runs = detail.runs.map(run => {
+        const cached = local.get(run.id);
+        return cached?.status === "stopped" && (run.status === "running" || run.status === "watching") ? cached : run;
+      });
+      return { workflow: withLatestLocalRun(detail.workflow, runs[0]), runs };
     } catch (error) {
       if ((error instanceof HubHttpError && error.status === 404) || isHubAuthorizationError(error) || !scopeIsCurrent(target)) return undefined;
       /* Fallback below */

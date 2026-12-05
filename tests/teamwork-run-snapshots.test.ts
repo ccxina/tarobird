@@ -6,6 +6,7 @@ import type { TeamworkRun } from "../src/client-protocol/teamwork.js";
 import { HubServer } from "../src/hub/server.js";
 import { HubStore } from "../src/hub/store.js";
 import { HubTeamworkWorkflows } from "../src/hub/teamwork.js";
+import { HubTeamworkRunner } from "../src/hub/teamwork-runner.js";
 import { bootstrapTrusted, deviceFields, loginFor, testDevice } from "./helpers/pairing-invite.js";
 
 function runningSnapshot(workflowId: string): TeamworkRun {
@@ -23,11 +24,11 @@ function runningSnapshot(workflowId: string): TeamworkRun {
   };
 }
 
-async function withWorkflows(check: (workflows: HubTeamworkWorkflows) => Promise<void>): Promise<void> {
+async function withWorkflows(check: (workflows: HubTeamworkWorkflows, store: HubStore) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-snapshots-"));
   const store = await HubStore.open(dir);
   try {
-    await check(new HubTeamworkWorkflows(store));
+    await check(new HubTeamworkWorkflows(store), store);
   } finally {
     await store.db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -74,6 +75,132 @@ it("orders same-status snapshots and preserves failed-node retry and durable sto
     await expect(workflows.saveRun("owner", workflow.id, {
       run: { ...repaired, id: second.id },
     })).resolves.toEqual(stopped);
+  });
+});
+
+it("stops a headless parallel run without interrupting accepted conversation work", async () => {
+  await withWorkflows(async (workflows, store) => {
+    const nodes = [];
+    for (const [x, id] of ["plan", "left", "right", "join"].entries()) {
+      const botId = `bot_${id}`;
+      await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [botId, id, "fixture"]);
+      const conversation = await store.createConversation("owner", [botId], id, `create_${id}`, { type: "direct" });
+      nodes.push({ id, kind: "conversation", hostId: "host", hostPublicKey: "key", hostName: "Host",
+        botId, botName: id, conversationId: conversation.id, x, y: 0 });
+    }
+    const edges = [["plan", "left"], ["plan", "right"], ["left", "join"], ["right", "join"]].map(
+      ([fromNodeId, toNodeId]) => ({ id: `${fromNodeId}_${toNodeId}`, fromNodeId, toNodeId }),
+    );
+    const workflow = await workflows.create("owner", { config: { name: "Parallel stop", nodes, edges } });
+    const runner = new HubTeamworkRunner(store, workflows, {
+      localPublicKey: "key", pollMs: 10, onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+    });
+    const latest = (id: string) => store.db.get<{ id: string }>(
+      "SELECT id FROM messages WHERE conversation_id=? AND author_type='user' AND client_msg_id LIKE 'twmsg%' ORDER BY created_at DESC LIMIT 1",
+      [nodes.find(node => node.id === id)!.conversationId],
+    );
+    const reply = async (id: string, parent: string, body: string) => {
+      const node = nodes.find(node => node.id === id)!;
+      await store.acknowledgeDelivery(node.botId, parent);
+      await store.db.run(
+        "INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,reply_to,created_at) VALUES(?,?,?,'bot',?,'complete',1,?,?)",
+        [`reply_${parent}`, node.conversationId, node.botId, JSON.stringify([{ type: "text", text: body }]), parent, Date.now()],
+      );
+    };
+    const snapshot = async (runId: string) => (await workflows.detail("owner", workflow.id)).runs.find(run => run.id === runId);
+    const complete = async (id: string, body: string, previous?: string) => {
+      await expect.poll(async () => {
+        const value = await latest(id);
+        return !!value && value.id !== previous;
+      }).toBe(true);
+      const input = (await latest(id))!.id;
+      await reply(id, input, body);
+      return input;
+    };
+    try {
+      const first = await runner.start("owner", workflow.id, { requestId: "first" });
+      const plan = await complete("plan", "First plan");
+      const left = await complete("left", "Completed left output");
+      await expect.poll(async () => (await latest("right"))?.id).toBeDefined();
+      const right = (await latest("right"))!.id;
+      const bot = nodes.find(node => node.id === "right")!;
+      await store.acknowledgeDelivery(bot.botId, right);
+      const independent = await store.sendMessage("owner", {
+        conversationId: bot.conversationId, clientMsgId: "independent_turn", text: "Owner chat", attachments: [],
+      });
+      await store.acknowledgeDelivery(bot.botId, independent.message.id);
+      await expect.poll(async () => (await snapshot(first.id))?.nodeStates.left?.status).toBe("completed");
+      const stopped = await runner.stop("owner", workflow.id, first.id, {});
+      expect(stopped).toMatchObject({
+        status: "stopped",
+        nodeStates: {
+          left: { status: "completed", fullOutput: "Completed left output" },
+          right: { status: "idle", error: "teamwork_stopped", finishedAt: stopped.finishedAt, lastInputMessageId: right },
+          join: { status: "idle" },
+        },
+        edgeStates: {
+          plan_left: { status: "completed", transfers: 1 },
+          plan_right: { status: "idle", error: "teamwork_stopped", transfers: 0 },
+        },
+      });
+      expect((await snapshot(first.id))).toEqual(stopped);
+      expect(await latest("join")).toBeUndefined();
+      for (const messageId of [right, independent.message.id]) {
+        expect(await store.db.get("SELECT status FROM deliveries WHERE message_id=? AND bot_id=?", [messageId, bot.botId]))
+          .toMatchObject({ status: "accepted" });
+      }
+
+      const next = await runner.start("owner", workflow.id, { requestId: "next" });
+      await complete("plan", "Second plan", plan);
+      await complete("left", "Second left", left);
+      await expect.poll(async () => (await latest("right"))?.id).not.toBe(right);
+      await reply("right", right, "Late workflow answer");
+      await reply("right", independent.message.id, "Independent answer");
+      await expect.poll(async () => (await snapshot(next.id))?.nodeStates.left?.status).toBe("completed");
+      expect((await snapshot(next.id))?.nodeStates.right?.status).toBe("running");
+      expect(await latest("join")).toBeUndefined();
+      await complete("right", "Second right", right);
+      await complete("join", "Second joined output");
+      await expect.poll(async () => (await snapshot(next.id))?.status).toBe("completed");
+      expect(await snapshot(first.id)).toEqual(stopped);
+      expect(await runner.stop("owner", workflow.id, first.id, {})).toEqual(stopped);
+    } finally {
+      runner.close();
+    }
+  });
+});
+
+it("reads a saved legacy stopped snapshot without exposing stale running badges", async () => {
+  await withWorkflows(async (workflows, store) => {
+    const workflow = await workflows.create("owner", { config: { name: "Legacy stop", nodes: [], edges: [] } });
+    const old: TeamworkRun = {
+      ...runningSnapshot(workflow.id), status: "stopped", finishedAt: 105, snapshotSequence: 4,
+      nodeStates: {
+        worker: { status: "blocked", pendingApproval: { messageId: "approval" }, roundsCompleted: 0 },
+        failed: { status: "failed", pendingApproval: { messageId: "earlier_prompt" }, roundsCompleted: 1, fullOutput: "Prior output" },
+      },
+      edgeStates: { handoff: { status: "running", transfers: 1, preview: "First round" } },
+    };
+    await store.db.run(
+      "INSERT INTO teamwork_runs(id,workflow_id,owner_id,status,run_json,started_at,finished_at) VALUES(?,?,?,?,?,?,?)",
+      [old.id, workflow.id, "owner", old.status, JSON.stringify(old), old.startedAt, old.finishedAt],
+    );
+    const detail = await workflows.detail("owner", workflow.id);
+    const stopped = detail.runs[0]!;
+    expect(stopped).toMatchObject({
+      status: "stopped", finishedAt: 105, snapshotSequence: 4,
+      nodeStates: {
+        worker: { status: "idle", finishedAt: 105, error: "teamwork_stopped", roundsCompleted: 0 },
+        failed: { status: "failed", roundsCompleted: 1, fullOutput: "Prior output" },
+      },
+      edgeStates: { handoff: { status: "idle", error: "teamwork_stopped", transfers: 1, preview: "First round" } },
+    });
+    expect(stopped.nodeStates.worker?.pendingApproval).toBeUndefined();
+    expect(stopped.nodeStates.failed?.pendingApproval).toBeUndefined();
+    expect(detail.workflow.latestRun).toEqual(stopped);
+    expect((await workflows.list("owner"))[0]?.latestRun).toEqual(stopped);
+    const late = { ...old, status: "completed", snapshotSequence: 5, finishedAt: 106 };
+    expect(await workflows.saveRun("owner", workflow.id, { run: late })).toEqual(stopped);
   });
 });
 

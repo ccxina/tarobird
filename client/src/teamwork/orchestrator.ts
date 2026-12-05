@@ -4,6 +4,7 @@ import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
+  settleStoppedTeamworkRun,
   teamworkEntryNodes,
   teamworkWorkflowConfigSchema,
   type TeamworkEdge,
@@ -181,11 +182,7 @@ export class TeamworkOrchestrator {
     this.watchCleanup?.();
     this.watchCleanup = undefined;
     if (this.activeRun && (this.activeRun.status === "running" || this.activeRun.status === "watching")) {
-      this.activeRun = {
-        ...this.activeRun,
-        status: "stopped",
-        finishedAt: Date.now(),
-      };
+      Object.assign(this.activeRun, settleStoppedTeamworkRun(this.activeRun, Date.now()));
     }
   }
 
@@ -562,6 +559,7 @@ export class TeamworkOrchestrator {
               values: resolved.formValues,
               clientActionId: `twans_${pendingQ.messageId}`.slice(0, 128),
             });
+            if (settled || input.signal.aborted) return;
             answeredQuestionMessageIds.add(pendingQ.messageId);
             input.run.resolvedQuestions = [...input.run.resolvedQuestions, ...resolved.records];
             input.callbacks.onRunUpdate({ ...input.run, resolvedQuestions: [...input.run.resolvedQuestions] });
@@ -650,7 +648,7 @@ export class TeamworkOrchestrator {
     };
     if (input.admit) {
       await input.admit(run);
-      if (controller.signal.aborted) return run;
+      if (controller.signal.aborted) return settleStoppedTeamworkRun(run, Date.now());
     }
     this.activeRun = run;
     const emit = () => callbacks.onRunUpdate({
@@ -748,6 +746,7 @@ export class TeamworkOrchestrator {
           signal: controller.signal,
           callbacks,
         });
+        controller.signal.throwIfAborted();
         const finishedAt = Date.now();
         const nextRound = (executedCounts.get(nodeId) ?? 0) + 1;
         executedCounts.set(nodeId, nextRound);
@@ -773,6 +772,7 @@ export class TeamworkOrchestrator {
           };
         }
         emit();
+        controller.signal.throwIfAborted();
 
         // Check if this review node explicitly approved so review_loop edges can finish early!
         const approved = isReviewLoopApproved(result.output);
@@ -859,23 +859,19 @@ export class TeamworkOrchestrator {
     const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
     await Promise.all(entries.map(node => runNode(node.id, [])));
 
-    if (controller.signal.aborted) {
-      run.status = "stopped";
-      run.finishedAt = run.finishedAt ?? Date.now();
-    } else {
-      // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
-      for (const edge of workflow.edges) {
-        if (run.edgeStates[edge.id]?.status === "running") {
-          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
-        }
+    if (controller.signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
+    // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
+    for (const edge of workflow.edges) {
+      if (run.edgeStates[edge.id]?.status === "running") {
+        run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
       }
-      const anyFailed = Object.values(run.nodeStates).some(
-        s => s.status === "failed" || s.status === "disconnected",
-      );
-      run.status = anyFailed ? "failed" : "completed";
-      run.finishedAt = Date.now();
-      emit();
     }
+    const anyFailed = Object.values(run.nodeStates).some(
+      s => s.status === "failed" || s.status === "disconnected",
+    );
+    run.status = anyFailed ? "failed" : "completed";
+    run.finishedAt = Date.now();
+    emit();
     return run;
   }
 
@@ -916,16 +912,12 @@ export class TeamworkOrchestrator {
         const { host, conversationId } = await this.ensureNodeConversation(node, workflow.name, callbacks);
         seed(node, await host.connection!.cache.messages(conversationId));
       } catch {
+        if (signal.aborted) break;
         run.nodeStates[node.id] = { ...run.nodeStates[node.id]!, status: "disconnected" };
       }
     }
+    if (signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
     emit();
-    if (signal.aborted) {
-      run.status = "stopped";
-      run.finishedAt = Date.now();
-      emit();
-      return run;
-    }
 
     const publishOutput = (node: TeamworkNode, output: Output, rounds: Map<string, number>) => {
       run.nodeStates[node.id] = {
@@ -951,6 +943,7 @@ export class TeamworkOrchestrator {
     };
 
     const execute = async (target: TeamworkNode, handoff?: Handoff) => {
+      if (signal.aborted) return;
       const startedAt = Date.now();
       const upstreamInputs = handoff
         ? [{ fromNode: handoff.fromNode, edge: handoff.edge, output: handoff.output.output, round: handoff.round }]
@@ -1082,6 +1075,7 @@ export class TeamworkOrchestrator {
       }
     };
 
+    if (signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
     const interval = setInterval(() => { void poll(); }, 2500);
     this.watchCleanup = () => clearInterval(interval);
     return run;
@@ -1189,6 +1183,8 @@ export class TeamworkOrchestrator {
         const approved = await input.admit?.(input.run, node.id);
         retryController.signal.throwIfAborted();
         if (approved) input.run = approved;
+        input.run.status = "running";
+        input.run.finishedAt = undefined;
         started = true;
       }
       const startedAt = Date.now();
@@ -1227,6 +1223,7 @@ export class TeamworkOrchestrator {
         signal: retryController.signal,
         callbacks: input.callbacks,
       });
+      retryController.signal.throwIfAborted();
       const finishedAt = Date.now();
       input.run.nodeStates[targetNode.id] = {
         status: "completed",

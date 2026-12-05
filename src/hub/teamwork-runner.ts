@@ -579,7 +579,8 @@ export class HubTeamworkRunner {
 
     const persist = async () => {
       run.snapshotSequence = (run.snapshotSequence ?? 0) + 1;
-      await this.workflows.saveRun(userId, workflow.id, { run }, async () => controller.signal.throwIfAborted()).catch(() => undefined);
+      const saved = await this.workflows.saveRun(userId, workflow.id, { run }, async () => controller.signal.throwIfAborted()).catch(() => undefined);
+      if (saved?.status === "stopped") controller.abort();
     };
 
     const runNode = async (nodeId: string, triggerEdgeIds: string[]): Promise<void> => {
@@ -595,6 +596,7 @@ export class HubTeamworkRunner {
         run.edgeStates[eid] = { ...run.edgeStates[eid]!, status: "running" };
       }
       await persist();
+      if (controller.signal.aborted) return;
 
       const upstreamDeliveries = (incoming.get(nodeId) ?? [])
         .filter(e => edgeDeliveries.has(e.id))
@@ -682,6 +684,7 @@ export class HubTeamworkRunner {
           };
         }
         await persist();
+        controller.signal.throwIfAborted();
 
         const approved = isReviewLoopApproved(res.output);
         const downstream = new Map<string, string[]>();
