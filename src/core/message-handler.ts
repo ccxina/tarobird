@@ -71,6 +71,7 @@ import {
   renderCoreRunCard,
   renderCoreRunCardCompact,
   renderCoreRunCardMinimal,
+  retainedStreamProgress,
   resolveCoreFinalAnswerText,
   splitCoreAnswerIntoCardChunks,
   streamTextCount,
@@ -3592,6 +3593,18 @@ export async function createCoreRunCardController(input: {
     settled: false,
   };
   const allSegments: SegmentRecord[] = [activeSegment];
+  const applyCardEvent = (event: EngineStreamEvent): void => {
+    const next = applyCoreEngineEvent(state, event, input.locale);
+    const evicted = (next.evictedStreamTextCount ?? 0) - (state.evictedStreamTextCount ?? 0);
+    if (evicted && activeSegment.steerMarks) {
+      // Text ids are local to the retained window. Keep old marks for receipt
+      // matching even if all of their preceding text has left that window.
+      activeSegment.steerMarks = activeSegment.steerMarks.map(mark => ({
+        ...mark, beforeText: Math.max(0, mark.beforeText - evicted),
+      }));
+    }
+    state = next;
+  };
   type UnsealedSegment = {
     record: SegmentRecord;
     messageId: string;
@@ -4283,7 +4296,10 @@ export async function createCoreRunCardController(input: {
         return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
       }
       const renderedText = collectCardText(card.body);
-      const missingSegments = partialSegments.filter((seg) => !renderedText.includes(seg));
+      // Steer boundaries are presentation offsets within the original prose.
+      // Check each displayed part before deciding whether to send a fallback.
+      const displayedSegments = retainedStreamProgress(state, input.locale)?.map(({ text }) => text.trim()) ?? partialSegments;
+      const missingSegments = displayedSegments.filter((seg) => !renderedText.includes(seg));
       if (missingSegments.length > 0) {
         return {
           shown: false,
@@ -4580,7 +4596,7 @@ export async function createCoreRunCardController(input: {
           // Only this confirmed metadata may amend the original card after it
           // settles. Reuse its message and status without replaying delivery.
           recordRunEvent(state.nativeRun, event);
-          state = applyCoreEngineEvent(state, event);
+          applyCardEvent(event);
           await tryUpdate(renderCoreRunCard(state, input.locale), state.status === "done" ? { runPlanRefresh: true } : undefined);
         });
         return;
@@ -4595,7 +4611,7 @@ export async function createCoreRunCardController(input: {
       // A child contributes public evidence, never parent answer text, tools or
       // terminal state. The scoped presenter handles detached/background work.
       if (event.type === "scoped") { scheduleUpdate(); return; }
-      state = applyCoreEngineEvent(state, event);
+      applyCardEvent(event);
       // Engine completion is not turn completion: files, images, continuation
       // cards, and durable delivery bookkeeping may still be pending while the
       // conversation queue remains intentionally held. Never show "Done" yet.
@@ -4649,7 +4665,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = { ...state, status: "delivering" };
       cancelScheduledUpdate(false);
       return await enqueuePatch(() => finalize(finalText));
@@ -4660,7 +4676,7 @@ export async function createCoreRunCardController(input: {
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       // Reuse the reducer so non-streaming engines (which emit no incremental
       // assistant_text) still get the final answer seeded into the block stream.
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       if (options?.goalTurnEnded) state = { ...state, goalTurnEnded: true };
       cancelScheduledUpdate();
       // Returns whether/how the answer was shown in a card.
@@ -4670,7 +4686,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = {
         ...state,
         status: "delivery_error",
@@ -4684,7 +4700,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = {
         ...state,
         status: "partial",

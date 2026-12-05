@@ -387,6 +387,77 @@ it.each(["stopped", "error", "partial"] as const)("does not amend a %s reply fro
   });
 });
 
+it("shifts steer marks only for evicted visible text", async () => {
+  const cards: unknown[] = [];
+  const channel = {
+    profile: "gateway" as const,
+    downloadResource: async () => Buffer.alloc(0),
+    send: async () => ({ messageId: "bounded-progress" }),
+    updateCard: async (_id: string, card: unknown) => { cards.push(card); },
+  };
+  await withChannelProfile("gateway", async () => {
+    const controller = (await createCoreRunCardController({
+      channel, chatId: "sample", conversationKey: "sample", bridgeChatType: "private", locale: "en",
+    }))!;
+    await controller.apply({ type: "assistant_text", text: "Old visible progress." });
+    const identity = { userId: "member", targetId: "turn" };
+    await controller.markSteer?.({ ...identity, requestId: "old" });
+    await controller.apply({ type: "tool_use", toolName: "Read", toolUseId: "old-tool" });
+    await controller.apply({ type: "assistant_text", text: "citeturn2search5" });
+    await controller.apply({ type: "tool_use", toolName: "Read", toolUseId: "next-tool" });
+    await controller.apply({ type: "assistant_text", text: "Progress immediately before the second steer." });
+    await controller.markSteer?.({ ...identity, requestId: "recent" });
+    for (let index = 0; index < 99; index++) {
+      await controller.apply({ type: "tool_use", toolName: "Read", toolUseId: `tool-${index}` });
+      await controller.apply({ type: "assistant_text", text: `Progress after the second steer ${index}.` });
+    }
+    await expect.poll(() => cards.at(-1)).toMatchObject({
+      body: { elements: expect.arrayContaining([
+        expect.objectContaining({ element_id: "md_99", content: "Progress after the second steer 98." }),
+      ]) },
+    });
+    const card = cards.at(-1);
+    expect(card).toMatchObject({
+      appSteerMarks: [
+        { ...identity, requestId: "old", beforeText: 0 },
+        { ...identity, requestId: "recent", beforeText: 1 },
+      ],
+      body: { elements: expect.arrayContaining([
+        expect.objectContaining({ element_id: "md_0", content: "Progress immediately before the second steer." }),
+        expect.objectContaining({ element_id: "md_1", content: "Progress after the second steer 0." }),
+      ]) },
+    });
+    await controller.interrupt();
+  });
+});
+
+it("keeps continued progress in the stopped card without sending a duplicate progress message", async () => {
+  const sends: unknown[] = [], cards: unknown[] = [];
+  const channel = {
+    profile: "gateway" as const,
+    downloadResource: async () => Buffer.alloc(0),
+    send: async (_id: string, content: unknown) => { sends.push(content); return { messageId: "stopped-progress" }; },
+    updateCard: async (_id: string, card: unknown) => { cards.push(card); },
+  };
+  await withChannelProfile("gateway", async () => {
+    const controller = (await createCoreRunCardController({
+      channel, chatId: "sample", conversationKey: "sample", bridgeChatType: "private", locale: "en",
+    }))!;
+    await controller.apply({ type: "assistant_text", text: "Earlier progress." });
+    await controller.markSteer?.({ requestId: "steer", userId: "member", targetId: "turn" });
+    await controller.apply({ type: "assistant_text", text: " Later progress.", delta: true });
+    await controller.interrupt();
+    expect(cards.at(-1)).toMatchObject({
+      appRun: { summary: { phase: "stopped" } },
+      body: { elements: expect.arrayContaining([
+        expect.objectContaining({ element_id: "md_0", content: "Earlier progress." }),
+        expect.objectContaining({ element_id: "md_1", content: " Later progress." }),
+      ]) },
+    });
+    expect(sends).toHaveLength(1);
+  });
+});
+
 it("separates complete public narration messages but never inserts whitespace into token deltas", async () => {
   await withChannelProfile("gateway", async () => {
     let state=initialCoreRunState("lark:fixture");

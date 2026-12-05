@@ -179,11 +179,18 @@ describe("steer placement with rendered Gateway cards", () => {
     return placeRunSteers([input], marked, phase, runProse(block));
   };
 
+  it.each(["interrupted", "runtime_limit", "idle_timeout"] as const)("keeps the original paragraph spacing without steers after %s", status => {
+    for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
+      const block = render({ ...progress, status, nativeRun: createRunRecord() }, renderer);
+      expect(runProse(block).map(entry => entry.text)).toEqual(["Earlier progress.\n\nLater progress."]);
+    }
+  });
+
   it.each(["interrupted", "runtime_limit", "idle_timeout"] as const)("keeps the original progress boundaries after %s", status => {
     const beforeText = withChannelProfile("gateway", () => streamTextCount({ ...progress, blocks: progress.blocks.slice(0, 2) }, "en"));
     for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
       const nativeRun = createRunRecord();
-      const block = render({ ...progress, status, nativeRun }, renderer);
+      const block = render({ ...progress, status, nativeRun, hasSteerMarks: true }, renderer);
       expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
         ["md_0", "Earlier progress."], ["md_1", "Later progress."],
       ]);
@@ -194,12 +201,27 @@ describe("steer placement with rendered Gateway cards", () => {
     }
   });
 
+  it("keeps the boundary inside one continued narration block when it stops", () => {
+    const state = withChannelProfile("gateway", () => {
+      const initial = initialCoreRunState("chat");
+      const first = applyCoreEngineEvent(initial, { type: "assistant_text", text: "Earlier progress." });
+      const marked = markStreamTextBoundary(first, "en");
+      return applyCoreEngineEvent(marked, { type: "assistant_text", text: " Later progress.", delta: true });
+    });
+    expect(state.blocks).toHaveLength(1);
+    const block = render({ ...state, status: "interrupted", nativeRun: createRunRecord() });
+    expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
+      ["md_0", "Earlier progress."], ["md_1", " Later progress."],
+    ]);
+    expect(place(block, 1, "stopped").before.get(1)?.map(message => message.id)).toEqual(["s1"]);
+  });
+
   it("preserves terminal-only text without shifting the streamed text indices", () => {
     const blocks: CoreRunState["blocks"] = [
       { kind: "text", content: "citeturn2search5", streaming: false },
       ...progress.blocks,
     ];
-    const block = render({ ...progress, status: "interrupted", blocks, nativeRun: createRunRecord() });
+    const block = render({ ...progress, status: "interrupted", blocks, nativeRun: createRunRecord(), hasSteerMarks: true });
     expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
       [undefined, "(Source link unavailable)"],
       ["md_0", "Earlier progress."],
