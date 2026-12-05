@@ -88,6 +88,7 @@ All catalog and plugin download URLs are restricted by the Host to `https://gith
    - **Host version & capabilities**: `minHostVersion`, `maxHostVersion`, `requiredHostCapabilities`
    - **Platform**: `platforms` (intersected with `manifest.platforms`: `"desktop"`, `"phone"`)
    - **Runtime family**: `runtimes` (`"electron"`, `"web-chromium"`, `"native-desktop"`, `"native-mobile"`, `"web"`)
+5. **`manifest.icon`** and each contribution's **`icon`** name a built-in glyph: `canvas`, `notes`, `clock`, `puzzle`, `sparkles`, `code`, `calculator`, `currency`, `weather`, `dictionary`, `stocks`, `image` or `drawing`. Apps and Hosts preserve valid icon names (`^[a-z][a-z0-9-]{0,39}$`) in the manifest. An unrecognized contribution icon uses the plugin glyph, and an unrecognized plugin icon uses the puzzle glyph. An updated App can display a newly supported icon without reinstalling the plugin. Builds before this rule reject the whole catalog for an unknown name, so publish a new name only after the Apps and Hosts that read the catalog understand it.
 
 ---
 

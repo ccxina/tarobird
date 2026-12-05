@@ -26,15 +26,32 @@ export const pluginIconSchema = z.enum([
   "puzzle",
   "sparkles",
   "code",
+  "calculator",
+  "currency",
+  "weather",
+  "dictionary",
+  "stocks",
+  "image",
+  "drawing",
 ]);
 export type PluginIcon = z.infer<typeof pluginIconSchema>;
+
+/** Preserve valid wire names for signed and persisted manifest comparisons. */
+const iconNameSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+
+/** A contribution can fall back to its plugin's glyph on an older renderer. */
+export function displayPluginIcon(name?: string, fallback?: string): PluginIcon {
+  return pluginIconSchema.options.find(icon => icon === name)
+    ?? pluginIconSchema.options.find(icon => icon === fallback)
+    ?? "puzzle";
+}
 
 export const pluginContributionSchema = z.object({
   kind: z.enum(["workbench-item", "side-panel"]),
   id: z.string().min(1).max(80).regex(/^[a-z0-9][a-z0-9_-]*$/),
   title: z.string().trim().min(1).max(80),
   titleZh: z.string().trim().min(1).max(80).optional(),
-  icon: pluginIconSchema.optional(),
+  icon: iconNameSchema.optional(),
 }).strict();
 export type PluginContribution = z.infer<typeof pluginContributionSchema>;
 
@@ -46,7 +63,7 @@ export const pluginManifestSchema = z.object({
   version: z.string().trim().min(1).max(32).regex(/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/),
   description: z.string().trim().min(1).max(320),
   descriptionZh: z.string().trim().min(1).max(320).optional(),
-  icon: pluginIconSchema.default("puzzle"),
+  icon: iconNameSchema.default("puzzle"),
   source: z.object({
     repository: z.string().trim().min(1).max(256),
     commit: z.string().trim().regex(/^[0-9a-f]{7,40}$/i),
