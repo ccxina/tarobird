@@ -114,17 +114,14 @@ export function placeRunSteers(
     placement.top.push(...steers);
     return placement;
   }
-  const marks = new Map<string, number>();
-  const raw = block.extra?.runSteerMarks;
-  if (Array.isArray(raw)) for (const mark of raw) {
-    if (mark && typeof mark === "object" && !Array.isArray(mark) && typeof mark.requestId === "string" && typeof mark.beforeText === "number") marks.set(mark.requestId, mark.beforeText);
-  }
+  const marks = readMarks(block);
   // A trailing warning can be part of the prose. Keep it after the last
   // steer instead of inserting the steer below a warning added at shutdown.
   const last = texts.at(-1);
   const afterText = last ? last.index + 1 : prose.length;
   for (const steer of steers) {
-    const at = steer.clientMsgId ? marks.get(steer.clientMsgId) : undefined;
+    const control = steerControl(steer);
+    const at = control ? marks.find(mark => matchesInput(mark, steer, control))?.beforeText : undefined;
     const index = (at === undefined ? undefined : texts.find(text => text.ordinal >= at)?.index) ?? afterText;
     if (index >= prose.length) { placement.tail.push(steer); continue; }
     const list = placement.before.get(index);

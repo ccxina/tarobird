@@ -115,6 +115,17 @@ describe("where a steer sits among the reply's text", () => {
     expect(placed.tail.map(m => m.id)).toEqual(["s3"]);
     expect(placed.top).toEqual([]);
   });
+  it("keeps the positions of different members who used the same request id", () => {
+    const first = withId(steer("first", 3), "same");
+    const second = { ...withId(steer("second", 4), "same"), authorId: "member" };
+    const marks = [
+      { userId: "owner", targetId: "target", requestId: "same", beforeText: 1 },
+      { userId: "member", targetId: "target", requestId: "same", beforeText: 2 },
+    ];
+    const placement = placeRunSteers([first, second], card(marks), "working", [{ id: "md_0" }, { id: "md_1" }]);
+    expect(placement.before.get(1)?.map(s => s.id)).toEqual(["first"]);
+    expect(placement.tail.map(s => s.id)).toEqual(["second"]);
+  });
   it("puts a steer taken after the last streamed text below it", () => {
     const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card([{ requestId: "req_1", beforeText: 2 }]), "working", [{ id: "md_0" }, { id: "md_1" }]);
     expect(placed.tail.map(m => m.id)).toEqual(["s1"]);
