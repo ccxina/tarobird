@@ -32,6 +32,7 @@ import { AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, agentB
 import { GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, groupDiscussionDispatchSchema, type GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
 import { groupLocalSessionDispatchSchema, type GroupLocalSessionDispatch } from "../client-protocol/group-members.js";
 import { teamworkTurnSchema } from "../client-protocol/teamwork-turn.js";
+import { groupScheduleTurnSchema } from "../client-protocol/group-schedules.js";
 
 const requestSchema = z.object({ v: z.literal(1), type: z.literal("instance.request"), id: idSchema, method: z.string(), params: jsonSchema });
 const journalSchema = z.object({ requests: z.array(requestSchema) });
@@ -45,7 +46,7 @@ type JournalUpdate = {
   resolve: () => void;
   reject: (error: unknown) => void;
 };
-const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional() });
+const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional(), groupSchedule: groupScheduleTurnSchema.optional() });
 export type GatewayDeliveryMessage = z.infer<typeof gatewayDeliveryMessageSchema>;
 const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.ready"), capabilities: z.array(z.string()).optional(), quotaProofKey: z.string().regex(QUOTA_ACCOUNT_KEY_HEX).optional() }),

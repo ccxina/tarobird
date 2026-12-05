@@ -29,6 +29,7 @@ export interface CoreIncomingMessage {
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
+  groupSchedule?: import("../client-protocol/group-schedules.js").GroupScheduleTurn;
   groupTask?: CoreGroupTaskTurn;
   engineOverride?: import("../state/instance-config.js").EngineOverride;
   /** Hub-owned dispatcher ticket directory for this conversation's turns. */
@@ -82,6 +83,7 @@ export interface CoreNormalizedBridgeMessage {
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
+  groupSchedule?: import("../client-protocol/group-schedules.js").GroupScheduleTurn;
   groupTask?: CoreGroupTaskTurn;
   engineOverride?: import("../state/instance-config.js").EngineOverride;
   /** Hub-owned dispatcher ticket directory for this conversation's turns. */
@@ -152,6 +154,7 @@ export function normalizeCoreMessage(
     ...(message.teamworkTurn ? { teamworkTurn: message.teamworkTurn } : {}), ...(message.botSource ? { botSource: message.botSource } : {}),
     ...(message.agentBus ? { agentBus: message.agentBus } : {}),
     ...(message.groupDiscussion ? { groupDiscussion: message.groupDiscussion } : {}),
+    ...(message.groupSchedule && !message.groupDiscussion ? { groupSchedule: message.groupSchedule } : {}),
     ...(groupTask ? { groupTask } : {}),
     ...(message.engineOverride ? { engineOverride: message.engineOverride } : {}),
     ...(message.workspaceOverride ? { workspaceOverride: message.workspaceOverride } : {}),

@@ -38,6 +38,7 @@ import { ReceiptDeferredError } from "./receipts.js";
 import { GatewayTransport, type GatewayTransportOptions } from "./transport.js";
 import { buildCoreCronExecutor } from "../core/cron.js";
 import { deliverCoreResponse } from "../core/delivery.js";
+import { withGroupScheduleRuns } from "./group-schedules.js";
 import { createCoreRunCardController } from "../core/message-handler.js";
 import { requestCoreApproval } from "../core/card-actions.js";
 import { gatewayMediaRuntime } from "./media.js";
@@ -604,6 +605,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     throw new Error("unknown_gateway_call");
   });
   const executeCron = buildCoreCronExecutor({ channel, bridge, runtime, stateDir: options.stateDir, instanceName: options.botId, deliverResponse: deliverCoreResponse, createRunCard: createCoreRunCardController, requestApproval: requestCoreApproval });
-  channel.runCron = (job, signal, lifecycle) => channel.inConversation(job.larkChatId ?? "", () => executeCron(job, signal, lifecycle));
+  const executeGroupOrCron = withGroupScheduleRuns(channel.transport, () => runtime.cronRuntime?.store, executeCron);
+  channel.runCron = (job, signal, lifecycle) => channel.inConversation(job.larkChatId ?? "", () => executeGroupOrCron(job, signal, lifecycle));
   await channel.connect(); return channel;
 }

@@ -517,6 +517,16 @@ CREATE INDEX IF NOT EXISTS group_discussion_peer_inbox_lease ON group_discussion
 CREATE INDEX IF NOT EXISTS group_discussion_peer_inbox_auth ON group_discussion_peer_inbox(auth_check_at) WHERE result IS NULL;
 CREATE TABLE IF NOT EXISTS group_discussion_requests (user_id TEXT NOT NULL, request_id TEXT NOT NULL, kind TEXT NOT NULL, payload_hash TEXT NOT NULL, result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(user_id,request_id));
 ${CROSS_HOST_GROUP_SCHEMA}
+-- A firing of a Bot's own group schedule, posted once as a room input (group-schedules.ts).
+CREATE TABLE IF NOT EXISTS group_schedule_runs (bot_id TEXT NOT NULL, job_id TEXT NOT NULL, fire_id TEXT NOT NULL, conversation_id TEXT NOT NULL, user_id TEXT NOT NULL, message_id TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(bot_id,job_id,fire_id));
+CREATE UNIQUE INDEX IF NOT EXISTS group_schedule_runs_message ON group_schedule_runs(message_id,bot_id);
+CREATE INDEX IF NOT EXISTS group_schedule_runs_created ON group_schedule_runs(created_at);
+-- A group schedule the App's authenticated schedule route created or edited:
+-- the only authority for posting its firings as that user (hub/group-schedules.ts).
+CREATE TABLE IF NOT EXISTS group_schedule_registrations (bot_id TEXT NOT NULL, job_id TEXT NOT NULL, conversation_id TEXT NOT NULL, user_id TEXT NOT NULL, content_hash TEXT NOT NULL, enabled INTEGER NOT NULL, single_use INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(bot_id,job_id));
+-- The worker replays prior schedule mutation receipts. Apply their effect on
+-- a room registration only once, even after the schedule has been deleted.
+CREATE TABLE IF NOT EXISTS group_schedule_mutations (bot_id TEXT NOT NULL, user_id TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, PRIMARY KEY(bot_id,user_id,request_id));
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('schema_version', '1');

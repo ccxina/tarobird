@@ -29,7 +29,8 @@ export const scheduledTaskSchema = scheduleSettingsSchema.extend({
 });
 export const scheduledTasksSchema = z.object({ jobs: z.array(scheduledTaskSchema), schedulerAvailable: z.boolean() });
 export const scheduleResultSchema = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true) }),
+  /** `id` is the created job, when the Bot reports it. */
+  z.object({ ok: z.literal(true), id: z.string().regex(/^[a-f0-9]{8}$/).optional(), enabled: z.boolean().optional() }),
   z.object({ ok: z.literal(false), error: z.enum(["invalid_schedule", "schedule_conflict", "schedule_not_found", "scheduler_unavailable", "operation_uncertain"]) }),
 ]);
 export type ScheduleSettings = z.infer<typeof scheduleSettingsSchema>;

@@ -46,10 +46,12 @@ export function gatewaySchedules(options: GatewayServiceOptions, channel: Gatewa
           });
         } catch { return { ok: false, error: "invalid_schedule" }; }
       }
-      if (mutation.action === "create") await runtime.store.add(input!);
+      let created: string | undefined, editedEnabled: boolean | undefined;
+      if (mutation.action === "create") created = (await runtime.store.add(input!)).id;
       else {
         const old = await runtime.store.get(mutation.id);
         if (!old || old.channel !== "lark" || old.larkChatId !== conversation.id) return { ok: false, error: "schedule_not_found" };
+        if (mutation.action === "update" && conversation.type === "group") editedEnabled = old.enabled;
         if (old.updatedAt !== mutation.expectedUpdatedAt) return { ok: false, error: "schedule_conflict" };
         if (mutation.action === "enabled" && mutation.enabled && old.runOnce && (!old.targetAt || Date.parse(old.targetAt) <= Date.now())) return { ok: false, error: "invalid_schedule" };
         try {
@@ -64,7 +66,8 @@ export function gatewaySchedules(options: GatewayServiceOptions, channel: Gatewa
         }
       }
       await runtime.scheduler.refresh();
-      return { ok: true };
+      // The Hub records an App-created group task by this ID (`group-schedules.ts`).
+      return { ok: true, ...(created ? { id: created } : {}), ...(editedEnabled !== undefined ? { enabled: editedEnabled } : {}) };
     });
     return receipt.ok ? receipt.result! : { ok: false, error: "operation_uncertain" };
   };

@@ -10,6 +10,8 @@ export interface NormalizedMessage {
     agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
     /** Hub-owned group discussion turn; never derived from message text. */
     groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
+    /** Hub-owned firing of this Bot's own group schedule; never derived from message text. */
+    groupSchedule?: import("../client-protocol/group-schedules.js").GroupScheduleTurn;
     /** Internal Gateway execution scope for a Hub-validated group task. */
     groupTask?: import("./message-normalizer.js").CoreGroupTaskTurn;
     /** Hub-owned dispatcher ticket model/effort for this conversation's engine turns. */
