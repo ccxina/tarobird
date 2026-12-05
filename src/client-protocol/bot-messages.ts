@@ -43,6 +43,8 @@ export type BotLocalRequest = z.infer<typeof botLocalRequestSchema>;
 export const botMessageTargetSchema = z.object({
   hostId: id, hostName: z.string().max(512), botId: id, botName: z.string().max(512),
   conversationId: id, conversationName: z.string().max(512),
+  /** Resolve callers that opt in can tell an archived receipt from an active chat. */
+  archived: z.boolean().optional(),
   selectionReason: z.enum(["preferred", "least_busy", "low_load", "less_often"]).optional(),
 }).strict();
 export type BotMessageTarget = z.infer<typeof botMessageTargetSchema>;

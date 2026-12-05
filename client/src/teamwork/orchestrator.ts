@@ -2,6 +2,7 @@ import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, typ
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
 import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run.js";
 import {
+  allocateTeamworkConversation,
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
   teamworkConversationRequest,
@@ -216,17 +217,19 @@ export class TeamworkOrchestrator {
         return { host, conversationId: node.conversationId };
       }
     }
-    const { requestId, title } = await teamworkConversationRequest(workflow, node);
-    signal.throwIfAborted();
-    const created = await host.connection.createConversation({
-      v: 1,
-      type: "conversation.create",
-      clientActionId: requestId,
-      botIds: [node.botId],
-      title,
-      conversationType: "direct",
-    });
-    if (created.archived) throw new Error("conversation_archived");
+    const connection = host.connection;
+    const created = await allocateTeamworkConversation(async previous => {
+      const { requestId, title } = await teamworkConversationRequest(workflow, node, previous);
+      signal.throwIfAborted();
+      return connection.createConversation({
+        v: 1,
+        type: "conversation.create",
+        clientActionId: requestId,
+        botIds: [node.botId],
+        title,
+        conversationType: "direct",
+      }, { observeArchiveReceipt: true });
+    }, node.conversationId);
     // Bind immediately on the active run's node copy so Watch mode, review_loop Round 2+,
     // and live upstream Q&A reuse the exact same dedicated conversation.
     node.conversationId = created.id;

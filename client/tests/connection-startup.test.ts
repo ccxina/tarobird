@@ -29,6 +29,18 @@ function fixture(discardSnapshot: () => Promise<void>) {
   return { connection, cache, connect };
 }
 
+it("exposes an archived Teamwork creation receipt ahead of the directory update", async () => {
+  const { connection } = fixture(async () => {});
+  const active = { id: "chat_fixture", type: "direct" as const, ownerId: "owner", botIds: ["bot_fixture"], title: "Cached title", archived: false, createdAt: 1 };
+  const receipt = { ...active, title: "Original title", archived: true };
+  vi.spyOn(connection, "http").mockResolvedValue(receipt);
+  vi.spyOn(connection, "cacheCreatedConversation").mockResolvedValue(active);
+  const frame = { v: 1, type: "conversation.create", clientActionId: "create_fixture", botIds: active.botIds, title: receipt.title } as const;
+  await expect(connection.createConversation(frame)).resolves.toBe(active);
+  await expect(connection.createConversation(frame, { observeArchiveReceipt: true })).resolves.toEqual({ ...active, archived: true });
+  expect(active.archived).toBe(false);
+});
+
 it("explains failed local cache preparation without sending an unauthenticated hello", async () => {
   const ws = socket(); io.socket.mockReturnValue(ws);
   const { connection, cache, connect } = fixture(async () => { throw new Error("Local cache unavailable"); });

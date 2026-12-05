@@ -146,6 +146,9 @@ it("replays an archived per-request chat for reconciliation only", async () => {
   const receipt = await call(request);
   await b.store.updateConversation("owner", chat.conversationId, { archived: true });
   expect(await call(resolve)).toMatchObject({ conversationId: chat.conversationId });
+  expect(await call(resolve)).not.toHaveProperty("archived");
+  expect(await call({ ...resolve, data: { ...resolve.data, includeArchiveState: true } }))
+    .toMatchObject({ conversationId: chat.conversationId, archived: true });
   expect(await call(request)).toMatchObject({ messageId: receipt.messageId, duplicate: true });
   await expect(send(chat.conversationId)).rejects.toThrow("conversation_archived");
   expect(await b.store.db.all("SELECT message_id FROM deliveries")).toEqual([{ message_id: receipt.messageId }]);
@@ -634,14 +637,22 @@ describe("cross-Bot input and active group discussions", () => {
   });
 });
 
-it.each(["local", "remote"] as const)("replays a lost %s Teamwork allocation without replacing its title", async destination => {
+it.each([
+  ["local", "active"], ["remote", "active"],
+  ["local", "archived"], ["remote", "archived"], ["remote", "legacy archived"],
+  ["local", "manual archived"], ["remote", "manual archived"],
+] as const)("preserves conversation identity on %s Teamwork retries (%s original)", async (destination, original) => {
   const hub = destination === "local" ? a : b;
   const entry = destination === "remote"
     ? await a.store.createConversation("owner", ["source"], "Existing entry", "existing_entry")
     : undefined;
+  const manual = original === "manual archived"
+    ? await hub.store.createConversation("owner", ["target"], "Owner linked chat", "manual_link")
+    : undefined;
   const targetNode = {
-    id: "target", kind: "bot", hostId: destination, hostName: "Host", hostPublicKey: hub.auth.publicKey,
+    id: "target", kind: manual ? "conversation" : "bot", hostId: destination, hostName: "Host", hostPublicKey: hub.auth.publicKey,
     botId: "target", botName: "Target", x: 0, y: 0,
+    ...(manual ? { conversationId: manual.id, conversationTitle: manual.title } : {}),
   };
   const { id } = await a.teamworks.create("owner", { config: {
     name: "Saved review",
@@ -653,10 +664,27 @@ it.each(["local", "remote"] as const)("replays a lost %s Teamwork allocation wit
     edges: entry ? [{ id: "review", fromNodeId: "entry", toNodeId: "target" }] : [],
   } });
   const create = hub.store.createConversation.bind(hub.store);
-  vi.spyOn(hub.store, "createConversation").mockImplementationOnce(async (...args) => {
-    await create(...args);
-    throw new Error("fixture_lost_create_receipt");
+  const lost = new Set<string>();
+  const archiveOriginal = original !== "active";
+  vi.spyOn(hub.store, "createConversation").mockImplementation(async (...args) => {
+    const conversation = await create(...args);
+    if (!conversation.archived && !lost.has(conversation.id) && lost.size < (archiveOriginal ? 2 : 1)) {
+      lost.add(conversation.id);
+      throw new Error("fixture_lost_create_receipt");
+    }
+    return conversation;
   });
+  if (original === "legacy archived") {
+    const exchange = source.exchange.bind(source);
+    vi.spyOn(source, "exchange").mockImplementation(async (...args) => {
+      const response = await exchange(...args);
+      if (response && typeof response === "object" && "archived" in response) {
+        const { archived: _archiveState, ...legacy } = response;
+        return legacy;
+      }
+      return response;
+    });
+  }
   let activeTask: Promise<void> | undefined;
   const runner = new HubTeamworkRunner(a.store, a.teamworks, {
     localPublicKey: a.auth.publicKey, pollMs: 10, botMessages: source,
@@ -664,40 +692,102 @@ it.each(["local", "remote"] as const)("replays a lost %s Teamwork allocation wit
     trackRun: task => { activeTask = task; },
   });
   const read = () => a.teamworks.detail("owner", id);
-  const chats = () => hub.store.db.all<{ id: string; title: string }>("SELECT id,title FROM conversations");
-  async function replyTo(hub: HubServer, conversationId: string, botId: string, after = "") {
-    const find = () => hub.store.db.get<{ id: string }>(
-      "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=? AND m.id<>?",
-      [conversationId, after],
-    );
+  const chats = () => hub.store.db.all<{ id: string; title: string; archived: number }>("SELECT id,title,archived FROM conversations ORDER BY rowid");
+  const answered = new Set<string>();
+  async function replyTo(hub: HubServer, conversationId: string, botId: string) {
+    const find = async () => (await hub.store.db.all<{ id: string }>(
+      "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=? ORDER BY m.rowid",
+      [conversationId],
+    )).find(input => !answered.has(input.id));
     await expect.poll(find).toBeDefined();
     const input = (await find())!;
+    answered.add(input.id);
     await hub.store.publishBotMessage(botId, { conversationId, replyTo: input.id, blocks: [{ type: "text", text: "Reviewed" }] });
     await hub.store.acknowledgeDelivery(botId, input.id);
-    return input.id;
+  }
+  async function start(goal: string) {
+    const run = await runner.start("owner", id, { goal });
+    if (entry) await replyTo(a, entry.id, "source");
+    return run.id;
   }
   try {
-    const first = await runner.start("owner", id, { goal: "First try" });
-    const firstEntry = entry && await replyTo(a, entry.id, "source");
+    if (manual) {
+      const history = await hub.store.publishBotMessage("target", { conversationId: manual.id, blocks: [{ type: "text", text: "Linked chat history" }] });
+      await hub.store.updateConversation("owner", manual.id, { archived: true });
+      for (const goal of ["First try", "Retry"]) {
+        const runId = await start(goal);
+        await activeTask;
+        const detail = await read();
+        expect(detail.runs.find(run => run.id === runId)?.nodeStates.target).toMatchObject({ status: "failed", error: "conversation_archived" });
+        expect(detail.workflow.nodes.at(-1)?.conversationId).toBe(manual.id);
+      }
+      expect(lost.size).toBe(0);
+      expect(await chats()).toEqual([{ id: manual.id, title: manual.title, archived: 1 }]);
+      expect((await hub.store.messageForUser("owner", history.id)).blocks).toEqual(history.blocks);
+      return;
+    }
+    const first = await start("First try");
     await activeTask;
-    expect((await read()).runs.find(run => run.id === first.id)?.nodeStates.target?.status).toBe("failed");
+    expect((await read()).runs.find(run => run.id === first)?.nodeStates.target?.status).toBe("failed");
     const [chat] = await chats();
     expect(chat?.title).toBe("Saved review · Target");
-    await hub.store.updateConversation("owner", chat!.id, { title: "Owner rename" });
+    const history = await hub.store.publishBotMessage("target", { conversationId: chat!.id, blocks: [{ type: "text", text: "Original history" }] });
+    await hub.store.updateConversation("owner", chat!.id, { title: "Owner rename", ...(archiveOriginal ? { archived: true } : {}) });
     const { workflow } = await read();
     await a.teamworks.update("owner", id, { revision: workflow.revision, config: {
       name: "Renamed workflow", nodes: workflow.nodes, edges: workflow.edges,
     } });
 
-    const second = await runner.start("owner", id, { goal: "Retry" });
-    if (entry) await replyTo(a, entry.id, "source", firstEntry);
+    let expected = { id: chat!.id, title: "Owner rename", archived: 0 };
+    const archived: typeof expected[] = [];
+    if (archiveOriginal) {
+      const second = await start("Replacement response lost");
+      await activeTask;
+      const after = await read();
+      expect(after.runs.find(run => run.id === second)?.nodeStates.target?.status).toBe("failed");
+      expect(after.workflow.nodes.at(-1)?.conversationId).toBeUndefined();
+      const [old, replacement] = await chats();
+      expect(old).toEqual({ id: chat!.id, title: "Owner rename", archived: 1 });
+      expect(replacement).toMatchObject({ title: "Renamed workflow · Target", archived: 0 });
+      expect(lost.has(replacement!.id)).toBe(true);
+      expected = replacement!;
+      archived.push(old!);
+      if (original === "legacy archived") {
+        await hub.store.updateConversation("owner", replacement!.id, { archived: true });
+        archived.push({ ...replacement!, archived: 1 });
+      }
+    }
+    const retry = await start("Retry");
     await expect.poll(async () => (await read()).workflow.nodes.at(-1)?.conversationId).toBeDefined();
-    expect(await chats()).toEqual([{ id: chat!.id, title: "Owner rename" }]);
-    await replyTo(hub, chat!.id, "target");
+    if (original === "legacy archived") {
+      const [, , active] = await chats();
+      expect(active).toMatchObject({ title: "Renamed workflow · Target", archived: 0 });
+      expected = active!;
+    }
+    await replyTo(hub, expected.id, "target");
     await activeTask;
     const result = await read();
-    expect(result.runs.find(run => run.id === second.id)?.status).toBe("completed");
-    expect(result.workflow.nodes.at(-1)).toMatchObject({ conversationId: chat!.id, conversationTitle: "Owner rename" });
+    expect(result.runs.find(run => run.id === retry)?.status).toBe("completed");
+    expect(result.workflow.nodes.at(-1)).toMatchObject({ conversationId: expected.id, conversationTitle: expected.title });
+    const again = await start("Repeat after binding");
+    await replyTo(hub, expected.id, "target");
+    await activeTask;
+    expect((await read()).runs.find(run => run.id === again)?.status).toBe("completed");
+    expect(await chats()).toEqual([...archived, expected]);
+    expect((await hub.store.messageForUser("owner", history.id)).blocks).toEqual(history.blocks);
+    if (destination === "remote" && original === "archived") {
+      const usedChat = expected;
+      await hub.store.updateConversation("owner", usedChat.id, { archived: true });
+      const replaced = await start("Archive a bound automatic chat");
+      await expect.poll(async () => (await read()).workflow.nodes.at(-1)?.conversationId).not.toBe(usedChat.id);
+      const latest = (await chats()).at(-1)!;
+      expect(latest).toMatchObject({ title: usedChat.title, archived: 0 });
+      expect(latest.id).not.toBe(usedChat.id);
+      await replyTo(hub, latest.id, "target");
+      await activeTask;
+      expect((await read()).runs.find(run => run.id === replaced)?.status).toBe("completed");
+      expect(await chats()).toEqual([...archived, { ...usedChat, archived: 1 }, latest]);
+    }
   } finally {
     runner.close();
     await activeTask;

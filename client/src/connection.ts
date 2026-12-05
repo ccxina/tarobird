@@ -1499,9 +1499,12 @@ export class HubConnection {
     try { record = historyPendingSchema.parse(JSON.parse(raw)); } catch { throw new Error(t("操作记录无法读取，请先核对会话状态。")); }
     if (!record.result || record.result.state === "pending" || record.result.state === "unknown") throw new Error(t("操作结果尚未确认，请先核对。"));
   }
-  async createConversation(frame: Extract<ClientFrame, { type: "conversation.create" | "topic.create" }>): Promise<Conversation> {
+  async createConversation(frame: Extract<ClientFrame, { type: "conversation.create" | "topic.create" }>, options?: { observeArchiveReceipt?: boolean }): Promise<Conversation> {
     const conversation = conversationSchema.parse(await this.http("/api/conversations", { method: "POST", body: JSON.stringify(frame), signal: timeoutSignal(20_000) }));
-    return this.cacheCreatedConversation(conversation);
+    const current = await this.cacheCreatedConversation(conversation);
+    // Teamwork must also see an archived replay if its archive broadcast has
+    // not yet caught up. Keep the cached row and its other metadata intact.
+    return options?.observeArchiveReceipt && conversation.archived ? { ...current, archived: true } : current;
   }
   async cacheCreatedConversation(conversation: Conversation): Promise<Conversation> {
     const current = await this.cache.seedConversation(conversation); this.update({}, true); return current;

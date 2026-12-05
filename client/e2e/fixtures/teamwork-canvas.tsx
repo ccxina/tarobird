@@ -336,7 +336,14 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
   const listeners = new Set<() => void>();
   const messageMap = new Map<string, Array<Record<string, unknown>>>();
   const createdChats = new Map<string, Conversation>();
-  let loseCreateReply = nodeChats === "retry" && kind === "win";
+  let lostCreateReplies = kind !== "win" ? 0 : nodeChats === "archive-retry" ? 2 : nodeChats === "retry" ? 1 : 0;
+  const findChat = (id: string) => hosts.find(host => host.host.id === `host_${kind}`)?.directory?.conversations.find(chat => chat.id === id);
+  if (nodeChats) {
+    window.addEventListener("teamwork-archive-node-chat", event => {
+      const chat = findChat((event as CustomEvent<string>).detail);
+      if (chat) chat.archived = true;
+    });
+  }
   const notify = () => listeners.forEach(fn => fn());
   if (watchRun && kind === "mac") {
     window.addEventListener("teamwork-watch-fixture", event => {
@@ -393,6 +400,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
     },
     send: async (frame: Record<string, unknown>) => {
       const convId = String(frame.conversationId ?? "");
+      if (nodeChats && findChat(convId)?.archived) throw new Error("conversation_archived");
       const list = messageMap.get(convId) ?? [];
       messageMap.set(convId, list);
       if (frame.type === "message.send") {
@@ -532,8 +540,8 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       window.dispatchEvent(new CustomEvent("teamwork-node-chat", {
         detail: { host: kind, id: chat.id, title: chat.title, action: frame.clientActionId },
       }));
-      if (loseCreateReply) {
-        loseCreateReply = false;
+      if (!prior && lostCreateReplies > 0) {
+        lostCreateReplies--;
         throw new Error("fixture_lost_create_receipt");
       }
       return chat;

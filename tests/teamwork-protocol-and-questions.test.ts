@@ -752,7 +752,7 @@ describe("Team work headless CLI and Hub runner", () => {
                 ? (input.data as { attachments: string[] }).attachments
                 : undefined,
             });
-            if (input.operation === "resolve") return { conversationId: "remote_conv_1", conversationName: "Cross-Host · Claude" };
+            if (input.operation === "resolve") return { conversationId: "remote_conv_1", conversationName: "Cross-Host · Claude", archived: false };
             if (input.operation === "upload") return { id: "remote_att_1" };
             if (input.operation === "chunk") return { ok: true };
             if (input.operation === "complete") return { id: "remote_att_1" };

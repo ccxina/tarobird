@@ -259,6 +259,56 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     expect(remote[0]?.title).toBe("Retry review · Claude 构建审阅");
   });
 
+  test("recovers an archived allocation and reuses its replacement after another lost reply", async ({ page }) => {
+    const attempts = await observeNodeChats(page);
+    const remote = async () => (await attempts()).filter(attempt => attempt.host === "win");
+    await page.goto(`${baseUrl}?blank=1&nodeChats=archive-retry`);
+    await addLocalAndRemoteBots(page);
+    await page.getByRole("textbox", { name: "工作流名称" }).fill("Archive review");
+    await page.getByLabel("Team work 总任务目标").fill("Review the changes");
+    const run = page.getByRole("button", { name: "开始执行" });
+    const remoteNode = page.locator(".teamwork-node").filter({ hasText: "Claude 构建审阅" });
+    await run.click();
+    await expect(remoteNode).toHaveClass(/is-failed/);
+    const [archived] = await remote();
+    await page.evaluate(id => window.dispatchEvent(new CustomEvent("teamwork-archive-node-chat", { detail: id })), archived!.id);
+    await run.click();
+    await expect.poll(async () => (await remote()).length).toBe(3);
+    await expect(remoteNode).toHaveClass(/is-failed/);
+    const [, replay, replacement] = await remote();
+    expect(replay).toEqual(archived);
+    expect(replacement?.id).not.toBe(archived!.id);
+    expect(replacement?.action).not.toBe(archived!.action);
+
+    await run.click();
+    await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(2);
+    expect(await remote()).toEqual([archived, replay, replacement, replay, replacement]);
+    await page.getByTestId("remount").click();
+    await expect(remoteNode.getByText("Archive review · Claude 构建审阅", { exact: true })).toBeVisible();
+    await page.getByLabel("Team work 总任务目标").fill("Run once more");
+    await run.click();
+    await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(2);
+    expect(await remote()).toHaveLength(5);
+  });
+
+  test("keeps a manually linked chat when its owner archives it", async ({ page }) => {
+    const attempts = await observeNodeChats(page);
+    await page.goto(`${baseUrl}?blank=1&nodeChats=manual-archive`);
+    await page.getByRole("tab", { name: "已有会话" }).click();
+    await page.locator(".teamwork-palette-item").filter({ hasText: "发布说明汇总" }).getByRole("button").click();
+    await page.getByRole("textbox", { name: "工作流名称" }).fill("Manual link");
+    await page.getByLabel("Team work 总任务目标").fill("Keep the link");
+    const run = page.getByRole("button", { name: "开始执行" });
+    await run.click();
+    const node = page.locator(".teamwork-node");
+    await expect(node).toHaveClass(/is-completed/);
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("teamwork-archive-node-chat", { detail: "conv_sum" })));
+    await run.click();
+    await expect(node).toHaveClass(/is-failed/);
+    await expect(node.getByText("发布说明汇总", { exact: true })).toBeVisible();
+    expect(await attempts()).toEqual([]);
+  });
+
   test("legacy Hub quota errors keep the unsaved draft and report unpersisted run history", async ({ page }) => {
     await page.goto(`${baseUrl}?watchRun=1&legacyStorage=1`);
     const name = page.getByRole("textbox", { name: "工作流名称" });
