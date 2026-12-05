@@ -14,6 +14,7 @@ import { BackgroundReport, isBackgroundReport } from "./BackgroundReport.js";
 import { BackgroundTaskReference, type BackgroundSource } from "./BackgroundTaskReference.js";
 import { RunPresentation } from "./RunPresentation.js";
 import { RunSteersContext } from "./run-steers-context.js";
+import { GroupMentionLabelsContext, displayGroupMentionKeys } from "./group-mention-labels.js";
 import { formatMessageTime } from "./conversation-inbox.js";
 import { QueueNotice } from "./QueueNotice.js";
 import { queueNotice } from "../../src/client-protocol/queue-notice.js";
@@ -349,6 +350,7 @@ export const MessageContent = memo(function MessageContent({ message, connection
   useLocale();
   // Only a reply card's own row provides steers; a steer's own content has no run card.
   const steers = useContext(RunSteersContext);
+  const mentionLabels = useContext(GroupMentionLabelsContext);
   const groupedBlocks = new Set<number>();
   const rejectedInput = message.authorType === "user" && message.blocks.some(block => block.type === "steering" && block.outcome === "rejected");
   return <MessageOverlayOwnerContext.Provider value={messageRowKey(message)}><div className={`message-blocks${reference ? " has-reference" : ""}`} onMouseDown={noteMessagePress} onClick={selectMessageBubble}>{reference}<ImageGalleryContext.Provider value={messageImages(message.blocks)}>{message.blocks.map((block, i) => {
@@ -392,7 +394,7 @@ export const MessageContent = memo(function MessageContent({ message, connection
       // history or treating a slash-prefixed quote as an executable command.
       case "text": return message.authorType === "bot"
         ? <Card key={i} block={{ type: "card", elements: [{ type: "markdown", text: block.text }] }} connection={connection} message={message}/>
-        : rejectedInput ? <details className="steering-rejected-input" key={i}><summary>{message.blocks.some(b => b.type === "steering" && b.mode === "message") ? t("未发送的消息") : t("未投递的补充")}</summary><MarkdownText text={block.text}/></details> : <MarkdownText key={i} text={block.text}/>;
+        : rejectedInput ? <details className="steering-rejected-input" key={i}><summary>{message.blocks.some(b => b.type === "steering" && b.mode === "message") ? t("未发送的消息") : t("未投递的补充")}</summary><MarkdownText text={displayGroupMentionKeys(block.text, mentionLabels)}/></details> : <MarkdownText key={i} text={displayGroupMentionKeys(block.text, mentionLabels)}/>;
       case "card": {
         const widget = readWidget(block);
         if (widget) {

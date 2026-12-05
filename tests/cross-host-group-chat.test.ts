@@ -2679,7 +2679,10 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const roomOptions = groupRecipientOptions(room.botIds, [], new Map([["shared_bot", "Example Bot"]]), "example-a", roomView.remoteMembers);
     const selected = roomOptions.find(option => option.id === memberB.memberKey)!;
     const draft = insertScopedGroupMention("@Example", selected) + "Room question";
-    const addressed = groupMentions(draft, roomOptions.map(option => ({ id: option.id, names: [option.name, option.botId] })));
+    // The picker writes the readable label, which binds this one member even
+    // though another host has a Bot with the same name.
+    expect(draft).toBe("@Example Bot · example-b Room question");
+    const addressed = groupMentions(draft, roomOptions.map(option => ({ id: option.id, names: [option.name, option.botId, option.label] })));
     expect(addressed).toEqual({ ids: [memberB.memberKey], unresolved: [] });
     send("example_room_route", addressed.ids, room.id, guard, draft);
     const roomAck = await ack("example_room_route");
@@ -2691,7 +2694,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(topicAck?.type).toBe("message.ack");
     const roomMessage = (await a.hub.store.snapshot("owner", room.id)).messages.find(message => message.id === roomAck!.messageId);
     const topicMessage = (await a.hub.store.snapshot("owner", topic.id)).messages.find(message => message.id === topicAck!.messageId);
-    expect(roomMessage?.blocks).toEqual([{ type: "text", text: `@${memberB.memberKey} Room question` }]);
+    expect(roomMessage?.blocks).toEqual([{ type: "text", text: "@Example Bot · example-b Room question" }]);
     expect((await a.hub.store.snapshot("owner", group.id)).messages.map(message => message.id)).toEqual([accepted!.messageId]);
     for (const message of [roomMessage, topicMessage]) {
       expect(message?.groupRecipientKeys).toEqual([memberB.memberKey]);

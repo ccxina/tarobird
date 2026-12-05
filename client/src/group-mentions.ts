@@ -1,7 +1,7 @@
 /** Resolve visible member names and IDs without interpreting code or emails as
  * recipients. Ambiguous/unknown mentions stay explicit so parallel mode cannot
  * silently turn a directed request into a broadcast. */
-export function groupMentions(text: string, members: { id: string; names: string[] }[]): { ids: string[]; unresolved: string[]; ambiguous?: string[]; scopedLocalIds?: string[] } {
+export function groupMentions(text: string, members: { id: string; names: string[] }[]): { ids: string[]; unresolved: string[]; ambiguous?: string[]; scopedLocalIds?: string[]; stale?: string[] } {
   // A pasted/open fence remains code through EOF. A shorter fence inside a
   // longer one is content, and a closing fence cannot carry an info string.
   // Keep this scan linear: recipient discovery runs while the user types.
@@ -24,7 +24,7 @@ export function groupMentions(text: string, members: { id: string; names: string
   }
   const names = [...aliases.keys()].sort((a, b) => b.length - a.length), lower = prose.toLowerCase();
   const memberIds = new Set(members.map(member => member.id));
-  const ids = new Set<string>(), unresolved = new Set<string>(), ambiguous = new Set<string>(), scopedLocalIds = new Set<string>();
+  const ids = new Set<string>(), unresolved = new Set<string>(), ambiguous = new Set<string>(), scopedLocalIds = new Set<string>(), stale = new Set<string>();
   // Chinese and Japanese prose put no space around a mention ("请@GG1看一下").
   // A mention therefore also starts right after CJK text, but never after a
   // Latin letter, digit, "/" or "." (emails, URLs, package scopes). A name
@@ -63,18 +63,32 @@ export function groupMentions(text: string, members: { id: string; names: string
       if (names.some(alias => literal.toLowerCase().startsWith(alias) && /[./]/.test(literal[alias.length] ?? ''))) unresolved.add(literal);
       pattern.lastIndex = start + literal.length; continue;
     }
+    // A picker label names its host after " · ". If that full label no longer
+    // names a member (removed, or the host was renamed), it must not fall back
+    // to a same-named member: ask for a new choice, like a stale picker key.
+    const qualified = (end: number) => /^ · [^\s,，。!！?？;；、]+/u.exec(prose.slice(end))?.[0];
+    if (name && qualified(start + name.length)) {
+      const token = prose.slice(start, start + name.length) + qualified(start + name.length)!;
+      unresolved.add(token); stale.add(token);
+      pattern.lastIndex = start + name.length; continue;
+    }
     if (name) {
       const targets = aliases.get(name)!;
       if (targets.size === 1) ids.add([...targets][0]!); else { const token = prose.slice(start, start + name.length); unresolved.add(token); ambiguous.add(token); }
       pattern.lastIndex = start + name.length;
     } else {
       const token = /^[^\s,，。.!！?？:：;；、)）\]】」』》”’]+/u.exec(prose.slice(start))?.[0];
-      if (token) unresolved.add(token);
+      if (token) {
+        const label = qualified(start + token.length);
+        unresolved.add(label ? token + label : token);
+        if (label) stale.add(token + label);
+      }
     }
   }
   return {
     ids: [...ids], unresolved: [...unresolved],
     ...(ambiguous.size ? { ambiguous: [...ambiguous] } : {}),
     ...(scopedLocalIds.size ? { scopedLocalIds: [...scopedLocalIds] } : {}),
+    ...(stale.size ? { stale: [...stale] } : {}),
   };
 }

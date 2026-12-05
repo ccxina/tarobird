@@ -29,9 +29,11 @@ export function groupRecipientOptions(botIds: readonly string[], bots: readonly 
   });
 }
 
+/** The picker writes the member's visible label. Same-named members carry
+ * their host (and, if needed, their ID) in the label, so groupMentions binds
+ * the label to exactly this member without a protocol key in the text. */
 export function insertScopedGroupMention(draft: string, member: GroupRecipientOption): string {
-  const key = member.id.startsWith("remote:") ? member.id : `local:${member.id}`;
-  return draft.replace(/[@＠][^\s@＠]*$/, `@${key} `);
+  return draft.replace(/[@＠][^\s@＠]*$/, `@${member.label} `);
 }
 
 export function groupMessageMemberId(message: Pick<Message, "authorType" | "authorId" | "botSource">): string | undefined {

@@ -305,6 +305,39 @@ test.describe("desktop", () => {
   });
 });
 
+test("the @ picker writes a remote member's label, not its member key, and still addresses that member", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "group-picker-label-"));
+  const { hub, peer, group, member } = await fixture(root);
+  try {
+    // An older picker stored the member key itself in the message text.
+    await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "older_picker_key", text: `@${member.memberKey} 旧版提及`, mentions: [], attachments: [] });
+    await pairAndOpenGroup(page, hub, group.title);
+    const older = page.locator("article.message").filter({ hasText: "旧版提及" });
+    await expect(older).toContainText("@远端助手 · 示例远端 旧版提及");
+    await expect(older).not.toContainText("remote:");
+    const composer = page.getByRole("textbox", { name: "消息", exact: true });
+    await composer.fill("@远端");
+    await page.getByRole("button", { name: "远端助手 · 示例远端", exact: true }).click();
+    await expect(composer).toHaveValue("@远端助手 · 示例远端 ");
+    await composer.press("End");
+    await composer.pressSequentially("请检查结尾");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect.poll(async () => (await hub.store.snapshot("owner", group.id)).messages
+      .find(message => message.blocks.some(block => block.type === "text" && block.text.includes("请检查结尾"))))
+      .toMatchObject({ groupRecipientKeys: [member.memberKey], blocks: [{ type: "text", text: "@远端助手 · 示例远端 请检查结尾" }] });
+    const sent = page.locator("article.message").filter({ hasText: "请检查结尾" });
+    await expect(sent).toContainText("@远端助手 · 示例远端 请检查结尾");
+    await expect(sent).not.toContainText("remote:");
+    await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions
+      .map(question => question.memberKey)).toEqual([member.memberKey]);
+  } finally {
+    await page.close();
+    await hub.close();
+    await peer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("changes the room default from the conversation and preserves a concurrent choice", async ({ page }) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "room-default-replies-"));
   const { hub, peer, group, member } = await fixture(root);
