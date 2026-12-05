@@ -388,7 +388,7 @@ test('short Android landscape keeps the draft line and touch Send above the nati
       window.dispatchEvent(new CustomEvent('tarobot-keyboard', { detail: { height, at: Date.now() - 1000 } })), height);
     const input = page.getByRole('textbox', { name: '消息', exact: true });
     const send = page.getByRole('button', { name: '发送消息', exact: true });
-    const heading = page.getByRole('heading', { name: chat.title, exact: true });
+    const title = page.getByRole('heading', { name: chat.title, exact: true }).getByText(chat.title, { exact: true });
     const sidebar = page.locator('.host-workspace:not([hidden]) .sidebar');
     const shell = page.locator('.host-workspace:not([hidden]) .app-shell');
     const model = shell.locator('.composer-model-controls');
@@ -418,7 +418,7 @@ test('short Android landscape keeps the draft line and touch Send above the nati
     await expect(input).toHaveValue(draft);
     await expect(input).toBeFocused();
     expect(await input.evaluate((element: HTMLTextAreaElement) => element.selectionEnd)).toBe(draft.length);
-    await expect(heading).toBeInViewport({ ratio: 1 });
+    await expect(title).toBeInViewport({ ratio: 1 });
     await expect(sidebar).toBeInViewport();
     await expect.soft.poll(lineVisible, { message: 'the typed line and caret must be inside the editable hit area' }).toBe(true);
     await expect.poll(activeTarget, { message: 'the 44px touch Send target must be hittable' }).toBe(true);
@@ -442,7 +442,7 @@ test('short Android landscape keeps the draft line and touch Send above the nati
     await input.tap();
     await showKeyboard(262);
     await expect(shell).toHaveCSS('height', '82px');
-    await expect(heading).toBeInViewport({ ratio: 1 });
+    await expect(title).toBeInViewport({ ratio: 1 });
     await expect(sidebar).toBeInViewport();
     await page.keyboard.insertText('Touch Send check');
     await expect.poll(lineVisible).toBe(true);
