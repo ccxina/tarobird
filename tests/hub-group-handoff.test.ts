@@ -474,6 +474,38 @@ it.each(["legacy", "none", "recent", "all"] as const)("provides only the authori
   expect(await preflight()).toEqual({ blocked: true });
 });
 
+it("keeps link-bearing notes in a review brief when their previews arrive later", async () => {
+  const publicPost = (text: string, replyTo?: string) => hub.store.sendMessage("owner", {
+    conversationId: room.id, clientMsgId: `preview_${++seq}`, text, mentions: [], attachments: [], replyTo,
+  }).then(result => result.message);
+  const preview = (message: { id: string; previewUrl?: string | null }) => hub.store.setLinkPreview(message.id, {
+    url: message.previewUrl ?? "", status: "ready", title: "Spec", siteName: "Example", description: "",
+  } as never);
+  const granted = await publicPost("Before joining: follow https://example.com/history for every route.");
+  await hub.crossHostGroups.addMember("owner", room.id, { botId: "a", historyVisibility: { kind: "all" } });
+  const current = await publicPost("Public requirement: follow https://example.com/spec too.");
+  await publicPost("Public requirement: keep the old client working.");
+  const root = await post("Ask Reviewer for a release note.", ["a"]);
+  // The Hub fetches previews after a post is stored; a slow fetch lands
+  // after the request, and even after the review starts.
+  await preview(granted);
+  await preview(current);
+  await turn("a", root, "[task] @Reviewer Draft the note.");
+  const work = (await handoffs())[0]!;
+  const supplement = await publicPost("Task clarification: see https://example.com/old-client.", root.id);
+  await turn("b", await line(work.line_message_id), "Draft A.");
+  const reviewMessage = await line((await handoffs()).at(-1)!.line_message_id);
+  await preview(supplement);
+  const result = await hub.crossHostGroups.localDispatchBinding("a", reviewMessage, room, true, true);
+  if (result.blocked) throw new Error("Review delivery was blocked");
+  expect(result.groupSession?.contextMessages?.map(entry => entry.text)).toEqual([
+    "Before joining: follow https://example.com/history for every route.",
+    "Public requirement: follow https://example.com/spec too.",
+    "Public requirement: keep the old client working.",
+    "Task clarification: see https://example.com/old-client.",
+  ]);
+});
+
 it("closes for the public review and leaves incomplete wrapped feedback unapproved", async () => {
   const { readGroupWorkItems } = await import("../src/hub/group-work-items.js");
   const root = await post("Review two changes.", ["a"]);

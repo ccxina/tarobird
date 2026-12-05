@@ -32,7 +32,9 @@ export function legacyRoomJoinKey(room: string, botId: string): string {
 
 // A review can read human-written room notes, never a transcript of other
 // turns. Frozen empty recipients identify record-only posts, even if today
-// the group's default responder or mode has changed.
+// the group's default responder or mode has changed. Their text never
+// changes after posting, so boundaries use the posting sequence: a link
+// preview that lands later must not push a note out of the brief.
 export const PROJECT_REVIEW_BRIEF_POST = `m.author_type='user' AND m.status='complete'
   AND m.group_recipient_keys_json='[]' AND m.bot_source_json IS NULL AND m.discussion_json IS NULL
   AND m.teamwork_context_json IS NULL AND m.forwarded_json IS NULL AND m.history_json IS NULL
@@ -56,14 +58,14 @@ export async function projectReviewBriefBoundary(db: HubDatabase, room: string, 
 export async function projectReviewRoomBrief(db: HubDatabase, room: string, rootId: string,
   boundary: ReviewBriefBoundary, joinedAfterSeq: number, inheritedJoinAt: number): Promise<ContextLine[]> {
   const rows = await db.all<{ seq: number; created_at: number; name: string; blocks_json: string }>(`
-    SELECT a.last_seq AS seq,m.created_at,u.name,m.blocks_json
+    SELECT a.first_seq AS seq,m.created_at,u.name,m.blocks_json
     FROM message_activity a JOIN messages m ON m.conversation_id=a.conversation_id AND m.id=a.message_id
     JOIN users u ON u.id=m.author_id
-    WHERE a.conversation_id=? AND a.first_seq>? AND a.first_at>? AND a.last_seq<?
-      AND ((m.reply_to IS NULL AND a.last_seq<?) OR m.reply_to=?)
+    WHERE a.conversation_id=? AND a.first_seq>? AND a.first_at>? AND a.first_seq<?
+      AND ((m.reply_to IS NULL AND a.first_seq<?) OR m.reply_to=?)
       AND ${PROJECT_REVIEW_BRIEF_POST}
       AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id=m.id AND d.user_id=?)
-    ORDER BY a.last_seq DESC LIMIT 40`,
+    ORDER BY a.first_seq DESC LIMIT 40`,
   [room, joinedAfterSeq, inheritedJoinAt, boundary.review, boundary.kickoff, rootId, boundary.reader]);
   return rows.reverse().flatMap(row => {
     const text = roomTranscriptText(JSON.parse(row.blocks_json) as Block[]).slice(-4000);

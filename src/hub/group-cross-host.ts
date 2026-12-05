@@ -2375,7 +2375,7 @@ export class HubCrossHostGroups {
          AND COALESCE(h.bot_source_json, '') = '' AND b.id = h.author_id
        ${reviewKickoff === undefined ? "" : `JOIN messages m ON m.id=h.id
          JOIN message_activity brief ON brief.conversation_id=m.conversation_id AND brief.message_id=m.id
-         WHERE brief.last_seq<? AND m.reply_to IS NULL AND ${PROJECT_REVIEW_BRIEF_POST}`}
+         WHERE brief.first_seq<? AND m.reply_to IS NULL AND ${PROJECT_REVIEW_BRIEF_POST}`}
        ORDER BY h.event_seq DESC`,
       [conversationId, sourceMessageId, member.joinedAfterSeq, userId, limit, ...(reviewKickoff === undefined ? [] : [reviewKickoff])],
     );
