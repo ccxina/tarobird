@@ -3594,7 +3594,7 @@ export async function createCoreRunCardController(input: {
   };
   const allSegments: SegmentRecord[] = [activeSegment];
   const applyCardEvent = (event: EngineStreamEvent): void => {
-    const next = applyCoreEngineEvent(state, event, input.locale);
+    const next = applyCoreEngineEvent(state, event);
     const evicted = (next.evictedStreamTextCount ?? 0) - (state.evictedStreamTextCount ?? 0);
     if (evicted && activeSegment.steerMarks) {
       // Text ids are local to the retained window. Keep old marks for receipt

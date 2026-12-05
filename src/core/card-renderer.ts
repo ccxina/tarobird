@@ -53,8 +53,8 @@ export interface CoreRunState {
     | "idle_timeout"
     | "runtime_limit";
   blocks: CoreRunBlock[];
-  /** The active segment has recorded steer positions. */
-  hasSteerMarks?: boolean;
+  /** Locale used to measure the visible text around steers in this segment. */
+  steerMarkLocale?: Locale;
   /** Number of visible stream elements removed by the bounded block window. */
   evictedStreamTextCount?: number;
   reasoning: { content: string; active: boolean };
@@ -125,7 +125,6 @@ export function initialCoreRunState(conversationKey: string, bridgeChatType?: "p
 export function applyCoreEngineEvent(
   state: CoreRunState,
   event: EngineStreamEvent,
-  locale: Locale = "zh",
 ): CoreRunState {
   switch (event.type) {
     case "scoped": return state; // Recorded separately; never alter the foreground card reducer.
@@ -141,7 +140,7 @@ export function applyCoreEngineEvent(
         footer: "thinking",
       };
     case "assistant_text":
-      return appendAssistantText(state, event.text, event.delta === true, locale);
+      return appendAssistantText(state, event.text, event.delta === true);
     case "plan_update":
       return { ...state, plan: { todos: event.todos } };
     case "tool_use":
@@ -185,7 +184,7 @@ export function applyCoreEngineEvent(
               status: "running" as const,
             },
           },
-        ], locale),
+        ]),
         reasoning: { ...state.reasoning, active: false },
         footer: "tool_running",
       };
@@ -216,7 +215,7 @@ export function applyCoreEngineEvent(
       };
     }
     case "result":
-      return finalizeWithResult(state, event.text, locale);
+      return finalizeWithResult(state, event.text);
     case "background_task_started":
     case "background_task_finished":
       // Bookkeeping-only event (timeline pairing for the restart busy guard);
@@ -244,7 +243,7 @@ export function applyCoreEngineEvent(
   }
 }
 
-function appendAssistantText(state: CoreRunState, text: string, isDelta: boolean, locale: Locale): CoreRunState {
+function appendAssistantText(state: CoreRunState, text: string, isDelta: boolean): CoreRunState {
   if (!text) {
     return { ...state, reasoning: { ...state.reasoning, active: false }, footer: "streaming" };
   }
@@ -264,7 +263,7 @@ function appendAssistantText(state: CoreRunState, text: string, isDelta: boolean
   }
   return {
     ...state,
-    ...capBlocks(state, [...state.blocks, { kind: "text", content: text, streaming: true }], locale),
+    ...capBlocks(state, [...state.blocks, { kind: "text", content: text, streaming: true }]),
     reasoning: { ...state.reasoning, active: false },
     footer: "streaming",
   };
@@ -357,14 +356,14 @@ function applyToolProgress(
   return next;
 }
 
-function finalizeWithResult(state: CoreRunState, text: string, locale: Locale): CoreRunState {
+function finalizeWithResult(state: CoreRunState, text: string): CoreRunState {
   const blocks = closeStreamingText(state.blocks);
   const hasText = blocks.some((block) => block.kind === "text" && block.content.trim().length > 0);
   // Non-streaming engines (e.g. Codex process) emit only the final result with
   // no incremental assistant_text. Seed a text block so the answer still shows.
   const finalBlocks = hasText || !text.trim()
     ? { blocks }
-    : capBlocks(state, [...blocks, { kind: "text", content: text, streaming: false }], locale);
+    : capBlocks(state, [...blocks, { kind: "text", content: text, streaming: false }]);
   return {
     ...state,
     status: "done",
@@ -381,15 +380,15 @@ function closeStreamingText(blocks: CoreRunBlock[]): CoreRunBlock[] {
   );
 }
 
-function capBlocks(state: CoreRunState, blocks: CoreRunBlock[], locale: Locale): Pick<CoreRunState, "blocks" | "evictedStreamTextCount"> {
+function capBlocks(state: CoreRunState, blocks: CoreRunBlock[]): Pick<CoreRunState, "blocks" | "evictedStreamTextCount"> {
   const excess = blocks.length - MAX_BLOCKS;
   if (excess <= 0) return { blocks };
   const retained = blocks.slice(excess);
-  if (!state.hasSteerMarks) return { blocks: retained };
+  if (!state.steerMarkLocale) return { blocks: retained };
   let evictedStreamTextCount = state.evictedStreamTextCount ?? 0;
   for (const block of blocks.slice(0, excess)) {
     if (block.kind === "text") {
-      evictedStreamTextCount += cleanStreamTextParts(block, locale, state.webSources).filter(Boolean).length;
+      evictedStreamTextCount += cleanStreamTextParts(block, state.steerMarkLocale, state.webSources).filter(Boolean).length;
     }
   }
   return { blocks: retained, evictedStreamTextCount };
@@ -800,7 +799,7 @@ function streamTextElementId(index: number): string {
 /** Separate rendered text at an accepted input while keeping the model's
  * original text intact for final answers, retries, and citation cleanup. */
 export function markStreamTextBoundary(state: CoreRunState, locale: Locale): CoreRunState {
-  if (!state.hasSteerMarks) state = { ...state, hasSteerMarks: true };
+  if (state.steerMarkLocale !== locale) state = { ...state, steerMarkLocale: locale };
   const last = state.blocks.at(-1);
   if (last?.kind !== "text" || !last.streaming) return state;
   const offset = cleanCardText(last.content, locale, { streaming: true, sources: state.webSources }).length;
@@ -1178,7 +1177,7 @@ function terminalCardAnswerText(state: CoreRunState, locale: Locale): string {
 /** Retain the live positions for stopped cards with steers. Final cleanup can
  * also reveal text (such as an incomplete citation notice) that had no live id. */
 export function retainedStreamProgress(state: CoreRunState, locale: Locale): { id?: string; text: string }[] | undefined {
-  if (channelProfile() !== "gateway" || !state.hasSteerMarks || !preservesAllProgressBlocks(state)) return undefined;
+  if (channelProfile() !== "gateway" || !state.steerMarkLocale || !preservesAllProgressBlocks(state)) return undefined;
   const elements: { id?: string; text: string }[] = [];
   let streamIndex = 0;
   for (const block of state.blocks) {

@@ -190,7 +190,7 @@ describe("steer placement with rendered Gateway cards", () => {
     const beforeText = withChannelProfile("gateway", () => streamTextCount({ ...progress, blocks: progress.blocks.slice(0, 2) }, "en"));
     for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
       const nativeRun = createRunRecord();
-      const block = render({ ...progress, status, nativeRun, hasSteerMarks: true }, renderer);
+      const block = render({ ...progress, status, nativeRun, steerMarkLocale: "en" }, renderer);
       expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
         ["md_0", "Earlier progress."], ["md_1", "Later progress."],
       ]);
@@ -221,7 +221,7 @@ describe("steer placement with rendered Gateway cards", () => {
       { kind: "text", content: "citeturn2search5", streaming: false },
       ...progress.blocks,
     ];
-    const block = render({ ...progress, status: "interrupted", blocks, nativeRun: createRunRecord(), hasSteerMarks: true });
+    const block = render({ ...progress, status: "interrupted", blocks, nativeRun: createRunRecord(), steerMarkLocale: "en" });
     expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
       [undefined, "(Source link unavailable)"],
       ["md_0", "Earlier progress."],

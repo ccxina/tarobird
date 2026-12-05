@@ -391,6 +391,7 @@ it("shifts steer marks only for evicted visible text", async () => {
   const cards: unknown[] = [];
   const channel = {
     profile: "gateway" as const,
+    stream: async () => { throw new Error("Unexpected legacy streaming path"); },
     downloadResource: async () => Buffer.alloc(0),
     send: async () => ({ messageId: "bounded-progress" }),
     updateCard: async (_id: string, card: unknown) => { cards.push(card); },
@@ -435,6 +436,7 @@ it("keeps continued progress in the stopped card without sending a duplicate pro
   const sends: unknown[] = [], cards: unknown[] = [];
   const channel = {
     profile: "gateway" as const,
+    stream: async () => { throw new Error("Unexpected legacy streaming path"); },
     downloadResource: async () => Buffer.alloc(0),
     send: async (_id: string, content: unknown) => { sends.push(content); return { messageId: "stopped-progress" }; },
     updateCard: async (_id: string, card: unknown) => { cards.push(card); },
