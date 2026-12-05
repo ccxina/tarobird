@@ -4,7 +4,6 @@ import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
-  settleStoppedTeamworkRun,
   teamworkEntryNodes,
   teamworkWorkflowConfigSchema,
   type TeamworkEdge,
@@ -12,6 +11,7 @@ import {
   type TeamworkPendingApproval,
   type TeamworkRun,
   type TeamworkWorkflowConfig,
+  settleStoppedTeamworkRun,
 } from "../../../src/client-protocol/teamwork.js";
 import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/client-protocol/teamwork-progress.js";
 import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
@@ -859,19 +859,22 @@ export class TeamworkOrchestrator {
     const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
     await Promise.all(entries.map(node => runNode(node.id, [])));
 
-    if (controller.signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
-    // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
-    for (const edge of workflow.edges) {
-      if (run.edgeStates[edge.id]?.status === "running") {
-        run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
+    if (controller.signal.aborted) {
+      Object.assign(run, settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now()));
+    } else {
+      // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
+      for (const edge of workflow.edges) {
+        if (run.edgeStates[edge.id]?.status === "running") {
+          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
+        }
       }
+      const anyFailed = Object.values(run.nodeStates).some(
+        s => s.status === "failed" || s.status === "disconnected",
+      );
+      run.status = anyFailed ? "failed" : "completed";
+      run.finishedAt = Date.now();
+      emit();
     }
-    const anyFailed = Object.values(run.nodeStates).some(
-      s => s.status === "failed" || s.status === "disconnected",
-    );
-    run.status = anyFailed ? "failed" : "completed";
-    run.finishedAt = Date.now();
-    emit();
     return run;
   }
 
@@ -1121,19 +1124,27 @@ export class TeamworkOrchestrator {
         resolvedQuestions: [...input.run.resolvedQuestions],
       });
 
+    const retryArtifacts = new Map<string, TeamworkArtifactRef[]>();
     const collectArtifactsFor = async (fromNode: TeamworkNode): Promise<TeamworkArtifactRef[]> => {
+      const retried = retryArtifacts.get(fromNode.id);
+      if (retried) return retried;
       const msgId = input.run.nodeStates[fromNode.id]?.lastMessageId;
-      if (!msgId || !fromNode.conversationId) return [];
+      if (!msgId) return [];
       const host = this.findHost(input.callbacks.getHosts(), fromNode);
-      if (!host?.connection) return [];
-      const msgs = await host.connection.cache.messages(fromNode.conversationId).catch(() => [] as Message[]);
-      const found = msgs.find(m => m.id === msgId);
-      return found ? extractMessageArtifacts([found], fromNode.hostPublicKey) : [];
+      const connection = host?.connection;
+      if (!connection || !fromNode.conversationId) throw new Error("teamwork_retry_source_reply_unavailable");
+      const messages = await connection.cache.messages(fromNode.conversationId).catch(() => []);
+      const owned = messages.filter(message =>
+        message.authorType === "bot" && message.authorId === fromNode.botId && message.status === "complete");
+      const reply = owned.find(message => message.id === msgId);
+      if (!reply) throw new Error("teamwork_retry_source_reply_unavailable");
+      const replies = reply.replyTo ? owned.filter(message => message.replyTo === reply.replyTo) : [reply];
+      return extractMessageArtifacts(replies, fromNode.hostPublicKey);
     };
 
     const visitedInRetry = new Set<string>();
     let started = false;
-    const executeFrom = async (targetNodeId: string, overrideArtifacts?: TeamworkArtifactRef[]): Promise<void> => {
+    const executeFrom = async (targetNodeId: string): Promise<void> => {
       if (retryController.signal.aborted || visitedInRetry.has(targetNodeId)) return;
       const targetNode = nodeById.get(targetNodeId);
       if (!targetNode) return;
@@ -1167,16 +1178,18 @@ export class TeamworkOrchestrator {
 
       const incoming = incomingMap.get(targetNode.id) ?? [];
       const upstreamInputs = incoming
-        .filter(e => e.relation !== "review_loop" || input.run.nodeStates[e.fromNodeId]?.fullOutput)
         .map(edge => {
           const fromNode = nodeById.get(edge.fromNodeId);
+          const prior = input.run.nodeStates[edge.fromNodeId];
+          if (fromNode && prior?.lastMessageId && !prior.fullOutput) {
+            return { fromNode, edge, output: "", round: 1 };
+          }
           const output = input.run.nodeStates[edge.fromNodeId]?.fullOutput ?? "";
           return fromNode && output ? { fromNode, edge, output, round: 1 } : undefined;
         })
         .filter((x): x is NonNullable<typeof x> => !!x);
 
-      const upstreamArtifacts = overrideArtifacts
-        ?? (await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))).flat();
+      const upstreamArtifacts = (await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))).flat();
 
       retryController.signal.throwIfAborted();
       if (targetNodeId === node.id) {
@@ -1224,6 +1237,7 @@ export class TeamworkOrchestrator {
         callbacks: input.callbacks,
       });
       retryController.signal.throwIfAborted();
+      retryArtifacts.set(targetNode.id, result.artifacts);
       const finishedAt = Date.now();
       input.run.nodeStates[targetNode.id] = {
         status: "completed",
@@ -1264,7 +1278,7 @@ export class TeamworkOrchestrator {
         }
       }
       if (nextTargets.length > 0 && !retryController.signal.aborted) {
-        const downstream = await Promise.allSettled(nextTargets.map(id => executeFrom(id, result.artifacts)));
+        const downstream = await Promise.allSettled(nextTargets.map(id => executeFrom(id)));
         const failure = downstream.find(result => result.status === "rejected");
         if (failure) throw failure.reason;
       }

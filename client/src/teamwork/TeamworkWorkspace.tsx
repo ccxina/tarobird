@@ -50,7 +50,6 @@ import {
 import {
   TEAMWORK_MAX_EDGES,
   TEAMWORK_MAX_NODES,
-  TEAMWORK_STOPPED,
   teamworkWorkflowConfigSchema,
   type TeamworkCurveStyle,
   type TeamworkEdge,
@@ -66,6 +65,7 @@ import {
   type TeamworkTriggerMode,
   type TeamworkWorkflow,
   type TeamworkWorkflowConfig,
+  TEAMWORK_STOPPED,
 } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { AgentBusPanel } from "../AgentBusPanel.js";
@@ -181,6 +181,16 @@ function estimatePillWidth(text: string, status: EdgeDisplayStatus, hasDuration:
   return Math.min(172, Math.ceil(width) + 20 + icon + (hasDuration ? 30 : 0));
 }
 
+function nodeStatusLabel(status: TeamworkNodeRuntimeStatus): string {
+  if (status === "running") return t("执行中");
+  if (status === "completed") return t("已完成");
+  if (status === "failed") return t("失败");
+  if (status === "blocked") return t("待授权");
+  if (status === "disconnected") return t("已断开");
+  if (status === "queued") return t("排队中");
+  return t("待机");
+}
+
 function nodeSnapshotStatus(run: TeamworkRun | undefined, nodeId: string): NodeDisplayStatus | undefined {
   const node = run?.nodeStates[nodeId];
   if (run?.status === "stopped" && node?.status === "idle") {
@@ -189,16 +199,10 @@ function nodeSnapshotStatus(run: TeamworkRun | undefined, nodeId: string): NodeD
   return node?.status;
 }
 
-function nodeStatusLabel(status: NodeDisplayStatus): string {
+function nodeDisplayStatusLabel(status: NodeDisplayStatus): string {
   if (status === "stopped") return t("已停止");
   if (status === "not_started") return t("未开始");
-  if (status === "running") return t("执行中");
-  if (status === "completed") return t("已完成");
-  if (status === "failed") return t("失败");
-  if (status === "blocked") return t("待授权");
-  if (status === "disconnected") return t("已断开");
-  if (status === "queued") return t("排队中");
-  return t("待机");
+  return nodeStatusLabel(status);
 }
 
 export function TeamworkWorkspace({
@@ -1217,6 +1221,8 @@ export function TeamworkWorkspace({
       const reason = error instanceof Error ? error.message : String(error);
       if (reason === "teamwork_previous_turn_unconfirmed") {
         setErrorBanner(t("上一轮 Bot 回复尚未确认结束，暂不能重试。"));
+      } else if (reason === "teamwork_retry_source_reply_unavailable") {
+        setErrorBanner(t("无法读取上游回复。请连接发送主机后重试。"));
       } else if (reason === "teamwork_retry_conflict" || reason === "teamwork_active_run") {
         setErrorBanner(t("运行状态已变化，请查看最新运行记录后重试。"));
       } else if (reason === "teamwork_conflict") {
@@ -1952,7 +1958,7 @@ export function TeamworkWorkspace({
                       {status === "running" && <LoaderCircle size={11} className="spin" />}
                       {status === "completed" && <Check size={11} />}
                       {status === "disconnected" && <WifiOff size={11} />}
-                      {nodeStatusLabel(status)}
+                      {nodeDisplayStatusLabel(status)}
                     </span>
                   </div>
 
@@ -2546,7 +2552,7 @@ export function TeamworkWorkspace({
                       <header>
                         <strong>{node.conversationTitle || node.botName}</strong>
                         <span className={`teamwork-node-status is-${status}`}>
-                          {nodeStatusLabel(status)}
+                          {nodeDisplayStatusLabel(status)}
                         </span>
                       </header>
                       {st?.error && st.error !== TEAMWORK_STOPPED && <div style={{ color: "#dc2626" }}>{st.error}</div>}
@@ -2572,7 +2578,7 @@ export function TeamworkWorkspace({
                       </span>
                       <span className="teamwork-run-history-meta">
                         <span className={`teamwork-node-status is-${r.status}`}>
-                          {r.status === "watching" ? t("监听流") : nodeStatusLabel(r.status)}
+                          {r.status === "watching" ? t("监听流") : nodeDisplayStatusLabel(r.status)}
                         </span>
                         <small>{new Date(r.startedAt).toLocaleTimeString()}</small>
                       </span>

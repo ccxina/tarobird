@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { Block, Message } from "../../src/client-protocol/index.js";
-import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
+import { teamworkWorkflowConfigSchema, type TeamworkRun } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import type { HubConnection } from "../src/connection.js";
 import { uploadFile } from "../src/files.js";
-import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
+import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
 
 vi.mock("../src/files.js", () => ({ uploadFile: vi.fn() }));
 vi.mock("../src/teamwork/permissions.js", () => ({
@@ -57,13 +57,14 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
     edges: [{ id: "handoff", fromNodeId: "a", toNodeId: "b" }],
   });
   const orchestrator = new TeamworkOrchestrator();
-  const start = () => orchestrator.start({ workflowId: "workflow", workflow, goal: "Use the files", callbacks: {
+  const callbacks: TeamworkOrchestratorCallbacks = {
     getHosts: () => options.remote ? [source.host, target.host] : [source.host],
     onNodeConversationBound: vi.fn(),
     onRunUpdate: run => {
       if (options.disconnectSource && run.nodeStates.a?.status === "completed") source.state.status = "offline";
     },
-  } });
+  };
+  const start = () => orchestrator.start({ workflowId: "workflow", workflow, goal: "Use the files", callbacks });
   function reply(conversationId: string, bot: "bot_a" | "bot_b", blocks: Block[]) {
     const conversation = messages[conversationId]!;
     const input = [...conversation].reverse().find(message => message.authorType === "user")!;
@@ -72,7 +73,7 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
       status: "complete", version: 1, blocks, createdAt: Date.now(),
     });
   }
-  return { start, reply, source, target, targetConversation };
+  return { start, reply, source, target, targetConversation, orchestrator, workflow, messages, callbacks };
 }
 
 it.each([
@@ -137,3 +138,58 @@ it("reuses an existing zero-length attachment in its own conversation", async ()
   await vi.advanceTimersByTimeAsync(1200);
   await expect(run).resolves.toMatchObject({ status: "completed" });
 });
+
+
+it.each(["available", "unavailable"] as const)(
+  "retries an all-input join when the completed sibling's attachment reply is %s",
+  async siblingState => {
+    const f = fixture();
+    f.workflow.nodes.push({ ...f.workflow.nodes[0]!, id: "sibling", botId: "bot_sibling", conversationId: "sibling" });
+    f.workflow.edges.push({ ...f.workflow.edges[0]!, id: "sibling_join", fromNodeId: "sibling" });
+    const siblingReply = {
+      authorId: "bot_sibling", authorType: "bot" as const, conversationId: "sibling", replyTo: "previous_input",
+      status: "complete" as const, version: 1, createdAt: Date.now(),
+    };
+    f.messages.sibling = [
+      { ...siblingReply, id: "sibling_first", blocks: [fileBlock(1)] },
+      ...(siblingState === "available" ? [{ ...siblingReply, id: "sibling_final", blocks: [fileBlock(2)] }] : []),
+      { ...siblingReply, id: "unrelated_reply", replyTo: "unrelated_input", blocks: [fileBlock(3)] },
+    ];
+    const run: TeamworkRun = {
+      id: "retry_run", workflowId: "workflow", goal: "Join all three files", triggerMode: "manual",
+      questionPolicy: "auto_resolve", status: "failed", startedAt: 1, finishedAt: 2, snapshotSequence: 7,
+      nodeStates: {
+        a: { status: "failed", roundsCompleted: 0 },
+        b: { status: "idle", roundsCompleted: 0 },
+        sibling: { status: "completed", roundsCompleted: 1, lastMessageId: "sibling_final", fullOutput: "" },
+      },
+      edgeStates: {
+        handoff: { status: "idle", transfers: 0 },
+        sibling_join: { status: "idle", transfers: 0 },
+      },
+      resolvedQuestions: [],
+    };
+    f.source.file.mockResolvedValue({ blob: new Blob(["x"]), dispose: async () => {} });
+    vi.mocked(uploadFile).mockImplementation(async (_connection, _target, file) => file.name.replace(".txt", ""));
+    const retry = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "a", callbacks: f.callbacks });
+    const rejected = siblingState === "unavailable"
+      ? expect(retry).rejects.toThrow("teamwork_retry_source_reply_unavailable") : undefined;
+    await vi.advanceTimersByTimeAsync(0);
+    f.reply("source", "bot_a", [fileBlock(0)]);
+    await vi.advanceTimersByTimeAsync(1200);
+    if (rejected) {
+      await rejected;
+      expect(f.target.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_b"))).toEqual([]);
+      expect(run.status).toBe("failed");
+      return;
+    }
+    const joinInput = f.target.calls.mock.lastCall?.[0];
+    expect(joinInput?.mentions).toEqual(["bot_b"]);
+    expect(joinInput?.attachments).toEqual(["file-0", "file-1", "file-2"]);
+    f.reply(f.targetConversation, "bot_b", [{ type: "text", text: "All files received" }]);
+    await vi.advanceTimersByTimeAsync(1200);
+    await retry;
+    expect(run.status).toBe("completed");
+    expect(run.nodeStates.sibling?.lastMessageId).toBe("sibling_final");
+  },
+);
