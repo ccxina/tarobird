@@ -112,6 +112,8 @@ afterEach(async () => {
 
 it("lets a cross-Host lead complete one task and its rework while the other review stays open", async () => {
   const seen: string[] = [];
+  const reviews: Turn[] = [];
+  const criterion = "Public criterion: cite the current version.";
   let release!: () => void;
   const finish = new Promise<void>(resolve => { release = resolve; });
   let releaseReview!: () => void;
@@ -119,6 +121,7 @@ it("lets a cross-Host lead complete one task and its rework while the other revi
   const during: Record<string, unknown> = {};
   await project(async turn => {
     if (turn.text.includes("Review the submitted work")) {
+      reviews.push(turn);
       const result = submission(turn);
       if (result.includes("Test list collected")) {
         during.otherSubmissionInReview = turn.text.includes("Release note v1");
@@ -143,7 +146,7 @@ it("lets a cross-Host lead complete one task and its rework while the other revi
     const writer = await assignAs("lead", { to: "Writer", text: "Draft the release note", "context-message": context, "request-id": "lead-writer" });
     const reviewer = await assignAs("lead", { to: "@reviewer", text: "Collect the test list", "context-message": context, "request-id": "lead-reviewer" });
     const replay = await assignAs("lead", { to: "writer", text: "Draft the release note", "context-message": context, "request-id": "lead-writer" });
-    during.results = [writer.to, reviewer.to, replay.taskId === writer.taskId, writer.taskId !== reviewer.taskId, writer.conversationId === group.id];
+    during.results = [writer.to, reviewer.to, replay.taskId === writer.taskId, writer.taskId !== reviewer.taskId, writer.conversationId === topic.id];
     during.conflict = (await failure(assignAs("lead", { to: "Reviewer", text: "Draft the release note", "context-message": context, "request-id": "lead-writer" }))).code;
     // Both members start their own work while this turn is still running.
     await until(() => seen.includes("writer started") && seen.includes("reviewer started"));
@@ -162,10 +165,36 @@ it("lets a cross-Host lead complete one task and its rework while the other revi
     },
   });
 
-  const post = await ownerPost(group.id, "kickoff", "@Lead split this: Writer drafts, Reviewer collects tests.", [lead.memberKey]);
+  const topic = await room.store.createConversation("owner", [], "Launch topic", "launch_topic", { parentId: group.id });
+  const sister = await room.store.createConversation("owner", [], "Other topic", "sister_topic", { parentId: group.id });
+  await addBot(room, roomRoot, "private_only", "Private");
+  const privateChat = await room.store.createConversation("owner", ["private_only"], "Private chat", "private_chat");
+  for (const [conversationId, text] of [[sister.id, "Separate topic criterion."], [privateChat.id, "Private chat criterion."], [topic.id, criterion]] as const) {
+    await room.store.sendMessage("owner", { conversationId, clientMsgId: `brief_${conversationId}`, text, mentions: [], attachments: [] });
+  }
+  // The second review's first delivery never reaches its peer. Use the normal
+  // retry with the same receipt while the first review remains in flight.
+  const transport = room.crossHostGroups["transport"] as GroupPeerTransport;
+  let rejectReview = true;
+  room.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+    if (rejectReview && route === "/api/group-mail/task" && body?.includes("Test list collected.")) {
+      rejectReview = false;
+      throw new Error("connect ECONNREFUSED");
+    }
+    return transport(peer, method, route, headers, body);
+  });
+  const post = await ownerPost(topic.id, "kickoff", "@Lead split this: Writer drafts, Reviewer collects tests.", [lead.memberKey]);
   await until(() => seen.includes("writer started") && seen.includes("reviewer started"));
   release();
   try {
+    const failedReview = () => room.store.db.get<{ id: string; request_id: string }>(`
+      SELECT q.id,q.request_id FROM group_remote_questions q
+      JOIN group_handoffs h ON h.question_id=q.id JOIN group_project_task_steps s ON s.handoff_id=h.id
+      WHERE s.stage='review' AND q.status='failed'`);
+    await until(async () => seen.includes("held writer review") && !!await failedReview());
+    const failed = (await failedReview())!;
+    await room.crossHostGroups.reconcileOrRetryQuestion("owner", group.id, failed.id);
+    expect(await member.store.db.get("SELECT COUNT(*) AS n FROM group_mail_inbox WHERE request_id=?", [failed.request_id])).toEqual({ n: 1 });
     await until(() => seen.includes("accept reviewer"), 30_000);
     const read = async () => (await readGroupWorkItems(room.store, "owner", group.id, { projectTasks: "1" })).sections
       .flatMap(section => section.items.filter(item => item.kind === "project"));
@@ -200,6 +229,13 @@ it("lets a cross-Host lead complete one task and its rework while the other revi
   expect(during.leadStillLive).toEqual({ status: "pending", dispatched: 1 });
   expect(during.reviewAssign).toBe("group_task_use_review_reply");
   expect(during.otherSubmissionInReview).toBe(false);
+  expect(reviews).toHaveLength(4);
+  for (const review of reviews) {
+    expect(review.text).toContain(criterion);
+    expect(review.text).not.toMatch(/Separate topic criterion|Private chat criterion/u);
+    if (submission(review).includes("Release note")) expect(review.text).not.toMatch(/Test list collected|failed login case|Test list with failed login/u);
+    else expect(review.text).not.toMatch(/Release note v[12]|Add the version number/u);
+  }
   expect([...seen].sort()).toEqual(["accept reviewer", "accept writer", "held writer review", "reviewer revised", "reviewer started", "revise reviewer", "revise writer", "writer revised", "writer started"]);
   expect(seen.indexOf("writer revised")).toBeGreaterThan(seen.indexOf("revise writer"));
   expect(seen.indexOf("accept writer")).toBeGreaterThan(seen.indexOf("writer revised"));

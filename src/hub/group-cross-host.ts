@@ -46,6 +46,7 @@ import {
   type SwitchGroupMemberSessionInput,
 } from "../client-protocol/group-members.js";
 import { DISCUSSION_TRANSCRIPT_ALLOWED, DISCUSSION_TRANSCRIPT_JOINS, fitRoomContext, legacyRoomJoinKey, mayDeliverRoomHandoff, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
+import { PROJECT_REVIEW_BRIEF_POST, projectReviewBriefBoundary, projectReviewRoomBrief } from "./group-room-context.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { BOT_AVATAR_DEFAULT_PREFIX } from "./bot-avatar-default.js";
 import { certificateAuthority, loopback } from "./network-peer.js";
@@ -1990,7 +1991,9 @@ export class HubCrossHostGroups {
           [conversation.id, message.id, conversation.id, message.id, member.joined],
         )) return { blocked: true };
         const reader = message.authorType === "system" ? await this.roomContextReader(conversation.id, message.id, message.authorId) : message.authorId;
-        const contextMessages = includeRoomHistory && reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
+        const contextMessages = task?.stage === "review"
+          ? await this.reviewRoomContext(conversation.id, message.id, task.rootId, member.joined)
+          : includeRoomHistory && reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
           { kind: "local", botId, memberKey, sessionId: conversation.id }, member.joined)) : [];
         return contextMessages.length || roomMembers || taskScope ? { blocked: false, groupSession: {
           sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: conversation.title,
@@ -2007,7 +2010,7 @@ export class HubCrossHostGroups {
       );
       const sessionWorkspacePath = sessionConv?.workspace_path?.trim() || undefined;
       const historyBackfilled = Boolean(row.history_backfilled);
-      const contextMessages = includeRoomHistory ? await this.contextForMember(message.authorId, conversation.id, scopeConvId, member, message.id, historyBackfilled) : [];
+      const contextMessages = await this.contextForRoomTurn(message.authorId, conversation.id, scopeConvId, member, message.id, historyBackfilled, task);
       return {
         blocked: false,
         groupSession: {
@@ -2263,12 +2266,30 @@ export class HubCrossHostGroups {
     return Buffer.byteLength(minimal) <= MAX_TEXT_BYTES ? minimal : body;
   }
 
-  /** Reviews and revisions continue their own task session. An unrelated
-   * concurrent submission in the room must not become part of this review. */
+  /** The Hub owns the task step and its original request. */
   private roomProjectStep(room: string, sourceId: string, memberKey: string) {
-    return this.store.db.get<{taskId: string; stage: string}>(
-      `SELECT s.task_id AS taskId,s.stage FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id
+    return this.store.db.get<{ taskId: string; stage: "work" | "review" | "revision"; rootId: string }>(
+      `SELECT s.task_id AS taskId,s.stage,h.root_message_id AS rootId FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id
        WHERE h.line_message_id=? AND h.to_key=? AND h.conversation_id=?`, [sourceId, memberKey, room]);
+  }
+
+  private async contextForRoomTurn(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean,
+    task?: { stage: "work" | "review" | "revision"; rootId: string }) {
+    if (task?.stage === "revision") return [];
+    if (task?.stage !== "review") return this.contextForMember(userId, room, scope, member, sourceId, backfilled);
+    return this.reviewRoomContext(room, sourceId, task.rootId, await this.roomJoinSequence(room, scope, member), member, room !== scope ? member.joinedAt : 0);
+  }
+
+  private async reviewRoomContext(room: string, sourceId: string, rootId: string, joined: number, member?: GroupMemberSession, inheritedJoinAt = 0) {
+    const boundary = await projectReviewBriefBoundary(this.store.db, room, rootId, sourceId);
+    if (!boundary || boundary.kickoff <= joined) return [];
+    // The task session can repeat its own brief without consuming the member
+    // session's one-time backfill. Filter after the normal history grant's
+    // limit so a recent-history grant never reaches farther back for a note.
+    const granted = member && member.historyVisibility.kind !== "none"
+      ? await this.visibleHistoryInTransaction(boundary.reader, room, { ...member, joinedAfterSeq: joined }, sourceId, boundary.kickoff) : [];
+    const current = await projectReviewRoomBrief(this.store.db, room, rootId, boundary, joined, inheritedJoinAt);
+    return fitRoomContext([...granted, ...current]);
   }
 
   /** Freeze settings-eligible transcript lines before the original topic's
@@ -2290,16 +2311,18 @@ export class HubCrossHostGroups {
       .map(({ authorName, text }) => ({ authorName, text }));
   }
 
+  private async roomJoinSequence(room: string, scope: string, member: GroupMemberSession) {
+    // Journal sequence numbers belong to a single room. A topic inheriting
+    // root membership must use the join time to find its own sequence fence.
+    if (room === scope) return member.joinedAfterSeq;
+    const boundary = await this.store.db.get<{ seq: number }>("SELECT COALESCE(MAX(seq),0) seq FROM events WHERE conversation_id=? AND at<=?", [room, member.joinedAt]);
+    return boundary?.seq ?? 0;
+  }
+
   private async contextForMember(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean, discussionBoundary = false) {
     const reader = await this.roomContextReader(room, sourceId, userId);
     if (!reader) return [];
-    // Journal sequence numbers belong to a single room. A topic inheriting
-    // root membership must use the join time to find its own sequence fence.
-    let joined = member.joinedAfterSeq;
-    if (room !== scope) {
-      const boundary = await this.store.db.get<{ seq: number }>("SELECT COALESCE(MAX(seq),0) seq FROM events WHERE conversation_id=? AND at<=?", [room, member.joinedAt]);
-      joined = boundary?.seq ?? 0;
-    }
+    const joined = await this.roomJoinSequence(room, scope, member);
     const initial = !backfilled && member.historyVisibility.kind !== "none"
       ? await this.visibleHistoryInTransaction(reader, room, { ...member, joinedAfterSeq: joined }, sourceId) : [];
     if (!discussionBoundary && !await this.store.db.get("SELECT 1 FROM group_context_posts WHERE message_id=?", [sourceId])) return initial;
@@ -2315,6 +2338,7 @@ export class HubCrossHostGroups {
     conversationId: string,
     member: GroupMemberSession,
     sourceMessageId: string,
+    reviewKickoff?: number,
   ): Promise<Array<{ seq: number; authorName: string; text: string; createdAt: number }>> {
     if (member.historyVisibility.kind === "none") return [];
     if (member.joinedAfterSeq <= 0) return [];
@@ -2331,7 +2355,7 @@ export class HubCrossHostGroups {
       speaker_text: string | null;
     }>(
       `WITH history AS (
-       SELECT m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq, speaking.id AS speaker_turn, speaking.report_text AS speaker_text
+       SELECT m.id,m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq, speaking.id AS speaker_turn, speaking.report_text AS speaker_text
        FROM messages m
        JOIN events e ON e.conversation_id = m.conversation_id AND e.kind = 'message.created' AND json_extract(e.payload_json, '$.id') = m.id
        ${DISCUSSION_TRANSCRIPT_JOINS}
@@ -2349,8 +2373,11 @@ export class HubCrossHostGroups {
        LEFT JOIN users u ON h.author_type = 'user' AND u.id = h.author_id
        LEFT JOIN bots b ON h.author_type != 'user'
          AND COALESCE(h.bot_source_json, '') = '' AND b.id = h.author_id
+       ${reviewKickoff === undefined ? "" : `JOIN messages m ON m.id=h.id
+         JOIN message_activity brief ON brief.conversation_id=m.conversation_id AND brief.message_id=m.id
+         WHERE brief.last_seq<? AND m.reply_to IS NULL AND ${PROJECT_REVIEW_BRIEF_POST}`}
        ORDER BY h.event_seq DESC`,
-      [conversationId, sourceMessageId, member.joinedAfterSeq, userId, limit],
+      [conversationId, sourceMessageId, member.joinedAfterSeq, userId, limit, ...(reviewKickoff === undefined ? [] : [reviewKickoff])],
     );
 
     const results: Array<{ seq: number; authorName: string; text: string; createdAt: number }> = [];
@@ -2621,8 +2648,8 @@ export class HubCrossHostGroups {
       const text = await this.remoteTurnText(question, sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "");
       const task = await this.roomProjectStep(question.conversationId, question.sourceMessageId, question.memberKey);
       const includeRoomHistory = !task || task.stage === "work";
-      const contextMessages = includeRoomHistory && member
-        ? await this.contextForMember(effectiveUserId, question.conversationId, scopeConvId, member, question.sourceMessageId, historyBackfilled)
+      const contextMessages = member
+        ? await this.contextForRoomTurn(effectiveUserId, question.conversationId, scopeConvId, member, question.sourceMessageId, historyBackfilled, task)
         : [];
       return {
         question,
@@ -2768,8 +2795,8 @@ export class HubCrossHostGroups {
       const text = await this.remoteTurnText(q, sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "");
       const task = await this.roomProjectStep(q.conversationId, q.sourceMessageId, q.memberKey);
       const includeRoomHistory = !task || task.stage === "work";
-      const contextMessages = includeRoomHistory && member
-        ? await this.contextForMember(userId, q.conversationId, scopeConvId, member, q.sourceMessageId, historyBackfilled)
+      const contextMessages = member
+        ? await this.contextForRoomTurn(userId, q.conversationId, scopeConvId, member, q.sourceMessageId, historyBackfilled, task)
         : [];
 
       return {
