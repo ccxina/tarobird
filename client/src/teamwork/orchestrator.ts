@@ -19,6 +19,7 @@ import type { AdhdHost } from "../AdhdBoard.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
 import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
+import { TEAMWORK_BACKGROUND_CAPABILITY } from "../../../src/client-protocol/teamwork-turn.js";
 import { t } from "../i18n.js";
 import { uploadFile } from "../files.js";
 import { nativeQuestionData, type QuestionData } from "../question-draft.js";
@@ -30,6 +31,11 @@ function hasActiveRunCard(blocks: readonly Block[]): boolean {
     const summary = anyRun(block);
     return !!summary && isRunActive(summary.phase);
   });
+}
+
+function hasUnconfirmedBackground(blocks: readonly Block[]): boolean {
+  return blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"
+    && block.elements.some(element => element.id === "run_background_note"));
 }
 
 function isQuestionFormMessage(message: Message): boolean {
@@ -366,18 +372,26 @@ export class TeamworkOrchestrator {
   }
 
   private async sendNodeInput(target: TeamworkNode, sources: readonly TeamworkNode[], hosts: AdhdHost[],
-    intent: Pick<TeamworkHandoffIntent, "conversationId" | "clientMsgId" | "text" | "attachments">, signal: AbortSignal): Promise<void> {
+    intent: Pick<TeamworkHandoffIntent, "conversationId" | "clientMsgId" | "text" | "attachments">, signal: AbortSignal,
+    workflowTurn = false): Promise<void> {
     const targetHost = this.findHost(hosts, target);
     const conn = targetHost?.connection;
     if (!conn || targetHost.blocked || conn.state.status !== "online") throw new Error("teamwork_target_offline");
     const remote = sources.filter((n, i) => n.hostPublicKey !== target.hostPublicKey
       && sources.findIndex(other => other.hostPublicKey === n.hostPublicKey && other.botId === n.botId) === i);
+    const waitForBackground = workflowTurn && conn.state.hostCapabilities?.includes(TEAMWORK_BACKGROUND_CAPABILITY);
     signal.throwIfAborted();
     if (!remote.length) {
-      await conn.send({ v: 1, type: "message.send", ...intent, mentions: [target.botId] });
+      if (waitForBackground) {
+        await conn.http("/api/teamworks/dispatch", { method: "POST", signal,
+          body: JSON.stringify({ ...intent, targetBot: target.botId }) });
+      } else {
+        await conn.send({ v: 1, type: "message.send", ...intent, mentions: [target.botId] });
+      }
       return;
     }
     const handoff: TeamworkHandoffIntent = { ...intent, targetKey: target.hostPublicKey, targetBot: target.botId,
+      ...(waitForBackground ? { waitForBackground: true } : {}),
       sources: remote.map(n => ({ hostPublicKey: n.hostPublicKey, botId: n.botId })) };
     const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(networkCanonical(handoff)));
     const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
@@ -436,7 +450,7 @@ export class TeamworkOrchestrator {
     input.run.nodeStates[input.node.id] = { ...input.run.nodeStates[input.node.id]!, lastInputClientMsgId: clientMsgId, lastInputMessageId: undefined };
     input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
     await this.sendNodeInput(input.node, (input.upstreamInputs ?? []).map(item => item.fromNode), input.callbacks.getHosts(),
-      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal);
+      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal, true);
     input.signal.throwIfAborted();
 
     const answeredQuestionMessageIds = new Set<string>();
@@ -589,6 +603,10 @@ export class TeamworkOrchestrator {
         if (!anyActive && errored) {
           finish(() => reject(new Error(errored.status === "error" ? messageVisibleText(errored) || "bot_turn_failed" : "bot_turn_failed")));
         } else if (!anyActive && !pendingApproval && !pendingQ && (final || artifacts.length)) {
+          if (final && hasUnconfirmedBackground(final.reply.blocks)) {
+            finish(() => reject(new Error(t("未确认后台任务的最终结果。请在节点对话中查看结果。"))));
+            return;
+          }
           const last = final?.reply ?? completed.at(-1);
           finish(() => resolve({ output: final?.text ?? "", messageId: last?.id, artifacts }));
         } else if (expired) {
@@ -1165,7 +1183,7 @@ export class TeamworkOrchestrator {
           hasActiveRunCard(reply.blocks) || hasPendingCardAction(reply.blocks));
         const terminal = replies.some(reply => teamworkReplyFailed(reply) || !!teamworkReplyText(reply) ||
           reply.blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"));
-        if (active || !terminal) {
+        if (active || !terminal || replies.some(reply => hasUnconfirmedBackground(reply.blocks))) {
           if (targetNodeId === node.id) throw new Error("teamwork_previous_turn_unconfirmed");
           return;
         }

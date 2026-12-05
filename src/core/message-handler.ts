@@ -2807,7 +2807,7 @@ async function runNormalizedCoreMessage(
                 }
               } } : {}),
             };
-            const response = autonomousDirective && cfg.engine === "claude" && channelProfile() === "gateway"
+            const response = (autonomousDirective || normalized.teamworkBackground) && cfg.engine === "claude" && channelProfile() === "gateway"
               ? await awaitTeamworkBackgroundAnswer(engineInput, args => input.bridge.handleAuthorizedMessage(args), () => runCard?.beginAnswerAttempt())
               : await input.bridge.handleAuthorizedMessage(engineInput);
             if (cfg.engine === "claude") {

@@ -46,7 +46,7 @@ type JournalUpdate = {
   resolve: () => void;
   reject: (error: unknown) => void;
 };
-const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional(), groupSchedule: groupScheduleTurnSchema.optional() });
+const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional(), teamworkBackground: z.literal(true).optional(), groupSchedule: groupScheduleTurnSchema.optional() });
 export type GatewayDeliveryMessage = z.infer<typeof gatewayDeliveryMessageSchema>;
 const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.ready"), capabilities: z.array(z.string()).optional(), quotaProofKey: z.string().regex(QUOTA_ACCOUNT_KEY_HEX).optional() }),

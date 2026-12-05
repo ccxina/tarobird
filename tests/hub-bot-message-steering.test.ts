@@ -70,10 +70,11 @@ const blocks = async (messageId: string): Promise<Block[]> => (await b.store.mes
 const resetRate = () => b.store.db.run("DELETE FROM meta WHERE key LIKE 'bot-messages:rate:%'");
 
 describe("owner-driven Team work handoff", () => {
-  it("commits the signed source and rechecks each grant after attestation", async () => {
+  it.each([false, true])("commits the signed source and rechecks each grant after attestation (wait for background: %s)", async waitForBackground => {
     const chat = await resolve();
     const intent = { targetKey: b.auth.publicKey, targetBot: "target", conversationId: chat.conversationId,
-      clientMsgId: "twmsg_first", sources: [{ hostPublicKey: a.auth.publicKey, botId: "source" }], text: "Review the draft", attachments: [] };
+      clientMsgId: "twmsg_first", sources: [{ hostPublicKey: a.auth.publicKey, botId: "source" }], text: "Review the draft", attachments: [],
+      ...(waitForBackground ? { waitForBackground: true as const } : {}) };
     const attest = () => a.botMessages.attestTeamwork("owner", { targetKey: intent.targetKey, targetBot: intent.targetBot,
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, sourceBot: "source", digest: hashSecret(networkCanonical(intent)) }, guard);
     const proof = await attest();
@@ -81,9 +82,19 @@ describe("owner-driven Team work handoff", () => {
     const message = await b.store.messageForUser("owner", first.messageId);
     expect(message.botSource).toMatchObject({ botId: "source", requestId: intent.clientMsgId });
     expect(message).not.toHaveProperty("teamworkTurn");
+    expect(message).not.toHaveProperty("teamworkBackground");
+    await b.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=?", [message.id]);
+    const workerMessage = await b.store.workerDeliveryMessage("target", message);
+    expect(workerMessage.teamworkBackground).toBe(waitForBackground ? true : undefined);
+    expect(workerMessage.teamworkTurn).toBeUndefined();
+    expect((await b.store.workerDeliveryMessage("other", message)).teamworkBackground).toBeUndefined();
     expect(await b.botMessages.admitTeamworkHandoff("owner", { intent, proofs: [proof] }, guard)).toEqual(first);
     intent.clientMsgId = "twmsg_second";
     const next = await attest();
+    if (!waitForBackground) {
+      await expect(b.botMessages.admitTeamworkHandoff("owner", { intent: { ...intent, waitForBackground: true }, proofs: [next] }, guard))
+        .rejects.toThrow("teamwork_handoff_mismatch");
+    }
     const authenticate = b.botMessages.authorizePassport.bind(b.botMessages);
     vi.spyOn(b.botMessages, "authorizePassport").mockImplementationOnce(async (...args) => {
       const verified = await authenticate(...args);
