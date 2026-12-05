@@ -23,8 +23,8 @@ for (const phone of [false, true]) {
         const active = await create("script", group.id, "running", "检查开场分镜");
         await create("review", topic.id, "planned", "整理配乐备选", "给第三幕整理三首候选配乐");
         const finished = await create("script", topic.id, "closed", "交付片头字幕");
-        await create("script", unrelated.id, "unrelated", "另一个项目的工单");
-        await hub.store.db.run("UPDATE dispatch_tickets SET status='working' WHERE id=?", [active.id]);
+        const outside = await create("script", unrelated.id, "unrelated", "另一个项目的工单");
+        await hub.store.db.run("UPDATE dispatch_tickets SET status='needs_review' WHERE id IN (?,?)", [active.id, outside.id]);
         await hub.store.db.run("UPDATE dispatch_tickets SET status='done' WHERE id=?", [finished.id]);
 
         await page.goto(hub.url);
@@ -43,6 +43,13 @@ for (const phone of [false, true]) {
         await expect(work.getByRole("region", { name: "已计划", exact: true })).toContainText("整理配乐备选");
         await expect(work.getByRole("region", { name: "已关闭", exact: true })).toContainText("交付片头字幕");
         await expect(work).not.toContainText("另一个项目的工单");
+        const attention = work.getByRole("checkbox", { name: "只看需要我处理的事项", exact: true });
+        await attention.check();
+        await expect(work.getByRole("button", { name: /检查开场分镜.*待你验收/ })).toBeVisible();
+        await expect(work.getByRole("region", { name: "已计划", exact: true })).toHaveCount(0);
+        await expect(work).not.toContainText("另一个项目的工单");
+        await attention.uncheck();
+        await expect(work.getByRole("region", { name: "已计划", exact: true })).toContainText("整理配乐备选");
         if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
           await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-work-items-${phone ? "phone" : "desktop"}.png`) });
         }

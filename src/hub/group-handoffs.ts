@@ -7,7 +7,7 @@ import {
   groupHandoffExcerpt, groupHandoffResult, groupReplyMentions, groupRevisionRequest, isGroupProgressReply,
 } from "../client-protocol/group-handoff.js";
 import { roomHandoffParticipants, roomTranscriptText } from "./group-room-context.js";
-import { HubError, newId, type HubStore } from "./store.js";
+import { HubError, newId, type HubStore, type TransactionGuard } from "./store.js";
 
 /** First line of a woken member's turn; the Hub's hand-off row, not this
  * text, identifies the turn. */
@@ -115,10 +115,11 @@ export class HubGroupHandoffs {
   }
 
   /** A person's Stop: chains rooted before now hold, and their queued woken turns are withdrawn. */
-  async stop(conversationIds: string[], memberKey = "*"): Promise<void> {
+  async stop(conversationIds: string[], memberKey = "*", beforeStop?: TransactionGuard): Promise<void> {
     if (!conversationIds.length) return;
     const now = Date.now();
     await this.store.db.transaction(async () => {
+      await beforeStop?.();
       for (const conversationId of conversationIds) {
         // Room message clocks increase monotonically, even across rapid sends
         // and wall-clock adjustments. Hold exactly the posts already admitted.

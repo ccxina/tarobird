@@ -191,6 +191,8 @@ type ItemRow = {
   handoff_from: string | null; handoff_kind: string | null; bot_id: string | null; paused: number; waiting_for: string | null; project: string | null;
 };
 
+const needsYou = "(kind='ticket' AND (status IN ('needs_answer','needs_review') OR waiting_for IN ('approval','answer')))";
+
 export async function readGroupWorkItems(store: HubStore, userId: string, groupId: string, query: unknown, validate?: TransactionGuard): Promise<GroupWorkItems> {
   const input = groupWorkItemsQuerySchema.parse(query);
   return store.db.serial(async () => {
@@ -213,9 +215,13 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
       requested(phase,requested_page) AS (VALUES ('running',?),('planned',?),('closed',?)),
       member_filter(id) AS (VALUES (?)),
       ranked AS (
-        SELECT work.*,ROW_NUMBER() OVER(PARTITION BY phase ORDER BY updated_at DESC,work.id DESC,member_key) AS ordinal
+        SELECT work.*,ROW_NUMBER() OVER(PARTITION BY phase ORDER BY COALESCE(${needsYou},0) DESC,updated_at DESC,work.id DESC,member_key) AS ordinal
         FROM work CROSS JOIN member_filter f
-        WHERE f.id IS NULL OR member_key=f.id OR json_extract(project,'$.lead.key')=f.id OR json_extract(project,'$.worker.key')=f.id
+        WHERE (f.id IS NULL OR member_key=f.id OR json_extract(project,'$.lead.key')=f.id OR json_extract(project,'$.worker.key')=f.id)
+          AND (?=0 OR (${needsYou} AND EXISTS (
+            SELECT 1 FROM rooms r WHERE r.id=work.conversation_id AND r.archived=0
+              AND NOT EXISTS (SELECT 1 FROM rooms root CROSS JOIN access a WHERE root.id=a.group_id AND root.archived=1)
+          )))
       ),
       counted AS (SELECT phase,COUNT(*) AS total FROM ranked GROUP BY phase),
       pages AS (
@@ -230,7 +236,7 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
         AND ranked.ordinal>pages.page*${GROUP_WORK_ITEM_PAGE_SIZE}
         AND ranked.ordinal<=(pages.page+1)*${GROUP_WORK_ITEM_PAGE_SIZE}
       ORDER BY pages.phase,ranked.ordinal`,
-      [...args, input.running, input.planned, input.closed, input.memberId ?? null],
+      [...args, input.running, input.planned, input.closed, input.memberId ?? null, Number(input.needsYou === "1")],
     );
     const sections = GROUP_WORK_ITEM_PHASES.map(phase => {
       const lane = rows.filter(row => row.phase === phase);
@@ -246,7 +252,7 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
       }]) };
     });
     return groupWorkItemsSchema.parse({
-      groupId, memberId: input.memberId,
+      groupId, memberId: input.memberId, needsYou: input.needsYou,
       members: members.map(member => ({ id: member.id, name: member.name, ...(member.host_name ? { hostName: member.host_name } : {}) })), sections,
     });
   });

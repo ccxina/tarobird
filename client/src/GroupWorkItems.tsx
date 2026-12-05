@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY } from "../../src/client-protocol/group-members.js";
 import { GROUP_WORK_ITEM_PAGE_SIZE, groupWorkItemsSchema, type GroupWorkItem, type GroupWorkItemPhase, type GroupWorkItems as WorkItems } from "../../src/client-protocol/group-work-items.js";
 import { dispatchTicketSchema, type DispatchTicket } from "../../src/client-protocol/dispatch.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
@@ -58,6 +58,9 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
   const online = connection.state.status === "online" && !!user && !connection.isReadOnly;
   const supported = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
   const projectsSupported = !!connection.state.hostCapabilities?.includes(GROUP_PROJECT_ITEMS_CAPABILITY);
+  const canFilterNeedsYou = user?.role === "owner" && !group.archived && !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY);
+  const [onlyNeedsYou, setOnlyNeedsYou] = useState(false);
+  const needsYou = canFilterNeedsYou && onlyNeedsYou ? "1" : undefined;
   const [memberId, setMemberId] = useState("");
   const [pages, setPages] = useState(FIRST_PAGE);
   const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
@@ -71,6 +74,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     running: String(pages.running), planned: String(pages.planned), closed: String(pages.closed),
     ...(memberId ? { memberId } : {}),
     ...(projectsSupported ? { projectTasks: "1" } : {}),
+    ...(needsYou ? { needsYou } : {}),
   }).toString();
   const reader = JSON.stringify([user?.id, user?.role]);
   const readScope = JSON.stringify([reader, params]);
@@ -83,7 +87,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         if (document.visibilityState === "hidden") return;
         const response = await connection.http(`/api/groups/${group.id}/work-items?${params}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) });
         const data = groupWorkItemsSchema.parse(response);
-        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId) throw new Error("group_work_items_scope_mismatch");
+        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId || data.needsYou !== needsYou) throw new Error("group_work_items_scope_mismatch");
         if (!controller.signal.aborted) { setView({ key: readScope, reader, data }); setError(""); }
       } catch (cause) {
         if (!controller.signal.aborted) {
@@ -96,7 +100,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [connection, group.id, online, supported, params, memberId, readScope, reader, refresh]);
+  }, [connection, group.id, online, supported, params, memberId, needsYou, readScope, reader, refresh]);
 
   const detailId = detailItem?.id;
   const detailConversationId = detailItem?.conversationId;
@@ -147,15 +151,18 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         {visibleMembers.map(member => <option key={member.id} value={member.id}>{member.hostName ? `${member.name} · ${member.hostName}` : member.name}</option>)}
       </select>
     </label>
+    {canFilterNeedsYou && <label className="group-work-items-filter"><input type="checkbox" checked={onlyNeedsYou} onChange={event => {
+      setOnlyNeedsYou(event.target.checked); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({}); setOpenProjectId("");
+    }}/>{t("只看需要我处理的事项")}</label>}
     {error === readScope && <p className="group-activity-empty" role="status">{t("群组事项暂时无法刷新")}</p>}
     {!data && error !== readScope && <p className="group-activity-empty" role="status">{t("正在加载…")}</p>}
-    {data?.sections.map(({ phase, items, total, page }) => <section key={phase} aria-label={phases[phase]} className="group-work-section">
+    {data?.sections.filter(section => !needsYou || section.phase === "running").map(({ phase, items, total, page }) => <section key={phase} aria-label={phases[phase]} className="group-work-section">
       <h3><button type="button" aria-expanded={sectionsOpen[phase]} onClick={() => setSectionsOpen(old => ({ ...old, [phase]: !old[phase] }))}>
         {sectionsOpen[phase] ? <ChevronDown size={16} aria-hidden="true"/> : <ChevronRight size={16} aria-hidden="true"/>}
         <span>{phases[phase]}</span><small>{total}</small>
       </button></h3>
       {sectionsOpen[phase] && <>
-        {!items.length && <p className="group-activity-empty">{t("暂无事项")}</p>}
+        {!items.length && <p className="group-activity-empty">{needsYou ? t("当前没有需要你处理的事项") : t("暂无事项")}</p>}
         <ul>
           {items.map(item => {
             const expanded = item.kind === "project" ? item.id === openProjectId : item.kind === "ticket" && detailItem?.id === item.id;

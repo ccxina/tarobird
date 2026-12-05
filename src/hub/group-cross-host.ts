@@ -2786,30 +2786,35 @@ export class HubCrossHostGroups {
     }, backfillScope, { manual: true, validate: validateQuestion });
   }
 
-  /** Stops the whole group: cancels active discussions, halts active local work, and marks ONLY currently unanswered remote questions (`stoppedUnanswered: true`), while still letting late remote answers land. */
+  /** Caller holds the authorized stop transaction. Accepted peers may still
+   * send an answer; this ends waiting and automatic delivery at the source. */
+  async stopRemoteQuestionWaitsInTransaction(scope: { groupId: string } | { conversationId: string; memberKey?: string }): Promise<number> {
+    const group = "groupId" in scope;
+    const member = group ? null : scope.memberKey ?? null;
+    const result = await this.store.db.run(
+      `UPDATE group_remote_questions SET stopped_unanswered=1, updated_at=?
+       WHERE ${group ? "group_id" : "conversation_id"}=? AND stopped_unanswered=0 AND answer_message_id IS NULL
+         AND (? IS NULL OR member_key=?)`,
+      [Date.now(), group ? scope.groupId : scope.conversationId, member, member],
+    );
+    return result.changes;
+  }
+
+  /** Stop waiting for the group's current remote questions before waiting for
+   * local cancellation. New posts remain eligible as soon as Stop is admitted. */
   async stopGroup(
     userId: string,
     groupId: string,
     validate?: TransactionGuard,
   ): Promise<{ stoppedUnansweredCount: number; questions: RemoteGroupQuestion[] }> {
     await this.init();
-    await this.store.db.serial(async () => {
+    const stopped = await this.store.db.transaction(async () => {
       await validate?.();
       await this.store.requireMember(userId, groupId);
       const group = await this.store.conversationInTransaction(groupId);
       if (group.type !== "group" || group.parentId) throw new HubError("group_required", 400);
       if (group.archived) throw new HubError("conversation_archived", 409);
-    });
-
-    if (this.onGroupStopLocal) await this.onGroupStopLocal(groupId, userId);
-
-    return this.store.db.transaction(async () => {
-      await validate?.();
-      const now = Date.now();
-      await this.store.db.run(
-        "UPDATE group_remote_questions SET stopped_unanswered=1, updated_at=? WHERE group_id=? AND answer_message_id IS NULL",
-        [now, groupId],
-      );
+      await this.stopRemoteQuestionWaitsInTransaction({ groupId });
       const rows = await this.store.db.all<Record<string, unknown>>(
         "SELECT * FROM group_remote_questions WHERE group_id=? AND stopped_unanswered=1 AND answer_message_id IS NULL ORDER BY created_at DESC",
         [groupId],
@@ -2819,5 +2824,7 @@ export class HubCrossHostGroups {
         questions: rows.map((r) => this.mapQuestionRow(r)),
       };
     });
+    await this.onGroupStopLocal?.(groupId, userId);
+    return stopped;
   }
 }

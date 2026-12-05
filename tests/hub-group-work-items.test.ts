@@ -29,8 +29,8 @@ test("group work items use ticket origins, enforce conversation membership and p
     };
     await item("running", group.id, "a", "working", JSON.stringify([{ waitingFor: { kind: "approval" } }]));
     await item("ready_for_review", topic.id, "b", "needs_review");
-    await item("unrelated", other.id, "a", "queued");
-    await item("private", privateTopic.id, "a", "queued");
+    await item("unrelated", other.id, "a", "needs_review");
+    await item("private", privateTopic.id, "a", "needs_review");
     await item("removed", topic.id, "a", "done");
     await store.db.run("INSERT INTO dispatch_ticket_removals VALUES('removed',1)");
     await item("closed", topic.id, "b", "cancelled");
@@ -50,8 +50,17 @@ test("group work items use ticket origins, enforce conversation membership and p
     expect(view.sections[1]?.items.some(row => row.kind === "ticket" && row.id === "planned_0")).toBe(false);
     expect(next.sections[2]?.total).toBe(0);
     expect(next.members).toEqual(view.members);
+    const attention = await read({ needsYou: "1", memberId: "local:a" });
+    expect(attention.needsYou).toBe("1");
+    expect(attention.sections.flatMap(lane => lane.items)).toEqual([
+      expect.objectContaining({ id: "running", waitingFor: "approval", conversationId: group.id }),
+    ]);
+    expect((await read({ needsYou: "1" })).sections.flatMap(lane => lane.items).map(item => "id" in item && item.id))
+      .toEqual(["ready_for_review", "running"]);
     const member = await readGroupWorkItems(store, "member", group.id, {});
     expect(member.sections.every(section => section.total === 0)).toBe(true);
+    const memberAttention = await readGroupWorkItems(store, "member", group.id, { needsYou: "1" });
+    expect(memberAttention.sections.every(section => section.total === 0)).toBe(true);
     await expect(readGroupWorkItems(store, "another_owner", group.id, {})).rejects.toMatchObject({ status: 403 });
     await expect(readGroupWorkItems(store, "owner", topic.id, {})).rejects.toMatchObject({ status: 400 });
   } finally {

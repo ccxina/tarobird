@@ -1,8 +1,16 @@
 import { expect, it } from "vitest";
 import { groupMentions } from "../src/group-mentions.js";
-import { groupRecipientOptions, insertScopedGroupMention } from "../src/group-recipient-options.js";
+import { groupMessageMemberId, groupRecipientOptions, insertScopedGroupMention } from "../src/group-recipient-options.js";
 import { formatWorkspaceFileMention } from "../src/workspace-files-meta.js";
 const members = [{ id: "alpha", names: ["研究助手", "Research Bot"] }, { id: "beta", names: ["研究助手二", "Beta"] }];
+it("uses the exact Host and Bot on a member reply, never a matching local author", () => {
+  const author = { authorType: "bot", authorId: "alpha" } as const;
+  const remote = { hostId: "example_peer", hostName: "Example", botId: "alpha", botName: "Alpha", requestId: "request", hops: 1 };
+  expect(groupMessageMemberId(author)).toBe("alpha");
+  expect(groupMessageMemberId({ ...author, botSource: remote })).toBe("remote:example_peer:alpha");
+  expect(groupMessageMemberId({ ...author, botSource: { ...remote, hostId: "another_peer" } })).toBe("remote:another_peer:alpha");
+  expect(groupMessageMemberId({ ...author, authorType: "user", botSource: remote })).toBeUndefined();
+});
 it("accepts names, IDs, spaced aliases and punctuation with longest exact matching", () => {
   expect(groupMentions("@研究助手二，请检查。 @研究助手 好的 @ALPHA! @research bot: 分析", members)).toEqual({ ids: ["beta", "alpha"], unresolved: [] });
   expect(groupMentions("＠研究助手，＠Beta；请共同检查", members)).toEqual({ ids: ["alpha", "beta"], unresolved: [] });

@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Copy, ExternalLink, FileText, Forward, LoaderCircle, MessageSquare, TextSelect, RotateCcw, ListChecks, Trash2 } from "lucide-react";
+import { CircleStop, Copy, ExternalLink, FileText, Forward, LoaderCircle, MessageSquare, Reply, TextSelect, RotateCcw, ListChecks, Trash2 } from "lucide-react";
 import { blocksText, type Block, type Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { useMessageExport } from "./message-export.js";
@@ -25,6 +25,12 @@ export type MessageSheetActions = {
   delete: () => void;
   deletionAvailable: boolean;
   history?: HistoryMessageActions;
+  member?: GroupMessageMemberActions;
+};
+
+export type GroupMessageMemberActions = {
+  reply: { label: string; disabledReason?: string; run: (dialog?: HTMLDialogElement | null) => void };
+  stop?: { label: string; run: () => void };
 };
 
 /** `message` is the live copy looked up by ID; undefined once it has left this conversation. */
@@ -68,6 +74,10 @@ export function MessageActionSheet({ connection, message, meta, quoteBlocked, ca
         <button type="button" onClick={actions.copy}><Copy size={20}/><span className="action-label">{t("复制消息")}</span></button>
         <button type="button" ref={selectTrigger} onClick={() => { if (shown && shown.text === undefined) { setPrepared(undefined); setAttempt(value => value + 1); } setSelecting(true); }}><TextSelect size={20}/><span className="action-label">{t("选择文本")}</span></button>
         <button type="button" className={quoteBlocked ? "action-with-note" : undefined} aria-label={t("引用回复")} aria-describedby={quoteBlocked ? `${note}-quote` : undefined} disabled={quoteBlocked} onClick={(event) => actions.quote(event.currentTarget.closest("dialog"))}><MessageSquare size={20}/><span className="action-text"><span>{t("引用回复")}</span>{quoteBlocked && <small id={`${note}-quote`}>{t("对话已归档，恢复后可引用")}</small>}</span></button>
+        {actions.member && <button type="button" className="action-with-note" aria-label={actions.member.reply.label} aria-describedby={actions.member.reply.disabledReason ? `${note}-member` : undefined} disabled={!!actions.member.reply.disabledReason}
+          onClick={event => actions.member?.reply.run(event.currentTarget.closest("dialog"))}><Reply size={20}/><span className="action-text"><span>{actions.member.reply.label}</span>
+            {actions.member.reply.disabledReason && <small id={`${note}-member`}>{actions.member.reply.disabledReason}</small>}</span></button>}
+        {actions.member?.stop && <button type="button" onClick={actions.member.stop.run}><CircleStop size={20}/><span className="action-label">{actions.member.stop.label}</span></button>}
         <button type="button" className={forwardReady ? undefined : "action-with-note"} aria-label={t("转发消息")} aria-describedby={forwardReady ? undefined : `${note}-forward`} disabled={!forwardReady} onClick={actions.forward}><Forward size={20}/><span className="action-text"><span>{t("转发消息")}</span>{!forwardReady && <small id={`${note}-forward`}>{t("生成完成后可转发")}</small>}</span></button>
       </div>
       <HistoryMessageMenu phone actions={actions.history} trigger={() => returnFocus.current}/>

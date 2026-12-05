@@ -1,5 +1,6 @@
 import type { RemoteGroupRoster } from "../../src/client-protocol/group-recipients.js";
 import type { Bot } from "./connection.js";
+import type { Message } from "../../src/client-protocol/index.js";
 
 export type GroupRecipientOption = {
   id: string;
@@ -31,6 +32,12 @@ export function groupRecipientOptions(botIds: readonly string[], bots: readonly 
 export function insertScopedGroupMention(draft: string, member: GroupRecipientOption): string {
   const key = member.id.startsWith("remote:") ? member.id : `local:${member.id}`;
   return draft.replace(/[@＠][^\s@＠]*$/, `@${key} `);
+}
+
+export function groupMessageMemberId(message: Pick<Message, "authorType" | "authorId" | "botSource">): string | undefined {
+  if (message.authorType !== "bot") return undefined;
+  const source = message.botSource;
+  return source ? `remote:${source.hostId}:${source.botId}` : message.authorId;
 }
 
 export function scheduledSpeakerName(

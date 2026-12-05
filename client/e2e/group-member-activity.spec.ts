@@ -6,6 +6,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { clickAppAction } from "./fixtures/desktop-actions.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
+import { holdMessage } from "./fixtures/message-actions.js";
 
 for (const phone of [false, true]) {
   test.describe(phone ? "phone viewport" : "desktop", () => {
@@ -49,10 +50,27 @@ for (const phone of [false, true]) {
 
         // The actual cross-host flow publishes a delivery receipt on the origin.
         const composer = page.getByRole("textbox", { name: "消息", exact: true });
+        const localReply = page.locator('[data-message-id="group_work"]');
+        await composer.fill("保留的草稿");
+        let actions = localReply;
+        if (phone) {
+          await holdMessage(page, localReply);
+          actions = page.getByRole("dialog", { name: "消息操作", exact: true });
+        } else await localReply.hover();
+        await expect(actions.getByRole("button", { name: /停止 故事编辑.*在此对话中的任务/ })).toBeVisible();
+        await actions.getByRole("button", { name: /^回复 故事编辑/ }).click();
+        await expect(composer).toHaveValue("保留的草稿");
+        await expect(page.getByRole("button", { name: /让谁回复：故事编辑.*创作主机/ })).toBeVisible();
         await composer.fill(`@${remote.memberKey} 请校对开场场景`);
+        await expect(page.getByRole("button", { name: /让谁回复：故事编辑.*制作主机/ })).toBeVisible();
         await page.getByRole("button", { name: "发送消息", exact: true }).click();
         await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]?.status).toBe("delivered");
         const inlineReceipt = page.getByRole("list", { name: "远端成员的交付回执", exact: true });
+        await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
+        const inlineQuestion = (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]!;
+        await hub.store.db.run("UPDATE group_remote_questions SET status='uncertain' WHERE id=?", [inlineQuestion.id]);
+        await expect(inlineReceipt).toContainText("交付未确认", { timeout: 12_000 });
+        await inlineReceipt.getByRole("button", { name: /核对或重试发给 .* 的提问/ }).click();
         await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
 
         const open = page.getByRole("button", { name: /^群组活动 ·/ });

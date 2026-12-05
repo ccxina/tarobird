@@ -150,3 +150,5 @@ button.group-activity-row:hover { background: var(--hover); }
 @media (max-width: 760px) {
   .group-remote-receipts button { min-height: 44px; }
 }
+.composer-toolbar > button.composer-recipients.has-invalid-mention,
+button.phone-recipient-trigger.has-invalid-mention { color: var(--red); }

@@ -95,7 +95,7 @@ for (const phone of [false, true]) {
         // Designated: the peer Bot is selectable, and it stays a draft until Save.
         await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
         const picker = settings.getByRole("group", { name: "指定默认回复成员", exact: true });
-        await expect(picker.getByRole("radio")).toHaveCount(4);
+        await expect(picker.getByRole("radio")).toHaveCount(3);
         await picker.getByRole("radio", { name: "远端助手 · 示例远端", exact: true }).check();
         expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey ?? null).toBeNull();
         if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
@@ -140,9 +140,10 @@ test.describe("desktop", () => {
       await writer.check();
       await membership.uncheck();
       await expect(writer).toHaveCount(0);
-      await expect(picker.getByRole("radio", { name: /^未指定/ })).toBeChecked();
+      await expect(settings.getByText(/保存后仅 @ 时回复/)).toBeVisible();
       await membership.check();
       await expect(writer).toBeChecked();
+      await expect(settings.getByText(/保存后仅 @ 时回复/)).toHaveCount(0);
       await settings.getByRole("button", { name: "取消", exact: true }).click();
       await page.getByRole("dialog", { name: "放弃尚未保存的群组设置？" }).getByRole("button", { name: "放弃更改" }).click();
       expect((await hub.store.groupSettings("owner", group.id)).group.botIds).toContain("beta");
@@ -155,7 +156,7 @@ test.describe("desktop", () => {
       await expect(settings).toHaveCount(0);
       const saved = await hub.store.groupSettings("owner", group.id);
       expect(saved.group.botIds).toEqual(["alpha"]);
-      expect(saved.policy.mode).toBe("designated");
+      expect(saved.policy.mode).toBe("mentions");
       expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey ?? null).toBeNull();
     } finally {
       await page.close();
@@ -197,15 +198,48 @@ test.describe("desktop", () => {
       await page.getByRole("button", { name: "管理成员", exact: true }).click();
       await settings.locator(".group-session-row").filter({ hasText: "远端助手" }).getByRole("button", { name: "移出", exact: true }).click();
       const confirm = page.getByRole("dialog", { name: "移出默认回复成员？", exact: true });
-      await expect(confirm).toContainText("不 @ 的消息只会记录");
+      await expect(confirm).toContainText("群聊将切换为仅 @ 时回复");
       await confirm.getByRole("button", { name: "取消", exact: true }).click();
       await expect(confirm).toHaveCount(0);
       await expect(settings.locator(".group-session-row").filter({ hasText: "远端助手" })).toHaveCount(1);
       expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey).toBe(member.memberKey);
+      await settings.locator(".group-session-row").filter({ hasText: "远端助手" }).getByRole("button", { name: "移出", exact: true }).click();
+      await confirm.getByRole("button", { name: "移出并改为普通群聊", exact: true }).click();
+      await expect(settings.getByRole("radio", { name: /^普通群聊/ })).toBeChecked();
+      expect((await hub.store.groupSettings("owner", group.id))).toMatchObject({ policy: { mode: "mentions" }, designatedMemberKey: null });
     } finally {
       await page.close();
       await hub.close();
       await peer.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  test("stops a remote wait at the originating message and can address its late author", async ({ page }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "group-remote-wait-"));
+    const { hub, peer, group, member } = await fixture(root);
+    try {
+      await pairAndOpenGroup(page, hub, group.title);
+      const composer = page.getByRole("textbox", { name: "消息", exact: true });
+      await composer.fill(`@${member.memberKey} 请检查结尾`);
+      await page.getByRole("button", { name: "发送消息", exact: true }).click();
+      const receipt = page.getByRole("list", { name: "远端成员的交付回执", exact: true });
+      await expect(receipt).toContainText("等待远端回复", { timeout: 12_000 });
+      await expect(page.locator(".composer-stop")).toHaveAccessibleName("停止此话题的所有成员");
+      await receipt.getByRole("button", { name: /停止等待 远端助手/ }).click();
+      await expect(receipt).toContainText("已停止等待 · 仍可能收到远端回复", { timeout: 12_000 });
+      const [question] = (await hub.crossHostGroups.getState("owner", group.id, false)).questions;
+      expect(question?.stoppedUnanswered).toBe(true);
+      await peer.crossHostGroups.recordRemoteBotReply(question!.requestId, "fixture_late_answer", "远端已检查结尾");
+      await expect(receipt).toContainText("已回复 · 曾停止等待", { timeout: 12_000 });
+      const answer = page.locator("article.message.bot").filter({ hasText: "远端已检查结尾" });
+      await composer.fill("保留这条追问");
+      await answer.hover();
+      await answer.getByRole("button", { name: /^回复 远端助手/ }).click();
+      await expect(composer).toHaveValue("保留这条追问");
+      await expect(page.getByRole("button", { name: /让谁回复：远端助手.*示例远端/ })).toBeVisible();
+    } finally {
+      await page.close();
+      await Promise.all([hub.close(), peer.close()]);
       await rm(root, { recursive: true, force: true });
     }
   });

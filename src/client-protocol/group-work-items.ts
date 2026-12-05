@@ -12,6 +12,7 @@ const page = z.coerce.number().int().min(0).max(100_000).default(0);
 export const groupWorkItemsQuerySchema = z.object({
   memberId: groupRecipientKeySchema.optional(),
   projectTasks: z.literal("1").optional(),
+  needsYou: z.literal("1").optional(),
   running: page,
   planned: page,
   closed: page,
@@ -60,6 +61,7 @@ export type GroupWorkItem = z.infer<typeof groupWorkItemSchema>;
 export const groupWorkItemsSchema = z.object({
   groupId: idSchema,
   memberId: groupRecipientKeySchema.optional(),
+  needsYou: z.literal("1").optional(),
   members: z.array(z.object({ id: groupRecipientKeySchema, name: z.string().max(256), hostName: z.string().max(256).optional() }).strict()),
   sections: z.array(z.object({
     phase: z.enum(GROUP_WORK_ITEM_PHASES),

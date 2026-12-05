@@ -1698,14 +1698,21 @@ export class HubServer {
         if (!conversation) throw new HubError("conversation_not_found", 404);
         const ids = frame.botId ? [frame.botId] : conversation.botIds;
         if (ids.some((botId) => !conversation.botIds.includes(botId))) throw new HubError("bot_forbidden", 403);
-        await this.store.db.serial(async () => { await validate(); await this.store.requireMember(userId, frame.conversationId); });
-        // A person's Stop also holds the room's hand-off chains started before it.
-        const stoppedHandoffs = conversation.type === "group"
-          ? this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*")
-          : Promise.resolve();
+        const authorizeStop = async () => {
+          await validate();
+          await this.store.requireMember(userId, frame.conversationId);
+        };
+        // The remote waits and the handoff cutoff cover the same admitted
+        // posts, even when the local cancel RPC takes time.
+        if (conversation.type === "group") {
+          await this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*", async () => {
+            await authorizeStop();
+            if (!frame.botId) await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId: frame.conversationId });
+          });
+        } else await this.store.db.serial(authorizeStop);
         // One offline/unresponsive member must not delay stopping the others.
         // Stops are ephemeral controls: never queue them for reconnect replay.
-        const results = await Promise.allSettled([stoppedHandoffs, ...ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId })))]);
+        const results = await Promise.allSettled(ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId }))));
         if (results.some((result) => result.status === "rejected")) throw new HubError("stop_incomplete", 503);
         break;
       }
@@ -3860,6 +3867,25 @@ export class HubServer {
       }
       const groupStopRoute = route.match(/^\/api\/groups\/([A-Za-z0-9_-]+)\/stop$/);
       if (groupStopRoute && req.method === "POST") { await reply(200, await this.crossHostGroups.stopGroup(userId, groupStopRoute[1]!, validateInQueue)); return; }
+      const remoteWaitStopRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/remote-wait\/stop$/);
+      if (remoteWaitStopRoute && req.method === "POST") {
+        const conversationId = remoteWaitStopRoute[1]!;
+        const { remoteGroupRecipientKeySchema } = await import("../client-protocol/group-recipients.js");
+        const { memberKey } = z.object({ memberKey: remoteGroupRecipientKeySchema }).strict().parse(await this.jsonBody(req));
+        let stoppedUnansweredCount = 0;
+        await this.groupHandoffs.stop([conversationId], memberKey, async () => {
+          await validateInQueue();
+          await this.store.requireMember(userId, conversationId);
+          const room = await this.store.conversationInTransaction(conversationId);
+          if (room.type !== "group" || room.hidden) throw new HubError("group_room_not_found", 404);
+          const group = room.parentId ? await this.store.conversationInTransaction(room.parentId) : room;
+          if (room.archived || group.archived) throw new HubError("conversation_archived", 409);
+          const members = await this.store.loadActiveRemoteMembersInTransaction(conversationId, group.id);
+          if (!members.some(member => member.member_key === memberKey)) throw new HubError("group_member_not_found", 404);
+          stoppedUnansweredCount = await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId, memberKey });
+        });
+        await reply(200, { stoppedUnansweredCount }); return;
+      }
       const groupHandoffsRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/handoffs$/);
       if (groupHandoffsRoute && req.method === "GET") {
         const limit = Number(url.searchParams.get("limit") ?? 50);

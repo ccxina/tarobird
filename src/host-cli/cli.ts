@@ -246,6 +246,8 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   groups room GROUP [--title TITLE] [--request-id ID]
                                          新建讨论房间。重试同一次创建时沿用请求编号
   groups stop GROUP                       停止整群进行中的任务与讨论，并标记未回复跨主机提问
+  groups stop-waiting ROOM --member KEY   仅在此群或话题停止等待指定远端成员，已接单的远端仍可回复
+  groups items GROUP [--member KEY] [--needs-you]   查看群组事项，可只看需要你处理的事项
   groups handoffs CONVERSATION            查看群或话题里 Bot 用 @ 交接与结果回传的记录（只读，最近 50 条）
   groups assign [CONVERSATION] --to MEMBER (--text T | --text-file F) [--context-message ID] [--request-id ID]
     仅限 Bot 在群/话题的当前回合内执行：立即把一项被追踪的任务派给成员（成员键、Bot ID 或显示名），
@@ -385,7 +387,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     "reply-to": { type: "string" }, ids: { type: "string" }, conversation: { type: "string" }, sort: { type: "string" }, text: { type: "string" }, "text-file": { type: "string" }, run: { type: "string" },
     coordinator: { type: "string" }, members: { type: "string" },
     participants: { type: "string" }, supersedes: { type: "string" }, then: { type: "string" }, "if-running": { type: "boolean" }, recover: { type: "boolean" },
-    member: { type: "string" }, history: { type: "string" }, "new-session": { type: "boolean" },
+    member: { type: "string" }, history: { type: "string" }, "new-session": { type: "boolean" }, "needs-you": { type: "boolean" },
   } });
   const [command, sub, argument, ...extra] = p;
   const seenOptions = new Set<string>();
@@ -1040,6 +1042,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
         from: v.from, revision: v.revision, "text-file": v["text-file"], file: v.file, run: v.run, "request-id": v["request-id"], "reply-to": v["reply-to"],
         participants: v.participants, supersedes: v.supersedes, then: v.then, "if-running": v["if-running"],
         host: v.host, bot: v.bot, session: v.session, member: v.member, history: v.history, "new-session": v["new-session"], title: v.title,
+        "needs-you": v["needs-you"],
       }, id => console.error(`群讨论请求编号：${id}。断线或超时不会自动重发；请保留此编号和原参数核对结果。`)));
       return;
     }

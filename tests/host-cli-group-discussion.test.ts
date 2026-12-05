@@ -51,6 +51,24 @@ function client(token: string, capabilities: string[]) {
 }
 
 describe("groups CLI against the real Hub API", () => {
+  it("lists work needing the owner and checks remote wait support before issuing a stop", async () => {
+    hub = await HubServer.start({ stateDir: root });
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,role) VALUES('alpha','Alpha','fixture','dispatcher')");
+    const group = await hub.store.createConversation("owner", ["alpha"], "Example group", "example_work", { type: "group" });
+    const ticket = await hub.dispatch.create({ kind: "owner", userId: "owner" }, "alpha", {
+      conversationId: group.id, requestId: "example_ticket", title: "Check report", request: "Check report",
+    });
+    await hub.store.db.run("UPDATE dispatch_tickets SET status='needs_review' WHERE id=?", [ticket.id]);
+    const { token, capabilities } = await session(), cli = client(token, capabilities);
+    await expect(runGroupsCommand(cli, "items", group.id, { member: "local:alpha", "needs-you": true })).resolves.toMatchObject({
+      memberId: "local:alpha", needsYou: "1", sections: expect.arrayContaining([
+        expect.objectContaining({ phase: "running", items: [expect.objectContaining({ id: ticket.id, status: "needs_review" })] }),
+      ]),
+    });
+    const older = client(token, capabilities.filter(cap => cap !== "groups.remote-wait-stop.v1"));
+    await expect(runGroupsCommand(older, "stop-waiting", group.id, { member: "remote:example:alpha" })).rejects.toThrow("主机尚不支持按成员停止等待");
+    await expect(runGroupsCommand(cli, "stop-waiting", group.id, { member: "remote:example:alpha" })).rejects.toThrow("group_member_not_found");
+  });
   it("saves parallel replies through the shared settings API without starting work and gates older hosts", async () => {
     hub = await HubServer.start({ stateDir: root });
     for (const id of ['alpha', 'beta']) await hub.store.db.run('INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)', [id, id, 'fixture']);

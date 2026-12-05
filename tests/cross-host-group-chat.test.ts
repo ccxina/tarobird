@@ -139,6 +139,16 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     return { a, b, group, post, addRemote };
   }
 
+  async function postRemoteQuestion(hub: HubServer, conversationId: string, memberKey: string, clientMsgId: string) {
+    const { message } = await hub.store.sendMessage("owner", {
+      conversationId, clientMsgId, text: "Example request", attachments: [], mentions: [memberKey],
+    });
+    const question = await waitFor(() => hub.store.db.get<{ id: string; request_id: string; status: string }>(
+      "SELECT id, request_id, status FROM group_remote_questions WHERE source_message_id=?", [message.id],
+    ), row => row?.status === "delivered");
+    return { message, question: question! };
+  }
+
   afterEach(async () => {
     while (sockets.length) {
       try { sockets.pop()!.close(); } catch { /* ignore */ }
@@ -1957,6 +1967,109 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const retried = await a.hub.crossHostGroups.reconcileOrRetryQuestion("root_reader", group.id, question.id);
     expect(retried).toMatchObject({ id: question.id, conversationId: room.id, status: "failed" });
     expect(calls).toEqual(["GET", "POST"]);
+  });
+
+  it("marks remote waits for the stopped topic without affecting a local-only stop, other topics or new requests", async () => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    const member = await addRemote();
+    const topic = await a.hub.store.createConversation("owner", [], "Example topic", "stop_topic", { parentId: group.id });
+    const sibling = await a.hub.store.createConversation("owner", [], "Other topic", "other_topic", { parentId: group.id });
+    const postIn = (id: string, key: string) => postRemoteQuestion(a.hub, id, member.memberKey, key);
+    const root = await postIn(group.id, "root");
+    const other = await postIn(sibling.id, "other");
+    const stopped = await postIn(topic.id, "stopped");
+    await connectBot(a.hub, a.stateDir, "bot_local", "Local", async () => ({ text: "Fixture response." }));
+    const viewer = await openOwnerSession(a.hub, "example_room_stopper");
+    sockets.push(viewer.ws);
+    const handoffStop = vi.spyOn(a.hub.groupHandoffs, "stop");
+    const waiting = (id: string) => a.hub.store.db.get<{ stopped_unanswered: number }>(
+      "SELECT stopped_unanswered FROM group_remote_questions WHERE id=?", [id],
+    );
+    const stop = (botId?: string) => viewer.ws.send(JSON.stringify({ v: 1, type: "turn.stop", conversationId: topic.id, botId }));
+    stop("bot_local");
+    await vi.waitFor(() => expect(handoffStop).toHaveBeenCalledWith([topic.id], "local:bot_local", expect.any(Function)));
+    expect(await waiting(stopped.question.id)).toEqual({ stopped_unanswered: 0 });
+    stop();
+    await vi.waitFor(async () => expect(await waiting(stopped.question.id)).toEqual({ stopped_unanswered: 1 }));
+    expect(await waiting(root.question.id)).toEqual({ stopped_unanswered: 0 });
+    expect(await waiting(other.question.id)).toEqual({ stopped_unanswered: 0 });
+    const fresh = await postIn(topic.id, "fresh");
+    expect(await waiting(fresh.question.id)).toEqual({ stopped_unanswered: 0 });
+
+    await b.hub.crossHostGroups.recordRemoteBotReply(stopped.question.request_id, "example_late", "Late answer");
+    await b.hub.crossHostGroups.recordRemoteBotReply(stopped.question.request_id, "example_late", "Late answer");
+    const replies = (await a.hub.store.listMessages("owner", topic.id)).messages.filter(message => message.replyTo === stopped.message.id);
+    expect(replies.map(reply => blocksText(reply.blocks))).toEqual(["Late answer"]);
+  });
+
+  it("captures the whole-group remote stop before awaiting local cancellation", async () => {
+    const { a, group, addRemote } = await deliveryFixture();
+    const member = await addRemote();
+    const topic = await a.hub.store.createConversation("owner", [], "Example topic", "race_topic", { parentId: group.id });
+    const post = (id: string, key: string) => postRemoteQuestion(a.hub, id, member.memberKey, key);
+    const oldRoot = await post(group.id, "old_root");
+    const oldTopic = await post(topic.id, "old_topic");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const controls = a.hub.crossHostGroups as unknown as { onGroupStopLocal: () => Promise<void> };
+    const local = vi.spyOn(controls, "onGroupStopLocal").mockImplementationOnce(() => {
+      entered.resolve();
+      return release.promise;
+    });
+    const stop = a.hub.crossHostGroups.stopGroup("owner", group.id);
+    try {
+      await entered.promise;
+      const fresh = await post(topic.id, "fresh_topic");
+      release.resolve();
+      const received = await stop;
+      expect(received.stoppedUnansweredCount).toBe(2);
+      expect(received.questions.map(question => question.id).sort()).toEqual([oldRoot.question.id, oldTopic.question.id].sort());
+      expect(await a.hub.store.db.get("SELECT stopped_unanswered FROM group_remote_questions WHERE id=?", [fresh.question.id]))
+        .toEqual({ stopped_unanswered: 0 });
+    } finally {
+      release.resolve();
+      await stop.catch(() => undefined);
+      local.mockRestore();
+    }
+  });
+
+  it("stops waiting for one remote member in one authorized room without cancelling peer work", async () => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    const first = await addRemote();
+    const { hub: sameNameHost } = await startHub("other-peer");
+    await sameNameHost.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot_remote','Remote','fixture')");
+    a.hub.crossHostGroups.registerPeer({ hostId: "peer_c", hostName: "Other peer", publicKey: sameNameHost.auth.publicKey, url: sameNameHost.url });
+    sameNameHost.crossHostGroups.registerPeer({ hostId: "peer_a", hostName: "Sender", publicKey: a.hub.auth.publicKey, url: a.hub.url });
+    await sameNameHost.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "bot_remote");
+    const second = await a.hub.crossHostGroups.addMember("owner", group.id, { hostId: "peer_c", botId: "bot_remote" });
+    const room = await a.hub.store.createConversation("owner", [], "Example topic", "wait_topic", { parentId: group.id });
+    const chosen = await postRemoteQuestion(a.hub, room.id, first.memberKey, "chosen_remote");
+    const other = await postRemoteQuestion(a.hub, room.id, second.memberKey, "other_remote");
+    const root = await postRemoteQuestion(a.hub, group.id, first.memberKey, "root_remote");
+    const owner = await openOwnerSession(a.hub, "example_remote_stopper");
+    sockets.push(owner.ws);
+    const url = `${a.hub.url}/api/conversations/${room.id}/remote-wait/stop`;
+    const stop = (memberKey: string, token?: string) => fetch(url, {
+      method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify({ memberKey }),
+    });
+    expect((await stop(first.memberKey)).status).toBe(401);
+    expect((await stop("remote:unknown:bot_remote", owner.token)).status).toBe(404);
+    const response = await stop(first.memberKey, owner.token);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ stoppedUnansweredCount: 1 });
+    const check = (id: string) => a.hub.store.db.get(
+      "SELECT stopped_unanswered FROM group_remote_questions WHERE id=?", [id],
+    );
+    expect(await check(chosen.question.id)).toEqual({ stopped_unanswered: 1 });
+    expect(await check(other.question.id)).toEqual({ stopped_unanswered: 0 });
+    expect(await check(root.question.id)).toEqual({ stopped_unanswered: 0 });
+    const retry = await stop(first.memberKey, owner.token);
+    expect(await retry.json()).toEqual({ stoppedUnansweredCount: 0 });
+    const fresh = await postRemoteQuestion(a.hub, room.id, first.memberKey, "fresh_remote");
+    expect(await check(fresh.question.id)).toEqual({ stopped_unanswered: 0 });
+    await b.hub.crossHostGroups.recordRemoteBotReply(chosen.question.request_id, "example_remote_answer", "Accepted peer answer");
+    expect((await a.hub.store.listMessages("owner", room.id)).messages.find(message => message.replyTo === chosen.message.id)?.blocks)
+      .toEqual([{ type: "text", text: "Accepted peer answer" }]);
   });
 
   it("keeps group reconciliation retryable after status and reply failures without losing a late answer", async () => {

@@ -24,7 +24,7 @@ type RoomActivity = z.infer<typeof groupRoomActivitySchema>;
 const NO_BINDINGS: RoomActivity["bindings"] = [];
 const NO_QUESTIONS: GroupMembersState["questions"] = [];
 
-export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue, openWorkMessage, projectKickoff, chooseRecipient, stopMember, sharedRoomActivity }: {
+export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue, openWorkMessage, projectKickoff, chooseRecipient, stopMember, stopRemoteWait, sharedRoomActivity }: {
   connection: HubConnection;
   group: Conversation;
   conversation: Conversation;
@@ -44,6 +44,7 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
   projectKickoff?: GroupProjectKickoff;
   chooseRecipient?: (memberId: string) => void;
   stopMember?: (botId: string) => void;
+  stopRemoteWait?: (memberKey: string) => void;
   sharedRoomActivity?: GroupRoomActivityRead;
   openRemoteSession?: (hostId: string, conversationId: string) => void;
 }) {
@@ -220,6 +221,9 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
             const state = value?.state ?? fallbackState(member);
             const label = value?.label ?? (state === "idle" ? t("无近期活动") : t("活动状态待确认"));
             const canStop = stopMember && !member.id.startsWith("remote:") && (state === "working" || state === "waiting");
+            const canStopRemoteWait = stopRemoteWait && !readError && member.id.startsWith("remote:") && questions.some(question =>
+              question.conversationId === conversation.id && question.memberKey === member.id && !question.stoppedUnanswered
+              && !question.answeredAt && !question.answerMessageId && question.status !== "failed");
             const retryable = canRetryRemote && !readError && value?.messageId
               ? questions.find(question => question.sourceMessageId === value.messageId && question.conversationId === conversation.id
                 && question.memberKey === member.id && !question.stoppedUnanswered && !question.answeredAt && !question.answerMessageId
@@ -254,6 +258,9 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
               {canStop && <button type="button" className="icon-button group-activity-session"
                 aria-label={t("停止 {0} 在此对话中的任务", member.label)} title={t("停止 {0} 在此对话中的任务", member.label)}
                 onClick={() => { setOpen(false); stopMember(member.botId); }}><CircleStop size={16} aria-hidden="true"/></button>}
+              {canStopRemoteWait && <button type="button" className="icon-button group-activity-session"
+                aria-label={t("停止等待 {0}", member.label)} title={t("停止等待 {0}", member.label)}
+                onClick={() => stopRemoteWait(member.id)}><CircleStop size={16} aria-hidden="true"/></button>}
               {chooseRecipient && <button type="button" className="icon-button group-activity-session"
                 aria-label={t("让 {0} 回复", member.label)} title={t("让 {0} 回复", member.label)}
                 onClick={() => { setOpen(false); chooseRecipient(member.id); }}><Reply size={16} aria-hidden="true"/></button>}
