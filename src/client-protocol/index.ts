@@ -45,6 +45,7 @@ export const CHUNK_BYTES = 8 * 1024 * 1024;
 export const MAX_FILE_BYTES = 512 * 1024 * 1024;
 // MAX_FILE_BYTES is the default policy, not a wire-format ceiling. The Hub
 // advertises its configured limit after authentication; chunks remain 8 MiB.
+export const MESSAGE_ATTACHMENT_LIMIT = 64;
 export const fileSizeSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 export const uploadLimitsSchema = z.object({ maxFileBytes: fileSizeSchema, chunkBytes: z.literal(CHUNK_BYTES) });
 export const AUDIO_RECORDING_CAPABILITY = "attachments.recording.v1";
@@ -133,7 +134,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   z.object({ ...envelope, type: z.literal("hello"), deviceId: idSchema, protocolVersions: z.array(z.number().int()).min(1).max(16), capabilities: z.array(z.string().max(64)).max(64), cursors: z.record(idSchema, z.number().int().nonnegative()), syncLineages: z.record(idSchema, z.string().uuid()).optional(), preferredConversationId: idSchema.optional(), nonce: z.string().min(32).max(128) }),
   z.object({ ...envelope, type: z.literal("auth"), signature: z.string().max(256) }),
   z.object({ ...envelope, type: z.literal("snapshot.ack"), id: idSchema, count: z.number().int().nonnegative().safe() }),
-  z.object({ ...envelope, type: z.literal("message.send"), workbench: workbenchContextSchema.optional(), groupReplyGuard: groupReplyGuardSchema.optional(), clientMsgId: idSchema, conversationId: idSchema, text: textSchema, previewUrl: linkUrlSchema.nullable().optional(), previewStyle: linkPreviewStyleSchema.optional(), attachments: z.array(idSchema).max(64).default([]), replyTo: idSchema.optional(), retryOf: idSchema.optional(), mentions: z.array(z.union([idSchema, groupRecipientKeySchema])).max(64).optional() }),
+  z.object({ ...envelope, type: z.literal("message.send"), workbench: workbenchContextSchema.optional(), groupReplyGuard: groupReplyGuardSchema.optional(), clientMsgId: idSchema, conversationId: idSchema, text: textSchema, previewUrl: linkUrlSchema.nullable().optional(), previewStyle: linkPreviewStyleSchema.optional(), attachments: z.array(idSchema).max(MESSAGE_ATTACHMENT_LIMIT).default([]), replyTo: idSchema.optional(), retryOf: idSchema.optional(), mentions: z.array(z.union([idSchema, groupRecipientKeySchema])).max(64).optional() }),
   z.object({ ...envelope, type: z.literal("message.forward"), clientMsgId: idSchema, conversationId: idSchema, sourceMessageId: idSchema, mentions: z.array(idSchema).max(64).optional() }),
   z.object({ ...envelope, type: z.literal("interaction.submit"), conversationId: idSchema, messageId: idSchema, actionId: z.string().min(1).max(256), values: extraSchema, clientActionId: idSchema }),
   z.object({ ...envelope, type: z.literal("turn.stop"), conversationId: idSchema, botId: idSchema.optional() }),
