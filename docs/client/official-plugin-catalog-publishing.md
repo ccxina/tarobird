@@ -88,6 +88,7 @@ All catalog and plugin download URLs are restricted by the Host to `https://gith
    - **Host version & capabilities**: `minHostVersion`, `maxHostVersion`, `requiredHostCapabilities`
    - **Platform**: `platforms` (intersected with `manifest.platforms`: `"desktop"`, `"phone"`)
    - **Runtime family**: `runtimes` (`"electron"`, `"web-chromium"`, `"native-desktop"`, `"native-mobile"`, `"web"`)
+5. **`manifest.icon`** and each contribution's **`icon`** name a built-in glyph: `canvas`, `notes`, `clock`, `puzzle`, `sparkles`, `code`, `calculator`, `currency`, `weather`, `dictionary`, `stocks`, `image` or `drawing`. A lowercase name that a build does not know yet (`^[a-z][a-z0-9-]{0,39}$`) shows the puzzle glyph instead of rejecting the catalog. Builds before this rule reject the whole catalog for an unknown name, so publish a new name only after the Apps and Hosts that read the catalog understand it.
 
 ---
 

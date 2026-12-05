@@ -3,17 +3,24 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertTriangle,
   BadgeCheck,
+  BookA,
+  Calculator,
+  ChartCandlestick,
   CheckCircle2,
   ChevronLeft,
   Clock,
+  CloudSun,
   Code2,
+  Coins,
   Cpu,
   Download,
   FolderOpen,
   Globe,
   HardDrive,
+  ImageDown,
   LayoutGrid,
   NotebookPen,
+  Palette,
   Puzzle,
   RefreshCw,
   Search,
@@ -70,6 +77,13 @@ export function PluginGlyph({ icon, size = 18 }: { icon: PluginIcon; size?: numb
     case "clock": return <Clock size={size} aria-hidden="true"/>;
     case "sparkles": return <Sparkles size={size} aria-hidden="true"/>;
     case "code": return <Code2 size={size} aria-hidden="true"/>;
+    case "calculator": return <Calculator size={size} aria-hidden="true"/>;
+    case "currency": return <Coins size={size} aria-hidden="true"/>;
+    case "weather": return <CloudSun size={size} aria-hidden="true"/>;
+    case "dictionary": return <BookA size={size} aria-hidden="true"/>;
+    case "stocks": return <ChartCandlestick size={size} aria-hidden="true"/>;
+    case "image": return <ImageDown size={size} aria-hidden="true"/>;
+    case "drawing": return <Palette size={size} aria-hidden="true"/>;
     default: return <Puzzle size={size} aria-hidden="true"/>;
   }
 }

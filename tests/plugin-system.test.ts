@@ -597,6 +597,23 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
     expect(regUpgraded.hasUpdate("tarobird.quick-scratchpad")?.manifest.artifact.sha256).toBe("a".repeat(64));
   });
 
+  it("accepts the official plugin icons and shows the puzzle glyph for an icon name this build does not know", () => {
+    const base = OFFICIAL_PLUGIN_CATALOG[0]!.manifest;
+    for (const icon of ["calculator", "currency", "weather", "dictionary", "stocks", "image", "drawing"] as const) {
+      const parsed = pluginManifestSchema.parse({ ...base, icon, contributions: [{ kind: "side-panel", id: "main", title: "Main", icon }] });
+      expect(parsed.icon).toBe(icon);
+      expect(parsed.contributions[0]!.icon).toBe(icon);
+    }
+    const future = pluginManifestSchema.parse({ ...base, icon: "telescope", contributions: [{ kind: "side-panel", id: "main", title: "Main", icon: "telescope" }] });
+    expect(future.icon).toBe("puzzle");
+    expect(future.contributions[0]!.icon).toBeUndefined();
+    expect(pluginManifestSchema.parse({ ...base, icon: undefined }).icon).toBe("puzzle");
+    for (const icon of ["Weather", "<svg>", "", "a".repeat(41), 7, null]) {
+      expect(() => pluginManifestSchema.parse({ ...base, icon }), String(icon)).toThrow();
+      expect(() => pluginManifestSchema.parse({ ...base, contributions: [{ kind: "side-panel", id: "main", title: "Main", icon }] }), String(icon)).toThrow();
+    }
+  });
+
   it("rejects path traversal entries in manifest validation", () => {
     expect(() => pluginManifestSchema.parse({
       ...OFFICIAL_PLUGIN_CATALOG[0]!.manifest,

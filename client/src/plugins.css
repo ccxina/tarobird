@@ -324,6 +324,41 @@ dialog.plugins-modal-dialog::backdrop {
   --plugin-tone: #6d28d9;
 }
 
+.plugin-art-badge[data-icon-tone="calculator"],
+.plugin-featured-art[data-icon-tone="calculator"] {
+  --plugin-tone: #475569;
+}
+
+.plugin-art-badge[data-icon-tone="currency"],
+.plugin-featured-art[data-icon-tone="currency"] {
+  --plugin-tone: var(--orange, #9a5800);
+}
+
+.plugin-art-badge[data-icon-tone="weather"],
+.plugin-featured-art[data-icon-tone="weather"] {
+  --plugin-tone: #0284c7;
+}
+
+.plugin-art-badge[data-icon-tone="dictionary"],
+.plugin-featured-art[data-icon-tone="dictionary"] {
+  --plugin-tone: #0f766e;
+}
+
+.plugin-art-badge[data-icon-tone="stocks"],
+.plugin-featured-art[data-icon-tone="stocks"] {
+  --plugin-tone: var(--red, #c1353b);
+}
+
+.plugin-art-badge[data-icon-tone="image"],
+.plugin-featured-art[data-icon-tone="image"] {
+  --plugin-tone: #7c3aed;
+}
+
+.plugin-art-badge[data-icon-tone="drawing"],
+.plugin-featured-art[data-icon-tone="drawing"] {
+  --plugin-tone: #db2777;
+}
+
 .plugin-art-badge[data-icon-tone="code"],
 .plugin-featured-art[data-icon-tone="code"],
 .plugin-art-badge[data-icon-tone="puzzle"],

@@ -26,15 +26,29 @@ export const pluginIconSchema = z.enum([
   "puzzle",
   "sparkles",
   "code",
+  "calculator",
+  "currency",
+  "weather",
+  "dictionary",
+  "stocks",
+  "image",
+  "drawing",
 ]);
 export type PluginIcon = z.infer<typeof pluginIconSchema>;
+
+/** An icon name this build does not know yet. It renders as the default glyph
+ * instead of rejecting the manifest, so a signed catalog that adopts a newer
+ * icon stays readable by older Apps and Hosts. */
+const futurePluginIconSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+const manifestIconSchema = z.union([pluginIconSchema, futurePluginIconSchema.transform((): PluginIcon => "puzzle")]).default("puzzle");
+const contributionIconSchema = z.union([pluginIconSchema, futurePluginIconSchema.transform((): PluginIcon | undefined => undefined)]).optional();
 
 export const pluginContributionSchema = z.object({
   kind: z.enum(["workbench-item", "side-panel"]),
   id: z.string().min(1).max(80).regex(/^[a-z0-9][a-z0-9_-]*$/),
   title: z.string().trim().min(1).max(80),
   titleZh: z.string().trim().min(1).max(80).optional(),
-  icon: pluginIconSchema.optional(),
+  icon: contributionIconSchema,
 }).strict();
 export type PluginContribution = z.infer<typeof pluginContributionSchema>;
 
@@ -46,7 +60,7 @@ export const pluginManifestSchema = z.object({
   version: z.string().trim().min(1).max(32).regex(/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/),
   description: z.string().trim().min(1).max(320),
   descriptionZh: z.string().trim().min(1).max(320).optional(),
-  icon: pluginIconSchema.default("puzzle"),
+  icon: manifestIconSchema,
   source: z.object({
     repository: z.string().trim().min(1).max(256),
     commit: z.string().trim().regex(/^[0-9a-f]{7,40}$/i),

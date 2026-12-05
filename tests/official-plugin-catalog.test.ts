@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateOfficialPluginCompatibility,
   OFFICIAL_PLUGIN_CATALOG_CAPABILITY,
+  officialPluginCatalogSchema,
   type OfficialPluginCatalog,
   type OfficialPluginCatalogEntry,
   type OfficialPluginCatalogResponse,
@@ -234,6 +235,26 @@ describe("minisign catalog signature verification", () => {
       encodedPublicKey: kp.encodedPublicKey,
       requiredTrustedFields: { catalog: "official-v1", catalog_version: "3" },
     })).toThrow("catalog_signature_context_mismatch");
+  });
+});
+
+describe("official catalog icon names", () => {
+  it("keeps a catalog readable when an entry uses an icon name this build does not know", () => {
+    const known = makeTestPluginEntry({ id: "test.weather", name: "Weather", version: "1.0.0", html: "<p>w</p>", downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/weather-v1.0.0/weather-1.0.0.html" });
+    const future = makeTestPluginEntry({ id: "test.future", name: "Future", version: "1.0.0", html: "<p>f</p>", downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/future-v1.0.0/future-1.0.0.html" });
+    const catalog = {
+      schemaVersion: 1,
+      catalogVersion: 3,
+      publishedAt: "2026-12-05T00:00:00.000Z",
+      repository: "cloveric/tarobird-plugins",
+      entries: [
+        { ...known, manifest: { ...known.manifest, icon: "weather", contributions: [{ ...known.manifest.contributions[0]!, icon: "weather" }] } },
+        { ...future, manifest: { ...future.manifest, icon: "telescope", contributions: [{ ...future.manifest.contributions[0]!, icon: "telescope" }] } },
+      ],
+    };
+    const parsed = officialPluginCatalogSchema.parse(catalog);
+    expect(parsed.entries.map(entry => entry.manifest.icon)).toEqual(["weather", "puzzle"]);
+    expect(parsed.entries.map(entry => entry.manifest.contributions[0]!.icon)).toEqual(["weather", undefined]);
   });
 });
 
