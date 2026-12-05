@@ -265,7 +265,7 @@ type PendingTurn = {
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   approvalAbortController: AbortController;
   awaitBackgroundAnswer?: boolean;
-  discussionTaskReceipts?: Map<string, string>;
+  discussionTaskReceipts?: Map<string, { commandUuid: string; status: string }>;
   discussionReceiptCandidates?: Map<string, ClaudeDiscussionReceiptCandidate>;
   abortSignal?: AbortSignal;
   abortHandler?: () => void;
@@ -2544,22 +2544,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       // sink while an out-of-band task review owns this stream.
       const pending = worker.taskNotificationTurnActive ? undefined : this.activePendingTurn(worker);
       if (!pending || !pending.promptWritten) return;
-      if (pending.discussionReceiptCandidates?.size && parsed.subtype === "status"
+      if ((pending.discussionReceiptCandidates?.size || pending.discussionTaskReceipts?.size) && parsed.subtype === "status"
         && (parsed.status === "requesting" || parsed.status === "compacting")) {
-        const ownRequest = !worker.stopFence?.openTurn && parsed.status === "requesting"
-          && markerList(parsed.user_message_uuids).includes(pending.nativeCommand);
-        for (const [key, candidate] of pending.discussionReceiptCandidates) {
-          if (candidate.phase === "waiting") continue;
-          const ownsRequest = ownRequest && candidate.commandUuid === pending.nativeCommand;
-          // A system notification is evidence for the direct reply to the
-          // request after the blocking tool. It cannot qualify a later request.
-          if (candidate.source === "notification" && (!ownsRequest || candidate.phase === "requested")) {
-            pending.discussionReceiptCandidates.delete(key);
-            continue;
-          }
-          candidate.phase = ownsRequest ? "requested" : "ready";
-          candidate.streamAtRequest = pending.partialText;
-        }
+        this.attributeDiscussionReceiptsToRequest(worker, pending, parsed);
       }
       if (parsed.subtype === "status" && parsed.status === "compacting" && !pending.compactionId) {
         pending.compactionId = randomUUID();
@@ -2926,12 +2913,6 @@ export class ClaudeStreamAdapter implements CodexAdapter {
             if (taskId) {
               worker.taskOutputToolUseIds.set(item.id, taskId);
             }
-            const candidates = worker.pendingTurn.discussionReceiptCandidates;
-            // This request proceeded through a tool instead of answering
-            // directly. Keep using explicit read evidence for that flow.
-            for (const [key, candidate] of candidates ?? []) {
-              if (candidate.source === "notification" && candidate.phase === "requested") candidates?.delete(key);
-            }
             if (item.name === "Read" && worker.pendingTurn.awaitBackgroundAnswer) {
               this.trackDiscussionOutputRead(worker, worker.pendingTurn, item.id, item.input);
             }
@@ -3030,7 +3011,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       const ownState = worker.control.commandState(worker.pendingTurn.nativeCommand);
       // Messages that ran together as one turn name the last as opener; the
       // marker list (request_marker_lists_v1) still names this turn's command.
-      const carriesOwn = opener === worker.pendingTurn.nativeCommand || markerList(parsed.user_message_uuids).includes(worker.pendingTurn.nativeCommand);
+      const resultCommands = markerList(parsed.user_message_uuids);
+      const carriesOwn = opener === worker.pendingTurn.nativeCommand || resultCommands.includes(worker.pendingTurn.nativeCommand);
       if (opener && !carriesOwn && worker.control.commandState(opener) !== undefined && ownState !== "completed") {
         // Another own command's native turn (this turn's command was not
         // folded into it): never this turn's answer.
@@ -3101,7 +3083,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         ? mergeIntermediateDeliveryText(parsed.result, pending.intermediateDeliveryText)
         : appendAssistantText(pending.assistantText, sanitizeClaudeUserVisibleText(pending.partialText?.raw ?? ""));
       const resultText = sanitizeClaudeUserVisibleText(rawResultText);
-      if (!sendNowCut && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) && !pending.abortSignal?.aborted) {
+      if (!sendNowCut && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) && !pending.abortSignal?.aborted
+        && ((!opener && !resultCommands.length) || carriesOwn)) {
         this.collectForegroundDiscussionReceipts(worker, pending);
       }
       // A direct-result turn has no streamed answer block. When an init warning
@@ -5150,11 +5133,33 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     while (worker.retiredDiscussionTaskIds.size > 1024) worker.retiredDiscussionTaskIds.delete(worker.retiredDiscussionTaskIds.values().next().value!);
   }
 
+  private attributeDiscussionReceiptsToRequest(worker: ClaudeWorker, pending: PendingTurn, frame: ClaudeStreamEvent): void {
+    const commands = markerList(frame.user_message_uuids, frame.user_message_uuid);
+    const ownsRequest = commands.includes(pending.nativeCommand);
+    if (worker.stopFence?.openTurn || frame.status === "compacting" || (commands.length > 0 && !ownsRequest)) {
+      pending.discussionReceiptCandidates?.clear();
+      pending.discussionTaskReceipts?.clear();
+      return;
+    }
+    for (const [key, candidate] of pending.discussionReceiptCandidates ?? []) {
+      if (candidate.commandUuid !== pending.nativeCommand) {
+        pending.discussionReceiptCandidates?.delete(key);
+        continue;
+      }
+      if (candidate.phase === "waiting") continue;
+      // A notification carried into a model request stays with this native
+      // command through subsequent foreground tools. A fresh marked request
+      // still fences the text that may be used to finish the answer.
+      candidate.phase = ownsRequest ? "requested" : "ready";
+      candidate.streamAtRequest = pending.partialText;
+    }
+  }
+
   private recordForegroundDiscussionReceipt(worker: ClaudeWorker, pending: PendingTurn, metadata: ClaudeTaskNotificationMetadata, task: ClaudeBackgroundTask | undefined): void {
     if (worker.taskNotificationTurnActive || !ownsDiscussionAnswerTask(pending, task)
       || !metadata.taskId || !metadata.status || metadata.isMonitorEvent
       || (metadata.toolUseId && metadata.toolUseId !== task.toolUseId) || !TERMINAL_DISCUSSION_TASK_STATUS.test(metadata.status)) return;
-    (pending.discussionTaskReceipts ??= new Map()).set(metadata.taskId, metadata.status);
+    (pending.discussionTaskReceipts ??= new Map()).set(metadata.taskId, { commandUuid: pending.nativeCommand, status: metadata.status });
   }
 
   private trackDiscussionSystemNotification(worker: ClaudeWorker, metadata: ClaudeTaskNotificationMetadata, task: ClaudeBackgroundTask | undefined): void {
@@ -5203,8 +5208,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private collectForegroundDiscussionReceipts(worker: ClaudeWorker, pending: PendingTurn): void {
-    for (const [taskId, status] of pending.discussionTaskReceipts ?? []) {
-      this.settleCollectedTask(worker, { taskId, status });
+    for (const [taskId, receipt] of pending.discussionTaskReceipts ?? []) {
+      if (receipt.commandUuid !== pending.nativeCommand) continue;
+      this.settleCollectedTask(worker, { taskId, status: receipt.status });
       if (worker.pendingTaskNotification?.taskId === taskId) worker.pendingTaskNotification = null;
       worker.queuedTaskNotifications = worker.queuedTaskNotifications.filter(({ entry }) => entry.taskId !== taskId);
     }

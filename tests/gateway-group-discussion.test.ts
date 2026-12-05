@@ -121,13 +121,17 @@ describe("group discussions through the real Hub and Gateways", () => {
 
   it.each([
     "completion", "inline completion", "inline injection", "inline output read", "other output read", "failed output read", "unowned read request",
-    "inline system notification", "unowned notification request", "unrelated foreground tool result",
+    "inline system notification", "one foreground follow-up tool", "multiple foreground follow-up tools",
+    "interleaved background task", "end with interleaved background task", "foreign request after receipt", "foreign result after receipt",
+    "unowned notification request", "unrelated foreground tool result",
     "system-only receipt", "foreground notification grace", "deferred injected receipt",
     "failed command", "stopped command", "sibling output", "unrelated output", "follow-up work", "end", "late reply", "late follow-up work", "end after timeout",
   ])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
     const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
     const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
     const chained = outcome === "follow-up work" || outcome === "late follow-up work";
+    const interleaved = outcome === "interleaved background task" || outcome === "end with interleaved background task";
+    const end = outcome === "end" || outcome === "end with interleaved background task";
     const expires = outcome === "late reply" || outcome === "late follow-up work" || outcome === "end after timeout";
     const deferred = outcome === "deferred injected receipt";
     const graceDuringForeground = outcome === "foreground notification grace";
@@ -186,8 +190,12 @@ describe("group discussions through the real Hub and Gateways", () => {
         : outcome === "stopped command" ? "The command stopped before producing data." : "The wait finished.";
       const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
       const readsOutput = ["inline output read", "other output read", "failed output read", "unowned read request"].includes(outcome);
-      const systemNotification = ["inline system notification", "unowned notification request", "unrelated foreground tool result"].includes(outcome);
-      const inline = ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
+      const followUpTools = ["one foreground follow-up tool", "multiple foreground follow-up tools"].includes(outcome);
+      const foreignRequest = outcome === "foreign request after receipt";
+      const foreignResult = outcome === "foreign result after receipt";
+      const systemNotification = followUpTools || interleaved || foreignRequest || foreignResult
+        || ["inline system notification", "unowned notification request", "unrelated foreground tool result"].includes(outcome);
+      const inline = followUpTools || ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
       const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
       if (outcome === "inline injection" || outcome === "completion" || readsOutput || systemNotification) {
         send({ type: "command_lifecycle", command_uuid: command, state: "started" });
@@ -203,18 +211,21 @@ describe("group discussions through the real Hub and Gateways", () => {
       }
       if (readsOutput || systemNotification) {
         // Sonnet has a foreground Bash open when the detached task finishes.
-        // The next request of this command either answers from the notification
-        // or reads the exact native output file first. Neither flow has an
-        // injected user notification or a separate review.
+        // The next request carries the notification. The model may use more
+        // tools within the same command before it writes an answer.
         const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
         const output = "/fixture/tasks/slow-bash.output";
         send(request);
         send({ type: "assistant", message: { content: [{ type: "tool_use", id: "foreground-bash", name: "Bash", input: { command: "sleep 20" } }] } });
         send({ type: "system", subtype: "task_started", task_id: "foreground-task", tool_use_id: "foreground-bash" });
-        send({ ...terminal, output_file: output });
+        // Isolate the invalid Read cases from the independent notification
+        // path by delivering their completion after the blocking tool.
+        const readOnlyEvidence = readsOutput && outcome !== "inline output read";
+        if (!readOnlyEvidence) send({ ...terminal, output_file: output });
         send({ ...terminal, task_id: "foreground-task", tool_use_id: "foreground-bash" });
         send({ type: "user", message: { content: [{ type: "tool_result",
           tool_use_id: outcome === "unrelated foreground tool result" ? "unknown-tool" : "foreground-bash", content: "" }] } });
+        if (readOnlyEvidence) send({ ...terminal, output_file: output });
         send(outcome === "unowned notification request" ? { ...request, user_message_uuids: ["another-command"] } : request);
         if (readsOutput) {
           send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
@@ -222,6 +233,27 @@ describe("group discussions through the real Hub and Gateways", () => {
           send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
             content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
           send(outcome === "unowned read request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+        }
+        if (followUpTools || interleaved) {
+          const tools = outcome === "multiple foreground follow-up tools" ? ["Bash", "Grep", "Glob"] : ["Bash"];
+          for (const [index, name] of tools.entries()) {
+            const id = `foreground-tool-${index}`;
+            send({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: { command: "inspect fixture" } }] } });
+            send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "Verified." }] } });
+            send(request);
+          }
+        }
+        if (interleaved) {
+          launchBash("second-tool");
+          taskStarted("second-tool", "second-bash");
+          send(request);
+        }
+        if (foreignRequest || foreignResult) {
+          send({ type: "assistant", message: { content: [{ type: "text", text: "I saw that task finish." }] } });
+          if (foreignRequest) {
+            send({ ...request, user_message_uuids: ["another-command"] });
+            send(request);
+          }
         }
       }
       if (outcome === "inline completion" || outcome === "system-only receipt" || deferred || graceDuringForeground) send(terminal);
@@ -242,10 +274,17 @@ describe("group discussions through the real Hub and Gateways", () => {
         }
         send({ type: "assistant", message: { content: [{ type: "text", text: inline ? finalAnswer : interim }] } });
       }
-      send({ type: "result", user_message_uuid: command, result: inline ? finalAnswer : interim });
+      send({ type: "result", user_message_uuid: foreignResult ? "another-command" : command, result: inline ? finalAnswer : interim });
       await until(async () => waiting || reports().length > 0);
       const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
       const own = active.steps.find(step => step.botId === "alpha")!;
+      if (interleaved) {
+        expect(waiting).toBe(true);
+        expect(nativeEvents).toContainEqual(expect.objectContaining({
+          type: "task_notification", taskId: "slow-bash", suppressUserDelivery: true,
+          text: expect.stringContaining("result collected in the active turn"),
+        }));
+      }
       if (deferred) send({ type: "system", subtype: "init" });
       if (chained) {
         expect(reports()).toHaveLength(0);
@@ -301,7 +340,7 @@ describe("group discussions through the real Hub and Gateways", () => {
         expect(current.steps.find(step => step.id === own.id)?.result).toBeUndefined();
         expect(reports()).toHaveLength(0);
         if (!chained) review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
-        if (outcome === "end") {
+        if (end) {
           await hub.groupDiscussions.control("owner", chat.id, current.id, { requestId: "end-slow", revision: current.revision, action: "end" });
           await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
           await finished(chat.id);
@@ -318,11 +357,26 @@ describe("group discussions through the real Hub and Gateways", () => {
       } else if (chained) {
         expect(reports()).toHaveLength(0);
         review("<status>completed</status>", finalAnswer, "follow-up-task");
-      } else if (outcome !== "inline output read" && outcome !== "inline system notification") {
+      } else if (interleaved) {
+        // A repeat for the first task must neither settle the second nor
+        // replace the answer the second task's own review will produce.
+        review("<status>completed</status>", "Already collected from the first task.");
+        expect(reports()).toHaveLength(0);
+        if (end) {
+          review("<status>completed</status>", finalAnswer, "second-bash");
+        } else {
+          notify("second-bash", "<status>completed</status>");
+          launchBash("third-tool");
+          taskStarted("third-tool", "third-bash");
+          reviewResult("second-bash", "The second task finished; the new review is still running.");
+          expect(reports()).toHaveLength(0);
+          review("<status>completed</status>", finalAnswer, "third-bash");
+        }
+      } else if (!inline) {
         const status = outcome === "failed command" ? "failed" : outcome === "stopped command" ? "stopped" : "completed";
         review(`<status>${status}</status>`, finalAnswer);
       }
-      if (outcome !== "end") await vi.waitFor(() => expect(reports()).toHaveLength(1), { timeout: 3_000 });
+      if (!end) await vi.waitFor(() => expect(reports()).toHaveLength(1), { timeout: 3_000 });
       const run = await finished(chat.id);
       review("<event>Monitor expired</event>", `Duplicate status.${stance({ stance: "abstain", summary: "Already delivered" })}`);
       send(terminal);
@@ -333,7 +387,7 @@ describe("group discussions through the real Hub and Gateways", () => {
       const bodies = replies.map(message => blocksText(message.blocks));
       const final = run.steps.find(step => step.id === own.id)!;
       expect(lateReports()).toHaveLength(0);
-      if (outcome !== "end") {
+      if (!end) {
         expect(final).toMatchObject({ result: "answered", text: answer, stance: { kind: "abstain", summary: "Finished" } });
         expect(reports()).toEqual([{ method: "groupDiscussion.report", payload: expect.objectContaining({ messageId: own.inputMessageId, turnId: own.id, text: answer }) }]);
         expect(replies.filter((_, index) => bodies[index]!.includes(answer)).map(reply => reply.replyTo)).toEqual([own.inputMessageId]);
