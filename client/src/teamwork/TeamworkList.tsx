@@ -1,8 +1,18 @@
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
-import { ChevronDown, ChevronRight, Plus, Workflow } from "lucide-react";
-import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from "react";
+import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ExternalLink, Pencil, Plus, Trash2, Workflow } from "lucide-react";
+import type { TeamworkTriggerMode, TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
+import { CreationDialog } from "../CreationDialog.js";
+import { DesktopMenu } from "../DesktopMenu.js";
+import { HubHttpError } from "../http-error.js";
 import { t, useLocale } from "../i18n.js";
-import { listTeamworkWorkflows, subscribeTeamworksChanged, type TeamworkStorageTarget } from "./storage.js";
+import {
+  deleteTeamworkDraft,
+  listTeamworkWorkflows,
+  subscribeTeamworksChanged,
+  updateTeamworkDraft,
+  workflowConfig,
+  type TeamworkStorageTarget,
+} from "./storage.js";
 import { teamworkRuntime } from "./runtime-manager.js";
 import { TeamworkErrorBoundary } from "./TeamworkErrorBoundary.js";
 import "../conversation-folders.css";
@@ -70,7 +80,79 @@ function TeamworkListContent({
     };
   }, [target, visible]);
 
-  const running = items.filter(w => teamworkRuntime.isRunning(target, w.id) || w.latestRun?.status === "running" || w.latestRun?.status === "watching").length;
+  const isRunning = (w: TeamworkWorkflow) => teamworkRuntime.isRunning(target, w.id) || w.latestRun?.status === "running" || w.latestRun?.status === "watching";
+  const running = items.filter(isRunning).length;
+
+  // Right-click (or the context-menu key) on the group heading or on a workflow.
+  const menuId = useId();
+  const trigger = useRef<HTMLElement | null>(null);
+  const [menu, setMenu] = useState<{ workflowId?: string; point: { x: number; y: number } }>();
+  const [renaming, setRenaming] = useState<TeamworkWorkflow>();
+  const [deleting, setDeleting] = useState<TeamworkWorkflow>();
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  /** A workflow found deleted after a conflict; its dialog can only be closed. */
+  const [missing, setMissing] = useState<string>();
+  const menuWorkflow = menu?.workflowId ? items.find(item => item.id === menu.workflowId) : undefined;
+  useEffect(() => {
+    if (!visible) setMenu(undefined);
+  }, [visible]);
+  const openMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, workflowId?: string) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const point = "clientX" in event && event.clientX ? { x: event.clientX, y: event.clientY } : { x: rect.left, y: rect.bottom };
+    trigger.current = event.currentTarget;
+    setError("");
+    setMenu({ workflowId, point });
+  };
+  const menuKeys = (event: KeyboardEvent<HTMLElement>, workflowId?: string) => {
+    if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openMenu(event, workflowId);
+  };
+  const failure = (reason: unknown) =>
+    reason instanceof HubHttpError && reason.code === "teamwork_active_run"
+      ? t("运行中的工作流不能修改运行模式或删除。")
+      : reason instanceof HubHttpError && reason.status === 409
+        ? t("工作流已在别处修改，已读取最新版本，请核对后再试。")
+        : t("操作失败（{0}）", reason instanceof Error ? reason.message : String(reason));
+  const change = async (workflow: TeamworkWorkflow, task: () => Promise<unknown>) => {
+    setBusy(true);
+    setError("");
+    try {
+      await task();
+      return true;
+    } catch (reason) {
+      setError(failure(reason));
+      if (reason instanceof HubHttpError && reason.status === 409) {
+        // A version conflict leaves the dialog or menu holding an old copy, so
+        // trying again would fail the same way. Read the latest copy; the name
+        // being typed stays as it is.
+        const list = await listTeamworkWorkflows(target).catch(() => undefined);
+        if (list) {
+          setItems(list);
+          const latest = list.find(item => item.id === workflow.id);
+          if (latest) {
+            setRenaming(current => (current?.id === workflow.id ? latest : current));
+            setDeleting(current => (current?.id === workflow.id ? latest : current));
+          } else {
+            setMissing(workflow.id);
+            setError(t("这个工作流已被删除。"));
+          }
+        }
+      }
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const setTriggerMode = (workflow: TeamworkWorkflow, triggerMode: TeamworkTriggerMode) => {
+    if (workflow.triggerMode === triggerMode) return;
+    void change(workflow, () => updateTeamworkDraft(workflow, { ...workflowConfig(workflow), triggerMode }, target)).then(done => {
+      if (done) setMenu(undefined);
+    });
+  };
 
   if (!items.length) return null;
 
@@ -84,6 +166,12 @@ function TeamworkListContent({
             aria-expanded={!collapsed}
             aria-controls={contentId}
             onClick={toggleCollapsed}
+            onContextMenu={event => {
+              event.preventDefault();
+              event.stopPropagation();
+              openMenu(event);
+            }}
+            onKeyDown={event => menuKeys(event)}
           >
             {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
             <span className="folder-label">
@@ -116,6 +204,12 @@ function TeamworkListContent({
               className="agent-bus-saved"
               aria-label={t("打开 Team work：{0}", item.name)}
               onClick={() => open(item.id)}
+              onContextMenu={event => {
+                event.preventDefault();
+                event.stopPropagation();
+                openMenu(event, item.id);
+              }}
+              onKeyDown={event => menuKeys(event, item.id)}
             >
               <span className="agent-bus-saved-icon">
                 <Workflow size={17} />
@@ -133,6 +227,125 @@ function TeamworkListContent({
           ))}
         </div>
       </div>
+      {menu && (menuWorkflow || !menu.workflowId) && (
+        <DesktopMenu
+          id={menuId}
+          label={t("Team work 操作")}
+          open
+          close={() => {
+            if (!busy) setMenu(undefined);
+          }}
+          trigger={trigger}
+          placement="down-start"
+          point={menu.point}
+          className="folder-actions-menu sidebar-list-menu teamwork-list-menu"
+        >
+          {menuWorkflow ? (
+            <>
+              <p className="folder-action-name">{menuWorkflow.name}</p>
+              <button type="button" disabled={busy} onClick={() => { setMenu(undefined); open(menuWorkflow.id); }}>
+                <ExternalLink size={18} />
+                <span>{t("打开")}</span>
+              </button>
+              <button type="button" disabled={busy} onClick={() => { setMenu(undefined); setError(""); setName(menuWorkflow.name); setRenaming(menuWorkflow); }}>
+                <Pencil size={18} />
+                <span>{t("重命名")}</span>
+              </button>
+              {(["manual", "watch"] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  data-menu-keep
+                  aria-pressed={menuWorkflow.triggerMode === mode}
+                  disabled={busy || isRunning(menuWorkflow)}
+                  onClick={() => setTriggerMode(menuWorkflow, mode)}
+                >
+                  {menuWorkflow.triggerMode === mode ? <Check size={18} /> : <span style={{ width: 18, flex: "none" }} aria-hidden="true" />}
+                  <span>{mode === "watch" ? t("常驻监听") : t("按次运行")}</span>
+                </button>
+              ))}
+              <button type="button" className="danger" disabled={busy || isRunning(menuWorkflow)} onClick={() => { setMenu(undefined); setError(""); setDeleting(menuWorkflow); }}>
+                <Trash2 size={18} />
+                <span>{t("删除")}</span>
+              </button>
+              {isRunning(menuWorkflow) && <p className="folder-action-note">{t("运行中的工作流不能修改运行模式或删除。")}</p>}
+            </>
+          ) : (
+            <>
+              <p className="folder-action-name">Team work</p>
+              {create && (
+                <button type="button" onClick={() => { setMenu(undefined); create(); }}>
+                  <Plus size={18} />
+                  <span>{t("新建 Team work")}</span>
+                </button>
+              )}
+              <button type="button" onClick={() => { setMenu(undefined); toggleCollapsed(); }}>
+                {collapsed ? <ChevronsUpDown size={18} /> : <ChevronsDownUp size={18} />}
+                <span>{collapsed ? t("展开 Team work 列表") : t("收起 Team work 列表")}</span>
+              </button>
+            </>
+          )}
+          {error && <p className="error-text folder-action-note" role="alert">{error}</p>}
+        </DesktopMenu>
+      )}
+      {renaming && (
+        <CreationDialog title={t("重命名 Team work")} close={() => { if (!busy) setRenaming(undefined); }} busy={busy} returnFocus={trigger} showHost={false} className="folder-dialog teamwork-list-dialog">
+          <form
+            className="folder-name-form"
+            onSubmit={event => {
+              event.preventDefault();
+              const next = name.trim();
+              if (!next || busy || missing === renaming.id) return;
+              if (next === renaming.name) { setRenaming(undefined); return; }
+              void change(renaming, () => updateTeamworkDraft(renaming, { ...workflowConfig(renaming), name: next }, target)).then(done => {
+                if (done) setRenaming(undefined);
+              });
+            }}
+          >
+            <label>
+              {t("工作流名称")}
+              <input
+                autoFocus
+                value={name}
+                maxLength={80}
+                required
+                disabled={busy}
+                onChange={event => setName(event.target.value)}
+                onKeyDown={event => {
+                  // Enter that confirms an IME candidate must not submit.
+                  if (event.key === "Enter" && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault();
+                }}
+              />
+            </label>
+            {error && <p className="error-text" role="alert">{error}</p>}
+            <footer>
+              <button type="button" disabled={busy} onClick={() => setRenaming(undefined)}>{t("取消")}</button>
+              <button type="submit" className="primary" disabled={busy || !name.trim() || missing === renaming.id}>{t("保存")}</button>
+            </footer>
+          </form>
+        </CreationDialog>
+      )}
+      {deleting && (
+        <CreationDialog title={t("删除 Team work")} close={() => { if (!busy) setDeleting(undefined); }} busy={busy} returnFocus={trigger} showHost={false} className="folder-dialog teamwork-list-dialog">
+          <p>{t("删除「{0}」？运行记录会一起删除，原对话不受影响。", deleting.name)}</p>
+          {error && <p className="error-text" role="alert">{error}</p>}
+          <footer>
+            <button type="button" disabled={busy} onClick={() => setDeleting(undefined)}>{t("取消")}</button>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy || isRunning(deleting) || missing === deleting.id}
+              onClick={() => {
+                void change(deleting, () => deleteTeamworkDraft(deleting, target)).then(done => {
+                  if (done) setDeleting(undefined);
+                });
+              }}
+            >
+              {t("删除")}
+            </button>
+          </footer>
+        </CreationDialog>
+      )}
     </section>
   );
 }

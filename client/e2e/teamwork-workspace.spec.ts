@@ -153,6 +153,19 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(search).toHaveValue("window");
   });
 
+  test("a new draft, once saved, is what Team work reopens after it is mounted again", async ({ page }) => {
+    await page.goto(`${baseUrl}?blank=1`);
+    const name = page.getByRole("textbox", { name: "工作流名称" });
+    await expect(name).toHaveValue("新建 Team work");
+    await name.fill("周报流程");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByText("Team work 工作流已保存", { exact: true })).toBeVisible();
+    // Mounting again (as when the Host goes away and comes back) opens the saved workflow, not another blank draft.
+    await page.getByTestId("remount").click();
+    await expect(name).toHaveValue("周报流程");
+    await expect(page.getByRole("dialog", { name: "有未保存的工作流修改" })).toHaveCount(0);
+  });
+
   test("legacy Hub quota errors keep the unsaved draft and report unpersisted run history", async ({ page }) => {
     await page.goto(`${baseUrl}?watchRun=1&legacyStorage=1`);
     const name = page.getByRole("textbox", { name: "工作流名称" });

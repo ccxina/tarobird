@@ -179,6 +179,8 @@ export function TeamworkWorkspace({
   activeHostId,
   target,
   initialWorkflowId,
+  startBlank = false,
+  showing,
   leaveGuard,
   close,
   openConversation,
@@ -188,6 +190,11 @@ export function TeamworkWorkspace({
   activeHostId: string;
   target: TeamworkStorageTarget;
   initialWorkflowId?: string;
+  /** Open on a new unsaved draft instead of a saved workflow. */
+  startBlank?: boolean;
+  /** Reports the saved workflow on screen (also a new draft once saved), so
+   * the opener can reopen that one if Team work is mounted again. */
+  showing?: (workflowId: string) => void;
   leaveGuard?: Ref<(action: () => void) => void>;
   close: () => void;
   openConversation: (hostId: string, conversationId: string) => void;
@@ -407,13 +414,43 @@ export function TeamworkWorkspace({
 
   const loadedInitialRef = useRef<string | symbol | undefined>(undefined);
   const INITIAL_EMPTY = useRef(Symbol("initial"));
+  const INITIAL_BLANK = useRef(Symbol("blank"));
+  const shownWorkflowId = useRef<string | undefined>(undefined);
+  shownWorkflowId.current = currentWorkflow?.id;
+  const showingRef = useRef(showing);
+  showingRef.current = showing;
   useEffect(() => {
-    const key = initialWorkflowId ?? INITIAL_EMPTY.current;
+    if (currentWorkflow?.id) showingRef.current?.(currentWorkflow.id);
+  }, [currentWorkflow?.id]);
+  const loadedTarget = useRef(target);
+  useEffect(() => {
+    const key = startBlank ? INITIAL_BLANK.current : initialWorkflowId ?? INITIAL_EMPTY.current;
+    const sameTarget = loadedTarget.current === target;
+    loadedTarget.current = target;
+    // The opener echoing back the workflow already on screen is not a request
+    // to load it again. A new connection still reloads it, below.
+    if (sameTarget && !startBlank && initialWorkflowId && initialWorkflowId === shownWorkflowId.current) {
+      loadedInitialRef.current = key;
+      return;
+    }
     // Never wipe unsaved canvas edits when a host connection refreshes in the background.
     if (dirtyRef.current && loadedInitialRef.current === key) return;
+    const reopened = loadedInitialRef.current === key;
     loadedInitialRef.current = key;
+    if (startBlank) {
+      // Open the draft once. A reconnect re-runs this effect, and by then the draft may be saved.
+      if (reopened) return;
+      // Same as 新建工作流 on the canvas: an unsaved draft, with the saved list still in the switcher.
+      resetToBlankWorkflow();
+      setDirty(true);
+      const epoch = workflowEpochRef.current;
+      void listTeamworkWorkflows(target).then(list => {
+        if (workflowEpochRef.current === epoch) setWorkflows(list);
+      }, () => undefined);
+      return;
+    }
     void loadWorkflows(initialWorkflowId);
-  }, [loadWorkflows, initialWorkflowId]);
+  }, [loadWorkflows, initialWorkflowId, startBlank, target]);
 
   // Re-fit view smoothly when opening/closing side drawers so nodes never hide behind them
   useEffect(() => {

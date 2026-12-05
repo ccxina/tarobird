@@ -715,8 +715,14 @@ function CrashOnEvent() {
 /** `?importFailure=1`: Team work code that fails to load, as after a lost chunk. */
 const FailedImport = lazy(() => Promise.reject(new TypeError("Failed to fetch dynamically imported module: fixture")));
 
+/** `?blank=1` opens a new draft the way the sidebar's 新建 does, and keeps the
+ * opener's choice the way HostApp does, so a remount can be checked. */
+const blankDraft = query.get("blank") === "1";
+
 function AppFixture() {
   const [closed, setClosed] = useState(false);
+  const [selection, setSelection] = useState<{ id?: string; blank: boolean }>({ blank: blankDraft });
+  const [mount, setMount] = useState(0);
   const [opened, setOpened] = useState("");
   const [canvasHosts, setCanvasHosts] = useState(hosts);
   useEffect(() => {
@@ -740,14 +746,17 @@ function AppFixture() {
     <>
       {opened && <div data-testid="opened-conv" style={{ position: "fixed", top: 4, left: 4, zIndex: 99 }}>{opened}</div>}
       {query.get("keyboard") === "1" && <button data-testid="outside-canvas" style={{ position: "fixed", zIndex: 99 }}>Outside canvas</button>}
+      {blankDraft && <button data-testid="remount" style={{ position: "fixed", left: 4, bottom: 4, zIndex: 99 }} onClick={() => setMount(n => n + 1)}>remount</button>}
       <TeamworkErrorBoundary close={() => setClosed(true)}>
       <CrashOnEvent />
       {query.get("importFailure") === "1" && <Suspense fallback={null}><FailedImport /></Suspense>}
       <TeamworkWorkspace
+        key={mount}
         target={fixtureTarget}
         hosts={canvasHosts}
         activeHostId="host_mac"
         initialWorkflowId={
+          blankDraft ? selection.id :
           watchRun || query.get("liveRun") === "1"
             ? "tw_live_flow"
             : query.get("seeded") === "1"
@@ -756,6 +765,8 @@ function AppFixture() {
                 ? "tw_layout"
                 : undefined
         }
+        startBlank={blankDraft && selection.blank}
+        showing={blankDraft ? id => setSelection({ id, blank: false }) : undefined}
         close={() => setClosed(true)}
         openConversation={(hostId, conversationId) => setOpened(`${hostId}:${conversationId}`)}
       />

@@ -223,9 +223,10 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     if (teamworkLeaveGuard.current) teamworkLeaveGuard.current(leave);
     else leave();
   }, []);
-  const [teamworkSelection, setTeamworkSelection] = useState<{ id?: string; scope?: string }>();
-  const openTeamwork = (workflowId?: string) => {
-    setTeamworkSelection({ id: workflowId, scope: teamworkTarget.key });
+  const [teamworkSelection, setTeamworkSelection] = useState<{ id?: string; scope?: string; blank?: boolean }>();
+  /** Opens a saved workflow, the first one, or (blank) a new unsaved draft. */
+  const openTeamwork = (workflowId?: string, blank = false) => {
+    setTeamworkSelection({ id: workflowId, scope: teamworkTarget.key, blank });
     setTeamworkOpen(true);
   };
   const adhdRef = useRef(adhd); adhdRef.current = adhd;
@@ -794,7 +795,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     const unreadFilterActive = !!activeInboxFilter;
     const toolbarHost = entries.find(entry => entry.host.id === activeId && entry.connection && dataFor(entry.host.id)) ?? entries.find(entry => entry.connection && dataFor(entry.host.id));
     const grouping = <>{multiHost && <HostGroupingSwitch menu checked={preferences.sidebarGroupByHost} change={sidebarGroupByHost => setPreferences({ ...preferences, sidebarGroupByHost })}/>}<DisconnectedBotsSwitch menu checked={preferences.showDisconnectedBots} change={showDisconnectedBots => setPreferences({ ...preferences, showDisconnectedBots })}/></>;
-    const leadingSection = desktopBoard ? board ? board.renderGroups(entries) : unreadFilterActive ? undefined : <><TeamworkList key={teamworkTarget.key ?? "unavailable"} target={teamworkTarget} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={id => openTeamwork(id)} create={() => openTeamwork(undefined)}/><AgentBusList hosts={entries.map(host => ({ ...host, blocked: networkHostBlocked(host, localHostKey) }))} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={(host, id) => openAgentBus(host.host.id, host.host.registrationId, id)}/></> : undefined;
+    const leadingSection = desktopBoard ? board ? board.renderGroups(entries) : unreadFilterActive ? undefined : <><TeamworkList key={teamworkTarget.key ?? "unavailable"} target={teamworkTarget} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={id => openTeamwork(id)} create={() => openTeamwork(undefined, true)}/><AgentBusList hosts={entries.map(host => ({ ...host, blocked: networkHostBlocked(host, localHostKey) }))} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={(host, id) => openAgentBus(host.host.id, host.host.registrationId, id)}/></> : undefined;
     const render = (id: string, slice?: SidebarSlice, showHostBadge = false) => {
       const entry = entries.find(entry => entry.host.id === id)!;
       const data = dataFor(id);
@@ -955,6 +956,13 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       key={teamworkTarget.key ?? "unavailable"}
       target={teamworkTarget}
       initialWorkflowId={teamworkSelection?.scope === teamworkTarget.key ? teamworkSelection?.id : undefined}
+      startBlank={teamworkSelection?.scope === teamworkTarget.key && !!teamworkSelection?.blank}
+      showing={workflowId => {
+        // Once a new draft is saved (or another workflow opened), a remount, e.g.
+        // after the Host goes away and comes back, reopens that workflow.
+        const scope = teamworkTarget.key;
+        if (scope) setTeamworkSelection(old => old?.id === workflowId && old.scope === scope && !old.blank ? old : { id: workflowId, scope, blank: false });
+      }}
       leaveGuard={teamworkLeaveGuard}
       close={() => setTeamworkOpen(false)}
       openConversation={(hostId, conversationId) => { setTeamworkOpen(false); setAdhd(false); command(hostId, { kind: "select", conversationId }); }}

@@ -203,6 +203,80 @@ test("the desktop Team work entry saves to the paired Hub and reopens from the s
   } finally { await f.close(); }
 });
 
+test("the sidebar Team work list has right-click actions, and 新建 opens a blank draft", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    const title = canvas.getByRole("textbox", { name: "工作流名称" });
+    for (const [index, workflowName] of ["发布检查", "回归测试"].entries()) {
+      if (index) await canvas.getByRole("button", { name: "新建工作流" }).click();
+      await title.fill(workflowName);
+      await canvas.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(canvas.getByText("Team work 工作流已保存")).toBeVisible();
+    }
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    const entry = (name: string) => page.getByRole("button", { name: `打开 Team work：${name}`, exact: true });
+    const menu = page.getByRole("menu", { name: "Team work 操作", exact: true });
+
+    // A workflow: switch it to watch mode.
+    await entry("发布检查").click({ button: "right" });
+    await expect(menu.getByRole("button", { name: "按次运行" })).toHaveAttribute("aria-pressed", "true");
+    const saved = page.waitForResponse(response => /\/api\/teamworks\/[^/]+$/.test(new URL(response.url()).pathname) && response.request().method() === "PUT");
+    await menu.getByRole("button", { name: "常驻监听" }).click();
+    expect((await saved).ok()).toBe(true);
+    await expect(entry("发布检查")).toContainText("常驻监听");
+
+    // Rename it; the context-menu key opens the same menu.
+    await entry("发布检查").focus();
+    await page.keyboard.press("Shift+F10");
+    await menu.getByRole("button", { name: "重命名" }).click();
+    const rename = page.getByRole("dialog", { name: "重命名 Team work" });
+    await rename.getByRole("textbox", { name: "工作流名称" }).fill("发布检查 v2");
+    await rename.getByRole("button", { name: "保存" }).click();
+    await expect(rename).toHaveCount(0);
+    await expect(entry("发布检查 v2")).toBeVisible();
+
+    // Another device renames it while this rename is open. The save is refused,
+    // the dialog reads the latest copy and keeps the typed name, and the next save works.
+    await entry("发布检查 v2").click({ button: "right" });
+    await menu.getByRole("button", { name: "重命名" }).click();
+    await rename.getByRole("textbox", { name: "工作流名称" }).fill("发布检查 v3");
+    const elsewhere = (await f.hub.teamworks.list("owner")).find(item => item.name === "发布检查 v2")!;
+    const { description, triggerMode, questionPolicy, layoutPreset, nodes, edges } = elsewhere;
+    await f.hub.teamworks.update("owner", elsewhere.id, { revision: elsewhere.revision, config: { name: "别处改的名字", description, triggerMode, questionPolicy, layoutPreset, nodes, edges } });
+    await rename.getByRole("button", { name: "保存" }).click();
+    await expect(rename.getByRole("alert")).toHaveText("工作流已在别处修改，已读取最新版本，请核对后再试。");
+    await expect(rename.getByRole("textbox", { name: "工作流名称" })).toHaveValue("发布检查 v3");
+    await rename.getByRole("button", { name: "保存" }).click();
+    await expect(rename).toHaveCount(0);
+    await expect(entry("发布检查 v3")).toBeVisible();
+
+    // The group heading: 新建 opens a blank draft, not the first saved workflow.
+    await page.getByRole("button", { name: "收起 Team work 列表", exact: true }).click({ button: "right" });
+    await expect(menu.getByRole("button", { name: "收起 Team work 列表" })).toBeVisible();
+    await menu.getByRole("button", { name: "新建 Team work" }).click();
+    await expect(title).toHaveValue("新建 Team work");
+    await expect(canvas.locator(".teamwork-node")).toHaveCount(0);
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    const leave = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    if (await leave.isVisible()) await leave.getByRole("button", { name: "放弃修改" }).click();
+    await expect(canvas).toBeHidden();
+
+    // Delete asks first and removes only that workflow.
+    await entry("回归测试").click({ button: "right" });
+    await menu.getByRole("button", { name: "删除" }).click();
+    const confirm = page.getByRole("dialog", { name: "删除 Team work" });
+    await expect(confirm).toContainText("删除「回归测试」？");
+    await confirm.getByRole("button", { name: "删除" }).click();
+    await expect(confirm).toHaveCount(0);
+    await expect(entry("回归测试")).toHaveCount(0);
+    await expect(entry("发布检查 v3")).toBeVisible();
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("notification navigation from Team work preserves an unsaved canvas until the owner chooses to leave", async ({ page }) => {
   const f = await setup(page);
   try {
