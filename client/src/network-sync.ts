@@ -4,7 +4,8 @@ import type { HostConnections } from "./host-connections.js";
 import { HostRegistry, runtimeHostId } from "./host-registry.js";
 import { createIdentity } from "./identity.js";
 import { verifyNetworkMembership } from "./network-identity.js";
-import { hubFetch } from "./transport.js";
+import { hubFetch, usesPinnedTransport } from "./transport.js";
+import { browserPeerRetryDelay, isBrowserPeerRouteFailure } from "./browser-peer-routes.js";
 import { rememberRouteTrust } from "./route-trust.js";
 import { orderedRoutes, type Route } from "../../src/client-protocol/routes.js";
 import { HOST_ROUTES_PATH, hostRoutesOf, hostRoutesViewSchema } from "../../src/client-protocol/host-routes.js";
@@ -52,6 +53,7 @@ export class NetworkSync {
   private readonly shown = () => { if (document.visibilityState !== "hidden") { this.wake = true; void this.refresh(); } };
   private readonly controller = new AbortController();
   private readonly pushed = new Map<string,string>();
+  private readonly browserEnrollFailures = new Map<string, Map<string, { count: number; retryAt: number }>>();
   constructor(private readonly pool: HostConnections, private readonly registry: HostRegistry) {}
   start(): void {
     const changed = () => {
@@ -116,6 +118,8 @@ export class NetworkSync {
       const key = `${value.membership.manifest.authorityKey}:${value.membership.manifest.id}`, old = networks.get(key);
       if (!old || old.membership.manifest.revision < value.membership.manifest.revision) networks.set(key, value);
     }
+    const browserPeers = new Map<string, Route[]>();
+    const trackBrowserPeers = !usesPinnedTransport();
     for (const { connection, membership } of networks.values()) {
       if (!this.current(connection)) continue;
       // Fence revoked destinations before any outbound request can stall.
@@ -132,9 +136,22 @@ export class NetworkSync {
         }
         if (host.revoked) continue;
         if (host.state !== "active" || !networkHostRoutes(host).length || host.publicKey === connection.identity.hubPublicKey) continue;
+        if (trackBrowserPeers) browserPeers.set(host.publicKey, networkHostRoutes(host));
         try { await this.discover(connection, membership, host); } catch { /* Pending identity is durable; retry when the host/authority recovers. */ }
       } };
       await Promise.allSettled(Array.from({length:Math.min(4, queue.length)}, () => work()));
+    }
+    if (trackBrowserPeers && !this.stopped) {
+      const unavailable = new Set<string>();
+      for (const [key, failures] of this.browserEnrollFailures) {
+        const routes = browserPeers.get(key);
+        if (!routes) { this.browserEnrollFailures.delete(key); continue; }
+        const saved = this.pool.state.hosts.find(entry => entry.host.publicKey === key)?.connection?.identity.routes ?? [];
+        const currentUrls = new Set([...routes, ...saved].map(route => route.url));
+        for (const url of failures.keys()) if (!currentUrls.has(url)) failures.delete(url);
+        if (routes.every(route => failures.has(route.url))) unavailable.add(key);
+      }
+      this.pool.setBrowserUnavailablePeers(unavailable);
     }
   }
   /** B2: a host's own extra routes reach its owner devices even when it is
@@ -196,15 +213,37 @@ export class NetworkSync {
       if (entry.connection) await entry.connection.cache.saveNetworkMembership(entry.connection.identity, membership).catch(() => undefined);
     }));
   }
+  private enrollmentRoutes(hostKey: string | undefined, routes: Route[]): Route[] {
+    const failures = hostKey ? this.browserEnrollFailures.get(hostKey) : undefined;
+    const now = Date.now();
+    return orderedRoutes(routes).filter(route => (failures?.get(route.url)?.retryAt ?? 0) <= now);
+  }
+  private async postEnrollment(route: Route, hostKey: string | undefined, membership: SignedNetworkManifest): Promise<Response> {
+    let failures = hostKey ? this.browserEnrollFailures.get(hostKey) : undefined;
+    try {
+      const response = await hubFetch(route.url, "/api/network/enroll", hostKey, {
+        method: "POST", body: JSON.stringify(membership), signal: anySignal([this.controller.signal, timeoutSignal(2500)]),
+      });
+      failures?.delete(route.url);
+      return response;
+    } catch (error) {
+      if (hostKey && !usesPinnedTransport() && isBrowserPeerRouteFailure(route, error)) {
+        if (!failures) this.browserEnrollFailures.set(hostKey, failures = new Map());
+        const count = (failures.get(route.url)?.count ?? 0) + 1;
+        failures.set(route.url, { count, retryAt: Date.now() + browserPeerRetryDelay(count) });
+      } else failures?.delete(route.url);
+      throw error;
+    }
+  }
   private async deliver(target: HubConnection, membership: SignedNetworkManifest): Promise<boolean> {
     const entry = this.pool.state.hosts.find(e => e.connection === target);
     if (!entry || this.stopped) return false;
     const stamp = networkCanonical(membership.manifest);
     if (this.pushed.get(entry.host.registrationId) === stamp && target.networkRemote && networkCanonical(target.networkRemote.manifest) === stamp) return true;
-    for (const route of orderedRoutes(target.identity.routes)) {
+    for (const route of this.enrollmentRoutes(target.identity.hubPublicKey, target.identity.routes)) {
       if (this.stopped || !this.pool.state.hosts.some(e => e.host.registrationId === entry.host.registrationId)) return false;
       try {
-        const response = await hubFetch(route.url, "/api/network/enroll", target.identity.hubPublicKey, {method:"POST", body:JSON.stringify(membership), signal:anySignal([this.controller.signal, timeoutSignal(2500)])});
+        const response = await this.postEnrollment(route, target.identity.hubPublicKey, membership);
         if (response.ok) { this.pushed.set(entry.host.registrationId, stamp); return true; }
       } catch { /* Retain the signed directory until a route is available. */ }
     }
@@ -232,12 +271,14 @@ export class NetworkSync {
       await this.applyRoutes(target, "network", existing.host.networkRoutes, hostRoutes, targetCurrent,
         (base, manual) => this.registry.networkMetadata(existing.host.id, m.id, m.authorityKey, base, manual, existing.host.registrationId), existing.host.networkManualRoutes).catch(() => undefined);
     }
+    // Do not re-attest a pending identity while every browser route is cooling down.
+    if (!this.enrollmentRoutes(host.publicKey, hostRoutes).length) return;
     const confirmReplacement = async () => {
       rememberRouteTrust(hostRoutes, host.publicKey);
-      for (const route of orderedRoutes(hostRoutes)) {
+      for (const route of this.enrollmentRoutes(host.publicKey, hostRoutes)) {
         if (!current()) throw new Error("network_enrollment_superseded");
         try {
-          const response = await hubFetch(route.url, "/api/network/enroll", host.publicKey, {method:"POST",body:JSON.stringify(membership),signal:anySignal([this.controller.signal,timeoutSignal(2500)])});
+          const response = await this.postEnrollment(route, host.publicKey, membership);
           if (!response.ok) continue;
           const raw = await readNetworkReply(response) as {membership?:unknown} | null;
           // Verify the exact signed input before schema transforms normalize
@@ -276,10 +317,10 @@ export class NetworkSync {
     // anchored to the target's committed network, then ordinary auth proves possession.
     rememberRouteTrust(hostRoutes, host.publicKey);
     let admitted = false;
-    for (const route of orderedRoutes(hostRoutes)) {
+    for (const route of this.enrollmentRoutes(host.publicKey, hostRoutes)) {
       if (!current()) return;
       try {
-        const response = await hubFetch(route.url, "/api/network/enroll", host.publicKey, { method: "POST", body: JSON.stringify(authorization), signal: anySignal([this.controller.signal, timeoutSignal(2500)]) });
+        const response = await this.postEnrollment(route, host.publicKey, authorization);
         if (response.ok) { admitted = true; break; }
       } catch { /* Try the next pinned route. */ }
     }

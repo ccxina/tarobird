@@ -6,6 +6,7 @@ export type RouteKind = "loopback" | "tailscale" | "lan" | "vps" | "public";
 
 export type RouteDiagnosisCode =
   | ConnectionVerificationFailure
+  | "browser-peer-route-unavailable"
   | "local-network-denied"
   | "client-offline"
   | "tailscale-unreachable"

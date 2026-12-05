@@ -72,6 +72,8 @@ import { Avatar, AvatarProvider } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
+import { browserPeerRouteUnavailable } from "../host-connections.js";
+import { browserPeerRouteGuidance, browserPeerRouteLabel } from "../browser-peer-routes.js";
 import { topologyRelation } from "../../../src/client-protocol/teamwork-relations.js";
 import {
   computeEdgeDragPreview,
@@ -188,6 +190,7 @@ function nodeStatusLabel(status: TeamworkNodeRuntimeStatus): string {
 
 export function TeamworkWorkspace({
   hosts,
+  browserUnavailablePeers,
   activeHostId,
   target,
   initialWorkflowId,
@@ -199,6 +202,7 @@ export function TeamworkWorkspace({
   openLegacyAgentBus,
 }: {
   hosts: AdhdHost[];
+  browserUnavailablePeers?: ReadonlySet<string>;
   activeHostId: string;
   target: TeamworkStorageTarget;
   initialWorkflowId?: string;
@@ -213,6 +217,9 @@ export function TeamworkWorkspace({
   openLegacyAgentBus?: () => void;
 }) {
   useLocale();
+  const unavailableInBrowser = useCallback((key: string) =>
+    browserPeerRouteUnavailable(key, hosts.find(host => host.host.publicKey === key), browserUnavailablePeers),
+  [hosts, browserUnavailablePeers]);
   const readyHosts = useMemo(
     () => hosts.filter(h => h.connection && !h.blocked && h.host.state === "ready"),
     [hosts],
@@ -1244,6 +1251,12 @@ export function TeamworkWorkspace({
     [nodeById, effectiveNodeStatus, edgePermissionByEdgeId, activeRun],
   );
 
+  const edgeLabel = useCallback((edge: TeamworkEdge, status: TeamworkEdgeRuntimeStatus) => {
+    const from = nodeById.get(edge.fromNodeId), to = nodeById.get(edge.toNodeId);
+    if (status === "disconnected" && [from, to].some(node => node && unavailableInBrowser(node.hostPublicKey))) return browserPeerRouteLabel();
+    return edgePillText(edge, config.edges, status);
+  }, [nodeById, unavailableInBrowser, config.edges]);
+
   const edgeGeometries = useMemo(() => {
     if (dragLayout) {
       const { startBox, edges } = dragLayout;
@@ -1268,10 +1281,10 @@ export function TeamworkWorkspace({
         const edge = config.edges.find(e => e.id === edgeId);
         if (!edge) return 76;
         const status = effectiveEdgeStatus(edge);
-        return estimatePillWidth(edgePillText(edge, config.edges, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
+        return estimatePillWidth(edgeLabel(edge, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
       },
     });
-  }, [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, activeRun, dragLayout]);
+  }, [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, edgeLabel, activeRun, dragLayout]);
 
   // Filter palette items across ALL hosts in the network
   const queryLower = paletteQuery.trim().toLocaleLowerCase();
@@ -1495,7 +1508,7 @@ export function TeamworkWorkspace({
             const label = `${check.direction.sourceHostName} · ${check.direction.sourceBotName} → ${check.direction.targetHostName} · ${check.direction.targetBotName}`;
             const statusReason =
               check.status === "host_offline"
-                ? t("接收主机离线")
+                ? unavailableInBrowser(check.direction.targetHostPublicKey) ? browserPeerRouteGuidance() : t("接收主机离线")
                 : check.status === "not_in_network"
                   ? t("两台主机尚未加入同一网络")
                   : check.status === "owner_required"
@@ -1823,7 +1836,7 @@ export function TeamworkWorkspace({
               const status = effectiveEdgeStatus(edge);
               const runEdge = activeRun?.edgeStates[edge.id];
               const isSelected = selectedEdgeId === edge.id;
-              const pillText = edgePillText(edge, config.edges, status);
+              const pillText = edgeLabel(edge, status);
 
               return (
                 <button
@@ -1922,7 +1935,7 @@ export function TeamworkWorkspace({
                       {status === "running" && <LoaderCircle size={11} className="spin" />}
                       {status === "completed" && <Check size={11} />}
                       {status === "disconnected" && <WifiOff size={11} />}
-                      {nodeStatusLabel(status)}
+                      {status === "disconnected" && unavailableInBrowser(node.hostPublicKey) ? browserPeerRouteLabel() : nodeStatusLabel(status)}
                     </span>
                   </div>
 

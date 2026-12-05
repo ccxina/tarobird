@@ -75,6 +75,7 @@ import { RoutePerformance, ROUTE_OBSERVATION_MS, ROUTE_DWELL_MS, ROUTE_STABLE_PR
 import { rememberRouteTrust } from "./route-trust.js";
 import { connectionErrorMessage, connectionVerificationFailure, nativeLifecycleErrorCode } from "./connection-verification.js";
 import { classifyRouteTransportFailure, diagnoseRouteFailures, type RouteDiagnosis } from "./route-diagnostics.js";
+import { browserPeerRetryDelay, browserPeerRouteGuidance, isBrowserPeerRouteFailure, isCrossOriginBrowserRoute } from "./browser-peer-routes.js";
 import { runtimeHostId } from "./host-registry.js";
 import { isEdgeTlsRoute, isRelayRoute, orderedRoutes, localRoutesSchema, deploymentSchema, deploymentMatchesRoutes, type Deployment, type RouteHealth } from "../../src/client-protocol/routes.js";
 import { HOST_CLOUDFLARE_CAPABILITY, HOST_CLOUDFLARE_PATH, HOST_CLOUDFLARE_QUICK_PATH, cloudflareQuickActionProofText, cloudflareQuickActionSchema, cloudflareUpdateProofText, cloudflareUpdateSchema, cloudflareViewSchema, type CloudflareQuickAction, type CloudflareUpdate, type CloudflareView } from "../../src/client-protocol/cloudflare.js";
@@ -249,6 +250,7 @@ export class HubConnection {
   private userId?: string; private notificationRequest = 0;
   private token?: string; private renewal?: ReturnType<typeof setTimeout>; private reconnect?: ReturnType<typeof setTimeout>; private heartbeat?: ReturnType<typeof setInterval>; private lastPong = 0;
   private syncing = true; private inflight?: string; private inflightEntry?: OutboxEntry; private retry = 0;
+  private browserPeerFailures = 0;
   private independentSync = false;
   private pendingSync = new Set<string>();
   private syncProgressPublishedAt = -Infinity;
@@ -525,7 +527,7 @@ export class HubConnection {
     }
     // Route probing and authentication already have bounded timeouts. Repeated
     // wake-up signals must not tear down a slow handshake before it can finish.
-    if (!force && this.state.status === "connecting") return;
+    if (!force && (this.state.status === "connecting" || this.reconnect && this.state.routeDiagnosis?.code === "browser-peer-route-unavailable")) return;
     if (!force && this.state.status === "online" && this.ws?.readyState === WebSocket.OPEN) {
       // Foregrounding a healthy app must not cancel its requests. The heartbeat
       // retires a stale socket if this fresh liveness probe goes unanswered.
@@ -648,6 +650,10 @@ export class HubConnection {
         .sort((a, b) => (this.failedRoutes.get(a.url)?.until ?? 0) - (this.failedRoutes.get(b.url)?.until ?? 0))[0] : undefined);
     if (!candidate) {
       if (localFailure) throw new Error(localFailure);
+      if (this.networkPin && !usesPinnedTransport() && routes.every(isCrossOriginBrowserRoute)
+        && !probes.some(probe => probe.failure) && routes.some(route => isBrowserPeerRouteFailure(route, attemptErrors.get(route.url)))) {
+        throw new RouteDiagnosisError({ code: "browser-peer-route-unavailable", message: browserPeerRouteGuidance(), actionRequired: true });
+      }
       const name = this.hostName?.()?.trim() || this.state.hostProfile?.name || this.state.network?.host.name || undefined;
       const diagnosis = diagnoseRouteFailures(
         probes.map(probe => ({ route: routes.find(route => route.url === probe.url)!, error: attemptErrors.get(probe.url) ?? probe.failure ?? probe.reason ?? "unreachable" })),
@@ -790,7 +796,7 @@ export class HubConnection {
           // Close can race either cache write. Draining accepted frames must not
           // restore a dead socket's token, timers, route health or online state.
           if (generation !== this.generation || this.closed || ws.readyState !== WebSocket.OPEN) return;
-          this.token = ready.sessionToken; this.authenticatedSessionEpoch++; this.retry = 0; this.failedRoutes.delete(chosen.route.url);
+          this.token = ready.sessionToken; this.authenticatedSessionEpoch++; this.retry = 0; this.browserPeerFailures = 0; this.failedRoutes.delete(chosen.route.url);
           this.routePerformance.connected(chosen.route.url, performance.now() - handshakeStarted - signingWait);
           const reason = !this.lastConnectedUrl ? "initial" : this.lastConnectedUrl === chosen.route.url ? "reconnected" : handoff?.route.url === chosen.route.url ? "quality" : "failover";
           if (this.lastConnectedUrl !== chosen.route.url) this.lastRouteChange = Date.now();
@@ -1047,7 +1053,12 @@ export class HubConnection {
     for (const session of this.canvasAgentSessions.values()) { clearTimeout(session.renewTimer); session.renewTimer = undefined; }
     for (const [cid, waiter] of this.canvasAgentHelloWaiters) { clearTimeout(waiter.timer); waiter.reject(new Error("canvas_agent_offline")); this.canvasAgentHelloWaiters.delete(cid); }
     this.update({ status: "offline", syncProgress: undefined });
-    if (!this.closed && scheduleReconnect && !this.cacheFull) this.reconnect = setTimeout(() => { void this.connect(); }, this.identity.pendingPairing ? 5500 : this.retry++ === 0 ? 0 : Math.min(10_000, 250 * 2 ** Math.min(this.retry - 2, 5)));
+    if (this.closed || !scheduleReconnect || this.cacheFull) return;
+    const browserPeerUnavailable = this.state.routeDiagnosis?.code === "browser-peer-route-unavailable";
+    if (!browserPeerUnavailable) this.browserPeerFailures = 0;
+    const delay = browserPeerUnavailable ? browserPeerRetryDelay(++this.browserPeerFailures)
+      : this.identity.pendingPairing ? 5500 : this.retry++ === 0 ? 0 : Math.min(10_000, 250 * 2 ** Math.min(this.retry - 2, 5));
+    this.reconnect = setTimeout(() => { void this.connect(); }, delay);
   }
   private async pollPreferredRoute(generation: number, wake = false): Promise<void> {
     if (document.hidden) { this.preferred = undefined; return; }
@@ -1667,6 +1678,7 @@ export class HubConnection {
         this.identity.pendingPairing = options.pairing.next;
       } else await this.cache.saveIdentityRoutes({ ...this.identity }, routes, deployment);
       this.identity.routes = routes; this.identity.deployment = deployment;
+      this.browserPeerFailures = 0;
       // A replaced route can be stalled until the probe deadline. Release
       // its transport slot so the new configuration is checked promptly.
       this.probeAbort?.abort();
