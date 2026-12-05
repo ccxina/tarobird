@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -821,10 +822,19 @@ describe("required attachments in headless Teamwork", () => {
       : { hub: b, id: (await target()).conversationId as string };
     const node = destination === "local" ? localNode : (id: string, botId: string, conversationId: string) => remoteNode(id, b, botId, conversationId);
     await runWith([localNode("entry", "source", entry.id), node("review", "target", recipient.id)], async current => {
-      const sent = await reply(a, entry.id, "source", count);
-      await expect.poll(() => findInput(recipient.hub, recipient.id)).toBeDefined();
-      const input = (await findInput(recipient.hub, recipient.id))!;
-      const blocks = (await recipient.hub.store.messageForUser("owner", input.id)).blocks.filter(block => block.type === "file");
+      const deliveryEvents = new EventEmitter();
+      const unsubscribe = recipient.hub.store.subscribe(event => {
+        if (event.conversationId === recipient.id && event.kind === "message.created") {
+          deliveryEvents.emit("message.created");
+        }
+      });
+      const [, sent] = await Promise.all([
+        once(deliveryEvents, "message.created", { signal: AbortSignal.timeout(8_000) }),
+        reply(a, entry.id, "source", count),
+      ]).finally(unsubscribe);
+      const input = await findInput(recipient.hub, recipient.id);
+      expect(input).toBeDefined();
+      const blocks = (await recipient.hub.store.messageForUser("owner", input!.id)).blocks.filter(block => block.type === "file");
       expect(blocks.map(block => block.name)).toEqual(sent.map(file => file.name));
       for (const [index, block] of blocks.entries()) {
         const file = await recipient.hub.attachments.download({ botId: "target" }, block.attachmentId);
