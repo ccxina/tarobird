@@ -3,7 +3,10 @@ import { z } from "zod";
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const memberKey = z.string().min(1).max(260).regex(/^[A-Za-z0-9_.:-]+$/);
 
+export const GROUP_REMOTE_SPEAKERS_CAPABILITY = "groups.remote-speakers.v1" as const;
 export const CROSS_HOST_GROUPS_CAPABILITY = "groups.cross-host.v1" as const;
+export const GROUP_ATTENTION_CAPABILITY = "groups.attention.v1" as const;
+export const GROUP_PROJECT_ITEMS_CAPABILITY = "groups.project-items.v1" as const;
 export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
 export const GROUP_ROOM_ACTIVITY_CAPABILITY = "groups.room-activity.v1" as const;
 export const GROUP_ROOM_IDEMPOTENCY_CAPABILITY = "groups.rooms.idempotency.v1" as const;
@@ -91,6 +94,9 @@ export const groupRoomActivitySchema = z.object({
   conversationId: id,
   bindings: z.array(z.object({ memberKey, hostId: id, sessionId: id, hostPublicKey: z.string().min(16).max(256).optional() }).strict()).max(GROUP_MAX_TOTAL_MEMBERS),
   questions: z.array(roomQuestionActivitySchema).max(200),
+  discussionBindings: z.array(z.object({
+    stepId: id, memberKey, kind: z.literal("remote"), botId: id, hostId: id, sessionId: id, hostPublicKey: z.string().min(16).max(256),
+  }).strict()).max(GROUP_MAX_REMOTE_MEMBERS).optional(),
 }).strict();
 export type GroupRoomActivity = z.infer<typeof groupRoomActivitySchema>;
 

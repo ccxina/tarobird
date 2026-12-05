@@ -84,7 +84,7 @@ test("group menu edits the clicked group, synchronizes topic members and keeps a
     // The expansion button is part of the same context target, not a native-menu hole.
     await heading.locator(".group-toggle").click({ button: "right" });
     await menu(page).getByRole("menuitem", { name: "添加 / 移除 Bot", exact: true }).click();
-    await expect(dialog(page).getByRole("group", { name: /群组 Bot/ })).toBeFocused();
+    await expect(dialog(page).getByRole("region", { name: "群组成员", exact: true })).toBeFocused();
     await dialog(page).getByRole("checkbox", { name: "写作助手", exact: true }).check();
     await dialog(page).getByLabel("群组名称", { exact: true }).fill("产品讨论群");
     await page.screenshot({ path: info.outputPath("group-settings-desktop.png") });
@@ -198,15 +198,18 @@ test("designated reply mode saves cleanly, displays responder accurately, and Ad
     const designatedRadio = dialog(page).getByRole("radio", { name: /^指定 Bot 回复/ });
     await expect(designatedRadio).toBeEnabled();
     await designatedRadio.check();
-    const designatedSelect = dialog(page).locator(".group-designated-picker select");
-    await expect(designatedSelect).toHaveValue("");
-    await expect(designatedSelect.locator("option[value='']")).toHaveText("未指定（仅 @ 时回复）");
-    await designatedSelect.selectOption("local:alpha");
-    await expect(designatedSelect).toHaveValue("local:alpha");
-    await expect(designatedSelect).toBeEnabled();
+    const designatedPicker = dialog(page).getByRole("group", { name: "指定默认回复成员", exact: true });
+    await expect(designatedPicker.getByRole("radio", { name: /^未指定/ })).toBeChecked();
+    const alpha = designatedPicker.getByRole("radio", { name: "研究助手 · 测试主机", exact: true });
+    await alpha.check();
+    await expect(alpha).toBeChecked();
+    await expect(alpha).toBeEnabled();
+    // The choice is a draft until Save; nothing reached the Host yet.
+    expect((await hub.crossHostGroups.getState("owner", "same_group", false)).designatedMemberKey ?? null).toBeNull();
 
     await dialog(page).getByRole("button", { name: "保存", exact: true }).click();
     await expect(dialog(page)).toHaveCount(0);
+    expect((await hub.crossHostGroups.getState("owner", "same_group", false)).designatedMemberKey).toBe("local:alpha");
 
     // 4. Verify GroupDiscussionBar and composer recipient summary display designated mode & responder accurately!
     await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("指定 Bot 回复");

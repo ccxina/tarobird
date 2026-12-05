@@ -313,6 +313,29 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
     vi.unstubAllGlobals();
   });
 
+  it("opens an authorized uncached room message without overwriting a newer reply or personal deletion", async () => {
+    const cache = new ClientCache("db-attention-source");
+    try {
+      const reply = botMessage("review-card", "topic", 10, "Older request", "complete");
+      expect(await cache.seedVisibleMessage(reply)).toBe(false);
+      await cache.seedConversation({ id: "topic", parentId: "group", type: "group", botIds: ["bot_1"],
+        title: "Topic", ownerId: "owner", createdAt: 1, archived: false });
+      expect(await cache.messages("topic")).toEqual([]);
+      expect(await cache.seedVisibleMessage(reply)).toBe(true);
+      expect(await cache.cursor("topic")).toBe(0);
+      expect(await cache.messages("topic")).toEqual([reply]);
+      await cache.apply(messageEvent("topic", 1, "message.created", reply));
+      expect((await cache.activity()).topic).toMatchObject({ lastContentSeq: 1, unread: { [reply.id]: 1 } });
+      const settled = { ...reply, version: 2, blocks: [{ type: "text" as const, text: "Settled" }] };
+      await cache.apply(messageEvent("topic", 2, "message.updated", settled));
+      expect(await cache.seedVisibleMessage(reply)).toBe(true);
+      expect(await cache.messages("topic")).toEqual([settled]);
+      await cache.apply(messageEvent("topic", 3, "message.updated", { ...settled, status: "deleted", version: 3, blocks: [] }));
+      expect(await cache.seedVisibleMessage(reply)).toBe(false);
+      expect(await cache.messageStatus("topic", reply.id)).toBe("deleted");
+    } finally { cache.close(); }
+  });
+
   it("performs zero full IDB reads on steady-state creates/streams/updates/reads and matches fresh IDB reads identically", async () => {
     const dbName = "db-incremental-1";
     const cache = new ClientCache(dbName);

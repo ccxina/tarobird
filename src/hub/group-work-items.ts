@@ -4,9 +4,9 @@ import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 // Both sources share room membership. Dispatch ticket access is owner-only;
 // ordinary room inputs also apply the caller's personal message deletions.
 const ROOM_WORK = `
-  WITH access(group_id,user_id,read_tickets) AS (VALUES(?,?,?)),
+  WITH access(group_id,user_id,read_tickets,read_projects) AS (VALUES(?,?,?,?)),
   rooms AS (
-    SELECT c.id,c.title
+    SELECT c.id,c.title,c.archived
     FROM conversations c CROSS JOIN access a
     WHERE (c.id=a.group_id OR c.parent_id=a.group_id) AND c.type='group' AND c.hidden=0
       AND EXISTS (SELECT 1 FROM conversation_members cm
@@ -103,12 +103,73 @@ const ROOM_WORK = `
     UNION ALL
     SELECT id,conversation_id,conversation_title,member_key,member_name,host_name,title,status,handoff_from,handoff_kind,updated_at FROM remote_room_work WHERE numbered=1
   ),
+  project_work AS (
+    SELECT work.*, task.id AS task_id, stage.stage,
+      task.brief, task.requester_key AS lead_key, task.worker_key,
+      assigned.from_name AS lead_name, assigned.to_name AS worker_name,
+      (SELECT q.host_name FROM group_remote_questions q WHERE q.source_message_id=task.input_id
+        AND q.member_key=task.requester_key AND q.conversation_id=assigned.conversation_id
+        ORDER BY q.updated_at DESC,q.id DESC LIMIT 1) AS lead_host_name,
+      (SELECT q.host_name FROM group_remote_questions q WHERE q.id=assigned.question_id) AS worker_host_name,
+      assigned.line_message_id AS assignment_message_id, assigned.root_message_id,
+      CASE WHEN owner.owner_id=a.user_id AND owner.archived=0 AND room.archived=0 AND mail.stopped_unanswered=0
+        AND mail.answer_message_id IS NULL AND mail.status IN ('failed','uncertain') AND latest.status IN ('queued','admitted')
+        THEN mail.id END AS retry_question_id,
+      (SELECT COUNT(*) FROM group_project_task_steps revision
+        WHERE revision.task_id=task.id AND revision.stage='revision') AS revision,
+      (SELECT reply.id FROM messages reply
+        WHERE reply.conversation_id=latest.conversation_id AND reply.author_type='bot' AND reply.status='complete'
+          AND ((latest.to_key='local:'||reply.author_id AND reply.reply_to=latest.line_message_id) OR
+            reply.id=(SELECT answer_message_id FROM group_remote_questions WHERE id=latest.question_id))
+          AND NOT EXISTS(SELECT 1 FROM message_deletions hide WHERE hide.message_id=reply.id AND hide.user_id=a.user_id)
+        ORDER BY reply.created_at DESC,reply.id DESC LIMIT 1) AS reply_message_id,
+      CASE
+        WHEN EXISTS (SELECT 1 FROM meta WHERE key='group-project-revisions-paused:'||task.id) THEN 'revision_limit'
+        WHEN latest.status='stopped' OR work.status IN ('stopped','stopped_waiting') THEN 'stopped'
+        WHEN work.status='delivery_failed' THEN 'delivery_failed'
+        WHEN work.status IN ('failed','incomplete') THEN 'failed'
+        WHEN latest.status='answered' AND stage.stage='review' THEN 'done'
+        WHEN work.status='progress' THEN 'progress'
+        WHEN mail.status='uncertain' THEN 'delivery_uncertain'
+        WHEN latest.status='admitted' OR work.status='running' THEN
+          CASE stage.stage WHEN 'review' THEN 'reviewing' WHEN 'revision' THEN 'revising' ELSE 'working' END
+        WHEN stage.stage='review' THEN 'ready_for_review'
+        WHEN stage.stage='revision' THEN 'revision_requested'
+        ELSE 'queued'
+      END AS task_status,
+      MAX(work.updated_at, COALESCE(latest.admitted_at,0), COALESCE(latest.settled_at,0)) AS task_updated_at
+    FROM room_work work
+    JOIN group_handoffs latest ON latest.line_message_id=work.id AND latest.to_key=work.member_key
+    JOIN group_project_task_steps stage ON stage.handoff_id=latest.id
+    JOIN group_project_tasks task ON task.id=stage.task_id
+    JOIN group_handoffs assigned ON assigned.id=task.id
+    JOIN visible_messages original ON original.id=task.input_id AND original.conversation_id=latest.conversation_id
+    JOIN visible_messages assignment ON assignment.id=assigned.line_message_id AND assignment.conversation_id=latest.conversation_id
+    JOIN rooms room ON room.id=latest.conversation_id
+    CROSS JOIN access a JOIN conversations owner ON owner.id=a.group_id
+    LEFT JOIN group_remote_questions mail ON mail.id=latest.question_id
+    WHERE a.read_projects=1
+  ),
   work AS (
     SELECT 'room' AS kind,id,conversation_id,conversation_title,member_key,member_name,host_name,title,status,handoff_from,handoff_kind,
            NULL AS bot_id,0 AS paused,NULL AS waiting_for,updated_at,
            CASE WHEN status IN ('answered','failed','delivery_failed','stopped','stopped_waiting','incomplete') THEN 'closed'
-                WHEN status IN ('running','progress') THEN 'running' ELSE 'planned' END AS phase
-    FROM room_work
+                WHEN status IN ('running','progress') THEN 'running' ELSE 'planned' END AS phase,
+           NULL AS project
+    FROM room_work CROSS JOIN access a
+    WHERE a.read_projects=0 OR NOT EXISTS (SELECT 1 FROM group_handoffs h
+      JOIN group_project_task_steps s ON s.handoff_id=h.id WHERE h.line_message_id=room_work.id)
+    UNION ALL
+    SELECT 'project',task_id,conversation_id,conversation_title,member_key,member_name,host_name,SUBSTR(brief,1,200),
+           task_status,NULL,NULL,NULL,0,NULL,task_updated_at,
+           CASE WHEN task_status IN ('done','failed','stopped','revision_limit') THEN 'closed'
+                WHEN task_status='queued' THEN 'planned' ELSE 'running' END,
+           json_object(
+             'stage',stage,'brief',brief,'revision',revision,'assignmentMessageId',assignment_message_id,
+             'latestMessageId',id,'rootMessageId',root_message_id,'replyMessageId',reply_message_id,'retryQuestionId',retry_question_id,'deliveryStatus',status,
+             'lead',json_object('key',lead_key,'name',lead_name,'hostName',lead_host_name),
+             'worker',json_object('key',worker_key,'name',worker_name,'hostName',worker_host_name))
+    FROM project_work
     UNION ALL
     SELECT 'ticket',t.id,t.conversation_id,r.title,'local:'||t.dispatcher_bot_id,b.name,NULL,t.title,t.status,NULL,NULL,
            t.dispatcher_bot_id,t.paused,CASE WHEN t.status='working'
@@ -116,7 +177,7 @@ const ROOM_WORK = `
                  AND json_extract(t.attempts_json,'$[#-1].stopRequested') IS NULL
                  THEN json_extract(t.attempts_json,'$[#-1].waitingFor.kind') END,t.updated_at,
            CASE WHEN t.status='queued' THEN 'planned'
-                WHEN t.status IN ('done','cancelled') THEN 'closed' ELSE 'running' END
+                WHEN t.status IN ('done','cancelled') THEN 'closed' ELSE 'running' END,NULL
     FROM rooms r JOIN dispatch_tickets t ON t.conversation_id=r.id CROSS JOIN access a
     JOIN bots b ON b.id=t.dispatcher_bot_id AND b.role='dispatcher' AND b.deleted_at IS NULL
     WHERE a.read_tickets=1 AND NOT EXISTS (SELECT 1 FROM dispatch_ticket_removals gone WHERE gone.ticket_id=t.id)
@@ -125,9 +186,9 @@ const ROOM_WORK = `
 `;
 
 type ItemRow = {
-  kind: "room" | "ticket"; id: string; conversation_id: string; conversation_title: string;
+  kind: "room" | "ticket" | "project"; id: string; conversation_id: string; conversation_title: string;
   member_key: string; member_name: string; host_name: string | null; title: string; status: string;
-  handoff_from: string | null; handoff_kind: string | null; bot_id: string | null; paused: number; waiting_for: string | null;
+  handoff_from: string | null; handoff_kind: string | null; bot_id: string | null; paused: number; waiting_for: string | null; project: string | null;
 };
 
 export async function readGroupWorkItems(store: HubStore, userId: string, groupId: string, query: unknown, validate?: TransactionGuard): Promise<GroupWorkItems> {
@@ -138,17 +199,23 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
     const group = await store.conversationInTransaction(groupId);
     if (group.type !== "group" || group.parentId || group.hidden) throw new HubError("group_required", 400);
     const owner = await store.db.get("SELECT 1 FROM users WHERE id=? AND role='owner'", [userId]);
-    const args = [groupId, userId, Number(!!owner)];
+    const args = [groupId, userId, Number(!!owner), Number(input.projectTasks === "1")];
     const members = await store.db.all<{ id: string; name: string; host_name: string | null }>(
-      `${ROOM_WORK} SELECT member_key AS id,MAX(member_name) AS name,MAX(host_name) AS host_name FROM work GROUP BY member_key ORDER BY name,id`, args);
+      `${ROOM_WORK}, responsible AS (
+        SELECT member_key AS id, member_name AS name, host_name FROM work
+        UNION ALL SELECT lead_key,lead_name,lead_host_name FROM project_work
+        UNION ALL SELECT worker_key,worker_name,worker_host_name FROM project_work
+      ) SELECT id,MAX(name) AS name,MAX(host_name) AS host_name FROM responsible GROUP BY id ORDER BY name,id`, args);
     const rows = await store.db.all<{
       phase: GroupWorkItemPhase; total: number; page: number; kind: null;
     } | (ItemRow & { phase: GroupWorkItemPhase; total: number; page: number })>(
       `${ROOM_WORK},
       requested(phase,requested_page) AS (VALUES ('running',?),('planned',?),('closed',?)),
+      member_filter(id) AS (VALUES (?)),
       ranked AS (
-        SELECT work.*,ROW_NUMBER() OVER(PARTITION BY phase ORDER BY updated_at DESC,id DESC,member_key) AS ordinal
-        FROM work ${input.memberId ? "WHERE member_key=?" : ""}
+        SELECT work.*,ROW_NUMBER() OVER(PARTITION BY phase ORDER BY updated_at DESC,work.id DESC,member_key) AS ordinal
+        FROM work CROSS JOIN member_filter f
+        WHERE f.id IS NULL OR member_key=f.id OR json_extract(project,'$.lead.key')=f.id OR json_extract(project,'$.worker.key')=f.id
       ),
       counted AS (SELECT phase,COUNT(*) AS total FROM ranked GROUP BY phase),
       pages AS (
@@ -158,12 +225,12 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
       )
       SELECT ranked.kind,ranked.id,ranked.conversation_id,ranked.conversation_title,ranked.member_key,
              ranked.member_name,ranked.host_name,ranked.title,ranked.status,ranked.handoff_from,ranked.bot_id,
-             ranked.paused,ranked.waiting_for,ranked.handoff_kind,pages.phase,pages.total,pages.page
+             ranked.paused,ranked.waiting_for,ranked.handoff_kind,ranked.project,pages.phase,pages.total,pages.page
       FROM pages LEFT JOIN ranked ON ranked.phase=pages.phase
         AND ranked.ordinal>pages.page*${GROUP_WORK_ITEM_PAGE_SIZE}
         AND ranked.ordinal<=(pages.page+1)*${GROUP_WORK_ITEM_PAGE_SIZE}
       ORDER BY pages.phase,ranked.ordinal`,
-      [...args, input.running, input.planned, input.closed, ...(input.memberId ? [input.memberId] : [])],
+      [...args, input.running, input.planned, input.closed, input.memberId ?? null],
     );
     const sections = GROUP_WORK_ITEM_PHASES.map(phase => {
       const lane = rows.filter(row => row.phase === phase);
@@ -173,6 +240,8 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
         title: row.title.slice(0, 200), status: row.status,
         ...(row.kind === "ticket" ? {
           id: row.id, dispatcherBotId: row.bot_id, paused: !!row.paused, ...(row.waiting_for ? { waitingFor: row.waiting_for } : {}),
+        } : row.kind === "project" ? {
+          id: row.id, ...JSON.parse(row.project!, (_key, value) => value === null ? undefined : value),
         } : { sourceMessageId: row.id, ...(row.handoff_from ? { handoffFrom: row.handoff_from, handoffKind: row.handoff_kind } : {}) }),
       }]) };
     });

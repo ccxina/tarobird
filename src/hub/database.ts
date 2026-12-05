@@ -50,7 +50,7 @@ export class HubDatabase {
       await result.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608;");
       await result.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       const version = await result.get<{ value: string }>("SELECT value FROM meta WHERE key='schema_version'");
-      if (version && !["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28"].includes(version.value)) throw new Error("unsupported_hub_schema_version");
+      if (version && !["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29"].includes(version.value)) throw new Error("unsupported_hub_schema_version");
       await result.transaction(async () => {
         await result.exec(SCHEMA);
         if (version && Number(version.value) < 27) {
@@ -253,7 +253,7 @@ export class HubDatabase {
                 AND f.member_key='local:'||cm.member_id);
             INSERT INTO meta VALUES('group_room_rejoin_floors_v1','1')`);
         }
-        await result.run("INSERT OR REPLACE INTO meta VALUES('schema_version','28')");
+        await result.run("INSERT OR REPLACE INTO meta VALUES('schema_version','29')");
       });
       return result;
     } catch (error) { await result.close().catch(() => undefined); throw error; }
@@ -359,6 +359,10 @@ CREATE TABLE IF NOT EXISTS group_remote_questions (
 );
 CREATE INDEX IF NOT EXISTS group_remote_questions_group ON group_remote_questions(group_id, created_at);
 CREATE TABLE IF NOT EXISTS group_room_posts (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) WITHOUT ROWID;
+-- Parallel and explicitly addressed discussion-mode turns read earlier posts without starting handoffs.
+CREATE TABLE IF NOT EXISTS group_context_only_posts (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS group_context_posts AS
+  SELECT message_id FROM group_room_posts UNION ALL SELECT message_id FROM group_context_only_posts;
 CREATE INDEX IF NOT EXISTS group_remote_questions_room ON group_remote_questions(group_id, conversation_id, created_at, id);
 CREATE INDEX IF NOT EXISTS group_remote_questions_answer ON group_remote_questions(conversation_id, answer_message_id) WHERE answer_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS group_remote_questions_source ON group_remote_questions(conversation_id, source_message_id, member_key);
@@ -496,8 +500,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS group_discussions_active ON group_discussions(
 CREATE INDEX IF NOT EXISTS group_discussions_conversation ON group_discussions(conversation_id,created_at);
 CREATE TABLE IF NOT EXISTS group_discussion_turns (id TEXT PRIMARY KEY, discussion_id TEXT NOT NULL, seq INTEGER NOT NULL, round INTEGER NOT NULL, position INTEGER NOT NULL, attempt INTEGER NOT NULL, bot_id TEXT NOT NULL, blind INTEGER NOT NULL, input_message_id TEXT NOT NULL UNIQUE, context_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('active','settled')), result TEXT, acknowledged INTEGER NOT NULL DEFAULT 0, report_text TEXT, report_truncated INTEGER NOT NULL DEFAULT 0, stance_json TEXT, stop_requested INTEGER NOT NULL DEFAULT 0, stop_sent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, settled_at INTEGER, UNIQUE(discussion_id,seq), UNIQUE(discussion_id,round,position,attempt));
 CREATE INDEX IF NOT EXISTS group_discussion_turns_active ON group_discussion_turns(bot_id,state);
+-- Signed scheduled peer turns retain a separate receipt; legacy mail never sees them.
+CREATE TABLE IF NOT EXISTS group_discussion_peer_outbox (
+  turn_id TEXT PRIMARY KEY REFERENCES group_discussion_turns(id) ON DELETE CASCADE,
+  claimed_at INTEGER, contacted_at INTEGER, stop_at INTEGER, poll_after INTEGER NOT NULL DEFAULT 0, files_json TEXT, group_title TEXT
+);
+CREATE INDEX IF NOT EXISTS group_discussion_peer_outbox_pending ON group_discussion_peer_outbox(poll_after);
+CREATE TABLE IF NOT EXISTS group_discussion_peer_inbox (
+  peer_key TEXT NOT NULL, turn_id TEXT NOT NULL, binding_json TEXT NOT NULL,
+  message_id TEXT UNIQUE, context_json TEXT, payload_hash TEXT, report_json TEXT,
+  lease_until INTEGER NOT NULL, stop_requested INTEGER NOT NULL DEFAULT 0, result TEXT, admission_json TEXT, reply_files_json TEXT,
+  auth_check_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(peer_key,turn_id)
+);
+CREATE INDEX IF NOT EXISTS group_discussion_peer_inbox_lease ON group_discussion_peer_inbox(lease_until) WHERE result IS NULL;
+CREATE INDEX IF NOT EXISTS group_discussion_peer_inbox_auth ON group_discussion_peer_inbox(auth_check_at) WHERE result IS NULL;
 CREATE TABLE IF NOT EXISTS group_discussion_requests (user_id TEXT NOT NULL, request_id TEXT NOT NULL, kind TEXT NOT NULL, payload_hash TEXT NOT NULL, result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(user_id,request_id));
 ${CROSS_HOST_GROUP_SCHEMA}
+-- A firing of a Bot's own group schedule, posted once as a room input (group-schedules.ts).
+CREATE TABLE IF NOT EXISTS group_schedule_runs (bot_id TEXT NOT NULL, job_id TEXT NOT NULL, fire_id TEXT NOT NULL, conversation_id TEXT NOT NULL, user_id TEXT NOT NULL, message_id TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(bot_id,job_id,fire_id));
+CREATE UNIQUE INDEX IF NOT EXISTS group_schedule_runs_message ON group_schedule_runs(message_id,bot_id);
+CREATE INDEX IF NOT EXISTS group_schedule_runs_created ON group_schedule_runs(created_at);
+-- A group schedule the App's authenticated schedule route created or edited:
+-- the only authority for posting its firings as that user (hub/group-schedules.ts).
+CREATE TABLE IF NOT EXISTS group_schedule_registrations (bot_id TEXT NOT NULL, job_id TEXT NOT NULL, conversation_id TEXT NOT NULL, user_id TEXT NOT NULL, content_hash TEXT NOT NULL, enabled INTEGER NOT NULL, single_use INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(bot_id,job_id));
+-- The worker replays prior schedule mutation receipts. Apply their effect on
+-- a room registration only once, even after the schedule has been deleted.
+CREATE TABLE IF NOT EXISTS group_schedule_mutations (bot_id TEXT NOT NULL, user_id TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, PRIMARY KEY(bot_id,user_id,request_id));
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('schema_version', '1');

@@ -2444,7 +2444,8 @@ async function runNormalizedCoreMessage(
           larkThreadId: normalized.threadId,
           larkMessageId: normalized.messageId,
           instanceName: input.instanceName,
-          ...(normalized.groupDiscussion ? { allowCronMutations: false, cronMutationContext: "discussion" as const } : {}),
+          ...(normalized.groupDiscussion ? { allowCronMutations: false, cronMutationContext: "discussion" as const }
+            : normalized.groupSchedule ? { allowCronMutations: false, cronMutationContext: "scheduled" as const } : {}),
         };
         // A background-task result is the costliest thing to lose: it arrives
         // out-of-band (possibly hours after the triggering turn) and nothing
@@ -2761,7 +2762,8 @@ async function runNormalizedCoreMessage(
             engine: cfg.engine,
             claudeChrome: cfg.claudeChrome,
             timezone: cfg.timezone,
-            context: "chat",
+            // A Hub-stamped group schedule firing follows the scheduled-run rules.
+            context: normalized.groupSchedule ? "cron" : "chat",
           }),
           turnInstructions: mergeTurnInstructions(
             coreDeliveryFollowupInstruction(commandText),
@@ -3126,7 +3128,8 @@ async function runNormalizedCoreMessage(
           replyTo: normalized.messageId,
           replyInThread: Boolean(normalized.threadId),
           // A group discussion turn speaks; it never creates or changes schedules.
-          ...(normalized.groupDiscussion ? { allowCronMutations: false, cronMutationContext: "discussion" as const } : {}),
+          ...(normalized.groupDiscussion ? { allowCronMutations: false, cronMutationContext: "discussion" as const }
+            : normalized.groupSchedule ? { allowCronMutations: false, cronMutationContext: "scheduled" as const } : {}),
           text: result.text,
           // The run card is normally the single canonical reply. Send a separate
           // markdown message only when there is no card, OR when the answer was too

@@ -144,7 +144,9 @@ export function RemoteGroupPortrait({ member, size }: { member: RemoteGroupAvata
   // The paired Host has already authorized this profile metadata for this device.
   const avatar = profile && connection?.state.avatars.find(a => a.kind === "bot" && a.id === profile.botId);
   const url = useAvatarImage(connection, avatar);
-  const preset = url ? undefined : defaultBotAvatar(member.memberKey, member.preset);
+  // Its current mascot there wins over the join-time snapshot.
+  const live = profile && connection?.state.bots.find(bot => bot.id === profile.botId)?.defaultAvatar;
+  const preset = url ? undefined : defaultBotAvatar(member.memberKey, live || member.preset);
   return <span className="profile-avatar profile-avatar-bot" style={{ width: size, height: size }} data-avatar={member.memberKey} data-preset={preset?.id}>
     {url ? <img src={url} alt="" draggable={false}/> : preset && <BotPortrait avatar={preset} alt=""/>}
   </span>;

@@ -52,6 +52,8 @@ for (const phone of [false, true]) {
         await composer.fill(`@${remote.memberKey} 请校对开场场景`);
         await page.getByRole("button", { name: "发送消息", exact: true }).click();
         await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]?.status).toBe("delivered");
+        const inlineReceipt = page.getByRole("list", { name: "远端成员的交付回执", exact: true });
+        await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
 
         const open = page.getByRole("button", { name: /^群组活动 ·/ });
         await expect(open).toHaveAccessibleName("群组活动 · 4 位成员 · 1 个工作中");
@@ -69,6 +71,13 @@ for (const phone of [false, true]) {
         const remoteSession = dialog.getByRole("button", { name: /打开 故事编辑.*制作主机.*的成员会话/ });
         await expect(remoteSession).toHaveCount(0);
         await expect(rows.last()).toBeInViewport();
+        const remoteQuestion = (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]!;
+        await hub.store.db.run("UPDATE group_remote_questions SET status='uncertain' WHERE id=?", [remoteQuestion.id]);
+        const retry = rows.filter({ hasText: "制作主机" }).getByRole("button", { name: /核对或重试发给 .* 的提问/ });
+        await expect(retry).toBeVisible({ timeout: 12_000 });
+        await retry.click();
+        await expect(dialog.getByText("远端提问状态已更新", { exact: true })).toBeVisible();
+        await expect(rows.filter({ hasText: "制作主机" })).toContainText("等待远端回复");
         if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
           await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-activity-roster-${phone ? "phone" : "desktop"}.png`) });
         }
@@ -137,7 +146,23 @@ for (const phone of [false, true]) {
           await waitForClientOnline(page);
           await page.locator(`.host-workspace:not([hidden]) .sidebar .conversation-row[data-conversation-id="${group.id}"]`).click();
           await expect(page.getByRole("heading", { name: group.title, exact: true, level: 1 })).toBeVisible();
+          const approvalCard = (label: string) => ({
+            type: "card" as const, title: label, elements: [{
+              type: "button" as const, text: "允许此次", actionId: "allow_once",
+              value: { cctb_lark: "approval", decision: "allow_once", requestId: label },
+            }],
+          });
+          await peer.store.publishBotMessage("alpha", { conversationId: remote.sessionId, status: "complete", blocks: [approvalCard("会话内其他工作的审批")] });
           await open.click();
+          await expect(remoteSession).toBeVisible();
+          await expect(dialog).not.toContainText("成员会话有待处理请求");
+          const roomQuestion = (await hub.crossHostGroups.getState("owner", group.id, false)).questions.find(question =>
+            question.memberKey === remote.memberKey && question.sourceMessageId !== mentionOnly.message.id)!;
+          const delivered = await peer.store.db.get<{ delivered_message_id: string }>(
+            "SELECT delivered_message_id FROM group_mail_inbox WHERE request_id=? AND session_id=?", [roomQuestion.requestId, remote.sessionId]);
+          await peer.store.publishBotMessage("alpha", { conversationId: remote.sessionId, replyTo: delivered!.delivered_message_id, status: "complete", blocks: [approvalCard("房间请求的审批")] });
+          await expect(rows.filter({ hasText: "制作主机" })).toContainText("成员会话有待处理请求", { timeout: 12_000 });
+          await expect(dialog).not.toContainText("房间请求的审批");
           await remoteSession.click();
           await expect(page.getByRole("heading", { name: remote.sessionTitle, exact: true, level: 1 })).toBeVisible();
         }

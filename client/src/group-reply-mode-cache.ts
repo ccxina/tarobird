@@ -9,6 +9,24 @@ const capabilitiesKey = "group-reply-capabilities";
 const capabilitySchema = z.object({ hub: z.string(), discussion: z.boolean(), guard: z.boolean() });
 const modeSchema = z.object({ hub: z.string(), conversationId: z.string(), mode: z.enum(["designated", "mentions", "parallel", "sequential", "independent"]), revision: z.string().min(1), delivery: z.enum(["guarded", "legacy", "unguarded"]), botOrder: z.array(z.string()).max(32).optional(), designatedName: z.string().max(256).optional(), remoteMembers: remoteGroupRosterSchema.optional(), activeRun: z.object({ id: z.string(), conversationId: z.string(), revision: z.string().optional(), topic: z.string().max(500).optional(), status: z.enum(["running", "pausing", "paused", "ending"]).optional(), pauseReason: z.string().optional(), actions: z.array(z.enum(["pause", "resume", "end", "retry"])).optional(), participants: z.array(z.object({ botId: z.string(), name: z.string(), active: z.boolean().optional() })).max(8).optional() }).optional() });
 const memory = new WeakMap<HubConnection, Map<string, GroupReplyMode>>();
+type ActiveRoomRead = { groupId: string; read: () => Promise<void> };
+const activeRooms = new WeakMap<HubConnection, Set<ActiveRoomRead>>();
+
+/** An edit from any local settings surface must reach the open composer
+ * before that surface closes. Peer edits continue to use revision guards. */
+export function watchLocalGroupEdit(connection: HubConnection, groupId: string, read: () => Promise<void>) {
+  const rooms = activeRooms.get(connection) ?? new Set<ActiveRoomRead>();
+  activeRooms.set(connection, rooms);
+  const entry = { groupId, read };
+  rooms.add(entry);
+  return () => { rooms.delete(entry); };
+}
+
+export async function readAfterLocalGroupEdit(connection: HubConnection, groupId: string) {
+  const reads = [...activeRooms.get(connection) ?? []].filter(room => room.groupId === groupId);
+  await Promise.allSettled(reads.map(room => room.read()));
+}
+
 const legacyMode = (conversationId: string): GroupReplyMode => ({ conversationId, mode: "mentions", revision: LEGACY_GROUP_REPLY_REVISION, delivery: "legacy" });
 const hubKey = (connection: HubConnection) => connection.identity.hubPublicKey ?? "";
 

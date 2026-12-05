@@ -13,6 +13,7 @@ import { attachGateway } from "../src/gateway/service.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import type { GroupPeerEndpoint, GroupPeerTransport } from "../src/hub/group-cross-host.js";
 import { HubServer } from "../src/hub/server.js";
+import { readGroupWorkItems } from "../src/hub/group-work-items.js";
 import { startHubControl } from "../src/hub/service.js";
 import { initializeHost } from "../src/host-cli/setup.js";
 import { runGroupAssignCommand, type GroupAssignOptions } from "../src/host-cli/group-assign.js";
@@ -109,20 +110,30 @@ afterEach(async () => {
   await rm(roomRoot, { recursive: true, force: true }); await rm(memberRoot, { recursive: true, force: true });
 });
 
-it("lets a cross-Host lead assign two members from its live room turn, then reviews and sends back a revision", async () => {
+it("lets a cross-Host lead complete one task and its rework while the other review stays open", async () => {
   const seen: string[] = [];
   let release!: () => void;
   const finish = new Promise<void>(resolve => { release = resolve; });
+  let releaseReview!: () => void;
+  const heldReview = new Promise<void>(resolve => { releaseReview = resolve; });
   const during: Record<string, unknown> = {};
   await project(async turn => {
     if (turn.text.includes("Review the submitted work")) {
-      if (submission(turn).includes("Test list collected")) during.otherSubmissionInReview = turn.text.includes("Release note v1");
-      if (submission(turn).includes("Release note v1")) {
+      const result = submission(turn);
+      if (result.includes("Test list collected")) {
+        during.otherSubmissionInReview = turn.text.includes("Release note v1");
+        await until(() => seen.includes("held writer review"));
+        seen.push("revise reviewer");
+        return { text: "[revise] Include the failed login case." };
+      }
+      if (result.includes("Release note v1")) {
         // A review step answers in its reply; it cannot fan out.
         during.reviewAssign = (await failure(assignAs("lead", { to: "Reviewer", text: "x", "context-message": contextOf(turn), "request-id": "from-review" }))).code;
+        seen.push("held writer review");
+        await heldReview;
         seen.push("revise writer"); return { text: "[revise] Add the version number." };
       }
-      seen.push(submission(turn).includes("Release note v2") ? "accept writer" : submission(turn).includes("Test list collected") ? "accept reviewer" : "unexpected review");
+      seen.push(result.includes("Release note v2") ? "accept writer" : result.includes("Test list with failed login") ? "accept reviewer" : "unexpected review");
       return { text: "Accepted." };
     }
     // An ordinary remote room input in the lead's own member session.
@@ -145,13 +156,42 @@ it("lets a cross-Host lead assign two members from its live room turn, then revi
       if (submission(turn).includes("Add the version number")) { seen.push("writer revised"); return { text: "Release note v2 with version 1.7.1." }; }
       seen.push("writer started"); return { text: "Release note v1." };
     },
-    reviewer: async () => { seen.push("reviewer started"); return { text: "Test list collected." }; },
+    reviewer: async turn => {
+      if (submission(turn).includes("Include the failed login case")) { seen.push("reviewer revised"); return { text: "Test list with failed login." }; }
+      seen.push("reviewer started"); return { text: "Test list collected." };
+    },
   });
 
   const post = await ownerPost(group.id, "kickoff", "@Lead split this: Writer drafts, Reviewer collects tests.", [lead.memberKey]);
   await until(() => seen.includes("writer started") && seen.includes("reviewer started"));
   release();
-  await until(() => seen.includes("accept writer") && seen.includes("accept reviewer"), 30_000);
+  try {
+    await until(() => seen.includes("accept reviewer"), 30_000);
+    const read = async () => (await readGroupWorkItems(room.store, "owner", group.id, { projectTasks: "1" })).sections
+      .flatMap(section => section.items.filter(item => item.kind === "project"));
+    await until(async () => (await read()).some(item => item.worker.key === "local:reviewer" && item.status === "done"));
+    expect(await read()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ worker: { key: "local:writer", name: "Writer" }, stage: "review", status: "ready_for_review", revision: 0 }),
+      expect.objectContaining({ worker: { key: "local:reviewer", name: "Reviewer" }, stage: "review", status: "done", revision: 1,
+        lead: expect.objectContaining({ key: lead.memberKey, name: "Lead", hostName: expect.any(String) }) }),
+    ]));
+    expect(seen).toContain("held writer review");
+    expect(seen).not.toContain("revise writer");
+
+    const held = (await read()).find(item => item.worker.key === "local:writer")!;
+    const question = await room.store.db.get<{ id: string; request_id: string }>(
+      "SELECT id,request_id FROM group_remote_questions WHERE source_message_id=? AND member_key=?", [held.latestMessageId, lead.memberKey]);
+    // Simulate losing a peer's acceptance receipt after delivery. Retrying the
+    // same phase asks the existing peer before sending a new delivery.
+    await room.store.db.run("UPDATE group_remote_questions SET status='uncertain' WHERE id=?", [question!.id]);
+    expect((await read()).find(item => item.id === held.id)).toMatchObject({ status: "delivery_uncertain", retryQuestionId: question!.id });
+    await room.crossHostGroups.reconcileOrRetryQuestion("owner", group.id, question!.id);
+    const reconciled = (await read()).find(item => item.id === held.id);
+    expect(reconciled?.status).toBe("ready_for_review");
+    expect(reconciled?.retryQuestionId).toBeUndefined();
+    expect(await member.store.db.get("SELECT COUNT(*) AS n FROM group_mail_inbox WHERE request_id=?", [question!.request_id])).toEqual({ n: 1 });
+  } finally { releaseReview(); }
+  await until(() => seen.includes("accept writer"), 30_000);
 
   expect(during.conversationKey).toBe(buildCoreConversationKey(lead.sessionId));
   expect(during.peerTasks).toEqual({ n: 0 });
@@ -160,7 +200,7 @@ it("lets a cross-Host lead assign two members from its live room turn, then revi
   expect(during.leadStillLive).toEqual({ status: "pending", dispatched: 1 });
   expect(during.reviewAssign).toBe("group_task_use_review_reply");
   expect(during.otherSubmissionInReview).toBe(false);
-  expect([...seen].sort()).toEqual(["accept reviewer", "accept writer", "reviewer started", "revise writer", "writer revised", "writer started"]);
+  expect([...seen].sort()).toEqual(["accept reviewer", "accept writer", "held writer review", "reviewer revised", "reviewer started", "revise reviewer", "revise writer", "writer revised", "writer started"]);
   expect(seen.indexOf("writer revised")).toBeGreaterThan(seen.indexOf("revise writer"));
   expect(seen.indexOf("accept writer")).toBeGreaterThan(seen.indexOf("writer revised"));
 
@@ -170,13 +210,13 @@ it("lets a cross-Host lead assign two members from its live room turn, then revi
     [lead.memberKey, "local:writer", "lead-writer", post], [lead.memberKey, "local:reviewer", "lead-reviewer", post]]);
   const readSteps = () => room.store.db.all<{ task_id: string; stage: string; status: string }>(
     "SELECT s.task_id,s.stage,h.status FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id ORDER BY h.rowid");
-  await until(async () => { const all = await readSteps(); return all.length === 6 && all.every(step => step.status === "answered"); });
+  await until(async () => { const all = await readSteps(); return all.length === 8 && all.every(step => step.status === "answered"); });
   const steps = await readSteps();
   expect(steps.filter(step => step.task_id === created[0]!.id).map(step => step.stage)).toEqual(["work", "review", "revision", "review"]);
-  expect(steps.filter(step => step.task_id === created[1]!.id).map(step => step.stage)).toEqual(["work", "review"]);
+  expect(steps.filter(step => step.task_id === created[1]!.id).map(step => step.stage)).toEqual(["work", "review", "revision", "review"]);
   expect(steps.every(step => step.status === "answered")).toBe(true);
   // Reviews ran in the lead's own Host as signed project tasks.
-  expect(await member.store.db.get("SELECT COUNT(*) AS n FROM group_project_inbox")).toEqual({ n: 3 });
+  expect(await member.store.db.get("SELECT COUNT(*) AS n FROM group_project_inbox")).toEqual({ n: 4 });
 
   // After the lead's turn settled, neither Host accepts its old context.
   await until(async () => !!await room.store.db.get("SELECT 1 FROM group_remote_questions WHERE source_message_id=? AND answer_message_id IS NOT NULL", [post]));

@@ -346,6 +346,71 @@ it("tracks a project assignment through progress, a deferred result, review and 
   expect(items.filter(item => item.kind === "room" && item.handoffFrom)).toHaveLength(1);
 });
 
+it("shows separate project identities when one review stays open and another finishes rework", async () => {
+  const { readGroupWorkItems } = await import("../src/hub/group-work-items.js");
+  const root = await post("Ask Reviewer and Tester to handle separate deliverables.", ["a"]);
+  await turn("a", root, "[task] @Reviewer Draft the release note.\n[task] @Tester Verify the login flow.");
+  const [workA, workB] = await handoffs();
+  await turn("b", await line(workA!.line_message_id), "First draft.");
+  const reviewA = (await handoffs()).at(-1)!;
+  await hub.groupHandoffs.deliveryMessage("a", await line(reviewA.line_message_id));
+  await turn("c", await line(workB!.line_message_id), "Login succeeded.");
+  const reviewB = (await handoffs()).at(-1)!;
+  await turn("a", await line(reviewB.line_message_id), "[revise] Check an invalid password.");
+  const revisionB = (await handoffs()).at(-1)!;
+  const read = async (user: string, memberId?: string) => (await readGroupWorkItems(hub.store, user, room.id, { projectTasks: "1", memberId })).sections
+    .flatMap(section => section.items.flatMap(item => item.kind === "project" ? [{ ...item, phase: section.phase }] : []));
+  expect(await read("owner")).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      id: workA!.id, brief: "Draft the release note.", phase: "running", stage: "review", status: "reviewing",
+      lead: { key: "local:a", name: "Writer" }, worker: { key: "local:b", name: "Reviewer" }, latestMessageId: reviewA.line_message_id, revision: 0,
+    }),
+    expect.objectContaining({
+      id: workB!.id, phase: "running", stage: "revision", status: "revision_requested", revision: 1,
+      lead: { key: "local:a", name: "Writer" }, worker: { key: "local:c", name: "Tester" }, latestMessageId: revisionB.line_message_id,
+    }),
+  ]));
+  await turn("c", await line(revisionB.line_message_id), "Invalid credentials are rejected.");
+  const finalB = (await handoffs()).at(-1)!;
+  await turn("a", await line(finalB.line_message_id), "Accepted.");
+  const projects = await read("owner");
+  expect(projects).toHaveLength(2);
+  const b = projects.find(item => item.id === workB!.id);
+  expect(b).toMatchObject({ stage: "review", status: "done", phase: "closed", revision: 1 });
+  expect(await line(b!.replyMessageId!)).toMatchObject({ blocks: [{ type: "text", text: "Accepted." }] });
+  expect(projects.find(item => item.id === workA!.id)).toMatchObject({ stage: "review", status: "reviewing", phase: "running" });
+  expect((await read("owner", "local:c")).map(item => item.id)).toEqual([workB!.id]);
+
+  await hub.store.db.run("INSERT INTO users(id,name,role) VALUES('reader','Reader','member')");
+  await hub.store.db.run("INSERT INTO conversation_members VALUES(?,'user','reader',0)", [room.id]);
+  expect(await read("reader")).toHaveLength(2);
+  await hub.store.db.run("INSERT INTO message_deletions VALUES('reader',?,1)", [b!.replyMessageId]);
+  expect((await read("reader")).find(item => item.id === workB!.id)?.replyMessageId).toBeUndefined();
+  await hub.store.db.run("INSERT INTO message_deletions VALUES('reader',?,1)", [root.id]);
+  expect(await read("reader")).toEqual([]);
+  expect(await read("owner")).toHaveLength(2);
+});
+
+it("closes for the public review and leaves incomplete wrapped feedback unapproved", async () => {
+  const { readGroupWorkItems } = await import("../src/hub/group-work-items.js");
+  const root = await post("Review two changes.", ["a"]);
+  await turn("a", root, "[task] @Tester Check login.\n[task] @Reviewer Check logout.");
+  const [accepted, incomplete] = await handoffs();
+  await turn("c", await line(accepted!.line_message_id), "Login verified.");
+  const acceptedReview = (await handoffs()).at(-1)!;
+  await turn("a", await line(acceptedReview.line_message_id), "<creative_writing_mode>\n[revise] Internal example.\n</creative_writing_mode>Approved.\n> [revise] Quoted example.");
+  await turn("b", await line(incomplete!.line_message_id), "Logout verified.");
+  const incompleteReview = (await handoffs()).at(-1)!;
+  await turn("a", await line(incompleteReview.line_message_id), "<creative_writing_mode>Private reasoning.</creative_writing_mode>[revise]");
+  const projects = (await readGroupWorkItems(hub.store, "owner", room.id, { projectTasks: "1" })).sections
+    .flatMap(section => section.items.filter(item => item.kind === "project"));
+  expect(projects.find(item => item.id === accepted!.id)).toMatchObject({ stage: "review", status: "done", revision: 0 });
+  expect(projects.find(item => item.id === incomplete!.id)).toMatchObject({ stage: "review", status: "failed", revision: 0 });
+  expect(await handoffs()).toHaveLength(4);
+  const reviewReply = await hub.store.db.get<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE reply_to=? AND author_type='bot'", [acceptedReview.line_message_id]);
+  expect(JSON.parse(reviewReply!.blocks_json)[0].text).toBe("<creative_writing_mode>\n[revise] Internal example.\n</creative_writing_mode>Approved.\n> [revise] Quoted example.");
+});
+
 it("keeps two separately requested tasks for one worker distinct and suppresses repeated mentions after dispatch", async () => {
   const root = await post("Assign two independent checks.", ["a"]);
   await hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id='a'", [root.id]);

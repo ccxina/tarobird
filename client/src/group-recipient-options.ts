@@ -32,3 +32,16 @@ export function insertScopedGroupMention(draft: string, member: GroupRecipientOp
   const key = member.id.startsWith("remote:") ? member.id : `local:${member.id}`;
   return draft.replace(/[@＠][^\s@＠]*$/, `@${key} `);
 }
+
+export function scheduledSpeakerName(
+  botId: string | undefined, recipientKeys: readonly string[] | undefined,
+  recipients: readonly Pick<GroupRecipientOption, "id" | "label">[],
+  participants?: readonly { botId: string; name: string }[],
+): string | undefined {
+  if (!botId) return undefined;
+  const remote = recipientKeys?.find(key => key.startsWith("remote:"));
+  const speaker = remote ?? botId;
+  return recipients.find(option => option.id === speaker)?.label
+    ?? participants?.find(member => member.botId === speaker)?.name
+    ?? botId;
+}

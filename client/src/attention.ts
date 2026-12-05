@@ -1,30 +1,14 @@
-import type { CardElement, Message } from '../../src/client-protocol/index.js';
-import { nativeQuestionData } from './question-draft.js';
+import type { Message } from '../../src/client-protocol/index.js';
+import { pendingCardActionKind, type PendingCardActionKind } from '../../src/client-protocol/message-clear.js';
 
 /** A local projection of an actionable request, never of a running turn. */
-export type MessageAttention = { kind: 'question' | 'approval'; at: number };
+export type MessageAttention = { kind: PendingCardActionKind; at: number };
 
-/** Resolved cards drop or disable their actions. Do not infer completion from
- * message status: a complete message can still contain a live question. */
+/** Resolved cards drop or disable their actions. A completed message can
+ * still contain an unresolved question. */
 export function messageAttention(message: Message): MessageAttention | undefined {
   if (message.authorType !== 'bot' || message.forwardedFrom || message.status === 'deleted' || message.status === 'error') return;
-  let kind: MessageAttention['kind'] | undefined;
-  const visit = (elements: CardElement[]) => {
-    for (const element of elements) {
-      if (element.disabled) continue;
-      if (element.type === 'form' && nativeQuestionData(element)
-        && element.children?.some((child) => child.type === 'button' && child.name === 'askq_submit' && child.actionId && !child.disabled && !child.url)) kind = 'question';
-      if (element.type === 'button' && element.actionId && !element.url) {
-        const value = element.value;
-        if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.requestId === 'string' && value.requestId) {
-          if (value.cctb_lark === 'ask_user_question' && value.action === 'form_submit') kind = 'question';
-          if (!kind && value.cctb_lark === 'approval' && ['allow_once', 'allow_session', 'deny'].includes(String(value.decision))) kind = 'approval';
-        }
-      }
-      visit(element.children ?? []);
-    }
-  };
-  for (const block of message.blocks) if (block.type === 'card') visit(block.elements);
+  const kind = pendingCardActionKind(message.blocks);
   return kind ? { kind, at: message.createdAt } : undefined;
 }
 

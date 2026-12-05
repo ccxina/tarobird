@@ -68,5 +68,92 @@ for (const phone of [false, true]) {
         await rm(root, { recursive: true, force: true });
       }
     });
+
+    test("sends to the selected lead and follows two project items through independent review and rework", async ({ page }) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "group-project-items-"));
+      const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+      try {
+        await hub.profile.update({ name: "创作主机", revision: (await hub.profile.read()).revision });
+        await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('lead','统筹','fixture',1),('writer','文案','fixture',1),('tester','测试','fixture',1)");
+        const group = await hub.store.createConversation("owner", ["lead", "writer", "tester"], "发布项目", "project", { type: "group" });
+        await page.goto(hub.url);
+        await page.getByLabel("主机名称", { exact: true }).fill("创作主机");
+        await preparePairing(page, hub);
+        await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+        await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+        await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+        await waitForClientOnline(page);
+        await selectConversation(page, group.title);
+        await page.getByRole("button", { name: "打开全群事项", exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: "群组活动", exact: true });
+        const work = dialog.getByRole("region", { name: "全群事项", exact: true });
+        await work.getByRole("button", { name: "请负责人分派任务", exact: true }).click();
+        await work.getByRole("combobox", { name: "负责人", exact: true }).selectOption("lead");
+        await work.getByRole("textbox", { name: "项目请求", exact: true }).fill("请文案起草发布说明，请测试检查登录。");
+        const screenshot = async (surface: string) => {
+          if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
+            await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-project-${surface}-${phone ? "phone" : "desktop"}.png`) });
+          }
+        };
+        await screenshot("kickoff");
+        await work.getByRole("button", { name: "发送请求", exact: true }).click();
+        await expect(work.getByText(/请求已加入发送队列/)).toBeVisible();
+        const original = () => hub.store.db.get<{ id: string; group_recipient_keys_json: string }>(
+          "SELECT id,group_recipient_keys_json FROM messages WHERE conversation_id=? AND author_type='user' AND client_msg_id LIKE 'project_%'",
+          [group.id]);
+        await expect.poll(async () => (await original())?.group_recipient_keys_json).toBe('["local:lead"]');
+        const request = (await original())!.id;
+        const reply = async (botId: string, replyTo: string, text: string) => {
+          await hub.store.publishBotMessage(botId, { conversationId: group.id, replyTo, status: "complete", blocks: [{ type: "text", text }] });
+          await hub.store.acknowledgeDelivery(botId, replyTo, { outcome: "completed" });
+          await hub.groupHandoffs.localTurnSettled(botId, replyTo, { outcome: "completed" });
+        };
+        const latest = async (taskId: string) => (await hub.store.db.get<{ line_message_id: string }>(
+          `SELECT handoff.line_message_id FROM group_project_task_steps step JOIN group_handoffs handoff ON handoff.id=step.handoff_id
+           WHERE step.task_id=? ORDER BY handoff.rowid DESC LIMIT 1`, [taskId]))!;
+        await reply("lead", request, "[task] @文案 起草发布说明\n[task] @测试 检查登录");
+        const tasks = await hub.store.db.all<{ id: string; worker_key: string }>(
+          "SELECT id,worker_key FROM group_project_tasks WHERE input_id=? ORDER BY worker_key", [request]);
+        expect(tasks.map(task => task.worker_key)).toEqual(["local:tester", "local:writer"]);
+        const [b, a] = tasks;
+        await reply("writer", (await latest(a!.id)).line_message_id, "发布说明初稿。");
+        // The lead starts reviewing A and leaves that turn open while B enters and completes a separate review.
+        await hub.groupHandoffs.deliveryMessage("lead", await hub.store.messageForUser("owner", (await latest(a!.id)).line_message_id));
+        await reply("tester", (await latest(b!.id)).line_message_id, "登录正常。");
+        const aRow = work.getByRole("button", { name: /起草发布说明.*验收中/ });
+        const bRow = work.getByRole("button", { name: /检查登录.*待负责人验收/ });
+        await expect(aRow).toBeVisible({ timeout: 12_000 });
+        await expect(bRow).toBeVisible();
+        await reply("lead", (await latest(b!.id)).line_message_id, "[revise] 增加错误密码的测试。");
+        await expect(work.getByRole("button", { name: /检查登录.*待返工/ })).toBeVisible({ timeout: 12_000 });
+        await reply("tester", (await latest(b!.id)).line_message_id, "错误密码会按预期显示提醒。");
+        await reply("lead", (await latest(b!.id)).line_message_id, "验收通过。");
+        const finished = work.getByRole("region", { name: "已关闭", exact: true }).getByRole("button", { name: /检查登录.*验收完成/ });
+        await expect(finished).toBeVisible({ timeout: 12_000 });
+        await expect(aRow).toBeVisible();
+        await finished.click();
+        await expect(work.getByText("返工轮次", { exact: true }).locator("..")).toContainText("1");
+        await expect(work.getByRole("button", { name: "查看本阶段回复", exact: true })).toBeVisible();
+        await screenshot("items");
+        await work.getByRole("button", { name: "查看本阶段回复", exact: true }).click();
+        await expect(dialog).toBeHidden();
+        await expect(page.getByRole("main").getByText("验收通过。", { exact: true })).toBeVisible();
+
+        const approval = await hub.store.publishBotMessage("lead", { conversationId: group.id, replyTo: request, status: "complete",
+          blocks: [{ type: "card", title: "确认查看登录日志", elements: [{ type: "button", text: "允许此次", actionId: "allow", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }] }] });
+        await page.getByRole("button", { name: "1 项待处理请求", exact: true }).click();
+        const dock = page.getByRole("dialog", { name: "群组待处理请求", exact: true });
+        await expect(dock.getByText("确认查看登录日志", { exact: true })).toBeVisible();
+        await screenshot("approval");
+        await dock.getByRole("button", { name: "允许此次", exact: true }).click();
+        await expect.poll(async () => (await hub.store.db.get<{ count: number }>("SELECT COUNT(*) AS count FROM action_deliveries WHERE bot_id='lead' AND conversation_id=?", [group.id]))?.count).toBe(1);
+        await hub.store.publishBotMessage("lead", { id: approval.id, conversationId: group.id, blocks: [{ type: "text", text: "已处理。" }] });
+        await expect(dock.getByText("当前没有待处理的群组请求", { exact: true })).toBeVisible();
+      } finally {
+        await page.close();
+        await hub.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 }

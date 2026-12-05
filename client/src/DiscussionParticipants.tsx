@@ -3,7 +3,8 @@ import { AtSign, Check, ChevronDown } from "lucide-react";
 import { z } from "zod";
 import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
-import { Avatar } from "./Avatar.js";
+import { GroupMemberAvatar } from "./GroupMemberAvatar.js";
+import type { RemoteGroupAvatarMember } from "../../src/client-protocol/group-members.js";
 import { t } from "./i18n.js";
 
 /** Per-conversation drafting preference, separate from ordinary @ recipients. */
@@ -34,7 +35,7 @@ export function useDiscussionParticipants(connection: HubConnection, conversatio
 }
 
 export function DiscussionParticipants({ members, selected, change, locked, disabled, phone = false }: {
-  members: { id: string; name: string }[]; selected: string[]; change: (ids: string[]) => void; locked: boolean; disabled: boolean; phone?: boolean;
+  members: { id: string; name: string; portrait?: RemoteGroupAvatarMember }[]; selected: string[]; change: (ids: string[]) => void; locked: boolean; disabled: boolean; phone?: boolean;
 }) {
   const [open, setOpen] = useState(false), trigger = useRef<HTMLButtonElement>(null);
   const summary = selected.length === members.length ? t("全员") : t("已选 {0} 位", selected.length);
@@ -43,7 +44,7 @@ export function DiscussionParticipants({ members, selected, change, locked, disa
     {open && <CreationDialog title={t("可发言的 Bot")} closeLabel={t("关闭发言选择")} close={() => setOpen(false)} returnFocus={trigger} showHost={false} className="discussion-participants-dialog">
       <p className="creation-help">{t("勾选表示可以参与，不要求每条消息都回复；发言仍遵循群聊顺序。")}</p>
       {locked ? <p className="creation-help" role="status">{t("本次讨论已开始，参与者已固定；停止后可重新选择。")}</p> : <div className="discussion-participant-actions"><button type="button" onClick={() => change(members.map(bot => bot.id))}>{t("全选")}</button><button type="button" onClick={() => change([])}>{t("清空选择")}</button></div>}
-      <div className="mobile-chat-action-list">{members.map(bot => <button key={bot.id} type="button" role="checkbox" aria-checked={selected.includes(bot.id)} aria-label={bot.name} disabled={locked} onClick={() => change(selected.includes(bot.id) ? selected.filter(id => id !== bot.id) : [...selected, bot.id])}><span className="recipient-check" aria-hidden="true">{selected.includes(bot.id) && <Check size={14}/>}</span><Avatar kind="bot" id={bot.id} name={bot.name} size={24}/><span>{bot.name}</span></button>)}</div>
+      <div className="mobile-chat-action-list">{members.map(bot => <button key={bot.id} type="button" role="checkbox" aria-checked={selected.includes(bot.id)} aria-label={bot.name} disabled={locked} onClick={() => change(selected.includes(bot.id) ? selected.filter(id => id !== bot.id) : [...selected, bot.id])}><span className="recipient-check" aria-hidden="true">{selected.includes(bot.id) && <Check size={14}/>}</span><GroupMemberAvatar memberKey={bot.id} portrait={bot.portrait} name={bot.name} size={24}/><span>{bot.name}</span></button>)}</div>
       <footer className="rename-conversation-actions"><button type="button" className="primary" onClick={() => setOpen(false)}>{t("完成")}</button></footer>
     </CreationDialog>}
   </>;

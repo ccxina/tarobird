@@ -545,7 +545,7 @@ export class BotMessages {
       const context = async () => {
         const row = await this.store.db.get<{ conversation_id: string; bot_source_json: string | null }>("SELECT m.conversation_id, m.bot_source_json FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND d.bot_id=? AND d.status='pending' AND d.dispatched=1", [input.contextMessage!, sourceBot]);
         if (!row) throw new HubError("bot_message_context_not_active", 403);
-        if (await this.store.db.get("SELECT 1 FROM group_discussion_turns WHERE input_message_id=?", [input.contextMessage!])) throw new HubError("group_discussion_bot_messages_blocked", 403);
+        if (await this.store.db.get("SELECT 1 FROM group_discussion_turns WHERE input_message_id=? UNION ALL SELECT 1 FROM group_discussion_peer_inbox WHERE message_id=? LIMIT 1", [input.contextMessage!, input.contextMessage!])) throw new HubError("group_discussion_bot_messages_blocked", 403);
         return row;
       };
       // Recheck at admission, after awaited preparation. A valid turn at API

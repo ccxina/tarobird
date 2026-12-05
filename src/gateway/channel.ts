@@ -120,7 +120,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
     this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped) => {
-      const { teamworkTurn, ...message } = deliveryMessage;
+      const { teamworkTurn, groupSchedule, ...message } = deliveryMessage;
       if (this.shouldDeferNewInput?.()) return;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
       // Only an explicit Host delivery can create one of these scopes. A
@@ -148,13 +148,21 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       };
       // Only a Hub-dispatched turn record selects discussion execution, and only
       // for the conversation the Hub froze it for.
-      const discussion = groupDiscussion?.conversationId === conversation.id && conversation.type === "group" ? groupDiscussion : undefined;
+      const discussion = groupDiscussion?.conversationId === conversation.id &&
+        (conversation.type === "group" && !groupDiscussion.peer || conversation.type === "direct" && groupDiscussion.peer &&
+          !conversation.parentId && !conversation.ticket && !conversation.archived && !conversation.hidden && message.conversationId === conversation.id &&
+          message.botSource?.requestId === groupDiscussion.turnId && message.clientMsgId?.startsWith("gdpeer_"))
+        ? groupDiscussion : undefined;
       // Prefer the explicit Hub-stamped ticketNotice signal; when talking to an
       // older Hub, require the Hub-owned `tn_` clientMsgId prefix so caller-controlled
       // Bot-message request IDs (`bm_*`) can never spoof a Host ticket notice.
       const resolvedTicketNotice = typeof ticketNotice === "boolean"
         ? ticketNotice
         : message.authorType === "user" && !!message.botSource && /^tn_/.test(message.clientMsgId ?? "") && /^tk_/.test(message.botSource.requestId);
+      // A Hub-stamped firing of this Bot's own group schedule: the creator's
+      // ordinary room post, never a task, discussion, delegated or ticket turn.
+      const scheduled = groupSchedule && conversation.type === "group" && !conversation.ticket && message.conversationId === conversation.id
+        && message.authorType === "user" && !message.botSource && !agentBus && !groupDiscussion && !groupTask && !teamworkTurn ? groupSchedule : undefined;
       const turnContext = { conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot: queueSlot && !groupTask, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), groupTaskBinding: undefined as Conversation | undefined, admit: groupTask ? undefined : admit, turnConfigReady, turnOutcome: undefined as DeliveryTurnOutcome | undefined };
       const task = withChannelProfile("gateway", () => context.run(turnContext, async () => {
         let releaseGroupTaskSlot: (() => void) | undefined;
@@ -176,6 +184,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           executed = true;
           const cancelled = { turnOutcome: { outcome: "cancelled" } };
           if (groupTask?.controller.signal.aborted) return cancelled;
+          if (groupDiscussion && !discussion) throw new Error("group_discussion_invalid_delivery_scope");
           if (groupSession?.peerTask && !groupTask) throw new Error("group_task_invalid_delivery_scope");
           if (groupTask) {
             const target = groupTask.memberConversationId;
@@ -213,7 +222,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           const { replyToMessageId: _quoted, ...unquoted } = incoming;
           const normalized: NormalizedMessage = groupTask ? { ...incoming, groupTask, mentionedBot: true }
             : discussion ? { ...unquoted, content: groupDiscussionPrompt(discussion), mentionedBot: true, groupDiscussion: discussion }
-            : { ...incoming, ...(agentBus ? { agentBus } : {}) };
+            : { ...incoming, ...(agentBus ? { agentBus } : {}), ...(scheduled ? { groupSchedule: scheduled } : {}) };
           if (message.replyTo) {
             const parent = await this.message(message.replyTo);
             if (parent.conversationId === conversation.id) {
@@ -566,10 +575,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // Hub-owned ticket marker, per-conversation model/effort overrides (#343), and conversation-pinned folder:
     // the Bot's own config.json stays unchanged.
     const model = settingsConversation.ticket?.model?.trim()
-      || (this.transport.options.engine === "pi" ? undefined : settingsConversation.modelOverrides?.[this.transport.options.botId]?.trim())
+      || (this.transport.options.engine === "pi" ? undefined : (conversation.modelOverrides?.[this.transport.options.botId] ?? settingsConversation.modelOverrides?.[this.transport.options.botId])?.trim())
       || undefined;
     const effort = settingsConversation.ticket?.effort
-      || (this.transport.options.engine === "pi" ? undefined : settingsConversation.effortOverrides?.[this.transport.options.botId])
+      || (this.transport.options.engine === "pi" ? undefined : (conversation.effortOverrides?.[this.transport.options.botId] ?? settingsConversation.effortOverrides?.[this.transport.options.botId]))
       || undefined;
     const workspace = settingsConversation.ticket?.workspace
       ?? (sessionOverride ? sessionOverride.workspacePath : settingsConversation.workspacePath);

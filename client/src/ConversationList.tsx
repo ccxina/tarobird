@@ -217,7 +217,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     // Nested rows show a preview only when there is one: the parent row already
     // carries the Bot's model/engine, so children do not repeat it (or "独立话题").
     const draftPreview = listDraftPreview(c, conversations, drafts, !!inbox || !effectiveFiltered && !!topicFolds.collapsed.has(c.id));
-    const detail = draftPreview ? <DraftPreviewText text={draftPreview}/> : inbox ? (inbox.preview ? <ReferencePreview text={inbox.previewTopic ? t("{0}：{1}", inbox.previewTopic, inbox.preview) : inbox.preview}/> : t("暂无消息")) : activity[c.id]?.preview ? <ReferencePreview text={conversationPreview(conversationActivityPreview(activity[c.id]))}/> : nested ? undefined : c.parentId ? t("独立话题") : c.type === "group" ? t("{0} 个话题 · {1} 个 Bot", children.length, c.botIds.length) : bot?.model || bot?.engine || "TaroBird";
+    const detail = draftPreview ? <DraftPreviewText text={draftPreview}/> : inbox ? (inbox.preview ? <ReferencePreview text={inbox.previewTopic ? t("{0}：{1}", inbox.previewTopic, inbox.preview) : inbox.preview}/> : t("暂无消息")) : activity[c.id]?.preview ? <ReferencePreview text={conversationPreview(conversationActivityPreview(activity[c.id]))}/> : nested ? undefined : c.parentId ? t("独立话题") : c.type === "group" ? t("{0} 个话题 · {1} 个 Bot", children.length, c.botIds.length + (c.remoteMemberCount ?? c.remoteAvatarMembers?.length ?? 0)) : bot?.model || bot?.engine || "TaroBird";
     // Inbox rows put the host label on this preview line, so it never narrows the title line.
     const preview = (parentName || detail) && <small>{parentName && `${parentName} · `}{detail}</small>;
     // A folded ADHD group must still expose requests in its hidden topics.

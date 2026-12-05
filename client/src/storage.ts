@@ -151,7 +151,7 @@ export interface Cache extends DBSchema {
   conversationDrafts: { key: string; value: StoredConversationDraft; indexes: { size: number; active: number; fileCount: number; reply: string } };
   settings: { key: string; value: Identity | Preferences | SignedNetworkManifest | string };
   conversations: { key: string; value: Conversation };
-  messages: { key: string; value: Message & { activitySeq?: number; activityAt?: number }; indexes: { conversation: string; status: Message["status"] } };
+  messages: { key: string; value: Message & { activitySeq?: number; activityAt?: number; sourceRead?: true }; indexes: { conversation: string; status: Message["status"] } };
   activity: { key: string; value: ConversationActivity };
   attachmentData: { key: string; value: Blob | { bytes: ArrayBuffer; type: string } };
   attachmentMeta: { key: string; value: { size: number; accessed: number } };
@@ -176,7 +176,7 @@ function workbenchChange(value: unknown): { scope: string; ids: string[] } | und
 }
 const siblingCaches = new Map<string, Set<ClientCache>>();
 function stripMessageMeta(raw: Cache["messages"]["value"]): Message {
-  const { activitySeq: _seq, activityAt: _at, ...message } = raw;
+  const { activitySeq: _seq, activityAt: _at, sourceRead: _sourceRead, ...message } = raw;
   return message;
 }
 function messageInvalidation(value: unknown): { conversationId?: string } | undefined {
@@ -1621,6 +1621,20 @@ export class ClientCache {
     if (!current) await store.put(value);
     await tx.done; return current ?? value;
   }
+  async seedVisibleMessage(value: Message): Promise<boolean> {
+    // An authenticated detail read can precede sync. Keep any canonical
+    // update or personal deletion that arrived first. Do not advance cursors.
+    const tx = await this.write(["conversations", "messages"]);
+    const conversation = await tx.objectStore("conversations").get(value.conversationId);
+    const messages = tx.objectStore("messages");
+    const current = await messages.get(value.id);
+    const visible = conversation?.type === "group" && !conversation.hidden
+      && (current ? current.conversationId === value.conversationId && current.status !== "deleted" : value.status !== "deleted");
+    if (visible && !current) await messages.put({ ...value, sourceRead: true });
+    await tx.done;
+    if (visible && !current) this.notifyMessageMutation(value.conversationId);
+    return visible;
+  }
   peekMessages(conversationId: string): readonly Message[] | undefined {
     if (this.closed) return undefined;
     this.ensureMessageChannel();
@@ -1975,15 +1989,16 @@ export class ClientCache {
         const delta = messageStreamSchema.parse(event.payload), previous = await tx.objectStore("messages").get(delta.messageId);
         if (!previous || previous.conversationId !== event.conversationId) throw new Error("stream_base_missing");
         const message = applyMessageDelta(previous, delta);
-        if (message !== previous) {
-          await tx.objectStore("messages").put({ ...message, activitySeq: event.seq, activityAt: Math.max(event.at, message.createdAt) }); applied = message;
-          const questions = activeQuestionDrafts(message);
-          if (questions.size || activeQuestionDrafts(previous).size) await this.pruneQuestionDrafts(tx, message.id, questions);
+        if (message !== previous || previous.sourceRead && delta.version === previous.version) {
+          const canonical = message === previous ? stripMessageMeta(previous) : message;
+          await tx.objectStore("messages").put({ ...canonical, activitySeq: event.seq, activityAt: Math.max(event.at, canonical.createdAt) }); applied = canonical;
+          const questions = activeQuestionDrafts(canonical);
+          if (questions.size || activeQuestionDrafts(previous).size) await this.pruneQuestionDrafts(tx, canonical.id, questions);
           const activity = await this.projectedActivity(tx, event.conversationId);
           advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage);
-          this.projectAttention(activity, message);
-          projectReply(activity, message, Math.max(event.at, message.createdAt));
-          Object.assign(activity, projectConversationPreview(message, event.seq)); activity.at = Math.max(activity.at, event.at, message.createdAt); activity.lastContentSeq = event.seq;
+          this.projectAttention(activity, canonical);
+          projectReply(activity, canonical, Math.max(event.at, canonical.createdAt));
+          Object.assign(activity, projectConversationPreview(canonical, event.seq)); activity.at = Math.max(activity.at, event.at, canonical.createdAt); activity.lastContentSeq = event.seq;
           await tx.objectStore("activity").put(activity, event.conversationId);
         }
       }
@@ -1991,9 +2006,9 @@ export class ClientCache {
         const message = messageSchema.parse(event.payload);
         if (message.conversationId !== event.conversationId) throw new Error("message_conversation_mismatch");
         const old = await tx.objectStore("messages").get(message.id);
-        if (!old || message.version > old.version) {
+        if (!old || message.version > old.version || old.sourceRead && message.version === old.version) {
           const planActivity = event.kind === "message.updated" ? runPlanActivity(message) : undefined;
-          const contentChanged = !planActivity && (!old || message.authorType !== "user");
+          const contentChanged = !planActivity && (!old || old.sourceRead || message.authorType !== "user");
           const contentAt = Math.max(event.at, message.createdAt);
           await tx.objectStore("messages").put({
             ...message,
@@ -2019,7 +2034,7 @@ export class ClientCache {
           if (message.status !== "deleted" && old && message.authorType === "user" && old.activitySeq !== undefined && old.activitySeq === activity.lastContentSeq) {
             Object.assign(activity, projectConversationPreview(message, activity.lastContentSeq));
           }
-          if (!planActivity && message.authorType === "bot" && ["complete", "error"].includes(message.status) && (!old || old.status === "streaming" || old.status === "pending")) activity.unread[message.id] = event.seq;
+          if (!planActivity && message.authorType === "bot" && ["complete", "error"].includes(message.status) && (!old || old.sourceRead || old.status === "streaming" || old.status === "pending")) activity.unread[message.id] = event.seq;
           if (message.status === "deleted" && old?.status !== "deleted") {
             delete activity.unread[message.id];
             draftChanged = await this.pruneDeletedReply(tx, message.id);

@@ -1,3 +1,4 @@
+import { GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileResponseSchema, groupDiscussionPeerReceiptSchema, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { GROUP_MAIL_ASSIGN_ROUTE, groupMailAssignResultSchema, type GroupMailAssign, type GroupMailAssignResult } from "../client-protocol/group-assign.js";
@@ -43,7 +44,7 @@ import {
   type RemoteGroupQuestionStatus,
   type SwitchGroupMemberSessionInput,
 } from "../client-protocol/group-members.js";
-import { fitRoomContext, legacyRoomJoinKey, mayDeliverRoomHandoff, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
+import { DISCUSSION_TRANSCRIPT_ALLOWED, DISCUSSION_TRANSCRIPT_JOINS, fitRoomContext, legacyRoomJoinKey, mayDeliverRoomHandoff, roomTranscriptText, unreadRoomContext } from "./group-room-context.js";
 import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { BOT_AVATAR_DEFAULT_PREFIX } from "./bot-avatar-default.js";
 import { certificateAuthority, loopback } from "./network-peer.js";
@@ -81,12 +82,14 @@ export type GroupPeerTransport = (
   routePath: string,
   headers: Record<string, string>,
   body?: string,
+  signal?: AbortSignal,
 ) => Promise<PeerFetchResult>;
 
 type GrantRecord = { sourceKey: string; sourceBot: string; targetBot: string; revoked: boolean };
 
 const PEER_CLOCK_SKEW_MS = 60_000;
 const PEER_TIMEOUT_MS = 10_000;
+const DISCUSSION_PEER_TIMEOUT_MS = 12_000;
 const SENDING_SWEEP_GRACE_MS = 1_000;
 export const MAX_GROUP_MAIL_REQUEST_BYTES = 2 * MAX_FRAME_BYTES;
 const MAX_GROUP_MAIL_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -169,7 +172,9 @@ function sendRouteHttp(
   body: string | undefined,
   tls: PeerTls,
   allowLoopback: boolean,
+  signal?: AbortSignal,
 ): Promise<PeerFetchResult> {
+  signal?.throwIfAborted();
   const base = new URL(route.url);
   const isHttps = base.protocol === "https:";
   const isHttp = base.protocol === "http:";
@@ -233,7 +238,7 @@ function sendRouteHttp(
       let size = 0;
       res.on("data", (chunk: Buffer) => {
         size += chunk.length;
-        if (size > MAX_GROUP_MAIL_RESPONSE_BYTES) {
+        if (size > (routePath === GROUP_DISCUSSION_PEER_FILE_ROUTE ? GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT : MAX_GROUP_MAIL_RESPONSE_BYTES)) {
           res.destroy();
           finish(new HubError("group_peer_response_too_large", 502));
           return;
@@ -258,13 +263,13 @@ function sendRouteHttp(
           ...(ca ? { ca } : {}),
           ...peerTlsOptions(tls),
           ...lookupOption,
-          headers: reqHeaders,
+          headers: reqHeaders, signal,
         }, onResponse)
       : httpRequest(targetUrl, {
           method,
           agent: false,
           ...lookupOption,
-          headers: reqHeaders,
+          headers: reqHeaders, signal,
         }, onResponse);
 
     const timer = setTimeout(() => req.destroy(new HubError("group_peer_timeout", 504)), PEER_TIMEOUT_MS);
@@ -280,7 +285,9 @@ async function defaultPeerTransport(
   routePath: string,
   headers: Record<string, string>,
   body?: string,
+  signal?: AbortSignal,
 ): Promise<PeerFetchResult> {
+  signal?.throwIfAborted();
   const allowLoopback = peer.allowLoopback === true;
   const candidateRoutes: Route[] = peer.routes?.length
     ? orderedRoutes(peer.routes)
@@ -293,8 +300,9 @@ async function defaultPeerTransport(
   if (allowLoopback && candidateRoutes.every((r) => new URL(r.url).protocol === "http:")) {
     let lastError: unknown;
     for (const route of candidateRoutes) {
+      signal?.throwIfAborted();
       try {
-        return await sendRouteHttp(route, method, routePath, headers, body, {}, true);
+        return await sendRouteHttp(route, method, routePath, headers, body, {}, true, signal);
       } catch (err) {
         lastError = err;
         if (method === "POST") throw err;
@@ -308,15 +316,16 @@ async function defaultPeerTransport(
   if (method === "GET") {
     let lastError: unknown = new HubError("peer_host_offline", 503);
     for (const route of candidateRoutes) {
+      signal?.throwIfAborted();
       for (let attempt = 0; ; attempt++) {
         try {
           const { pin, cached } = await peerPin(peer.publicKey, route, async (probePath, tls) => {
-            const res = await sendRouteHttp(route, "GET", probePath, {}, undefined, tls, allowLoopback);
+            const res = await sendRouteHttp(route, "GET", probePath, {}, undefined, tls, allowLoopback, signal);
             if (res.status !== 200) throw new HubError("tls_identity_unavailable", res.status);
             return res.json;
           });
           try {
-            return await sendRouteHttp(route, method, routePath, headers, body, { pin }, allowLoopback);
+            return await sendRouteHttp(route, method, routePath, headers, body, { pin }, allowLoopback, signal);
           } catch (error) {
             if (error instanceof TlsPinMismatch) {
               forgetPeerPin(peer.publicKey, route);
@@ -340,9 +349,10 @@ async function defaultPeerTransport(
     let cached = false;
     let lastProbeError: unknown;
     for (const route of candidateRoutes) {
+      signal?.throwIfAborted();
       try {
         ({ pin, cached } = await peerPin(peer.publicKey, route, async (probePath, tls) => {
-          const res = await sendRouteHttp(route, "GET", probePath, {}, undefined, tls, allowLoopback);
+          const res = await sendRouteHttp(route, "GET", probePath, {}, undefined, tls, allowLoopback, signal);
           if (res.status !== 200) throw new HubError("tls_identity_unavailable", res.status);
           return res.json;
         }));
@@ -354,7 +364,7 @@ async function defaultPeerTransport(
     }
     if (!chosen) throw lastProbeError ?? new HubError("peer_host_offline", 503);
     try {
-      return await sendRouteHttp(chosen, method, routePath, headers, body, { pin }, allowLoopback);
+      return await sendRouteHttp(chosen, method, routePath, headers, body, { pin }, allowLoopback, signal);
     } catch (error) {
       if (error instanceof TlsPinMismatch) {
         forgetPeerPin(peer.publicKey, chosen);
@@ -567,10 +577,44 @@ export class HubCrossHostGroups {
     return peer;
   }
 
-  private async callPeer(peer: GroupPeerEndpoint, method: "GET" | "POST", routePath: string, body?: unknown): Promise<PeerFetchResult> {
+  async exchangeDiscussionTurn(target: { hostId: string; publicKey: string }, input: GroupDiscussionPeerRequest) {
+    const peer = await this.findPeer(target.hostId);
+    if (!peer || peer.publicKey !== target.publicKey) throw new HubError("group_discussion_remote_unreachable", 503);
+    const response = await this.callPeer(peer, "POST", GROUP_DISCUSSION_PEER_ROUTE, input, AbortSignal.timeout(DISCUSSION_PEER_TIMEOUT_MS));
+    if (response.status === 200) return groupDiscussionPeerReceiptSchema.parse(response.json);
+    const code = (response.json as { error?: unknown } | undefined)?.error;
+    if (code === "group_discussion_worker_update_required") throw new HubError(code, 409);
+    if (response.status === 404 && code === "not_found") throw new HubError("group_discussion_remote_host_update_required", 409);
+    if (response.status === 403 || response.status === 404 || response.status === 409) throw new HubError("group_discussion_remote_unavailable", 409);
+    throw new HubError("group_discussion_remote_unreachable", 503);
+  }
+
+  async readDiscussionPeerChunk(peerKey: string, input: GroupDiscussionPeerFileRequest): Promise<Buffer> {
+    const peer = await this.findPeerByPublicKey(peerKey);
+    if (!peer) throw new HubError("group_discussion_remote_unreachable", 503);
+    const response = await this.callPeer(peer, "POST", GROUP_DISCUSSION_PEER_FILE_ROUTE, input, AbortSignal.timeout(DISCUSSION_PEER_TIMEOUT_MS))
+      .catch(() => { throw new HubError("group_discussion_remote_attachment_failed", 503); });
+    if (response.status !== 200) throw new HubError("group_discussion_remote_attachment_failed", response.status);
+    const { bytes } = groupDiscussionPeerFileResponseSchema.parse(response.json);
+    return Buffer.from(bytes, "base64");
+  }
+
+  /** Call in the admission transaction after the signed request is verified. */
+  async requirePeerDiscussionTargetInTransaction(peer: GroupPeerEndpoint, botId: string, sessionId: string): Promise<void> {
+    if (!await this.peerProjectTaskAllowedInTransaction(botId, sessionId, peer.publicKey))
+      throw new HubError("group_discussion_peer_target_forbidden", 403);
+    const session = await this.store.db.get("SELECT 1 FROM conversations c JOIN users u ON c.owner_id=u.id WHERE c.id=? AND u.role='owner'", [sessionId]);
+    if (!session) throw new HubError("group_discussion_peer_target_forbidden", 403);
+  }
+
+  mayDispatchPeerDiscussionInTransaction(peerKey: string, botId: string, sessionId: string) {
+    return this.peerProjectTaskAllowedInTransaction(botId, sessionId, peerKey);
+  }
+
+  private async callPeer(peer: GroupPeerEndpoint, method: "GET" | "POST", routePath: string, body?: unknown, signal?: AbortSignal): Promise<PeerFetchResult> {
     const bodyText = body !== undefined ? JSON.stringify(body) : "";
     const headers = this.signPeerHeaders(peer, method, routePath, bodyText);
-    return this.transport(peer, method, routePath, headers, body !== undefined ? bodyText : undefined);
+    return this.transport(peer, method, routePath, headers, body !== undefined ? bodyText : undefined, signal);
   }
 
   /** `groups assign` on a cross-Host member's own Host (hub/group-assign.ts).
@@ -1322,12 +1366,12 @@ export class HubCrossHostGroups {
     return directory;
   }
 
-  async roomActivity(userId: string, groupId: string, conversationId: string, validate?: TransactionGuard): Promise<GroupRoomActivity> {
+  async roomActivity(userId: string, groupId: string, conversationId: string, validate?: TransactionGuard, discussionId?: string): Promise<GroupRoomActivity> {
     return this.store.db.serial(async () => {
       await validate?.();
       await this.store.requireMember(userId, conversationId);
       const room = await this.store.conversationInTransaction(conversationId);
-      if (room.type !== "group" || (room.parentId ?? room.id) !== groupId) throw new HubError("group_room_not_found", 404);
+      if (room.type !== "group" || room.hidden || (room.parentId ?? room.id) !== groupId) throw new HubError("group_room_not_found", 404);
       const scope = await this.store.groupMemberScopeInTransaction(conversationId, groupId);
       // An unbound local member has no distinct session. Never offer the
       // latest private conversation as a substitute. Remote bindings belong
@@ -1344,7 +1388,24 @@ export class HubCrossHostGroups {
            SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key=q.member_key AND s.session_id=q.session_id AND s.active=1)
          ORDER BY q.created_at DESC,q.id DESC LIMIT 200`, [groupId, conversationId, scope]);
       const bindings = members.map(({ peerKey, ...member }) => peerKey ? { ...member, hostPublicKey: peerKey } : member);
-      return { groupId, conversationId, bindings, questions: questions.map(row => {
+      // An active discussion turn is bound to the member generation frozen
+      // when it was reserved. A recently switched session is a different
+      // target even when it has the same display name, Host and Bot.
+      const discussionBindings = discussionId === undefined ? undefined
+        : await this.store.db.all<NonNullable<GroupRoomActivity["discussionBindings"]>[number]>(
+          `SELECT t.id AS stepId,s.member_key AS memberKey,'remote' AS kind,s.bot_id AS botId,s.host_id AS hostId,
+             s.session_id AS sessionId,s.host_public_key AS hostPublicKey
+           FROM group_discussions d JOIN group_discussion_turns t ON t.discussion_id=d.id
+           JOIN json_each(d.participants_json) p ON json_extract(p.value,'$.botId')=t.bot_id
+           JOIN group_session_members s ON s.conversation_id=? AND s.member_key=t.bot_id AND s.kind='remote' AND s.active=1
+             AND s.host_id=json_extract(p.value,'$.remote.hostId') AND s.host_public_key=json_extract(p.value,'$.remote.publicKey')
+             AND s.bot_id=json_extract(p.value,'$.remote.botId') AND s.session_id=json_extract(p.value,'$.remote.sessionId')
+             AND s.joined_at=json_extract(p.value,'$.remote.joinedAt') AND s.conversation_id=json_extract(p.value,'$.remote.scope')
+           WHERE d.id=? AND d.group_id=? AND d.conversation_id=? AND d.status IN ('running','pausing','paused','ending')
+             AND t.state='active' AND t.attention IN ('approval','answer')
+             AND EXISTS (SELECT 1 FROM users WHERE id=? AND role='owner')`,
+          [scope, discussionId, groupId, conversationId, userId]);
+      return { groupId, conversationId, bindings, ...(discussionBindings ? { discussionBindings } : {}), questions: questions.map(row => {
         const { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId } = this.mapQuestionRow(row);
         return { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId };
       }) };
@@ -1371,8 +1432,9 @@ export class HubCrossHostGroups {
         [groupId],
       );
       const questionRows = await this.store.db.all<Record<string, unknown>>(
-        "SELECT * FROM group_remote_questions WHERE group_id=? ORDER BY created_at DESC LIMIT 200",
-        [groupId],
+        `SELECT q.* FROM group_remote_questions q WHERE q.group_id=? AND EXISTS(SELECT 1 FROM conversation_members cm
+          WHERE cm.conversation_id=q.conversation_id AND cm.member_type='user' AND cm.member_id=?)
+          ORDER BY q.created_at DESC LIMIT 200`, [groupId, userId],
       );
       const formerSessions: GroupFormerSession[] = formerRows.map((row) => ({
         sessionId: String(row.session_id),
@@ -2184,7 +2246,26 @@ export class HubCrossHostGroups {
        WHERE h.line_message_id=? AND h.to_key=? AND h.conversation_id=?`, [sourceId, memberKey, room]);
   }
 
-  private async contextForMember(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean) {
+  /** Freeze settings-eligible transcript lines before the original topic's
+   * first event. Subsequent discussion answers use the separate sealed context. */
+  async discussionRoomHistory(run: { userId: string; conversationId: string; groupId: string; topicMessageId: string }, speaker: string) {
+    const scope = await this.store.groupMemberScopeInTransaction(run.conversationId, run.groupId);
+    const memberKey = speaker.startsWith("remote:") ? speaker : makeGroupMemberKey("local", "local", speaker);
+    const entry = await this.store.db.get<Record<string, unknown>>(
+      "SELECT * FROM group_session_members WHERE conversation_id=? AND member_key=? AND active=1", [scope, memberKey]);
+    if (entry) {
+      const context = await this.contextForMember(run.userId, run.conversationId, scope, this.mapMemberRow(entry), run.topicMessageId, !!entry.history_backfilled, true);
+      return context.map(({ authorName, text }) => ({ authorName, text }));
+    }
+    if (speaker.startsWith("remote:")) return [];
+    const member = { kind: "local" as const, botId: speaker, memberKey, sessionId: run.conversationId };
+    const joined = await this.store.db.get<{ joined: number }>(
+      "SELECT CAST(value AS INTEGER) joined FROM meta WHERE key=?", [legacyRoomJoinKey(run.conversationId, speaker)]);
+    return fitRoomContext(await unreadRoomContext(this.store.db, run.conversationId, run.userId, run.topicMessageId, member, joined?.joined ?? 0, true))
+      .map(({ authorName, text }) => ({ authorName, text }));
+  }
+
+  private async contextForMember(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean, discussionBoundary = false) {
     const reader = await this.roomContextReader(room, sourceId, userId);
     if (!reader) return [];
     // Journal sequence numbers belong to a single room. A topic inheriting
@@ -2196,8 +2277,8 @@ export class HubCrossHostGroups {
     }
     const initial = !backfilled && member.historyVisibility.kind !== "none"
       ? await this.visibleHistoryInTransaction(reader, room, { ...member, joinedAfterSeq: joined }, sourceId) : [];
-    if (!await this.store.db.get("SELECT 1 FROM group_room_posts WHERE message_id=?", [sourceId])) return initial;
-    const recent = await unreadRoomContext(this.store.db, room, reader, sourceId, member, joined);
+    if (!discussionBoundary && !await this.store.db.get("SELECT 1 FROM group_context_posts WHERE message_id=?", [sourceId])) return initial;
+    const recent = await unreadRoomContext(this.store.db, room, reader, sourceId, member, joined, discussionBoundary);
     return fitRoomContext([...initial, ...recent]);
   }
 
@@ -2221,24 +2302,21 @@ export class HubCrossHostGroups {
       bot_source_json: string | null;
       created_at: number;
       event_seq: number;
+      speaker_turn: string | null;
+      speaker_text: string | null;
     }>(
       `WITH history AS (
-       SELECT m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq
+       SELECT m.author_id, m.author_type, m.blocks_json, m.bot_source_json, m.created_at, e.seq AS event_seq, speaking.id AS speaker_turn, speaking.report_text AS speaker_text
        FROM messages m
        JOIN events e ON e.conversation_id = m.conversation_id AND e.kind = 'message.created' AND json_extract(e.payload_json, '$.id') = m.id
+       ${DISCUSSION_TRANSCRIPT_JOINS}
        WHERE m.conversation_id = ?
          AND m.status = 'complete'
          AND m.id != ?
          AND e.seq <= ?
          AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id = m.id AND d.user_id = ?)
          AND NOT EXISTS (SELECT 1 FROM group_discussion_turns t WHERE t.input_message_id = m.id)
-         AND NOT EXISTS (
-           SELECT 1 FROM group_discussion_turns t
-           JOIN group_discussions gd ON gd.id = t.discussion_id
-           WHERE t.input_message_id = m.reply_to AND t.bot_id = m.author_id AND t.blind = 1
-             AND gd.stage = 'blind' AND gd.status IN ('running','pausing','paused','ending')
-             AND m.author_type = 'bot'
-         )
+         AND ${DISCUSSION_TRANSCRIPT_ALLOWED}
        ORDER BY e.seq DESC LIMIT ?
        )
        SELECT h.*, COALESCE(u.name, b.name) AS author_name
@@ -2251,7 +2329,10 @@ export class HubCrossHostGroups {
     );
 
     const results: Array<{ seq: number; authorName: string; text: string; createdAt: number }> = [];
+    const spoken = new Set<string>();
     for (const row of rows.reverse()) {
+      if (row.speaker_turn && spoken.has(row.speaker_turn)) continue;
+      if (row.speaker_turn) spoken.add(row.speaker_turn);
       let authorName: string;
       if (row.author_type === "user") {
         authorName = row.author_name || "User";
@@ -2265,7 +2346,7 @@ export class HubCrossHostGroups {
       } else {
         authorName = row.author_name || row.author_id;
       }
-      const text = roomTranscriptText(JSON.parse(row.blocks_json) as Block[]).slice(0, 4000);
+      const text = (row.speaker_text ?? roomTranscriptText(JSON.parse(row.blocks_json) as Block[])).slice(0, 4000);
       if (!text.trim()) continue;
       results.push({
         seq: row.event_seq,
@@ -2367,14 +2448,19 @@ export class HubCrossHostGroups {
     backfillScope?: string,
     validate?: TransactionGuard,
   ): Promise<RemoteGroupQuestion | undefined> {
-    let response: PeerFetchResult;
-    try {
-      response = await this.callPeer(peer, "GET", `/api/group-mail/status/${encodeURIComponent(question.requestId)}`);
-    } catch (error) {
-      const failure = groupMailConnectionFailure(error, question.hostName);
+    const check = () => this.callPeer(peer, "GET", `/api/group-mail/status/${encodeURIComponent(question.requestId)}`)
+      .then(response => ({ response }), error => ({ error }));
+    const pending = validate ? (await this.store.db.serial(async () => {
+      await validate();
+      return { request: check() };
+    })).request : check();
+    const result = await pending;
+    if ("error" in result) {
+      const failure = groupMailConnectionFailure(result.error, question.hostName);
       const status = question.status === "uncertain" ? "uncertain" : failure.status;
       return this.recordQuestionOutcome(question, status, failure.error, { validate });
     }
+    const { response } = result;
     const info = response.status === 200 && response.json && typeof response.json === "object"
       ? response.json as { found?: boolean; status?: string; replyText?: string; taskOutcome?: "failed" | "stopped" }
       : undefined;
@@ -2623,6 +2709,12 @@ export class HubCrossHostGroups {
   ): Promise<RemoteGroupQuestion> {
     await this.init();
     const localHostName = await this.localHostNameProvider();
+    const requireQuestionRoom = async (conversationId: string) => {
+      await this.store.requireMember(userId, conversationId);
+      const room = await this.store.conversationInTransaction(conversationId);
+      if (room.type !== "group" || (room.parentId ?? room.id) !== groupId) throw new HubError("group_question_not_found", 404);
+      if (room.archived) throw new HubError("conversation_archived", 409);
+    };
 
     const preflight = await this.store.db.serial(async () => {
       await validate?.();
@@ -2637,6 +2729,7 @@ export class HubCrossHostGroups {
       );
       if (!row) throw new HubError("group_question_not_found", 404);
       const q = this.mapQuestionRow(row);
+      await requireQuestionRoom(q.conversationId);
 
       const scopeConvId = await this.store.groupMemberScopeInTransaction(q.conversationId, q.groupId);
       const memberRow = await this.store.db.get<Record<string, unknown>>(
@@ -2646,7 +2739,7 @@ export class HubCrossHostGroups {
       const member = memberRow ? this.mapMemberRow(memberRow) : undefined;
       const historyBackfilled = memberRow ? Boolean(memberRow.history_backfilled) : true;
 
-      const sourceRow = await this.store.db.get<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE id=?", [q.sourceMessageId]);
+      const sourceRow = await this.store.db.get<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE id=? AND conversation_id=?", [q.sourceMessageId, q.conversationId]);
       const text = await this.remoteTurnText(q, sourceRow ? blocksText(JSON.parse(sourceRow.blocks_json) as Block[]) : "");
       const task = await this.roomProjectStep(q.conversationId, q.sourceMessageId, q.memberKey);
       const includeRoomHistory = !task || task.stage === "work";
@@ -2670,8 +2763,14 @@ export class HubCrossHostGroups {
     const peer = await this.findPeer(q.hostId);
     if (!peer) throw new HubError("peer_host_offline", 503);
 
+    const validateQuestion = async () => {
+      await validate?.();
+      await this.store.requireMember(userId, groupId);
+      if ((await this.store.conversationInTransaction(groupId)).archived) throw new HubError("conversation_archived", 409);
+      await requireQuestionRoom(q.conversationId);
+    };
     const backfillScope = shouldMarkBackfilled ? scopeConvId : undefined;
-    const reconciled = await this.reconcilePeerQuestion(peer, q, backfillScope, validate);
+    const reconciled = await this.reconcilePeerQuestion(peer, q, backfillScope, validateQuestion);
     if (reconciled) return reconciled;
     if (!member) throw new HubError("group_session_revoked", 409);
 
@@ -2689,7 +2788,7 @@ export class HubCrossHostGroups {
       text,
       contextMessages,
       ...(callbackUrl ? { callbackUrl } : {}),
-    }, backfillScope, { manual: true, validate });
+    }, backfillScope, { manual: true, validate: validateQuestion });
   }
 
   /** Stops the whole group: cancels active discussions, halts active local work, and marks ONLY currently unanswered remote questions (`stoppedUnanswered: true`), while still letting late remote answers land. */

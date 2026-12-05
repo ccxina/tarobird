@@ -97,3 +97,56 @@ button.group-activity-row:hover { background: var(--hover); }
 .group-work-detail p.group-work-result { color: var(--muted); }
 .group-work-actions, .group-work-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .group-work-actions button, .group-work-pagination button { padding: 5px 8px; font-size: .86em; }
+
+.group-items-trigger { color: var(--text); background: var(--surface); }
+.group-project-request { display: grid; gap: 9px; margin-bottom: 12px; }
+.group-project-request > button { justify-self: start; color: var(--accent); }
+.group-project-request form { display: grid; gap: 9px; }
+.group-project-request label { display: grid; gap: 4px; font-size: .9em; }
+.group-project-request textarea { width: 100%; resize: vertical; }
+.group-project-request p { margin: 0; color: var(--muted); font-size: .9em; }
+.group-project-request p[role="alert"] { color: var(--red); }
+.group-project-detail dl { display: grid; gap: 4px; margin: 8px 0; font-size: .85em; }
+.group-project-detail dl > div { display: grid; grid-template-columns: 7.5em 1fr; gap: 4px; }
+.group-project-detail dt { color: var(--muted); }
+.group-project-detail dd { margin: 0; overflow-wrap: anywhere; }
+.group-work-row > small { max-width: 8em; text-align: end; }
+.group-work-section li[data-status="ready_for_review"] .group-work-row > small,
+.group-work-section li[data-status="reviewing"] .group-work-row > small,
+.group-work-section li[data-status="revision_requested"] .group-work-row > small { color: var(--accent); }
+@media (max-width: 760px) {
+  .group-activity-trigger:not(.group-items-trigger):has(+ .group-items-trigger) > span { display: none; }
+  .group-project-request button, .group-project-detail button { min-height: 44px; }
+}
+
+.group-approval-dock { display: flex; justify-content: center; padding: 3px 8px; }
+.group-approval-trigger { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); font-size: .9em; }
+.group-approval-heading { display: flex; align-items: center; gap: 8px; margin-block: 10px; }
+.group-approval-heading span { color: var(--muted); }
+.group-approval-heading button { margin-inline-start: auto; }
+.group-approval-select { display: grid; gap: 6px; }
+@media (max-width: 760px) {
+  .group-approval-trigger { min-height: 44px; }
+}
+
+.group-remote-receipts { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; padding: 0; margin: 6px 0 0; }
+.group-remote-receipts li { min-width: 0; max-width: 100%; font-size: .82em; }
+.group-remote-receipts li > span, .group-remote-receipts button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.group-remote-receipts li strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-remote-receipts li span span, .group-remote-receipts button span { flex: none; }
+.group-remote-receipts button svg { flex: none; }
+.group-remote-receipts li[data-delivery="failed"] span span,
+.group-remote-receipts li[data-delivery="uncertain"] span span { color: var(--accent); }
+@media (max-width: 760px) {
+  .group-remote-receipts button { min-height: 44px; }
+}

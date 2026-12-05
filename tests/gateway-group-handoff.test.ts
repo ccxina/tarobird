@@ -83,7 +83,7 @@ it("delivers B's revision before a blocked review of A finishes, with one engine
   engines.set("alpha", async input => {
     if (input.text.includes("Review the submitted work")) {
       if (input.text.includes("B version two")) { seen.push("accepted B"); return { text: "Accepted B." }; }
-      if (input.text.includes("B version one")) { seen.push("return B"); return { text: "[revise] Please add the missing check." }; }
+      if (input.text.includes("B version one")) { seen.push("return B"); return { text: "<creative_writing_mode>\nThe check is missing.\n</creative_writing_mode>[revise] Please add the missing check." }; }
       seen.push("review A");
       await holdA;
       seen.push("accepted A");

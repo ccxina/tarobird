@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import { z } from "zod";
 import { botRoleSchema } from "../client-protocol/dispatch.js";
 import { CHUNK_BYTES, idSchema, MAX_FRAME_BYTES, pairingSchema } from "../client-protocol/index.js";
-import { CROSS_HOST_GROUPS_CAPABILITY } from "../client-protocol/group-members.js";
+import { CROSS_HOST_GROUPS_CAPABILITY, GROUP_REMOTE_SPEAKERS_CAPABILITY } from "../client-protocol/group-members.js";
 import { nodeFrameReader } from "../client-protocol/fragments-node.js";
 import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../client-protocol/deepseek-catalog-timing.js";
 import { BOT_LOCAL_REQUEST_TIMEOUT_MS } from "../client-protocol/bot-messages.js";
@@ -240,7 +240,7 @@ function authenticate(url: string, deviceId: string, publicKey: string, key: Key
     const timer = setTimeout(() => finish(new HostCliError("cli_auth_timeout")), TIMEOUT_MS);
     socket.on("error", error => finish(error));
     socket.on("close", () => { if (!settled) finish(new HostCliError("cli_auth_disconnected")); });
-    socket.on("open", () => socket.send(JSON.stringify({ v: 1, type: "hello", deviceId, nonce, protocolVersions: [1], capabilities: ["fragments.v1", "management.v1", CROSS_HOST_GROUPS_CAPABILITY], cursors: {} })));
+    socket.on("open", () => socket.send(JSON.stringify({ v: 1, type: "hello", deviceId, nonce, protocolVersions: [1], capabilities: ["fragments.v1", "management.v1", CROSS_HOST_GROUPS_CAPABILITY, GROUP_REMOTE_SPEAKERS_CAPABILITY], cursors: {} })));
     socket.on("message", (raw, binary) => {
       if (settled) return;
       try {
