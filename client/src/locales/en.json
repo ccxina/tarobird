@@ -1049,6 +1049,7 @@
   "同时询问当前 Bot 和所选成员，对照各自的回答。": "Ask this Bot and the selected peers together to compare their answers.",
   "按顺序执行，每一步都会收到上一步的输出。": "Run in order, passing each result to the next step.",
   "上移 {0}": "Move {0} up",
+  "第 {0} 位成员 · 名称待确认": "Member {0} · Name unconfirmed",
   "下移 {0}": "Move {0} down",
   "上移": "Move up",
   "下移": "Move down",

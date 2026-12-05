@@ -12,7 +12,7 @@ import type { Conversation } from "../../src/client-protocol/index.js";
 import { defaultGroupDiscussionPolicy, groupSettingsSnapshotSchema, GROUP_DISCUSSION_MAX_MEMBERS, automaticGroupDiscussion, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../../src/client-protocol/group-discussion.js";
 import { GROUP_REMOTE_SPEAKERS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility, type GroupMemberSession, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
 import { requestGroupRoom } from "./group-room-creation.js";
-import { readAfterLocalGroupEdit } from "./group-reply-mode-cache.js";
+import { readAfterLocalGroupEdit, useGroupReplyMode } from "./group-reply-mode-cache.js";
 import { GroupDiscussionOptions } from "./GroupDiscussionOptions.js";
 import { GroupHostTag, GroupMemberFace } from "./GroupMemberAvatar.js";
 import { groupSpeakerOrder, groupSpeakers, unscheduledRemoteMembers } from "./group-member-portrait.js";
@@ -35,14 +35,18 @@ function questionStatusLabel(status: RemoteGroupQuestionStatus): string {
   }
 }
 
-export function GroupSettings({ connection, group, room = group, bots, close, returnFocus, membersFirst = false }: {
+export function GroupSettings({ connection, group, room = group, rosterConversationId = room.id, bots, close, returnFocus, membersFirst = false }: {
   connection: HubConnection; group: Conversation; bots: Bot[]; close: () => void;
   /** The room or topic the user opened settings from; local model/effort overrides apply there. */
   room?: Conversation;
+  /** The open discussion view may have a cached roster for this topic. */
+  rosterConversationId?: string;
   returnFocus: RefObject<HTMLElement | null>; membersFirst?: boolean;
 }) {
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
+  const [groupReplyMode] = useGroupReplyMode(connection, group.id);
+  const [roomReplyMode] = useGroupReplyMode(connection, rosterConversationId === group.id ? "" : rosterConversationId);
   const [{ group: baseline, policy: baselinePolicy, revision: policyRevision, designatedMemberKey: baselineDesignated }, setBaseline] = useState<Omit<GroupSettingsSnapshot, "revision"> & { revision?: string }>(() => ({
     group, policy: defaultGroupDiscussionPolicy(group.botIds),
   }));
@@ -358,7 +362,8 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
   };
 
   const remoteSpeakersAvailable = !!state.hostCapabilities?.includes(GROUP_REMOTE_SPEAKERS_CAPABILITY);
-  const speakers = groupSpeakers(policy.botOrder, memberState?.members, id => labels.get(id) ?? bots.find(bot => bot.id === id)?.name);
+  const remoteRoster = [...(groupReplyMode?.remoteMembers ?? []), ...(roomReplyMode?.remoteMembers ?? [])];
+  const speakers = groupSpeakers(policy.botOrder, memberState?.members, id => labels.get(id) ?? bots.find(bot => bot.id === id)?.name, remoteRoster);
   // A Host without cross-Host speakers schedules only local Bots; say so instead of hiding them.
   const unscheduled = remoteSpeakersAvailable ? [] : unscheduledRemoteMembers(policy.botOrder, memberState?.members);
   const roomTitle = room.parentId ? t("本话题") : t("本群");

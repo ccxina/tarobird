@@ -89,15 +89,18 @@ export function GroupDiscussionOptions({ value, change, bots, disabled, parallel
         <div className="group-order-heading"><strong>{t("发言顺序")}</strong><span>{t("{0} 位参与者", value.botOrder.length)}</span></div>
         <ol ref={orderList} className="group-discussion-order">{order.map((speaker, index) => {
           const bot = speaker.remote ? undefined : bots.find(item => item.id === speaker.id);
+          const name = speaker.name ?? t("第 {0} 位成员 · 名称待确认", index + 1);
+          const label = speaker.remote && speaker.hostName ? `${name} · ${speaker.hostName}` : name;
+          const moveUp = t("上移 {0}", label), moveDown = t("下移 {0}", label);
           return <li key={speaker.id} data-member={speaker.memberKey} data-kind={speaker.remote ? "remote" : "local"}>
             <span className="group-order-number" aria-hidden="true">{index + 1}</span>
-            <GroupMemberFace memberKey={speaker.memberKey} name={speaker.name} member={speaker.member} size={28}/>
+            <GroupMemberFace memberKey={speaker.memberKey} name={name} member={speaker.member} size={28}/>
             <span className="group-order-copy">
-              <span className="group-order-name">{speaker.remote ? speaker.name : <BotName id={speaker.id} name={speaker.name} bot={bot}/>}</span>
+              <span className="group-order-name">{speaker.remote ? name : <BotName id={speaker.id} name={name} bot={bot}/>}</span>
               {speaker.remote && <GroupHostTag remote hostName={speaker.hostName}/>}
             </span>
-            <div className="group-order-controls"><button type="button" disabled={disabled || index === 0} onClick={() => move(index, -1)} aria-label={t("上移 {0}", speaker.name)} title={t("上移 {0}", speaker.name)}><ArrowUp size={16}/></button>
-              <button type="button" disabled={disabled || index === order.length - 1} onClick={() => move(index, 1)} aria-label={t("下移 {0}", speaker.name)} title={t("下移 {0}", speaker.name)}><ArrowDown size={16}/></button></div>
+            <div className="group-order-controls"><button type="button" disabled={disabled || index === 0} onClick={() => move(index, -1)} aria-label={moveUp} title={moveUp}><ArrowUp size={16}/></button>
+              <button type="button" disabled={disabled || index === order.length - 1} onClick={() => move(index, 1)} aria-label={moveDown} title={moveDown}><ArrowDown size={16}/></button></div>
           </li>;
         })}</ol>
         {unscheduled.length > 0 && <div className="group-order-unscheduled" role="note">
