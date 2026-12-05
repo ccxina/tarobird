@@ -1,4 +1,4 @@
-import type { TeamworkNode, TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
+import type { TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { TeamworkOrchestrator } from "./orchestrator.js";
 import {
@@ -85,7 +85,7 @@ class TeamworkRuntimeManager {
   private async persistBoundConversation(
     target: TeamworkStorageTarget,
     workflowId: string,
-    original: TeamworkNode,
+    original: TeamworkWorkflow["nodes"][number],
     conversationId: string,
     title: string,
   ): Promise<void> {

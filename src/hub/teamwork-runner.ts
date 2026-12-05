@@ -10,9 +10,9 @@ import { hasPendingCardAction } from "../client-protocol/message-clear.js";
 import { anyRun, isRunActive } from "../client-protocol/run.js";
 import {
   allocateTeamworkConversation,
+  teamworkConversationRequest,
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
-  teamworkConversationRequest,
   teamworkEntryNodes,
   teamworkPendingApprovalSchema,
   type TeamworkPendingApproval,

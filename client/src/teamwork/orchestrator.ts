@@ -3,9 +3,9 @@ import { hasPendingCardAction } from "../../../src/client-protocol/message-clear
 import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run.js";
 import {
   allocateTeamworkConversation,
+  teamworkConversationRequest,
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
-  teamworkConversationRequest,
   teamworkEntryNodes,
   teamworkWorkflowConfigSchema,
   type TeamworkEdge,
