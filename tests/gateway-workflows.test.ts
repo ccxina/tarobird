@@ -124,7 +124,8 @@ function buttons(message: Message): CardElement[] { const walk = (elements: Card
 async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) { return gateway!.transport.onCall!("interaction", { receiptId, conversationId: message.conversationId, messageId: message.id, userId: "owner", actionId: button.actionId!, value: button.value ?? {}, values }); }
 
 it.each([
-  "reviewed", "late start", "unconfirmed", "stopped", "restarted", "ordinary chat",
+  "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
+  "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
 ] as const)("keeps a Claude background draft out of a two-node Teamwork handoff (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
   const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
@@ -134,7 +135,9 @@ it.each([
   });
   const started = vi.fn();
   child.stdin.on("data", started);
-  const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null });
+  const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null,
+    ...(scenario === "foreground sweep" ? { taskNotificationStartGraceMs: 5 } : {}),
+  });
   const interim = "The command is still running. I will reply when it finishes.";
   const deliverable = "Verified deliverable from the background operation.";
   const readInputs: string[] = [];
@@ -172,14 +175,53 @@ it.each([
     const replies = async () => (await hub.store.snapshot("owner", author.id)).messages.filter(message => message.authorType === "bot");
     await until(async () => started.mock.calls.length > 0);
     const frame = (data: object) => child.stdout.write(JSON.stringify({ session_id: fixtureSession, ...data }) + "\n");
-    const startTask = () => frame({ type: "system", subtype: "task_started", task_id: "author-task", tool_use_id: "call-author", task_type: "local_bash" });
+    const startTask = (taskId = "author-task", callId = "call-author") => frame({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: callId, task_type: "local_bash" });
+    const finishTask = (status: string, taskId = "author-task", callId = "call-author") => frame({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: callId, status, summary: "Command exited" });
+    const launch = (callId: string) => frame({ type: "assistant", message: { content: [
+      { type: "tool_use", id: callId, name: "Bash", input: { command: "sleep 90", run_in_background: true } },
+    ] } });
+    const assistantText = (text: string) => frame({ type: "assistant", message: { content: [{ type: "text", text }] } });
+    const completedOnce = async () => {
+      await vi.waitFor(async () => expect((await snapshot()).status).toBe("completed"), { timeout: 4_500 });
+      expect((await snapshot()).nodeStates.author?.fullOutput).toBe(deliverable);
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      expect(readInputs[0]).not.toContain(interim);
+    };
     frame({ type: "system", subtype: "init" });
-    frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "call-author", name: "Bash", input: { command: "sleep 90", run_in_background: true } }] } });
+    launch("call-author");
     if (scenario !== "late start") startTask();
-    frame({ type: "assistant", message: { content: [{ type: "text", text: interim }] } });
+    if (scenario === "unconfirmed with late sibling") {
+      launch("call-sibling");
+      startTask("sibling-task", "call-sibling");
+    }
+    if (scenario === "foreground" || scenario === "foreground sweep") {
+      finishTask("completed");
+      assistantText(deliverable);
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+      await until(async () => engineAnswered);
+      if (scenario === "foreground sweep") {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        await adapter.getHistoryState(fixtureSession);
+      }
+      await completedOnce();
+      finishTask("completed");
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable,
+        task_id: "author-task", origin: { kind: "task-notification" } });
+      await adapter.destroy();
+      expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+      expect(readInputs).toHaveLength(1);
+      return;
+    }
+    if (scenario === "foreground stale stream") {
+      frame({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
+      finishTask("completed");
+      // Claude repeats the pre-receipt stream in its full assistant frame.
+    }
+    assistantText(interim);
     frame({ type: "result", subtype: "success", is_error: false, result: interim });
     await until(async () => engineAnswered);
-    if (scenario === "reviewed" || scenario === "late start") {
+    if (scenario === "reviewed" || scenario === "late start" || scenario === "foreground stale stream") {
       // Give the Hub time to observe a premature ACK before releasing Claude's review.
       await new Promise(resolve => setTimeout(resolve, 2200));
       expect((await snapshot()).nodeStates.author?.status).toBe("running");
@@ -192,7 +234,7 @@ it.each([
     if (scenario === "late start") startTask();
     if (scenario === "stopped") {
       const inputId = (await snapshot()).nodeStates.author?.lastInputMessageId;
-      expect(inputId).toBeDefined();
+      if (!inputId) throw new Error("Expected the author node's input before stopping");
       expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, {})).toMatchObject({ status: "stopped" });
       expect(await gateway.transport.onCall!("stop", { conversationId: author.id, messageId: inputId })).toEqual({ stopped: true });
       await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
@@ -204,24 +246,32 @@ it.each([
       expect(await snapshot()).toMatchObject({ status: "failed", error: "teamwork_hub_interrupted" });
     }
 
-    frame({ type: "system", subtype: "task_notification", task_id: "author-task", tool_use_id: "call-author", status: "completed", summary: "Command exited" });
+    if (scenario !== "foreground stale stream") {
+      finishTask(scenario === "failed reviewed" ? "failed" : scenario === "stopped reviewed" ? "stopped" : "completed");
+    }
     if (scenario === "reviewed") {
       frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "collect", name: "TaskOutput", input: { task_id: "author-task" } }] } });
       frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "collect", content: "<task_id>author-task</task_id><status>completed</status>" }] } });
       expect((await snapshot()).nodeStates.author?.status).toBe("running");
     }
-    frame({ type: "result", subtype: "success", is_error: false, result: scenario === "unconfirmed" ? "" : deliverable,
+    const unconfirmed = scenario === "unconfirmed" || scenario === "unconfirmed with late sibling" || scenario === "review engine error";
+    frame({ type: "result", subtype: "success", is_error: scenario === "review engine error",
+      result: scenario === "review engine error" ? "The review could not finish." : unconfirmed ? "" : deliverable,
       origin: { kind: "task-notification" } });
-    if (scenario === "reviewed" || scenario === "late start") {
-      await until(async () => (await snapshot()).status === "completed");
-      expect((await snapshot()).nodeStates.author?.fullOutput).toBe(deliverable);
-      expect(readInputs).toHaveLength(1);
-      expect(readInputs[0]).toContain(deliverable);
-      expect(readInputs[0]).not.toContain(interim);
-    } else if (scenario === "unconfirmed") {
+    if (scenario === "reviewed" || scenario === "late start" || scenario === "failed reviewed" || scenario === "stopped reviewed" || scenario === "foreground stale stream") {
+      await completedOnce();
+    } else if (unconfirmed) {
       await until(async () => (await snapshot()).status === "failed");
       expect((await snapshot()).nodeStates.author).toMatchObject({ error: "bot_turn_incomplete" });
       expect((await replies()).some(message => blocksText(message.blocks).includes("final result could not be confirmed"))).toBe(true);
+      if (scenario === "unconfirmed with late sibling") {
+        finishTask("completed", "sibling-task", "call-sibling");
+        frame({ type: "result", subtype: "success", is_error: false, result: deliverable,
+          task_id: "sibling-task", origin: { kind: "task-notification" } });
+        await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
+        expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+        expect((await snapshot()).status).toBe("failed");
+      }
       expect(readInputs).toEqual([]);
       return;
     } else {

@@ -38,7 +38,16 @@ export async function awaitTeamworkBackgroundAnswer(
       return deliver?.({ ...event, suppressUserDelivery: true });
     }
     if (!observing) return deliver?.(event);
-    if (event.type === "tool_use" && event.toolUseId && ANSWER_TOOLS.has(event.toolName)) {
+    if (event.type === "result" && !signal?.aborted) {
+      for (const taskId of event.foregroundTaskIds ?? []) {
+        const callId = tasks.get(taskId);
+        if (!callId) continue;
+        calls.delete(callId);
+        tasks.delete(taskId);
+        consumed.add(taskId);
+      }
+      wake?.();
+    } else if (event.type === "tool_use" && event.toolUseId && ANSWER_TOOLS.has(event.toolName)) {
       const detached = (event.toolInput as { run_in_background?: unknown } | undefined)?.run_in_background === true;
       if (!calls.has(event.toolUseId)) calls.set(event.toolUseId, { detached });
     } else if (event.type === "tool_result" && event.toolUseId && event.isError && !calls.get(event.toolUseId)?.taskId) {

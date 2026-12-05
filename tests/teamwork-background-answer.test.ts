@@ -25,6 +25,7 @@ it("times out without accepting unrelated or lifecycle-only output and keeps the
     await vi.advanceTimersByTimeAsync(120_000);
     await failed;
     expect(answered).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
     await observe(review);
     expect(delivered).toHaveBeenLastCalledWith(review);
   } finally {

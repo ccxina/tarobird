@@ -272,6 +272,7 @@ type PendingTurn = {
   pendingToolNames: Map<string, string>;
   lastAssistantWasNoResponsePlaceholder?: boolean;
   backgroundCompletionTimer?: ReturnType<typeof setTimeout>;
+  foregroundTaskReceipts?: Map<string, { answered: boolean; partialAtReceipt?: ClaudePartialBlock }>;
   /** uuid of the written prompt; `command_lifecycle` frames name it. */
   commandUuid: string;
   /** The command whose native turn currently carries this host turn: the
@@ -433,6 +434,8 @@ type ClaudeTaskNotificationMetadata = {
   /** Monitor <event> envelopes are progress, not task completion receipts. */
   isMonitorEvent?: boolean;
 };
+
+const CLAUDE_TERMINAL_BACKGROUND_STATUS = /^(completed|done|success|succeeded|failed|error|stopped|cancelled|canceled|interrupted|aborted|killed)$/;
 
 type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   inputOwnerKey?: string;
@@ -2591,7 +2594,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       const task = userTaskNotification.taskId
         ? worker.backgroundTasks.get(userTaskNotification.taskId)
         : undefined;
-      this.emitBackgroundTaskFinished(worker, userTaskNotification, task);
+      this.emitBackgroundTaskFinished(worker, userTaskNotification, task, true);
       const reviewEntry = {
         ...task,
         ...userTaskNotification,
@@ -2876,6 +2879,12 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           worker.pendingTurn.intermediateDeliveryText = appendAssistantText(worker.pendingTurn.intermediateDeliveryText, text);
         }
         worker.pendingTurn.onProgress?.(worker.pendingTurn.assistantText);
+        if (text.trim() && !isClaudeNoResponsePlaceholder(text)) {
+          for (const receipt of worker.pendingTurn.foregroundTaskReceipts?.values() ?? []) {
+            // The completed assistant frame may replay a stream that began before this receipt.
+            receipt.answered ||= !receipt.partialAtReceipt || receipt.partialAtReceipt !== worker.pendingTurn.partialText;
+          }
+        }
         const partial = worker.pendingTurn.partialText?.visible;
         worker.pendingTurn.partialText = undefined;
         const remaining = partial && text.startsWith(partial) ? text.slice(partial.length) : text;
@@ -3018,6 +3027,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           sessionId: worker.currentSessionId ?? undefined,
         });
       }
+      if (sendNowCut || !resultText.trim() || isClaudeNoResponsePlaceholder(resultText)) pending.foregroundTaskReceipts = undefined;
       const segmentText = appendClaudeMcpWarnings(resultText, pending.engineWarnings);
       const usage = parsed.usage;
       const toUsage = (costUsd?: number): AdapterUsage | undefined => usage
@@ -3159,7 +3169,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         type: "task_notification",
         ...(reviewScope ? { scopeId: reviewScope.scope.id } : {}),
         text,
-        ...(!adopted && !parsed.is_error && !metadata.isMonitorEvent && /^(completed|done|success|succeeded)$/.test(metadata.status ?? "")
+        ...(!adopted && !parsed.is_error && !metadata.isMonitorEvent && CLAUDE_TERMINAL_BACKGROUND_STATUS.test(metadata.status ?? "")
           && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) ? { reviewedAnswer: true } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
         ...(!resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
@@ -3236,11 +3246,25 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     worker: ClaudeWorker,
     metadata: ClaudeTaskNotificationMetadata,
     task: ClaudeBackgroundTask | undefined,
+    injected = false,
   ): void {
     const taskId = metadata.taskId ?? task?.taskId;
-    if (metadata.isMonitorEvent || !taskId || !task || worker.finishedBackgroundTaskIds.has(taskId)) {
-      return;
+    if (metadata.isMonitorEvent || !taskId || !task) return;
+    const pending = this.activePendingTurn(worker);
+    if (pending?.promptWritten && worker.nativeTurnOpen && !worker.taskNotificationTurnActive && !worker.stopFence?.openTurn
+      && !task.parentToolUseId && task.turnId === pending.turnId && task.onEngineEvent && task.onEngineEvent === pending.onEngineEvent
+      && (!metadata.toolUseId || metadata.toolUseId === task.toolUseId) && CLAUDE_TERMINAL_BACKGROUND_STATUS.test(metadata.status ?? "")) {
+      const receipts = pending.foregroundTaskReceipts ??= new Map();
+      const receipt = receipts.get(taskId);
+      // An injected user notification with command ownership is in that
+      // prompt's context. Older system-only receipts need fresh assistant text.
+      const inCommand = injected && worker.control.commandState(pending.nativeCommand) === "started";
+      if (receipt) receipt.answered ||= inCommand;
+      else if (!worker.finishedBackgroundTaskIds.has(taskId)) {
+        receipts.set(taskId, { answered: inCommand, partialAtReceipt: pending.partialText });
+      }
     }
+    if (worker.finishedBackgroundTaskIds.has(taskId)) return;
 
     worker.scoped.finishTask(taskId, /^(completed|done|success)$/.test(metadata.status ?? task.status ?? "") ? "done" : /^(failed|error)$/.test(metadata.status ?? task.status ?? "") ? "error" : "unknown");
     worker.finishedBackgroundTaskIds.add(taskId);
@@ -5027,7 +5051,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         };
         this.emitEngineEvent(worker, { type: "history_anchor", anchor }, pending.onEngineEvent);
       }
-      this.emitEngineEvent(worker, { type: "result", text: eventText, sessionId: worker.currentSessionId ?? undefined }, pending.onEngineEvent);
+      const foregroundTaskIds = pending.abortSignal?.aborted ? [] : [...pending.foregroundTaskReceipts ?? []]
+        .filter(([, receipt]) => receipt.answered
+          || (pending.partialText !== receipt.partialAtReceipt && !!pending.partialText?.visible.trim()
+            && !isClaudeNoResponsePlaceholder(pending.partialText.visible)))
+        .map(([taskId]) => taskId);
+      this.emitEngineEvent(worker, { type: "result", text: eventText, sessionId: worker.currentSessionId ?? undefined,
+        ...(foregroundTaskIds.length ? { foregroundTaskIds } : {}),
+      }, pending.onEngineEvent);
     }
     const finalText = eventText.trim() || hostT(pending.locale ?? "en", "Claude 本轮已结束，未返回文字回复。");
     const sessionId = worker.currentSessionId ?? undefined;

@@ -475,6 +475,8 @@ type UnscopedEngineStreamEvent =
       type: "result";
       text: string;
       sessionId?: string;
+      /** Owned background tasks answered by this foreground result. Lifecycle notifications may still follow. */
+      foregroundTaskIds?: string[];
     }
   | {
       /** A Claude background task (run_in_background shell / subagent) was
