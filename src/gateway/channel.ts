@@ -10,6 +10,7 @@ import { summarizeRecordedChanges } from "../core/recorded-diff.js";
 import { RUN_CHANGES_CAPABILITY } from "../client-protocol/run-changes.js";
 import { queueNoticeSchema } from "../client-protocol/queue-notice.js";
 import { transcriptionStateSchema } from "../client-protocol/voice-presentation.js";
+import { runSteerMarksSchema } from "../client-protocol/run-steer-marks.js";
 import { publicThinkingPreview } from "../client-protocol/run-thinking.js";
 import { publicPlanPreview, runPlanActivity } from "../client-protocol/run-plan.js";
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
@@ -652,7 +653,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // as an unknown property and bypass the Hub capability gate.
     const { appRun, appRunSegment, appSteerMarks, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
     // Where the owner's steers were taken in this live reply (see markSteer).
-    const steerMarks = z.array(z.object({ requestId: idSchema, beforeText: z.number().int().nonnegative() }).strict()).max(64).safeParse(appSteerMarks);
+    const steerMarks = runSteerMarksSchema.safeParse(appSteerMarks);
     const runSegmentAnchor = z.object({
       afterMessageId: idSchema.optional(),
       afterActionId: idSchema.optional(),

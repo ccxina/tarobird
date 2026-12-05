@@ -261,8 +261,7 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
           bridge,
           engine,
           isCurrentTurn,
-          splitRunCard: run.markSteer,
-          splitAnchor: { afterClientMsg: { userId: p.userId, requestId: p.requestId } },
+          splitRunCard: async () => { await run.markSteer?.({ userId: p.userId, requestId: p.requestId, targetId: p.targetId }); },
           mode: p.mode,
           ...(p.mode ? { reportNativeProgress: progressReporter(p) } : {}),
           ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {

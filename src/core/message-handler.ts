@@ -169,6 +169,7 @@ import { sendManagedCard, updateManagedCard, updateManagedCardElement, type Mana
 import { redactCoreErrorDetail } from "./redaction.js";
 import { isTaroCubCoreSlashCommand } from "./slash-command-registry.js";
 import { verifyCoreNumericIds } from "./id-map.js";
+import { MAX_RUN_STEER_MARKS, type RunSteerMark, type SteerInputIdentity } from "../client-protocol/run-steer-marks.js";
 import type { CoreActiveRun, CoreContinuationAnchor, CoreQueueCardRef, CoreServiceRuntime, PendingCoreBatch } from "./runtime.js";
 import { type LarkReactionSettings, withLarkMessageReactions } from "./reactions.js";
 import { ReceiptDeferredError, type CardUpdateOptions, type CoreBridgeLike, type CoreChannelLike, type CoreFetchedMessage, type CoreSendOptions } from "./types.js";
@@ -3413,9 +3414,6 @@ export interface CoreRunFinishResult {
   reason: CoreRunFinishReason;
 }
 
-/** Where an owner's steer was taken in a live reply card: after `beforeText` streamed text elements. */
-export type SteerMark = { requestId: string; beforeText: number };
-
 export interface CoreRunCardController {
   apply(event: EngineStreamEvent): Promise<void>;
   /** The original controller, never a newer conversation run, owns this fence. */
@@ -3426,7 +3424,7 @@ export interface CoreRunCardController {
   /** Await any in-flight split publications and retry pending segment seals before resolving final turn text. */
   settlePendingSplits?(): Promise<void>;
   /** Record that an owner's steer was taken now, after the text the live card already shows. */
-  markSteer?(anchor?: CoreContinuationAnchor): Promise<void>;
+  markSteer?(input: SteerInputIdentity): Promise<void>;
   /** Start a new engine attempt so repair-turn text cannot reuse an earlier attempt's narration. */
   beginAnswerAttempt(): void;
   /** Resolve a terminal result against user-visible assistant text from this attempt. */
@@ -3492,7 +3490,7 @@ export async function createCoreRunCardController(input: {
   });
   const withSegmentMeta = (
     card: Record<string, unknown>,
-    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[]; steerMarks?: SteerMark[] },
+    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[]; steerMarks?: RunSteerMark[] },
   ): Record<string, unknown> => {
     if (!nativeApp) return card;
     const priorAnchors = segment.priorAnchors?.map(serializeAnchor).filter((a) => Object.keys(a).length > 0).slice(-64);
@@ -3503,7 +3501,7 @@ export async function createCoreRunCardController(input: {
         ...(segment.anchor ? serializeAnchor(segment.anchor) : {}),
         ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       },
-      ...(segment.steerMarks?.length ? { appSteerMarks: segment.steerMarks.slice(-64) } : {}),
+      ...(segment.steerMarks?.length ? { appSteerMarks: segment.steerMarks.slice() } : {}),
     };
   };
   const initialSegmentMeta = { id: 0 };
@@ -3580,7 +3578,7 @@ export async function createCoreRunCardController(input: {
     anchor?: CoreContinuationAnchor;
     priorAnchors?: CoreContinuationAnchor[];
     /** Owner steers taken while this card was live, and how many of its text elements came before each. */
-    steerMarks?: SteerMark[];
+    steerMarks?: RunSteerMark[];
     messageId: string;
     handle: ManagedCardHandle | undefined;
     frozen?: FrozenSegment;
@@ -4549,12 +4547,12 @@ export async function createCoreRunCardController(input: {
       }
     });
   } : undefined;
-  const markSteer = nativeApp ? async (anchor?: CoreContinuationAnchor): Promise<void> => {
-    const requestId = anchor?.afterClientMsg?.requestId;
-    if (terminal || !requestId) return;
+  const markSteer = nativeApp ? async (identity: SteerInputIdentity): Promise<void> => {
+    if (terminal) return;
     const marks = (activeSegment.steerMarks ??= []);
-    if (marks.some((mark) => mark.requestId === requestId)) return;
-    marks.push({ requestId, beforeText: streamTextCount(state, input.locale) });
+    // Retain the earliest positions. Further inputs use the tail in sending order.
+    if (marks.length >= MAX_RUN_STEER_MARKS || marks.some(mark => mark.userId === identity.userId && mark.requestId === identity.requestId)) return;
+    marks.push({ ...identity, beforeText: streamTextCount(state, input.locale) });
     scheduleUpdate(true);
   } : undefined;
   return {

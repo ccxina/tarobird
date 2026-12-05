@@ -1,3 +1,4 @@
+import type { SteerInputIdentity } from "../client-protocol/run-steer-marks.js";
 import type { EngineApprovalDecision, EngineApprovalRequest } from "../codex/adapter.js";
 import type { Locale } from "../runtime/locale.js";
 import { delegateToInstance as defaultDelegateToInstance } from "../bus/bus-client.js";
@@ -50,7 +51,7 @@ export interface CoreActiveRun {
   /** Seal the current native streaming reply bubble and open a continuation bubble below a newly adopted mid-turn steer or answered ask card. */
   splitRunCard?: (anchor?: CoreContinuationAnchor) => Promise<void>;
   /** Record where an owner's steer was taken in the live reply card; the App shows it there. Never splits the card. */
-  markSteer?: (anchor?: CoreContinuationAnchor) => Promise<void>;
+  markSteer?: (input: SteerInputIdentity) => Promise<void>;
 }
 
 export interface CoreQueuePolicy {

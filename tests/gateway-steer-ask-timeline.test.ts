@@ -354,7 +354,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     // and records where the steer was taken: after the one text element streamed so far.
     await until(async () => steerMarksOf((await visible(chat.id)).find((m) => m.id === replyId)).length > 0);
     const live = await visible(chat.id);
-    expect(steerMarksOf(live[1])).toEqual([{ requestId: "steer_1", beforeText: 1 }]);
+    expect(steerMarksOf(live[1])).toEqual([{ requestId: "steer_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect(live.map((m) => m.id)).toEqual([userMsg.id, replyId, steerMsg.id]);
     expect(live[1]!.status).toBe("streaming");
     expect(isRunActive(runPhaseOf(live[1]!) as never)).toBe(true);
@@ -375,7 +375,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(occurrences(blocksText(reply.blocks), "第一阶段：正在分析现有结构。")).toBe(1);
     expect(occurrences(blocksText(reply.blocks), "第二阶段：已按引导切换方案 B。")).toBe(1);
     expect(steeringOf(msgs[2])).toMatchObject({ outcome: "accepted", sourceMessageId: userMsg.id });
-    expect(steerMarksOf(reply)).toEqual([{ requestId: "steer_1", beforeText: 1 }]);
+    expect(steerMarksOf(reply)).toEqual([{ requestId: "steer_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     // No continuation card was ever created, sealed or recalled for this turn.
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
     for (let i = 1; i < msgs.length; i++) {
@@ -545,7 +545,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(occurrences(blocksText(reply.blocks), "采纳后的回复")).toBe(1);
     for (const id of ["ni_3", "ni_4"]) expect(steeringOf(await steerRecord(id))).toMatchObject({ outcome: "accepted", sourceMessageId: userMsg.id });
     // Only adopted (dequeued/received) inputs are marked in the card; withdrawn or dropped ones are not.
-    expect(steerMarksOf(reply)).toEqual([{ requestId: "ni_3", beforeText: 1 }, { requestId: "ni_4", beforeText: 1 }]);
+    expect(steerMarksOf(reply)).toEqual([{ requestId: "ni_3", beforeText: 1, userId: "owner", targetId: expect.any(String) }, { requestId: "ni_4", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
   });
 
   it("keeps one reply card across consecutive mid-turn owner steers in strict chronological order", async () => {
@@ -610,7 +610,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     for (const part of ["段落一", "段落二", "段落三"]) expect(occurrences(blocksText(reply.blocks), part)).toBe(1);
     for (const steer of [msgs[2]!, msgs[3]!]) expect(steeringOf(steer)).toMatchObject({ outcome: "accepted", sourceMessageId: userMsg.id });
     // Both steers were taken while the reply streamed one text element (paragraphs share it).
-    expect(steerMarksOf(reply)).toEqual([{ requestId: "ms_1", beforeText: 1 }, { requestId: "ms_2", beforeText: 1 }]);
+    expect(steerMarksOf(reply)).toEqual([{ requestId: "ms_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }, { requestId: "ms_2", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
     for (let i = 1; i < msgs.length; i++) {
       expect(msgs[i]!.createdAt).toBeGreaterThan(msgs[i - 1]!.createdAt);
@@ -806,7 +806,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(runPhaseOf(msgs[1]!)).toBe("done");
     expect(occurrences(blocksText(msgs[1]!.blocks), "主体工作已完成。")).toBe(1);
     expect(blocksText(msgs[2]!.blocks)).toContain("收尾补充");
-    expect(steerMarksOf(msgs[1])).toEqual([{ requestId: "tail_1", beforeText: 1 }]);
+    expect(steerMarksOf(msgs[1])).toEqual([{ requestId: "tail_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     // Nothing was created and then recalled: the only Bot record of the turn is the one reply card.
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
   });
@@ -1018,7 +1018,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(occurrences(blocksText(msgs[1]!.blocks), "采纳后的第一段输出")).toBe(1);
     expect(blocksText(msgs[2]!.blocks)).toContain("马上切段");
     // Marked at adoption, before the post-steer delta: after the one pre-steer text element.
-    expect(steerMarksOf(msgs[1])).toEqual([{ requestId: "early_1", beforeText: 1 }]);
+    expect(steerMarksOf(msgs[1])).toEqual([{ requestId: "early_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
   });
 
@@ -1721,7 +1721,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(texts[4]).not.toContain("引导后中段");
     expect(snap[1]!.replyTo).toBe(snap[0]!.id);
     expect(snap[4]!.replyTo).toBe(snap[0]!.id);
-    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "late_async_steer_1", beforeText: 1 }]);
+    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "late_async_steer_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect(steerMarksOf(snap[4])).toEqual([]);
   });
 
@@ -2042,7 +2042,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(segmentIndexOf(snap[4]!)).toBe(1);
     expect(segmentIndexOf(snap[6]!)).toBe(2);
     // Only the owner's steer is marked inside a card; the Bot's steer split the card instead.
-    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "combo_s1", beforeText: 1 }]);
+    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "combo_s1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect(steerMarksOf(snap[4])).toEqual([]);
     expect(steerMarksOf(snap[6])).toEqual([]);
   });
@@ -2263,7 +2263,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     // Segment metadata follows adoption order 0 -> 1: the owner steer created no segment of its own,
     // it is marked inside the reply card that was live when it was taken.
     expect([segmentIndexOf(snap[1]!), segmentIndexOf(seg1)]).toEqual([0, 1]);
-    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "sub1_adopt2_steer_1", beforeText: 1 }]);
+    expect(steerMarksOf(snap[1])).toEqual([{ requestId: "sub1_adopt2_steer_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
     expect(steerMarksOf(seg1)).toEqual([]);
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id).sort()).toEqual([replyId, askCard.id, seg1.id].sort());
   });
