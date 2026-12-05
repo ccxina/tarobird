@@ -10,7 +10,7 @@ export function probeManagedRelay(origin: URL, publicKey: string, fingerprint: s
   return new Promise((resolve, reject) => {
     const deadline = AbortSignal.timeout(8_000);
     const probe = request(new URL("/health", origin), {
-      agent: false, ca, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      agent: false, ca, rejectUnauthorized: true, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       headers: { Accept: "application/json" },
       checkServerIdentity: (host, cert) => checkServerIdentity(host, cert) ??
         (cert.fingerprint256 === fingerprint ? undefined : new Error("managed_relay_probe_certificate_mismatch")),

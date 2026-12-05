@@ -195,6 +195,11 @@ restart during active work, retain the previous chain for rollback, and do not
 start a host the user has stopped. Short-lived certificates require this full
 renewal path, not just a one-time successful HTTPS request.
 
+Base renewal checks on the existing Hub identity, its selected public HTTPS
+origin, and the certificate SAN and existing public TLS private key. Keep its
+current signed routes and Direct CA. A Direct address that moved after initial
+setup can remain in use while the public certificate renews.
+
 On a shared VPS, inventory existing services and listeners before installation.
 Use a separate public port and a separate tunnel port instead of applying the
 dedicated-VPS firewall policy above. HTTP-01 validation must remain available on
@@ -202,6 +207,16 @@ public port 80. An existing TLS service on port 80 can coexist through Nginx
 `ssl_preread` routing plaintext ACME HTTP to a loopback HTTP listener and TLS to
 the original service. Preserve the existing certificate hooks and verify both
 protocols after changing the listener arrangement.
+
+When the Hub job uses HTTPS to download the public certificate chain, put the
+original download location in a shared include referenced by every Nginx
+configuration the renewal hooks can activate, or configure it in each template.
+Test the exact URL through normal TLS after each template switch. Relays that
+distribute the chain through verified SSH can keep that transfer unchanged.
+Once the Hub job has loaded a newly issued chain, use the
+[renewal acceptance procedure](vps-relay-manual.md#7-phone-connection-and-acceptance)
+to compare the issued and publicly served leaf, verify current and extended
+validity, and confirm the original paired Hub identity.
 
 See [live IP relay evidence and phone setup](ip-relay-2026-10-12.md). Official
 references: [Let's Encrypt IP certificates with Certbot](https://letsencrypt.org/2026/03/11/shorter-certs-certbot),
