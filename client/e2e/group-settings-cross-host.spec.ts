@@ -226,11 +226,13 @@ test.describe("desktop", () => {
       await expect(receipt).toContainText("等待远端回复", { timeout: 12_000 });
       await expect(page.locator(".composer-stop")).toHaveAccessibleName("停止此话题的所有成员");
       await receipt.getByRole("button", { name: /停止等待 远端助手/ }).click();
-      await expect(receipt).toContainText("已停止等待 · 仍可能收到远端回复", { timeout: 12_000 });
+      await expect(receipt).toContainText("已停止等待", { timeout: 12_000 });
+      await expect(receipt).toContainText("仍可能收到来自示例远端的回复。");
       const [question] = (await hub.crossHostGroups.getState("owner", group.id, false)).questions;
       expect(question?.stoppedUnanswered).toBe(true);
       await peer.crossHostGroups.recordRemoteBotReply(question!.requestId, "fixture_late_answer", "远端已检查结尾");
       await expect(receipt).toContainText("已回复 · 曾停止等待", { timeout: 12_000 });
+      await expect(receipt).not.toContainText("仍可能收到来自示例远端的回复。");
       const answer = page.locator("article.message.bot").filter({ hasText: "远端已检查结尾" });
       await composer.fill("保留这条追问");
       await answer.hover();

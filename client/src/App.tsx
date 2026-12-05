@@ -840,17 +840,21 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     const receipts = new Map<string, GroupRemoteReceipt[]>();
     if (!roomQuestions?.length) return receipts;
     const remoteLabels = new Map(groupMembers?.filter(member => member.id.startsWith("remote:")).map(member => [member.id, member.label]));
+    const remoteHosts = new Map(groupRoster?.map(member => [member.memberKey, member.hostName]));
     for (const question of [...roomQuestions].reverse()) {
       const label = remoteLabels.get(question.memberKey);
       const source = messagesById.get(question.sourceMessageId);
       if (!label || !source || source.conversationId !== question.conversationId || source.historyContext) continue;
       const answer = question.answerMessageId ? messagesById.get(question.answerMessageId) : undefined;
       const items = receipts.get(source.id) ?? [];
-      items.push({ memberLabel: label, question, answerId: answer?.conversationId === source.conversationId && !answer.historyContext ? answer.id : undefined });
+      items.push({
+        memberLabel: label, hostName: remoteHosts.get(question.memberKey), question,
+        answerId: answer?.conversationId === source.conversationId && !answer.historyContext ? answer.id : undefined,
+      });
       receipts.set(source.id, items);
     }
     return receipts;
-  }, [groupMembers, messagesById, roomQuestions]);
+  }, [groupMembers, groupRoster, messagesById, roomQuestions]);
   const recipientOptions = groupMembers ?? groupRecipientOptions(conversationBots.map(bot => bot.id), conversationBots, labels, hostName);
   const discussionMemberOptions = recipientOptions.filter(member => replyMode?.botOrder?.includes(member.id) ?? !member.id.startsWith("remote:"))
     .map(member => ({ id: member.id, name: member.label, portrait: current?.remoteAvatarMembers?.find(p => p.memberKey === member.id) }));

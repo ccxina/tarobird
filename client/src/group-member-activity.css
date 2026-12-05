@@ -147,6 +147,7 @@ button.group-activity-row:hover { background: var(--hover); }
 .group-remote-receipts button svg { flex: none; }
 .group-remote-receipts li[data-delivery="failed"] span span,
 .group-remote-receipts li[data-delivery="uncertain"] span span { color: var(--accent); }
+.group-remote-receipt-hint { margin: 2px 6px 4px; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .group-remote-receipts button { min-height: 44px; }
 }

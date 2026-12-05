@@ -67,11 +67,15 @@ for (const phone of [false, true]) {
         await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]?.status).toBe("delivered");
         const inlineReceipt = page.getByRole("list", { name: "远端成员的交付回执", exact: true });
         await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
+        await expect(inlineReceipt).toContainText("故事编辑 · 制作主机");
+        await expect(inlineReceipt).not.toContainText("创作主机");
         const inlineQuestion = (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]!;
         await hub.store.db.run("UPDATE group_remote_questions SET status='uncertain' WHERE id=?", [inlineQuestion.id]);
         await expect(inlineReceipt).toContainText("交付未确认", { timeout: 12_000 });
+        await expect(inlineReceipt).toContainText("仍可能收到来自制作主机的回复。");
         await inlineReceipt.getByRole("button", { name: /核对或重试发给 .* 的提问/ }).click();
         await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
+        await expect(inlineReceipt).not.toContainText("仍可能收到来自制作主机的回复。");
 
         const open = page.getByRole("button", { name: /^群组活动 ·/ });
         await expect(open).toHaveAccessibleName("群组活动 · 4 位成员 · 1 个工作中");
