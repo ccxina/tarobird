@@ -4,7 +4,8 @@ import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
-  teamworkEntryNodes,
+  teamworkDependencies,
+  teamworkDependenciesReady,
   teamworkWorkflowConfigSchema,
   type TeamworkEdge,
   type TeamworkNode,
@@ -665,6 +666,7 @@ export class TeamworkOrchestrator {
       return this.startWatchLoop({ workflow, run, signal: controller.signal, callbacks, emit });
     }
 
+    const { entries, forwardIncoming, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
     const incomingEdges = new Map<string, TeamworkEdge[]>();
@@ -779,7 +781,7 @@ export class TeamworkOrchestrator {
         const out = outgoingEdges.get(nodeId) ?? [];
         const downstreamTargets = new Map<string, string[]>();
         for (const edge of out) {
-          if (edge.relation === "review_loop" && approved) {
+          if (feedbackIds.has(edge.id) && approved) {
             run.edgeStates[edge.id] = {
               ...run.edgeStates[edge.id]!,
               status: "completed",
@@ -805,13 +807,7 @@ export class TeamworkOrchestrator {
           targetPending.add(edge.id);
           pendingMergeEdges.set(edge.toNodeId, targetPending);
 
-          const targetIncoming = incomingEdges.get(edge.toNodeId) ?? [];
-          const nonLoopIncoming = targetIncoming.filter(e => e.relation !== "review_loop");
-          const ready =
-            edge.relation === "review_loop" ||
-            edge.mergePolicy === "any" ||
-            nonLoopIncoming.length <= 1 ||
-            nonLoopIncoming.every(e => edgeDeliveries.has(e.id));
+          const ready = teamworkDependenciesReady(edge, forwardIncoming.get(edge.toNodeId) ?? [], input => edgeDeliveries.has(input.id));
 
           if (ready) {
             const drained = [...targetPending];
@@ -856,7 +852,6 @@ export class TeamworkOrchestrator {
       }
     };
 
-    const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
     await Promise.all(entries.map(node => runNode(node.id, [])));
 
     if (controller.signal.aborted) {
@@ -889,6 +884,7 @@ export class TeamworkOrchestrator {
     const { workflow, run, signal, callbacks, emit } = input;
     type Output = { output: string; messageId?: string; artifacts: TeamworkArtifactRef[] };
     type Handoff = { fromNode: TeamworkNode; edge: TeamworkEdge; output: Output; round: number; rounds: Map<string, number> };
+    const { entries, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const seenTurns = new Map<string, Set<string>>();
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const outgoingEdges = new Map<string, TeamworkEdge[]>();
@@ -940,7 +936,7 @@ export class TeamworkOrchestrator {
       for (const edge of outgoingEdges.get(node.id) ?? []) {
         let round = 1;
         if (edge.relation === "review_loop") {
-          if (isReviewLoopApproved(output.output)) continue;
+          if (feedbackIds.has(edge.id) && isReviewLoopApproved(output.output)) continue;
           round = (rounds.get(edge.id) ?? 0) + 1;
           if (round > edge.maxRounds) continue;
           rounds.set(edge.id, round);
@@ -1000,7 +996,7 @@ export class TeamworkOrchestrator {
     };
 
     if (run.goal.trim()) {
-      for (const entry of teamworkEntryNodes(workflow.nodes, workflow.edges)) void execute(entry);
+      for (const entry of entries) void execute(entry);
     }
 
     let polling = false;
@@ -1107,6 +1103,7 @@ export class TeamworkOrchestrator {
     } else {
       this.abortController = retryController;
     }
+    const { forwardIncoming, feedbackIds } = teamworkDependencies(input.workflow.nodes, input.workflow.edges);
     const nodeById = new Map(input.workflow.nodes.map(n => [n.id, n]));
     const incomingMap = new Map<string, TeamworkEdge[]>();
     const outgoingMap = new Map<string, TeamworkEdge[]>();
@@ -1173,7 +1170,6 @@ export class TeamworkOrchestrator {
 
       const incoming = incomingMap.get(targetNode.id) ?? [];
       const upstreamInputs = incoming
-        .filter(e => e.relation !== "review_loop" || input.run.nodeStates[e.fromNodeId]?.fullOutput)
         .map(edge => {
           const fromNode = nodeById.get(edge.fromNodeId);
           const output = input.run.nodeStates[edge.fromNodeId]?.fullOutput ?? "";
@@ -1200,7 +1196,7 @@ export class TeamworkOrchestrator {
         pendingApproval: undefined,
       };
       for (const edge of incoming) {
-        if (edge.relation !== "review_loop") {
+        if (!feedbackIds.has(edge.id)) {
           input.run.edgeStates[edge.id] = { ...input.run.edgeStates[edge.id]!, status: "running", error: undefined };
         }
       }
@@ -1238,7 +1234,7 @@ export class TeamworkOrchestrator {
         roundsCompleted: (input.run.nodeStates[targetNode.id]?.roundsCompleted ?? 0) + 1,
       };
       for (const edge of incoming) {
-        if (edge.relation !== "review_loop") {
+        if (!feedbackIds.has(edge.id)) {
           input.run.edgeStates[edge.id] = {
             ...input.run.edgeStates[edge.id]!,
             status: "completed",
@@ -1254,14 +1250,11 @@ export class TeamworkOrchestrator {
       // Resume downstream nodes that were waiting on this previously failed node.
       const nextTargets: string[] = [];
       for (const edge of outgoingMap.get(targetNode.id) ?? []) {
-        if (edge.relation === "review_loop") continue;
+        if (feedbackIds.has(edge.id)) continue;
         const downstreamStatus = input.run.nodeStates[edge.toNodeId]?.status;
         if (downstreamStatus === "completed" || downstreamStatus === "running") continue;
-        const targetIn = (incomingMap.get(edge.toNodeId) ?? []).filter(e => e.relation !== "review_loop");
-        const ready =
-          edge.mergePolicy === "any" ||
-          targetIn.length <= 1 ||
-          targetIn.every(e => input.run.nodeStates[e.fromNodeId]?.status === "completed");
+        const ready = teamworkDependenciesReady(edge, forwardIncoming.get(edge.toNodeId) ?? [],
+          inputEdge => input.run.nodeStates[inputEdge.fromNodeId]?.status === "completed");
         if (ready && !nextTargets.includes(edge.toNodeId)) {
           nextTargets.push(edge.toNodeId);
         }

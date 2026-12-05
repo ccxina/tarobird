@@ -10,7 +10,8 @@ import { anyRun, isRunActive } from "../client-protocol/run.js";
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
-  teamworkEntryNodes,
+  teamworkDependencies,
+  teamworkDependenciesReady,
   teamworkPendingApprovalSchema,
   type TeamworkPendingApproval,
   teamworkStopRunSchema,
@@ -557,6 +558,7 @@ export class HubTeamworkRunner {
     run: TeamworkRun,
     controller: AbortController,
   ): Promise<void> {
+    const { entries, forwardIncoming, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
     const incoming = new Map<string, TeamworkEdge[]>();
@@ -686,7 +688,7 @@ export class HubTeamworkRunner {
         const approved = isReviewLoopApproved(res.output);
         const downstream = new Map<string, string[]>();
         for (const edge of outgoing.get(nodeId) ?? []) {
-          if (edge.relation === "review_loop" && approved) {
+          if (feedbackIds.has(edge.id) && approved) {
             run.edgeStates[edge.id] = {
               ...run.edgeStates[edge.id]!,
               status: "completed",
@@ -717,12 +719,7 @@ export class HubTeamworkRunner {
           targetPending.add(edge.id);
           pendingMergeEdges.set(edge.toNodeId, targetPending);
 
-          const targetIn = (incoming.get(edge.toNodeId) ?? []).filter(e => e.relation !== "review_loop");
-          const ready =
-            edge.relation === "review_loop" ||
-            edge.mergePolicy === "any" ||
-            targetIn.length <= 1 ||
-            targetIn.every(e => edgeDeliveries.has(e.id));
+          const ready = teamworkDependenciesReady(edge, forwardIncoming.get(edge.toNodeId) ?? [], input => edgeDeliveries.has(input.id));
           if (ready) {
             const drained = [...targetPending];
             targetPending.clear();
@@ -748,7 +745,6 @@ export class HubTeamworkRunner {
       }
     };
 
-    const entries = teamworkEntryNodes(workflow.nodes, workflow.edges);
     await Promise.all(entries.map(node => runNode(node.id, [])));
     if (!controller.signal.aborted) {
       // Settle any edges still marked running whose downstream merge never fired (e.g. sibling branch failed).

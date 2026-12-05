@@ -174,6 +174,42 @@ it.each(["text", "tool output"] as const)("keeps a node streaming %s alive past 
   });
 });
 
+it("seeds a Watch goal upstream of a saved forward review edge", async () => {
+  const { orchestrator, workflow, messages, start } = fixture();
+  workflow.nodes.push({ ...workflow.nodes[1]!, id: "review", botId: "bot_review", conversationId: "conv_review" });
+  messages.conv_review = [];
+  workflow.edges.push({ ...workflow.edges[0]!, id: "br", fromNodeId: "b", toNodeId: "review", relation: "review_loop" });
+  const execute = vi.spyOn(orchestrator as unknown as {
+    executeNodeTurn(input: { node: { id: string }; prompt: string }): Promise<{ output: string; artifacts: [] }>;
+  }, "executeNodeTurn").mockImplementation(async ({ node }) => ({ output: `Output from ${node.id}`, artifacts: [] }));
+  try {
+    await start("Watch goal");
+    expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a"]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "b", "review"]);
+    expect(execute.mock.calls[2]?.[0].prompt).toContain("Output from b");
+  } finally {
+    orchestrator.stop();
+  }
+});
+
+it("resumes a reviewer downstream of a retried author with a saved forward review edge", async () => {
+  const { orchestrator, workflow, callbacks, start } = fixture("manual");
+  workflow.edges[0]!.relation = "review_loop";
+  const execute = vi.spyOn(orchestrator as unknown as {
+    executeNodeTurn(input: { node: { id: string }; prompt: string }): Promise<{ output: string; artifacts: [] }>;
+  }, "executeNodeTurn").mockRejectedValueOnce(new Error("fixture_author_failure"))
+    .mockResolvedValue({ output: "Recovered author output", artifacts: [] });
+  const run = await start("Initial goal");
+  expect(run.nodeStates.b?.status).toBe("idle");
+  run.snapshotSequence = 1;
+  await orchestrator.retryNode({ workflow, run, nodeId: "a", callbacks });
+  expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "a", "b"]);
+  expect(execute.mock.calls[2]?.[0].prompt).toContain("Recovered author output");
+  expect(run.edgeStates.ab?.transfers).toBe(1);
+  expect(run.status).toBe("completed");
+});
+
 it("accepts a final status with unchanged text on the inactivity deadline", async () => {
   const { workflow, messages, start } = fixture("manual");
   workflow.nodes = workflow.nodes.slice(0, 1);
