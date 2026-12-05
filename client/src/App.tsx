@@ -2442,9 +2442,19 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // Every icon is 18px with 18px between glyphs; dividers sit 14px from the glyphs (from the slider's edge on its side).
   const groupedActions = !phone && !pane;
   const detailsVisible = Boolean(details && current && chatVisible && !searching);
-  const sidebarAutoHidden = groupedActions && narrowDesktop && (detailsVisible || Boolean(workspaceVisible && current));
-  const sidebarEffectivelyCollapsed = wideSidebarCollapsed || sidebarAutoHidden;
-  const sidebarToggleButton = groupedActions && !sidebarAutoHidden ? <button type="button" className="icon-button sidebar-toggle" aria-expanded={!wideSidebarCollapsed} aria-label={wideSidebarCollapsed ? t("展开侧栏") : t("收起侧栏")} title={wideSidebarCollapsed ? t("展开侧栏") : t("收起侧栏")} onClick={toggleWideSidebar}>{wideSidebarCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button> : null;
+  const detailsHideSidebar = groupedActions && narrowDesktop && detailsVisible;
+  const workspaceHidesSidebar = narrowDesktop && workspaceVisible;
+  const sidebarEffectivelyCollapsed = wideSidebarCollapsed || detailsHideSidebar || workspaceHidesSidebar;
+  const handleWideSidebarToggle = () => {
+    if (workspaceHidesSidebar) {
+      closeWorkspace();
+      // The rail's automatic collapse can coexist with the user's own collapse.
+      if (!wideSidebarCollapsed) return;
+    }
+    toggleWideSidebar();
+  };
+  const sidebarToggleLabel = sidebarEffectivelyCollapsed ? t("展开侧栏") : t("收起侧栏");
+  const sidebarToggleButton = groupedActions && !detailsHideSidebar ? <button type="button" className="icon-button sidebar-toggle" aria-expanded={!sidebarEffectivelyCollapsed} aria-label={sidebarToggleLabel} title={sidebarToggleLabel} onClick={handleWideSidebarToggle}>{sidebarEffectivelyCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button> : null;
   const panelSlider = groupedActions && (workbenchButton || filesButton || workspaceButton) ? <span className="header-panel-slider" role="group" aria-label={t("右侧面板")}>{workbenchButton}{filesButton}{workspaceButton}</span> : null;
   const pluginGroup = groupedActions && ((pinnedPluginButtons && pinnedPluginButtons.length > 0) || pluginMenu) ? <span className="header-action-group header-plugin-group">{pinnedPluginButtons}{pluginMenu}</span> : null;
   return <RunChangesEntryContext.Provider value={openRunChangesInFiles}><WorkbenchEntryContext.Provider value={workbenchEntry}><NativeInputContext.Provider value={nativeContext}><DesktopMenuPortalContext.Provider value={!!pane}><RuntimeHostActiveContext.Provider value={visible}><RuntimeHostContext.Provider value={shell?.host.name ?? pane?.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={botDirectory}><BotReferences bots={botDirectory}><div ref={backRoot} data-side-window={sideWindowLayout} data-widget-owner={widgetOwner} className={`app-shell ${sideVisible || screenVisible || pluginSideVisible || terminalVisible || (workbenchVisible || filesVisible) && !phone ? "has-side-panel" : ""} ${workbenchVisible && workbenchExpanded ? "workbench-expanded" : ""} ${workbenchVisible && phone ? "workbench-phone" : ""} ${pane ? "conversation-pane" : ""} ${sidebarEffectivelyCollapsed ? "is-sidebar-collapsed" : ""} ${sidebar ? "mobile-home-open" : "mobile-chat-open"}`}>{!pane && !phone && <><Sidebar shown={sidebar} active={visible && !phone && !sidebarEffectivelyCollapsed} collapsed={sidebarEffectivelyCollapsed}><div className="brand"><BrandName/>{shell?.openAgentBus && <button className="agent-bus-entry" aria-label={t("打开 Team work")} title="Team work" disabled={paneBusy || shell.adhdBlocked} onClick={shell.openAgentBus}><AgentBusIcon size={17}/></button>}<button ref={createTrigger} className="icon-button sidebar-create-trigger" aria-label={t("新建")} title={t("新建")} aria-expanded={menu === "create"} aria-controls={menu === "create" ? `${menuId}-create` : undefined} onClick={() => toggleMenu("create")}><Plus size={20}/></button><DesktopMenu id={`${menuId}-create`} label={t("新建")} open={menu === "create"} close={closeMenu} trigger={createTrigger} placement="down-end" className="create-menu">{([

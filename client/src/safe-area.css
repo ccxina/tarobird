@@ -59,6 +59,10 @@
     :root .app-shell:has(> .sidebar:not([hidden])) > .conversation-main > .conversation-header {
       padding-left: 16px;
     }
+    /* Keep the sidebar toggle clear of the cutout when the chat owns the left edge. */
+    :root .app-shell.is-sidebar-collapsed > .conversation-main > .conversation-header > .sidebar-toggle {
+      margin-left: clamp(-4px, calc(var(--app-safe-left) - 20px), 0px);
+    }
   }
 
   :root .pairing-page {
