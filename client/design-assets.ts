@@ -77,6 +77,14 @@ export function buildDesignSandbox(format: DesignFormat = "slides"): string {
     'e&&s==="edit"&&o.length>1?B.jsx("div",{className:"pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-3"',
     '(e||!E)&&s==="edit"&&o.length>1?B.jsx("div",{className:"pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-3"',
   );
+  // The Add slide / View card and the people + Present / zoom cards float
+  // as two separate top corners, so in a narrow Workbench the right ones
+  // covered the left one. Put them in one row that wraps instead: when both
+  // no longer fit, the right cards move down to a second line.
+  patch(
+    'e?B.jsx("div",{className:"pointer-events-none absolute left-3 top-3 z-10 flex",children:B.jsx(cfA,{})}):null,B.jsxs("div",{className:"pointer-events-none absolute right-3 top-3 z-10 flex gap-2",children:[B.jsx(bpA,{}),B.jsx(mfA,{onStage:A})]})',
+    'B.jsxs("div",{className:"pointer-events-none absolute left-3 right-3 top-3 z-10 flex flex-wrap items-start gap-2","data-tarobot-top-chrome":"",children:[e?B.jsx("div",{className:"flex",children:B.jsx(cfA,{})}):null,B.jsxs("div",{className:"ml-auto flex gap-2",children:[B.jsx(bpA,{}),B.jsx(mfA,{onStage:A})]})]})',
+  );
   // Without an external Open Artifact Shell, Comments button / C / Escape
   // toggle embedded comment-pin mode directly.
   patch(

@@ -98,3 +98,36 @@ test('PPT manual edit survives immediate close, exports PPTX, and renders local 
   }catch(error){console.log('PPT_EDITOR_STATE',await page.frameLocator('.workbench-design-frame').locator('body').ariaSnapshot().catch(()=>''));throw error;}
   finally{await f.close();}
 });
+
+test('PPT top cards wrap instead of covering each other in a narrow Workbench', async ({page}) => {
+  test.setTimeout(90000);
+  const f=await fixture(page);
+  try {
+    await panel(page).getByRole('button',{name:'新建内容',exact:true}).click();
+    await panel(page).getByRole('menu').getByRole('button',{name:'演示文稿',exact:true}).click();
+    const editor=page.frameLocator('.workbench-design-frame:visible'), frame=page.locator('.workbench-design-frame:visible');
+    await expect(editor.getByText('演示文稿',{exact:true}).first()).toBeVisible({timeout:20000});
+    const cards=()=>editor.locator('body').evaluate(()=>{
+      const card=(e:Element|null|undefined)=>{const r=e?.closest('.pointer-events-auto')?.getBoundingClientRect();return r?{l:r.left,t:r.top,r:r.right,b:r.bottom}:null;};
+      const start=card([...document.querySelectorAll('button')].find(b=>b.textContent?.trim()==='Add slide'));
+      const people=card(document.querySelector('[aria-label="People here and following"]')), end=card(document.querySelector('[aria-label="Present"]'));
+      return {width:innerWidth,start,people,end};
+    });
+    type Box={l:number;t:number;r:number;b:number};
+    const apart=(a:Box,b:Box)=>a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t;
+    // The default Workbench is narrower than both card groups: the right ones move to a second line.
+    const narrow=await cards();
+    expect(narrow.width).toBeLessThan(480);
+    const [start,people,end]=[narrow.start!,narrow.people!,narrow.end!];
+    expect(apart(start,people)&&apart(start,end)&&apart(people,end)).toBe(true);
+    expect(end.t).toBeGreaterThanOrEqual(start.b);
+    expect(end.r).toBeLessThanOrEqual(narrow.width);
+    // With room for both, they stay on one line at the top corners.
+    await frame.evaluate(el=>{(el as HTMLElement).style.setProperty('width','640px','important');(el as HTMLElement).style.setProperty('max-width','none','important');});
+    await expect.poll(async()=>(await cards()).width).toBe(640);
+    const wide=await cards();
+    expect(wide.end!.t).toBe(wide.start!.t);
+    expect(wide.start!.l).toBe(12);
+    expect(wide.end!.r).toBe(628);
+  } finally {await f.close();}
+});
