@@ -17,6 +17,7 @@ import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/clie
 import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
 import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../../../src/client-protocol/teamwork-reply.js";
 import type { AdhdHost } from "../AdhdBoard.js";
+import { anySignal, timeoutSignal } from "../abort-signals.js";
 import type { HubConnection } from "../connection.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
@@ -93,7 +94,7 @@ async function readRetryArtifacts(
     return extractMessageArtifacts(replies, hostPublicKey);
   }
 
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+  const requestSignal = anySignal([signal, timeoutSignal(20_000)]);
   const filesByInput = new Map<string, TeamworkArtifactRef[][]>();
   const inputs = new Set<string>();
   const cursors = new Set<string>();

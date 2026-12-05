@@ -12,6 +12,7 @@ vi.mock("../src/teamwork/permissions.js", () => ({
 }));
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.mocked(uploadFile).mockReset();
@@ -140,9 +141,19 @@ it("reuses an existing zero-length attachment in its own conversation", async ()
 });
 
 
-it.each(["available", "Host history only", "unavailable"] as const)(
+it.each(["available", "Host history only", "Host history on legacy WebKit", "unavailable"] as const)(
   "retries an all-input join when the completed sibling's attachment reply is %s",
   async siblingState => {
+    const legacyWebKit = siblingState === "Host history on legacy WebKit";
+    const usesHostHistory = siblingState === "Host history only" || legacyWebKit;
+    if (legacyWebKit) {
+      vi.stubGlobal("AbortSignal", new Proxy(AbortSignal, {
+        get(target, property, receiver) {
+          if (property === "any" || property === "timeout") return undefined;
+          return Reflect.get(target, property, receiver);
+        },
+      }));
+    }
     const f = fixture();
     f.workflow.nodes.push({ ...f.workflow.nodes[0]!, id: "sibling", botId: "bot_sibling", conversationId: "sibling" });
     f.workflow.edges.push({ ...f.workflow.edges[0]!, id: "sibling_join", fromNodeId: "sibling" });
@@ -157,7 +168,7 @@ it.each(["available", "Host history only", "unavailable"] as const)(
     const finalReply = { ...siblingReply, id: "sibling_final", blocks: [fileBlock(2)] };
     const unrelated = { ...siblingReply, id: "unrelated_reply", replyTo: "unrelated_input", blocks: [fileBlock(3)] };
     f.messages.sibling = siblingState === "available" ? [siblingInput, firstReply, finalReply, unrelated] : [];
-    if (siblingState === "Host history only") {
+    if (usesHostHistory) {
       f.source.http.mockImplementation(async (route: string) => route.endsWith("?before=sibling_final")
         ? { messages: [firstReply, siblingInput] }
         : { messages: [unrelated, finalReply], nextBefore: "sibling_final" });
@@ -179,6 +190,8 @@ it.each(["available", "Host history only", "unavailable"] as const)(
     f.source.file.mockResolvedValue({ blob: new Blob(["x"]), dispose: async () => {} });
     vi.mocked(uploadFile).mockImplementation(async (_connection, _target, file) => file.name.replace(".txt", ""));
     const retry = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "a", callbacks: f.callbacks });
+    // The fake timers may settle the retry before the downstream assertions.
+    void retry.catch(() => undefined);
     const rejected = siblingState === "unavailable"
       ? expect(retry).rejects.toThrow("teamwork_retry_source_reply_unavailable") : undefined;
     await vi.advanceTimersByTimeAsync(0);
@@ -194,7 +207,7 @@ it.each(["available", "Host history only", "unavailable"] as const)(
       completion = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "b", callbacks: f.callbacks });
       await vi.advanceTimersByTimeAsync(0);
     }
-    if (siblingState === "Host history only") {
+    if (usesHostHistory) {
       expect(f.source.http.mock.calls.map(([route]) => route)).toEqual([
         "/api/conversations/sibling/messages", "/api/conversations/sibling/messages?before=sibling_final",
       ]);
