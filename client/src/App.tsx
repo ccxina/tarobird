@@ -362,10 +362,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const menuId = useId(), createTrigger = useRef<HTMLButtonElement>(null), workspaceTrigger = useRef<HTMLButtonElement>(null), recipientTrigger = useRef<HTMLButtonElement>(null);
   const chatVisible = visible && (!phone || !sidebar); const [scheduledTasks, setScheduledTasks] = useState<"create" | "list">(); const [newBot, setNewBot] = useState(false); const [newChat, setNewChat] = useState<ConversationCreation>();
   const { messages, deletedClientMsgIds, readRevision: historyRevision, ready: messagesReady, failed: messageReadFailed, retry: retryMessageRead } = useConversationMessages(connection, selected, chatVisible, true);
-  const [individualBackgroundRecords, setIndividualBackgroundRecords] = useState(false);
-  const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualBackgroundRecords), [messages, state.runGroupsAvailable, individualBackgroundRecords]);
+  const [individualMessageRecords, setIndividualMessageRecords] = useState(false);
+  const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualMessageRecords), [messages, state.runGroupsAvailable, individualMessageRecords]);
   // An owner's steer that a running turn took is shown inside that turn's reply card.
-  const runSteers = useMemo(() => foldRunSteers(backgroundGroups.messages), [backgroundGroups.messages]);
+  const runSteers = useMemo(() => foldRunSteers(backgroundGroups.messages, !individualMessageRecords), [backgroundGroups.messages, individualMessageRecords]);
   // The row that shows a message: its background group or the reply card holding a steer.
   const rowAnchor = useCallback((id: string) => runSteers.anchors.get(id) ?? backgroundGroups.anchors.get(id) ?? id, [runSteers.anchors, backgroundGroups.anchors]);
   const replyStatuses = useMemo(() => userReplyStatuses(messages, selected, new Set(state.status === "online" ? state.bots.filter(bot => bot.online).map(bot => bot.id) : [])), [messages, selected, state.status, state.bots]);
@@ -1468,7 +1468,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const messageFocus = (conversationId: string, messageId: string, trigger: HTMLElement | null): HTMLElement | null => {
     if (currentSelection.current !== conversationId) return conversationFocus();
     if (trigger?.isConnected) return trigger;
-    const row = [...scroll.current?.querySelectorAll<HTMLElement>("article[data-message-id]") ?? []].find((node) => node.dataset.messageId === messageId);
+    const id = CSS.escape(messageId);
+    const row = scroll.current?.querySelector<HTMLElement>(`article[data-message-id="${id}"], [data-steer-message-id="${id}"]`);
     return row ?? conversationFocus();
   };
   const sheetReturn = useMemo(() => ({ get current() { const origin = sheetOrigin.current; return !origin ? null : origin.next?.isConnected ? origin.next : messageFocus(origin.conversationId, origin.messageId, origin.trigger); } }), []);
@@ -2179,7 +2180,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (forwarding && ids.includes(forwarding.id)) setForwarding(undefined);
     if (focusTarget?.messageId && ids.includes(focusTarget.messageId)) setFocusTarget(undefined);
   });
-  useLayoutEffect(() => setIndividualBackgroundRecords(deletion.active), [deletion.active]);
+  useLayoutEffect(() => setIndividualMessageRecords(deletion.active), [deletion.active]);
   // A different device can remove a quoted source while this composer stays open.
   // Other conversations' events cannot change this answer.
   const selectedRevision = connection.conversationRevision(selected);

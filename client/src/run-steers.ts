@@ -1,3 +1,4 @@
+import { nativeRun } from "../../src/client-protocol/run.js";
 import type { Block, Message } from "../../src/client-protocol/index.js";
 
 type SteeringBlock = Extract<Block, { type: "steering" }>;
@@ -16,7 +17,7 @@ function steerTurn(message: Message): { block: SteeringBlock; sourceMessageId: s
 /** A Bot's foreground reply card of a turn (not a background or sub-agent record). */
 function isRunReply(message: Message): boolean {
   return message.authorType === "bot" && message.status !== "deleted" && !message.forwardedFrom && !message.botSource && !!message.replyTo
-    && message.blocks.some(block => block.type === "card" && block.extra?.nativeRun !== undefined);
+    && message.blocks.some(block => block.type === "card" && block.extra?.nativeRun !== undefined && block.extra.scopedRun === undefined && !!nativeRun(block));
 }
 
 /** Steer request ids the host recorded as taken while this reply card was the live one. */
@@ -47,7 +48,8 @@ export type RunSteerFold = {
  * steer without a recorded turn, or whose reply card is not loaded, keeps its
  * own row.
  */
-export function foldRunSteers(messages: Message[]): RunSteerFold {
+export function foldRunSteers(messages: Message[], enabled = true): RunSteerFold {
+  if (!enabled) return { messages, byCard: new Map(), anchors: new Map() };
   const cards = new Map<string, Message[]>();
   for (const message of messages) {
     if (!isRunReply(message)) continue;
@@ -66,8 +68,8 @@ export function foldRunSteers(messages: Message[]): RunSteerFold {
     // the steer; without that record, the one current when it was sent.
     let card = message.clientMsgId ? replies.find(reply => markedSteers(reply).includes(message.clientMsgId!)) : undefined;
     if (!card) {
-      card = replies[0]!;
       for (const reply of replies) if (reply.createdAt <= message.createdAt) card = reply;
+      if (!card) continue;
     }
     const list = byCard.get(card.id);
     if (list) list.push(message); else byCard.set(card.id, [message]);

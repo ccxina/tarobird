@@ -13,6 +13,7 @@ import { GroupRemoteReceipts, type GroupRemoteReceipt } from "./GroupRemoteRecei
 import { UserReplyStatus } from "./UserReplyStatus.js";
 import type { UserReply } from "./user-reply-status.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
+import { messageActionTarget } from "./message-action-target.js";
 import { RunSteersContext } from "./run-steers-context.js";
 import { formatMessageTime } from "./conversation-inbox.js";
 import { messageExcerpt } from "./MessageReference.js";
@@ -193,12 +194,15 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
         if (
           phone &&
           !hasBackgroundGroup &&
-          event.target === event.currentTarget &&
+          event.target instanceof HTMLElement &&
+          (event.target === event.currentTarget || event.target.hasAttribute("data-steer-message-id")) &&
           (event.key === "Enter" || event.key === " " || event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
         ) {
           event.preventDefault();
           event.stopPropagation();
-          onOpenSheet(message, event.currentTarget);
+          const target = messageActionTarget(event.target);
+          const item = target?.id === message.id ? message : runSteers?.find(steer => steer.id === target?.id);
+          if (item && target) onOpenSheet(item, target.element);
         }
       }}
       onClick={(event) => {

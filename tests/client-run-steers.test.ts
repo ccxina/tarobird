@@ -41,6 +41,15 @@ describe("owner steers inside the reply card of their turn", () => {
     expect(fold.messages.map(m => m.id)).toEqual(["p1", "r1"]);
     expect(fold.byCard.get("r1")?.map(m => m.id)).toEqual(["received", "cancelled", "dropped", "not_applied", "queued"]);
   });
+  it("keeps steers selectable as individual messages and visible with unreadable run metadata", () => {
+    const card = reply("r1", "p1", 2), input = steer("s1", 3);
+    expect(foldRunSteers([card, input], false).messages).toEqual([card, input]);
+    const laterCard = reply("later", "p1", 5);
+    expect(foldRunSteers([input, laterCard]).messages).toEqual([input, laterCard]);
+    const block = card.blocks[0] as Extract<Block, { type: "card" }>;
+    block.extra = { nativeRun: { version: 2 } };
+    expect(foldRunSteers([card, input]).messages).toEqual([card, input]);
+  });
   it("never folds a Bot's steer, a forwarded copy or a deleted record", () => {
     const fromBot = { ...steer("bot", 3), botSource: { hostId: "h", hostName: "H", botId: "beta", botName: "Beta", hops: 1 } } as Message;
     const forwarded = { ...steer("fwd", 4), forwardedFrom: { messageId: "x", conversationId: "c", conversationTitle: "t", authorName: "a", createdAt: 1 } } as Message;

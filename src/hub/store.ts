@@ -2363,6 +2363,7 @@ export class HubStore {
       // original record, still bound to the same scoped run ID.
       const group = original.type === "card" && original.extra?.scopedRun !== undefined && run && backgroundTaskGroup(original, run) ? original.extra.backgroundTaskGroup : undefined;
       const plan = original.type === "card" && original.extra?.scopedRun === undefined && run ? runPlanPreview(original, run) : undefined;
+      const steerMarks = original.type === "card" && original.extra?.scopedRun === undefined && run ? original.extra?.runSteerMarks : undefined;
       const answer = original.type === "card" ? answerFollowup(original) : undefined;
       const queue = original.type === "card" ? queueNotice(original, old) : undefined;
       const transcription = original.type === "card" ? transcriptionState(original) : undefined;
@@ -2392,7 +2393,7 @@ export class HubStore {
           elements: block.elements.filter(element => element.type !== "button").map(element => element.id === "answer_followup_status" ? { ...element, text } : element) };
       }
       return block.type === "card" ? { ...block,
-      ...(run ? { extra: { ...block.extra, ...(group !== undefined ? { backgroundTaskGroup: group } : {}), ...(plan ? { nativeRunPlan: { ...plan, items: plan.items.map(item => ({ ...item })), revision: run.revision + 1 } } : {}), [original.type === "card" && original.extra?.scopedRun !== undefined ? "scopedRun" : "nativeRun"]: { ...JSON.parse(JSON.stringify(run)), phase: reason === "interrupted" ? "interrupted" : "error", revision: run.revision + 1, updatedAt: Date.now(), endedAt: Date.now() } } } : {}),
+      ...(run ? { extra: { ...block.extra, ...(group !== undefined ? { backgroundTaskGroup: group } : {}), ...(steerMarks ? { runSteerMarks: steerMarks } : {}), ...(plan ? { nativeRunPlan: { ...plan, items: plan.items.map(item => ({ ...item })), revision: run.revision + 1 } } : {}), [original.type === "card" && original.extra?.scopedRun !== undefined ? "scopedRun" : "nativeRun"]: { ...JSON.parse(JSON.stringify(run)), phase: reason === "interrupted" ? "interrupted" : "error", revision: run.revision + 1, updatedAt: Date.now(), endedAt: Date.now() } } } : {}),
       title: reason === "interrupted" ? "处理已中断" : "处理未完成", template: "orange",
       elements: run ? [...block.elements, { type: "markdown", text: note }] : [{ type: "markdown", text: note }, { type: "collapsible", text: block.title ? `中断前：${block.title}` : "查看中断前的内容", open: false, children: block.elements }],
     } : block; }));

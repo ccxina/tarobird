@@ -258,6 +258,7 @@ it("preserves nativeRunPlan with incremented revision when interrupting active f
       elements: [{ type: "markdown", text: "in progress" }],
       extra: {
         nativeRun: { version: 1, id: "run_with_plan", revision: 2, phase: "working", startedAt: 1, updatedAt: 2, count: 0, completed: 0, failed: 0, truncated: false },
+        runSteerMarks: [{ requestId: "owner_input", beforeText: 1 }],
         nativeRunPlan: { version: 1, runId: "run_with_plan", revision: 2, seq: 1, items: [{ content: "Inspect files", status: "completed" }, { content: "Patch bug", status: "in_progress" }] },
       },
     };
@@ -277,6 +278,7 @@ it("preserves nativeRunPlan with incremented revision when interrupting active f
     const cardValid = recValid.blocks[0]!;
     expect(cardValid.type).toBe("card");
     const runValid = cardValid.type === "card" ? nativeRun(cardValid) : undefined;
+    expect(cardValid.type === "card" && cardValid.extra?.runSteerMarks).toEqual([{ requestId: "owner_input", beforeText: 1 }]);
     expect(runValid).toMatchObject({ id: "run_with_plan", phase: "interrupted", revision: 3 });
     expect(cardValid.type === "card" && runValid ? runPlanPreview(cardValid, runValid) : undefined).toEqual({
       version: 1,

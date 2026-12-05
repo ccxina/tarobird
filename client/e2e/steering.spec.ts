@@ -1,6 +1,7 @@
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { test, expect, type Page } from "@playwright/test";
 import { EngineSteeringRejectedError } from "../../src/codex/adapter.js";
+import { holdMessage } from "./fixtures/message-actions.js";
 import { enterMobileChat, mobileHome } from "./fixtures/mobile.js";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -339,6 +340,19 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
       await select(page, chat.title);
       await assertInside(page, "补充已进入模型上下文", false);
     }
+
+    // Actions on the folded input must still address the owner's record.
+    const desktopInput = desktop.locator(".run-steer");
+    await desktopInput.getByText("改用轻量方案", { exact: true }).click({ button: "right" });
+    await desktop.getByRole("menuitem", { name: "回复", exact: true }).click();
+    await expect(desktop.locator(".reply-preview")).toContainText("改用轻量方案");
+    const phoneInput = phone.locator(".run-steer");
+    await holdMessage(phone, phoneInput);
+    const sheet = phone.getByRole("dialog", { name: "消息操作", exact: true });
+    await expect(sheet.locator(".message-sheet-preview")).toContainText("改用轻量方案");
+    await sheet.getByRole("button", { name: "多选消息", exact: true }).click();
+    await expect(phone.getByRole("checkbox", { checked: true })).toContainText("改用轻量方案");
+    await expect(phone.locator("article.message.bot")).toHaveAttribute("aria-checked", "false");
   } finally {
     finishTurn();
     await desktopContext.close().catch(() => {});
