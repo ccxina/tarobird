@@ -1,6 +1,6 @@
 import { runSteerMarksSchema, type RunSteerMark } from "../../src/client-protocol/run-steer-marks.js";
-import { nativeRun } from "../../src/client-protocol/run.js";
-import type { Block, Message } from "../../src/client-protocol/index.js";
+import { isRunActive, nativeRun, RUN_DELIVERY_ANSWER_ELEMENT, type RunSummary } from "../../src/client-protocol/run.js";
+import type { Block, CardElement, Message } from "../../src/client-protocol/index.js";
 
 type SteeringBlock = Extract<Block, { type: "steering" }>;
 
@@ -90,34 +90,45 @@ export function foldRunSteers(messages: Message[], enabled = true): RunSteerFold
 export type RunSteerPlacement = {
   /** Above the reply text. */
   top: Message[];
-  /** Before the reply text element with this id. */
-  before: Map<string, Message[]>;
+  /** Before the reply text element at this position in the rendered prose. */
+  before: Map<number, Message[]>;
   /** After all reply text. */
   tail: Message[];
 };
 
-/**
- * Where each steer goes among the reply's text elements. A finished reply
- * shows only its final answer, which came after every steer: all go above it.
- * A live reply shows each paragraph streamed so far; the host recorded how
- * many came before each steer (extra.runSteerMarks). A steer not recorded yet
- * is the newest input, so it goes after everything shown.
- */
-export function placeRunSteers(steers: readonly Message[], block: Extract<Block, { type: "card" }>, active: boolean, proseIds: readonly (string | undefined)[]): RunSteerPlacement {
+/** Put steers above a final answer, or among retained paragraphs using the
+ * same streamed text indices they had before the run stopped or recovered. */
+export function placeRunSteers(
+  steers: readonly Message[],
+  block: Extract<Block, { type: "card" }>,
+  phase: RunSummary["phase"],
+  prose: readonly Pick<CardElement, "id" | "name">[],
+): RunSteerPlacement {
   const placement: RunSteerPlacement = { top: [], before: new Map(), tail: [] };
-  if (!active) { placement.top.push(...steers); return placement; }
+  const finalAnswer = phase === "done" || phase === "delivering" || prose.some(entry => entry.name === RUN_DELIVERY_ANSWER_ELEMENT);
+  const texts = prose.flatMap(({ id }, index) => {
+    const ordinal = /^md_(\d+)$/.exec(id ?? "")?.[1];
+    return ordinal === undefined ? [] : [{ index, ordinal: Number(ordinal) }];
+  });
+  if (finalAnswer || (!texts.length && !isRunActive(phase))) {
+    placement.top.push(...steers);
+    return placement;
+  }
   const marks = new Map<string, number>();
   const raw = block.extra?.runSteerMarks;
   if (Array.isArray(raw)) for (const mark of raw) {
     if (mark && typeof mark === "object" && !Array.isArray(mark) && typeof mark.requestId === "string" && typeof mark.beforeText === "number") marks.set(mark.requestId, mark.beforeText);
   }
-  const texts = proseIds.flatMap(id => { const index = /^md_(\d+)$/.exec(id ?? "")?.[1]; return index === undefined ? [] : [{ id: id!, index: Number(index) }]; });
+  // A trailing warning can be part of the prose. Keep it after the last
+  // steer instead of inserting the steer below a warning added at shutdown.
+  const last = texts.at(-1);
+  const afterText = last ? last.index + 1 : prose.length;
   for (const steer of steers) {
     const at = steer.clientMsgId ? marks.get(steer.clientMsgId) : undefined;
-    const next = at === undefined ? undefined : texts.find(text => text.index >= at);
-    if (!next) { placement.tail.push(steer); continue; }
-    const list = placement.before.get(next.id);
-    if (list) list.push(steer); else placement.before.set(next.id, [steer]);
+    const index = (at === undefined ? undefined : texts.find(text => text.ordinal >= at)?.index) ?? afterText;
+    if (index >= prose.length) { placement.tail.push(steer); continue; }
+    const list = placement.before.get(index);
+    if (list) list.push(steer); else placement.before.set(index, [steer]);
   }
   return placement;
 }

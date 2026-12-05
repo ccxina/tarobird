@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Block, Message } from "../src/client-protocol/index.js";
 import { foldRunSteers, placeRunSteers } from "../client/src/run-steers.js";
+import { runProse } from "../client/src/run-presentation.js";
+import { initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact, streamTextCount, type CoreRunState } from "../src/core/card-renderer.js";
+import { withChannelProfile } from "../src/core/channel-profile.js";
+import { translateCard } from "../src/gateway/card-translator.js";
+import type { RunSummary } from "../src/client-protocol/run.js";
+import { createRunRecord, summarizeRun } from "../src/core/run-record.js";
 
 const prompt = (id: string, createdAt: number): Message => ({ id, conversationId: "chat", authorType: "user", authorId: "owner", version: 1, createdAt, status: "complete", blocks: [{ type: "text", text: "开始任务" }] });
 const reply = (id: string, replyTo: string, createdAt: number, botId = "alpha"): Message => ({ id, conversationId: "chat", authorType: "bot", authorId: botId, replyTo, version: 1, createdAt, status: "streaming", blocks: [{ type: "card", elements: [{ type: "markdown", text: "处理中" }], extra: {
@@ -102,24 +108,115 @@ describe("where a steer sits among the reply's text", () => {
   const withId = (message: Message, clientMsgId: string): Message => ({ ...message, clientMsgId });
   it("puts each steer of a live reply after the text streamed before it was taken", () => {
     const first = withId(steer("s1", 3), "req_1"), second = withId(steer("s2", 4), "req_2"), newest = withId(steer("s3", 5), "req_3");
-    const placed = placeRunSteers([first, second, newest], card([{ requestId: "req_1", beforeText: 1 }, { requestId: "req_2", beforeText: 0 }]), true, ["md_0", "md_1", "run_stop_notice"]);
-    expect(placed.before.get("md_1")?.map(m => m.id)).toEqual(["s1"]);
-    expect(placed.before.get("md_0")?.map(m => m.id)).toEqual(["s2"]);
+    const placed = placeRunSteers([first, second, newest], card([{ requestId: "req_1", beforeText: 1 }, { requestId: "req_2", beforeText: 0 }]), "working", [{ id: "md_0" }, { id: "md_1" }]);
+    expect(placed.before.get(1)?.map(m => m.id)).toEqual(["s1"]);
+    expect(placed.before.get(0)?.map(m => m.id)).toEqual(["s2"]);
     // Not recorded yet: the newest input, after everything shown.
     expect(placed.tail.map(m => m.id)).toEqual(["s3"]);
     expect(placed.top).toEqual([]);
   });
   it("puts a steer taken after the last streamed text below it", () => {
-    const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card([{ requestId: "req_1", beforeText: 2 }]), true, ["md_0", "md_1"]);
+    const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card([{ requestId: "req_1", beforeText: 2 }]), "working", [{ id: "md_0" }, { id: "md_1" }]);
     expect(placed.tail.map(m => m.id)).toEqual(["s1"]);
   });
   it("puts every steer above a finished reply's final answer", () => {
-    const placed = placeRunSteers([withId(steer("s1", 3), "req_1"), steer("s2", 4)], card([{ requestId: "req_1", beforeText: 1 }]), false, ["md_3"]);
+    const placed = placeRunSteers([withId(steer("s1", 3), "req_1"), steer("s2", 4)], card([{ requestId: "req_1", beforeText: 1 }]), "done", [{ id: "md_3" }]);
     expect(placed.top.map(m => m.id)).toEqual(["s1", "s2"]);
     expect(placed.before.size).toBe(0); expect(placed.tail).toEqual([]);
   });
+  it("also puts a steer above an older delivery card that has no answer marker", () => {
+    const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card(), "delivering", [{}]);
+    expect(placed.top.map(m => m.id)).toEqual(["s1"]);
+  });
   it("ignores malformed marks", () => {
-    const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card([{ requestId: 5, beforeText: "x" }, null]), true, ["md_0"]);
+    const placed = placeRunSteers([withId(steer("s1", 3), "req_1")], card([{ requestId: 5, beforeText: "x" }, null]), "working", [{ id: "md_0" }]);
     expect(placed.tail.map(m => m.id)).toEqual(["s1"]);
+  });
+});
+
+describe("steer placement with rendered Gateway cards", () => {
+  const progress: CoreRunState = {
+    ...initialCoreRunState("chat"),
+    blocks: [
+      { kind: "text", content: "Earlier progress.", streaming: false },
+      { kind: "tool", tool: { toolName: "Read", status: "done" } },
+      { kind: "text", content: "Later progress.", streaming: true },
+    ],
+  };
+  const render = (state: CoreRunState, renderer = renderCoreRunCard) => withChannelProfile("gateway", () => {
+    const { appRun: _appRun, ...card } = renderer(state, "en");
+    return translateCard(card);
+  });
+  const place = (block: Extract<Block, { type: "card" }>, beforeText: number, phase: RunSummary["phase"]) => {
+    const marked = { ...block, extra: { ...block.extra, runSteerMarks: [{ requestId: "req_1", beforeText }] } };
+    const input = { ...steer("s1", 3), clientMsgId: "req_1" };
+    return placeRunSteers([input], marked, phase, runProse(block));
+  };
+
+  it.each(["interrupted", "runtime_limit", "idle_timeout"] as const)("keeps the original progress boundaries after %s", status => {
+    const beforeText = withChannelProfile("gateway", () => streamTextCount({ ...progress, blocks: progress.blocks.slice(0, 2) }, "en"));
+    for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
+      const nativeRun = createRunRecord();
+      const block = render({ ...progress, status, nativeRun }, renderer);
+      expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
+        ["md_0", "Earlier progress."], ["md_1", "Later progress."],
+      ]);
+      const phase = summarizeRun(nativeRun, status).phase;
+      expect(place(block, beforeText, phase).before.get(1)?.map(message => message.id)).toEqual(["s1"]);
+      expect(place(block, 2, phase).tail.map(message => message.id)).toEqual(["s1"]);
+      expect(block.elements.some(entry => entry.id === "run_stop_notice")).toBe(true);
+    }
+  });
+
+  it("preserves terminal-only text without shifting the streamed text indices", () => {
+    const blocks: CoreRunState["blocks"] = [
+      { kind: "text", content: "citeturn2search5", streaming: false },
+      ...progress.blocks,
+    ];
+    const block = render({ ...progress, status: "interrupted", blocks, nativeRun: createRunRecord() });
+    expect(runProse(block).map(entry => [entry.id, entry.text])).toEqual([
+      [undefined, "(Source link unavailable)"],
+      ["md_0", "Earlier progress."],
+      ["md_1", "Later progress."],
+    ]);
+    expect(place(block, 1, "stopped").before.get(2)?.map(message => message.id)).toEqual(["s1"]);
+  });
+
+  it("places a steer above an unstreamed final answer as soon as delivery starts", () => {
+    const state: CoreRunState = { ...progress, resultText: "A new final answer." };
+    for (const status of ["delivering", "done"] as const) {
+      for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
+        const block = render({ ...state, status }, renderer);
+        expect(runProse(block).map(entry => entry.text)).toEqual([state.resultText]);
+        expect(place(block, 2, status).top.map(message => message.id)).toEqual(["s1"]);
+      }
+    }
+  });
+
+  it("keeps a delivered answer above the warnings and below the steer if the run stops or delivery fails", () => {
+    const state: CoreRunState = { ...progress, status: "delivering", resultText: "Later progress. The answer is final." };
+    const nativeRun = createRunRecord();
+    nativeRun.phase = "stopping";
+    for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
+      const stopping = render({ ...state, nativeRun }, renderer);
+      expect(place(stopping, 2, summarizeRun(nativeRun, state.status).phase).top.map(message => message.id)).toEqual(["s1"]);
+      const failed = render({ ...state, status: "delivery_error", errorText: "Could not send attachment." }, renderer);
+      expect(place(failed, 2, "error").top.map(message => message.id)).toEqual(["s1"]);
+      expect(runProse(failed).map(entry => entry.text)).toEqual([state.resultText, "⚠️ Could not send attachment."]);
+    }
+  });
+
+  it.each(["partial", "error"] as const)("keeps a steer after earlier progress and before the %s warning", status => {
+    for (const renderer of [renderCoreRunCard, renderCoreRunCardCompact]) {
+      const block = render({ ...progress, status, errorText: "Connection lost." }, renderer);
+      expect(runProse(block)[0]).toMatchObject({ id: "md_1", text: "Later progress." });
+      expect(place(block, 2, status).before.get(1)?.map(message => message.id)).toEqual(["s1"]);
+    }
+  });
+
+  it("keeps marks when recovery retains the live card and appends a notice", () => {
+    const block = render(progress);
+    block.elements.push({ type: "markdown", text: "Host was restarted." });
+    expect(place(block, 1, "interrupted").before.get(1)?.map(message => message.id)).toEqual(["s1"]);
   });
 });

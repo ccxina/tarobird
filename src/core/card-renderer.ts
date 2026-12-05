@@ -1,4 +1,4 @@
-import { RUN_FINAL_ANSWER_ELEMENT } from "../client-protocol/run.js";
+import { RUN_DELIVERY_ANSWER_ELEMENT, RUN_FINAL_ANSWER_ELEMENT } from "../client-protocol/run.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebCitationOptions } from "../runtime/codex-web-citations.js";
 import { summarizeRun, type RunRecord } from "./run-record.js";
 import type { EngineStreamEvent, EngineApprovalScopes } from "../codex/adapter.js";
@@ -442,6 +442,7 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     if (started.size) elements.push(markdownElement(hostT(locale, "本轮回复结束时，仍有 {0} 个后台任务未收到结束回执。后续回报将单独显示。", started.size), "run_background_note"));
   }
 
+  const answer = state.status === "running" ? "" : terminalCardAnswerText(state, locale);
   if (state.status === "running") {
     // While the task runs, show the live process in full: thinking, every text
     // span, and tool panels interleaved as they happen.
@@ -489,24 +490,18 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     // Once engine output is final, condense: show the answer prominently and fold the
     // whole process (thinking + every tool call) into one collapsed panel, so
     // the card doesn't become a giant scroll of intermediate steps.
-    const answer = terminalCardAnswerText(state, locale);
-    if (answer) {
-      const gateway = channelProfile() === "gateway";
-      const element = markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
-        gateway ? matchingStreamAnswerId(state, answer, locale) : undefined);
-      elements.push(gateway && state.status === "done" ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT } : element);
-    }
+    elements.push(...terminalCardAnswerElements(state, answer, locale));
     const donePlan = todoPlanPanel(state, labels, false);
     if (donePlan) {
       elements.push(donePlan);
     }
-    const processPanel = condensedProcessPanel(state, labels, locale);
+    const processPanel = condensedProcessPanel(state, labels, locale, answer);
     if (processPanel) {
       elements.push(processPanel);
     }
   }
 
-  const hasPreservedProgress = state.status !== "running" && terminalCardAnswerText(state, locale).trim().length > 0;
+  const hasPreservedProgress = answer.trim().length > 0;
   if (state.status === "interrupted") {
     elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "runtime_limit") {
@@ -1132,13 +1127,49 @@ function terminalCardAnswerText(state: CoreRunState, locale: Locale): string {
   return cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
 }
 
+function terminalCardAnswerElements(state: CoreRunState, answer: string, locale: Locale, compact = false): Record<string, unknown>[] {
+  if (!answer) return [];
+  const gateway = channelProfile() === "gateway";
+  if (gateway && preservesAllProgressBlocks(state)) {
+    // Preserve the live text boundaries for steer marks, including indices
+    // after any chunk that was hidden by the streaming citation renderer.
+    const elements: Record<string, unknown>[] = [];
+    let streamIndex = 0;
+    for (const block of state.blocks) {
+      if (block.kind !== "text") continue;
+      const id = cleanCardText(block.content, locale, { streaming: true, sources: state.webSources })
+        ? streamTextElementId(streamIndex++) : undefined;
+      const text = cleanCardText(block.content, locale, { sources: state.webSources });
+      if (text) elements.push(markdownElement(text, id));
+    }
+    if (elements.length) return elements;
+  }
+  // Compact running cards still show the rolling preview. Native compact
+  // cards keep the entire answer, since the journal does not contain it.
+  const keepFullText = compact ? !!state.nativeRun : gateway;
+  let text = answer;
+  if (!keepFullText) {
+    text = state.status === "running" && exceedsCardAnswerBudget(answer)
+      ? rollingTailContent(answer, locale)
+      : truncate(answer, COMPACT_ANSWER_MAX);
+  }
+  const keepStreamId = gateway && (!compact || ["error", "partial", "interrupted", "runtime_limit", "idle_timeout"].includes(state.status));
+  const id = keepStreamId ? matchingStreamAnswerId(state, answer, locale) : undefined;
+  const element = markdownElement(text, id);
+  if (gateway && state.status === "done") return [{ ...element, name: RUN_FINAL_ANSWER_ELEMENT }];
+  if (gateway && (state.status === "delivering" || state.status === "delivery_error")) {
+    return [{ ...element, name: RUN_DELIVERY_ANSWER_ELEMENT }];
+  }
+  return [element];
+}
+
 function condensedProcessPanel(
   state: CoreRunState,
   labels: ReturnType<typeof runCardLabels>,
   locale: Locale,
+  answer: string,
 ): Record<string, unknown> | undefined {
   const allProgressInBody = preservesAllProgressBlocks(state);
-  const answer = terminalCardAnswerText(state, locale).trim();
   const parts: string[] = [];
   if (state.reasoning.content.trim()) {
     parts.push(`🧠 ${truncate(state.reasoning.content.trim(), 600)}`);
@@ -1300,24 +1331,7 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
     ));
   }
   const answer = terminalCardAnswerText(state, locale);
-  if (answer) {
-    // Degrade commonly hits MID-RUN on exactly the long, tool-heavy turns the
-    // rolling tail shipped for (their full card breaches Feishu's 30KB
-    // whole-card limit) — so a running compact card keeps the rolling-tail
-    // preview past the answer budget instead of re-freezing on a truncated
-    // prefix. Terminal legacy compact cards keep the plain truncated answer.
-    const element = markdownElement(
-      // The native journal carries process details separately, but its summary
-      // does not carry the answer. Compact fallback must retain the full native
-      // answer or a successful patch would silently discard the visible tail.
-      state.nativeRun ? answer : state.status === "running" && exceedsCardAnswerBudget(answer)
-        ? rollingTailContent(answer, locale)
-        : truncate(answer, COMPACT_ANSWER_MAX),
-    );
-    elements.push(channelProfile() === "gateway" && state.status === "done"
-      ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT }
-      : element);
-  }
+  elements.push(...terminalCardAnswerElements(state, answer, locale, true));
 
   const hasPreservedProgress = state.status !== "running" && answer.trim().length > 0;
   if (state.status === "interrupted") {

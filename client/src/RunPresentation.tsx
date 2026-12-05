@@ -130,7 +130,7 @@ export function RunPresentation({ run, block, message, connection, backgroundSou
   // process panels/status/button chrome; original card remains the fallback.
   const prose = runProse(block);
   // The owner's steers this turn took, where they were taken (see placeRunSteers).
-  const steerPlan = !scoped && steers?.length && renderSteers ? placeRunSteers(steers, block, active, prose.map(entry => entry.id)) : undefined;
+  const steerPlan = !scoped && steers?.length && renderSteers ? placeRunSteers(steers, block, run.phase, prose) : undefined;
   const notice = backgroundTaskNotice(block);
   const backgroundNote = block.elements.find(entry => entry.id === "run_background_note")?.text;
   useLayoutEffect(() => { open(current => hostActive && current?.key === key && !(current.kind === "process" && scopeUnsupported) ? current : undefined); }, [key, hostActive, scopeUnsupported]);
@@ -202,7 +202,7 @@ export function RunPresentation({ run, block, message, connection, backgroundSou
     />}
     {progressBanner && <p className="run-progress-label">{progressBanner}</p>}
     {steerPlan?.top.length ? renderSteers!(steerPlan.top) : null}
-    {scoped && !inlineScopedReply ? reportPreview.preview : <div className="native-run-prose">{prose.map((entry, index) => <Fragment key={entry.id ?? index}>{entry.id && steerPlan?.before.get(entry.id) ? renderSteers!(steerPlan.before.get(entry.id)!) : null}<div className="card-text"><MarkdownText text={entry.text!} reply/></div></Fragment>)}{steerPlan?.tail.length ? renderSteers!(steerPlan.tail) : null}</div>}
+    {scoped && !inlineScopedReply ? reportPreview.preview : <div className="native-run-prose">{prose.map((entry, index) => <Fragment key={entry.id ?? index}>{steerPlan?.before.get(index) ? renderSteers!(steerPlan.before.get(index)!) : null}<div className="card-text"><MarkdownText text={entry.text!} reply/></div></Fragment>)}{steerPlan?.tail.length ? renderSteers!(steerPlan.tail) : null}</div>}
     {stopNotice && <p className="run-notice run-stop-notice" role="status">{stopNotice}</p>}
     {backgroundNote && <p className="run-notice">{backgroundNote}</p>}
     <div className="native-run-actions">{scoped && !inlineScopedReply && reportPreview.needsReader && <button type="button" ref={reportTrigger} className="run-report-trigger" onClick={() => open({ key, kind: "report" })}>{t(commandOutput ? "查看命令输出" : "查看完整回复")}</button>}{!scopeUnsupported && <button ref={trigger} className="run-process-trigger" onClick={() => open({ key, kind: "process" })} aria-label={t("查看运行过程")}><ChevronRight size={14}/><span>{run.count ? t("过程 · {0} 个动作", run.count) : t("查看运行过程")}</span></button>}
