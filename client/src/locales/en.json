@@ -8018,6 +8018,7 @@
   "线上交接任务安排": "Handoff task instruction on this line",
   "例如：提取上游分析的核心结论，生成 3 个落地执行方案并标注风险。": "Example: Distill key findings from upstream into 3 actionable plans with risks.",
   "会话关系": "Relationship",
+  "{0}（按连线自动判断）": "{0} (from the connections)",
   "连线样式": "Line style",
   "智能自适应": "Adaptive (Auto)",
   "直线": "Straight",

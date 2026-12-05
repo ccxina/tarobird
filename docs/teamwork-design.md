@@ -24,6 +24,7 @@ Team work is the next-generation evolution of TaroBird's **Agent Bus**. It upgra
     - `broadcast` (Parallel Fan-out A → B, C, D)
     - `merge` (Fan-in B, C → D with `all` or `any` join policy)
     - `review_loop` (Bidirectional review cycle A ⇄ B with bounded `maxRounds`)
+  - The runners schedule `handoff`, `broadcast` and `merge` alike, so the canvas names an ordinary edge from its connections: an edge into a card with several inputs is a merge, an edge out of a card with several outputs is a broadcast, and any other edge is a handoff. The edge menu offers that name or a review loop. A new edge is saved with the name its connections give it; existing saved values are not rewritten.
   - **Payload mode**: Full reply or concise summary handoff.
 - **Execution modes**:
   - **On-demand run (`manual`)** *(default)*: Enter a goal → run along the graph topology → produce final outputs.
@@ -39,8 +40,10 @@ Team work is the next-generation evolution of TaroBird's **Agent Bus**. It upgra
     - **Ring / Roundtable** (harmonious circular / hub-and-ring arrangement)
     - **Tidy Freeform** (preserves approximate user positions while equalizing spacing and resolving overlaps)
 - **Adaptive edge routing**:
-  - Dynamically picks nearest side anchors (essential for Ring and freeform layouts).
-  - Automatically chooses **crisp straight lines** for close aligned nodes, **smooth cubic Bezier curves** for offset/cross-layer connections, and **separated twin arcs** for bidirectional review loops.
+  - Every edge starts and ends on one of the four port circles of the card as rendered (cards are measured, so a card that grows still lines up).
+  - Each edge picks the pair of ports, and if needed a sideways bend, that keeps it clear of every other card. A skip edge goes around the card between its ends rather than behind it.
+  - Facing ports on one line give a **straight line**, other connections a **smooth cubic Bezier curve**. The two directions of a review loop use different ports, so they never draw over each other.
+  - Edge labels avoid cards and each other. Labels in a fan-out sit near their own target, and labels in a fan-in near their own source.
 - **Rich edge & node visual states**:
   - **Idle**: Clean, low-contrast directional stroke.
   - **Running (Executing)**: Animated flowing energy dash + luminous traveling particles along the direction of travel + pulsing target node aura.
