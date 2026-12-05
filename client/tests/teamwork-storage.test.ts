@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
@@ -309,7 +310,7 @@ describe("Teamwork runtime storage target", () => {
       }],
     }, "Fixture Goal");
     const rejected = expect(candidate).rejects.toMatchObject({ status: 409 });
-    expect(host.http).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(host.http).toHaveBeenCalledTimes(1));
     expect(createConversation).not.toHaveBeenCalled();
     admit.reject(new HubHttpError(409, "teamwork_active_run"));
     await rejected;
@@ -318,7 +319,8 @@ describe("Teamwork runtime storage target", () => {
   });
 
   it("keeps active IDs and snapshots separate and accepts a stop from another device", async () => {
-    vi.useFakeTimers();
+    // The watcher uses a fake clock while IndexedDB must advance its own tasks.
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
     const first = makeConnection("watch_host_a", "owner_a");
     const second = makeConnection("watch_host_b", "owner_a");
     first.state.status = "online";

@@ -17,7 +17,7 @@ import { AgentBusList, type AgentBusNavigation } from "./AgentBusList.js";
 import { TeamworkList } from "./teamwork/TeamworkList.js";
 import { TeamworkErrorBoundary } from "./teamwork/TeamworkErrorBoundary.js";
 import { teamworkRuntime } from "./teamwork/runtime-manager.js";
-import { primaryTeamworkHost, teamworkStorageTarget } from "./teamwork/storage.js";
+import { primaryTeamworkHost, teamworkStorageTarget, watchTeamworkRunWrites } from "./teamwork/storage.js";
 const TeamworkWorkspace = lazy(() => import("./teamwork/TeamworkWorkspace.js").then(m => ({ default: m.TeamworkWorkspace })));
 import type { AdhdSidebarOptions } from "./AdhdBoard.js";
 import { adhdBoardSupported, adhdSupported, type AdhdPaneRef } from "./adhd-board-state.js";
@@ -720,7 +720,11 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     () => ({ key: teamworkScope, connection: teamworkConnection, remote: teamworkRemote }),
     [teamworkScope, teamworkConnection, teamworkRemote],
   );
-  useEffect(() => teamworkRuntime.setHostsProvider(() => teamworkHostsRef.current), []);
+  useEffect(() => {
+    const getTeamworkHosts = () => teamworkHostsRef.current;
+    teamworkRuntime.setHostsProvider(getTeamworkHosts);
+    return watchTeamworkRunWrites(getTeamworkHosts);
+  }, []);
   const viewingHistory = (entry: ConnectedHost) => historyHostId === entry.host.id && networkHostBlocked(entry, localHostKey);
   // One host: no scope chrome at all (the workspace menu names it and manages
   // hosts). Several: one filter row; host sections are an optional presentation.

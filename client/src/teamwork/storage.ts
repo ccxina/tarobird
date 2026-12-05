@@ -11,6 +11,8 @@ import {
 import type { AdhdHost } from "../AdhdBoard.js";
 import type { HubConnection } from "../connection.js";
 import { HubHttpError } from "../http-error.js";
+import { acknowledgeTeamworkRunWrite, enqueueTeamworkRunWrite, readTeamworkRunWrites,
+  type PendingTeamworkRunWrite } from "./run-outbox.js";
 
 const LOCAL_STORAGE_KEY = "tarobird:teamwork:workflows:v1";
 const LOCAL_RUNS_KEY = "tarobird:teamwork:runs:v1";
@@ -376,6 +378,7 @@ export function isRemoteTeamwork(target: TeamworkStorageTarget): boolean {
 
 export async function claimTeamworkRun(workflowId: string, run: TeamworkRun, target: TeamworkStorageTarget): Promise<void> {
   requireScope(target);
+  await flushTeamworkRunWrites(target, workflowId);
   const connection = writableHub(target);
   if (!connection) return;
   const result = await connection.http<unknown>(`/api/teamworks/${workflowId}/runs`, {
@@ -398,6 +401,7 @@ export async function claimTeamworkRetry(
   target: TeamworkStorageTarget,
 ): Promise<TeamworkRun> {
   requireScope(target);
+  await flushTeamworkRunWrites(target, workflow.id);
   const connection = writableHub(target);
   if (!connection) throw new HubHttpError(0, "teamwork_host_offline");
   const result = await connection.http(`/api/teamworks/${workflow.id}/runs/${run.id}/retry`, {
@@ -444,6 +448,77 @@ export async function readRemoteTeamworkRun(
 
 const pendingRunWrites = new Map<string, Promise<void>>();
 
+function writeRunInOrder(key: string, write: (isLatest: () => boolean) => Promise<void>): Promise<void> {
+  const previous = pendingRunWrites.get(key) ?? Promise.resolve();
+  const next: Promise<void> = previous.catch(() => undefined).then(() => write(() => pendingRunWrites.get(key) === next));
+  pendingRunWrites.set(key, next);
+  return next.finally(() => {
+    if (pendingRunWrites.get(key) === next) pendingRunWrites.delete(key);
+  });
+}
+
+async function postRun(connection: HubConnection, workflowId: string, body: string): Promise<unknown> {
+  return connection.http(`/api/teamworks/${workflowId}/runs`, {
+    method: "POST",
+    body,
+    signal: AbortSignal.timeout(20_000),
+  });
+}
+
+async function submitTerminalRun(target: TeamworkStorageTarget, entry: PendingTeamworkRunWrite): Promise<boolean> {
+  const connection = onlineConnection(target);
+  if (!connection || target.key !== entry.scope) return false;
+  let confirmed = false;
+  try {
+    const reply = teamworkRunSchema.safeParse(await postRun(connection, entry.workflowId, entry.body));
+    if (reply.success && reply.data.id === entry.runId && reply.data.workflowId === entry.workflowId) {
+      const sequence = reply.data.snapshotSequence ?? 0;
+      // Accept an idempotent receipt, an intervening stop, or a newer
+      // authoritative snapshot. An older active receipt cannot retire this write.
+      confirmed = reply.data.status === "stopped" || sequence > entry.sequence
+        || (sequence === entry.sequence && reply.data.status === entry.status);
+    }
+  } catch (error) {
+    confirmed = error instanceof HubHttpError && error.status === 404 && error.code === "teamwork_not_found";
+  }
+  if (confirmed && scopeIsCurrent(target) && await acknowledgeTeamworkRunWrite(entry).catch(() => false)) {
+    notifyTeamworksChanged();
+  }
+  return confirmed;
+}
+
+async function pendingTeamworkRunWrites(target: TeamworkStorageTarget, workflowId?: string) {
+  if (!target.remote || !target.key || !scopeIsCurrent(target)) return [];
+  const entries = await readTeamworkRunWrites(target.key, workflowId).catch(() => []);
+  return scopeIsCurrent(target) ? entries : [];
+}
+
+export async function hasPendingTeamworkRunWrite(target: TeamworkStorageTarget, workflowId: string): Promise<boolean> {
+  return (await pendingTeamworkRunWrites(target, workflowId)).length > 0;
+}
+
+export async function flushTeamworkRunWrites(target: TeamworkStorageTarget, workflowId?: string): Promise<void> {
+  if (!onlineConnection(target)) return;
+  const entries = await pendingTeamworkRunWrites(target, workflowId);
+  await Promise.allSettled(entries.map(entry => pendingRunWrites.get(entry.key) ?? writeRunInOrder(entry.key, async isLatest => {
+    if (isLatest()) await submitTerminalRun(target, entry);
+  })));
+}
+
+/** Replays after App launch and after a scoped connection recovers, including
+ * when the Team work canvas is closed. The per-run queue also gates new claims. */
+export function watchTeamworkRunWrites(getHosts: () => AdhdHost[]): () => void {
+  const flush = () => {
+    for (const host of getHosts()) {
+      if (host.blocked || host.host.state !== "ready" || !host.connection) continue;
+      void flushTeamworkRunWrites(teamworkStorageTarget(host.connection));
+    }
+  };
+  flush();
+  const timer = setInterval(flush, 5_000);
+  return () => clearInterval(timer);
+}
+
 export async function saveTeamworkRun(
   workflowId: string,
   run: TeamworkRun,
@@ -453,46 +528,55 @@ export async function saveTeamworkRun(
 ): Promise<void> {
   const scope = target.key;
   if (!scope || !scopeIsCurrent(target)) return;
-  const hubOnline = target.remote && !!onlineConnection(target);
+  const remote = sendToHub && target.remote;
+  const hubOnline = remote && !!onlineConnection(target);
+  const status = run.status;
+  const terminal = status === "completed" || status === "failed" || status === "stopped";
   let cacheError: TeamworkLocalStorageError | undefined;
   try {
     writeLocalRun(scope, workflowId, run);
   } catch (error) {
-    if (!hubOnline || !(error instanceof TeamworkLocalStorageError)) throw error;
+    if (!(error instanceof TeamworkLocalStorageError) || (!hubOnline && !(remote && terminal))) throw error;
     cacheError = error;
   }
 
-  if (!sendToHub || !target.remote) {
+  if (!remote) {
     notifyTeamworksChanged();
     return;
   }
   const key = JSON.stringify([scope, workflowId, run.id]);
-  const prior = pendingRunWrites.get(key) ?? Promise.resolve();
   const body = JSON.stringify({ run, retryClaimId });
-  const next = prior.catch(() => undefined).then(async () => {
-    // The Hub stores one row per run. While a request is in flight, the newest
-    // queued snapshot subsumes intermediate updates for that row.
-    if (pendingRunWrites.get(key) !== next) return;
+  const entry: PendingTeamworkRunWrite | undefined = terminal
+    ? { key, token: newLocalId("twwrite"), scope, workflowId, runId: run.id, sequence: run.snapshotSequence ?? 0, status, body }
+    : undefined;
+  let durabilityError: TeamworkLocalStorageError | undefined;
+  // Stage the terminal snapshot immediately, even if an earlier progress
+  // request for its run is still in flight. Restart can then replay the result.
+  const staged = entry && enqueueTeamworkRunWrite(entry).then(isNewest => {
+    if (isNewest && scopeIsCurrent(target)) notifyTeamworksChanged();
+    return isNewest;
+  }, cause => {
+    durabilityError = new TeamworkLocalStorageError(cause);
+    return true; // Still try the authoritative Hub while local storage is unavailable.
+  });
+
+  const writing = writeRunInOrder(key, async isLatest => {
+    if ((staged && !await staged) || !isLatest()) return;
     const connection = onlineConnection(target);
     if (!connection) {
-      if (cacheError) throw cacheError;
+      if (cacheError || durabilityError) throw cacheError ?? durabilityError;
       return;
     }
-    try {
-      await connection.http(`/api/teamworks/${workflowId}/runs`, {
-        method: "POST",
-        body,
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch {
-      if (cacheError) throw cacheError;
+    if (entry) {
+      if (!await submitTerminalRun(target, entry) && durabilityError) throw durabilityError;
+    } else {
+      try {
+        await postRun(connection, workflowId, body);
+      } catch {
+        if (cacheError) throw cacheError;
+      }
     }
   });
-  pendingRunWrites.set(key, next);
   notifyTeamworksChanged();
-  try {
-    await next;
-  } finally {
-    if (pendingRunWrites.get(key) === next) pendingRunWrites.delete(key);
-  }
+  await writing;
 }
