@@ -5168,13 +5168,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       || !ownsDiscussionAnswerTask(pending, task) || !metadata.taskId || !metadata.toolUseId || metadata.toolUseId !== task.toolUseId
       || metadata.isMonitorEvent || !TERMINAL_DISCUSSION_TASK_STATUS.test(metadata.status ?? "")
       || worker.finishedBackgroundTaskIds.has(metadata.taskId)) return;
-    // Claude folds terminal notifications into the next request when it is
-    // blocked on another foreground tool. A notification during the last
-    // text stream has neither a blocking tool nor a new request to carry it.
+    // Claude can fold a terminal notification into the next request even
+    // when it arrived during generation. Any already open foreground tools
+    // must return first. The request and fresh reply prove consumption, so
+    // a notification during the final stream alone cannot settle the task.
     const toolUseIds = new Set([...pending.outstandingToolUseIds].filter(id => id !== metadata.toolUseId));
-    if (!toolUseIds.size) return;
     (pending.discussionReceiptCandidates ??= new Map()).set(`notification:${metadata.taskId}`, {
-      taskId: metadata.taskId, commandUuid: pending.nativeCommand, source: "notification", toolUseIds, phase: "waiting",
+      taskId: metadata.taskId, commandUuid: pending.nativeCommand, source: "notification", toolUseIds,
+      phase: toolUseIds.size ? "waiting" : "ready",
     });
   }
 

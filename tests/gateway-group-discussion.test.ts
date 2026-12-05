@@ -122,6 +122,8 @@ describe("group discussions through the real Hub and Gateways", () => {
   it.each([
     "completion", "inline completion", "inline injection", "inline output read", "other output read", "failed output read", "unowned read request",
     "inline system notification", "one foreground follow-up tool", "multiple foreground follow-up tools",
+    "notification during generation with a new request", "notification during generation with a foreign request",
+    "notification during generation with a foreign result", "end with an unconsumed notification",
     "interleaved background task", "end with interleaved background task", "foreign request after receipt", "foreign result after receipt",
     "unowned notification request", "unrelated foreground tool result",
     "system-only receipt", "foreground notification grace", "deferred injected receipt",
@@ -131,7 +133,7 @@ describe("group discussions through the real Hub and Gateways", () => {
     const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
     const chained = outcome === "follow-up work" || outcome === "late follow-up work";
     const interleaved = outcome === "interleaved background task" || outcome === "end with interleaved background task";
-    const end = outcome === "end" || outcome === "end with interleaved background task";
+    const end = outcome === "end" || outcome === "end with interleaved background task" || outcome === "end with an unconsumed notification";
     const expires = outcome === "late reply" || outcome === "late follow-up work" || outcome === "end after timeout";
     const deferred = outcome === "deferred injected receipt";
     const graceDuringForeground = outcome === "foreground notification grace";
@@ -191,20 +193,44 @@ describe("group discussions through the real Hub and Gateways", () => {
       const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
       const readsOutput = ["inline output read", "other output read", "failed output read", "unowned read request"].includes(outcome);
       const followUpTools = ["one foreground follow-up tool", "multiple foreground follow-up tools"].includes(outcome);
+      const generating = outcome.startsWith("notification during generation");
+      const generationInline = outcome === "notification during generation with a new request";
       const foreignRequest = outcome === "foreign request after receipt";
       const foreignResult = outcome === "foreign result after receipt";
       const systemNotification = followUpTools || interleaved || foreignRequest || foreignResult
         || ["inline system notification", "unowned notification request", "unrelated foreground tool result"].includes(outcome);
-      const inline = followUpTools || ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
+      const inline = generationInline || followUpTools || ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
       const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
-      if (outcome === "inline injection" || outcome === "completion" || readsOutput || systemNotification) {
+      const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
+      const wrongRequest = { ...request, user_message_uuids: ["another-command"] };
+      const stream = (text: string) => send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text } } });
+      const inFinalStream = outcome === "completion" || outcome === "end with an unconsumed notification";
+      if (outcome === "inline injection" || inFinalStream || readsOutput || systemNotification || generating) {
         send({ type: "command_lifecycle", command_uuid: command, state: "started" });
-        send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
+        send(request);
       }
-      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 40" } }] } });
-      send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
-        message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      if (generating) {
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 3", run_in_background: true } }] } });
+        send({ type: "system", subtype: "task_started", task_id: "slow-bash", tool_use_id: "slow-tool", is_backgrounded: true, task_type: "local_bash" });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      } else {
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 40" } }] } });
+        send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
+          message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      }
       const terminal = { type: "system", subtype: "task_notification", task_id: "slow-bash", tool_use_id: "slow-tool", status: "completed" };
+      if (generating) {
+        // Real Sonnet N2: the launch already returned and the model is
+        // generating when the task finishes. Its next request follows date.
+        send(request);
+        stream("Checking the clock first.");
+        send({ ...terminal, output_file: "/fixture/tasks/slow-bash.output" });
+        send({ type: "assistant", message: { content: [{ type: "text", text: "Checking the clock first." }] } });
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "clock-tool", name: "Bash", input: { command: "date" } }] } });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "clock-tool", content: "The current date." }] } });
+        if (outcome === "notification during generation with a foreign request") send(wrongRequest);
+        send(request);
+      }
       if (outcome === "sibling output" || outcome === "unrelated output") {
         launchBash("sibling-tool");
         taskStarted("sibling-tool", "sibling-bash");
@@ -213,26 +239,24 @@ describe("group discussions through the real Hub and Gateways", () => {
         // Sonnet has a foreground Bash open when the detached task finishes.
         // The next request carries the notification. The model may use more
         // tools within the same command before it writes an answer.
-        const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
         const output = "/fixture/tasks/slow-bash.output";
         send(request);
         send({ type: "assistant", message: { content: [{ type: "tool_use", id: "foreground-bash", name: "Bash", input: { command: "sleep 20" } }] } });
         send({ type: "system", subtype: "task_started", task_id: "foreground-task", tool_use_id: "foreground-bash" });
-        // Isolate the invalid Read cases from the independent notification
-        // path by delivering their completion after the blocking tool.
-        const readOnlyEvidence = readsOutput && outcome !== "inline output read";
-        if (!readOnlyEvidence) send({ ...terminal, output_file: output });
+        // A terminal receipt without a tool id gives the registered task its
+        // output file but leaves the exact Read as the only inline evidence.
+        if (!readsOutput) send({ ...terminal, output_file: output });
         send({ ...terminal, task_id: "foreground-task", tool_use_id: "foreground-bash" });
         send({ type: "user", message: { content: [{ type: "tool_result",
           tool_use_id: outcome === "unrelated foreground tool result" ? "unknown-tool" : "foreground-bash", content: "" }] } });
-        if (readOnlyEvidence) send({ ...terminal, output_file: output });
-        send(outcome === "unowned notification request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+        if (readsOutput) send({ ...terminal, tool_use_id: undefined, output_file: output });
+        send(outcome === "unowned notification request" ? wrongRequest : request);
         if (readsOutput) {
           send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
             input: { file_path: outcome === "other output read" ? "/fixture/tasks/other.output" : output } }] } });
           send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
             content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
-          send(outcome === "unowned read request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+          send(outcome === "unowned read request" ? wrongRequest : request);
         }
         if (followUpTools || interleaved) {
           const tools = outcome === "multiple foreground follow-up tools" ? ["Bash", "Grep", "Glob"] : ["Bash"];
@@ -251,7 +275,7 @@ describe("group discussions through the real Hub and Gateways", () => {
         if (foreignRequest || foreignResult) {
           send({ type: "assistant", message: { content: [{ type: "text", text: "I saw that task finish." }] } });
           if (foreignRequest) {
-            send({ ...request, user_message_uuids: ["another-command"] });
+            send(wrongRequest);
             send(request);
           }
         }
@@ -267,14 +291,15 @@ describe("group discussions through the real Hub and Gateways", () => {
       } else {
         // A full assistant frame can replay a draft streamed before the task
         // completed. It is not a fresh answer based on the terminal receipt.
-        if (outcome === "completion") {
-          send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
-          send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
+        if (inFinalStream) {
+          send(request);
+          stream(interim);
           send(terminal);
         }
-        send({ type: "assistant", message: { content: [{ type: "text", text: inline ? finalAnswer : interim }] } });
+        send({ type: "assistant", message: { content: [{ type: "text", text: inline || generating ? finalAnswer : interim }] } });
       }
-      send({ type: "result", user_message_uuid: foreignResult ? "another-command" : command, result: inline ? finalAnswer : interim });
+      const otherCommand = foreignResult || outcome === "notification during generation with a foreign result";
+      send({ type: "result", user_message_uuid: otherCommand ? "another-command" : command, result: inline || generating ? finalAnswer : interim });
       await until(async () => waiting || reports().length > 0);
       const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
       const own = active.steps.find(step => step.botId === "alpha")!;
