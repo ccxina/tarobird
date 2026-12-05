@@ -382,6 +382,41 @@
     }
     & .conversation-header .header-actions { flex-wrap: nowrap; gap: 0; }
 
+    /* The wide group header stays in one row here. Compact the controls
+       within the title so they cannot overflow into the topic switcher. */
+    & > .conversation-main > .conversation-header:has(> .header-topic) {
+      padding-inline: max(8px, var(--app-safe-left)) max(8px, var(--app-safe-right));
+
+      /* Share the remaining width between the title and topic labels. */
+      & > .header-title { flex-basis: auto; }
+      & .header-heading-row { gap: 4px; }
+      & .chat-identity { padding-inline-end: 0; }
+      & .chat-identity > :is(.profile-avatar, svg),
+      & .group-activity-trigger > span { display: none; }
+      & .group-activity-trigger {
+        justify-content: center;
+        min-width: 32px;
+        min-height: min(32px, calc(var(--ime-header-height) - 1px));
+      }
+      & > .header-topic {
+        max-width: 10em;
+        min-height: min(32px, calc(var(--ime-header-height) - 1px));
+      }
+      & .header-actions :is(.header-action-group, .header-panel-slider) { gap: 0; }
+      & .header-topic-count {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      & :is(.sidebar-toggle, .header-group-back, .header-actions .icon-button) {
+        width: 32px;
+        min-width: 32px;
+        padding-inline: 6px;
+      }
+    }
+
     /* Padding would reserve height even after the history flexes to zero. */
     & > .conversation-main > .message-scroll { padding-block: 0; }
 
