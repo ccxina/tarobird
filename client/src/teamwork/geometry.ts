@@ -99,13 +99,116 @@ function along(points: readonly Point[], fraction: number): Point {
   return points[points.length - 1];
 }
 
-function densify(points: readonly Point[], step = 10): Point[] {
-  const out: Point[] = [points[0]];
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / step));
-    for (let k = 1; k <= n; k++) out.push({ x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n });
+/** A drawn curve never gets more points than this, so cards placed very far
+ * apart cannot stall the layout. */
+const MAX_CURVE_SAMPLES = 96;
+
+function curveSamples(p0: Point, p1: Point, p2: Point, p3: Point): Point[] {
+  const hull = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y) + Math.hypot(p3.x - p2.x, p3.y - p2.y);
+  const n = Number.isFinite(hull) ? Math.min(MAX_CURVE_SAMPLES, Math.max(24, Math.ceil(hull / 12))) : MAX_CURVE_SAMPLES;
+  const out: Point[] = [];
+  for (let i = 0; i <= n; i++) out.push(cubicPoint(p0, p1, p2, p3, i / n));
+  return out;
+}
+
+/** Length of the part of segment a→b inside a card grown by `pad` on every side. */
+function clipLength(a: Point, b: Point, box: NodeBox, pad: number): number {
+  const x0 = box.x - pad;
+  const x1 = box.x + box.w + pad;
+  const y0 = box.y - pad;
+  const y1 = box.y + box.h + pad;
+  // Both ends beyond the same side: no overlap.
+  if ((a.x <= x0 && b.x <= x0) || (a.x >= x1 && b.x >= x1) || (a.y <= y0 && b.y <= y0) || (a.y >= y1 && b.y >= y1)) return 0;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let t0 = 0;
+  let t1 = 1;
+  const limits: Array<[number, number]> = [
+    [-dx, a.x - x0],
+    [dx, x1 - a.x],
+    [-dy, a.y - y0],
+    [dy, y1 - a.y],
+  ];
+  for (const [p, q] of limits) {
+    if (p === 0) {
+      if (q <= 0) return 0;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return 0;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return 0;
+      if (r < t1) t1 = r;
+    }
+  }
+  return t1 > t0 ? (t1 - t0) * Math.hypot(dx, dy) : 0;
+}
+
+function distanceToSegment(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+}
+
+function distanceToPolyline(p: Point, points: readonly Point[]): number {
+  let best = Infinity;
+  for (let i = 1; i < points.length; i++) best = Math.min(best, distanceToSegment(p, points[i - 1], points[i]));
+  return best;
+}
+
+/** Evenly spaced points over the middle of a path, where two edges between
+ * the same cards should be apart (their ends meet at the ports). */
+function middleOf(points: readonly Point[], n = 24): Point[] {
+  const total = polylineLength(points);
+  const out: Point[] = [];
+  let walked = 0;
+  let i = 1;
+  for (let k = 0; k <= n; k++) {
+    const target = total * (0.15 + (0.7 * k) / n);
+    while (i < points.length - 1 && walked + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y) < target) {
+      walked += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+      i++;
+    }
+    const a = points[i - 1] ?? points[0];
+    const b = points[i] ?? a;
+    const step = Math.hypot(b.x - a.x, b.y - a.y);
+    const t = step > 0 ? Math.min(1, Math.max(0, (target - walked) / step)) : 0;
+    out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+  }
+  return out;
+}
+
+/** A polyline with rounded corners. */
+function roundedPath(corners: readonly Point[], radius: number): string {
+  let d = `M ${f(corners[0].x)} ${f(corners[0].y)}`;
+  for (let i = 1; i < corners.length - 1; i++) {
+    const prev = corners[i - 1];
+    const cur = corners[i];
+    const next = corners[i + 1];
+    const inLen = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+    const outLen = Math.hypot(next.x - cur.x, next.y - cur.y);
+    const r = Math.min(radius, inLen / 2, outLen / 2);
+    const p1 = { x: cur.x - ((cur.x - prev.x) / (inLen || 1)) * r, y: cur.y - ((cur.y - prev.y) / (inLen || 1)) * r };
+    const p2 = { x: cur.x + ((next.x - cur.x) / (outLen || 1)) * r, y: cur.y + ((next.y - cur.y) / (outLen || 1)) * r };
+    d += ` L ${f(p1.x)} ${f(p1.y)} Q ${f(cur.x)} ${f(cur.y)} ${f(p2.x)} ${f(p2.y)}`;
+  }
+  const last = corners[corners.length - 1];
+  return `${d} L ${f(last.x)} ${f(last.y)}`;
+}
+
+/** Drops repeated points and points in the middle of a straight run. */
+function simplify(points: readonly Point[]): Point[] {
+  const out: Point[] = [];
+  for (const p of points) {
+    const prev = out[out.length - 1];
+    if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) < 0.5) continue;
+    const before = out[out.length - 2];
+    if (before && prev && Math.abs((prev.x - before.x) * (p.y - prev.y) - (prev.y - before.y) * (p.x - prev.x)) < 0.01) out[out.length - 1] = p;
+    else out.push(p);
   }
   return out;
 }
@@ -113,9 +216,11 @@ function densify(points: readonly Point[], step = 10): Point[] {
 const f = (n: number) => n.toFixed(1);
 
 interface Route {
-  d: string;
-  /** Points along the drawn path, start to end, used for hit tests and labels. */
+  /** SVG path data; built only for the route that is kept. */
+  draw: () => string;
+  /** The drawn path as a polyline, start to end, used for hit tests and labels. */
   samples: Point[];
+  length: number;
   kind: AdaptiveEdgeGeometry["kind"];
   start: Point;
   end: Point;
@@ -139,15 +244,7 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
   const dist = Math.hypot(dx, dy) || 1;
 
   if (style === "straight") {
-    return {
-      d: `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`,
-      samples: densify([start, end]),
-      kind: "straight",
-      start,
-      end,
-      fromSide,
-      toSide,
-    };
+    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide };
   }
 
   if (style === "step") {
@@ -168,37 +265,15 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
     } else {
       middle = [{ x: a.x, y: b.y }];
     }
-    const corners = [start, a, ...middle, b, end].filter((p, i, all) => i === 0 || Math.hypot(p.x - all[i - 1].x, p.y - all[i - 1].y) > 0.5);
-    let d = `M ${f(corners[0].x)} ${f(corners[0].y)}`;
-    for (let i = 1; i < corners.length - 1; i++) {
-      const prev = corners[i - 1];
-      const cur = corners[i];
-      const next = corners[i + 1];
-      const inLen = Math.hypot(cur.x - prev.x, cur.y - prev.y);
-      const outLen = Math.hypot(next.x - cur.x, next.y - cur.y);
-      const r = Math.min(12, inLen / 2, outLen / 2);
-      const p1 = { x: cur.x - ((cur.x - prev.x) / (inLen || 1)) * r, y: cur.y - ((cur.y - prev.y) / (inLen || 1)) * r };
-      const p2 = { x: cur.x + ((next.x - cur.x) / (outLen || 1)) * r, y: cur.y + ((next.y - cur.y) / (outLen || 1)) * r };
-      d += ` L ${f(p1.x)} ${f(p1.y)} Q ${f(cur.x)} ${f(cur.y)} ${f(p2.x)} ${f(p2.y)}`;
-    }
-    const last = corners[corners.length - 1];
-    d += ` L ${f(last.x)} ${f(last.y)}`;
-    return { d, samples: densify(corners), kind: "step", start, end, fromSide, toSide };
+    const corners = simplify([start, a, ...middle, b, end]);
+    return { draw: () => roundedPath(corners, 12), samples: corners, length: polylineLength(corners), kind: "step", start, end, fromSide, toSide };
   }
 
   // Ports that face each other on one line give a straight segment in auto mode.
   const facing = ns.x * dx + ns.y * dy > 0 && ne.x * -dx + ne.y * -dy > 0;
   const aligned = (ns.y === 0 && Math.abs(dy) < 1.5) || (ns.x === 0 && Math.abs(dx) < 1.5);
   if (style === "auto" && bend === 0 && facing && aligned && ns.x === -ne.x && ns.y === -ne.y) {
-    return {
-      d: `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`,
-      samples: densify([start, end]),
-      kind: "straight",
-      start,
-      end,
-      fromSide,
-      toSide,
-    };
+    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide };
   }
 
   const tension = Math.min(180, Math.max(40, dist * 0.42));
@@ -206,11 +281,11 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
   const py = dx / dist;
   const c1 = { x: start.x + ns.x * tension + px * bend, y: start.y + ns.y * tension + py * bend };
   const c2 = { x: end.x + ne.x * tension + px * bend, y: end.y + ne.y * tension + py * bend };
-  const samples: Point[] = [];
-  for (let i = 0; i <= 40; i++) samples.push(cubicPoint(start, c1, c2, end, i / 40));
+  const samples = curveSamples(start, c1, c2, end);
   return {
-    d: `M ${f(start.x)} ${f(start.y)} C ${f(c1.x)} ${f(c1.y)}, ${f(c2.x)} ${f(c2.y)}, ${f(end.x)} ${f(end.y)}`,
+    draw: () => `M ${f(start.x)} ${f(start.y)} C ${f(c1.x)} ${f(c1.y)}, ${f(c2.x)} ${f(c2.y)}, ${f(end.x)} ${f(end.y)}`,
     samples,
+    length: polylineLength(samples),
     kind: "bezier",
     start,
     end,
@@ -219,36 +294,63 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
   };
 }
 
-/** Counts path samples that pass over a card. The path's own cards are
- * checked away from its ends so a path cannot cut back through them. */
-function collisions(route: Route, from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[]): number {
+/** Cards a path passes over, and how far it runs over them. Other cards keep
+ * a clearance; the path's own two cards must not be crossed at all. */
+function collisions(samples: readonly Point[], from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], budget = Infinity): { hits: number; depth: number } {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const p of route.samples) {
+  for (const p of samples) {
     if (p.x < minX) minX = p.x;
     if (p.y < minY) minY = p.y;
     if (p.x > maxX) maxX = p.x;
     if (p.y > maxY) maxY = p.y;
   }
-  const near = obstacles.filter(
-    box => box.x - CLEARANCE < maxX && box.x + box.w + CLEARANCE > minX && box.y - CLEARANCE < maxY && box.y + box.h + CLEARANCE > minY,
-  );
   let hits = 0;
-  const last = route.samples.length - 1;
-  route.samples.forEach((p, i) => {
-    for (const box of near) if (inside(p, box, CLEARANCE)) hits++;
-    // Skip the stretch next to the ports: it starts on the card border.
-    const fraction = last ? i / last : 0;
-    if (fraction > 0.06 && fraction < 0.94 && (inside(p, from, 2) || inside(p, to, 2))) hits++;
-  });
-  return hits;
+  let depth = 0;
+  const check = (box: NodeBox, pad: number) => {
+    // Stop counting once the path already costs more than the caller can use.
+    if (hits * HIT + depth * 4 >= budget) return;
+    if (!(box.x - pad < maxX && box.x + box.w + pad > minX && box.y - pad < maxY && box.y + box.h + pad > minY)) return;
+    let inside = 0;
+    for (let i = 1; i < samples.length; i++) inside += clipLength(samples[i - 1], samples[i], box, pad);
+    if (inside > 0.5) {
+      hits++;
+      depth += inside;
+    }
+  };
+  for (const box of obstacles) check(box, CLEARANCE);
+  check(from, 0);
+  check(to, 0);
+  return { hits, depth };
 }
 
-function routeCost(route: Route, from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], preset: TeamworkLayoutPreset): { cost: number; hits: number } {
-  const hits = collisions(route, from, to, obstacles);
-  let cost = polylineLength(route.samples) + hits * HIT;
+/** The other direction between the same two cards, already routed. */
+interface Partner {
+  route: Route;
+  middle: Point[];
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
+}
+
+function partnerOf(route: Route): Partner {
+  const middle = middleOf(route.samples);
+  return {
+    route,
+    middle,
+    bounds: {
+      minX: Math.min(...middle.map(p => p.x)),
+      minY: Math.min(...middle.map(p => p.y)),
+      maxX: Math.max(...middle.map(p => p.x)),
+      maxY: Math.max(...middle.map(p => p.y)),
+    },
+  };
+}
+
+/** Everything in a route's cost except passing over cards: length, ports
+ * that face away, the layout preset, and the other direction's line. */
+function baseCost(route: Route, preset: TeamworkLayoutPreset, partner?: Partner): number {
+  let cost = route.length;
   const dx = route.end.x - route.start.x;
   const dy = route.end.y - route.start.y;
   const ns = NORMALS[route.fromSide];
@@ -259,7 +361,281 @@ function routeCost(route: Route, from: NodeBox, to: NodeBox, obstacles: readonly
   if (ne.x * -dx + ne.y * -dy < 0) cost += 90;
   if (preset === "horizontal" && (route.fromSide !== "right" || route.toSide !== "left")) cost += 40;
   if (preset === "vertical" && (route.fromSide !== "bottom" || route.toSide !== "top")) cost += 40;
-  return { cost, hits };
+  if (partner) {
+    // The second direction takes other ports when it can do so without
+    // crossing a card. Where it has to share them, its middle is pushed away
+    // from the first one (see closeness).
+    if (route.fromSide === partner.route.toSide && route.toSide === partner.route.fromSide) cost += 600;
+  }
+  return cost;
+}
+
+/** Share of a route's middle that runs within 16px of the other direction's. */
+function closeness(route: Route, partner: Partner): number {
+  const middle = middleOf(route.samples);
+  const near = 16;
+  const { minX, minY, maxX, maxY } = partner.bounds;
+  let close = 0;
+  for (const p of middle) {
+    if (p.x < minX - near || p.x > maxX + near || p.y < minY - near || p.y > maxY + near) continue;
+    if (distanceToPolyline(p, partner.middle) < near) close++;
+  }
+  return close / middle.length;
+}
+
+/** Lane offset of the detour grid from each card, beyond the clearance, so
+ * rounded corners still keep the clearance. */
+const LANE = CLEARANCE + 10;
+const BEND_COST = 24;
+
+class MinHeap {
+  private keys: number[] = [];
+  private values: number[] = [];
+  get size() {
+    return this.keys.length;
+  }
+  push(key: number, value: number) {
+    const keys = this.keys;
+    const values = this.values;
+    let i = keys.length;
+    keys.push(key);
+    values.push(value);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (keys[parent] <= key) break;
+      keys[i] = keys[parent];
+      values[i] = values[parent];
+      i = parent;
+    }
+    keys[i] = key;
+    values[i] = value;
+  }
+  pop(): [number, number] {
+    const keys = this.keys;
+    const values = this.values;
+    const top: [number, number] = [keys[0], values[0]];
+    const lastKey = keys.pop()!;
+    const lastValue = values.pop()!;
+    if (keys.length) {
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        let mk = lastKey;
+        if (l < keys.length && keys[l] < mk) {
+          m = l;
+          mk = keys[l];
+        }
+        if (r < keys.length && keys[r] < mk) m = r;
+        if (m === i) break;
+        keys[i] = keys[m];
+        values[i] = values[m];
+        i = m;
+      }
+      keys[i] = lastKey;
+      values[i] = lastValue;
+    }
+    return top;
+  }
+}
+
+const DIRS: readonly Point[] = [
+  { x: 1, y: 0 },
+  { x: -1, y: 0 },
+  { x: 0, y: 1 },
+  { x: 0, y: -1 },
+];
+const dirIndex = (n: Point) => DIRS.findIndex(d => d.x === n.x && d.y === n.y);
+
+/** A detour is drawn only when it is clearly better than a curve that is
+ * bent sideways, which reads more like the other edges. */
+const DETOUR_COST = 60;
+
+/** When no curve clears the cards, finds the shortest path with few corners
+ * along lanes beside the cards, from any port of one card to any port of the
+ * other, and draws it with rounded corners. The search looks near the two
+ * cards first and over the whole canvas only if that fails. */
+function detourRoute(from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], style: TeamworkCurveStyle, preset: TeamworkLayoutPreset, partner?: Partner): Route | undefined {
+  const near = 240;
+  const window = {
+    minX: Math.min(from.x, to.x) - near,
+    maxX: Math.max(from.x + from.w, to.x + to.w) + near,
+    minY: Math.min(from.y, to.y) - near,
+    maxY: Math.max(from.y + from.h, to.y + to.h) + near,
+  };
+  const inWindow = obstacles.filter(box => box.x - CLEARANCE < window.maxX && box.x + box.w + CLEARANCE > window.minX && box.y - CLEARANCE < window.maxY && box.y + box.h + CLEARANCE > window.minY);
+  return searchDetour(from, to, inWindow, obstacles, style, preset, partner, window)
+    ?? (inWindow.length < obstacles.length ? searchDetour(from, to, obstacles, obstacles, style, preset, partner) : undefined);
+}
+
+/** Search arrays shared by every detour search; a generation stamp marks
+ * which entries belong to the current search, so they are never cleared. */
+const buffers = { size: 0, cost: new Float64Array(0), parent: new Int32Array(0), stamp: new Uint32Array(0), generation: 0 };
+function searchBuffers(states: number) {
+  if (states > buffers.size || buffers.generation >= 0xfffffffe) {
+    const size = Math.max(states, buffers.size * 2);
+    buffers.size = size;
+    buffers.cost = new Float64Array(size);
+    buffers.parent = new Int32Array(size);
+    buffers.stamp = new Uint32Array(size);
+    buffers.generation = 0;
+  }
+  buffers.generation++;
+  return buffers;
+}
+
+function searchDetour(
+  from: NodeBox,
+  to: NodeBox,
+  scope: readonly NodeBox[],
+  obstacles: readonly NodeBox[],
+  style: TeamworkCurveStyle,
+  preset: TeamworkLayoutPreset,
+  partner?: Partner,
+  window?: { minX: number; maxX: number; minY: number; maxY: number },
+): Route | undefined {
+  const blockers = [...scope, from, to];
+  const blocked = (p: Point) => blockers.some(box => inside(p, box, CLEARANCE));
+  const crosses = (a: Point, b: Point, boxes: readonly NodeBox[]) => boxes.some(box => clipLength(a, b, box, CLEARANCE) > 0);
+  const lead = PORT_RADIUS + LANE;
+  const ports = (box: NodeBox, other: NodeBox, source: boolean) =>
+    SIDES.map(side => {
+      const n = NORMALS[side];
+      const c = portCenter(box, side);
+      const tipGap = source ? PORT_RADIUS : PORT_RADIUS + 1;
+      const toward = { x: other.x + other.w / 2 - (box.x + box.w / 2), y: other.y + other.h / 2 - (box.y + box.h / 2) };
+      let penalty = n.x * toward.x + n.y * toward.y < 0 ? 90 : 0;
+      if (preset === "horizontal" && side !== (source ? "right" : "left")) penalty += 20;
+      if (preset === "vertical" && side !== (source ? "bottom" : "top")) penalty += 20;
+      return { side, n, tip: { x: c.x + n.x * tipGap, y: c.y + n.y * tipGap }, lead: { x: c.x + n.x * lead, y: c.y + n.y * lead }, penalty };
+    }).filter(port => !blocked(port.lead) && !crosses(port.tip, port.lead, obstacles));
+  const sources = ports(from, to, true);
+  const targets = ports(to, from, false);
+  if (!sources.length || !targets.length) return undefined;
+
+  const lines = (leads: number[], edges: number[], min: number, max: number) => {
+    const sorted = [...new Set([...leads, ...edges.filter(v => v >= min && v <= max), ...(window ? [min, max] : [])].filter(Number.isFinite))].sort((a, b) => a - b);
+    const out: number[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      // A midway line lets the path through a gap too narrow for two lanes.
+      const gap = i ? sorted[i] - sorted[i - 1] : 0;
+      if (gap > 4 && gap < 2 * (LANE + CLEARANCE)) out.push((sorted[i] + sorted[i - 1]) / 2);
+      out.push(sorted[i]);
+    }
+    return out;
+  };
+  const ends = [...sources, ...targets];
+  const xs = lines(ends.map(port => port.lead.x), blockers.flatMap(box => [box.x - LANE, box.x + box.w + LANE]), window?.minX ?? -Infinity, window?.maxX ?? Infinity);
+  const ys = lines(ends.map(port => port.lead.y), blockers.flatMap(box => [box.y - LANE, box.y + box.h + LANE]), window?.minY ?? -Infinity, window?.maxY ?? Infinity);
+  const nx = xs.length;
+  const ny = ys.length;
+  const node = (xi: number, yi: number) => xi * ny + yi;
+  const at = (id: number): Point => ({ x: xs[Math.floor(id / ny)], y: ys[id % ny] });
+  // Grid points inside a card's clearance, and moves between neighbours that
+  // cut through one (0 unknown, 1 open, 2 blocked), worked out once.
+  const closed = new Uint8Array(nx * ny);
+  for (const box of blockers) {
+    for (let xi = 0; xi < nx; xi++) {
+      if (!(xs[xi] > box.x - CLEARANCE && xs[xi] < box.x + box.w + CLEARANCE)) continue;
+      for (let yi = 0; yi < ny; yi++) if (ys[yi] > box.y - CLEARANCE && ys[yi] < box.y + box.h + CLEARANCE) closed[node(xi, yi)] = 1;
+    }
+  }
+  const moves = new Uint8Array(nx * ny * 2);
+  const passable = (id: number, nid: number) => {
+    const slot = Math.min(id, nid) * 2 + (Math.abs(nid - id) === 1 ? 1 : 0);
+    if (!moves[slot]) moves[slot] = crosses(at(id), at(nid), blockers) ? 2 : 1;
+    return moves[slot] === 1;
+  };
+  const targetXs = targets.map(target => target.lead.x);
+  const targetYs = targets.map(target => target.lead.y);
+  const heuristic = (p: Point) => {
+    let h = Infinity;
+    for (let i = 0; i < targetXs.length; i++) h = Math.min(h, Math.abs(p.x - targetXs[i]) + Math.abs(p.y - targetYs[i]));
+    return h;
+  };
+  const { cost, parent, stamp, generation } = searchBuffers(nx * ny * 4);
+  const costOf = (state: number) => (stamp[state] === generation ? cost[state] : Infinity);
+  const setCost = (state: number, value: number, from: number) => {
+    stamp[state] = generation;
+    cost[state] = value;
+    parent[state] = from;
+  };
+  const open = new MinHeap();
+  const targetAt = new Map<number, (typeof targets)[number]>();
+  for (const target of targets) targetAt.set(node(xs.indexOf(target.lead.x), ys.indexOf(target.lead.y)), target);
+  const sourceAt = new Map<number, (typeof sources)[number]>();
+  for (const source of sources) {
+    const state = node(xs.indexOf(source.lead.x), ys.indexOf(source.lead.y)) * 4 + dirIndex(source.n);
+    sourceAt.set(state, source);
+    if (source.penalty < costOf(state)) {
+      setCost(state, source.penalty, -1);
+      open.push(source.penalty + heuristic(source.lead), state);
+    }
+  }
+  let best: { total: number; state: number; target: (typeof targets)[number] } | undefined;
+  while (open.size) {
+    const [estimate, state] = open.pop();
+    if (best && estimate >= best.total) break;
+    const g = costOf(state);
+    const id = state >> 2;
+    const dir = state & 3;
+    const here = at(id);
+    if (estimate > g + heuristic(here) + 1e-6) continue;
+    const target = targetAt.get(id);
+    if (target) {
+      const into = dirIndex({ x: -target.n.x, y: -target.n.y });
+      const total = g + target.penalty + (dir === into ? 0 : BEND_COST);
+      if (!best || total < best.total) best = { total, state, target };
+    }
+    const xi = Math.floor(id / ny);
+    const yi = id % ny;
+    for (let next = 0; next < 4; next++) {
+      const d = DIRS[next];
+      if (d.x === -DIRS[dir].x && d.y === -DIRS[dir].y) continue;
+      const nxi = xi + d.x;
+      const nyi = yi + d.y;
+      if (nxi < 0 || nyi < 0 || nxi >= nx || nyi >= ny) continue;
+      const nid = node(nxi, nyi);
+      if (closed[nid] || !passable(id, nid)) continue;
+      const thereX = xs[nxi];
+      const thereY = ys[nyi];
+      const length = Math.abs(thereX - here.x) + Math.abs(thereY - here.y);
+      let step = length + (next === dir ? 0 : BEND_COST);
+      // Keep off the other direction's line between the same two cards.
+      if (partner && distanceToPolyline({ x: (here.x + thereX) / 2, y: (here.y + thereY) / 2 }, partner.middle) < 10) step += length * 1.5;
+      const nstate = nid * 4 + next;
+      if (g + step < costOf(nstate)) {
+        setCost(nstate, g + step, state);
+        let h = Infinity;
+        for (let i = 0; i < targetXs.length; i++) h = Math.min(h, Math.abs(thereX - targetXs[i]) + Math.abs(thereY - targetYs[i]));
+        open.push(g + step + h, nstate);
+      }
+    }
+  }
+  if (!best) return undefined;
+  const path: Point[] = [];
+  let state = best.state;
+  let first = state;
+  while (state >= 0) {
+    path.push(at(state >> 2));
+    first = state;
+    state = parent[state];
+  }
+  path.reverse();
+  const source = sourceAt.get(first);
+  if (!source) return undefined;
+  const corners = simplify([source.tip, ...path, best.target.tip]);
+  return {
+    draw: () => roundedPath(corners, style === "step" ? 12 : 16),
+    samples: corners,
+    length: polylineLength(corners),
+    kind: "step",
+    start: source.tip,
+    end: best.target.tip,
+    fromSide: source.side,
+    toSide: best.target.side,
+  };
 }
 
 function bestRoute(
@@ -268,24 +644,33 @@ function bestRoute(
   obstacles: readonly NodeBox[],
   style: TeamworkCurveStyle,
   preset: TeamworkLayoutPreset,
-  avoid?: { fromSide: PortSide; toSide: PortSide },
+  partner?: Partner,
 ): Route {
   let best: { route: Route; cost: number; hits: number } | undefined;
-  const consider = (bend: number) => {
-    for (const fromSide of SIDES) {
-      for (const toSide of SIDES) {
-        const route = buildRoute(from, to, fromSide, toSide, style, bend);
-        const scored = routeCost(route, from, to, obstacles, preset);
-        // A reverse edge between the same two cards uses other ports so the
-        // two directions never draw over each other.
-        if (avoid && avoid.fromSide === toSide && avoid.toSide === fromSide) scored.cost += 600;
-        if (!best || scored.cost < best.cost) best = { route, ...scored };
-      }
+  const keep = (route: Route, extra = 0) => {
+    // Passing over a card only adds cost, so a route that is already dearer
+    // than the best one is not checked against the cards.
+    let base = baseCost(route, preset, partner) + extra;
+    if (best && base >= best.cost) return;
+    if (partner) {
+      base += closeness(route, partner) * 900;
+      if (best && base >= best.cost) return;
     }
+    const { hits, depth } = collisions(route.samples, from, to, obstacles, best ? best.cost - base : Infinity);
+    const cost = base + hits * HIT + depth * 4;
+    if (!best || cost < best.cost) best = { route, cost, hits };
   };
-  consider(0);
-  if (best && best.hits > 0 && style !== "straight") {
-    for (const bend of [70, -70, 140, -140, 220, -220]) consider(bend);
+  const consider = (bend: number) => {
+    for (const fromSide of SIDES) for (const toSide of SIDES) keep(buildRoute(from, to, fromSide, toSide, style, bend));
+  };
+  // A second direction also tries small sideways shifts, to part from the first.
+  for (const bend of partner && style !== "straight" ? [0, 40, -40, 80, -80] : [0]) consider(bend);
+  if (best!.hits > 0 && style !== "straight") {
+    // A detour along lanes beside the cards sets the bar; a curve bent
+    // sideways replaces it when it is clear too and not much longer.
+    const detour = detourRoute(from, to, obstacles, style, preset, partner);
+    if (detour) keep(detour, DETOUR_COST);
+    for (const bend of [70, -70, 140, -140, 220, -220, 320, -320]) consider(bend);
   }
   return best!.route;
 }
@@ -299,7 +684,7 @@ function overlaps(a: { x: number; y: number; w: number; h: number }, b: { x: num
  * and no other label. */
 export function computeEdgeLayout(
   boxes: readonly NodeBox[],
-  edges: readonly Pick<TeamworkEdge, "id" | "fromNodeId" | "toNodeId" | "curveStyle">[],
+  edges: readonly (Pick<TeamworkEdge, "id" | "fromNodeId" | "toNodeId" | "curveStyle"> & Partial<Pick<TeamworkEdge, "relation">>)[],
   options: { layoutPreset?: TeamworkLayoutPreset; labelWidth?: (edgeId: string) => number } = {},
 ): Map<string, AdaptiveEdgeGeometry> {
   const preset = options.layoutPreset ?? "free";
@@ -312,19 +697,45 @@ export function computeEdgeLayout(
     inCount.set(edge.toNodeId, (inCount.get(edge.toNodeId) ?? 0) + 1);
   }
 
-  for (const edge of edges) {
+  // Between two cards joined both ways, the forward edge is routed first and
+  // the return edge (a review loop, else the later ID) fits around it, so the
+  // result does not depend on the order the edges are stored in.
+  const reverseOf = (edge: (typeof edges)[number]) => edges.find(other => other.id !== edge.id && other.fromNodeId === edge.toNodeId && other.toNodeId === edge.fromNodeId);
+  const isReturn = (edge: (typeof edges)[number]) => {
+    const reverse = reverseOf(edge);
+    if (!reverse) return false;
+    const loop = edge.relation === "review_loop";
+    if (loop !== (reverse.relation === "review_loop")) return loop;
+    return edge.id > reverse.id;
+  };
+  for (const edge of [...edges.filter(edge => !isReturn(edge)), ...edges.filter(isReturn)]) {
     const from = byId.get(edge.fromNodeId);
     const to = byId.get(edge.toNodeId);
     if (!from || !to || from.id === to.id) continue;
-    const reverse = edges.find(other => other.id !== edge.id && other.fromNodeId === edge.toNodeId && other.toNodeId === edge.fromNodeId);
-    const reverseRoute = reverse ? routes.get(reverse.id) : undefined;
+    const reverse = reverseOf(edge);
+    const reverseRoute = reverse && isReturn(edge) ? routes.get(reverse.id) : undefined;
     const obstacles = boxes.filter(box => box.id !== from.id && box.id !== to.id);
     routes.set(
       edge.id,
-      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && { fromSide: reverseRoute.fromSide, toSide: reverseRoute.toSide }),
+      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && partnerOf(reverseRoute)),
     );
   }
 
+  const extent = new Map(
+    [...routes].map(([id, route]) => {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of route.samples) {
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x);
+        maxY = Math.max(maxY, p.y);
+      }
+      return [id, { minX, minY, maxX, maxY }];
+    }),
+  );
   const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
   const result = new Map<string, AdaptiveEdgeGeometry>();
   for (const edge of edges) {
@@ -345,9 +756,12 @@ export function computeEdgeLayout(
       const rect = { x: p.x - width / 2, y: p.y - LABEL_HEIGHT / 2, w: width, h: LABEL_HEIGHT };
       if (boxes.some(box => overlaps(rect, box, 4)) || placed.some(other => overlaps(rect, other, 4))) continue;
       let crossings = 0;
+      const area = { id: "", ...rect };
       for (const [otherId, other] of routes) {
         if (otherId === edge.id) continue;
-        for (const q of other.samples) if (q.x > rect.x && q.x < rect.x + rect.w && q.y > rect.y && q.y < rect.y + rect.h) crossings++;
+        const b = extent.get(otherId)!;
+        if (b.maxX < rect.x || b.minX > rect.x + rect.w || b.maxY < rect.y || b.minY > rect.y + rect.h) continue;
+        for (let i = 1; i < other.samples.length; i++) if (clipLength(other.samples[i - 1], other.samples[i], area, 0) > 0) crossings++;
       }
       if (crossings < fewest) {
         fewest = crossings;
@@ -359,7 +773,7 @@ export function computeEdgeLayout(
     const segDx = route.end.x - route.start.x;
     const segDy = route.end.y - route.start.y;
     result.set(edge.id, {
-      d: route.d,
+      d: route.draw(),
       startX: route.start.x,
       startY: route.start.y,
       endX: route.end.x,
@@ -368,7 +782,7 @@ export function computeEdgeLayout(
       labelY: label.y,
       angleDeg: (Math.atan2(segDy, segDx) * 180) / Math.PI,
       kind: route.kind,
-      length: polylineLength(route.samples),
+      length: route.length,
       fromSide: route.fromSide,
       toSide: route.toSide,
     });

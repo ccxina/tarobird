@@ -144,6 +144,79 @@ describe("Team work adaptive edge geometry", () => {
     expect(Math.hypot(forward.labelX - reverse.labelX, forward.labelY - reverse.labelY)).toBeGreaterThan(30);
   });
 
+  it("parts the two directions between the same cards whatever order they are stored in", () => {
+    // Both directions must go round the left side: a card sits between the two
+    // and another one next to B's right port.
+    const boxes = [
+      { id: "a", x: 0, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "b", x: 0, y: 320, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "mid", x: 0, y: 158, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "side", x: 302, y: 320, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+    ];
+    const ab = makeEdge("ab", "a", "b");
+    const ba = { ...makeEdge("ba", "b", "a"), relation: "review_loop" as const };
+    const first = computeEdgeLayout(boxes, [ab, ba]);
+    const swapped = computeEdgeLayout(boxes, [ba, ab]);
+    for (const id of ["ab", "ba"]) expect(swapped.get(id)!.d).toBe(first.get(id)!.d);
+    // Away from the shared ports, the two lines keep at least 16px apart.
+    const middle = (d: string) => {
+      const points = samplePath(d);
+      return points.slice(Math.floor(points.length * 0.2), Math.ceil(points.length * 0.8));
+    };
+    const forward = middle(first.get("ab")!.d);
+    const back = middle(first.get("ba")!.d);
+    const gap = Math.min(...forward.map(p => Math.min(...back.map(q => Math.hypot(p.x - q.x, p.y - q.y)))));
+    expect(gap).toBeGreaterThan(16);
+    for (const id of ["ab", "ba"]) for (const p of samplePath(first.get(id)!.d)) for (const box of boxes.slice(2)) expect(insideBox(p, box)).toBe(false);
+  });
+
+  it("finds a way past cards packed closely together", () => {
+    // Fixed pseudo-random canvases of six cards, some only 4px apart, with
+    // fourteen edges each; the drawn paths, corners included, cross no card.
+    let seed = 7;
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = seed;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    let canvases = 0;
+    while (canvases < 60) {
+      const boxes: NodeBox[] = [];
+      for (let tries = 0; boxes.length < 6 && tries < 5000; tries++) {
+        const box = { id: `n${boxes.length}`, x: Math.round(random() * 700), y: Math.round(random() * 500), w: NODE_WIDTH, h: NODE_CARD_HEIGHT };
+        if (boxes.every(o => box.x > o.x + o.w + 4 || box.x + box.w + 4 < o.x || box.y > o.y + o.h + 4 || box.y + box.h + 4 < o.y)) boxes.push(box);
+      }
+      if (boxes.length < 6) continue;
+      canvases++;
+      const edges: TeamworkEdge[] = [];
+      for (let k = 0; k < 14; k++) {
+        const a = Math.floor(random() * 6);
+        const b = Math.floor(random() * 6);
+        if (a !== b) edges.push(makeEdge(`e${k}`, `n${a}`, `n${b}`));
+      }
+      const layout = computeEdgeLayout(boxes, edges);
+      for (const edge of edges) {
+        const others = boxes.filter(box => box.id !== edge.fromNodeId && box.id !== edge.toNodeId);
+        for (const p of samplePath(layout.get(edge.id)!.d)) for (const box of others) expect(insideBox(p, box), `${edge.id} over ${box.id}`).toBe(false);
+      }
+    }
+  });
+
+  it("lays out cards placed very far apart without stalling", () => {
+    const boxes = [
+      { id: "a", x: -1e300, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "b", x: 1e300, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "c", x: 0, y: -1e300, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+    ];
+    const edges = [makeEdge("ab", "a", "b"), { ...makeEdge("ba", "b", "a"), curveStyle: "straight" as const }, { ...makeEdge("ac", "a", "c"), curveStyle: "step" as const }];
+    const started = performance.now();
+    const layout = computeEdgeLayout(boxes, edges);
+    expect(performance.now() - started).toBeLessThan(500);
+    for (const edge of edges) expect(layout.get(edge.id)?.d).toMatch(/^M /);
+  });
+
   it("places fan-out and fan-in labels off the cards and off each other", () => {
     const boxes = [
       { id: "src", x: 0, y: 330, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
