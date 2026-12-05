@@ -1,5 +1,6 @@
 import type { TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
+import { HubHttpError } from "../http-error.js";
 import { TeamworkOrchestrator } from "./orchestrator.js";
 import {
   claimTeamworkRetry,
@@ -88,23 +89,28 @@ class TeamworkRuntimeManager {
     original: TeamworkWorkflow["nodes"][number],
     conversationId: string,
     title: string,
+    isCurrent: () => boolean,
   ): Promise<void> {
-    try {
-      const detail = await readTeamworkDetail(workflowId, target);
-      if (!detail) return;
-      const wf = detail.workflow;
-      // A concurrent editor may have rebound the node since the round began.
-      const node = wf.nodes.find(n => n.id === original.id);
-      if (!node || node.conversationId === conversationId ||
-        node.hostPublicKey !== original.hostPublicKey || node.botId !== original.botId ||
-        node.conversationId !== original.conversationId || node.conversationTitle !== original.conversationTitle) return;
-      const updated = await updateTeamworkWorkflow(wf.id, wf.revision, {
-        ...workflowConfig(wf),
-        nodes: wf.nodes.map(n => (n === node ? { ...n, conversationId, conversationTitle: title } : n)),
-      }, target);
-      this.conversationBindHandlers.get(runKey(target, workflowId))?.(wf, updated);
-    } catch {
-      /* Best-effort background persistence */
+    // Re-read once if an editor saved after we read the workflow revision.
+    for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
+      try {
+        const detail = await readTeamworkDetail(workflowId, target);
+        if (!detail || !isCurrent()) return;
+        const wf = detail.workflow;
+        const node = wf.nodes.find(n => n.id === original.id);
+        // A concurrent editor may have rebound or reassigned the node.
+        if (!node || node.conversationId === conversationId || node.kind !== original.kind ||
+          node.hostPublicKey !== original.hostPublicKey || node.botId !== original.botId ||
+          node.conversationId !== original.conversationId || node.conversationTitle !== original.conversationTitle) return;
+        const updated = await updateTeamworkWorkflow(wf.id, wf.revision, {
+          ...workflowConfig(wf),
+          nodes: wf.nodes.map(n => (n === node ? { ...n, conversationId, conversationTitle: title } : n)),
+        }, target);
+        if (isCurrent()) this.conversationBindHandlers.get(runKey(target, workflowId))?.(wf, updated);
+        return;
+      } catch (error) {
+        if (!(error instanceof HubHttpError) || error.status !== 409) return;
+      }
     }
   }
 
@@ -141,21 +147,20 @@ class TeamworkRuntimeManager {
     if (this.sessions.has(key)) throw new Error("teamwork_active_run");
     const session: RunSession = { orchestrator: new TeamworkOrchestrator(), target };
     this.sessions.set(key, session);
+    const isCurrent = () => this.sessions.get(key) === session;
     let initialSnapshot: TeamworkRun | undefined;
     return {
       session,
-      isCurrent: () => this.sessions.get(key) === session,
+      isCurrent,
       acknowledgeStart: (snapshot: TeamworkRun) => { initialSnapshot = snapshot; },
       callbacks: {
         getHosts: () => this.hostsProvider(),
         onNodeConversationBound: (nodeId: string, conversationId: string, title: string) => {
-          if (this.sessions.get(key) !== session) return;
+          if (!isCurrent()) return;
           const original = workflow.nodes.find(node => node.id === nodeId);
           if (!original) return;
           const prior = this.pendingBindings.get(key) ?? Promise.resolve();
-          const next = prior.then(() => {
-            if (this.sessions.get(key) === session) return this.persistBoundConversation(target, workflowId, original, conversationId, title);
-          });
+          const next = prior.then(() => this.persistBoundConversation(target, workflowId, original, conversationId, title, isCurrent));
           this.pendingBindings.set(key, next);
           void next.finally(() => {
             if (this.pendingBindings.get(key) === next) this.pendingBindings.delete(key);
@@ -276,7 +281,8 @@ class TeamworkRuntimeManager {
     const baseline = current?.id === run.id && (current.snapshotSequence ?? 0) >= (run.snapshotSequence ?? 0) ? current : run;
     try {
       await session.orchestrator.retryNode({
-        workflow: config,
+        // Allocation mutates the run copy. Keep the original binding for the revision check.
+        workflow: structuredClone(config),
         run: structuredClone(baseline),
         nodeId,
         admit: async (prior, retryNodeId) => {

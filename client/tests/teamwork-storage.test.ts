@@ -1,11 +1,13 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
+import type { Message } from "../../src/client-protocol/index.js";
+import { teamworkEdgeSchema, type TeamworkRun, type TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
 import type { HubConnection } from "../src/connection.js";
 import { deferred } from "../../tests/helpers/deferred.js";
 import { HubHttpError } from "../src/http-error.js";
+import { computeMessageHostId } from "../src/teamwork/permissions.js";
 import {
   createTeamworkWorkflow,
   deleteTeamworkWorkflow,
@@ -16,6 +18,7 @@ import {
   readTeamworkDetail,
   saveTeamworkRun,
   teamworkStorageTarget,
+  workflowConfig as editableWorkflowConfig,
 } from "../src/teamwork/storage.js";
 
 const config = {
@@ -317,6 +320,135 @@ describe("Teamwork runtime storage target", () => {
     expect(createConversation).not.toHaveBeenCalled();
     expect(teamworkRuntime.getRun(target, workflow.id)).toBeUndefined();
   });
+
+  it.each(["no edit", "unrelated edit", "manual binding"] as const)(
+    "persists the first join conversation from retry and reuses the saved binding after reopen (%s)",
+    async edit => {
+      const owner = makeConnection("binding_host", "owner_a");
+      const worker = makeConnection("binding_worker", "owner_a");
+      owner.state.status = worker.state.status = "online";
+      const target = teamworkStorageTarget(owner.connection);
+      const sourceHost = await computeMessageHostId("binding_worker");
+      const targetHost = await computeMessageHostId("binding_host");
+      const nodes = ["a", "b", "j"].map(id => ({
+        id, kind: "bot" as const, hostId: id === "b" ? "host_b" : "host_a",
+        hostPublicKey: id === "b" ? "binding_worker" : "binding_host", hostName: "Fixture host",
+        botId: `bot_${id}`, botName: id, conversationTitle: "", role: "", x: 0, y: 0,
+      }));
+      const edges = ["a", "b"].map(id => teamworkEdgeSchema.parse({
+        id: `${id}j`, fromNodeId: id, toNodeId: "j", relation: "merge", mergePolicy: "all",
+      }));
+      let stored: TeamworkWorkflow = { ...workflow, id: `binding_${edit.replaceAll(" ", "_")}`, nodes, edges };
+      let savedRun: TeamworkRun | undefined;
+      let revision = 0;
+      let firstWorkerTurn = true;
+      let races = 0;
+      let retryClaims = 0;
+      const messages = new Map<string, Message[]>();
+      const createConversation = vi.fn(async (frame: { botIds: string[]; title: string }) => ({
+        id: `chat_${frame.botIds[0]}`,
+        title: frame.title,
+      }));
+      const send = vi.fn(async (frame: { conversationId: string; clientMsgId: string; mentions: string[]; text: string }) => {
+        const bot = frame.mentions[0]!;
+        const failed = bot === "bot_b" && firstWorkerTurn;
+        if (bot === "bot_b") firstWorkerTurn = false;
+        const request: Message = {
+          id: `input_${frame.clientMsgId}`, conversationId: frame.conversationId, clientMsgId: frame.clientMsgId,
+          authorType: "user", authorId: "owner_a", status: "complete", version: 1,
+          createdAt: Date.now(), blocks: [{ type: "text", text: frame.text }],
+        };
+        const reply: Message = {
+          ...request, id: `reply_${frame.clientMsgId}`, clientMsgId: undefined, replyTo: request.id,
+          authorType: "bot", authorId: bot, status: failed ? "error" : "complete",
+          blocks: [{ type: "text", text: failed ? "Worker failed" : `Output from ${bot}` }],
+        };
+        messages.set(frame.conversationId, [...(messages.get(frame.conversationId) ?? []), request, reply]);
+      });
+      const transport = {
+        createConversation, send, subscribe: () => () => undefined,
+        cache: { messages: async (id: string) => messages.get(id) ?? [] },
+      };
+      Object.assign(owner.connection, transport);
+      Object.assign(worker.connection, transport);
+      const workerHost = teamworkHost("binding_worker", worker.connection);
+      teamworkRuntime.setHostsProvider(() => [
+        teamworkHost("binding_host", owner.connection),
+        { ...workerHost, host: { ...workerHost.host, id: "host_b" } },
+      ]);
+      worker.http.mockImplementation(async (path: string) => {
+        expect(path).toBe("/api/teamworks/attest");
+        return { botId: "bot_b" };
+      });
+      owner.http.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === "/api/bot-messages/cross-host-grants") return {
+          revision: "0".repeat(64), host: { id: targetHost, name: "Fixture owner" },
+          hosts: [{ id: sourceHost, name: "Fixture worker", available: true }],
+          bots: [{ id: "bot_j", name: "Join", online: true }],
+          grants: [{ sourceHost, sourceBot: "bot_b", targetBot: "bot_j" }],
+        };
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (path === "/api/teamworks/handoff") {
+          await send({ ...body.intent, mentions: [body.intent.targetBot] });
+          return { messageId: body.intent.clientMsgId };
+        }
+        if (path.endsWith("/runs")) return savedRun = body.run as TeamworkRun;
+        if (path.endsWith("/retry")) {
+          expect(body).toMatchObject({ revision: stored.revision, nodeId: "b", expectedSequence: savedRun?.snapshotSequence });
+          retryClaims++;
+          return savedRun = { ...savedRun!, status: "running", finishedAt: undefined, snapshotSequence: body.expectedSequence + 1 };
+        }
+        expect(path).toBe(`/api/teamworks/${stored.id}`);
+        if (init?.method === "PUT") {
+          const bindsJoin = body.config.nodes.some((node: TeamworkWorkflow["nodes"][number]) => node.id === "j" && node.conversationId);
+          if (bindsJoin && edit !== "no edit" && races === 0) {
+            races++;
+            stored = {
+              ...stored,
+              revision: `binding_rev_${++revision}`,
+              name: "Concurrently edited workflow",
+              nodes: stored.nodes.map(node => edit === "manual binding" && node.id === "j" ? {
+                ...node, kind: "conversation", conversationId: "chat_manual", conversationTitle: "Owner's choice",
+              } : node),
+            };
+          }
+          if (body.revision !== stored.revision) throw new HubHttpError(409, "teamwork_conflict");
+          return stored = { ...stored, ...body.config, revision: `binding_rev_${++revision}` };
+        }
+        return { workflow: stored, runs: savedRun ? [savedRun] : [] };
+      });
+
+      const initial = await teamworkRuntime.start(target, stored.id, editableWorkflowConfig(stored), "First run");
+      expect(initial).toMatchObject({ status: "failed", nodeStates: { a: { status: "completed" }, b: { status: "failed" }, j: { status: "idle" } } });
+      const beforeRetry = (await readTeamworkDetail(stored.id, target))!.workflow;
+      expect(beforeRetry.nodes.map(node => node.conversationId)).toEqual(["chat_bot_a", "chat_bot_b", undefined]);
+      expect(createConversation).toHaveBeenCalledTimes(2);
+
+      await teamworkRuntime.retryNode(target, beforeRetry, initial, "b");
+      expect(retryClaims).toBe(1);
+      expect(teamworkRuntime.getRun(target, stored.id)).toMatchObject({ status: "completed", nodeStates: {
+        a: initial.nodeStates.a, b: { status: "completed" }, j: { status: "completed" },
+      } });
+      expect(send.mock.calls.map(([frame]) => frame.mentions[0]).sort()).toEqual(["bot_a", "bot_b", "bot_b", "bot_j"]);
+      expect(createConversation).toHaveBeenCalledTimes(3);
+
+      const reopened = (await readTeamworkDetail(stored.id, target))!.workflow;
+      const expectedJoin = edit === "manual binding" ? "chat_manual" : "chat_bot_j";
+      expect(reopened.nodes.map(node => node.conversationId)).toEqual(["chat_bot_a", "chat_bot_b", expectedJoin]);
+      expect(reopened.nodes.find(node => node.id === "j")?.conversationTitle)
+        .toBe(edit === "manual binding" ? "Owner's choice" : "Workflow A · j");
+      if (edit !== "no edit") {
+        expect(races).toBe(1);
+        expect(reopened.name).toBe("Concurrently edited workflow");
+      }
+
+      const rerun = await teamworkRuntime.start(target, reopened.id, editableWorkflowConfig(reopened), "Reopened run");
+      expect(rerun.status).toBe("completed");
+      expect(send.mock.calls.filter(([frame]) => frame.mentions[0] === "bot_j").map(([frame]) => frame.conversationId))
+        .toEqual(["chat_bot_j", expectedJoin]);
+      expect(createConversation).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it("keeps active IDs and snapshots separate and accepts a stop from another device", async () => {
     // The watcher uses a fake clock while IndexedDB must advance its own tasks.
