@@ -175,6 +175,10 @@ type ClaudeStreamEvent = {
   tool_use_result?: unknown;
   event?: unknown;
   mcp_server_errors?: unknown;
+  /** On `result`: error lines Claude reports for the turn. */
+  errors?: unknown;
+  /** On `result`: tool calls the permission check did not let run. */
+  permission_denials?: unknown;
   /** `system/init`: the slash commands this CLI answers natively. */
   slash_commands?: unknown;
   /** A message Claude wrote itself, e.g. a Stop hook's feedback to the model. */
@@ -714,6 +718,42 @@ function withDroppedSteerNotice(text: string, dropped: number, locale: Locale | 
   if (dropped <= 0) return text;
   const notice = hostT(locale, "（运行中补充的 {0} 条消息未进入本轮，如仍需要请重新发送。）", dropped);
   return text ? `${text}\n\n${notice}` : notice;
+}
+
+/**
+ * Claude Code 2.1.337 ends a turn in auto permission mode with `is_error` when
+ * auto mode could not check some of the actions Claude tried. The turn itself
+ * finished and only those actions did not run, so it keeps its reply and gains
+ * a note naming them. Returns that note, or undefined for any other result.
+ */
+export function claudeAutoModeUncheckedNotice(frame: ClaudeStreamEvent, locale: Locale | undefined): string | undefined {
+  const marker = "[auto_mode_unchecked]";
+  if (frame.type !== "result" || frame.is_error !== true || frame.subtype !== "success") return undefined;
+  const errors = Array.isArray(frame.errors) ? frame.errors : [];
+  // Any other error keeps the turn failed.
+  if (errors.length === 0 || !errors.every((line) => typeof line === "string" && line.includes(marker))) return undefined;
+  const denials = (Array.isArray(frame.permission_denials) ? frame.permission_denials : [])
+    .filter((denial): denial is { tool_name?: unknown; auto_mode_unchecked?: unknown } =>
+      typeof denial === "object" && denial !== null && (denial as { auto_mode_unchecked?: unknown }).auto_mode_unchecked !== undefined);
+  const counts = new Map<string, number>();
+  for (const denial of denials) {
+    if (typeof denial.tool_name === "string" && denial.tool_name) counts.set(denial.tool_name, (counts.get(denial.tool_name) ?? 0) + 1);
+  }
+  const message = errors.join(" ");
+  const tools = counts.size > 0
+    ? [...counts].map(([name, count]) => count > 1 ? `${name} ×${count}` : name).join(", ")
+    : /did not run:\s*(.+?)\.\s*To run them/.exec(message)?.[1]?.trim() ?? "";
+  // Claude itself drops "try again" when no check is available in this session.
+  const noRetry = denials.some((denial) => denial.auto_mode_unchecked === "no_check_in_session")
+    || (denials.length === 0 && !/try again/i.test(message));
+  if (tools) {
+    return noRetry
+      ? hostT(locale, "（自动审批无法检查以下操作，所以没有执行：{0}。需要执行的话，请换一种权限模式。）", tools)
+      : hostT(locale, "（自动审批无法检查以下操作，所以没有执行：{0}。需要执行的话，请重试或换一种权限模式。）", tools);
+  }
+  return noRetry
+    ? hostT(locale, "（自动审批无法检查部分操作，所以没有执行。需要执行的话，请换一种权限模式。）")
+    : hostT(locale, "（自动审批无法检查部分操作，所以没有执行。需要执行的话，请重试或换一种权限模式。）");
 }
 
 function appendAssistantText(existing: string, next: string): string {
@@ -2289,6 +2329,12 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       parsed = JSON.parse(line) as ClaudeStreamEvent;
     } catch {
       return;
+    }
+    const uncheckedNotice = claudeAutoModeUncheckedNotice(parsed, worker.pendingTurn?.locale);
+    if (uncheckedNotice) {
+      // A finished turn with some actions left undone, not a failed turn.
+      parsed.is_error = false;
+      parsed.result = parsed.result?.trim() ? `${parsed.result}\n\n${uncheckedNotice}` : uncheckedNotice;
     }
     this.observeAccountQuota(worker, parsed);
     // Side-question responses belong to the side channel only; they never

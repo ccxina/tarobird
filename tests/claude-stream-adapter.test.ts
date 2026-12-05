@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { EngineStreamEvent, EngineAnswerProgress, EngineApprovalDecision } from "../src/codex/adapter.js";
 import { applyCoreEngineEvent, initialCoreRunState } from "../src/core/card-renderer.js";
-import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
+import { ClaudeStreamAdapter, claudeAutoModeUncheckedNotice } from "../src/codex/claude-stream-adapter.js";
 import * as processTree from "../src/codex/process-tree.js";
 import { APP_USER_STOP_REASON, APP_STOP_PROCESS_GRACE_MS } from "../src/runtime/turn-cancellation.js";
 import { classifyFailure } from "../src/runtime/error-classification.js";
@@ -1081,6 +1081,72 @@ describe("ClaudeStreamAdapter", () => {
     );
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe("Claude reported an error");
+  });
+
+  it("keeps the reply of a turn whose actions auto mode could not check, and names those actions", async () => {
+    const { children, spawnFn } = createSpawnHarness();
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+
+    const resultPromise = adapter.sendUserMessage("telegram-12345", { text: "Tidy up", files: [], locale: "en" });
+
+    await waitFor(() => children.length === 1 && children[0].stdin.lines.length === 1);
+    children[0].stdout.emitData('{"type":"system","subtype":"init","session_id":"session-123"}\n');
+    // Claude Code 2.1.337 in auto permission mode.
+    children[0].stdout.emitData(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "I read the files and left the cleanup for you.",
+      errors: ["Auto mode could not check some actions Claude tried, so they did not run: Bash (2 calls), Edit. To run them, try again or use another permission mode. [auto_mode_unchecked]"],
+      permission_denials: [
+        { tool_name: "Bash", tool_use_id: "t1", tool_input: {}, auto_mode_unchecked: "classifier_unavailable" },
+        { tool_name: "Bash", tool_use_id: "t2", tool_input: {}, auto_mode_unchecked: "classifier_unavailable" },
+        { tool_name: "Edit", tool_use_id: "t3", tool_input: {}, auto_mode_unchecked: "classifier_unavailable" },
+        { tool_name: "Write", tool_use_id: "t4", tool_input: {} },
+      ],
+      session_id: "session-123",
+    }) + "\n");
+
+    await expect(resultPromise).resolves.toMatchObject({
+      text: "I read the files and left the cleanup for you.\n\n(Auto mode couldn't check these actions, so they didn't run: Bash ×2, Edit. To run them, try again or use another permission mode.)",
+    });
+  });
+
+  it("still fails a turn that reports another error beside auto mode's unchecked actions", async () => {
+    const { children, spawnFn } = createSpawnHarness();
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn });
+
+    const resultPromise = adapter.sendUserMessage("telegram-12345", { text: "Tidy up", files: [], locale: "en" });
+
+    await waitFor(() => children.length === 1 && children[0].stdin.lines.length === 1);
+    children[0].stdout.emitData('{"type":"system","subtype":"init","session_id":"session-123"}\n');
+    children[0].stdout.emitData(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "Partial answer",
+      errors: ["Something else failed", "Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, try again or use another permission mode. [auto_mode_unchecked]"],
+      permission_denials: [{ tool_name: "Bash", tool_use_id: "t1", tool_input: {}, auto_mode_unchecked: "classifier_unavailable" }],
+      session_id: "session-123",
+    }) + "\n");
+
+    await expect(resultPromise).rejects.toThrow("Partial answer");
+  });
+
+  it("words the unchecked-action note from the error line, without suggesting a retry auto mode cannot honour", () => {
+    const frame = {
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "",
+      errors: ["Auto mode could not check some actions Claude tried, so they did not run: WebFetch. To run them, use another permission mode. [auto_mode_unchecked]"],
+    };
+    expect(claudeAutoModeUncheckedNotice(frame, "zh")).toBe("（自动审批无法检查以下操作，所以没有执行：WebFetch。需要执行的话，请换一种权限模式。）");
+    expect(claudeAutoModeUncheckedNotice({ ...frame, permission_denials: [{ tool_name: "Bash", auto_mode_unchecked: "no_check_in_session" }] }, "en"))
+      .toBe("(Auto mode couldn't check these actions, so they didn't run: Bash. To run them, use another permission mode.)");
+    expect(claudeAutoModeUncheckedNotice({ ...frame, is_error: false }, "zh")).toBeUndefined();
+    expect(claudeAutoModeUncheckedNotice({ ...frame, subtype: "error_during_execution" }, "zh")).toBeUndefined();
+    expect(claudeAutoModeUncheckedNotice({ ...frame, errors: ["Other failure"] }, "zh")).toBeUndefined();
   });
 
   it("surfaces stderr when Claude stream exits before completing a turn", async () => {
