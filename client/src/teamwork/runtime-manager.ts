@@ -1,4 +1,4 @@
-import type { TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
+import type { TeamworkNode, TeamworkRun, TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { TeamworkOrchestrator } from "./orchestrator.js";
 import {
@@ -85,22 +85,22 @@ class TeamworkRuntimeManager {
   private async persistBoundConversation(
     target: TeamworkStorageTarget,
     workflowId: string,
-    nodeId: string,
+    original: TeamworkNode,
     conversationId: string,
     title: string,
-    originalConversationId: string | undefined,
   ): Promise<void> {
     try {
       const detail = await readTeamworkDetail(workflowId, target);
       if (!detail) return;
       const wf = detail.workflow;
-      const node = wf.nodes.find(n => n.id === nodeId);
-      if (!node || node.conversationId === conversationId) return;
       // A concurrent editor may have rebound the node since the round began.
-      if (node.conversationId !== originalConversationId) return;
+      const node = wf.nodes.find(n => n.id === original.id);
+      if (!node || node.conversationId === conversationId ||
+        node.hostPublicKey !== original.hostPublicKey || node.botId !== original.botId ||
+        node.conversationId !== original.conversationId || node.conversationTitle !== original.conversationTitle) return;
       const updated = await updateTeamworkWorkflow(wf.id, wf.revision, {
         ...workflowConfig(wf),
-        nodes: wf.nodes.map(n => (n.id === nodeId ? { ...n, conversationId, conversationTitle: title } : n)),
+        nodes: wf.nodes.map(n => (n === node ? { ...n, conversationId, conversationTitle: title } : n)),
       }, target);
       this.conversationBindHandlers.get(runKey(target, workflowId))?.(wf, updated);
     } catch {
@@ -154,7 +154,7 @@ class TeamworkRuntimeManager {
           if (!original) return;
           const prior = this.pendingBindings.get(key) ?? Promise.resolve();
           const next = prior.then(() => {
-            if (this.sessions.get(key) === session) return this.persistBoundConversation(target, workflowId, nodeId, conversationId, title, original.conversationId);
+            if (this.sessions.get(key) === session) return this.persistBoundConversation(target, workflowId, original, conversationId, title);
           });
           this.pendingBindings.set(key, next);
           void next.finally(() => {
@@ -229,7 +229,11 @@ class TeamworkRuntimeManager {
         callbacks,
       });
       const current = this.getRun(target, workflowId);
-      if (isCurrent() && run.status !== "watching") this.endSession(key);
+      if (isCurrent() && run.status !== "watching") {
+        // Fast nodes can finish before all of their newly allocated chats are bound.
+        await this.pendingBindings.get(key);
+        if (isCurrent()) this.endSession(key);
+      }
       return current?.id === run.id ? current : run;
     } catch (error) {
       if (isCurrent()) this.endSession(key);
@@ -292,8 +296,12 @@ class TeamworkRuntimeManager {
       });
     } finally {
       if (isCurrent()) {
-        this.endSession(runKey(target, workflowId));
-        this.emit();
+        const key = runKey(target, workflowId);
+        await this.pendingBindings.get(key);
+        if (isCurrent()) {
+          this.endSession(key);
+          this.emit();
+        }
       }
     }
   }

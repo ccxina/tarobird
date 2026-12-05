@@ -50,6 +50,18 @@ export const teamworkNodeSchema = z.object({
 }).strict();
 export type TeamworkNode = z.infer<typeof teamworkNodeSchema>;
 
+export async function teamworkConversationRequest(
+  workflow: { id: string; name: string },
+  node: Pick<TeamworkNode, "id" | "hostPublicKey" | "botId" | "botName" | "conversationId">,
+) {
+  // Keep the request stable if a Host saved the chat but the reply or binding was lost.
+  // An existing binding is included only when allocating a replacement for it.
+  const scope = JSON.stringify([workflow.id, node.id, node.hostPublicKey, node.botId, node.conversationId ?? null]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scope));
+  const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  return { requestId: `twconv_${key}`, title: `${workflow.name} · ${node.botName}`.slice(0, 120) };
+}
+
 export const teamworkEdgeSchema = z.object({
   id: idSchema,
   fromNodeId: idSchema,

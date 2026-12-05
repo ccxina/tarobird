@@ -10,6 +10,7 @@ import { anyRun, isRunActive } from "../client-protocol/run.js";
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
+  teamworkConversationRequest,
   teamworkEntryNodes,
   teamworkPendingApprovalSchema,
   type TeamworkPendingApproval,
@@ -116,22 +117,25 @@ export class HubTeamworkRunner {
     return run;
   }
 
-  private async ensureLocalConversation(userId: string, workflow: TeamworkWorkflow, node: TeamworkNode): Promise<string> {
+  private async ensureLocalConversation(userId: string, workflow: TeamworkWorkflow, node: TeamworkNode, signal: AbortSignal): Promise<string> {
     if (node.conversationId) {
+      if (node.kind === "conversation") return node.conversationId;
       const existing = await this.store.db.get<{ id: string }>(
         "SELECT id FROM conversations WHERE id=? AND archived=0",
         [node.conversationId],
       );
       if (existing) return existing.id;
     }
-    const title = `${workflow.name} · ${node.botName}`.slice(0, 120);
+    const { requestId, title } = await teamworkConversationRequest(workflow, node);
     const created = await this.store.createConversation(
       userId,
       [node.botId],
       title,
-      newId("twconv"),
+      requestId,
       { type: "direct" },
+      async () => signal.throwIfAborted(),
     );
+    if (created.archived) throw new HubError("conversation_archived", 409);
     const binding = { conversationId: created.id, conversationTitle: created.title };
     await this.workflows.bindNodeConversation(userId, workflow.id, node, binding);
     Object.assign(node, binding);
@@ -197,7 +201,7 @@ export class HubTeamworkRunner {
     if (attachmentIds.length + remoteFiles.length > LOCAL_HANDOFF_ATTACHMENT_LIMIT) {
       throw new Error("teamwork_attachment_limit_exceeded");
     }
-    const conversationId = await this.ensureLocalConversation(userId, workflow, node);
+    const conversationId = await this.ensureLocalConversation(userId, workflow, node, signal);
     const attachments: string[] = [];
     for (const id of attachmentIds) {
       signal.throwIfAborted();
@@ -406,11 +410,11 @@ export class HubTeamworkRunner {
     // When targeting a remote Bot without an existing conversationId, resolve/create it first.
     let targetConversationId = node.conversationId;
     if (!targetConversationId) {
-      const title = `${workflow.name} · ${node.botName}`.slice(0, 120);
+      const { requestId, title } = await teamworkConversationRequest(workflow, node);
       const resolved = (await this.hooks.botMessages.local(
         {
           operation: "resolve",
-          requestId: newId("twxres"),
+          requestId,
           host: targetHostId,
           bot: node.botId,
           data: { newConversation: title },

@@ -634,6 +634,76 @@ describe("cross-Bot input and active group discussions", () => {
   });
 });
 
+it.each(["local", "remote"] as const)("replays a lost %s Teamwork allocation without replacing its title", async destination => {
+  const hub = destination === "local" ? a : b;
+  const entry = destination === "remote"
+    ? await a.store.createConversation("owner", ["source"], "Existing entry", "existing_entry")
+    : undefined;
+  const targetNode = {
+    id: "target", kind: "bot", hostId: destination, hostName: "Host", hostPublicKey: hub.auth.publicKey,
+    botId: "target", botName: "Target", x: 0, y: 0,
+  };
+  const { id } = await a.teamworks.create("owner", { config: {
+    name: "Saved review",
+    nodes: entry ? [
+      { ...targetNode, id: "entry", kind: "conversation", hostId: "local", hostPublicKey: a.auth.publicKey,
+        botId: "source", botName: "Source", conversationId: entry.id },
+      targetNode,
+    ] : [targetNode],
+    edges: entry ? [{ id: "review", fromNodeId: "entry", toNodeId: "target" }] : [],
+  } });
+  const create = hub.store.createConversation.bind(hub.store);
+  vi.spyOn(hub.store, "createConversation").mockImplementationOnce(async (...args) => {
+    await create(...args);
+    throw new Error("fixture_lost_create_receipt");
+  });
+  let activeTask: Promise<void> | undefined;
+  const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+    localPublicKey: a.auth.publicKey, pollMs: 10, botMessages: source,
+    onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+    trackRun: task => { activeTask = task; },
+  });
+  const read = () => a.teamworks.detail("owner", id);
+  const chats = () => hub.store.db.all<{ id: string; title: string }>("SELECT id,title FROM conversations");
+  async function replyTo(hub: HubServer, conversationId: string, botId: string, after = "") {
+    const find = () => hub.store.db.get<{ id: string }>(
+      "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=? AND m.id<>?",
+      [conversationId, after],
+    );
+    await expect.poll(find).toBeDefined();
+    const input = (await find())!;
+    await hub.store.publishBotMessage(botId, { conversationId, replyTo: input.id, blocks: [{ type: "text", text: "Reviewed" }] });
+    await hub.store.acknowledgeDelivery(botId, input.id);
+    return input.id;
+  }
+  try {
+    const first = await runner.start("owner", id, { goal: "First try" });
+    const firstEntry = entry && await replyTo(a, entry.id, "source");
+    await activeTask;
+    expect((await read()).runs.find(run => run.id === first.id)?.nodeStates.target?.status).toBe("failed");
+    const [chat] = await chats();
+    expect(chat?.title).toBe("Saved review · Target");
+    await hub.store.updateConversation("owner", chat!.id, { title: "Owner rename" });
+    const { workflow } = await read();
+    await a.teamworks.update("owner", id, { revision: workflow.revision, config: {
+      name: "Renamed workflow", nodes: workflow.nodes, edges: workflow.edges,
+    } });
+
+    const second = await runner.start("owner", id, { goal: "Retry" });
+    if (entry) await replyTo(a, entry.id, "source", firstEntry);
+    await expect.poll(async () => (await read()).workflow.nodes.at(-1)?.conversationId).toBeDefined();
+    expect(await chats()).toEqual([{ id: chat!.id, title: "Owner rename" }]);
+    await replyTo(hub, chat!.id, "target");
+    await activeTask;
+    const result = await read();
+    expect(result.runs.find(run => run.id === second.id)?.status).toBe("completed");
+    expect(result.workflow.nodes.at(-1)).toMatchObject({ conversationId: chat!.id, conversationTitle: "Owner rename" });
+  } finally {
+    runner.close();
+    await activeTask;
+  }
+});
+
 it("runs a signed Teamwork handoff through approval and downloads the remote reply file", async () => {
   const remoteChat = await target();
   const localEntry = await a.store.createConversation("owner", ["source"], "Entry", "entry");

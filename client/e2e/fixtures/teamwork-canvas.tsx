@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
+import type { Conversation } from "../../../src/client-protocol/index.js";
 import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../../src/AdhdBoard.js";
 import { botMessageHostId } from "../../src/bot-message-hosts.js";
@@ -21,6 +22,7 @@ import "../../src/porcelain-details.css";
 const query = new URLSearchParams(location.search);
 const watchRun = query.get("watchRun") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
+const nodeChats = query.get("nodeChats");
 if (query.get("lang") === "en") setLocale("en");
 document.documentElement.dataset.theme = query.get("theme") ?? "light";
 document.documentElement.dataset.palette = query.get("palette") ?? "mono";
@@ -36,7 +38,7 @@ const hostIdSrv = botMessageHostId(pkSrv);
 let grantRev = 1;
 const revHex = (n: number) => n.toString(16).padStart(64, "0");
 const winGrants: Array<{ sourceHost: string; sourceBot: string; targetBot: string }> =
-  query.get("liveRun") === "1"
+  query.get("liveRun") === "1" || nodeChats
     ? [{ sourceHost: hostIdMac, sourceBot: "bot_codex", targetBot: "bot_claude" }]
     : [];
 
@@ -333,6 +335,8 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
   const bots = kind === "mac" ? macBots : kind === "win" ? winBots : srvBots;
   const listeners = new Set<() => void>();
   const messageMap = new Map<string, Array<Record<string, unknown>>>();
+  const createdChats = new Map<string, Conversation>();
+  let loseCreateReply = nodeChats === "retry" && kind === "win";
   const notify = () => listeners.forEach(fn => fn());
   if (watchRun && kind === "mac") {
     window.addEventListener("teamwork-watch-fixture", event => {
@@ -405,7 +409,15 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           blocks: [{ type: "text", text: String(frame.text ?? "") }],
         });
         notify();
-        if (watchRun && convId === "conv_sum") {
+        if (nodeChats && (convId === "conv_sum" || convId.startsWith("conv_new_"))) {
+          const botId = [...createdChats.values()].find(chat => chat.id === convId)?.botIds[0] ?? "bot_kimi";
+          list.push({
+            id: `reply_${userMsgId}`, conversationId: convId, authorId: botId, authorType: "bot",
+            replyTo: userMsgId, status: "complete", version: 1, createdAt: Date.now(),
+            blocks: [{ type: "text", text: "Node finished" }],
+          });
+          notify();
+        } else if (watchRun && convId === "conv_sum") {
           window.dispatchEvent(new CustomEvent("teamwork-watch-handoff", { detail: String(frame.text ?? "") }));
         } else if (convId === "conv_arch") {
           // A manual turn can finish in the same conversation while Team work is waiting.
@@ -506,14 +518,26 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
         notify();
       }
     },
-    createConversation: async (frame: { title: string; botIds: string[] }) => ({
-      id: `conv_new_${Math.random().toString(36).slice(2, 8)}`,
-      type: "direct",
-      title: frame.title,
-      botIds: frame.botIds,
-      archived: false,
-      createdAt: Date.now(),
-    }),
+    createConversation: async (frame: { clientActionId: string; title: string; botIds: string[] }) => {
+      const prior = createdChats.get(frame.clientActionId);
+      const chat: Conversation = prior ?? {
+        id: `conv_new_${kind}_${createdChats.size + 1}`,
+        type: "direct", title: frame.title, botIds: frame.botIds,
+        ownerId: "owner", archived: false, createdAt: Date.now(),
+      };
+      if (!prior) {
+        createdChats.set(frame.clientActionId, chat);
+        hosts.find(host => host.host.id === `host_${kind}`)!.directory!.conversations.push(chat);
+      }
+      window.dispatchEvent(new CustomEvent("teamwork-node-chat", {
+        detail: { host: kind, id: chat.id, title: chat.title, action: frame.clientActionId },
+      }));
+      if (loseCreateReply) {
+        loseCreateReply = false;
+        throw new Error("fixture_lost_create_receipt");
+      }
+      return chat;
+    },
     http: async (route: string, init?: { method?: string; body?: string }) => {
       if (route === "/api/teamworks/attest") {
         const body = JSON.parse(init?.body ?? "{}");

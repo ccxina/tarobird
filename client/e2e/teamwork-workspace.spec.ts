@@ -1,8 +1,27 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 import { createServer } from "./fixtures/vite.js";
 
 test.use({ serviceWorkers: "block" });
+
+async function observeNodeChats(page: Page) {
+  await page.addInitScript(() => {
+    const attempts: unknown[] = [];
+    Object.assign(window, { nodeChatAttempts: attempts });
+    window.addEventListener("teamwork-node-chat", event => attempts.push((event as CustomEvent).detail));
+  });
+  return () => page.evaluate(() => (window as unknown as {
+    nodeChatAttempts: Array<{ host: string; id: string; title: string; action: string }>;
+  }).nodeChatAttempts);
+}
+
+async function addLocalAndRemoteBots(page: Page) {
+  await page.getByRole("tab", { name: "新建 Bot 会话" }).click();
+  for (const bot of ["Codex 架构师", "Claude 构建审阅"]) {
+    await page.locator(".teamwork-palette-item").filter({ hasText: bot }).getByRole("button").click();
+  }
+  await expect(page.locator(".teamwork-node")).toHaveCount(2);
+}
 
 test.describe("Team work visual multi-session workflow canvas", () => {
   let server: Awaited<ReturnType<typeof createServer>>;
@@ -166,6 +185,80 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(page.getByRole("dialog", { name: "有未保存的工作流修改" })).toHaveCount(0);
   });
 
+  for (const nameFirst of [false, true]) {
+    test(`uses the saved workflow name for local and remote node chats (name ${nameFirst ? "before" : "after"} adding)`, async ({ page }) => {
+      const attempts = await observeNodeChats(page);
+      await page.goto(`${baseUrl}?blank=1&nodeChats=normal`);
+      const name = page.getByRole("textbox", { name: "工作流名称" });
+      const workflowName = "Release review";
+      if (nameFirst) await name.fill(workflowName);
+      await addLocalAndRemoteBots(page);
+      expect(await attempts()).toEqual([]);
+      if (!nameFirst) await name.fill(workflowName);
+
+      await page.locator(".teamwork-node").first().press("Enter");
+      const downstream = page.getByLabel("快速连线到另一个节点");
+      await downstream.selectOption({ index: 1 });
+      await page.getByRole("tab", { name: "已有会话" }).click();
+      await page.locator(".teamwork-palette-item").filter({ hasText: "发布说明汇总" }).getByRole("button").click();
+      await page.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(page.getByText("Team work 工作流已保存", { exact: true })).toBeVisible();
+      expect(await attempts()).toEqual([]);
+      await page.getByTestId("remount").click();
+      await expect(name).toHaveValue(workflowName);
+      await page.getByLabel("Team work 总任务目标").fill("Review the release");
+      await page.getByRole("button", { name: "开始执行" }).click();
+      await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(3);
+      expect((await attempts()).map(({ host, title }) => ({ host, title }))).toEqual([
+        { host: "mac", title: "Release review · Codex 架构师" },
+        { host: "win", title: "Release review · Claude 构建审阅" },
+      ]);
+      await page.getByTestId("remount").click();
+      await expect(page.locator(".teamwork-node").getByText("Release review · Claude 构建审阅", { exact: true })).toBeVisible();
+      await expect(page.locator(".teamwork-node").getByText("发布说明汇总", { exact: true })).toBeVisible();
+      if (!nameFirst) {
+        await name.fill("Renamed release review");
+        await page.getByLabel("Team work 总任务目标").fill("Review the follow-up");
+        await page.getByRole("button", { name: "开始执行" }).click();
+        await expect(page.getByText("Team work 工作流已保存", { exact: true })).toBeVisible();
+        await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(3);
+        await expect(page.locator(".teamwork-node").getByText("Release review · Claude 构建审阅", { exact: true })).toBeVisible();
+        expect(await attempts()).toHaveLength(2);
+      }
+    });
+  }
+
+  test("discarding a draft with local and remote Bot nodes leaves no node conversations", async ({ page }) => {
+    const attempts = await observeNodeChats(page);
+    await page.goto(`${baseUrl}?blank=1&nodeChats=normal`);
+    await addLocalAndRemoteBots(page);
+    await page.getByRole("button", { name: "返回聊天" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "放弃修改" }).click();
+    await expect(page.getByTestId("closed-state")).toBeVisible();
+    expect(await attempts()).toEqual([]);
+  });
+
+  test("retries a remote node allocation after the Host stored its chat but the response was lost", async ({ page }) => {
+    const attempts = await observeNodeChats(page);
+    await page.goto(`${baseUrl}?blank=1&nodeChats=retry`);
+    await addLocalAndRemoteBots(page);
+    await page.getByRole("textbox", { name: "工作流名称" }).fill("Retry review");
+    await page.getByLabel("Team work 总任务目标").fill("Review the changes");
+    const run = page.getByRole("button", { name: "开始执行" });
+    await run.click();
+    const nodes = page.locator(".teamwork-node");
+    await expect(nodes.filter({ hasText: "Claude 构建审阅" })).toHaveClass(/is-failed/);
+    await expect(run).toBeEnabled();
+    await run.click();
+    await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(2);
+    const all = await attempts();
+    expect(all.filter(attempt => attempt.host === "mac")).toHaveLength(1);
+    const remote = all.filter(attempt => attempt.host === "win");
+    expect(remote).toHaveLength(2);
+    expect(remote[1]).toEqual(remote[0]);
+    expect(remote[0]?.title).toBe("Retry review · Claude 构建审阅");
+  });
+
   test("legacy Hub quota errors keep the unsaved draft and report unpersisted run history", async ({ page }) => {
     await page.goto(`${baseUrl}?watchRun=1&legacyStorage=1`);
     const name = page.getByRole("textbox", { name: "工作流名称" });
@@ -231,7 +324,7 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await page.getByRole("button", { name: "自由微整" }).click();
     await page.getByRole("button", { name: "横向流" }).click();
 
-    // 5. Add a Bot node from the left palette (auto-creates a new conversation!) and test Undo/Redo
+    // 5. Add a Bot node from the left palette and test Undo/Redo
     await page.getByRole("tab", { name: "新建 Bot 会话" }).click();
     await page.locator(".teamwork-palette-add").first().click();
     await expect(page.locator(".teamwork-node")).toHaveCount(5);

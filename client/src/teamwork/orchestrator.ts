@@ -4,6 +4,7 @@ import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
+  teamworkConversationRequest,
   teamworkEntryNodes,
   teamworkWorkflowConfigSchema,
   type TeamworkEdge,
@@ -196,29 +197,36 @@ export class TeamworkOrchestrator {
 
   private async ensureNodeConversation(
     node: TeamworkNode,
-    workflowName: string,
+    workflow: { id: string; name: string },
     callbacks: TeamworkOrchestratorCallbacks,
+    signal: AbortSignal,
   ): Promise<{ host: AdhdHost; conversationId: string }> {
     const hosts = callbacks.getHosts();
     const host = this.findHost(hosts, node);
-    if (!host?.connection || host.blocked || host.connection.state.status !== "online") {
+    if (!host?.connection || host.blocked || host.connection.isReadOnly || host.connection.state.status !== "online") {
       throw new Error("node_host_disconnected");
     }
     if (node.conversationId) {
-      const exists = host.directory?.conversations.some(c => c.id === node.conversationId && !c.archived);
-      if (exists !== false) {
+      if (node.kind === "conversation" || !host.directory) {
+        return { host, conversationId: node.conversationId };
+      }
+      const existing = host.directory.conversations.find(c => c.id === node.conversationId)
+        ?? await host.connection.cache.conversation(node.conversationId);
+      if (existing && !existing.archived) {
         return { host, conversationId: node.conversationId };
       }
     }
-    const title = `${workflowName} · ${node.botName}`.slice(0, 120);
+    const { requestId, title } = await teamworkConversationRequest(workflow, node);
+    signal.throwIfAborted();
     const created = await host.connection.createConversation({
       v: 1,
       type: "conversation.create",
-      clientActionId: makeClientId("twconv"),
+      clientActionId: requestId,
       botIds: [node.botId],
       title,
       conversationType: "direct",
     });
+    if (created.archived) throw new Error("conversation_archived");
     // Bind immediately on the active run's node copy so Watch mode, review_loop Round 2+,
     // and live upstream Q&A reuse the exact same dedicated conversation.
     node.conversationId = created.id;
@@ -417,8 +425,9 @@ export class TeamworkOrchestrator {
     }
     const { host, conversationId } = await this.ensureNodeConversation(
       input.node,
-      input.workflow.name,
+      { id: input.run.workflowId, name: input.workflow.name },
       input.callbacks,
+      input.signal,
     );
     const conn = host.connection!;
     const clientMsgId = makeClientId("twmsg");
@@ -913,7 +922,7 @@ export class TeamworkOrchestrator {
     for (const node of workflow.nodes) {
       if (signal.aborted) break;
       try {
-        const { host, conversationId } = await this.ensureNodeConversation(node, workflow.name, callbacks);
+        const { host, conversationId } = await this.ensureNodeConversation(node, { id: run.workflowId, name: workflow.name }, callbacks, signal);
         seed(node, await host.connection!.cache.messages(conversationId));
       } catch {
         run.nodeStates[node.id] = { ...run.nodeStates[node.id]!, status: "disconnected" };
@@ -1025,7 +1034,7 @@ export class TeamworkOrchestrator {
           }
           if (!node.conversationId) {
             try {
-              await this.ensureNodeConversation(node, workflow.name, callbacks);
+              await this.ensureNodeConversation(node, { id: run.workflowId, name: workflow.name }, callbacks, signal);
             } catch {
               continue;
             }

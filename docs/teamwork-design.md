@@ -10,7 +10,7 @@ Team work is the next-generation evolution of TaroBird's **Agent Bus**. It upgra
 
 ### 2. Visual Canvas: Drag Conversations or Bots
 - **Drag an existing conversation** onto the canvas → binds directly to that conversation (`hostId`, `botId`, `conversationId`) and preserves its live context.
-- **Drag a Bot** onto the canvas → automatically creates a dedicated new conversation for that Bot on its owning Host (and auto-persists the bound `conversationId` back to the saved workflow so subsequent runs reuse that dedicated session).
+- **Drag a Bot** onto the canvas to add an unbound node. When the saved workflow first uses the node, its owning Host creates a dedicated conversation using the workflow name and Bot name. Team work saves the binding for subsequent runs.
 - **Collapsible palette & 4-way ports**: Left-side Hosts/Bots/Conversations drawer can collapse for maximum canvas workspace; every node exposes 4-way connector ports (top, right, bottom, left) for natural wiring in horizontal, vertical, ring, and freeform layouts.
 - **Network-wide scope**: Supports conversations and Bots from **all connected Hosts in the private network**, not just the local machine.
 
