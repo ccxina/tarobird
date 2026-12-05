@@ -2187,6 +2187,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (forwarding && ids.includes(forwarding.id)) setForwarding(undefined);
     if (focusTarget?.messageId && ids.includes(focusTarget.messageId)) setFocusTarget(undefined);
   });
+  const startMessageSelection = (message: Message, trigger: HTMLElement | null) => {
+    if (runSteers.anchors.has(message.id)) setFocusTarget({ conversationId: message.conversationId, messageId: message.id });
+    deletion.start(message, trigger);
+  };
   useLayoutEffect(() => setIndividualMessageRecords(deletion.active), [deletion.active]);
   // A different device can remove a quoted source while this composer stays open.
   // Other conversations' events cannot change this answer.
@@ -2227,7 +2231,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const sheetActions: MessageSheetActions = {
     deletionAvailable: !!state.messageDeletionAvailable,
     history: sheetMessage ? Object.fromEntries(Object.entries(history.messageActions(sheetMessage) ?? {}).map(([name, action]) => [name, { ...action, run: (origin: HTMLElement | null) => { closeSheet(); action.run(origin); } }])) : undefined,
-    select: () => { if (sheetMessage) { deletion.start(sheetMessage, sheetOrigin.current?.trigger ?? null); closeSheet(); } },
+    select: () => { if (sheetMessage) { startMessageSelection(sheetMessage, sheetOrigin.current?.trigger ?? null); closeSheet(); } },
     delete: () => { if (sheetMessage) { deletion.ask([sheetMessage.id], sheetOrigin.current?.trigger); closeSheet(); } },
     copy: () => {
       const message = sheetMessage; if (!message) return;
@@ -2771,7 +2775,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     // Retire a pending follow-to-end target at the reader's current position.
     if (scroll.current) virtualizer.scrollToOffset(scroll.current.scrollTop);
     if (copiesReadableMessages()) prepareMessagePlainText(message.blocks);
-  }} copyMessage={(message) => { if (copiesReadableMessages()) copyReadableMessage(message); else report(writeMessageSelection(blocksText(message.blocks))); }} root={scroll} scope={selected} enabled={visible && !phone && !!selected && searchResults === undefined && !deletion.active} deletionAvailable={!!state.messageDeletionAvailable} select={deletion.start} remove={(message, trigger) => deletion.ask([message.id], trigger)} messages={messages} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} quote={(message) => { setReply(message); composer.current?.focus(); }} forward={(message, trigger) => { forwardTrigger.current = trigger; setForwarding(message); }} copy={(text, html) => report(writeMessageSelection(text, html))}/>
+  }} copyMessage={(message) => { if (copiesReadableMessages()) copyReadableMessage(message); else report(writeMessageSelection(blocksText(message.blocks))); }} root={scroll} scope={selected} enabled={visible && !phone && !!selected && searchResults === undefined && !deletion.active} deletionAvailable={!!state.messageDeletionAvailable} select={startMessageSelection} remove={(message, trigger) => deletion.ask([message.id], trigger)} messages={messages} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} quote={(message) => { setReply(message); composer.current?.focus(); }} forward={(message, trigger) => { forwardTrigger.current = trigger; setForwarding(message); }} copy={(text, html) => report(writeMessageSelection(text, html))}/>
   {forwarding && <ForwardMessage message={forwarding} conversations={listedChats} connection={connection} returnFocus={forwardReturn} close={() => setForwarding(undefined)} sent={(id) => { setForwarding(undefined); setSelected(id); setFocusTarget(undefined); closeSearch(); setSidebar(false); followLatest.current = true; }}/>}
     {settings && settingsSection === "connection" && <ConnectionPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}
     {settings && settingsSection === "screen" && <ScreenControlPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}

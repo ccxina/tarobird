@@ -353,6 +353,13 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
     await sheet.getByRole("button", { name: "多选消息", exact: true }).click();
     await expect(phone.getByRole("checkbox", { checked: true })).toContainText("改用轻量方案");
     await expect(phone.locator("article.message.bot")).toHaveAttribute("aria-checked", "false");
+    await expect(phone.getByRole("checkbox", { checked: true })).toBeFocused();
+    await expect(phone.getByRole("checkbox", { checked: true })).toBeInViewport();
+    await phone.getByRole("region", { name: "多选消息" }).getByRole("button", { name: "取消" }).click();
+    await expect(phoneInput).toBeFocused();
+    // Accessibility services activate a focused item with a detail-zero click.
+    await phoneInput.dispatchEvent("click", { detail: 0 });
+    await expect(sheet.locator(".message-sheet-preview")).toContainText("改用轻量方案");
   } finally {
     finishTurn();
     await desktopContext.close().catch(() => {});

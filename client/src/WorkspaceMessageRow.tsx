@@ -161,6 +161,11 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   }
 
   const scheduled = message.groupDiscussion?.role === "input";
+  const openActionTarget = (element: HTMLElement) => {
+    const target = messageActionTarget(element);
+    const item = target?.id === message.id ? message : runSteers?.find(steer => steer.id === target?.id);
+    if (item && target) onOpenSheet(item, target.element);
+  };
   const hasBackgroundGroup = !!backgroundGroup;
   // An outbox bubble is not a stored message yet: no selection, sheet, or actions.
   const selecting = !pending && deletionActive;
@@ -200,9 +205,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
         ) {
           event.preventDefault();
           event.stopPropagation();
-          const target = messageActionTarget(event.target);
-          const item = target?.id === message.id ? message : runSteers?.find(steer => steer.id === target?.id);
-          if (item && target) onOpenSheet(item, target.element);
+          openActionTarget(event.target);
         }
       }}
       onClick={(event) => {
@@ -213,8 +216,9 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
           onDeletionToggle(message.id);
           return;
         }
-        if (phone && !hasBackgroundGroup && event.detail === 0 && event.target === event.currentTarget) {
-          onOpenSheet(message, event.currentTarget);
+        if (phone && !hasBackgroundGroup && event.detail === 0 && event.target instanceof HTMLElement &&
+          (event.target === event.currentTarget || event.target.hasAttribute("data-steer-message-id"))) {
+          openActionTarget(event.target);
         }
       }}
       className={`message ${message.authorType}${pending ? " is-pending-outbox" : ""} ${scheduled ? "is-discussion-input" : ""} ${
