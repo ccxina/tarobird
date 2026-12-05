@@ -4,7 +4,8 @@ import { groupSettingsSnapshotSchema, type GroupSettingsSnapshot } from "../../s
 import { groupMembersStateSchema, type GroupMemberSession } from "../../src/client-protocol/group-members.js";
 import type { HubConnection } from "./connection.js";
 import { timeoutSignal } from "./abort-signals.js";
-import { GroupMemberAvatar } from "./GroupMemberAvatar.js";
+import { readAfterLocalGroupEdit } from "./group-reply-mode-cache.js";
+import { GroupHostTag, GroupMemberFace } from "./GroupMemberAvatar.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { t } from "./i18n.js";
 
@@ -51,6 +52,7 @@ export function GroupDefaultReplies({ groupId, connection, refresh }: {
         designatedMemberKey: audience.mode === "designated" ? audience.key : settings.designatedMemberKey ?? null,
         expectedDesignatedMemberKey: settings.designatedMemberKey ?? null,
       }) });
+      await readAfterLocalGroupEdit(connection, groupId);
       setOpen(false);
       await refresh().catch(() => undefined);
     } catch {
@@ -67,17 +69,26 @@ export function GroupDefaultReplies({ groupId, connection, refresh }: {
       {error && <p role="alert">{error} <button type="button" onClick={() => setAttempt(value => value + 1)}>{t("重新读取")}</button></p>}
       {!choices && !error && <p role="status">{t("正在读取…")}</p>}
       {choices && <div className="group-default-choices">
-        {(["mentions", "parallel"] as const).map(mode => <button type="button" key={mode} disabled={saving} aria-pressed={choices.settings.policy.mode === mode} onClick={() => void choose({ mode })}>
-          {mode === "mentions" ? <AtSign size={19}/> : <MessagesSquare size={19}/>}
-          <span>{mode === "mentions" ? t("仅在被 @ 时回复") : t("全员回复")}</span>{choices.settings.policy.mode === mode && <Check size={16}/>}
-        </button>)}
-        {choices.members.map(member => {
-          const selected = choices.settings.policy.mode === "designated" && choices.settings.designatedMemberKey === member.memberKey;
-          return <button key={member.memberKey} type="button" disabled={saving} aria-pressed={selected} onClick={() => void choose({ mode: "designated", key: member.memberKey })}>
-            <GroupMemberAvatar memberKey={member.memberKey} member={member} name={member.nameSnapshot} size={26}/>
-            <span>{member.nameSnapshot} <small>{member.hostName}</small></span>{selected && <Check size={16}/>}
-          </button>;
-        })}
+        <div className="group-pick-list">
+          {(["mentions", "parallel"] as const).map(mode => <button type="button" key={mode} className="group-pick-row" disabled={saving} aria-pressed={choices.settings.policy.mode === mode} onClick={() => void choose({ mode })}>
+            <span className="group-pick-none" aria-hidden="true">{mode === "mentions" ? <AtSign size={15}/> : <MessagesSquare size={15}/>}</span>
+            <span className="group-pick-copy"><strong>{mode === "mentions" ? t("仅在被 @ 时回复") : t("全员回复")}</strong></span>
+            <Check size={15} className="group-pick-check" aria-hidden="true"/>
+          </button>)}
+        </div>
+        {choices.members.length > 0 && <>
+          <h3 className="group-default-heading">{t("指定默认回复成员")}</h3>
+          <div className="group-pick-list">
+            {choices.members.map(member => {
+              const selected = choices.settings.policy.mode === "designated" && choices.settings.designatedMemberKey === member.memberKey;
+              return <button key={member.memberKey} type="button" className="group-pick-row" disabled={saving} aria-pressed={selected} data-member={member.memberKey} onClick={() => void choose({ mode: "designated", key: member.memberKey })}>
+                <GroupMemberFace memberKey={member.memberKey} member={member} name={member.nameSnapshot} size={28}/>
+                <span className="group-pick-copy"><strong>{member.nameSnapshot}</strong><GroupHostTag remote={member.kind === "remote"} hostName={member.hostName}/></span>
+                <Check size={15} className="group-pick-check" aria-hidden="true"/>
+              </button>;
+            })}
+          </div>
+        </>}
       </div>}
     </CreationDialog>}
   </>;

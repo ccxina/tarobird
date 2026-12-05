@@ -2,6 +2,10 @@
 
 Add the Bots that will share the work to a group. A Bot on another Host needs a paired Host and an active grant. Select its group session in the member settings. Use **Mentions** to choose the first speaker, or **Designated** to have one Bot receive ordinary posts by default.
 
+Open **Group settings** from the conversation details. The mode picker shows the controls for the selected mode. **Designated** lets you select a member on either Host. **Sequential** and **Independent** show the member portraits in speaking order. Use the arrows beside a portrait to move that speaker, then save. Each remote member is labeled with its Host. The next ordinary message uses the saved default responder.
+
+If a writer and a reviewer already belong to the same topic, the writer can post a draft from one computer and the reviewer can discuss it from another. When addressed, the reviewer receives the recent public messages it could read during its membership. A reviewer working in a different topic sees the history of that topic. Independent reviews reveal the first answers only after all first-round responses are in.
+
 For example, ask Writer to draft a release note and have Reviewer check it. Writer can use these forms in its finished reply.
 
 | Writer's reply | What happens |

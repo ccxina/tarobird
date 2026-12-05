@@ -1,39 +1,79 @@
-.group-discussion-options{margin:20px 0}
-.group-mode-fieldset{border:0;padding:0;min-width:0}
-.group-mode-fieldset legend{font-weight:650;margin-bottom:10px}
-.group-mode-choices{display:grid;gap:8px}
-.group-mode-choice{position:relative;display:flex!important;align-items:center;gap:12px!important;padding:13px 14px;border:1px solid var(--border);border-radius:12px;background:var(--surface);cursor:pointer;transition:border-color .16s,background .16s}
-.group-mode-choice input{position:absolute;opacity:0;width:1px!important;height:1px;margin:0!important}
-.group-mode-choice:focus-within{outline:2px solid var(--focus);outline-offset:2px}
-.group-mode-choice.is-selected{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--surface))}
-.group-mode-choice>svg:first-of-type{color:var(--muted);flex-shrink:0}
+/* ---------- Group settings: how the group replies ----------
+   Five modes in one recessed track (the house segmented control): the three
+   reply modes on the first row, the two discussion modes on the second; the
+   chosen one is a raised segment. Its description and settings sit in one
+   raised panel directly beneath, so the default responder or the speaking
+   order is never a scroll away from the mode that uses it. */
+.group-discussion-options{margin:0}
+.group-mode-fieldset{min-width:0;margin:0;padding:0;border:0}
+.group-mode-fieldset legend{margin:0 0 8px;padding:0;font-size:13px;font-weight:600;color:var(--grey,var(--text))}
+.group-mode-choices{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;padding:3px;border-radius:var(--radius-lg,10px);background:var(--surface);box-shadow:inset 0 0 0 1px var(--border)}
+.group-mode-choice{position:relative;grid-column:span 2;display:flex!important;align-items:center;gap:7px!important;min-width:0;min-height:38px;margin:0!important;padding:6px 10px;border-radius:var(--radius,8px);color:var(--grey,var(--text));font-size:13px;font-weight:550;line-height:1.3;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease),box-shadow var(--t-med,180ms) var(--ease,ease)}
+.group-mode-choice:nth-child(n+4){grid-column:span 3}
+.group-mode-choice>input[type=radio]{position:absolute!important;inset:0;width:100%!important;height:100%!important;margin:0!important;opacity:0;cursor:inherit}
+.group-mode-choice>svg:first-of-type{flex-shrink:0;color:var(--muted)}
+.group-mode-title{flex:1;min-width:0;overflow-wrap:anywhere;text-wrap:balance}
+.group-mode-title-short{display:none}
+.group-mode-check{flex-shrink:0;color:var(--accent);opacity:0}
+.group-mode-choice:hover:not(:has(input:disabled)):not(.is-selected){background:var(--surface-alt,var(--hover));color:var(--text)}
+.group-mode-choice.is-selected{background:var(--raised,var(--bg));color:var(--text);box-shadow:var(--elev-1,0 0 0 1px var(--border-strong))}
 .group-mode-choice.is-selected>svg:first-of-type{color:var(--accent)}
-.group-mode-choice>span{display:grid;gap:3px;flex:1;min-width:0}
-.group-mode-choice strong{font-size:13px;font-weight:650}
-.group-mode-choice small{font-size:12px;color:var(--muted);line-height:1.45}
-.group-mode-check{color:var(--accent);opacity:0}
 .group-mode-choice.is-selected .group-mode-check{opacity:1}
-.group-mode-fieldset:disabled .group-mode-choice{cursor:default;opacity:.65}
-.group-mode-choice:has(input:disabled){cursor:default;opacity:.65}
-.group-discussion-properties{padding:15px 0 0;animation:group-options-enter .18s ease-out}
-.group-order-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px}
-.group-order-heading span{color:var(--muted)}
-.group-discussion-order{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:12px;overflow:auto;max-height:270px;overscroll-behavior:contain}
-.group-discussion-order li{display:flex;align-items:center;gap:9px;min-height:46px;padding:5px 10px;border-bottom:1px solid var(--border)}
-.group-discussion-order li:last-child{border-bottom:0}
-.group-order-number{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;width:19px;text-align:center;flex-shrink:0}
-.group-order-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
-.group-order-controls{display:flex;gap:2px}
-.group-order-controls button{display:grid;place-items:center;width:30px;height:30px;min-height:30px;padding:0;border:0;background:transparent;border-radius:6px}
-.group-order-controls button:hover:not(:disabled){background:var(--hover)}
-.group-round-limit{display:flex!important;align-items:center;justify-content:space-between;gap:14px!important;margin-top:14px!important}
-.group-round-limit>span{display:grid;gap:4px}
-.group-round-limit strong{font-size:12px}
-.group-round-limit small,.group-mode-footnote{font-size:11px;line-height:1.5;color:var(--muted)}
-.group-round-limit select{width:84px!important;flex-shrink:0;margin:0!important}
-.group-mode-footnote{margin:12px 0 0}
-@keyframes group-options-enter{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:translateY(0)}}
-@media(max-width:600px){.group-mode-choice{padding:11px 12px}.group-order-controls button{width:36px;height:36px}.group-discussion-order{max-height:220px}}
+.group-mode-choice:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+.group-mode-choice:has(input:disabled){cursor:default;opacity:.45}
+.group-sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+
+.group-mode-detail{margin-top:8px;padding:12px 14px 14px;border-radius:var(--radius-lg,10px);background:var(--raised,var(--bg));box-shadow:var(--elev-1,0 0 0 1px var(--border))}
+.group-mode-description{margin:0;font-size:12.5px;line-height:1.6;color:var(--grey,var(--text))}
+.group-mode-footnote{margin:10px 0 0;font-size:11.5px;line-height:1.55;color:var(--muted)}
+.group-mode-fieldset>.group-mode-footnote{margin:8px 2px 0}
+
+/* A list to pick one from: a recessed track, the choice a raised row. Used for
+   the default responder here and in the room's default-reply dialog. */
+.group-designated-picker{min-width:0;margin:12px 0 0;padding:0;border:0}
+.group-designated-picker legend{margin:0 0 6px;padding:0;font-size:12.5px;font-weight:600;color:var(--text)}
+.group-pick-list{display:grid;gap:2px;padding:3px;border-radius:var(--radius-lg,10px);background:var(--surface);box-shadow:inset 0 0 0 1px var(--border)}
+.group-pick-row{position:relative;display:flex!important;align-items:center;justify-content:flex-start;gap:10px!important;width:100%;min-width:0;min-height:44px;margin:0!important;padding:6px 10px;border:0;border-radius:var(--radius,8px);background:transparent;color:var(--text);font-weight:400;text-align:start;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),box-shadow var(--t-med,180ms) var(--ease,ease)}
+.group-pick-row>input[type=radio]{position:absolute!important;inset:0;width:100%!important;height:100%!important;margin:0!important;opacity:0;cursor:inherit}
+.group-pick-row:hover:not(:disabled):not(:has(input:disabled)):not(.is-selected,[aria-pressed=true]){background:var(--surface-alt,var(--hover))}
+.group-pick-list>.group-pick-row:is(.is-selected,[aria-pressed=true]){background:var(--raised,var(--bg));box-shadow:var(--elev-1,0 0 0 1px var(--border-strong))}
+.group-pick-row:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+.group-pick-row:disabled,.group-designated-picker:disabled .group-pick-row{cursor:default;opacity:.6}
+.group-pick-none{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:50%;background:var(--surface-alt,var(--hover));color:var(--grey,var(--muted))}
+.group-pick-copy{display:flex;flex:1;flex-direction:column;align-items:flex-start;gap:1px;min-width:0}
+.group-pick-copy strong{max-width:100%;font-size:13px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.group-pick-copy small{font-size:11.5px;line-height:1.45;color:var(--muted)}
+.group-pick-check{flex:none;color:var(--accent);opacity:0}
+.group-pick-row:is(.is-selected,[aria-pressed=true]) .group-pick-check{opacity:1}
+
+/* Speaking order: numbered rows in a recessed list, moved with arrow buttons. */
+.group-discussion-properties{margin-top:14px}
+.group-order-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 6px;font-size:12.5px}
+.group-order-heading strong{font-weight:600}
+.group-order-heading span{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.group-discussion-order{list-style:none;margin:0;padding:0;border-radius:var(--radius-lg,10px);background:var(--surface);box-shadow:inset 0 0 0 1px var(--border);overflow:auto;max-height:288px;overscroll-behavior:contain}
+.group-discussion-order li{display:flex;align-items:center;gap:10px;min-height:48px;padding:5px 6px 5px 10px;border-top:1px solid var(--border)}
+.group-discussion-order li:first-child{border-top:0}
+.group-order-number{display:grid;place-items:center;flex-shrink:0;width:20px;height:20px;border-radius:50%;background:var(--surface-alt,var(--hover));color:var(--grey,var(--muted));font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}
+.group-order-copy{display:flex;flex:1;align-items:center;flex-wrap:wrap;gap:2px 8px;min-width:0}
+.group-order-name{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:550}
+.group-order-controls{display:flex;flex-shrink:0;gap:2px}
+.group-order-controls button{display:grid;place-items:center;width:32px;height:32px;min-height:32px;padding:0;border:0;border-radius:var(--radius-sm,6px);background:transparent;color:var(--grey,var(--text))}
+.group-order-controls button:hover:not(:disabled){background:var(--surface-alt,var(--hover));color:var(--text)}
+.group-order-controls button:disabled{opacity:.3}
+.group-order-unscheduled{margin-top:10px}
+.group-order-unscheduled ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:6px 14px}
+.group-order-unscheduled li{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--grey,var(--muted))}
+.group-round-limit{display:flex!important;align-items:center;justify-content:space-between;gap:14px!important;margin:14px 0 0!important}
+.group-round-limit>span{display:grid;gap:3px;min-width:0}
+.group-round-limit strong{font-size:12.5px;font-weight:600}
+.group-round-limit small{font-size:11.5px;line-height:1.5;color:var(--muted)}
+.group-round-limit select{flex-shrink:0;width:88px!important;min-height:34px;margin:0!important}
+@media(prefers-reduced-motion:reduce){.group-mode-choice,.group-pick-row{transition:none}}
+@media(forced-colors:active){.group-mode-choice.is-selected,.group-pick-row:is(.is-selected,[aria-pressed=true]){outline:2px solid Highlight;outline-offset:-2px}.group-mode-detail{border:1px solid CanvasText}}
+/* Phones: the five modes stay a 3 + 2 track; the selected segment, not a
+   check mark, carries the choice, so each name keeps its room. */
+@media(max-width:600px){.group-mode-choice{gap:6px!important;min-height:42px;padding:6px 8px;font-size:12.5px}.group-mode-title-full{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}.group-mode-title-short{display:inline}.group-mode-check{display:none}.group-mode-detail{padding:12px}.group-discussion-order{max-height:240px}.group-pick-row{min-height:48px}}
 .group-discussion-strip{display:flex;align-items:center;gap:8px;flex:none;min-width:0;min-height:39px;padding:3px 14px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px}
 .group-discussion-summary{display:flex;align-items:center;gap:7px;min-width:0;border:0;background:none;padding:5px 0;text-align:left;color:var(--muted);font-size:12px}
 .group-discussion-summary>span:not(.group-discussion-dot){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:320px;color:var(--text)}
@@ -137,8 +177,6 @@
 .mention-send-recovery{display:grid;gap:6px;flex:1;min-width:0;overflow-wrap:anywhere}
 .error-banner .mention-send-recovery>button{justify-self:start;margin:0;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--accent);font-size:12px;line-height:1.5;text-align:left}
 
-.group-default-choices { display: grid; gap: 4px; }
-.group-default-choices > button { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 7px 10px; border-radius: 8px; color: var(--text); text-align: start; }
-.group-default-choices > button:is(:hover,[aria-pressed=true]) { background: var(--hover); }
-.group-default-choices > button > span:not(.avatar) { flex: 1; }
-.group-default-choices small { color: var(--muted); }
+/* The room's default-reply dialog: how un-@ messages are answered, then which member. */
+.group-default-choices{display:grid;gap:4px}
+.group-default-heading{margin:14px 0 6px;font-size:12.5px;font-weight:600;color:var(--grey,var(--text))}

@@ -7,6 +7,7 @@ import type { Conversation } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { GROUP_REMOTE_SPEAKERS_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { watchLocalGroupEdit } from "./group-reply-mode-cache.js";
 import { GroupDefaultReplies } from "./GroupDefaultReplies.js";
 import { GroupSettings } from "./GroupSettings.js";
 import { DiscussionParticipants } from "./DiscussionParticipants.js";
@@ -148,6 +149,22 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
     fetching.current = task;
     try { await task; } finally { if (fetching.current === task) fetching.current = undefined; }
   }, [connection, base]);
+  useEffect(() => {
+    if (!active || !online || !state.groupDiscussionAvailable) return;
+    return watchLocalGroupEdit(connection, group.id, async () => {
+      // An earlier conditional read may still complete after the settings PUT.
+      // Invalidate it, then publish the confirmed room (including a topic's own roster).
+      const generation = ++routeScope.current;
+      knownView.current = undefined;
+      const raw = await connection.http(base + "?brief=1", { signal: timeoutSignal(8_000) });
+      if (!alive.current || generation !== routeScope.current) return;
+      const latest = groupDiscussionViewSchema.parse(raw);
+      knownView.current = latest.viewRevision;
+      setView(latest);
+      setReadError(false);
+      modeChanged?.(groupReplyModeFromView(conversation.id, latest));
+    });
+  }, [active, base, connection, conversation.id, group.id, modeChanged, online, state.groupDiscussionAvailable]);
   useEffect(() => {
     alive.current = true;
     let changed = false;

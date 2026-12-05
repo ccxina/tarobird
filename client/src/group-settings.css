@@ -1,55 +1,114 @@
-.group-settings .avatar-setting{margin-bottom:20px}
-.group-settings .group-member-options{max-height:320px;overflow:auto;overscroll-behavior:contain;padding:1px}
-.group-settings .bot-option-copy strong{overflow-wrap:anywhere}
-.group-settings fieldset:focus-visible{outline:2px solid var(--focus);outline-offset:4px;border-radius:8px}
+/* Group settings, top to bottom: picture and name; how the group replies, with
+   the chosen mode's own settings directly beneath it (group-discussion.css);
+   one member list with where each member runs; room controls folded last.
+   House rules (brand-theme.css): grouped lists are raised panels with 10px
+   corners and hairline rows; secondary actions are quiet until hovered;
+   red is for taking something out; pending draft changes are amber. */
+.group-settings .avatar-setting{margin-bottom:16px}
+.group-settings form>.group-name-field{margin-bottom:24px}
 .group-settings .creation-help{margin:8px 0 12px}
 .group-settings .rename-conversation-actions{margin-top:20px}
-.group-session-members{margin:16px 0;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface);display:flex;flex-direction:column;gap:10px}
-.group-session-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-.group-session-head h4{margin:0;font-size:13.5px}
-.group-quick-controls{display:flex;align-items:center;gap:6px}
-.group-quick-controls button,.group-session-actions button{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:4px 9px}
-.group-session-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-.group-session-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;border:1px solid var(--border);border-radius:10px;background:var(--bg)}
-.group-session-info{min-width:0;flex:1 1 200px;display:flex;flex-direction:column;gap:3px}
-.group-session-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px}
-.group-host-pill,.group-engine-pill{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--border);color:var(--muted);background:var(--surface)}
-.group-session-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
-.group-former-note{margin:0;font-size:12px}
-.group-add-member-box{padding-top:10px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
-.group-add-member-box>strong{font-size:12.5px}
-.group-add-member-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.group-add-member-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;margin:0}
-.group-add-member-grid select{width:100%;font-size:12.5px}
-.group-designated-picker{border:0;padding:0;margin:14px 0 0;min-width:0;display:grid;gap:6px}
-.group-designated-picker legend{font-size:12.5px;font-weight:650;margin-bottom:6px}
-.group-designated-option{position:relative;display:flex!important;align-items:center;gap:10px!important;padding:8px 11px;border:1px solid var(--border);border-radius:10px;background:var(--surface);cursor:pointer;margin:0!important}
-.group-designated-option input{position:absolute;opacity:0;width:1px!important;height:1px;margin:0!important}
-.group-designated-option:focus-within{outline:2px solid var(--focus);outline-offset:2px}
-.group-designated-option.is-selected{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--surface))}
-.group-designated-picker:disabled .group-designated-option{cursor:default;opacity:.65}
-.group-designated-copy{display:grid;gap:2px;min-width:0;flex:1}
-.group-designated-copy strong{font-size:13px;font-weight:600;overflow-wrap:anywhere}
-.group-designated-copy small,.group-order-host,.group-order-unscheduled small{display:inline-flex;align-items:center;gap:3px;font-size:11.5px;color:var(--muted)}
-.group-order-host{margin-left:6px}
-.group-order-unscheduled{margin-top:8px}
-.group-order-unscheduled ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:6px 14px}
-.group-order-unscheduled li{display:flex;align-items:center;gap:6px;font-size:12px;opacity:.7}
-.group-order-unscheduled li>span{display:inline-flex;align-items:center;gap:6px}
-.group-session-row>.profile-avatar{flex-shrink:0;align-self:flex-start;margin-top:1px}
-.group-member-settings{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:3px}
-.group-member-setting{display:inline-flex;align-items:center;gap:4px;max-width:100%;font-size:11.5px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.group-member-setting:hover:not(:disabled){border-color:var(--accent)}
+
+/* Section heading: title on the left, a quiet count on the right. */
+.group-section-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 8px}
+.group-section-head h3{margin:0;font-size:13px;font-weight:600;color:var(--grey,var(--text))}
+.group-section-head>span{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+
+/* ---------- Members ---------- */
+.group-members{margin:28px 0 0;outline:none}
+.group-members:focus-visible{outline:2px solid var(--focus);outline-offset:6px;border-radius:var(--radius-lg,10px)}
+.group-member-list{list-style:none;margin:0;padding:0;border-radius:var(--radius-lg,10px);background:var(--raised,var(--surface));box-shadow:var(--elev-1,0 0 0 1px var(--border));overflow:hidden}
+.group-member-row{display:flex;align-items:flex-start;gap:12px;min-width:0;padding:12px 12px 12px 14px;border-top:1px solid var(--border)}
+.group-member-row:first-child{border-top:0}
+.group-member-row>.group-member-face{margin-top:1px}
+.group-member-main{display:flex;flex:1 1 auto;flex-direction:column;gap:3px;min-width:0}
+.group-member-line{display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0}
+.group-member-name{min-width:0;font-size:13.5px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.group-engine-tag{font-size:11px;line-height:18px;color:var(--muted)}
+.group-member-meta{font-size:12px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}
+.group-member-pending{padding:0 6px;border-radius:var(--radius-xs,4px);background:var(--orange-soft);color:var(--orange);font-size:11px;font-weight:550;line-height:18px;white-space:nowrap}
+.group-member-row.is-leaving>.group-member-face,.group-member-row.is-leaving .group-member-name,.group-member-row.is-leaving .group-member-meta{opacity:.55}
+.group-member-row.is-leaving .group-member-name{text-decoration:line-through;text-decoration-color:var(--muted)}
+
+/* Per-room model settings: recessed chips that open the existing dialogs. */
+.group-member-settings{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:5px}
+.group-member-setting{display:inline-flex;align-items:center;gap:5px;max-width:100%;min-height:26px;padding:0 9px;border:0;border-radius:var(--radius-sm,6px);background:var(--surface-alt,var(--surface));color:var(--text);font-size:12px;font-weight:500;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:background-color var(--t-fast,120ms) var(--ease,ease)}
+.group-member-setting svg{flex-shrink:0;color:var(--muted)}
+.group-member-setting:hover:not(:disabled){background:var(--selected-row,var(--hover))}
 .group-member-setting:disabled{cursor:default;opacity:.6}
-.group-member-setting em{font-style:normal;color:var(--accent);font-size:10.5px}
-.group-room-controls{margin:16px 0;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface);display:flex;flex-direction:column;gap:8px}
-.group-room-controls h4{margin:0;font-size:13.5px}
-.group-room-controls>p{margin:0;font-size:12px}
+.group-member-setting em{margin-left:2px;font-size:11px;font-style:normal;color:var(--accent)}
+.group-member-managed{font-size:12px;line-height:1.45;color:var(--muted)}
+
+/* Row actions: quiet text buttons; Remove reads red. Local Bots' Remove is the
+   draft membership checkbox, laid over the whole control. */
+.group-member-actions{display:flex;align-items:center;flex-shrink:0;gap:2px;margin:-3px -4px 0 auto}
+.group-member-action{position:relative;display:inline-flex!important;align-items:center;gap:4px!important;min-height:30px;margin:0!important;padding:0 8px;border:0;border-radius:var(--radius-sm,6px);background:transparent;color:var(--grey,var(--text));font-size:12px;font-weight:550;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease)}
+.group-member-action svg{flex-shrink:0}
+.group-member-action:hover:not(:disabled):not(:has(input:disabled)){background:var(--hover);color:var(--text)}
+.group-member-action.is-danger{color:var(--red)}
+.group-member-action.is-danger:hover:not(:disabled):not(:has(input:disabled)){background:var(--red-soft);color:var(--red)}
+.group-member-action:disabled,.group-member-toggle:has(input:disabled){opacity:.45;cursor:default}
+.group-member-toggle>input[type=checkbox]{position:absolute!important;inset:0;width:100%!important;height:100%!important;margin:0!important;opacity:0;cursor:inherit}
+.group-member-toggle:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+
+.group-former-note,.group-member-feedback{margin:8px 2px 0;font-size:12px;line-height:1.5;color:var(--muted)}
+.group-mode-warning{margin:10px 0 0;font-size:12px;line-height:1.5;color:var(--orange)}
+
+/* ---------- Adding members ---------- */
+.group-candidates,.group-add-member-box{margin-top:18px}
+.group-candidates h4,.group-add-member-box h4{margin:0 0 8px;font-size:12.5px;font-weight:600;color:var(--grey,var(--text))}
+.group-candidate-list{display:flex;flex-wrap:wrap;gap:6px;max-height:164px;padding:2px;margin:-2px;overflow:auto;overscroll-behavior:contain}
+.group-candidate{position:relative;display:inline-flex!important;align-items:center;gap:7px!important;max-width:100%;min-height:34px;margin:0!important;padding:0 10px 0 6px;border-radius:999px;background:var(--surface);box-shadow:inset 0 0 0 1px var(--border);color:var(--text);font-size:12.5px;font-weight:500;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),box-shadow var(--t-fast,120ms) var(--ease,ease)}
+.group-candidate:hover:not(:has(input:disabled)){background:var(--surface-alt,var(--hover))}
+.group-candidate.is-checked{background:var(--accent-soft,var(--surface-alt));box-shadow:inset 0 0 0 1px var(--accent)}
+.group-candidate>input[type=checkbox]{position:absolute!important;inset:0;width:100%!important;height:100%!important;margin:0!important;opacity:0;cursor:inherit}
+.group-candidate:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.group-candidate:has(input:disabled){opacity:.5;cursor:default}
+.group-candidate-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.group-candidate-mark{flex:none;color:var(--muted)}
+.group-candidate.is-checked .group-candidate-mark{color:var(--accent)}
+.group-candidate-pending{font-size:11px;font-weight:550;color:var(--orange);white-space:nowrap}
+
+/* Adding a member by session, from this Host or another computer. */
+.group-add-member-box{display:flex;flex-direction:column;gap:10px;padding:14px;border-radius:var(--radius-lg,10px);background:var(--surface);box-shadow:inset 0 0 0 1px var(--border)}
+.group-add-member-box h4{margin:0}
+.group-add-member-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}
+.group-add-member-grid label{display:flex!important;flex-direction:column;gap:5px!important;min-width:0;margin:0!important;font-size:12px;font-weight:500;color:var(--grey,var(--text))}
+.group-add-member-grid select{width:100%;min-width:0;min-height:34px;font-size:12.5px;font-weight:400}
+.group-add-member-box>.group-add-member-submit{display:inline-flex;align-items:center;gap:5px;align-self:flex-end;min-height:32px;padding:0 12px;font-size:12.5px;font-weight:550}
+
+/* ---------- Room & runs (folded) ---------- */
+.group-advanced{margin:22px 0 0;border-top:1px solid var(--border)}
+.group-advanced>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:0 2px;list-style:none;cursor:pointer;font-size:13px;font-weight:600;color:var(--grey,var(--text))}
+.group-advanced>summary::-webkit-details-marker{display:none}
+.group-advanced>summary>svg{flex-shrink:0;color:var(--muted);transition:transform var(--t-med,180ms) var(--ease,ease)}
+.group-advanced[open]>summary>svg{transform:rotate(180deg)}
+.group-advanced>summary:hover{color:var(--text)}
+.group-room-controls{display:flex;flex-direction:column;gap:8px;padding:2px 0 6px}
+.group-room-controls>p{margin:0;font-size:12px;line-height:1.55}
+.group-quick-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.group-quick-controls button{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:0 11px;font-size:12.5px}
 .group-remote-questions{padding-top:8px;border-top:1px solid var(--border)}
-.group-remote-questions h5{margin:0 0 6px;font-size:12.5px}
+.group-remote-questions h5{margin:0 0 6px;font-size:12.5px;font-weight:600}
 .group-remote-questions ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
-.group-question-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:12px}
+.group-question-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;border-radius:var(--radius,8px);background:var(--surface);font-size:12px}
+.group-question-row>span:first-child{min-width:0;overflow-wrap:anywhere}
 .group-question-status{color:var(--muted);font-size:11.5px}
 .group-question-row[data-status="failed"] .group-question-status{color:var(--red)}
 .group-question-row[data-status="uncertain"] .group-question-status{color:var(--orange)}
-@media(max-width:760px){.group-settings .group-member-options{max-height:35dvh}.group-add-member-grid{grid-template-columns:1fr}}
+
+@media(prefers-reduced-motion:reduce){.group-advanced>summary>svg{transition:none}}
+@media(forced-colors:active){.group-member-list,.group-add-member-box,.group-candidate{border:1px solid CanvasText}.group-candidate.is-checked{outline:2px solid Highlight}}
+
+/* Phones: rows keep the picture and text side by side, and the actions drop to
+   their own line, right-aligned, with 40px touch targets. */
+@media(max-width:600px){
+  .group-member-row{flex-wrap:wrap;gap:10px 12px;padding:12px}
+  .group-member-main{flex-basis:calc(100% - 48px)}
+  .group-member-actions{flex-basis:100%;justify-content:flex-end;margin:0 -4px 0 0}
+  .group-member-action{min-height:40px;padding:0 10px}
+  .group-candidate{min-height:40px}
+  .group-add-member-grid{grid-template-columns:1fr}
+  .group-add-member-box>.group-add-member-submit{align-self:stretch;justify-content:center;min-height:40px}
+}
+@media(pointer:coarse){.group-member-setting{min-height:32px}}

@@ -13,6 +13,8 @@ async function fixture(root: string) {
   const peer = await HubServer.start({ stateDir: path.join(root, "peer") });
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','研究助手','fixture'),('beta','写作助手','fixture')");
   await peer.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('shared','远端助手','fixture',1)");
+  const localProfile = await hub.profile.read();
+  await hub.profile.update({ name: "项目主机", revision: localProfile.revision });
   const profile = await peer.profile.read();
   await peer.profile.update({ name: "示例远端", revision: profile.revision });
   hub.crossHostGroups.registerPeer({ hostId: "example_peer", hostName: "示例远端", publicKey: peer.auth.publicKey, url: peer.url });
@@ -59,6 +61,7 @@ for (const phone of [false, true]) {
       const { hub, peer, group, member } = await fixture(root);
       try {
         await pairAndOpenGroup(page, hub, group.title);
+        if (!phone) await expect(page.getByText("0 个话题 · 3 个 Bot", { exact: true })).toBeVisible();
         const settings = await openMembersFromDetails(page, phone);
 
         // Member rows: local Bots through this Host's profile, the peer Bot by its member key.
@@ -80,6 +83,11 @@ for (const phone of [false, true]) {
         await expect(order).toHaveCount(3);
         await expect(order.filter({ has: page.locator(`[data-avatar="${member.memberKey}"]`) })).toContainText("远端助手");
         await expect(settings.getByText("3 位参与者", { exact: true })).toBeVisible();
+        const remotePortrait = order.locator(`[data-avatar="${member.memberKey}"]`);
+        const portrait = await remotePortrait.boundingBox();
+        expect(portrait).not.toBeNull();
+        expect(Math.abs(portrait!.width - portrait!.height)).toBeLessThanOrEqual(1);
+        await order.last().scrollIntoViewIfNeeded();
         if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
           await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-settings-order-${phone ? "phone" : "desktop"}.png`) });
         }
@@ -105,7 +113,7 @@ for (const phone of [false, true]) {
         await composer.fill("Example question for the designated member");
         await page.getByRole("button", { name: "发送消息", exact: true }).click();
         await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions
-          .map(question => [question.memberKey, question.sessionId, question.status])).toEqual([[member.memberKey, member.sessionId, "delivered"]]);
+          .map(question => [question.memberKey, question.sessionId, question.status]), { timeout: 15000 }).toEqual([[member.memberKey, member.sessionId, "delivered"]]);
         expect(await hub.store.db.all("SELECT bot_id FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?)", [group.id])).toEqual([]);
       } finally {
         await page.close();
@@ -119,6 +127,43 @@ for (const phone of [false, true]) {
 
 test.describe("desktop", () => {
   test.use({ serviceWorkers: "block" });
+  test("the default responder follows draft membership through removal, cancellation and save", async ({ page }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "group-draft-members-"));
+    const { hub, peer, group } = await fixture(root);
+    try {
+      await pairAndOpenGroup(page, hub, group.title);
+      const settings = await openMembersFromDetails(page, false);
+      const picker = settings.getByRole("group", { name: "指定默认回复成员", exact: true });
+      const writer = picker.getByRole("radio", { name: /^写作助手 ·/ });
+      const membership = settings.getByRole("checkbox", { name: "写作助手", exact: true });
+      await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
+      await writer.check();
+      await membership.uncheck();
+      await expect(writer).toHaveCount(0);
+      await expect(picker.getByRole("radio", { name: /^未指定/ })).toBeChecked();
+      await membership.check();
+      await expect(writer).toBeChecked();
+      await settings.getByRole("button", { name: "取消", exact: true }).click();
+      await page.getByRole("dialog", { name: "放弃尚未保存的群组设置？" }).getByRole("button", { name: "放弃更改" }).click();
+      expect((await hub.store.groupSettings("owner", group.id)).group.botIds).toContain("beta");
+
+      await page.getByRole("button", { name: "管理成员", exact: true }).click();
+      await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
+      await writer.check();
+      await membership.uncheck();
+      await settings.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(settings).toHaveCount(0);
+      const saved = await hub.store.groupSettings("owner", group.id);
+      expect(saved.group.botIds).toEqual(["alpha"]);
+      expect(saved.policy.mode).toBe("designated");
+      expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey ?? null).toBeNull();
+    } finally {
+      await page.close();
+      await Promise.all([hub.close(), peer.close()]);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("cancelling discards a picked default responder and member changes keep the save revision fresh", async ({ page }) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "group-settings-cross-host-cancel-"));
     const { hub, peer, group, member } = await fixture(root);

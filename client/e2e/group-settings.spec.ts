@@ -84,7 +84,7 @@ test("group menu edits the clicked group, synchronizes topic members and keeps a
     // The expansion button is part of the same context target, not a native-menu hole.
     await heading.locator(".group-toggle").click({ button: "right" });
     await menu(page).getByRole("menuitem", { name: "添加 / 移除 Bot", exact: true }).click();
-    await expect(dialog(page).getByRole("group", { name: /群组 Bot/ })).toBeFocused();
+    await expect(dialog(page).getByRole("region", { name: "群组成员", exact: true })).toBeFocused();
     await dialog(page).getByRole("checkbox", { name: "写作助手", exact: true }).check();
     await dialog(page).getByLabel("群组名称", { exact: true }).fill("产品讨论群");
     await page.screenshot({ path: info.outputPath("group-settings-desktop.png") });
