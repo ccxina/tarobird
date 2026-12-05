@@ -1,6 +1,6 @@
 import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
 import { backgroundTaskNotice, backgroundTaskStatus } from "../../../src/client-protocol/background-task.js";
-import { engineTaskSnapshotSchema, scopedTaskLabelSchema } from "../../../src/client-protocol/engine-tasks.js";
+import { engineTaskSnapshotSchema } from "../../../src/client-protocol/engine-tasks.js";
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
 import { anyRun, isRunActive, nativeRun, runFinalAnswer, runPageSchema, scopedJournal, type RunEntry } from "../../../src/client-protocol/run.js";
 import {
@@ -123,8 +123,8 @@ async function legacyBackgroundTaskCount(connection: TeamworkConnection, replies
   }
   const claudeReply = replies.some(reply =>
     connection.state.bots?.some(bot => bot.id === reply.authorId && bot.engine === "claude"));
-  if (!hasForegroundJournal && claudeReply || launches > ids.size
-    || !ids.size && replies.some(reply => hasUnconfirmedBackground(reply.blocks))) return undefined;
+  if ((!hasForegroundJournal && claudeReply) || launches > ids.size
+    || (!ids.size && replies.some(reply => hasUnconfirmedBackground(reply.blocks)))) return undefined;
   return ids.size;
 }
 
@@ -137,9 +137,8 @@ async function legacyReviewedReply(connection: TeamworkConnection, replies: read
     if (block.type !== "card" || nativeRun(block)) return [];
     const notice = backgroundTaskNotice(block);
     const run = anyRun(block);
-    const scope = scopedTaskLabelSchema.safeParse(block.extra?.scopedTask);
     return notice?.origin === "bound" && backgroundTaskStatus(block) === "done" && !notice.delivery
-      && notice.contentKind !== "command_output" && run?.phase === "done" && scope.data?.kind === "background"
+      && notice.contentKind !== "command_output" && run?.phase === "done"
       ? [{ reply, block, run }] : [];
   }) : []);
   if (reports.length !== 1) return;

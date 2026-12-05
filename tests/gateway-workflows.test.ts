@@ -262,6 +262,12 @@ it.each([
         cache: { messages: async (id: string) => {
           if (fastLegacy && id === author.id) await appRead.promise;
           const messages = (await hub.store.snapshot("owner", id)).messages;
+          if (scenario.endsWith("task reviewed")) {
+            return messages.map(message => ({ ...message, blocks: message.blocks.map(block => {
+              if (block.type !== "card" || !backgroundTaskNotice(block)) return block;
+              return { ...block, extra: { ...block.extra, scopedTask: undefined } };
+            }) }));
+          }
           if (!scenario.includes("without journal")) return messages;
           return messages.map(message => ({ ...message, blocks: message.blocks.map(block =>
             block.type === "card" ? { ...block, extra: undefined } : block) }));
