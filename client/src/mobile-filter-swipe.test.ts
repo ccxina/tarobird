@@ -14,8 +14,8 @@ import {
 } from './mobile-filter-swipe.js';
 
 describe('mobile-filter-swipe', () => {
-  it('follows the five-filter order and clamps at both ends without wrapping', () => {
-    expect(MOBILE_INBOX_FILTERS).toEqual(['all', 'unread', 'attention', 'working', 'groups']);
+  it('follows the four-filter order and clamps at both ends without wrapping', () => {
+    expect(MOBILE_INBOX_FILTERS).toEqual(['all', 'unread', 'attention', 'working']);
     expect(adjacentMobileFilter('all', -1)).toBeNull();
     expect(adjacentMobileFilter('all', 1)).toBe('unread');
     expect(adjacentMobileFilter('unread', -1)).toBe('all');
@@ -23,11 +23,9 @@ describe('mobile-filter-swipe', () => {
     expect(adjacentMobileFilter('attention', -1)).toBe('unread');
     expect(adjacentMobileFilter('attention', 1)).toBe('working');
     expect(adjacentMobileFilter('working', -1)).toBe('attention');
-    expect(adjacentMobileFilter('working', 1)).toBe('groups');
-    expect(adjacentMobileFilter('groups', -1)).toBe('working');
-    expect(adjacentMobileFilter('groups', 1)).toBeNull();
-    expect(mobileFilterDirection('all', 'groups')).toBe(1);
-    expect(mobileFilterDirection('groups', 'unread')).toBe(-1);
+    expect(adjacentMobileFilter('working', 1)).toBeNull();
+    expect(mobileFilterDirection('all', 'working')).toBe(1);
+    expect(mobileFilterDirection('working', 'unread')).toBe(-1);
     expect(mobileFilterDirection('unread', 'unread')).toBe(0);
   });
 

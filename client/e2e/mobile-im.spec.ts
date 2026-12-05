@@ -157,8 +157,6 @@ test('mobile Bot browsing combines scope, search and filters and survives a chat
     await expect(page.getByRole('textbox', {name:'消息', exact:true})).toHaveValue('保留草稿');
     expect(await back(page)).toBe(true);
     await search.fill('界面体验');
-    await home(page).getByRole('button', {name:'群组', exact:true}).click();
-    await expect(home(page).locator('.mh-row')).toHaveCount(1);
     await expect(home(page).getByText('产品工作群', {exact:true})).toBeVisible();
     expect(await back(page)).toBe(true); // close search before leaving the scoped list
     await expect(search).toHaveCount(0);

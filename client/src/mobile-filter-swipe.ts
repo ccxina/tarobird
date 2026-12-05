@@ -1,5 +1,6 @@
 /** Shared order for the phone filter buttons and swipe pager. */
-export const MOBILE_INBOX_FILTERS = ['all', 'unread', 'attention', 'working', 'groups'] as const;
+// 群组 is not a separate filter (owner, 2026-12-05: 「不要列群组，桌面也没单独拿出来」); groups stay in 全部.
+export const MOBILE_INBOX_FILTERS = ['all', 'unread', 'attention', 'working'] as const;
 export type MobileInboxFilter = typeof MOBILE_INBOX_FILTERS[number];
 
 /** Strictly wider than iOS KeyboardInsetGeometry.isBackEdge (24pt) and covers

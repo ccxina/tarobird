@@ -302,8 +302,8 @@ test('phone host grouping defaults off, labels each branch once and retains host
     await page.setViewportSize({ width: 320, height: 844 });
     await openMobileHome(page);
     const more = home().getByRole('button', { name: '列表选项', exact: true });
-    const groups = home().getByRole('button', { name: '群组', exact: true });
-    const moreBox = await more.boundingBox(), groupsBox = await groups.boundingBox();
+    const lastFilter = home().getByRole('group', { name: '筛选会话', exact: true }).getByRole('button').last();
+    const moreBox = await more.boundingBox(), groupsBox = await lastFilter.boundingBox();
     // WebKit can report a 44px hit target as 43.99998474121094 after layout.
     // Keep the hit-target boundary, allowing only sub-millipixel coordinate noise.
     expect(moreBox!.width + .001).toBeGreaterThanOrEqual(44);
