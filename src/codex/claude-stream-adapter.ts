@@ -3190,7 +3190,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         ...(confirmedReview && (artifactDirectives.length || hasReviewText) ? { reviewedAnswer: true } : {}),
         ...(artifactDirectives.length ? { teamworkArtifactDirectives: artifactDirectives } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
-        ...(!resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
+        ...(!artifactDirectives.length && !resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
         sessionId: worker.currentSessionId ?? undefined,
         taskId,
         status: parsed.is_error ? "failed" : metadata.isMonitorEvent ? "update" : metadata.status,
@@ -3199,7 +3199,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         ...(settlesCurrentTurn ? { settlesCurrentTurn: true } : {}),
       }, metadata.onEngineEvent);
       void deliver();
-      if (!adopted) this.armBackgroundTaskTurnSettlement(worker, metadata, notificationText, parsed.is_error === true);
+      if (!adopted) this.armBackgroundTaskTurnSettlement(worker, metadata, text, parsed.is_error === true);
     } else if (reviewScope) {
       // A monitor may intentionally have no separate report. Still close an
       // already-published process card instead of leaving it delivering.
