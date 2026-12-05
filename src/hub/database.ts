@@ -126,6 +126,7 @@ export class HubDatabase {
         // semantics, and physical message removal also removes the marker.
         if (!messageColumns.some(c => c.name === "auto_sealed_version")) await result.exec("ALTER TABLE messages ADD COLUMN auto_sealed_version INTEGER");
         if (!messageColumns.some(c => c.name === "teamwork_context_json")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_context_json TEXT");
+        if (!messageColumns.some(c => c.name === "teamwork_background")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_background INTEGER");
         if (!messageColumns.some(c => c.name === "history_json")) await result.exec("ALTER TABLE messages ADD COLUMN history_json TEXT");
         if (!messageColumns.some(c => c.name === "bot_source_json")) await result.exec("ALTER TABLE messages ADD COLUMN bot_source_json TEXT");
         if (!messageColumns.some(c => c.name === "discussion_json")) await result.exec("ALTER TABLE messages ADD COLUMN discussion_json TEXT");

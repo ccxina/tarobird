@@ -12,9 +12,3 @@ export const teamworkTurnSchema = z.object({
 export type TeamworkTurn = z.infer<typeof teamworkTurnSchema>;
 
 export const TEAMWORK_BACKGROUND_CAPABILITY = "teamwork.background.v1";
-export const clientTeamworkTurn = { policy: "client_background" } as const;
-export const storedTeamworkTurnSchema = z.discriminatedUnion("policy", [
-  teamworkTurnSchema,
-  z.object({ policy: z.literal("client_background") }).strict(),
-]);
-export type StoredTeamworkTurn = z.infer<typeof storedTeamworkTurnSchema>;

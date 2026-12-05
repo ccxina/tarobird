@@ -16,7 +16,6 @@ import { HubError, type HubStore } from "./store.js";
 import type { HubAttachments } from "./attachments.js";
 import type { PrivateNetwork } from "./private-network.js";
 import { TEAMWORK_HANDOFF_PATH, teamworkAttestSchema, teamworkDispatchSchema, teamworkHandoffSchema } from "../client-protocol/teamwork-handoff.js";
-import { clientTeamworkTurn } from "../client-protocol/teamwork-turn.js";
 import { exchangeBotMessage } from "./bot-message-transport.js";
 import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, messageHostIdSchema, type BotMessageGrantsSnapshot, type CrossHostMessageGrantsSnapshot } from "../client-protocol/bot-message-grants.js";
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
@@ -517,7 +516,7 @@ export class BotMessages {
     if (isBotControl(intent.text)) throw new HubError("teamwork_handoff_invalid", 400);
     return this.store.sendMessage(userId, {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
-      attachments: intent.attachments, text: intent.text, teamworkTurn: clientTeamworkTurn,
+      attachments: intent.attachments, text: intent.text, teamworkBackground: true,
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);
@@ -544,7 +543,7 @@ export class BotMessages {
     const result = await this.store.sendMessage(userId, {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
       attachments: intent.attachments, text: intent.text, botSource: passports[0]!.source, previewUrl: null,
-      ...(intent.waitForBackground ? { teamworkTurn: clientTeamworkTurn } : {}),
+      ...(intent.waitForBackground ? { teamworkBackground: true as const } : {}),
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);

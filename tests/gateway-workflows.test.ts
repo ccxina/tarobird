@@ -121,7 +121,13 @@ beforeEach(async () => {
   hub = await HubServer.start({ stateDir: path.join(root, "hub") }); secret = randomBytes(32).toString("base64url");
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','Alpha',?)", [hashSecret(secret)]);
 });
-afterEach(async () => { await gateway?.disconnect(); gateway = undefined; await hub.close(); await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  await gateway?.disconnect();
+  gateway = undefined;
+  await hub.close();
+  // A detached report can finish writing its fixture journal while shutdown drains.
+  await rm(root, { recursive: true, force: true, maxRetries: 3 });
+});
 const until = async (check: () => Promise<boolean>) => { const end = Date.now() + 10_000; while (!await check()) { if (Date.now() > end) throw new Error("workflow_timeout"); await new Promise((resolve) => setTimeout(resolve, 20)); } };
 const options = () => ({ stateDir, botId: "alpha", secret, engine: "codex" as const, url: hub.instanceUrl.replace("http", "ws") + "/instance" });
 async function send(conversationId: string, text: string, clientMsgId: string) { await hub.store.sendMessage("owner", { conversationId, clientMsgId, text, attachments: [], mentions: ["alpha"] }); await until(async () => (await hub.store.pendingForBot("alpha")).length === 0); }
@@ -156,6 +162,11 @@ it.each(["direct", "group"] as const)("admits an App Teamwork dispatch only from
   if (type === "group") {
     expect(await hub.store.db.get("SELECT 1 AS posted FROM group_room_posts WHERE message_id=?", [receipt.messageId]))
       .toEqual({ posted: 1 });
+    await hub.store.publishBotMessage("alpha", { conversationId: conversation.id, replyTo: receipt.messageId,
+      blocks: [{ type: "text", text: "@Beta Please review this result." }], status: "complete" });
+    await hub.store.acknowledgeDelivery("alpha", receipt.messageId);
+    await hub.groupHandoffs.localTurnSettled("alpha", receipt.messageId, { outcome: "completed" });
+    expect(await hub.store.pendingForBot("beta")).toMatchObject([{ authorType: "system", mentions: ["beta"] }]);
   }
 });
 
@@ -183,10 +194,18 @@ it.each([
   let appOrchestrator: TeamworkOrchestrator | undefined;
   let appCallbacks: TeamworkOrchestratorCallbacks | undefined;
   let legacyTaskRunning = true;
+  let taskReads = 0;
   const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
   try {
     await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
     gateway = await attachGateway({ ...options(), engine: "claude", runtime: createCoreServiceRuntime(), bridge: {
+      listTasks: async ({ conversationKey }) => {
+        expect(conversationKey).toBe(buildCoreConversationKey(author.id));
+        taskReads++;
+        return { supported: true, tasks: legacyTaskRunning
+          ? [{ id: "live_task", label: "Another pending report", kind: "shell", mode: "background", status: "running", canStop: true, updatedAt: Date.now() }]
+          : [] };
+      },
       handleAuthorizedMessage: async input => {
         if (input.conversationKey === buildCoreConversationKey(reader.id)) {
           readInputs.push(input.text);
@@ -220,9 +239,6 @@ it.each([
           hostCapabilities: scenario === "App workflow on older Host" ? [] : [TEAMWORK_BACKGROUND_CAPABILITY] },
         send: (frame: Parameters<typeof hub.store.sendMessage>[1]) => hub.store.sendMessage("owner", frame),
         http: async (route: string, init: RequestInit) => {
-          if (route.includes("/tasks?botId=")) return { supported: true, tasks: legacyTaskRunning
-            ? [{ id: "live_task", label: "Another pending report", kind: "shell", mode: "background", status: "running", canStop: true, updatedAt: Date.now() }]
-            : [] };
           const response = await request(route, init);
           if (!response.ok) throw new Error(await response.text());
           return response.json();
@@ -320,6 +336,7 @@ it.each([
         frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
         await retried;
         expect(blocked.status).toBe("completed");
+        expect(taskReads).toBe(2);
         expect(readInputs).toHaveLength(1);
         expect(readInputs[0]).toContain(deliverable);
         return;
