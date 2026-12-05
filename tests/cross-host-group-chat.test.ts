@@ -1186,6 +1186,89 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(remoteQ).toEqual({ status: "delivered", member_key: remoteMember.memberKey });
   });
 
+  it.each(["settings", "local member", "remote member", "Bot deletion"] as const)("switches to mentions when the default responder leaves through %s", async removal => {
+    const { hub } = await startHub("example-owner");
+    const { store, crossHostGroups } = hub;
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','Alpha','fixture'),('beta','Beta','fixture')");
+    const group = await store.createConversation("owner", ["alpha", "beta"], "Example group", "default_leaves", { type: "group" });
+    let memberKey = "local:beta";
+    if (removal === "remote member") {
+      const { hub: peer } = await startHub("example-peer");
+      await peer.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','Beta','fixture')");
+      crossHostGroups.registerPeer({ hostId: "example_peer", hostName: "Example peer", publicKey: peer.auth.publicKey, url: peer.url });
+      peer.crossHostGroups.registerPeer({ hostId: "example_owner", hostName: "Example owner", publicKey: hub.auth.publicKey, url: hub.url });
+      await peer.crossHostGroups.grantPeerBot(hub.auth.publicKey, "beta");
+      memberKey = (await crossHostGroups.addMember("owner", group.id, { hostId: "example_peer", botId: "beta" })).memberKey;
+    }
+    const read = () => store.groupSettings("owner", group.id);
+    const initial = await read();
+    await store.updateGroup("owner", group.id, {
+      title: group.title, botIds: group.botIds, expectedTitle: group.title, expectedBotIds: group.botIds,
+      policy: { ...initial.policy, mode: "designated" }, expectedRevision: initial.revision,
+      designatedMemberKey: memberKey, expectedDesignatedMemberKey: null,
+    });
+    const before = await read();
+    let replay: (() => Promise<unknown>) | undefined;
+    if (removal === "settings") {
+      const change = {
+        title: group.title, botIds: ["alpha"], expectedTitle: group.title, expectedBotIds: group.botIds,
+        policy: { ...before.policy, botOrder: ["alpha"] }, expectedRevision: before.revision,
+        designatedMemberKey: null, expectedDesignatedMemberKey: memberKey,
+      };
+      replay = () => store.updateGroup("owner", group.id, change);
+      await replay();
+    } else if (removal === "Bot deletion") {
+      await store.db.run("INSERT INTO managed_bots VALUES('beta','owner','example_management','{}')");
+      replay = () => store.deleteBot("owner", "beta", "Beta");
+      await replay();
+    } else {
+      await crossHostGroups.removeMember("owner", group.id, memberKey);
+    }
+    const after = await read();
+    expect(after).toMatchObject({ policy: { mode: "mentions", maxRounds: before.policy.maxRounds }, designatedMemberKey: null });
+    expect(after.revision).not.toBe(before.revision);
+    expect(await store.db.get("SELECT mode FROM group_discussion_settings WHERE group_id=?", [group.id])).toEqual({ mode: "mentions" });
+    expect((await hub.groupDiscussions.view("owner", group.id)).settings).toEqual(after);
+    const eventsBeforeReplay = (await store.syncHead("owner", group.id)).seq;
+    if (replay) {
+      await replay();
+      expect(await read()).toEqual(after);
+      expect((await store.syncHead("owner", group.id)).seq).toBe(eventsBeforeReplay);
+    }
+    const text = "Example question";
+    const plain = await store.sendMessage("owner", { conversationId: group.id, clientMsgId: "plain_after_removal", text, attachments: [], designatedCapable: false });
+    expect(await store.db.all("SELECT bot_id FROM deliveries WHERE message_id=?", [plain.message.id])).toEqual([]);
+    const addressed = await store.sendMessage("owner", { conversationId: group.id, clientMsgId: "named_after_removal", text, attachments: [], mentions: ["alpha"] });
+    expect(await store.db.all("SELECT bot_id FROM deliveries WHERE message_id=?", [addressed.message.id])).toEqual([{ bot_id: "alpha" }]);
+    if (removal === "remote member") expect(after.group.botIds).toEqual(["alpha", "beta"]);
+  });
+
+  it.each(["retain", "replace", "parallel"] as const)("honors an explicit %s when applying a member edit", async choice => {
+    const { hub } = await startHub("example-owner");
+    const { store } = hub;
+    for (const id of ["alpha", "beta", "gamma"]) await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [id, id, "fixture"]);
+    const group = await store.createConversation("owner", ["alpha", "beta", "gamma"], "Example group", "default_changes", { type: "group" });
+    const read = () => store.groupSettings("owner", group.id);
+    const initial = await read();
+    const base = { title: group.title, expectedTitle: group.title, expectedBotIds: group.botIds };
+    await store.updateGroup("owner", group.id, {
+      ...base, botIds: group.botIds, policy: { ...initial.policy, mode: "designated" }, expectedRevision: initial.revision,
+      designatedMemberKey: "local:alpha", expectedDesignatedMemberKey: null,
+    });
+    const before = await read();
+    const botIds = choice === "retain" ? ["alpha", "beta"] : ["beta", "gamma"];
+    const mode = choice === "parallel" ? "parallel" : "designated";
+    const change = {
+      ...base, botIds, policy: { ...before.policy, mode, botOrder: botIds } as typeof before.policy, expectedRevision: before.revision,
+      ...(choice === "replace" ? { designatedMemberKey: "local:beta", expectedDesignatedMemberKey: "local:alpha" } : {}),
+    };
+    await store.updateGroup("owner", group.id, change);
+    const after = await read();
+    expect(after).toMatchObject({ policy: { mode, botOrder: botIds }, designatedMemberKey: { retain: "local:alpha", replace: "local:beta", parallel: null }[choice] });
+    await store.updateGroup("owner", group.id, change);
+    expect(await read()).toEqual(after);
+  });
+
   it("blocks cross-peer reply spoofing, status disclosure, signature reflection/replay, ungranted Bots, dispatcher/worker Bots, non-direct sessions, and malformed JSON", async () => {
     const a = await startHub("macmini");
     const b = await startHub("studio-b");

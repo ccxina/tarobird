@@ -215,6 +215,20 @@ test("designated reply mode saves cleanly, displays responder accurately, and Ad
     await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("指定 Bot 回复");
     await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("默认 研究助手 回复");
     await expect(workspace(page).getByRole("button", { name: /让谁回复：默认：研究助手/ })).toBeVisible();
+
+    await open(page);
+    await expect(dialog(page).getByRole("radio", { name: /^指定 Bot 回复/ })).toBeChecked();
+    await dialog(page).getByRole("checkbox", { name: "研究助手", exact: true }).click();
+    const confirmRemoval = page.getByRole("dialog", { name: "移出默认回复成员？", exact: true });
+    await expect(confirmRemoval).toContainText("群聊将切换为仅 @ 时回复");
+    await confirmRemoval.getByRole("button", { name: "移出", exact: true }).click();
+    await expect(dialog(page)).toContainText("保存后仅 @ 时回复");
+    await dialog(page).getByRole("button", { name: "保存", exact: true }).click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("普通群聊");
+    expect((await hub.store.groupSettings("owner", "same_group"))).toMatchObject({ policy: { mode: "mentions" }, designatedMemberKey: null });
+    await open(page);
+    await expect(dialog(page).getByRole("radio", { name: /^普通群聊/ })).toBeChecked();
   } finally {
     releaseSettings.resolve();
     await page.close(); await hub.close(); await rm(root, { recursive: true, force: true });

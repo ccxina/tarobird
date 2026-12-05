@@ -3807,7 +3807,7 @@ export class HubServer {
       if (groupMembersRoute) {
         const groupId = groupMembersRoute[1]!;
         // The mutation already committed. A refresh notification must not
-        // turn a successful join or removal into a failed mutation receipt.
+        // turn a successful join into a failed mutation receipt.
         const notifyRosterChange = () => this.store.publishGroupSettingsChange(groupId)
           .catch(() => this.options.onWarning?.("group_roster_invalidation_failed"));
 
@@ -3826,7 +3826,6 @@ export class HubServer {
         if (memberKeyParam && sub === "session" && req.method === "PATCH") { await reply(200, await this.crossHostGroups.switchMemberSession(userId, groupId, memberKeyParam, await this.jsonBody(req), validateInQueue)); return; }
         if (memberKeyParam && !sub && req.method === "DELETE") {
           const result = await this.crossHostGroups.removeMember(userId, groupId, memberKeyParam, validateInQueue);
-          if (result.removed.memberKey.startsWith("remote:")) await notifyRosterChange();
           await reply(200, result); return;
         }
       }

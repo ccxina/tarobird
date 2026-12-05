@@ -1868,13 +1868,9 @@ export class HubCrossHostGroups {
           [groupId, groupId, existing.sessionId, memberKey, existing.botId, existing.hostId, now],
         );
       }
-      await this.store.db.run(
-        "DELETE FROM group_designated_member WHERE group_id=? AND member_key=?",
-        [groupId, memberKey],
-      );
+      await this.store.retireGroupDefaultInTransaction(groupId, memberKey, userId);
 
       const updatedConvs: Conversation[] = [];
-      let settingsEvent: HubEvent | undefined;
       if (existing.kind === "local") {
         const convRows = await this.store.db.all<{ id: string }>("SELECT id FROM conversations WHERE id=? OR parent_id=?", [groupId, groupId]);
         for (const row of convRows) {
@@ -1884,7 +1880,6 @@ export class HubCrossHostGroups {
           );
           updatedConvs.push(await this.store.conversationInTransaction(row.id));
         }
-        settingsEvent = await this.store.groupSettingsEventInTransaction(groupId);
       } else {
         updatedConvs.push(await this.store.conversationInTransaction(groupId));
       }
@@ -1898,12 +1893,12 @@ export class HubCrossHostGroups {
           revokedAt: now,
         },
         updatedConvs,
-        settingsEvent,
+        settingsEvent: await this.store.groupSettingsEventInTransaction(groupId),
       };
     });
 
     if (committed.updatedConvs.length) this.onConversationsChanged?.(userId, committed.updatedConvs);
-    if (committed.settingsEvent) this.store.emitCommitted([committed.settingsEvent]);
+    this.store.emitCommitted([committed.settingsEvent]);
     return { removed: committed.removed };
   }
 
