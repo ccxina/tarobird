@@ -72,7 +72,7 @@ import { Avatar, AvatarProvider } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
-import { topologyRelation } from "./relations.js";
+import { topologyRelation } from "../../../src/client-protocol/teamwork-relations.js";
 import { computeEdgeLayout, NODE_HEIGHT, NODE_WIDTH, nodeBox, portCenter, type NodeBox, type PortSide } from "./geometry.js";
 import {
   computeLayoutPreset,

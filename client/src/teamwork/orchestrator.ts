@@ -707,6 +707,7 @@ export class TeamworkOrchestrator {
       const primaryUpstreamNode = upstreamInputs[upstreamInputs.length - 1]?.fromNode;
       const prompt = composeTeamworkNodePrompt({
         workflowName: workflow.name,
+        edges: workflow.edges,
         runId: run.id,
         goal,
         node,
@@ -943,6 +944,7 @@ export class TeamworkOrchestrator {
       try {
         const prompt = composeTeamworkNodePrompt({
           workflowName: workflow.name,
+          edges: workflow.edges,
           runId: run.id,
           goal: run.goal,
           node: target,
@@ -1187,6 +1189,7 @@ export class TeamworkOrchestrator {
 
       const prompt = composeTeamworkNodePrompt({
         workflowName: input.workflow.name,
+        edges: input.workflow.edges,
         runId: input.run.id,
         goal: input.run.goal,
         node: targetNode,

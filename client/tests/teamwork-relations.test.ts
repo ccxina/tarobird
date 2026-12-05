@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TeamworkEdge } from "../../src/client-protocol/teamwork.js";
-import { topologyRelation } from "../src/teamwork/relations.js";
+import { topologyRelation } from "../../src/client-protocol/teamwork-relations.js";
 
 const edge = (id: string, fromNodeId: string, toNodeId: string, relation: TeamworkEdge["relation"] = "handoff") => ({ id, fromNodeId, toNodeId, relation });
 

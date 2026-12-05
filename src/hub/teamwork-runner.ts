@@ -609,6 +609,7 @@ export class HubTeamworkRunner {
         ? { runId: run.id, nodeId: node.id, goal: run.goal.slice(0, 1000), policy: effectivePolicy } : undefined;
       const prompt = composeTeamworkNodePrompt({
         workflowName: workflow.name,
+        edges: workflow.edges,
         runId: run.id,
         goal: run.goal,
         node,

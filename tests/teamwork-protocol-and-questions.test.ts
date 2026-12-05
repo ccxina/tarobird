@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TEAMWORK_AUTONOMOUS_MARKER,
   composeTeamworkNodePrompt,
+  teamworkEdgeSchema,
   isReviewLoopApproved,
   teamworkCrossHostDirections,
   teamworkEntryNodes,
@@ -137,10 +138,40 @@ describe("Team work protocol & cross-host direction checks", () => {
 });
 
 describe("Team work autonomous AskUserQuestion resolution", () => {
+  it("uses the graph relation in each Bot handoff even when only one upstream result has arrived", () => {
+    const [first, second, sink] = sampleNodes();
+    const edge = teamworkEdgeSchema.parse({ id: "first_to_sink", fromNodeId: first!.id, toNodeId: sink!.id });
+    const merge = teamworkEdgeSchema.parse({ id: "second_to_sink", fromNodeId: second!.id, toNodeId: sink!.id, relation: "merge" });
+    const branch = teamworkEdgeSchema.parse({ id: "first_to_second", fromNodeId: first!.id, toNodeId: second!.id });
+    const review = teamworkEdgeSchema.parse({ id: "second_to_first", fromNodeId: second!.id, toNodeId: first!.id, relation: "review_loop", maxRounds: 3 });
+    const graph = [edge, merge, branch, review];
+    for (const [handoff, label] of [[edge, "merge"], [merge, "merge"], [branch, "broadcast"], [review, "review_loop (round 2/3)"]] as const) {
+      const node = [first!, second!, sink!].find(item => item.id === handoff.toNodeId)!;
+      const fromNode = [first!, second!].find(item => item.id === handoff.fromNodeId)!;
+      const prompt = composeTeamworkNodePrompt({
+        workflowName: "Handoff", runId: "fixture_run", goal: "", node, questionPolicy: "pause_branch",
+        edges: graph, upstreamInputs: [{ fromNode, edge: handoff, output: "Done", round: 2 }],
+      });
+      expect.soft(prompt).toContain(`· [${label}]`);
+    }
+  });
+
   it("explains the run policy in the prompt without granting automatic question handling", () => {
     const [nodeA, nodeB] = sampleNodes();
+    const edge = teamworkEdgeSchema.parse({
+      id: "e1",
+      fromNodeId: nodeA!.id,
+      toNodeId: nodeB!.id,
+      relation: "handoff",
+      taskPrompt: "Implement the backend tables",
+      mergePolicy: "all",
+      maxRounds: 2,
+      payloadMode: "full_reply",
+      curveStyle: "auto",
+    });
     const prompt = composeTeamworkNodePrompt({
       workflowName: "Release Flow",
+      edges: [edge],
       runId: "twr_demo1",
       goal: "Ship Teamwork v1",
       node: nodeB!,
@@ -148,17 +179,7 @@ describe("Team work autonomous AskUserQuestion resolution", () => {
       upstreamInputs: [
         {
           fromNode: nodeA!,
-          edge: {
-            id: "e1",
-            fromNodeId: nodeA!.id,
-            toNodeId: nodeB!.id,
-            relation: "handoff",
-            taskPrompt: "Implement the backend tables",
-            mergePolicy: "all",
-            maxRounds: 2,
-            payloadMode: "full_reply",
-            curveStyle: "auto",
-          },
+          edge,
           output: "Schema proposal ready",
           round: 1,
         },
@@ -168,6 +189,7 @@ describe("Team work autonomous AskUserQuestion resolution", () => {
     expect(prompt).toContain("Implement the backend tables");
     const pausedPrompt = composeTeamworkNodePrompt({
       workflowName: "Release Flow",
+      edges: [],
       runId: "twr_demo2",
       goal: "Manual check",
       node: nodeB!,
