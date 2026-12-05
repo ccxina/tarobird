@@ -140,6 +140,10 @@ test("per-conversation model & effort with Settings Global changes switch work o
     await expect(effortMenu).toHaveCount(0);
     await expect(effortBtn).toHaveText("high");
     await expect(effortBtn).toHaveAttribute("data-conversation-override", "true");
+    // The override shows as bold text, not a ring that stays after focus has moved on.
+    await effortBtn.evaluate(button => (button as HTMLButtonElement).blur());
+    await expect(effortBtn).toHaveCSS("box-shadow", "none");
+    await expect(effortBtn).toHaveCSS("font-weight", "600");
 
     // Bot config.json is untouched; Chat B still shows Bot defaults (gpt-6.1-sol / medium).
     expect(JSON.parse(await readFile(path.join(codexDir, "config.json"), "utf8"))).toEqual(codexInitial);
