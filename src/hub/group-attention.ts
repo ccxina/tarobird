@@ -12,17 +12,20 @@ const VISIBLE_ROOMS = `
 `;
 const CARD_COLUMNS = `SELECT m.id,m.conversation_id,room.title AS topic_title,b.id AS bot_id,b.name AS bot_name,
   m.created_at,m.version,m.group_attention_kind`;
+export const pendingGroupCardFilter = (readerId: string) => `
+    m.author_type='bot' AND b.deleted_at IS NULL AND m.forwarded_json IS NULL AND m.bot_source_json IS NULL AND m.history_json IS NULL
+    AND m.status NOT IN ('deleted','error') AND m.group_attention_kind IS NOT NULL AND m.group_attention_version=m.version
+    AND NOT EXISTS (SELECT 1 FROM message_deletions hide WHERE hide.user_id=${readerId} AND hide.message_id=m.id)
+    AND EXISTS (SELECT 1 FROM conversation_members member WHERE member.conversation_id=m.conversation_id
+      AND member.member_type='bot' AND member.member_id=m.author_id)
+`;
 const VISIBLE_CARD_SCOPE = `
   CROSS JOIN conversations room ON room.id=m.conversation_id
   CROSS JOIN conversation_members reader ON reader.conversation_id=room.id
     AND reader.member_type='user' AND reader.member_id=?
-  CROSS JOIN bots b ON b.id=m.author_id AND b.deleted_at IS NULL
+  CROSS JOIN bots b ON b.id=m.author_id
   WHERE (room.id=? OR room.parent_id=?) AND room.type='group' AND room.hidden=0 AND room.archived=0
-    AND m.author_type='bot' AND m.forwarded_json IS NULL AND m.bot_source_json IS NULL AND m.history_json IS NULL
-    AND m.status NOT IN ('deleted','error') AND m.group_attention_kind IS NOT NULL AND m.group_attention_version=m.version
-    AND NOT EXISTS (SELECT 1 FROM message_deletions hide WHERE hide.user_id=reader.member_id AND hide.message_id=m.id)
-    AND EXISTS (SELECT 1 FROM conversation_members member WHERE member.conversation_id=room.id
-      AND member.member_type='bot' AND member.member_id=m.author_id)
+    AND ${pendingGroupCardFilter("reader.member_id")}
 `;
 
 async function requireAttentionGroup(store: HubStore, userId: string, groupId: string, validate?: TransactionGuard) {

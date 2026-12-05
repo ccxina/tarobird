@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY } from "../../src/client-protocol/group-members.js";
 import { GROUP_WORK_ITEM_PAGE_SIZE, groupWorkItemsSchema, type GroupWorkItem, type GroupWorkItemPhase, type GroupWorkItems as WorkItems } from "../../src/client-protocol/group-work-items.js";
 import { dispatchTicketSchema, type DispatchTicket } from "../../src/client-protocol/dispatch.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { anySignal, timeoutSignal } from "./abort-signals.js";
 import type { HubConnection } from "./connection.js";
+import { readGroupAttentionSource } from "./group-attention-source.js";
 import { checkRemoteGroupQuestion } from "./group-question-retry.js";
 import { HubHttpError } from "./http-error.js";
 import { t } from "./i18n.js";
@@ -14,6 +15,7 @@ import { GroupProjectItemDetail, GroupProjectRequest, projectItemStatus, project
 const FIRST_PAGE = { running: 0, planned: 0, closed: 0 };
 
 function itemStatus(item: GroupWorkItem): string {
+  if (item.kind === "attention") return item.status === "approval" ? t("等待审批") : t("待你回答");
   if (item.kind === "room") {
     switch (item.status) {
       case "queued": return t("排队");
@@ -58,9 +60,12 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
   const online = connection.state.status === "online" && !!user && !connection.isReadOnly;
   const supported = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
   const projectsSupported = !!connection.state.hostCapabilities?.includes(GROUP_PROJECT_ITEMS_CAPABILITY);
-  const canFilterNeedsYou = user?.role === "owner" && !group.archived && !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY);
+  const supportsAttention = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_ATTENTION_CAPABILITY);
+  const canFilterNeedsYou = !group.archived && (supportsAttention
+    || (user?.role === "owner" && !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY)));
   const [onlyNeedsYou, setOnlyNeedsYou] = useState(false);
   const needsYou = canFilterNeedsYou && onlyNeedsYou ? "1" : undefined;
+  const attention = supportsAttention ? needsYou : undefined;
   const [memberId, setMemberId] = useState("");
   const [pages, setPages] = useState(FIRST_PAGE);
   const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
@@ -70,14 +75,18 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
   const [openProjectId, setOpenProjectId] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [detail, setDetail] = useState<{ ticket?: DispatchTicket; error?: boolean }>({});
+  const sourceRead = useRef<AbortController | undefined>(undefined);
+  const [sourceError, setSourceError] = useState("");
   const params = new URLSearchParams({
     running: String(pages.running), planned: String(pages.planned), closed: String(pages.closed),
     ...(memberId ? { memberId } : {}),
     ...(projectsSupported ? { projectTasks: "1" } : {}),
     ...(needsYou ? { needsYou } : {}),
+    ...(attention ? { attention } : {}),
   }).toString();
   const reader = JSON.stringify([user?.id, user?.role]);
   const readScope = JSON.stringify([reader, params]);
+  useEffect(() => () => sourceRead.current?.abort(), [connection, group.id, online, readScope]);
   useEffect(() => {
     if (!online || !supported) return;
     const controller = new AbortController();
@@ -87,7 +96,9 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         if (document.visibilityState === "hidden") return;
         const response = await connection.http(`/api/groups/${group.id}/work-items?${params}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) });
         const data = groupWorkItemsSchema.parse(response);
-        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId || data.needsYou !== needsYou) throw new Error("group_work_items_scope_mismatch");
+        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId || data.needsYou !== needsYou || data.attention !== attention) {
+          throw new Error("group_work_items_scope_mismatch");
+        }
         if (!controller.signal.aborted) { setView({ key: readScope, reader, data }); setError(""); }
       } catch (cause) {
         if (!controller.signal.aborted) {
@@ -100,7 +111,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [connection, group.id, online, supported, params, memberId, needsYou, readScope, reader, refresh]);
+  }, [connection, group.id, online, supported, params, memberId, needsYou, attention, readScope, reader, refresh]);
 
   const detailId = detailItem?.id;
   const detailConversationId = detailItem?.conversationId;
@@ -126,7 +137,25 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
   const visibleMembers = view?.reader === reader ? view.data.members : [];
   const memberNames = new Map(visibleMembers.map(member => [member.id, member.name]));
   const phases: Record<GroupWorkItemPhase, string> = { running: t("进行中"), planned: t("已计划"), closed: t("已关闭") };
+  const openAttention = async (item: Extract<GroupWorkItem, { kind: "attention" }>) => {
+    if (!online || !user) return;
+    sourceRead.current?.abort();
+    const controller = new AbortController();
+    sourceRead.current = controller;
+    setSourceError("");
+    try {
+      const message = await readGroupAttentionSource(connection, group.id, item.conversationId, item.sourceMessageId, controller.signal);
+      if (controller.signal.aborted || connection.state.user?.id !== user.id) return;
+      if (!await connection.cache.seedVisibleMessage(message)) throw new Error("group_attention_source_unavailable");
+      if (controller.signal.aborted || connection.state.user?.id !== user.id) return;
+      connection.refreshConversation(message.conversationId);
+      openMessage(message.conversationId, message.id);
+    } catch {
+      if (!controller.signal.aborted) { setSourceError(readScope); setRefresh(old => old + 1); }
+    }
+  };
   const selectItem = (item: GroupWorkItem) => {
+    if (item.kind === "attention") { void openAttention(item); return; }
     if (item.kind === "room") { openMessage(item.conversationId, item.sourceMessageId); return; }
     if (item.kind === "project") { setOpenProjectId(old => old === item.id ? "" : item.id); return; }
     setDetail({});
@@ -155,6 +184,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
       setOnlyNeedsYou(event.target.checked); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({}); setOpenProjectId("");
     }}/>{t("只看需要我处理的事项")}</label>}
     {error === readScope && <p className="group-activity-empty" role="status">{t("群组事项暂时无法刷新")}</p>}
+    {sourceError === readScope && <p className="group-activity-empty" role="status">{t("请求已处理或当前不可访问。")}</p>}
     {!data && error !== readScope && <p className="group-activity-empty" role="status">{t("正在加载…")}</p>}
     {data?.sections.filter(section => !needsYou || section.phase === "running").map(({ phase, items, total, page }) => <section key={phase} aria-label={phases[phase]} className="group-work-section">
       <h3><button type="button" aria-expanded={sectionsOpen[phase]} onClick={() => setSectionsOpen(old => ({ ...old, [phase]: !old[phase] }))}>
@@ -177,11 +207,12 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
             const details = item.kind === "project"
               ? [t("{0} 分派 · {1} 执行", projectMemberLabel(item.lead), projectMemberLabel(item.worker)), item.conversationTitle]
               : [item.memberName, item.hostName, item.conversationTitle, item.kind === "room" && item.handoffFrom ? item.handoffKind === "question" ? t("由 {0} 提问", item.handoffFrom) : item.handoffKind === "answer" ? t("由 {0} 回答", item.handoffFrom) : t("由 {0} 交接", item.handoffFrom) : ""].filter(Boolean);
-            return <li key={item.kind === "room" ? `${item.sourceMessageId}:${item.memberKey}` : item.id} data-status={item.status} data-kind={item.kind}>
-              <button className="group-work-row" type="button" aria-expanded={item.kind === "room" ? undefined : expanded}
-                title={item.kind === "room" ? t("打开事项来源") : undefined} onClick={() => selectItem(item)}>
+            const opensSource = item.kind === "room" || item.kind === "attention";
+            return <li key={opensSource ? `${item.kind}:${item.sourceMessageId}:${item.memberKey}` : `${item.kind}:${item.id}`} data-status={item.status} data-kind={item.kind}>
+              <button className="group-work-row" type="button" aria-expanded={opensSource ? undefined : expanded}
+                title={opensSource ? t("打开事项来源") : undefined} onClick={() => selectItem(item)}>
                 <ClipboardList size={16} aria-hidden="true"/>
-                <span><strong>{title || t("附件消息")}</strong><small>{details.join(" · ")}</small></span>
+                <span><strong>{title || (item.kind === "attention" ? t("卡片消息") : t("附件消息"))}</strong><small>{details.join(" · ")}</small></span>
                 <small>{itemStatus(item)}</small>
               </button>
               {item.kind === "project" && expanded && <GroupProjectItemDetail key={item.latestMessageId} item={item} openMessage={openMessage} checkDelivery={checkDelivery}/>}

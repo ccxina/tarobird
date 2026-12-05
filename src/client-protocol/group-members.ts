@@ -9,6 +9,7 @@ export const GROUP_ATTENTION_CAPABILITY = "groups.attention.v1" as const;
 export const GROUP_PROJECT_ITEMS_CAPABILITY = "groups.project-items.v1" as const;
 export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
 export const GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY = "groups.work-items.needs-you.v1" as const;
+export const GROUP_WORK_ITEMS_ATTENTION_CAPABILITY = "groups.work-items.attention.v1" as const;
 export const GROUP_ROOM_ACTIVITY_CAPABILITY = "groups.room-activity.v1" as const;
 export const GROUP_REMOTE_WAIT_STOP_CAPABILITY = "groups.remote-wait-stop.v1" as const;
 export const GROUP_ROOM_IDEMPOTENCY_CAPABILITY = "groups.rooms.idempotency.v1" as const;

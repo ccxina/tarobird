@@ -1,9 +1,9 @@
 import { GROUP_WORK_ITEM_PAGE_SIZE, GROUP_WORK_ITEM_PHASES, groupWorkItemsQuerySchema, groupWorkItemsSchema, type GroupWorkItemPhase, type GroupWorkItems } from "../client-protocol/group-work-items.js";
+import { pendingGroupCardFilter } from "./group-attention.js";
 import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 
-// Both sources share room membership. Dispatch ticket access is owner-only;
-// ordinary room inputs also apply the caller's personal message deletions.
-const ROOM_WORK = `
+// All sources share room membership. Dispatch ticket access is owner-only.
+const groupWorkSql = (includeAttention: boolean) => `
   WITH access(group_id,user_id,read_tickets,read_projects) AS (VALUES(?,?,?,?)),
   rooms AS (
     SELECT c.id,c.title,c.archived
@@ -182,16 +182,24 @@ const ROOM_WORK = `
     JOIN bots b ON b.id=t.dispatcher_bot_id AND b.role='dispatcher' AND b.deleted_at IS NULL
     WHERE a.read_tickets=1 AND NOT EXISTS (SELECT 1 FROM dispatch_ticket_removals gone WHERE gone.ticket_id=t.id)
       AND t.status IN ('queued','working','needs_answer','needs_review','blocked','done','cancelled')
+    ${includeAttention ? `UNION ALL
+    SELECT 'attention',m.id,room.id,room.title,'local:'||b.id,b.name,NULL,'',m.group_attention_kind,NULL,NULL,
+           NULL,0,NULL,m.created_at,'running',NULL
+    FROM rooms room CROSS JOIN access a
+    JOIN messages m INDEXED BY messages_group_pending_attention ON m.conversation_id=room.id
+    JOIN bots b ON b.id=m.author_id
+    WHERE room.archived=0 AND ${pendingGroupCardFilter("a.user_id")}
+      AND EXISTS (SELECT 1 FROM rooms root WHERE root.id=a.group_id AND root.archived=0)` : ""}
   )
 `;
 
 type ItemRow = {
-  kind: "room" | "ticket" | "project"; id: string; conversation_id: string; conversation_title: string;
+  kind: "room" | "ticket" | "project" | "attention"; id: string; conversation_id: string; conversation_title: string;
   member_key: string; member_name: string; host_name: string | null; title: string; status: string;
   handoff_from: string | null; handoff_kind: string | null; bot_id: string | null; paused: number; waiting_for: string | null; project: string | null;
 };
 
-const needsYou = "(kind='ticket' AND (status IN ('needs_answer','needs_review') OR waiting_for IN ('approval','answer')))";
+const needsYou = "(kind='attention' OR (kind='ticket' AND (status IN ('needs_answer','needs_review') OR waiting_for IN ('approval','answer'))))";
 
 export async function readGroupWorkItems(store: HubStore, userId: string, groupId: string, query: unknown, validate?: TransactionGuard): Promise<GroupWorkItems> {
   const input = groupWorkItemsQuerySchema.parse(query);
@@ -201,9 +209,11 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
     const group = await store.conversationInTransaction(groupId);
     if (group.type !== "group" || group.parentId || group.hidden) throw new HubError("group_required", 400);
     const owner = await store.db.get("SELECT 1 FROM users WHERE id=? AND role='owner'", [userId]);
+    const attention = input.needsYou === "1" ? input.attention : undefined;
+    const sql = groupWorkSql(attention === "1");
     const args = [groupId, userId, Number(!!owner), Number(input.projectTasks === "1")];
     const members = await store.db.all<{ id: string; name: string; host_name: string | null }>(
-      `${ROOM_WORK}, responsible AS (
+      `${sql}, responsible AS (
         SELECT member_key AS id, member_name AS name, host_name FROM work
         UNION ALL SELECT lead_key,lead_name,lead_host_name FROM project_work
         UNION ALL SELECT worker_key,worker_name,worker_host_name FROM project_work
@@ -211,7 +221,7 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
     const rows = await store.db.all<{
       phase: GroupWorkItemPhase; total: number; page: number; kind: null;
     } | (ItemRow & { phase: GroupWorkItemPhase; total: number; page: number })>(
-      `${ROOM_WORK},
+      `${sql},
       requested(phase,requested_page) AS (VALUES ('running',?),('planned',?),('closed',?)),
       member_filter(id) AS (VALUES (?)),
       ranked AS (
@@ -230,7 +240,12 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
         FROM requested LEFT JOIN counted USING (phase)
       )
       SELECT ranked.kind,ranked.id,ranked.conversation_id,ranked.conversation_title,ranked.member_key,
-             ranked.member_name,ranked.host_name,ranked.title,ranked.status,ranked.handoff_from,ranked.bot_id,
+             ranked.member_name,ranked.host_name,
+             CASE WHEN ranked.kind='attention' THEN COALESCE((SELECT TRIM(json_extract(block.value,'$.title'))
+               FROM messages m JOIN json_each(m.blocks_json) block
+               WHERE m.id=ranked.id AND json_extract(block.value,'$.type')='card'
+                 AND TRIM(json_extract(block.value,'$.title'))!='' ORDER BY block.key LIMIT 1),'') ELSE ranked.title END AS title,
+             ranked.status,ranked.handoff_from,ranked.bot_id,
              ranked.paused,ranked.waiting_for,ranked.handoff_kind,ranked.project,pages.phase,pages.total,pages.page
       FROM pages LEFT JOIN ranked ON ranked.phase=pages.phase
         AND ranked.ordinal>pages.page*${GROUP_WORK_ITEM_PAGE_SIZE}
@@ -252,7 +267,7 @@ export async function readGroupWorkItems(store: HubStore, userId: string, groupI
       }]) };
     });
     return groupWorkItemsSchema.parse({
-      groupId, memberId: input.memberId, needsYou: input.needsYou,
+      groupId, memberId: input.memberId, needsYou: input.needsYou, attention,
       members: members.map(member => ({ id: member.id, name: member.name, ...(member.host_name ? { hostName: member.host_name } : {}) })), sections,
     });
   });
