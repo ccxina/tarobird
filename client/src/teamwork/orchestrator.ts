@@ -1,4 +1,4 @@
-import { blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
+import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
 import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run.js";
 import {
@@ -18,7 +18,8 @@ import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../.
 import type { AdhdHost } from "../AdhdBoard.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
-import type { TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
+import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
+import { t } from "../i18n.js";
 import { uploadFile } from "../files.js";
 import { nativeQuestionData, type QuestionData } from "../question-draft.js";
 import { checkTeamworkCrossHostPermissions } from "./permissions.js";
@@ -316,33 +317,49 @@ export class TeamworkOrchestrator {
     artifacts: readonly TeamworkArtifactRef[],
     targetHost: AdhdHost,
     targetConversationId: string,
+    limit: number,
     signal: AbortSignal,
     callbacks: TeamworkOrchestratorCallbacks,
   ): Promise<string[]> {
-    if (artifacts.length === 0 || !targetHost.connection) return [];
-    const hosts = callbacks.getHosts();
+    if (artifacts.length === 0) return [];
+    const connection = targetHost.connection;
+    if (!connection) throw new Error("teamwork_target_offline");
+    const files = new Map(artifacts.map(art => [JSON.stringify([art.hostPublicKey, art.id]), art]));
+    if (files.size > limit) throw new Error(t("此交接最多可发送 {0} 个附件（当前有 {1} 个）。", limit, files.size));
+
     const resolved: string[] = [];
-    for (const art of artifacts.slice(0, 8)) {
-      if (signal.aborted) break;
+    for (const art of files.values()) {
+      signal.throwIfAborted();
       if (art.hostPublicKey === targetHost.host.publicKey && art.conversationId === targetConversationId) {
         resolved.push(art.id);
         continue;
       }
-      const sourceHost = hosts.find(h => h.host.publicKey === art.hostPublicKey);
-      if (!sourceHost?.connection || sourceHost.blocked || sourceHost.connection.state.status !== "online") continue;
+      const label = art.name.slice(0, 200);
+      const sourceHost = callbacks.getHosts().find(h => h.host.publicKey === art.hostPublicKey);
+      if (!sourceHost?.connection || sourceHost.blocked || sourceHost.connection.state.status !== "online") {
+        throw new Error(t("来源主机离线，无法复制附件：{0}", label));
+      }
+      const downloaded = await sourceHost.connection.file(art.id, { signal }).catch(cause => {
+        signal.throwIfAborted();
+        throw new Error(t("附件下载失败") + ": " + label, { cause });
+      });
       try {
-        const downloaded = await sourceHost.connection.file(art.id, { signal });
+        const blob = downloaded.blob;
+        // Same-conversation references above need no upload. New uploads use
+        // the shared file API, which cannot create a zero-byte attachment.
+        if (blob.size === 0) throw new Error(t("上传接口不支持复制空文件：{0}", label));
+        const file = new File([blob], art.name, { type: art.mime || blob.type || "application/octet-stream" });
+        const uploadedId = await uploadFile(connection, targetConversationId, file, () => {}, { signal }).catch(cause => {
+          signal.throwIfAborted();
+          throw new Error(t("附件上传失败：{0}", label), { cause });
+        });
+        resolved.push(uploadedId);
+      } finally {
         try {
-          const blob = downloaded.blob;
-          if (blob.size === 0) continue;
-          const file = new File([blob], art.name, { type: art.mime || blob.type || "application/octet-stream" });
-          const uploadedId = await uploadFile(targetHost.connection, targetConversationId, file, () => {}, { signal });
-          resolved.push(uploadedId);
-        } finally {
           await downloaded.dispose();
+        } catch {
+          console.warn("teamwork_attachment_cleanup_failed");
         }
-      } catch {
-        /* Best-effort attachment copy; text handoff proceeds cleanly. */
       }
     }
     return resolved;
@@ -405,10 +422,12 @@ export class TeamworkOrchestrator {
     );
     const conn = host.connection!;
     const clientMsgId = makeClientId("twmsg");
+    const needsSignedHandoff = input.upstreamInputs?.some(item => item.fromNode.hostPublicKey !== input.node.hostPublicKey);
     const attachments = await this.prepareTargetAttachments(
       input.upstreamArtifacts ?? [],
       host,
       conversationId,
+      needsSignedHandoff ? TEAMWORK_HANDOFF_ATTACHMENT_LIMIT : MESSAGE_ATTACHMENT_LIMIT,
       input.signal,
       input.callbacks,
     );

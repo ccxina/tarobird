@@ -1,4 +1,5 @@
-import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -6,17 +7,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubServer } from "../src/hub/server.js";
 import { BotMessages, messageHostId } from "../src/hub/bot-messages.js";
-import { deviceProof, hashSecret } from "../src/hub/auth.js";
+import { deviceProof, hashSecret, parsePublicKey } from "../src/hub/auth.js";
 import WebSocket from "ws";
 import { nodeFrameReader } from "../src/client-protocol/fragments-node.js";
 import { CONVERSATION_SYNC_CAPABILITY } from "../src/client-protocol/snapshot.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
 import { networkId } from "../src/hub/private-network.js";
 import { networkCanonical, networkManifestSchema } from "../src/client-protocol/private-network.js";
-import { parseBotDestination, resolveBotTarget, type BotLocalRequest, type BotPassport } from "../src/client-protocol/bot-messages.js";
+import { botReplyProof, parseBotDestination, resolveBotTarget, type BotLocalRequest, type BotPassport } from "../src/client-protocol/bot-messages.js";
 import { HubPromptQueue } from "../src/hub/prompt-queue.js";
 import { HubMaintenance } from "../src/hub/maintenance.js";
 import { RUN_FINAL_ANSWER_ELEMENT } from "../src/client-protocol/run.js";
+import type { TeamworkRun } from "../src/client-protocol/teamwork.js";
 import { HubTeamworkRunner } from "../src/hub/teamwork-runner.js";
 
 let root: string, a: HubServer, b: HubServer, source: BotMessages;
@@ -729,6 +731,192 @@ it("runs a signed Teamwork handoff through approval and downloads the remote rep
   } finally {
     runner.close();
   }
+});
+
+describe("required attachments in headless Teamwork", () => {
+  const commonNode = { kind: "conversation", hostName: "Host", botName: "Bot", x: 0, y: 0 } as const;
+  const localNode = (id: string, botId: string, conversationId: string) =>
+    ({ ...commonNode, id, hostId: "local", hostPublicKey: a.auth.publicKey, botId, conversationId });
+  const remoteNode = (id: string, hub: HubServer, botId: string, conversationId: string) =>
+    ({ ...commonNode, id, hostId: messageHostId(hub.auth.publicKey), hostPublicKey: hub.auth.publicKey, botId, conversationId });
+
+  const findInput = (hub: HubServer, conversationId: string) => hub.store.db.get<{ id: string }>(
+    "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.conversation_id=?",
+    [conversationId],
+  );
+
+  async function reply(hub: HubServer, conversationId: string, botId: string, count: number, loseLastBlob = false) {
+    await expect.poll(() => findInput(hub, conversationId)).toBeDefined();
+    const input = (await findInput(hub, conversationId))!;
+    const files: Array<{ type: "file"; attachmentId: string; name: string; size: number; mime: string }> = [];
+    for (let i = 0; i < count; i++) {
+      const name = `fixture-${i}.txt`;
+      const mime = "text/plain";
+      const bytes = Buffer.from(`attachment content ${i}`);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const { id } = await hub.attachments.create("owner", { conversationId, name, mime, size: bytes.length, sha256 });
+      await hub.attachments.putChunk("owner", id, 0, bytes);
+      await hub.attachments.complete("owner", id);
+      files.push({ type: "file", attachmentId: id, name, size: bytes.length, mime });
+    }
+    await hub.store.publishBotMessage(botId, {
+      conversationId, replyTo: input.id, blocks: [{ type: "text", text: "Review these results" }, ...files],
+    });
+    if (loseLastBlob) {
+      const missing = await hub.attachments.download({ userId: "owner" }, files.at(-1)!.attachmentId);
+      await rm(missing.path);
+    }
+    await hub.store.acknowledgeDelivery(botId, input.id);
+    return files;
+  }
+
+  async function runWith(
+    nodes: ReturnType<typeof localNode>[],
+    check: (current: () => Promise<TeamworkRun | undefined>) => Promise<void>,
+    canImport = true,
+  ) {
+    const workflow = await a.teamworks.create("owner", { config: {
+      name: "Required files",
+      nodes,
+      edges: nodes.slice(1).map((node, i) => ({ id: `edge_${i}`, fromNodeId: nodes[i]!.id, toNodeId: node.id, relation: "handoff" })),
+    } });
+    let work: Promise<void> | undefined;
+    const runner = new HubTeamworkRunner(a.store, a.teamworks, {
+      localPublicKey: a.auth.publicKey, pollMs: 10, botMessages: source,
+      attachments: canImport ? a.attachments : { download: a.attachments.download.bind(a.attachments) },
+      copyAttachment: a.attachments.copyToConversation.bind(a.attachments),
+      onConversationsCreated: () => {}, onBotDispatchNeeded: () => {}, trackRun: task => { work = task; },
+    });
+    try {
+      const run = await runner.start("owner", workflow.id, {});
+      await check(async () => (await a.teamworks.detail("owner", workflow.id)).runs.find(item => item.id === run.id));
+    } finally {
+      runner.close();
+      await work;
+    }
+  }
+
+  it.each([
+    ["local", 16],
+    ["remote", 9],
+    ["remote", 50],
+  ] as const)("delivers all files to a %s recipient with %i required attachments", async (destination, count) => {
+    if (destination === "remote" && count === 9) {
+      // Exercise the actual signed HTTP handler and validate its reply signature.
+      vi.spyOn(source, "exchange").mockImplementation(async (host, signed, body) => {
+        const response = await fetch(b.url + signed.passport.path, {
+          method: signed.passport.method,
+          headers: { "x-tarobot-message-passport": Buffer.from(JSON.stringify(signed)).toString("base64") },
+          body: new Uint8Array(body),
+        });
+        expect(response.status).toBe(200);
+        const { result, signature } = await response.json() as { result: unknown; signature: string };
+        expect(verify(null, Buffer.from(botReplyProof(signed.passport.nonce, result)),
+          parsePublicKey(host.publicKey), Buffer.from(signature, "base64"))).toBe(true);
+        return result;
+      });
+    }
+    const entry = await a.store.createConversation("owner", ["source"], "Entry", "required_entry");
+    const recipient = destination === "local"
+      ? { hub: a, id: (await a.store.createConversation("owner", ["target"], "Review", "required_review")).id }
+      : { hub: b, id: (await target()).conversationId as string };
+    const node = destination === "local" ? localNode : (id: string, botId: string, conversationId: string) => remoteNode(id, b, botId, conversationId);
+    await runWith([localNode("entry", "source", entry.id), node("review", "target", recipient.id)], async current => {
+      const deliveryEvents = new EventEmitter();
+      const unsubscribe = recipient.hub.store.subscribe(event => {
+        if (event.conversationId === recipient.id && event.kind === "message.created") {
+          deliveryEvents.emit("message.created");
+        }
+      });
+      const [, sent] = await Promise.all([
+        once(deliveryEvents, "message.created", { signal: AbortSignal.timeout(8_000) }),
+        reply(a, entry.id, "source", count),
+      ]).finally(unsubscribe);
+      const input = await findInput(recipient.hub, recipient.id);
+      expect(input).toBeDefined();
+      const blocks = (await recipient.hub.store.messageForUser("owner", input!.id)).blocks.filter(block => block.type === "file");
+      expect(blocks.map(block => block.name)).toEqual(sent.map(file => file.name));
+      for (const [index, block] of blocks.entries()) {
+        const file = await recipient.hub.attachments.download({ botId: "target" }, block.attachmentId);
+        expect(await readFile(file.path, "utf8")).toBe(`attachment content ${index}`);
+      }
+      await reply(recipient.hub, recipient.id, "target", 0);
+      await expect.poll(async () => (await current())?.status).toBe("completed");
+    });
+  }, 15_000);
+
+  it.each([
+    ["local limit", "teamwork_attachment_limit_exceeded"],
+    ["signed limit", "teamwork_attachment_limit_exceeded"],
+    ["missing local blob", "teamwork_attachment_download_failed"],
+    ["signed upload rejects a chunk", "teamwork_attachment_upload_failed"],
+    ["remote reply exceeds local limit", "teamwork_attachment_limit_exceeded"],
+    ["remote reply import is unavailable", "teamwork_reply_download_unavailable"],
+  ] as const)("fails a headless handoff before incomplete input reaches the recipient: %s", async (scenario, error) => {
+    const entry = await a.store.createConversation("owner", ["source"], "Entry", "failure_entry");
+    const hasRemoteReply = scenario.startsWith("remote reply");
+    const recipientOnRemote = scenario === "signed limit" || scenario === "missing local blob" || scenario === "signed upload rejects a chunk";
+    const recipient = recipientOnRemote
+      ? { hub: b, id: (await target()).conversationId as string }
+      : { hub: a, id: (await a.store.createConversation("owner", ["target"], "Review", "failure_review")).id };
+    const remoteReply = hasRemoteReply ? (await target()).conversationId as string : undefined;
+    const reviewNode = recipientOnRemote ? remoteNode("review", b, "target", recipient.id) : localNode("review", "target", recipient.id);
+    const nodes = [localNode("entry", "source", entry.id),
+      ...(remoteReply ? [remoteNode("remote", b, "target", remoteReply)] : []), reviewNode];
+    if (scenario === "signed upload rejects a chunk") {
+      vi.spyOn(b.attachments, "putChunk").mockRejectedValueOnce(new Error("fixture chunk rejected"));
+    }
+    await runWith(nodes, async current => {
+      const inputCount = scenario === "local limit" ? 17 : scenario === "signed limit" ? 51 : hasRemoteReply ? 0 : 2;
+      await reply(a, entry.id, "source", inputCount, scenario === "missing local blob");
+      if (remoteReply) await reply(b, remoteReply, "target", scenario === "remote reply exceeds local limit" ? 17 : 1);
+      await expect.poll(async () =>
+        !!await findInput(recipient.hub, recipient.id) || (await current())?.nodeStates.review?.status === "failed",
+      ).toBe(true);
+      expect(await findInput(recipient.hub, recipient.id)).toBeUndefined();
+      await expect.poll(async () => (await current())?.nodeStates.review).toMatchObject({ status: "failed", error });
+    }, scenario !== "remote reply import is unavailable");
+  }, 15_000);
+
+  it("fails an unsupported remote-to-remote attachment handoff without borrowing a local grant", async () => {
+    const third = await HubServer.start({ stateDir: path.join(root, "third") });
+    try {
+      await third.profile.update({ name: "Third", revision: 0 });
+      await third.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES(?,?,?,'codex')", ["target", "Target", hashSecret("fixture-".repeat(6))]);
+      const nonce = randomBytes(32).toString("base64url");
+      const manifest = networkManifestSchema.parse({
+        v: 2, id: networkId(a.auth.publicKey, nonce), name: "Test", authorityKey: a.auth.publicKey, genesisNonce: nonce, revision: 1,
+        hosts: [a, b, third].map((hub, index) => ({ publicKey: hub.auth.publicKey, name: ["Mac", "Windows", "Third"][index]!,
+          routes: [], protocol: 2, state: "active", revoked: false })), devices: [], revokedMembers: [], blockedBindings: [],
+      });
+      const membership = { manifest, signature: a.auth.signNetworkManifest(manifest) };
+      const networkState = JSON.stringify({
+        v: 1, routes: [], membership, imported: {}, revokedMembers: [], revokedHosts: [], retiredNetworks: [], admissions: [], peers: [], proofs: [], intents: {}, lastSyncedAt: Date.now(), waiting: false,
+      });
+      for (const hub of [a, b, third]) {
+        await hub.store.db.run("INSERT INTO meta(key,value) VALUES('private-network:v1',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [networkState]);
+      }
+      await third.botMessages.grant({ sourceHost: "Mac", sourceBot: "source", targetBot: "target" }, guard);
+      const exchange = vi.spyOn(source, "exchange").mockImplementation((_host, signed, body) => {
+        const recipient = signed.passport.targetKey === third.auth.publicKey ? third : b;
+        return recipient.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+      });
+      const entry = await a.store.createConversation("owner", ["source"], "Entry", "chain_entry");
+      const first = (await target()).conversationId as string;
+      const last = await third.store.createConversation("owner", ["target"], "Review", "chain_review");
+      await runWith([localNode("entry", "source", entry.id), remoteNode("first", b, "target", first),
+        remoteNode("review", third, "target", last.id)], async current => {
+        await reply(a, entry.id, "source", 0);
+        await reply(b, first, "target", 1);
+        await expect.poll(async () => (await current())?.nodeStates.review?.status).toBe("failed");
+        expect(await findInput(third, last.id)).toBeUndefined();
+        expect(exchange.mock.calls.some(([, signed]) => signed.passport.targetKey === third.auth.publicKey)).toBe(false);
+        expect((await current())?.nodeStates.review?.error).toBe("teamwork_remote_attachment_forwarding_unsupported");
+      });
+    } finally {
+      await third.close();
+    }
+  }, 15_000);
 });
 
 it.each([

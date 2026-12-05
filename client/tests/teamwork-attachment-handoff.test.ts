@@ -1,0 +1,139 @@
+import { afterEach, expect, it, vi } from "vitest";
+import type { Block, Message } from "../../src/client-protocol/index.js";
+import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
+import type { AdhdHost } from "../src/AdhdBoard.js";
+import type { HubConnection } from "../src/connection.js";
+import { uploadFile } from "../src/files.js";
+import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
+
+vi.mock("../src/files.js", () => ({ uploadFile: vi.fn() }));
+vi.mock("../src/teamwork/permissions.js", () => ({
+  checkTeamworkCrossHostPermissions: async () => [{ status: "allowed" }],
+}));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.mocked(uploadFile).mockReset();
+});
+
+const fileBlock = (index: number, size = 1): Block => ({
+  type: "file", attachmentId: "file_" + index, name: "file-" + index + ".txt", mime: "text/plain", size,
+});
+
+function fixture(options: { sameConversation?: boolean; remote?: boolean; disconnectSource?: boolean } = {}) {
+  vi.useFakeTimers();
+  const messages: Record<string, Message[]> = { source: [], target: [] };
+  const targetConversation = options.sameConversation ? "source" : "target";
+  const endpoint = (key: string) => {
+    const calls = vi.fn(async (frame: { conversationId: string; clientMsgId: string; mentions: string[]; attachments: string[] }) => {
+      messages[frame.conversationId]!.push({
+        id: "input_" + frame.clientMsgId, authorId: "owner", authorType: "user", status: "complete", version: 1,
+        conversationId: frame.conversationId, clientMsgId: frame.clientMsgId, blocks: [], createdAt: Date.now(),
+      });
+    });
+    const state = { status: "online" };
+    const file = vi.fn();
+    const http = vi.fn(async () => ({}));
+    const connection = { state, send: calls, file, http, subscribe: () => () => undefined,
+      cache: { messages: async (id: string) => [...messages[id]!] },
+    } as unknown as HubConnection;
+    const host: AdhdHost = {
+      host: { id: key, publicKey: key, name: "Host " + key, state: "ready", deviceId: "device",
+        databaseName: "db_" + key, registrationId: "registration_" + key, createdAt: 1 },
+      connection,
+    };
+    return { host, state, calls, file, http };
+  };
+  const source = endpoint("host_a");
+  const target = options.remote ? endpoint("host_b") : source;
+  const common = { kind: "conversation", x: 0, y: 0, hostName: "Host", botName: "Bot" };
+  const workflow = teamworkWorkflowConfigSchema.parse({
+    name: "Attachment handoff",
+    nodes: [
+      { ...common, id: "a", hostId: "host_a", hostPublicKey: "host_a", botId: "bot_a", conversationId: "source" },
+      { ...common, id: "b", hostId: target.host.host.id, hostPublicKey: target.host.host.publicKey, botId: "bot_b", conversationId: targetConversation },
+    ],
+    edges: [{ id: "handoff", fromNodeId: "a", toNodeId: "b" }],
+  });
+  const orchestrator = new TeamworkOrchestrator();
+  const start = () => orchestrator.start({ workflowId: "workflow", workflow, goal: "Use the files", callbacks: {
+    getHosts: () => options.remote ? [source.host, target.host] : [source.host],
+    onNodeConversationBound: vi.fn(),
+    onRunUpdate: run => {
+      if (options.disconnectSource && run.nodeStates.a?.status === "completed") source.state.status = "offline";
+    },
+  } });
+  function reply(conversationId: string, bot: "bot_a" | "bot_b", blocks: Block[]) {
+    const conversation = messages[conversationId]!;
+    const input = [...conversation].reverse().find(message => message.authorType === "user")!;
+    conversation.push({
+      id: "reply_" + bot, authorId: bot, authorType: "bot", conversationId, replyTo: input.id,
+      status: "complete", version: 1, blocks, createdAt: Date.now(),
+    });
+  }
+  return { start, reply, source, target, targetConversation };
+}
+
+it.each([
+  ["source offline", "来源主机离线"],
+  ["download failure", "附件下载失败"],
+  ["upload failure after a successful copy", "附件上传失败"],
+  ["zero-length copy", "上传接口不支持复制空文件"],
+  ["over the message limit", "最多"],
+  ["over the signed handoff limit", "最多"],
+] as const)("fails the target before it receives incomplete input for %s", async (scenario, error) => {
+  const remote = scenario === "source offline" || scenario === "over the signed handoff limit";
+  const f = fixture({ remote, disconnectSource: scenario === "source offline" });
+  const release = vi.fn(async () => {});
+  f.source.file.mockResolvedValue({ blob: new Blob(["x"]), dispose: release });
+  vi.mocked(uploadFile).mockResolvedValue("copied_first");
+  if (scenario === "download failure") f.source.file.mockRejectedValueOnce(new Error("read fixture"));
+  if (scenario === "upload failure after a successful copy") {
+    vi.mocked(uploadFile).mockResolvedValueOnce("copied_first").mockRejectedValueOnce(new Error("write fixture"));
+  }
+  if (scenario === "zero-length copy") f.source.file.mockResolvedValueOnce({ blob: new Blob(), dispose: release });
+
+  const run = f.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const count = scenario === "over the message limit" ? 65 : scenario === "over the signed handoff limit" ? 17 : 2;
+  const blocks = Array.from({ length: count }, (_, i) => fileBlock(i, scenario === "zero-length copy" && i === 0 ? 0 : 1));
+  f.reply("source", "bot_a", [{ type: "text", text: "Review these files" }, ...blocks]);
+  await vi.advanceTimersByTimeAsync(1200);
+  if (scenario === "upload failure after a successful copy") expect(release).toHaveBeenCalledTimes(2);
+  expect(f.target.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_b"))).toEqual([]);
+  expect(f.target.http).not.toHaveBeenCalled();
+  await expect(run).resolves.toMatchObject({ status: "failed", nodeStates: { b: { error: expect.stringContaining(error) } } });
+});
+
+it("copies every attachment within the message limit even if a successful copy's cleanup fails", async () => {
+  const f = fixture();
+  const dispose = vi.fn(async () => { throw new Error("cleanup fixture"); });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  f.source.file.mockResolvedValue({ blob: new Blob(["x"]), dispose });
+  vi.mocked(uploadFile).mockImplementation(async (_connection, _target, file) => file.name.replace(".txt", ""));
+  const run = f.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const blocks = Array.from({ length: 9 }, (_, i) => fileBlock(i));
+  f.reply("source", "bot_a", blocks);
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(f.target.calls.mock.lastCall?.[0].attachments).toEqual(Array.from({ length: 9 }, (_, i) => "file-" + i));
+  expect(dispose).toHaveBeenCalledTimes(9);
+  f.reply(f.targetConversation, "bot_b", [{ type: "text", text: "Reviewed" }]);
+  await vi.advanceTimersByTimeAsync(1200);
+  await expect(run).resolves.toMatchObject({ status: "completed" });
+});
+
+it("reuses an existing zero-length attachment in its own conversation", async () => {
+  const f = fixture({ sameConversation: true });
+  const run = f.start();
+  await vi.advanceTimersByTimeAsync(0);
+  f.reply("source", "bot_a", [fileBlock(0, 0)]);
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(f.target.calls.mock.lastCall?.[0].attachments).toEqual(["file_0"]);
+  expect(f.source.file).not.toHaveBeenCalled();
+  expect(uploadFile).not.toHaveBeenCalled();
+  f.reply("source", "bot_b", [{ type: "text", text: "Read" }]);
+  await vi.advanceTimersByTimeAsync(1200);
+  await expect(run).resolves.toMatchObject({ status: "completed" });
+});

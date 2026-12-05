@@ -16,9 +16,10 @@ export const supportsBotMessageSteerEngine = (engine: string): boolean => (BOT_M
  * keeps the legacy request bytes; CLI `--delivery queue` therefore omits it. */
 export const botMessageDeliverySchema = z.enum(["queue", "steer"]);
 export type BotMessageDelivery = z.infer<typeof botMessageDeliverySchema>;
+export const BOT_MESSAGE_ATTACHMENT_LIMIT = 50;
 /** Body of `/api/bot-messages/send`. `delivery` is a preference, not content:
  * it never enters the request-ID content digest on either Hub. */
-export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(50).default([]), delivery: botMessageDeliverySchema.optional() }).strict();
+export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional() }).strict();
 
 /** Why a steer request was queued instead (fell_back_to_queue). */
 export const BOT_STEER_FALLBACK_REASONS = [
