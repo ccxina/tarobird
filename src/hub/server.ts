@@ -1,4 +1,4 @@
-import { antigravityPresets } from "../client-protocol/antigravity-presets.js";
+import { antigravityFamily, antigravityPresets } from "../client-protocol/antigravity-presets.js";
 import { readDiscussionFile, receiveDiscussionFiles } from "./group-discussion-files.js";
 import { GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileRequestSchema } from "../client-protocol/group-discussion-peer.js";
 import { HubGroupDiscussionPeer } from "./group-discussion-peer.js";
@@ -1977,6 +1977,19 @@ export class HubServer {
       await this.callBot(connection.botId, "agentBus.stop", { ...stop, onlyIfProcessing: true }).catch(() => undefined);
     }
   }
+  private async revalidateAntigravityEffort(botId: string, previousModel: string, connection: BotConnection): Promise<void> {
+    await this.runBotSettingsOperation(botId, async () => {
+      if (this.bots.get(botId) !== connection || !await this.store.hasInheritedAntigravityEffort(botId)) return;
+      const result = modelResultSchema.parse(await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+      if (!result.ok || result.settings.engine !== "antigravity" || result.settings.catalogStatus === "unavailable") return;
+      const { engine, model, effort, choices } = result.settings;
+      const changed = await this.store.botStatus(botId, { engine, model, effort }, async () => {
+        if (this.bots.get(botId) !== connection) throw new HubError("bot_offline", 503);
+      }, { previousModel, supportedEfforts: antigravityPresets(choices, model).map(preset => preset.effort) });
+      for (const conv of changed) await this.broadcastConversation(conv, client => client.conversationIds.has(conv.id));
+    }, true);
+  }
+
   /** Reconciles any durable pending global model/effort clear marker left behind by an
    * unreachable lost-ack RPC once Gateway reports its committed Bot status (#343).
    * Retains the marker on transient SQLite failures and NEVER retires an unchanged marker
@@ -2153,7 +2166,8 @@ export class HubServer {
         const frame = instanceFrameSchema.parse(decoded);
         if (frame.type === "instance.hello") {
           if (botId) throw new HubError("already_authenticated");
-          const record = await this.store.db.serial(() => this.store.db.get<{ secret_hash: string }>("SELECT secret_hash FROM bots WHERE id=? AND deleted_at IS NULL", [frame.botId]));
+          const record = await this.store.db.serial(() => this.store.db.get<{ secret_hash: string; model: string }>(
+            "SELECT secret_hash,model FROM bots WHERE id=? AND deleted_at IS NULL", [frame.botId]));
           // A socket may close while authentication waits in the DB queue. Its
           // close handler has already run without a Bot ID, so registering it
           // now would leave a permanently-online entry for a dead connection.
@@ -2184,6 +2198,10 @@ export class HubServer {
           // or instance.result frames (#343).
           const readyBotId = botId;
           this.trackTask((async () => {
+            if (frame.engine === "antigravity" && antigravityFamily(record.model) !== antigravityFamily(frame.model ?? "")) {
+              await this.revalidateAntigravityEffort(readyBotId, record.model, connection).catch(() => undefined);
+              await this.broadcastBotStatus(readyBotId).catch(() => undefined);
+            }
             await this.reconcilePendingGlobalOverrides(readyBotId).catch(() => undefined);
             this.scheduleDispatch(readyBotId);
           })());
@@ -2195,17 +2213,16 @@ export class HubServer {
           if (frame.status && this.bots.get(botId)?.ws === ws) {
             const status = frame.status;
             const nextWorkspace = status.workspacePath?.trim() || undefined;
-            const change = await this.store.db.transaction(async () => {
+            const change = await this.store.db.serial(async () => {
               const current = await this.store.db.get<{ engine: string; model: string; effort: string; workspace_path: string | null }>("SELECT engine,model,effort,workspace_path FROM bots WHERE id=?", [botId!]);
-              if (this.bots.get(botId!)?.ws !== ws || !current) return { meta: false, workspace: false, cleared: [] };
+              if (this.bots.get(botId!)?.ws !== ws || !current) return { meta: false, workspace: false };
               const meta = current.engine !== status.engine || current.model !== status.model || current.effort !== status.effort;
               const workspace = nextWorkspace !== undefined && nextWorkspace !== (current.workspace_path?.trim() || undefined);
-              if (!meta && !workspace) return { meta: false, workspace: false, cleared: [] };
+              if (!meta && !workspace) return { meta: false, workspace: false };
               await this.store.db.run("UPDATE bots SET engine=?,model=?,effort=?,workspace_path=? WHERE id=?", [status.engine, status.model, status.effort, nextWorkspace ?? current.workspace_path, botId!]);
-              const cleared = status.engine === "antigravity" && meta
-                ? await this.store.clearInheritedAntigravityEffortInTransaction(botId!, current.model, status.model)
-                : [];
-              return { meta, workspace, cleared };
+              const previousModel = status.engine === "antigravity" && antigravityFamily(current.model) !== antigravityFamily(status.model)
+                ? current.model : undefined;
+              return { meta, workspace, previousModel };
             });
             const pingBotId = botId;
             if (change.meta || change.workspace) {
@@ -2217,12 +2234,15 @@ export class HubServer {
                 }
               }
               const metaChanged = change.meta;
+              const connection = this.bots.get(pingBotId);
               this.trackTask((async () => {
+                if (connection?.ws === ws && change.previousModel !== undefined) {
+                  // The RPC result arrives on this same socket, so read it
+                  // outside the frame chain before publishing the new family.
+                  await this.revalidateAntigravityEffort(pingBotId, change.previousModel, connection).catch(() => undefined);
+                }
                 await this.reconcilePendingGlobalOverrides(pingBotId).catch(() => undefined);
                 await this.broadcastBotStatus(pingBotId).catch(() => undefined);
-                for (const conv of change.cleared) {
-                  await this.broadcastConversation(conv, client => client.conversationIds.has(conv.id));
-                }
                 if (metaChanged) this.scheduleDispatch(pingBotId);
               })());
             } else {
@@ -4176,7 +4196,10 @@ export class HubServer {
           const result = modelResultSchema.parse(await this.callBot(botId, patch ? "model.set" : "model.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
           const { engine, model: value, effort } = result.settings;
-          const cleared = await this.store.botStatus(botId, { engine, model: value, effort });
+          const presets = engine === "antigravity" && result.settings.catalogStatus === "ready"
+            ? antigravityPresets(result.settings.choices, value) : undefined;
+          const cleared = await this.store.botStatus(botId, { engine, model: value, effort }, undefined,
+            presets ? { supportedEfforts: presets.map(preset => preset.effort) } : undefined);
           await this.broadcastBotStatus(botId);
           for (const conv of cleared) await this.broadcastConversation(conv, client => client.conversationIds.has(conv.id));
           if (req.method === "PUT") await this.store.audit("bot.model_updated", session.deviceId, { botId, model: value, effort });

@@ -242,7 +242,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
   const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
   const currentModel = globalChanges ? settings?.model ?? botDefault : effective;
   const selectedOption = selectedModelOption(options, globalChanges ? settings?.model ?? botDefault : override);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const busy = loading || saving;
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
@@ -318,11 +318,11 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{(catalog && codexCatalogError(error)) ?? conversationModelErrorText(error)}</p>
-          <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
       <p className="quick-setting-scope">
@@ -358,7 +358,7 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
   const hasGlobalIncompatible = levels.some(globalIncompatibleLevel);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const busy = loading || saving;
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
@@ -423,17 +423,17 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
         <p className="desktop-menu-note" role="status">{t("部分对话单独指定了其他模型，不支持的思考强度已禁用。")}</p>
       )}
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
-        <p className="desktop-menu-note" role="status">{t("当前模型不支持调节思考强度")}</p>
+        <p className="desktop-menu-note" role="status">{agy && settings.catalogStatus === "unavailable" ? t("暂时无法读取模型目录，请稍后重试。") : t("当前模型不支持调节思考强度")}</p>
       )}
       {busy && <p className="desktop-menu-note" role="status">{(saving || !catalog) && <LoaderCircle size={14} className="spin"/>}{saving ? t("保存中…") : t("正在读取…")}</p>}
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{(catalog && codexCatalogError(error)) ?? conversationEffortErrorText(error)}</p>
-          <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" data-menu-keep="" disabled={busy || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
       <p className="quick-setting-scope">

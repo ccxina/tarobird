@@ -9,6 +9,10 @@ export function antigravityPreset(model: string | undefined): { family: string; 
   if (match) return { family: match[1]!, effort: match[2] as PresetLevel };
 }
 
+export function antigravityFamily(model: string): string {
+  return antigravityPreset(model)?.family ?? model;
+}
+
 /** Include only concrete presets advertised for this family by the current catalog. */
 export function antigravityPresets(choices: readonly Choice[], model: string): { id: string; effort: PresetLevel }[] {
   if (!model) return [];
@@ -26,6 +30,6 @@ export function antigravityPresets(choices: readonly Choice[], model: string): {
  * verifies that the sibling ID exists before saving or retaining that level. */
 export function antigravityConversationPreset(model: string, effort: EffortValue): string {
   if (!model || !presetLevels.some(level => level === effort)) return model;
-  const family = antigravityPreset(model)?.family ?? model;
+  const family = antigravityFamily(model);
   return `${family}-${effort}`;
 }

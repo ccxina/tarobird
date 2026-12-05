@@ -1,5 +1,7 @@
 /** English Host/Gateway/Core message catalog (Chinese source key -> English text). */
 export const HOST_EN = {
+  "暂时无法确认 Antigravity 的模型预设。本轮未执行，请重新读取模型列表后重试。": "Antigravity presets could not be verified. Reload the model list and retry this turn.",
+  "Antigravity 当前模型家族不提供所选强度。本轮未执行，请选择可用档位或恢复默认后重试。": "The current Antigravity model family does not offer the selected effort. Choose an available level or restore the default, then retry.",
   "请先在当前对话发送一条消息，再使用 OMP Fast Mode。": "Send a message in this conversation before using OMP Fast Mode.",
   "当前 OMP 会话未提供 Fast Mode 命令。": "Fast Mode is not available in this OMP session.",
   "当前会话已经压缩，没有新的内容可压缩。": "This session is already compacted. There is nothing new to compact.",

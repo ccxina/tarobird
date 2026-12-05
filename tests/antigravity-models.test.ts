@@ -23,8 +23,10 @@ describe("Antigravity provider model capabilities", () => {
     const resolve = (model: string, effort: "medium" | "xhigh") =>
       resolveAntigravityTurnModel(configured, { model, effort, antigravityConversation: true }, executable, process.env);
     await expect(resolve("gemini-4-hydrogen-high", "medium")).resolves.toEqual({ model: "gemini-4-hydrogen-medium", effort: undefined });
-    await expect(resolve("gemini-4-carbon-medium", "xhigh")).resolves.toEqual({ model: "gemini-4-carbon-medium", effort: undefined });
-    await expect(resolve("gemini-pro-orchestrator", "xhigh")).resolves.toEqual({ model: "gemini-pro-orchestrator", effort: undefined });
+    await expect(resolve("gemini-4-carbon-medium", "xhigh")).rejects.toThrow("antigravity_preset_unavailable");
+    await expect(resolve("gemini-pro-orchestrator", "xhigh")).rejects.toThrow("antigravity_preset_unavailable");
+    await expect(resolveAntigravityTurnModel(configured, { model: "gemini-4-hydrogen-high", effort: "medium", antigravityConversation: true },
+      path.resolve("missing-agy"), process.env)).rejects.toThrow("antigravity_preset_catalog_unavailable");
     await expect(resolveAntigravityTurnModel(configured, { model: "gemini-4-argon-medium", effort: "medium" }, executable, process.env))
       .resolves.toEqual({ model: "gemini-4-argon-medium", effort: "medium" });
   });

@@ -54,6 +54,10 @@ validates the proposed preset in every pinned family before committing the
 change. The Host applies the new preset in each family and clears local effort
 overrides in the same conversation transaction.
 
+Changing the Bot's default family outside the conversation picker keeps local
+effort levels that the new family offers. If the catalog cannot confirm a saved
+local preset, the Host reports that before starting the next turn.
+
 The next normal conversation turn uses that preset. ACP sets the concrete model
 option when present, or the advertised model family and `thought_level` options
 when ACP exposes them separately. Legacy print starts or resumes with the exact

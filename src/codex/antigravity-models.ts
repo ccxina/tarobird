@@ -63,18 +63,27 @@ export function discoverAntigravityModels(
       return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
     } catch { return null; }
   });
-  const key = createHash("sha256").update(JSON.stringify([executable, cwd, env, accountRevision, quotaScope?.credentialRevision])).digest("hex");
+  // Settings and adapter children share a catalog even if App-only variables
+  // differ. Include selectors and transport variables used by the native CLI.
+  const nativeEnv = Object.entries(env)
+    .filter(([name]) => /^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_|GCLOUD_|CLOUDSDK_|XDG_|SSL_CERT_|LC_)|^(?:PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|LANG|COMSPEC|NODE_EXTRA_CA_CERTS|(?:HTTPS?|ALL|NO)_PROXY)$/i.test(name))
+    .filter(([name]) => name !== "AGY_CLI_HIDE_ACCOUNT_INFO" && name !== "ANTIGRAVITY_EXECUTABLE")
+    .sort(([left], [right]) => left.localeCompare(right));
+  const key = createHash("sha256").update(JSON.stringify([executable, cwd, nativeEnv, accountRevision, quotaScope?.credentialRevision])).digest("hex");
   const current = cache.get(key); if (current && (reread ? !current.settled : current.expires > Date.now())) return current.result;
+  const childEnv = { ...env };
+  delete childEnv.TELEGRAM_BOT_TOKEN;
+  delete childEnv.CCTB_SEND_TOKEN;
   let command = executable, args = ["models"];
   if (/\.(cmd|bat)$/i.test(command)) { args = ["/d", "/s", "/c", command, ...args]; command = env.ComSpec || "cmd.exe"; }
   else if (/\.ps1$/i.test(command)) { args = ["-NoProfile", "-File", command, ...args]; command = "pwsh"; }
   const entry = { expires: Date.now() + 300_000, settled: false, result: Promise.resolve([] as AntigravityModel[]) };
   const result = process.platform === "win32" ? new Promise<{ stdout: string }>((resolve, reject) => {
-    const child = spawnEngine(executable, ["models"], { env, cwd, stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" });
+    const child = spawnEngine(executable, ["models"], { env: childEnv, cwd, stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" });
     let output = "", length = 0;
     child.stdout?.on("data", (chunk: Buffer) => { length += chunk.length; if (length > 128 * 1024) { child.kill(); reject(new Error("model_output_limit")); } else output += chunk; });
     child.stderr?.resume(); child.once("error", reject); child.once("close", code => code === 0 ? resolve({ stdout: output }) : reject(new Error("model_list_failed")));
-  }) : run(command, args, { env, cwd, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 128 * 1024, windowsHide: true });
+  }) : run(command, args, { env: childEnv, cwd, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 128 * 1024, windowsHide: true });
   entry.result = result
     .then(({ stdout }) => parseAntigravityModels(stdout), () => []).then((models) => { entry.settled = true; if (!models.length) entry.expires = Date.now() + 3000; return models; });
   if (cache.size >= 16 && !current) cache.delete(cache.keys().next().value!);

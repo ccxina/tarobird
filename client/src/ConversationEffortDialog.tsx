@@ -209,7 +209,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     return () => { cancelled = true; };
   }, [active, bot.id, connection, conversation]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh = false) => {
     if (!active) return;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -218,7 +218,8 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     setLoading(true);
     setError(undefined);
     try {
-      const raw = await connection.http(`/api/bots/${encodeURIComponent(bot.id)}/model`, {
+      const query = refresh && bot.engine === "antigravity" ? "?refresh=1" : "";
+      const raw = await connection.http(`/api/bots/${encodeURIComponent(bot.id)}/model${query}`, {
         signal: AbortSignal.any([controller.signal, timeoutSignal(20_000)]),
       });
       const parsed = modelSettingsSchema.parse(raw);
@@ -233,7 +234,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current && seq === requestSeq.current) setLoading(false);
     }
-  }, [active, bot.id, connection]);
+  }, [active, bot.engine, bot.id, connection]);
 
   useEffect(() => {
     if (!active || !online || catalog) return;
@@ -327,7 +328,7 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
   const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
   const currentModel = globalChanges ? settings?.model ?? botDefault : effective;
   const selectedOption = selectedModelOption(options, globalChanges ? settings?.model ?? botDefault : override);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(modelId: string) {
@@ -399,11 +400,11 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{conversationModelErrorText(error)}</p>
-          <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="muted" role="status">{t("Bot 当前离线。连接恢复后再调整模型。")}</p>}
       <p className="quick-setting-scope">
@@ -434,7 +435,7 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
   const { effective, summary } = effectiveConversationEffort(conversation, settings ? { ...bot, ...settings } : bot);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(level: EffortValue) {
@@ -495,16 +496,16 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
         <p className="muted" role="status">{t("部分对话单独指定了其他模型，不支持的思考强度已禁用。")}</p>
       )}
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
-        <p className="muted" role="status">{t("当前模型不支持调节思考强度")}</p>
+        <p className="muted" role="status">{agy && settings.catalogStatus === "unavailable" ? t("暂时无法读取模型目录，请稍后重试。") : t("当前模型不支持调节思考强度")}</p>
       )}
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{conversationEffortErrorText(error)}</p>
-          <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="muted" role="status">{t("Bot 当前离线。连接恢复后再调整思考强度。")}</p>}
       <p className="quick-setting-scope">

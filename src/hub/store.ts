@@ -1,4 +1,4 @@
-import { antigravityPreset } from "../client-protocol/antigravity-presets.js";
+import { antigravityFamily } from "../client-protocol/antigravity-presets.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { cleanAntigravityGoalResult, isAntigravityGoalClear } from "./antigravity-goal-result.js";
 import { groupRecipientKeysSchema } from "../client-protocol/group-recipients.js";
@@ -265,35 +265,47 @@ export class HubStore {
       });
     });
   }
-  async botStatus(id: string, status: Partial<Pick<Bot, "engine" | "model" | "effort" | "online" | "workspacePath">>, validate?: TransactionGuard): Promise<Conversation[]> {
+  async botStatus(id: string, status: Partial<Pick<Bot, "engine" | "model" | "effort" | "online" | "workspacePath">>, validate?: TransactionGuard,
+    antigravity?: { supportedEfforts: readonly EffortValue[]; previousModel?: string },
+  ): Promise<Conversation[]> {
     const update = async () => {
       await validate?.();
       const current = await this.db.get<{ model: string }>("SELECT model FROM bots WHERE id=? AND deleted_at IS NULL", [id]);
       if (!current) throw new HubError("bot_deleted", 410);
       for (const field of ["engine", "model", "effort", "online"] as const) if (status[field] !== undefined) await this.db.run(`UPDATE bots SET ${field}=? WHERE id=?`, [status[field]!, id]);
       if (status.workspacePath !== undefined) await this.db.run("UPDATE bots SET workspace_path=? WHERE id=?", [status.workspacePath || null, id]);
-      return status.engine === "antigravity" && status.model !== undefined
-        ? this.clearInheritedAntigravityEffortInTransaction(id, current.model, status.model) : [];
+      return antigravity && status.engine === "antigravity" && status.model !== undefined
+        ? this.clearInheritedAntigravityEffortInTransaction(id, antigravity.previousModel ?? current.model, status.model, antigravity.supportedEfforts)
+        : [];
     };
-    return status.engine === "antigravity" && status.model !== undefined ? this.db.transaction(update) : this.db.serial(update);
+    return antigravity ? this.db.transaction(update) : this.db.serial(update);
   }
-  /** Bot-level changes outside the conversation picker can replace the family
-   * that an unpinned chat used when it chose its local preset. Drop that local
-   * level on a family change. Chats with their own model retain their choices. */
-  async clearInheritedAntigravityEffortInTransaction(botId: string, previousModel: string, nextModel: string): Promise<Conversation[]> {
-    const previousFamily = antigravityPreset(previousModel)?.family ?? previousModel;
-    const nextFamily = antigravityPreset(nextModel)?.family ?? nextModel;
-    if (previousFamily === nextFamily) return [];
-    const rows = await this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+  private antigravityEffortRows(botId: string) {
+    return this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
       `SELECT c.id, c.model_overrides_json, c.effort_overrides_json
          FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id
         WHERE m.member_type='bot' AND m.member_id=? AND c.effort_overrides_json IS NOT NULL`,
       [botId],
     );
+  }
+  async hasInheritedAntigravityEffort(botId: string): Promise<boolean> {
+    return this.db.serial(async () => (await this.antigravityEffortRows(botId)).some(row =>
+      parseConversationEffortOverrides(row.effort_overrides_json)?.[botId]
+        && !parseConversationModelOverrides(row.model_overrides_json)?.[botId]));
+  }
+  /** Bot-level changes outside the conversation picker can replace the family
+   * that an unpinned chat used when it chose its preset. Retain the level when
+   * the new family offers it. Pinned chats retain their own model and effort. */
+  private async clearInheritedAntigravityEffortInTransaction(
+    botId: string, previousModel: string, nextModel: string, supportedEfforts: readonly EffortValue[],
+  ): Promise<Conversation[]> {
+    if (antigravityFamily(previousModel) === antigravityFamily(nextModel)) return [];
+    const rows = await this.antigravityEffortRows(botId);
     const changed: Conversation[] = [];
     for (const row of rows) {
-      const efforts = parseConversationEffortOverrides(row.effort_overrides_json);
-      if (!efforts?.[botId] || parseConversationModelOverrides(row.model_overrides_json)?.[botId]) continue;
+      const efforts = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+      const effort = efforts[botId];
+      if (!effort || supportedEfforts.includes(effort) || parseConversationModelOverrides(row.model_overrides_json)?.[botId]) continue;
       delete efforts[botId];
       await this.db.run("UPDATE conversations SET effort_overrides_json=? WHERE id=?",
         [Object.keys(efforts).length ? JSON.stringify(efforts) : null, row.id]);

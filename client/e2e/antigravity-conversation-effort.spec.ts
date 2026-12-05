@@ -206,24 +206,39 @@ for (const mode of ["acp", "print"] as const) {
       await selectConversation(page, first.title);
       expect(await retained("Phone changed the preset")).toBeTruthy();
 
-      // Bot settings can replace the default without clearing explicit chat
-      // models. An unpinned chat must not keep a level from the old family.
+      // Bot settings retain a local level across compatible families and
+      // clear it when the new default family does not offer that level.
       await toggleGlobal();
       await selectConversation(page, second.title);
-      await effort.click();
-      await effortMenu.getByRole("button", { name: "xhigh", exact: true }).click();
-      await expect(model).toHaveText("gemini-4-neon-xhigh");
       const botModelUrl = `${hub.url}/api/bots/${botId}/model`;
       const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
-      const read = await fetch(botModelUrl, { headers });
-      const { revision } = await read.json();
-      const changed = await fetch(botModelUrl, { method: "PUT", headers,
-        body: JSON.stringify({ revision, model: "gemini-4-carbon-medium", effort: "" }) });
-      expect(changed.ok).toBe(true);
+      const updateBotModel = async (model: string) => {
+        const read = await fetch(botModelUrl, { headers });
+        const { revision } = await read.json();
+        const changed = await fetch(botModelUrl, { method: "PUT", headers,
+          body: JSON.stringify({ revision, model, effort: "" }) });
+        expect(changed.ok).toBe(true);
+      };
+      await effort.click();
+      await effortMenu.getByRole("button", { name: "low", exact: true }).click();
+      await updateBotModel("gemini-4-hydrogen-high");
+      await expect(model).toHaveText("gemini-4-hydrogen-low");
+      await expect(effort).toHaveText("low");
+      await turn(page, "Compatible Bot family change", "gemini-4-hydrogen-low");
+      await effort.click();
+      await effortMenu.getByRole("button", { name: "xhigh", exact: true }).click();
+      await expect(model).toHaveText("gemini-4-hydrogen-xhigh");
+      await updateBotModel("gemini-4-carbon-medium");
       await expect(model).toHaveText("gemini-4-carbon-medium");
       await expect(effort).toHaveText("medium");
       expect((await hub.store.conversation("owner", second.id)).effortOverrides).toBeUndefined();
       await turn(page, "Bot family changed independently", "gemini-4-carbon-medium");
+      await effort.click();
+      await effortMenu.getByRole("button", { name: "high", exact: true }).click();
+      await updateBotModel("gemini-pro-orchestrator");
+      await expect(model).toHaveText("gemini-pro-orchestrator");
+      await expect(effort).toHaveText("跟随默认");
+      expect((await hub.store.conversation("owner", second.id)).effortOverrides).toBeUndefined();
     } finally {
       await desktop.close();
       await phone.close();

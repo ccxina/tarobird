@@ -9,11 +9,14 @@ export async function resolveAntigravityTurnModel<T extends { model?: string; ef
   const model = override.model || configured.model;
   const preset = antigravityPreset(model);
   let selected = model;
+  if (!model && override.effort) throw new Error("antigravity_preset_unavailable");
   if (model && override.effort && override.effort !== preset?.effort) {
     // A separate Bot model or account change can invalidate an old conversation
     // effort. Resolve against the adapter account rather than constructing an ID.
     const choices = await discoverAntigravityModels({ ...env, ANTIGRAVITY_EXECUTABLE: executable });
-    selected = antigravityPresets(choices, model).find(choice => choice.effort === override.effort)?.id ?? model;
+    if (!choices.length) throw new Error("antigravity_preset_catalog_unavailable");
+    selected = antigravityPresets(choices, model).find(choice => choice.effort === override.effort)?.id;
+    if (!selected) throw new Error("antigravity_preset_unavailable");
   }
   // A concrete preset owns its effort. Inherited effort and redundant legacy
   // config values must never be forwarded alongside a preset ID.
