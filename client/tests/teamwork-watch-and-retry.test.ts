@@ -1,10 +1,12 @@
 import type { TeamworkRun } from "../../src/client-protocol/teamwork.js";
 import { afterEach, expect, it, vi } from "vitest";
-import { type Message } from "../../src/client-protocol/index.js";
+import { z } from "zod";
+import { jsonSchema, type Message } from "../../src/client-protocol/index.js";
 import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
 import { withChannelProfile } from "../../src/core/channel-profile.js";
 import { createRunRecord, recordRunEvent } from "../../src/core/run-record.js";
+import { deferred } from "./helpers/deferred.js";
 import { translateCard } from "../../src/gateway/card-translator.js";
 import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
 
@@ -56,7 +58,7 @@ function nativeReplyCard(state: ReturnType<typeof initialCoreRunState>, render =
   const source = withChannelProfile("gateway", () => render(state, "en"));
   const { appRun, ...fallback } = JSON.parse(JSON.stringify(source)) as Record<string, unknown>;
   const card = translateCard(fallback);
-  card.extra = { ...card.extra, nativeRun: (appRun as { summary: unknown }).summary };
+  card.extra = { ...card.extra, nativeRun: z.object({ summary: jsonSchema }).parse(appRun).summary };
   return card;
 }
 
@@ -253,7 +255,7 @@ it("does not resend the timed-out turn while it is active and admits one retry a
   await vi.advanceTimersByTimeAsync(1);
   const run = await started;
   expect(run.nodeStates.a?.error).toBe("node_reply_timeout");
-  const receipt = Promise.withResolvers<TeamworkRun | undefined>();
+  const receipt = deferred<TeamworkRun | undefined>();
   const admit = vi.fn(() => receipt.promise);
   const retry = () => orchestrator.retryNode({ workflow, run, nodeId: "a", callbacks, admit });
   const rejected = expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");

@@ -3,6 +3,7 @@ import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/te
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
 import type { HubConnection } from "../src/connection.js";
+import { deferred } from "./helpers/deferred.js";
 import { HubHttpError } from "../src/http-error.js";
 import {
   createTeamworkWorkflow,
@@ -36,6 +37,16 @@ function makeConnection(hostKey: string, userId: string, role = "owner", teamwor
   const state = { status: "offline", user: { id: userId, role } };
   const http = vi.fn();
   return { state, http, connection: { identity: { hubPublicKey: hostKey }, state, isReadOnly: false, teamworkAvailable, http } as unknown as HubConnection };
+}
+
+function teamworkHost(publicKey: string, connection: HubConnection): AdhdHost {
+  return {
+    host: {
+      id: "host_a", name: "Host A", publicKey, deviceId: "device_a",
+      databaseName: "db_a", registrationId: "registration_a", createdAt: 1, state: "ready",
+    },
+    connection,
+  };
 }
 
 function stubBrowserStorage(canWrite = () => true) {
@@ -192,7 +203,7 @@ describe("Teamwork Hub storage", () => {
     const first = makeConnection("host_a", "owner_a");
     first.state.status = "online";
     const target = teamworkStorageTarget(first.connection);
-    const remote = Promise.withResolvers<unknown>();
+    const remote = deferred<unknown>();
     first.http.mockReturnValueOnce(remote.promise);
     const initial = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 1, status: "running" }, target);
     await vi.waitFor(() => expect(first.http).toHaveBeenCalledTimes(1));
@@ -209,7 +220,7 @@ describe("Teamwork Hub storage", () => {
     const host = makeConnection("host_a", "owner_a");
     host.state.status = "online";
     const target = teamworkStorageTarget(host.connection);
-    const pending = Promise.withResolvers<unknown>();
+    const pending = deferred<unknown>();
     host.http.mockReturnValueOnce(pending.promise);
     const first = saveTeamworkRun(workflow.id, { ...run, snapshotSequence: 1, status: "running" }, target);
     await vi.waitFor(() => expect(host.http).toHaveBeenCalledTimes(1));
@@ -224,7 +235,7 @@ describe("Teamwork Hub storage", () => {
   it("keeps pending requests from publishing a prior owner's workflow list", async () => {
     const host = makeConnection("host_a", "owner_a");
     host.state.status = "online";
-    const remote = Promise.withResolvers<unknown>();
+    const remote = deferred<unknown>();
     host.http.mockReturnValue(remote.promise);
     const pending = listTeamworkWorkflows(teamworkStorageTarget(host.connection));
     host.state.user.id = "owner_b";
@@ -286,11 +297,8 @@ describe("Teamwork runtime storage target", () => {
     host.state.status = "online";
     const createConversation = vi.fn();
     const connection = Object.assign(host.connection, { createConversation });
-    teamworkRuntime.setHostsProvider(() => [{
-      host: { id: "host_a", publicKey: "admission_host" },
-      connection,
-    } as AdhdHost]);
-    const admit = Promise.withResolvers<unknown>();
+    teamworkRuntime.setHostsProvider(() => [teamworkHost("admission_host", connection)]);
+    const admit = deferred<unknown>();
     host.http.mockReturnValueOnce(admit.promise);
     const target = teamworkStorageTarget(connection);
     const candidate = teamworkRuntime.start(target, workflow.id, {
@@ -344,10 +352,7 @@ describe("Teamwork runtime storage target", () => {
     host.state.status = "online";
     const send = vi.fn(async () => { throw new Error("retry_send_failed"); });
     const connection = Object.assign(host.connection, { send });
-    teamworkRuntime.setHostsProvider(() => [{
-      host: { id: "host_a", publicKey: "retry_host" },
-      connection,
-    } as AdhdHost]);
+    teamworkRuntime.setHostsProvider(() => [teamworkHost("retry_host", connection)]);
     const stored = { ...workflow, nodes: [{
       id: "node_a", kind: "bot" as const, hostId: "host_a", hostPublicKey: "retry_host", hostName: "Host A",
       botId: "bot_a", botName: "Bot A", conversationId: "conv_a", conversationTitle: "Conversation", role: "", x: 0, y: 0,
@@ -357,7 +362,7 @@ describe("Teamwork runtime storage target", () => {
       ...run, status: "failed", snapshotSequence: 7,
       nodeStates: { node_a: { status: "failed", roundsCompleted: 0 } },
     };
-    const admission = Promise.withResolvers<unknown>();
+    const admission = deferred<unknown>();
     host.http.mockReturnValueOnce(admission.promise);
     const retry = teamworkRuntime.retryNode(target, stored, failed, "node_a");
     const rejected = expect(retry).rejects.toThrow("retry_send_failed");
