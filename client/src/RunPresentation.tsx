@@ -210,7 +210,7 @@ export function RunPresentation({ run, block, message, connection, backgroundSou
   </section>;
 }
 
-/** The newest lines of the public thinking summary, in a thought bubble under the run status. */
+/** The latest part of the public thinking summary, in a tinted panel under the run status. */
 function ThinkingPreview({ text, live }: { text: string; live: boolean }) {
   return <div className="run-thinking-preview" data-live={live || undefined}>
     <div className="run-thinking-label"><span>{live ? t("思考中") : t("公开思考摘要")}</span>{live && <i className="run-thinking-dots" aria-hidden="true"><b/><b/><b/></i>}</div>
