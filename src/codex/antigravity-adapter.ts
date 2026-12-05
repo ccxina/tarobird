@@ -43,6 +43,8 @@ type ProcessStreamLike = {
 
 type ProcessChildLike = {
   pid?: number;
+  exitCode?: number | null;
+  signalCode?: NodeJS.Signals | null;
   stdin?: {
     write(chunk: string, callback?: (error?: Error | null) => void): boolean;
     end(chunk?: string): void;
@@ -467,11 +469,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
     if (this.destroyed || this.destroyPromise) return this.quotaCache.failure(scope, "cancelled");
     const cached = this.quotaCache.response(scope, options);
     if (cached) return cached;
-    const preferredPids = [...new Set([...this.workers.values()]
-      .filter(worker => !worker.removed
-        && worker.quotaCredentialAtSpawn === scope.credentialRevision
-        && typeof worker.child.pid === "number" && worker.child.pid > 0)
-      .map(worker => worker.child.pid as number))];
+    const eligible = (worker: AntigravityWorker) => !worker.removed
+      && worker.child.exitCode == null && worker.child.signalCode == null
+      && worker.quotaCredentialAtSpawn === scope.credentialRevision;
+    const workers = [...this.workers.values()].filter(eligible);
+    const preferredPids = workers.flatMap(worker => worker.child.pid ? [worker.child.pid] : []);
     const cwd = this.workspacePath ?? process.cwd();
     return readOwnedAntigravityQuota({
       executable: this.antigravityExecutable,
@@ -483,6 +485,7 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       options,
       captureScope,
       preferredPids,
+      isPreferredPidLive: pid => workers.some(worker => worker.child.pid === pid && eligible(worker)),
       localProbe: this.localQuotaProbe ?? (this.spawnAntigravity === (spawnEngine as unknown as SpawnAntigravity)),
       // Real spawner only, like the local probe: injected fakes stay hermetic.
       modelCatalog: this.spawnAntigravity === (spawnEngine as unknown as SpawnAntigravity) ? () => discoverAntigravityModels(this.childEnv, false, undefined, {

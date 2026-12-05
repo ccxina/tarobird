@@ -252,6 +252,7 @@ export async function readOwnedAntigravityQuota(input: {
   options: EngineQuotaReadOptions;
   captureScope: () => AdapterQuotaScope;
   preferredPids?: readonly number[];
+  isPreferredPidLive?: (pid: number) => boolean;
   localProbe?: boolean | Partial<AntigravityLocalProbeDeps>;
   /** `agy models` (cached by the caller). Used only to add model ids to each group; never required. */
   modelCatalog?: () => Promise<readonly { id: string; label?: string }[]>;
@@ -292,9 +293,15 @@ export async function readOwnedAntigravityQuota(input: {
   try {
     if (input.localProbe && input.preferredPids?.length) {
       const localDeps = typeof input.localProbe === "object" ? input.localProbe : undefined;
+      // Leave time for the one-shot CLI if Windows ownership lookup or its
+      // loopback listeners are slow. Expiring the probe does not cancel /usage.
+      const localSignal = (localDeps?.platform ?? process.platform) === "win32"
+        ? AbortSignal.any([abort.signal, AbortSignal.timeout(Math.min(5_000, Math.ceil(timeoutMs / 2)))])
+        : abort.signal;
       const localSnapshot = await probeAntigravityLocalServerQuota({
         preferredPids: input.preferredPids,
-        signal: abort.signal,
+        isPreferredPidLive: input.isPreferredPidLive,
+        signal: localSignal,
         now,
         deps: localDeps,
       });

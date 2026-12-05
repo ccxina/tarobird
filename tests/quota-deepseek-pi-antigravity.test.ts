@@ -13,7 +13,6 @@ import {
   decodeAntigravityLocalStatus,
   decodeAntigravityLocalSummary,
   parseLsofListeningPorts,
-  parseNetstatListeningEndpoints,
   postLoopbackConnect,
   probeAntigravityLocalServerQuota,
 } from "../src/codex/antigravity-local-server.js";
@@ -74,6 +73,55 @@ function createFakeAcpChild(pid: number): AgyAcpChildProcess {
     on: () => undefined,
   };
   return child;
+}
+
+function windowsProcess(pid: number, parentPid: number, name: string, started: string) {
+  return { pid, parentPid, name, started };
+}
+const wrapperProcess = windowsProcess(6441, process.pid, "cmd.exe", "1000");
+const wrappedAgy = windowsProcess(6442, 6441, "agy.exe", "2000");
+const unrelatedAgy = windowsProcess(6443, 8999, "agy.exe", "3000");
+const wrappedListener = { pid: wrappedAgy.pid, address: "127.0.0.1", port: 54321 };
+const unrelatedListener = { pid: unrelatedAgy.pid, address: "127.0.0.1", port: 54322 };
+const windowsLocalQuotaReply = {
+  status: 200, text: JSON.stringify({ response: { groups: [{ displayName: "Fixture local", buckets: [
+    { bucketId: "weekly", displayName: "Weekly Limit Remaining", remainingFraction: 0.75 },
+  ] }] } }),
+};
+const windowsWrappedInspection = {
+  owners: [{ lineage: [wrapperProcess, wrappedAgy] }],
+  current: [wrapperProcess, wrappedAgy],
+  listeners: [unrelatedListener, wrappedListener],
+};
+
+async function windowsAcpQuotaFixture(inspection: unknown) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-wrapped-quota-"));
+  roots.push(root);
+  const cacheDir = path.join(root, ".gemini", "antigravity-cli", "cache");
+  await mkdir(cacheDir, { recursive: true });
+  const marker = path.join(cacheDir, "onboarding.json");
+  await writeFile(marker, JSON.stringify({ onboardingComplete: true }));
+  const child = createFakeAcpChild(wrapperProcess.pid);
+  const quotaSpawnFn = vi.fn((_command: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter() });
+    const output = args[0] === "--version" ? "1.5.25" : JSON.stringify({
+      status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [{
+        name: "Fixture fallback", buckets: [{ id: "weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.5 }],
+      }] } },
+    });
+    queueMicrotask(() => { child.stdout.emit("data", output); child.emit("close", 0); });
+    return child;
+  });
+  const execFile = vi.fn(async (_file: string, _args: string[]) => ({ stdout: JSON.stringify(inspection) }));
+  const request = vi.fn(async () => windowsLocalQuotaReply);
+  const adapter = new AntigravityAcpAdapter("agy", {
+    workspacePath: root, childEnv: { HOME: root, USERPROFILE: root }, spawnFn: () => child,
+    quotaSpawnFn, killProcessTreeFn: () => undefined, idleSweepIntervalMs: 0,
+    localQuotaProbe: { platform: "win32", execFile, request },
+  });
+  disposals.push(() => adapter.destroy());
+  await adapter.sendUserMessage("tarobot-1", { text: "hello", files: [] });
+  return { adapter, child, execFile, marker, quotaSpawnFn, request };
 }
 
 function createFakeProcessChild(pid: number) {
@@ -417,6 +465,75 @@ describe("Pi provider quota status (#78)", () => {
 describe("Antigravity local language server quota without spawning agy (#78)", () => {
   const now = Date.parse("2026-11-24T08:00:00Z");
 
+  it("uses the live agy.exe below the ACP command wrapper without spawning a quota CLI", async () => {
+    const f = await windowsAcpQuotaFixture(windowsWrappedInspection);
+    const quota = await f.adapter.getAccountQuota({ refresh: true });
+    expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture local" }] });
+    expect(f.request).toHaveBeenCalledExactlyOnceWith(wrappedListener.port, false, expect.stringContaining("RetrieveUserQuotaSummary"), "{}", undefined, expect.any(AbortSignal), "127.0.0.1");
+    expect(f.quotaSpawnFn).not.toHaveBeenCalled();
+    const [file, args] = f.execFile.mock.calls[0]!;
+    expect(file).toMatch(/\\powershell\.exe$/i);
+    expect(args.at(-1)).toContain(`ProcessId = ${wrapperProcess.pid} AND ParentProcessId = ${process.pid}`);
+    expect(args.at(-1)).toContain("Get-NetTCPConnection -OwningProcess");
+    expect(args.at(-1)).not.toMatch(/CommandLine|ExecutablePath|netstat/i);
+  });
+
+  it.each([
+    ["exited child", { ...windowsWrappedInspection, current: [wrapperProcess] }],
+    ["recycled child PID", { ...windowsWrappedInspection, current: [wrapperProcess, { ...wrappedAgy, started: "3000" }] }],
+    ["recycled wrapper PID", { ...windowsWrappedInspection, current: [{ ...wrapperProcess, started: "3000" }, wrappedAgy] }],
+    ["unrelated engine", { ...windowsWrappedInspection, owners: [{ lineage: [wrapperProcess, unrelatedAgy] }], current: [wrapperProcess, unrelatedAgy], listeners: [unrelatedListener] }],
+    ["non-loopback listener", { ...windowsWrappedInspection, listeners: [{ ...wrappedListener, address: "192.0.2.1" }] }],
+    ["no listeners", { ...windowsWrappedInspection, listeners: [] }],
+  ])("uses the existing usage fallback with %s", async (_name, inspection) => {
+    const f = await windowsAcpQuotaFixture(inspection);
+    const quota = await f.adapter.getAccountQuota({ refresh: true });
+    expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture fallback" }] });
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+  });
+
+  it("does not probe a Windows child after its owned wrapper exits during discovery", async () => {
+    const f = await windowsAcpQuotaFixture(windowsWrappedInspection);
+    f.execFile.mockImplementationOnce(async () => {
+      f.child.exitCode = 0;
+      return { stdout: JSON.stringify(windowsWrappedInspection) };
+    });
+    const quota = await f.adapter.getAccountQuota({ refresh: true });
+    expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture fallback" }] });
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it("keeps the one-shot usage fallback available when Windows discovery times out", async () => {
+    const f = await windowsAcpQuotaFixture(windowsWrappedInspection);
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    let lookupSignal: AbortSignal | undefined;
+    f.execFile.mockImplementationOnce(async (_file, _args, signal?: AbortSignal) => {
+      lookupSignal = signal;
+      deadline.abort();
+      throw new Error("fixture lookup timed out");
+    });
+    const quota = await f.adapter.getAccountQuota({ refresh: true });
+    expect(timeout).toHaveBeenCalledWith(5000);
+    expect(lookupSignal?.aborted).toBe(true);
+    expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture fallback" }] });
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+  });
+
+  it("discards a Windows local reading if the account changes while the request is in flight", async () => {
+    const f = await windowsAcpQuotaFixture(windowsWrappedInspection);
+    f.request.mockImplementationOnce(async () => {
+      await writeFile(f.marker, JSON.stringify({ onboardingComplete: true, consumerOnboardingComplete: true }));
+      return windowsLocalQuotaReply;
+    });
+    const quota = await f.adapter.getAccountQuota({ refresh: true });
+    expect(f.request).toHaveBeenCalled();
+    expect(quota.snapshot).toMatchObject({ reason: "auth_changed", pools: [] });
+    expect(f.quotaSpawnFn).not.toHaveBeenCalled();
+  });
+
   it("classifies POSIX and Windows processes strictly by executable, rejects unrelated args, and parses listening ports cleanly", () => {
     expect(classifyAntigravityProcessLine("6441 agy acp --dangerously-skip-permissions")).toEqual({ pid: "6441", cli: true, csrf: undefined, extPort: undefined });
     expect(classifyAntigravityProcessLine("6441 \"C:\\Tools\\antigravity\\agy.exe\" acp")).toEqual({ pid: "6441", cli: true, csrf: undefined, extPort: undefined });
@@ -440,23 +557,6 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
       "agy 6441 user 14u IPv4 0x3 0t0 TCP 198.51.100.5:51111->203.0.113.10:443 (ESTABLISHED)",
       "agy 6441 user 15u IPv4 0x4 0t0 TCP 198.51.100.5:63646 (LISTEN)",
     ].join("\n"))).toEqual([63643, 63645]);
-
-    expect(parseNetstatListeningEndpoints([
-      "  TCP    127.0.0.1:54321        0.0.0.0:0              LISTENING       9100",
-      "  TCP    [::1]:54322            [::]:0                 LISTENING       9100",
-      "  TCP    0.0.0.0:54323          0.0.0.0:0              ABHOREN         9100",
-      "  TCP    198.51.100.5:51111     203.0.113.10:443       ESTABLISHED     9100",
-      "  TCP    127.0.0.1:51112        127.0.0.1:54321        CLOSE_WAIT      9100",
-      "  TCP    198.51.100.5:54324     0.0.0.0:0              LISTENING       9100",
-      "  TCP    [::]:54321             [::]:0                  LISTENING       9100",
-      "  TCP    127.0.0.1:54326        0.0.0.0:0              LISTENING       9101",
-      "  UDP    127.0.0.1:54327        *:*                    9100",
-    ].join("\r\n"), "9100")).toEqual([
-      { host: "127.0.0.1", port: 54321 },
-      { host: "::1", port: 54322 },
-      { host: "127.0.0.1", port: 54323 },
-      { host: "::1", port: 54321 },
-    ]);
 
     const summary = decodeAntigravityLocalSummary({
       response: {
@@ -488,7 +588,7 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     expect(status?.pools[0]?.windows[0]).toMatchObject({ metric: "percent", usedPercent: 40 });
   });
 
-  it("reads an IPv6-only Windows listener for the Bot-owned PID", async () => {
+  it("reads an IPv6-only Windows listener for a directly spawned agy.exe", async () => {
     const server = createServer((_req, res) => {
       res.end(JSON.stringify({ response: { groups: [{ displayName: "Gemini Models", buckets: [
         { bucketId: "weekly", displayName: "Weekly Limit Remaining", remainingFraction: 0.75 },
@@ -500,24 +600,24 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     });
     disposals.push(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
     const { port } = server.address() as net.AddressInfo;
-    const execFile = vi.fn(async (_file: string, args: string[]) => {
-      if (args.at(-1) !== "TCPv6") throw new Error("IPv4 listener output unavailable");
-      return { stdout: `  TCP    [::1]:${port}    [::]:0    LISTENING    6441\r\n` };
-    });
+    const process = { ...wrapperProcess, name: "agy.exe" };
+    const execFile = vi.fn(async () => ({ stdout: JSON.stringify({
+      owners: [{ lineage: [process] }], current: [process],
+      listeners: [{ pid: process.pid, address: "::1", port }],
+    }) }));
 
     const result = await probeAntigravityLocalServerQuota({ preferredPids: [6441], deps: { platform: "win32", execFile } });
 
     expect(result).toMatchObject({ state: "ready", pools: [{ windows: [{ usedPercent: 25 }] }] });
-    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano", "-p", "TCP"], undefined);
-    expect(execFile).toHaveBeenCalledWith("netstat.exe", ["-ano", "-p", "TCPv6"], undefined);
+    expect(execFile).toHaveBeenCalledOnce();
   });
 
-  it("never enumerates system-wide processes when no verified Bot-owned preferredPids exist", async () => {
+  it.each(["darwin", "win32"] as const)("never looks up processes without Bot-owned PIDs (%s)", async platform => {
     const execFile = vi.fn(async () => ({ stdout: "6441 agy acp\n" }));
     const request = vi.fn(async () => null);
     const miss = await probeAntigravityLocalServerQuota({
       preferredPids: [],
-      deps: { platform: "darwin", execFile, request },
+      deps: { platform, execFile, request },
     });
     expect(miss).toBeNull();
     expect(execFile).not.toHaveBeenCalled();

@@ -1200,11 +1200,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (this.destroyed || this.destroyPromise) return this.quotaCache.failure(scope, "cancelled");
     const cached = this.quotaCache.response(scope, options);
     if (cached) return cached;
-    const preferredPids = [...new Set([...this.workers.values()]
-      .filter(worker => !worker.removed && !worker.closing && !worker.exited
-        && worker.quotaCredentialAtSpawn === scope.credentialRevision
-        && typeof worker.child.pid === "number" && worker.child.pid > 0)
-      .map(worker => worker.child.pid as number))];
+    const eligible = (worker: Worker) => !worker.removed && !worker.closing && !worker.exited
+      && worker.child.exitCode == null && worker.child.signalCode == null
+      && worker.quotaCredentialAtSpawn === scope.credentialRevision;
+    const workers = [...this.workers.values()].filter(eligible);
+    const preferredPids = workers.flatMap(worker => worker.child.pid ? [worker.child.pid] : []);
     // Keep unit tests with injected fake spawners hermetic unless `localQuotaProbe` is explicitly supplied.
     const localProbe = this.options.localQuotaProbe ?? (!this.options.quotaSpawnFn && !this.options.spawnFn);
     const cwd = this.options.workspacePath;
@@ -1213,6 +1213,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       spawn: this.options.quotaSpawnFn ?? (spawnEngine as unknown as AntigravityQuotaSpawn),
       cache: this.quotaCache, scope, options, captureScope,
       preferredPids,
+      isPreferredPidLive: pid => workers.some(worker => worker.child.pid === pid && eligible(worker)),
       localProbe,
       // Real spawners only, like the local probe: injected fakes stay hermetic.
       modelCatalog: !this.options.quotaSpawnFn && !this.options.spawnFn ? () => discoverAntigravityModels(this.childEnv, false, undefined, {
