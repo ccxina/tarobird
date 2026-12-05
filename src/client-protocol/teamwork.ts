@@ -276,6 +276,58 @@ export function isReviewLoopApproved(output: string): boolean {
   return REVIEW_APPROVE_PATTERN.test(text);
 }
 
+export const TEAMWORK_REVIEW_ERRORS = {
+  noReturn: "teamwork_review_no_return",
+  exhausted: "teamwork_review_rounds_exhausted",
+  unapproved: "teamwork_review_unapproved",
+} as const;
+
+/** Record the gate on a feedback edge and return whether another rework is allowed. */
+export function recordTeamworkFeedback(run: TeamworkRun, edge: TeamworkEdge, used: number, approved: boolean, at: number): boolean {
+  const state = run.edgeStates[edge.id] ?? { status: "idle" as const, transfers: 0 };
+  if (approved) {
+    run.edgeStates[edge.id] = {
+      ...state, status: "completed", lastTransferredAt: at,
+      preview: "Review approved (loop finished early)", error: undefined,
+    };
+    return false;
+  }
+  if (used >= edge.maxRounds) {
+    run.edgeStates[edge.id] = { ...state, status: "failed", error: TEAMWORK_REVIEW_ERRORS.exhausted };
+    return false;
+  }
+  run.edgeStates[edge.id] = { ...state, error: TEAMWORK_REVIEW_ERRORS.unapproved };
+  return true;
+}
+
+export function recordTeamworkOneWayReview(
+  run: TeamworkRun, triggerIds: readonly string[], oneWayReviewIds: ReadonlySet<string>, approved: boolean,
+): void {
+  if (approved) return;
+  for (const id of triggerIds) {
+    if (oneWayReviewIds.has(id)) {
+      run.edgeStates[id] = { ...run.edgeStates[id]!, status: "failed", error: TEAMWORK_REVIEW_ERRORS.noReturn };
+    }
+  }
+}
+
+export function finishTeamworkManualRun(run: TeamworkRun, finishedAt: number): void {
+  const reviewErrors = new Set<string>();
+  for (const [id, edge] of Object.entries(run.edgeStates)) {
+    if (edge.error) reviewErrors.add(edge.error);
+    if (edge.error === TEAMWORK_REVIEW_ERRORS.unapproved) {
+      run.edgeStates[id] = { ...edge, status: "failed" };
+    } else if (edge.status === "running") {
+      // An input can be waiting at a merge when another branch fails.
+      run.edgeStates[id] = { ...edge, status: "idle" };
+    }
+  }
+  run.error = Object.values(TEAMWORK_REVIEW_ERRORS).find(error => reviewErrors.has(error));
+  const nodeFailed = Object.values(run.nodeStates).some(node => node.status === "failed" || node.status === "disconnected");
+  run.status = run.error || nodeFailed ? "failed" : "completed";
+  run.finishedAt = finishedAt;
+}
+
 export type TeamworkCrossHostDirection = {
   key: string;
   edgeIds: string[];
@@ -341,6 +393,7 @@ export function teamworkDependencies(nodes: readonly TeamworkNode[], edges: read
   const forward = new Map(nodes.map(node => [node.id, [] as string[]]));
   const forwardIncoming = new Map(nodes.map(node => [node.id, [] as TeamworkEdge[]]));
   const feedbackIds = new Set<string>();
+  const oneWayReviewIds = new Set<string>();
   const addForward = (edge: TeamworkEdge) => {
     forward.get(edge.fromNodeId)?.push(edge.toNodeId);
     forwardIncoming.get(edge.toNodeId)?.push(edge);
@@ -361,7 +414,10 @@ export function teamworkDependencies(nodes: readonly TeamworkNode[], edges: read
     for (const id of ids) assigned.add(id);
     const external = edges.filter(edge => ids.has(edge.toNodeId) && !ids.has(edge.fromNodeId));
     for (const edge of external) {
-      if (edge.relation === "review_loop") addForward(edge);
+      if (edge.relation === "review_loop") {
+        addForward(edge);
+        oneWayReviewIds.add(edge.id);
+      }
     }
     const internalReviews = edges.filter(edge => edge.relation === "review_loop" && ids.has(edge.fromNodeId) && ids.has(edge.toNodeId));
     if (!internalReviews.length) continue;
@@ -386,7 +442,7 @@ export function teamworkDependencies(nodes: readonly TeamworkNode[], edges: read
     }
   }
 
-  return { entries: nodes.filter(node => !forwardIncoming.get(node.id)?.length), forwardIncoming, feedbackIds };
+  return { entries: nodes.filter(node => !forwardIncoming.get(node.id)?.length), forwardIncoming, feedbackIds, oneWayReviewIds };
 }
 
 export function teamworkEntryNodes(nodes: readonly TeamworkNode[], edges: readonly TeamworkEdge[]): TeamworkNode[] {
@@ -420,6 +476,7 @@ export function composeTeamworkNodePrompt(input: {
     edge: TeamworkEdge;
     output: string;
     round: number;
+    feedback?: boolean;
   }>;
 }): string {
   const lines: string[] = [];
@@ -439,7 +496,7 @@ export function composeTeamworkNodePrompt(input: {
     lines.push("", "## 上游交接与线上任务安排 / Upstream Handoff");
     for (const item of input.upstreamInputs) {
       const relationLabel = item.edge.relation === "review_loop"
-        ? `review_loop (round ${item.round}/${item.edge.maxRounds})`
+        ? (item.feedback === false ? `review (delivery ${item.round})` : `review_loop (round ${item.round}/${item.edge.maxRounds})`)
         : topologyRelation(item.edge, input.edges);
       lines.push(
         `### 来自 ${item.fromNode.botName} (${item.fromNode.hostName}) · [${relationLabel}]`,

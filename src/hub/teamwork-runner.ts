@@ -10,6 +10,9 @@ import { anyRun, isRunActive } from "../client-protocol/run.js";
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
+  finishTeamworkManualRun,
+  recordTeamworkFeedback,
+  recordTeamworkOneWayReview,
   teamworkDependencies,
   teamworkDependenciesReady,
   teamworkPendingApprovalSchema,
@@ -558,9 +561,8 @@ export class HubTeamworkRunner {
     run: TeamworkRun,
     controller: AbortController,
   ): Promise<void> {
-    const { entries, forwardIncoming, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
+    const { entries, forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
-    const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
     const incoming = new Map<string, TeamworkEdge[]>();
     const outgoing = new Map<string, TeamworkEdge[]>();
     for (const node of workflow.nodes) {
@@ -590,7 +592,8 @@ export class HubTeamworkRunner {
       if (!node || activeNodes.has(nodeId)) return;
       if ((executedCounts.get(nodeId) ?? 0) >= MAX_NODE_EXECUTIONS) return;
       activeNodes.add(nodeId);
-      const triggeredByReviewLoop = triggerEdgeIds.some(eid => edgeById.get(eid)?.relation === "review_loop");
+      // A revision can continue through more than one forward connection.
+      const revising = triggerEdgeIds.some(id => feedbackIds.has(id) || (edgeDeliveries.get(id)?.round ?? 0) > 1);
       const startedAt = Date.now();
       run.nodeStates[nodeId] = { ...run.nodeStates[nodeId]!, status: "running", startedAt, error: undefined, lastInputClientMsgId: undefined, lastInputMessageId: undefined };
       for (const eid of triggerEdgeIds) {
@@ -612,6 +615,7 @@ export class HubTeamworkRunner {
         edge: u.edge,
         output: u.delivery.output,
         round: u.delivery.round,
+        feedback: feedbackIds.has(u.edge.id),
       }));
       const upstreamAttachmentIds = [...new Set(upstreamDeliveries.flatMap(u => u.delivery.attachmentIds))];
       const upstreamRemoteFiles = [...new Map(upstreamDeliveries.flatMap(u => u.delivery.remoteFiles ?? []).map(reply => [
@@ -683,24 +687,19 @@ export class HubTeamworkRunner {
             preview: res.output.slice(0, 140),
           };
         }
+        const approved = isReviewLoopApproved(res.output);
+        recordTeamworkOneWayReview(run, triggerEdgeIds, oneWayReviewIds, approved);
         await persist();
 
-        const approved = isReviewLoopApproved(res.output);
         const downstream = new Map<string, string[]>();
         for (const edge of outgoing.get(nodeId) ?? []) {
-          if (feedbackIds.has(edge.id) && approved) {
-            run.edgeStates[edge.id] = {
-              ...run.edgeStates[edge.id]!,
-              status: "completed",
-              lastTransferredAt: finishedAt,
-              preview: "Review approved (loop finished early)",
-            };
+          const used = edgeRounds.get(edge.id) ?? 0;
+          const feedback = feedbackIds.has(edge.id);
+          if (feedback) {
+            if (!recordTeamworkFeedback(run, edge, used, approved, finishedAt)) continue;
+          } else if (used > 0 && !revising) {
             continue;
           }
-          const used = edgeRounds.get(edge.id) ?? 0;
-          // When re-entered via a review_loop return edge, allow forward handoff edges to re-deliver the revised output!
-          const limit = edge.relation === "review_loop" ? edge.maxRounds : (triggeredByReviewLoop ? used + 1 : 1);
-          if (used >= limit) continue;
           edgeRounds.set(edge.id, used + 1);
           edgeDeliveries.set(edge.id, {
             output: res.output,
@@ -712,6 +711,7 @@ export class HubTeamworkRunner {
           run.edgeStates[edge.id] = {
             ...run.edgeStates[edge.id]!,
             status: "running",
+            error: feedback ? run.edgeStates[edge.id]?.error : undefined,
             preview: res.output.slice(0, 140),
           };
 
@@ -747,15 +747,7 @@ export class HubTeamworkRunner {
 
     await Promise.all(entries.map(node => runNode(node.id, [])));
     if (!controller.signal.aborted) {
-      // Settle any edges still marked running whose downstream merge never fired (e.g. sibling branch failed).
-      for (const edge of workflow.edges) {
-        if (run.edgeStates[edge.id]?.status === "running") {
-          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
-        }
-      }
-      const anyFailed = Object.values(run.nodeStates).some(s => s.status === "failed" || s.status === "disconnected");
-      run.status = anyFailed ? "failed" : "completed";
-      run.finishedAt = Date.now();
+      finishTeamworkManualRun(run, Date.now());
       await persist();
     }
   }

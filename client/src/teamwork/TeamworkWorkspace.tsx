@@ -50,6 +50,8 @@ import {
 import {
   TEAMWORK_MAX_EDGES,
   TEAMWORK_MAX_NODES,
+  TEAMWORK_REVIEW_ERRORS,
+  teamworkDependencies,
   teamworkWorkflowConfigSchema,
   type TeamworkCurveStyle,
   type TeamworkEdge,
@@ -174,6 +176,19 @@ function estimatePillWidth(text: string, status: TeamworkEdgeRuntimeStatus, hasD
   for (const ch of text) width += /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u30ff]/.test(ch) ? 11 : 6.3;
   const icon = status === "blocked_permission" || status === "disconnected" || status === "completed" || status === "running" ? 17 : 0;
   return Math.min(172, Math.ceil(width) + 20 + icon + (hasDuration ? 30 : 0));
+}
+
+function reviewErrorLabel(error: string | undefined): string {
+  switch (error) {
+    case TEAMWORK_REVIEW_ERRORS.noReturn:
+      return t("审查未通过。请从审阅节点连回作者，再重新运行。");
+    case TEAMWORK_REVIEW_ERRORS.exhausted:
+      return t("已用完返工次数，最后一版仍未通过审查。");
+    case TEAMWORK_REVIEW_ERRORS.unapproved:
+      return t("流程结束前未收到审查通过。请检查审查节点和返工回边。");
+    default:
+      return "";
+  }
 }
 
 function nodeStatusLabel(status: TeamworkNodeRuntimeStatus): string {
@@ -1298,6 +1313,10 @@ export function TeamworkWorkspace({
   }, [hosts, queryLower]);
 
   const selectedEdge = selectedEdgeId ? config.edges.find(e => e.id === selectedEdgeId) : undefined;
+  const selectedReview = useMemo(() => selectedEdge?.relation === "review_loop"
+    ? teamworkDependencies(config.nodes, config.edges)
+    : undefined, [selectedEdge?.relation, config.nodes, config.edges]);
+  const visibleError = errorBanner || reviewErrorLabel(activeRun?.error);
   const selectedNode = selectedNodeId ? config.nodes.find(n => n.id === selectedNodeId) : undefined;
   const legacyHost = readyHosts.find(h => h.host.id === legacyBusHostId) ?? primaryHost;
   const resolvedQuestionCount = activeRun?.resolvedQuestions.length ?? 0;
@@ -1534,16 +1553,16 @@ export function TeamworkWorkspace({
         </div>
       )}
 
-      {!pendingLeaveAction && (errorBanner || statusBanner) && (
+      {!pendingLeaveAction && (visibleError || statusBanner) && (
         <div
           className="teamwork-perm-bar"
           style={{
-            background: errorBanner ? "color-mix(in srgb, #ef4444 10%, var(--surface))" : "color-mix(in srgb, #10b981 10%, var(--surface))",
+            background: visibleError ? "color-mix(in srgb, #ef4444 10%, var(--surface))" : "color-mix(in srgb, #10b981 10%, var(--surface))",
             justifyContent: "space-between",
           }}
-          role={errorBanner ? "alert" : "status"}
+          role={visibleError ? "alert" : "status"}
         >
-          <span>{errorBanner || statusBanner}</span>
+          <span>{visibleError || statusBanner}</span>
           <button
             type="button"
             className="teamwork-node-mini-btn"
@@ -2213,9 +2232,9 @@ export function TeamworkWorkspace({
                   </label>
                 </div>
 
-                {selectedEdge.relation === "review_loop" && (
+                {selectedReview?.feedbackIds.has(selectedEdge.id) && (
                   <label className="teamwork-field">
-                    {t("最大审查往返轮次（防死循环）")}
+                    {t("最大返工次数")}
                     <input
                       type="number"
                       min={1}
@@ -2233,6 +2252,14 @@ export function TeamworkWorkspace({
                       }
                     />
                   </label>
+                )}
+
+                {selectedReview && !selectedReview.feedbackIds.has(selectedEdge.id) && (
+                  <div className="teamwork-field">
+                    {selectedReview.oneWayReviewIds.has(selectedEdge.id)
+                      ? t("单向审查只执行一次。需要返工时，请从审阅节点连回作者。")
+                      : t("正向审查边会交付每版结果，返工次数由回边控制。")}
+                  </div>
                 )}
 
                 <button

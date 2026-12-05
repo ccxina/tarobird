@@ -193,13 +193,37 @@ it("seeds a Watch goal upstream of a saved forward review edge", async () => {
   }
 });
 
-it("resumes a reviewer downstream of a retried author with a saved forward review edge", async () => {
+it("keeps Watch active after using the feedback budget and delivers the last version to its reviewer", async () => {
+  const { orchestrator, workflow, start } = fixture();
+  workflow.edges[0]!.relation = "review_loop";
+  workflow.edges.push({ ...workflow.edges[0]!, id: "ba", fromNodeId: "b", toNodeId: "a" });
+  const execute = vi.spyOn(orchestrator as unknown as {
+    executeNodeTurn(input: { node: { id: string } }): Promise<{ output: string; artifacts: [] }>;
+  }, "executeNodeTurn").mockImplementation(async ({ node }) => ({
+    output: node.id === "a" ? "Updated result" : "Needs changes", artifacts: [],
+  }));
+  try {
+    const run = await start("Watch goal");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "b", "a", "b", "a", "b"]);
+    expect(run.status).toBe("watching");
+    expect(run.edgeStates.ab?.transfers).toBe(3);
+    expect(run.edgeStates.ba).toMatchObject({ status: "failed", transfers: 2, error: "teamwork_review_rounds_exhausted" });
+  } finally {
+    orchestrator.stop();
+  }
+});
+
+it.each([["LGTM", "completed"], ["Needs changes", "failed"]] as const)(
+  "resumes a one-way reviewer after retry and preserves a %s assessment",
+  async (review, status) => {
   const { orchestrator, workflow, callbacks, start } = fixture("manual");
   workflow.edges[0]!.relation = "review_loop";
   const execute = vi.spyOn(orchestrator as unknown as {
     executeNodeTurn(input: { node: { id: string }; prompt: string }): Promise<{ output: string; artifacts: [] }>;
   }, "executeNodeTurn").mockRejectedValueOnce(new Error("fixture_author_failure"))
-    .mockResolvedValue({ output: "Recovered author output", artifacts: [] });
+    .mockResolvedValueOnce({ output: "Recovered author output", artifacts: [] })
+    .mockResolvedValueOnce({ output: review, artifacts: [] });
   const run = await start("Initial goal");
   expect(run.nodeStates.b?.status).toBe("idle");
   run.snapshotSequence = 1;
@@ -207,7 +231,8 @@ it("resumes a reviewer downstream of a retried author with a saved forward revie
   expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "a", "b"]);
   expect(execute.mock.calls[2]?.[0].prompt).toContain("Recovered author output");
   expect(run.edgeStates.ab?.transfers).toBe(1);
-  expect(run.status).toBe("completed");
+  expect(run.status).toBe(status);
+  expect(run.error).toBe(status === "failed" ? "teamwork_review_no_return" : undefined);
 });
 
 it("accepts a final status with unchanged text on the inactivity deadline", async () => {

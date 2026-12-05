@@ -4,6 +4,9 @@ import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run
 import {
   composeTeamworkNodePrompt,
   isReviewLoopApproved,
+  finishTeamworkManualRun,
+  recordTeamworkFeedback,
+  recordTeamworkOneWayReview,
   teamworkDependencies,
   teamworkDependenciesReady,
   teamworkWorkflowConfigSchema,
@@ -666,9 +669,8 @@ export class TeamworkOrchestrator {
       return this.startWatchLoop({ workflow, run, signal: controller.signal, callbacks, emit });
     }
 
-    const { entries, forwardIncoming, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
+    const { entries, forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
-    const edgeById = new Map(workflow.edges.map(e => [e.id, e]));
     const incomingEdges = new Map<string, TeamworkEdge[]>();
     const outgoingEdges = new Map<string, TeamworkEdge[]>();
     for (const node of workflow.nodes) {
@@ -693,7 +695,8 @@ export class TeamworkOrchestrator {
       if (!node || activeNodes.has(nodeId)) return;
       if ((executedCounts.get(nodeId) ?? 0) >= MAX_NODE_EXECUTIONS) return;
       activeNodes.add(nodeId);
-      const triggeredByReviewLoop = triggerEdgeIds.some(eid => edgeById.get(eid)?.relation === "review_loop");
+      // A revision can continue through more than one forward connection.
+      const revising = triggerEdgeIds.some(id => feedbackIds.has(id) || (edgeDeliveries.get(id)?.round ?? 0) > 1);
 
       const startedAt = Date.now();
       run.nodeStates[nodeId] = {
@@ -722,6 +725,7 @@ export class TeamworkOrchestrator {
         edge: u.edge,
         output: u.delivery.output,
         round: u.delivery.round,
+        feedback: feedbackIds.has(u.edge.id),
       }));
       const upstreamArtifacts = upstreamDeliveries.flatMap(u => u.delivery.artifacts);
 
@@ -774,32 +778,28 @@ export class TeamworkOrchestrator {
             preview: result.output.slice(0, 140),
           };
         }
+        const approved = isReviewLoopApproved(result.output);
+        recordTeamworkOneWayReview(run, triggerEdgeIds, oneWayReviewIds, approved);
         emit();
 
         // Check if this review node explicitly approved so review_loop edges can finish early!
-        const approved = isReviewLoopApproved(result.output);
         const out = outgoingEdges.get(nodeId) ?? [];
         const downstreamTargets = new Map<string, string[]>();
         for (const edge of out) {
-          if (feedbackIds.has(edge.id) && approved) {
-            run.edgeStates[edge.id] = {
-              ...run.edgeStates[edge.id]!,
-              status: "completed",
-              lastTransferredAt: finishedAt,
-              preview: "Review approved (loop finished early)",
-            };
+          const used = edgeRounds.get(edge.id) ?? 0;
+          const feedback = feedbackIds.has(edge.id);
+          if (feedback) {
+            if (!recordTeamworkFeedback(run, edge, used, approved, finishedAt)) continue;
+          } else if (used > 0 && !revising) {
             continue;
           }
-          const used = edgeRounds.get(edge.id) ?? 0;
-          // When re-entered via a review_loop return edge, allow forward edges to re-deliver revised work to the reviewer!
-          const limit = edge.relation === "review_loop" ? edge.maxRounds : (triggeredByReviewLoop ? used + 1 : 1);
-          if (used >= limit) continue;
           const nextUse = used + 1;
           edgeRounds.set(edge.id, nextUse);
           edgeDeliveries.set(edge.id, { output: result.output, round: nextUse, at: finishedAt, artifacts: result.artifacts });
           run.edgeStates[edge.id] = {
             ...run.edgeStates[edge.id]!,
             status: "running",
+            error: feedback ? run.edgeStates[edge.id]?.error : undefined,
             preview: result.output.slice(0, 140),
           };
 
@@ -858,17 +858,7 @@ export class TeamworkOrchestrator {
       run.status = "stopped";
       run.finishedAt = run.finishedAt ?? Date.now();
     } else {
-      // Clear any edges stuck in running whose downstream merge could not fire (e.g. sibling branch failed).
-      for (const edge of workflow.edges) {
-        if (run.edgeStates[edge.id]?.status === "running") {
-          run.edgeStates[edge.id] = { ...run.edgeStates[edge.id]!, status: "idle" };
-        }
-      }
-      const anyFailed = Object.values(run.nodeStates).some(
-        s => s.status === "failed" || s.status === "disconnected",
-      );
-      run.status = anyFailed ? "failed" : "completed";
-      run.finishedAt = Date.now();
+      finishTeamworkManualRun(run, Date.now());
       emit();
     }
     return run;
@@ -884,7 +874,7 @@ export class TeamworkOrchestrator {
     const { workflow, run, signal, callbacks, emit } = input;
     type Output = { output: string; messageId?: string; artifacts: TeamworkArtifactRef[] };
     type Handoff = { fromNode: TeamworkNode; edge: TeamworkEdge; output: Output; round: number; rounds: Map<string, number> };
-    const { entries, feedbackIds } = teamworkDependencies(workflow.nodes, workflow.edges);
+    const { entries, feedbackIds, oneWayReviewIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const seenTurns = new Map<string, Set<string>>();
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const outgoingEdges = new Map<string, TeamworkEdge[]>();
@@ -933,14 +923,12 @@ export class TeamworkOrchestrator {
         fullOutput: output.output.slice(0, 40_000),
         roundsCompleted: (run.nodeStates[node.id]?.roundsCompleted ?? 0) + 1,
       };
+      const approved = isReviewLoopApproved(output.output);
       for (const edge of outgoingEdges.get(node.id) ?? []) {
-        let round = 1;
-        if (edge.relation === "review_loop") {
-          if (feedbackIds.has(edge.id) && isReviewLoopApproved(output.output)) continue;
-          round = (rounds.get(edge.id) ?? 0) + 1;
-          if (round > edge.maxRounds) continue;
-          rounds.set(edge.id, round);
-        }
+        const used = rounds.get(edge.id) ?? 0;
+        if (feedbackIds.has(edge.id) && !recordTeamworkFeedback(run, edge, used, approved, Date.now())) continue;
+        const round = used + 1;
+        rounds.set(edge.id, round);
         pending.get(edge.toNodeId)?.push({ fromNode: node, edge, output, round, rounds });
       }
       emit();
@@ -949,7 +937,10 @@ export class TeamworkOrchestrator {
     const execute = async (target: TeamworkNode, handoff?: Handoff) => {
       const startedAt = Date.now();
       const upstreamInputs = handoff
-        ? [{ fromNode: handoff.fromNode, edge: handoff.edge, output: handoff.output.output, round: handoff.round }]
+        ? [{
+          fromNode: handoff.fromNode, edge: handoff.edge, output: handoff.output.output,
+          round: handoff.round, feedback: feedbackIds.has(handoff.edge.id),
+        }]
         : [];
       const edge = handoff?.edge;
       inFlight.add(target.id);
@@ -983,6 +974,7 @@ export class TeamworkOrchestrator {
             preview: result.output.slice(0, 140),
           };
         }
+        if (edge) recordTeamworkOneWayReview(run, [edge.id], oneWayReviewIds, isReviewLoopApproved(result.output));
         publishOutput(target, result, handoff?.rounds ?? new Map());
       } catch (err) {
         if (signal.aborted) return;
@@ -1103,7 +1095,7 @@ export class TeamworkOrchestrator {
     } else {
       this.abortController = retryController;
     }
-    const { forwardIncoming, feedbackIds } = teamworkDependencies(input.workflow.nodes, input.workflow.edges);
+    const { forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(input.workflow.nodes, input.workflow.edges);
     const nodeById = new Map(input.workflow.nodes.map(n => [n.id, n]));
     const incomingMap = new Map<string, TeamworkEdge[]>();
     const outgoingMap = new Map<string, TeamworkEdge[]>();
@@ -1173,7 +1165,7 @@ export class TeamworkOrchestrator {
         .map(edge => {
           const fromNode = nodeById.get(edge.fromNodeId);
           const output = input.run.nodeStates[edge.fromNodeId]?.fullOutput ?? "";
-          return fromNode && output ? { fromNode, edge, output, round: 1 } : undefined;
+          return fromNode && output ? { fromNode, edge, output, round: 1, feedback: feedbackIds.has(edge.id) } : undefined;
         })
         .filter((x): x is NonNullable<typeof x> => !!x);
 
@@ -1245,12 +1237,19 @@ export class TeamworkOrchestrator {
           };
         }
       }
+      const approved = isReviewLoopApproved(result.output);
+      recordTeamworkOneWayReview(input.run, upstreamInputs.map(value => value.edge.id), oneWayReviewIds, approved);
       emit();
 
       // Resume downstream nodes that were waiting on this previously failed node.
       const nextTargets: string[] = [];
       for (const edge of outgoingMap.get(targetNode.id) ?? []) {
-        if (feedbackIds.has(edge.id)) continue;
+        if (feedbackIds.has(edge.id)) {
+          // Retry resumes the saved forward branch. A review that still needs
+          // work keeps the run unapproved until a new run can start the cycle.
+          recordTeamworkFeedback(input.run, edge, input.run.edgeStates[edge.id]?.transfers ?? 0, approved, finishedAt);
+          continue;
+        }
         const downstreamStatus = input.run.nodeStates[edge.toNodeId]?.status;
         if (downstreamStatus === "completed" || downstreamStatus === "running") continue;
         const ready = teamworkDependenciesReady(edge, forwardIncoming.get(edge.toNodeId) ?? [],
@@ -1269,8 +1268,8 @@ export class TeamworkOrchestrator {
     try {
       await executeFrom(node.id);
       if (started && !retryController.signal.aborted) {
-        input.run.status = Object.values(input.run.nodeStates).every(state => state.status === "completed") ? "completed" : "failed";
-        input.run.finishedAt = Date.now();
+        finishTeamworkManualRun(input.run, Date.now());
+        if (Object.values(input.run.nodeStates).some(state => state.status !== "completed")) input.run.status = "failed";
         emit();
       }
     } catch (err) {

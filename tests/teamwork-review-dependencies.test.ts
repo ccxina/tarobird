@@ -26,6 +26,23 @@ function workflow(ids: string[], edges: ReturnType<typeof edge>[]) {
   });
 }
 
+function acceptanceGraph(layout: "W1" | "W2" | "W3", maxReworks = 2) {
+  // Only synthetic Bot identities and text. Edge directions, policies and
+  // default round settings mirror the W1/W2/W3 device exports.
+  const forward = [
+    edge("plan", "wa"), edge("plan", "wb"), edge("wa", "merge"), edge("wb", "merge"),
+    edge("merge", "rev", layout === "W3" ? "handoff" : "review_loop"),
+  ];
+  const edges = layout === "W1" ? forward : [...forward, edge("rev", "merge", "review_loop")];
+  const config = workflow(["plan", "wa", "wb", "merge", "rev"], edges.map((item, index) => ({
+    ...item, id: `e${index + 1}`, ...(index === 5 ? { maxRounds: maxReworks } : {}),
+  })));
+  const positions = [[0, 0], [300, -120], [300, 120], [600, 0], [900, 0]] as const;
+  return { ...config, layoutPreset: "horizontal" as const,
+    nodes: config.nodes.map((node, index) => ({ ...node, x: positions[index]![0], y: positions[index]![1] })),
+  };
+}
+
 function launchApp(config: TeamworkWorkflowConfig, turn: Turn) {
   const runner = new TeamworkOrchestrator();
   vi.spyOn(runner as unknown as {
@@ -88,15 +105,15 @@ describe.each([["App", launchApp], ["Host", launchHost]] as const)("%s review de
       turns.push({ id: node.id, prompt });
       if (node.id === "right") return slow.promise;
       if (node.id === "merge") return prompt.includes("Needs changes") ? "A and B revised" : "A and B ready";
-      if (node.id === "review") return prompt.includes("A and B revised") ? "LGTM" : "Needs changes";
+      if (node.id === "review") return layout === "forward only" || prompt.includes("A and B revised") ? "LGTM" : "Needs changes";
       return node.id === "left" ? "Writer A" : "Plan";
     });
     try {
-      await expect.poll(async () => (await run.snapshot())?.nodeStates.left?.status).toBe("completed");
-      await expect.poll(() => turns.some(turn => turn.id === "right")).toBe(true);
+      await expect.poll(async () => (await run.snapshot())?.nodeStates.left?.status, { timeout: 5_000 }).toBe("completed");
+      await expect.poll(() => turns.some(turn => turn.id === "right"), { timeout: 5_000 }).toBe(true);
       expect(turns.map(turn => turn.id).sort()).toEqual(["left", "plan", "right"]);
       slow.resolve("Writer B");
-      await expect.poll(async () => (await run.snapshot())?.status).toBe("completed");
+      await expect.poll(async () => (await run.snapshot())?.status, { timeout: 5_000 }).toBe("completed");
       const joins = turns.filter(turn => turn.id === "merge");
       const reviews = turns.filter(turn => turn.id === "review");
       const rounds = layout === "forward only" ? 1 : 2;
@@ -120,6 +137,53 @@ describe.each([["App", launchApp], ["Host", launchHost]] as const)("%s review de
     }
   });
 
+  it.each([
+    ["W1", 2, 0], ["W1", 2, 1],
+    ["W2", 2, 0], ["W2", 2, 3],
+    ["W3", 2, 0], ["W3", 2, 3],
+    ["W2", 1, 0], ["W2", 5, 0],
+  ] as const)("preserves the review result in %s with %i reworks and approval on round %i", async (layout, maxReworks, approveOn) => {
+    const joins: string[] = [];
+    const reviews: string[] = [];
+    const run = await launch(acceptanceGraph(layout, maxReworks), async (node, prompt) => {
+      if (node.id === "merge") {
+        joins.push(prompt);
+        return `Deliverable version ${joins.length}`;
+      }
+      if (node.id === "rev") {
+        reviews.push(prompt);
+        return reviews.length === approveOn ? "LGTM" : "需要修改，补全验收结果";
+      }
+      return node.id === "plan" ? "Plan" : `Writer ${node.id}`;
+    });
+    try {
+      await expect.poll(async () => (await run.snapshot())?.status, { timeout: 5_000 }).toMatch(/^(completed|failed)$/);
+      const final = (await run.snapshot())!;
+      const rounds = layout === "W1" ? 1 : maxReworks + 1;
+      expect(joins).toHaveLength(rounds);
+      expect(reviews).toHaveLength(rounds);
+      for (const [index, prompt] of reviews.entries()) {
+        expect(prompt).toContain(`Deliverable version ${index + 1}`);
+        if (layout !== "W3") expect(prompt).toContain(`review (delivery ${index + 1})`);
+      }
+      expect(joins.every(prompt => prompt.includes("Writer wa") && prompt.includes("Writer wb"))).toBe(true);
+      expect(final.edgeStates.e5?.transfers).toBe(rounds);
+      if (layout !== "W1") expect(final.edgeStates.e6?.transfers).toBe(maxReworks);
+      expect(final.nodeStates.merge?.fullOutput).toBe(`Deliverable version ${rounds}`);
+      expect(final.nodeStates.rev?.fullOutput).toBe(approveOn ? "LGTM" : "需要修改，补全验收结果");
+      const error = layout === "W1" ? "teamwork_review_no_return" : "teamwork_review_rounds_exhausted";
+      if (approveOn) {
+        expect(final.status).toBe("completed");
+        expect(final.error).toBeUndefined();
+      } else {
+        expect(final).toMatchObject({ status: "failed", error });
+        expect(final.edgeStates[layout === "W1" ? "e5" : "e6"]).toMatchObject({ status: "failed", error });
+      }
+    } finally {
+      await run.close();
+    }
+  });
+
   it("seeds a pure review ring once and retains its round limit", async () => {
     const config = workflow(["author", "review", "check"], [
       edge("check", "author", "review_loop"), edge("review", "check", "review_loop"), edge("author", "review", "review_loop"),
@@ -127,14 +191,15 @@ describe.each([["App", launchApp], ["Host", launchHost]] as const)("%s review de
     const prompts: Array<{ id: string; prompt: string }> = [];
     const run = await launch(config, async (node, prompt) => {
       prompts.push({ id: node.id, prompt });
+      if (node.id === "check" && prompts.filter(turn => turn.id === "check").length === 3) return "LGTM";
       return `Output from ${node.id}`;
     });
     try {
-      await expect.poll(async () => (await run.snapshot())?.status).toBe("completed");
-      expect(prompts.map(turn => turn.id)).toEqual(["author", "review", "check", "author", "review", "check", "author"]);
+      await expect.poll(async () => (await run.snapshot())?.status, { timeout: 5_000 }).toBe("completed");
+      expect(prompts.map(turn => turn.id)).toEqual(["author", "review", "check", "author", "review", "check", "author", "review", "check"]);
       expect(prompts[1]?.prompt).toContain("Output from author");
       expect(prompts[3]?.prompt).toContain("Output from check");
-      expect(Object.values((await run.snapshot())!.edgeStates).map(state => state.transfers)).toEqual([2, 2, 2]);
+      expect(Object.values((await run.snapshot())!.edgeStates).map(state => state.transfers)).toEqual([2, 3, 3]);
     } finally {
       await run.close();
     }
@@ -150,14 +215,14 @@ describe.each([["App", launchApp], ["Host", launchHost]] as const)("%s review de
       if (node.id === "second") return slow.promise;
       if (node.id === "first") return "LGTM";
       reviews.push(prompt);
-      return "Needs changes";
+      return "LGTM";
     });
     try {
-      await expect.poll(async () => (await run.snapshot())?.nodeStates.first?.status).toBe("completed");
-      if (mergePolicy === "any") await expect.poll(() => reviews.length).toBe(1);
+      await expect.poll(async () => (await run.snapshot())?.nodeStates.first?.status, { timeout: 5_000 }).toBe("completed");
+      if (mergePolicy === "any") await expect.poll(() => reviews.length, { timeout: 5_000 }).toBe(1);
       else expect(reviews).toHaveLength(0);
       slow.resolve("Second input");
-      await expect.poll(async () => (await run.snapshot())?.status).toBe("completed");
+      await expect.poll(async () => (await run.snapshot())?.status, { timeout: 5_000 }).toBe("completed");
       expect(reviews[0]).toContain("LGTM");
       if (mergePolicy === "all") {
         expect(reviews).toHaveLength(1);
@@ -187,12 +252,12 @@ describe.each([["App", launchApp], ["Host", launchHost]] as const)("%s review de
       return "Plan";
     });
     try {
-      await expect.poll(async () => (await run.snapshot())?.nodeStates.left?.status).toBe("completed");
-      await expect.poll(async () => (await run.snapshot())?.nodeStates.checkpoint?.status).toBe("completed");
+      await expect.poll(async () => (await run.snapshot())?.nodeStates.left?.status, { timeout: 5_000 }).toBe("completed");
+      await expect.poll(async () => (await run.snapshot())?.nodeStates.checkpoint?.status, { timeout: 5_000 }).toBe("completed");
       expect((await run.snapshot())?.nodeStates.merge?.status).toBe("idle");
       expect(joins).toHaveLength(0);
       slow.resolve("Writer B");
-      await expect.poll(async () => (await run.snapshot())?.status).toBe("completed");
+      await expect.poll(async () => (await run.snapshot())?.status, { timeout: 5_000 }).toBe("completed");
       expect(joins).toHaveLength(1);
       expect(joins[0]).toContain("Writer A");
       expect(joins[0]).toContain("Writer B");
