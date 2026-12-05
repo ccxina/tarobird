@@ -65,7 +65,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     || (user?.role === "owner" && !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY)));
   const [onlyNeedsYou, setOnlyNeedsYou] = useState(false);
   const needsYou = canFilterNeedsYou && onlyNeedsYou ? "1" : undefined;
-  const attention = supportsAttention ? needsYou : undefined;
+  const attention = supportsAttention && !group.archived ? "1" : undefined;
   const [memberId, setMemberId] = useState("");
   const [pages, setPages] = useState(FIRST_PAGE);
   const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
@@ -96,7 +96,10 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         if (document.visibilityState === "hidden") return;
         const response = await connection.http(`/api/groups/${group.id}/work-items?${params}`, { signal: anySignal([controller.signal, timeoutSignal(8_000)]) });
         const data = groupWorkItemsSchema.parse(response);
-        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId || data.needsYou !== needsYou || data.attention !== attention) {
+        // Earlier Hosts echo attention only on the filtered view.
+        const legacyUnfiltered = !needsYou && data.attention === undefined;
+        if (data.groupId !== group.id || (data.memberId ?? "") !== memberId || data.needsYou !== needsYou
+            || (data.attention !== attention && !legacyUnfiltered)) {
           throw new Error("group_work_items_scope_mismatch");
         }
         if (!controller.signal.aborted) { setView({ key: readScope, reader, data }); setError(""); }

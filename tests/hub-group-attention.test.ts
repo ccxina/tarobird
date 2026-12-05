@@ -41,11 +41,14 @@ test("finds old unresolved cards across authorized topics, with exact source and
       await store.db.run("INSERT INTO conversation_members VALUES(?,'user','viewer',0)", [room.id]);
     }
     await store.db.run("UPDATE conversations SET archived=1 WHERE id=?", [archive.id]);
-    const publish = (roomId: string, block: Block, status: "complete" | "error" = "complete") =>
-      store.publishBotMessage("writer", { conversationId: roomId, blocks: [block], status });
+    const publish = (roomId: string, block: Block, status: "complete" | "error" = "complete", replyTo?: string) =>
+      store.publishBotMessage("writer", { conversationId: roomId, blocks: [block], status, replyTo });
     const early = await publish(group.id, approval());
     const topic = await publish(visible.id, question);
-    const hidden = await publish(visible.id, approval());
+    const visiblePrompt = (await store.sendMessage("owner", {
+      conversationId: visible.id, clientMsgId: "visible_prompt", text: "Check the plan", mentions: ["writer"], attachments: [],
+    })).message;
+    const hidden = await publish(visible.id, approval(), "complete", visiblePrompt.id);
     const sealed = await publish(secret.id, question);
     const retired = await publish(archive.id, question);
     const privateCard = await publish(direct.id, question);
@@ -89,6 +92,15 @@ test("finds old unresolved cards across authorized topics, with exact source and
     expect(pendingRows(needsYou.sections.flatMap(section => section.items)).map(row => [row.sourceMessageId, row.status, row.title]).sort()).toEqual([
       [early.id, "approval", "Approval"], [topic.id, "question", "Question"],
     ].sort());
+    const allRoute = `${hub.url}/api/groups/${group.id}/work-items?attention=1`;
+    const all = await items(allRoute);
+    expect(all.attention).toBe("1");
+    expect(all.sections.find(section => section.phase === "running")).toEqual(needsYou.sections.find(section => section.phase === "running"));
+    // A card this reader hid cannot replace the still-visible original delivery.
+    const planned = [{ kind: "room", sourceMessageId: visiblePrompt.id, memberKey: "local:writer" }];
+    expect(all.sections.find(section => section.phase === "planned")?.items).toMatchObject(planned);
+    const legacy = await items(allRoute.split("?")[0]!);
+    expect(legacy.sections.flatMap(section => section.items)).toMatchObject(planned);
     const remoteFilter = await items(`${workRoute}&memberId=remote:peer:writer`);
     expect(remoteFilter.sections.every(section => section.total === 0)).toBe(true);
     expect((await fetch(workRoute)).status).toBe(401);
@@ -99,6 +111,7 @@ test("finds old unresolved cards across authorized topics, with exact source and
     await store.publishBotMessage("writer", { conversationId: visible.id, id: topic.id, blocks: [{ type: "text", text: "Answered" }], status: "complete" });
     expect((await readGroupAttention(store, "viewer", group.id, {})).items.map(item => item.messageId)).toEqual([early.id]);
     expect(pendingRows((await items()).sections.flatMap(section => section.items)).map(row => row.sourceMessageId)).toEqual([early.id]);
+    expect(pendingRows((await items(allRoute)).sections.flatMap(section => section.items)).map(row => row.sourceMessageId)).toEqual([early.id]);
     await expect(readGroupAttentionCard(store, "viewer", group.id, topic.id)).rejects.toMatchObject({ status: 404 });
     await expect(readGroupAttention(store, "viewer", group.id, {}, async () => { throw new Error("revoked"); })).rejects.toThrow("revoked");
   } finally {
