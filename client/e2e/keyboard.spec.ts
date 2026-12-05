@@ -476,82 +476,106 @@ androidLandscapeTest('short Android landscape keeps the draft line and touch Sen
   expect(await page.locator('html').evaluate(el => getComputedStyle(el).getPropertyValue('--app-safe-bottom').trim())).toBe('0px');
 });
 
-androidLandscapeTest('short Android landscape gives the group title, topic and items separate hit areas', async ({ page, androidIme: { hub, openChat, showKeyboard } }) => {
-  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','示例助手','fixture',1),('beta','测试助手','fixture',1)");
-  const group = await hub.store.createConversation('owner', ['alpha', 'beta'], '横屏群聊验收', 'landscape-ime-group', { type: 'group' });
-  const topic = await hub.store.createConversation('owner', ['alpha', 'beta'], '短屏联调话题', 'landscape-ime-topic', { type: 'group', parentId: group.id });
-  const draft = '测试群聊草稿';
-  const shell = page.locator('.host-workspace:not([hidden]) .app-shell');
-  const header = shell.locator('.conversation-header');
-  const name = header.locator('h1 .chat-identity > span[title]');
-  const topicButton = header.locator('.header-topic');
-  const topicLabel = topicButton.locator('.header-topic-label');
-  const items = header.getByRole('button', { name: '打开全群事项', exact: true });
-  const input = shell.getByRole('textbox', { name: '消息', exact: true });
-  const send = shell.getByRole('button', { name: '发送消息', exact: true });
-  const openIme = async (height: number, visibleHeight: number) => {
+const landscapeGroups = [
+  '群聊验收',
+  '横屏群聊验收',
+  '横屏群聊验收讨论测试',
+  '跨主机长群聊名称测试待验收',
+  '跨主机群聊名称很长时也要看见当前话题测试验收',
+];
+const landscapeGroupViewports = [
+  { width: 882, height: 344 },
+  { width: 839, height: 293 },
+  { width: 768, height: 360 },
+];
+
+for (const groupTitle of landscapeGroups) {
+  androidLandscapeTest(`short Android landscape keeps both group and topic labels readable (${groupTitle.length} characters)`, async ({ page, androidIme: { hub, openChat, showKeyboard } }) => {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','示例助手','fixture',1),('beta','测试助手','fixture',1)");
+    const group = await hub.store.createConversation('owner', ['alpha', 'beta'], groupTitle, 'landscape-ime-group', { type: 'group' });
+    const topic = await hub.store.createConversation('owner', ['alpha', 'beta'], '短屏联调话题', 'landscape-ime-topic', { type: 'group', parentId: group.id });
+    const draft = '测试群聊草稿';
+    const shell = page.locator('.host-workspace:not([hidden]) .app-shell');
+    const header = shell.locator('.conversation-header');
+    const name = header.locator('h1 .chat-identity > span[title]');
+    const topicButton = header.locator('.header-topic');
+    const topicLabel = topicButton.locator('.header-topic-label');
+    const items = header.getByRole('button', { name: '打开全群事项', exact: true });
+    const input = shell.getByRole('textbox', { name: '消息', exact: true });
+    const send = shell.getByRole('button', { name: '发送消息', exact: true });
+    const centerHit = (target: Locator) => target.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    });
+    const checkHeader = async (heading: string, topicText: string) => {
+      await expect(name).toHaveText(heading);
+      await expect(topicLabel).toHaveText(topicText);
+      for (const label of [name, topicLabel]) {
+        // Both labels must fit at least three em of text, or fit entirely.
+        const { width, minimum } = await label.evaluate(element => ({
+          width: element.getBoundingClientRect().width,
+          minimum: Math.min(element.scrollWidth, parseFloat(getComputedStyle(element).fontSize) * 3),
+        }));
+        expect.soft(width, await label.innerText()).toBeGreaterThanOrEqual(minimum - 0.01);
+        expect.soft(await centerHit(label), await label.innerText()).toBe(true);
+      }
+      const box = (await items.boundingBox())!;
+      expect(box.x + box.width).toBeLessThanOrEqual((await topicButton.boundingBox())!.x);
+      expect(await centerHit(items)).toBe(true);
+      expect(await centerHit(topicButton)).toBe(true);
+    };
+    const checkBands = async (heading: string, topicText: string) => {
+      for (const viewport of landscapeGroupViewports) {
+        await page.setViewportSize(viewport);
+        // Drive the keyboard signal independently of the inactive composer layout.
+        await input.focus();
+        for (const band of [132, 82]) {
+          await androidLandscapeTest.step(`${viewport.width} × ${viewport.height}, ${band} px above IME`, async () => {
+            await showKeyboard(viewport.height - band);
+            await expect(shell).toHaveCSS('height', band + 'px');
+            await checkHeader(heading, topicText);
+            await expect(input).toHaveValue(draft);
+            await expect(input).toBeFocused();
+            expect(await centerHit(input)).toBe(true);
+            expect(await centerHit(send)).toBe(true);
+            expect((await send.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+            await within(page, '.composer textarea,.composer-toolbar [aria-label="发送消息"]', 0, band);
+          });
+        }
+      }
+    };
+
+    await page.setViewportSize(landscapeGroupViewports[0]!);
+    await openChat(group.title);
+    await expect(shell.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
     await input.tap();
-    await showKeyboard(height - visibleHeight);
-    await expect(shell).toHaveCSS('height', visibleHeight + 'px');
-  };
-  const centerHit = (target: Locator) => target.evaluate(element => {
-    const rect = element.getBoundingClientRect();
-    return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-  });
-  const checkHeader = async (heading: string, topicText: string) => {
-    await expect(name).toHaveText(heading);
-    await expect(topicLabel).toHaveText(topicText);
-    for (const label of [name, topicLabel]) {
-      // Require enough visible area to read several characters, even if ellipsized.
-      const readable = await label.evaluate(element => element.getBoundingClientRect().width >= Math.min(
-        element.scrollWidth, parseFloat(getComputedStyle(element).fontSize) * 3,
-      ));
-      expect(readable, await label.innerText()).toBe(true);
-      expect(await centerHit(label)).toBe(true);
-    }
-    const box = (await items.boundingBox())!;
-    expect(box.x + box.width).toBeLessThanOrEqual((await topicButton.boundingBox())!.x);
-    expect(await centerHit(items)).toBe(true);
-    expect(await centerHit(topicButton)).toBe(true);
-  };
+    await page.keyboard.insertText(draft);
+    await checkBands(group.title, '默认讨论');
 
-  await page.setViewportSize({ width: 882, height: 344 });
-  await openChat(group.title);
-  await expect(shell.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
-  await openIme(344, 132);
-  await page.keyboard.insertText(draft);
-  for (const band of [132, 82]) {
-    await showKeyboard(344 - band);
-    await expect(shell).toHaveCSS('height', band + 'px');
-    await checkHeader(group.title, '默认讨论');
+    const activity = page.getByRole('dialog', { name: '群组活动', exact: true });
+    const directory = page.getByRole('dialog', { name: '群内话题', exact: true });
+    await items.tap();
+    await expect(activity.getByRole('button', { name: '全群事项', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(directory).toHaveCount(0);
+    await activity.getByRole('button', { name: '关闭群组活动', exact: true }).tap();
+    await expect(activity).toHaveCount(0);
     await expect(input).toHaveValue(draft);
-    await expect(input).toBeFocused();
-    expect(await centerHit(input)).toBe(true);
-    expect(await centerHit(send)).toBe(true);
-    expect((await send.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-    await within(page, '.composer textarea,.composer-toolbar [aria-label="发送消息"]', 0, band);
-  }
+    await input.focus();
+    await showKeyboard(360 - 82);
+    await expect(shell).toHaveCSS('height', '82px');
+    await topicButton.tap();
+    await expect(directory).toBeVisible();
+    await expect(activity).toHaveCount(0);
+    await showKeyboard(0);
+    await directory.locator('.topic-directory-row').filter({ hasText: topic.title }).tap();
 
-  const activity = page.getByRole('dialog', { name: '群组活动', exact: true });
-  await items.tap();
-  await expect(activity.getByRole('button', { name: '全群事项', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await activity.getByRole('button', { name: '关闭群组活动', exact: true }).tap();
-  await expect(activity).toHaveCount(0);
-  await expect(input).toHaveValue(draft);
-  await openIme(344, 82);
-  await topicButton.tap();
-  const directory = page.getByRole('dialog', { name: '群内话题', exact: true });
-  await expect(directory).toBeVisible();
-  await showKeyboard(0);
-  await directory.locator('.topic-directory-row').filter({ hasText: topic.title }).tap();
-
-  // Also cover the smaller WebView dimensions seen in the prior emulator run.
-  await page.setViewportSize({ width: 839, height: 293 });
-  await openIme(293, 82);
-  await checkHeader(topic.title, group.title);
-  await page.keyboard.insertText('群聊触屏发送验收');
-  await send.tap();
-  await expect.poll(async () => (await hub.store.snapshot('owner', topic.id)).messages
-    .filter(message => message.authorType === 'user').flatMap(message => message.blocks))
-    .toContainEqual({ type: 'text', text: '群聊触屏发送验收' });
-});
+    await expect(name).toHaveText(topic.title);
+    await input.focus();
+    await page.keyboard.insertText(draft);
+    await checkBands(topic.title, group.title);
+    await send.tap();
+    await expect.poll(async () => (await hub.store.snapshot('owner', topic.id)).messages
+      .filter(message => message.authorType === 'user').flatMap(message => message.blocks))
+      .toContainEqual({ type: 'text', text: draft });
+  });
+}

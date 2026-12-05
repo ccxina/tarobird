@@ -387,8 +387,12 @@
     & > .conversation-main > .conversation-header:has(> .header-topic) {
       padding-inline: max(8px, var(--app-safe-left)) max(8px, var(--app-safe-right));
 
-      /* Share the remaining width between the title and topic labels. */
-      & > .header-title { flex-basis: auto; }
+      /* Reserve three em for each label before sharing the remaining width.
+         The title column also contains the two 32px activity buttons and gaps. */
+      & > .header-title {
+        flex-basis: auto;
+        min-width: calc(72px + 3rem);
+      }
       & .header-heading-row { gap: 4px; }
       & .chat-identity { padding-inline-end: 0; }
       & .chat-identity > :is(.profile-avatar, svg),
@@ -399,10 +403,28 @@
         min-height: min(32px, calc(var(--ime-header-height) - 1px));
       }
       & > .header-topic {
+        --ime-topic-affordances: 16px; /* 12px chevron and 4px gap */
+        gap: 4px;
+        min-width: calc(3em + var(--ime-topic-affordances));
         max-width: 10em;
         min-height: min(32px, calc(var(--ime-header-height) - 1px));
       }
-      & .header-actions :is(.header-action-group, .header-panel-slider) { gap: 0; }
+      & > .header-topic:has(.topic-unread-dot) {
+        --ime-topic-affordances: 26px; /* Add the 6px unread dot and its gap. */
+      }
+      & > .header-topic > svg:first-child { display: none; }
+      & .header-topic .topic-unread-dot { flex: none; }
+      /* Extra toolbar buttons stay reachable if the remaining strip is narrow. */
+      & > .header-actions {
+        flex-shrink: 1;
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      & .header-actions :is(.header-action-group, .header-panel-slider) {
+        flex: none;
+        gap: 0;
+      }
       & .header-topic-count {
         position: absolute;
         width: 1px;
