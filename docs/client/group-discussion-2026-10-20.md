@@ -178,9 +178,9 @@ and controls address either that root conversation or one of its topics.
 ```sh
 tarobot groups show GROUP_ID
 tarobot groups update GROUP_ID --from group-settings.json
+tarobot groups status CONVERSATION_ID --json
 tarobot groups start CONVERSATION_ID --text-file topic.txt \
   --revision SETTINGS_REVISION --request-id my-discussion-1 --file brief.md
-tarobot groups status CONVERSATION_ID
 tarobot groups note CONVERSATION_ID --run RUN_ID --text-file note.txt --file context.txt
 # An attachment-only note does not require a text file.
 tarobot groups note CONVERSATION_ID --run RUN_ID --file context.txt
@@ -197,8 +197,10 @@ run belongs to another conversation, it names the correct `groups note` target
 before uploading anything. It does not redirect, select a newer run or weaken
 exact-run checks. Idempotent replay still uses the original topic and request.
 
-Use the latest `show` result for the settings revision; controls use the run
-revision returned by `status`. The settings file includes `title`, `botIds`,
+For `start`, use `settings.revision` from `groups status CONVERSATION_ID --json`
+for the same group or topic ID. For `groups update`, use `revision` from
+`groups show GROUP_ID` as `expectedRevision`. Discussion controls use
+`run.revision` from `status`. The settings file includes `title`, `botIds`,
 `expectedTitle`, `expectedBotIds`, `policy` and `expectedRevision`. A lost response
 does not automatically retry. Inspect status first; if explicitly repeating the
 same operation, retain its request ID, revision and payload.

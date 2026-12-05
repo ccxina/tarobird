@@ -131,7 +131,7 @@ export async function runGroupsCommand(client: Client, command: string | undefin
     return groupDiscussionViewSchema.parse(await client.request(`/api/conversations/${target}/discussion/${runId}/notes`, "POST", input));
   }
   if (command === "start") {
-    const revision = required(options.revision, "缺少 --revision；请先 groups show 群 ID 取得设置 revision。");
+    const revision = required(options.revision, `缺少 --revision。请先运行 tarobot groups status ${target} --json，使用返回的 settings.revision。`);
     const participants = options.participants === undefined ? undefined : options.participants.split(",").map(id => id.trim()).filter(Boolean);
     const supersedes = options.supersedes === undefined ? undefined : { runId: idSchema.parse(options.supersedes) };
     const text = await readText(required(options["text-file"], "缺少 --text-file UTF-8 课题文件。"), GROUP_DISCUSSION_TEXT_LIMIT * 4);
