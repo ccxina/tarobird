@@ -650,7 +650,9 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const raw = z.record(z.string(), z.unknown()).parse(card);
     // Always consume producer-only grouping: translation would otherwise keep it
     // as an unknown property and bypass the Hub capability gate.
-    const { appRun, appRunSegment, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    const { appRun, appRunSegment, appSteerMarks, appBackgroundTask, appScopedTask, appScopedGroup, appQueue, appTranscription, ...fallback } = raw;
+    // Where the owner's steers were taken in this live reply (see markSteer).
+    const steerMarks = z.array(z.object({ requestId: idSchema, beforeText: z.number().int().nonnegative() }).strict()).max(64).safeParse(appSteerMarks);
     const runSegmentAnchor = z.object({
       afterMessageId: idSchema.optional(),
       afterActionId: idSchema.optional(),
@@ -745,7 +747,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // scoped summary. Each member keeps its own message, journal and status.
     const group = scopesSupported && bundle.background && background.success && background.data.origin === "bound" && this.transport.capabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY)
       ? backgroundTaskGroupSourceSchema.safeParse(appScopedGroup) : undefined;
-    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), ...(!bundle.background && runSegment.success ? { nativeRunSegment: runSegment.data } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
+    return { block: { ...translated, extra: { ...translated.extra, ...(goalTurnEnded ? { goalTurnEnded } : {}), ...(runOutcome ? { runOutcome } : {}), ...(thinking ? { nativeRunThinking: thinking } : {}), ...(plan ? { nativeRunPlan: plan } : {}), ...(changes ? { runChanges: changes } : {}), ...(sync ? { scopedJournal: sync } : {}), ...(group?.success ? { backgroundTaskGroup: { ...group.data, runId: summary.id } } : {}), ...(!bundle.background && runSegment.success ? { nativeRunSegment: runSegment.data } : {}), ...(!bundle.background && steerMarks.success && steerMarks.data.length ? { runSteerMarks: steerMarks.data } : {}), [bundle.background ? "scopedRun" : "nativeRun"]: JSON.parse(JSON.stringify(summary)) } }, afterPublish };
   }
 
   async send(to: string, raw: unknown, opts: CoreSendOptions = {}): Promise<{ messageId: string }> {

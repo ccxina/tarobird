@@ -160,6 +160,7 @@ import { isRunActive, runSummarySchema } from "../../src/client-protocol/run.js"
 import { HubConnection, type Bot } from "./connection.js";
 import { addGlobalListener, subscribeMediaQuery } from "./global-event-hub.js";
 import { WorkspaceMessageRow } from "./WorkspaceMessageRow.js";
+import { foldRunSteers } from "./run-steers.js";
 import { MessageOverlayContext, useMessageOverlayRows } from "./message-overlay.js";
 import { GoogleExport } from "./Content.js";
 import { ConversationMessageContent } from "./ConversationMessageContent.js";
@@ -363,6 +364,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const { messages, deletedClientMsgIds, readRevision: historyRevision, ready: messagesReady, failed: messageReadFailed, retry: retryMessageRead } = useConversationMessages(connection, selected, chatVisible, true);
   const [individualBackgroundRecords, setIndividualBackgroundRecords] = useState(false);
   const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualBackgroundRecords), [messages, state.runGroupsAvailable, individualBackgroundRecords]);
+  // An owner's steer that a running turn took is shown inside that turn's reply card.
+  const runSteers = useMemo(() => foldRunSteers(backgroundGroups.messages), [backgroundGroups.messages]);
+  // The row that shows a message: its background group or the reply card holding a steer.
+  const rowAnchor = useCallback((id: string) => runSteers.anchors.get(id) ?? backgroundGroups.anchors.get(id) ?? id, [runSteers.anchors, backgroundGroups.anchors]);
   const replyStatuses = useMemo(() => userReplyStatuses(messages, selected, new Set(state.status === "online" ? state.bots.filter(bot => bot.online).map(bot => bot.id) : [])), [messages, selected, state.status, state.bots]);
   // A long-running reply can precede any number of follow-ups or deliveries.
   // Collect activity during the existing index pass, not from a truncated tail
@@ -409,8 +414,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     [connection, queued, messages, state.status, state.user?.id],
   );
   const displayedMessages = useMemo(
-    () => (pendingMessages.length ? [...backgroundGroups.messages, ...pendingMessages] : backgroundGroups.messages),
-    [backgroundGroups.messages, pendingMessages],
+    () => (pendingMessages.length ? [...runSteers.messages, ...pendingMessages] : runSteers.messages),
+    [runSteers.messages, pendingMessages],
   );
   const offlinePending = pane ? queued.filter(item => !item.sent && !item.syncing && !item.error).length : state.outbox;
   const [commands, setCommands] = useState<{ command: string; description: { defaultValue?: string; i18n: Record<string, string | undefined> } }[]>([]);
@@ -912,7 +917,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const messageKey = useMemo(() => (index: number) => rowKey(displayedMessages[index]!), [displayedMessages, rowKey]);
   const retainMessageOverlay = messageOverlays.retain;
   const retainedMessageRows = new Set([...messageOverlays.rows.keys()].map(id => {
-    const anchorId = backgroundGroups.anchors.get(id) ?? id;
+    const anchorId = rowAnchor(id);
     return backgroundGroups.byAnchor.get(anchorId)?.key ?? anchorId;
   }));
   const followingTail = chatVisible && followLatest.current && !focusTarget && !searchResults;
@@ -1141,7 +1146,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // scrolled. New replies never pull the reader back; the highlight remains.
   useEffect(() => {
     if (!chatVisible || searchResults !== undefined || focusTarget?.conversationId !== selected || !focusTarget.messageId) return;
-    const targetId = backgroundGroups.anchors.get(focusTarget.messageId!) ?? focusTarget.messageId;
+    const targetId = rowAnchor(focusTarget.messageId!);
     const index = displayedMessages.findIndex((m) => m.id === targetId), previous = focusPosition.current;
     if (index < 0 || previous?.target === focusTarget && (previous.released || previous.index === index && previous.settled)) return;
     let frame = 0, settle = 0;
@@ -1175,7 +1180,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       align();
     });
     return () => { cancelAnimationFrame(frame); cancelAnimationFrame(settle); };
-  }, [focusTarget, selected, displayedMessages, backgroundGroups.anchors, virtualizer, chatVisible, searchResults]);
+  }, [focusTarget, selected, displayedMessages, rowAnchor, virtualizer, chatVisible, searchResults]);
   useSearchMessageHighlight(scroll, pane && chatVisible && searchResults === undefined && focusTarget?.conversationId === selected ? focusTarget.messageId : undefined, focusTarget?.searchQuery, range => {
     const node = scroll.current, positioned = focusPosition.current;
     if (!node || !positioned || positioned.target !== focusTarget || positioned.released) return;
@@ -2610,7 +2615,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const backgroundGroup = backgroundGroups.byAnchor.get(message.id);
   const key = rowKey(message);
   const pending = pendingById.get(message.id);
-  const focusedHere = (backgroundGroups.anchors.get(focusTarget?.messageId ?? "") ?? focusTarget?.messageId) === message.id;
+  const focusedHere = !!focusTarget?.messageId && rowAnchor(focusTarget.messageId) === message.id;
   const rowFocusRequest = focusTarget && (focusedHere || message.authorType === "user" && !!message.botSource && focusTarget.conversationId === message.conversationId) ? focusTarget : undefined;
   const botLabel = labels.get(message.authorId);
   const authorLabel = botLabel ?? (message.authorType === "user" ? t("我") : "TaroBird");
@@ -2651,6 +2656,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     referenceAuthor={original ? messageAuthor(original, botDirectory) : undefined}
     referenceAvailable={!message.forwardedFrom || conversationIdSet.has(message.forwardedFrom.conversationId)}
     backgroundGroup={backgroundGroup}
+    runSteers={runSteers.byCard.get(message.id)}
     userReplies={message.authorType === "user" ? replyStatuses.get(message.id) : undefined}
     remoteReceipts={roomRemoteReceipts.get(message.id)}
     labels={labels}

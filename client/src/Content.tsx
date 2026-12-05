@@ -13,6 +13,8 @@ import { backgroundTaskNotice } from "../../src/client-protocol/background-task.
 import { BackgroundReport, isBackgroundReport } from "./BackgroundReport.js";
 import { BackgroundTaskReference, type BackgroundSource } from "./BackgroundTaskReference.js";
 import { RunPresentation } from "./RunPresentation.js";
+import { RunSteersContext } from "./run-steers-context.js";
+import { formatMessageTime } from "./conversation-inbox.js";
 import { QueueNotice } from "./QueueNotice.js";
 import { queueNotice } from "../../src/client-protocol/queue-notice.js";
 import { anyRun } from "../../src/client-protocol/run.js";
@@ -38,7 +40,7 @@ import { RuntimeHostActiveContext } from "./RuntimeHost.js";
 import { useBackAction } from "./back-navigation.js";
 import { useDialogDrag } from "./dialog-drag.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
-import { Check, ChevronDown, Download, FileText, FolderOpen, LoaderCircle } from "lucide-react";
+import { Check, ChevronDown, CornerDownRight, Download, FileText, FolderOpen, LoaderCircle } from "lucide-react";
 import type { Block, CardElement, Json, Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import "katex/dist/katex.min.css";
@@ -332,8 +334,21 @@ function Card({ block, connection, message, backgroundSource, caption }: { capti
     <div className="card-body" style={cardLayoutStyle({ type: "column", layout: block.layout })}>{caption?.trim() && <div className="card-text"><MarkdownText text={caption} reply={message.authorType === "bot"}/></div>}{images && images.length > 1 ? <div className="image-grid" aria-label={t("图片批次")}>{images.map((image, i) => <AttachmentImage key={`${image.id}:${i}`} connection={connection} id={image.id} title={image.title}/>)}</div> : elements.map((element, i) => background && element.id === "background_context" ? <BackgroundTaskReference key={element.id} notice={background} message={message} source={backgroundSource}/> : element === transcript ? <VoiceTranscript key={element.id ?? i} text={element.text ?? ""} style={cardLayoutStyle(element)}/> : <Element key={element.id ?? i} replyProse={message.authorType === "bot" && (!reply || i > 0)} element={element} connection={connection} messageId={message.id} values={values} change={(key, value) => setValues((old) => ({ ...old, [key]: value }))} act={act}/>)}{error && <p role="alert" className="error-text">{error}</p>}</div>
   </section>;
 }
+/** The owner's steers a running turn took, inside its reply where they were
+ * sent: each keeps its own text and receipt (and native input controls). */
+function RunSteers({ steers, connection }: { steers: readonly Message[]; connection: HubConnection }) {
+  const locale = useLocale();
+  return <ol className="run-steers" aria-label={t("本轮补充")}>
+    {steers.map(steer => <li key={steer.id} className="run-steer" data-steer-message-id={steer.id}>
+      <div className="run-steer-meta"><CornerDownRight size={13} aria-hidden="true"/><span>{t("补充")}</span><time>{formatMessageTime(steer.createdAt, locale, true)}</time></div>
+      <MessageContent message={steer} connection={connection}/>
+    </li>)}
+  </ol>;
+}
 export const MessageContent = memo(function MessageContent({ message, connection, reference, backgroundSource }: { backgroundSource?: BackgroundSource; message: Message; connection: HubConnection; reference?: ReactNode }) {
   useLocale();
+  // Only a reply card's own row provides steers; a steer's own content has no run card.
+  const steers = useContext(RunSteersContext);
   const groupedBlocks = new Set<number>();
   const rejectedInput = message.authorType === "user" && message.blocks.some(block => block.type === "steering" && block.outcome === "rejected");
   return <MessageOverlayOwnerContext.Provider value={messageRowKey(message)}><div className={`message-blocks${reference ? " has-reference" : ""}`} onMouseDown={noteMessagePress} onClick={selectMessageBubble}>{reference}<ImageGalleryContext.Provider value={messageImages(message.blocks)}>{message.blocks.map((block, i) => {
@@ -390,7 +405,7 @@ export const MessageContent = memo(function MessageContent({ message, connection
         }
         const fallback = message.authorType === "user" && message.botSource ? steerFallbackReason(block) : undefined;
         if (fallback) return <small key={i} className="prompt-queue-cancelled bot-steer-fallback" role="status">{steerFallbackText(fallback.reason)}</small>;
-        const run = anyRun(block); return run ? <RunPresentation key={i} run={run} block={block} connection={connection} message={message} backgroundSource={backgroundSource}/> : message.authorType === "bot" && isBackgroundReport(block) ? <BackgroundReport key={i} block={block} connection={connection} message={message} source={backgroundSource}/> : <Card key={i} block={block} connection={connection} message={message} backgroundSource={backgroundSource}/>;
+        const run = anyRun(block); return run ? <RunPresentation key={i} run={run} block={block} connection={connection} message={message} backgroundSource={backgroundSource} steers={steers} renderSteers={list => <RunSteers steers={list} connection={connection}/>}/> : message.authorType === "bot" && isBackgroundReport(block) ? <BackgroundReport key={i} block={block} connection={connection} message={message} source={backgroundSource}/> : <Card key={i} block={block} connection={connection} message={message} backgroundSource={backgroundSource}/>;
       }
       case "image": {
         // Group only consecutive images, preserving caption/file order and the

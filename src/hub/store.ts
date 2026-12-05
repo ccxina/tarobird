@@ -1613,9 +1613,16 @@ export class HubStore {
       if (!row) throw new HubError("message_not_found", 404);
       const old = this.decodeMessage(row), control = old.blocks.find((block) => block.type === "steering");
       if (!control) throw new HubError("not_steering");
+      const receipt = steerResultSchema.parse(result);
+      // Native input progress can mark an input accepted before the steer call
+      // returns. That record still learns which turn took it; nothing else changes.
+      if (control.outcome === "accepted" && receipt.outcome === "accepted" && receipt.sourceMessageId && !control.sourceMessageId) {
+        const message = { ...old, version: old.version + 1, blocks: old.blocks.map((block) => block.type === "steering" ? { ...block, sourceMessageId: receipt.sourceMessageId } : block) };
+        await this.saveMessage(message);
+        return { message, event: await this.append(message.conversationId, "message.updated", message) };
+      }
       // A late timeout or duplicate caller may not downgrade a definitive receipt.
       if (control.outcome === "accepted" || control.outcome === "rejected") return { message: old };
-      const receipt = steerResultSchema.parse(result);
       // A definite rejection proves a retired input never entered the CLI.
       const retired = (block: Extract<Block, { type: "steering" }>) => receipt.outcome === "rejected" && block.nativeInput?.reason === "engine_exit";
       const message = { ...old, version: old.version + 1, blocks: old.blocks.map((block) => block.type !== "steering" ? block : retired(block) ? (({ nativeInput: _retired, ...rest }) => ({ ...rest, ...receipt }))(block) : { ...block, ...receipt }) };

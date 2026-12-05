@@ -48,7 +48,7 @@ export function useSearchMessageHighlight(root: RefObject<HTMLElement | null>, m
     const paint = () => {
       frame = 0; clear();
       const id = CSS.escape(messageId);
-      const target = node.querySelector(`[data-message-id="${id}"] .message-blocks, [data-background-message-id="${id}"] .background-task-name`);
+      const target = node.querySelector(`[data-message-id="${id}"] .message-blocks, [data-background-message-id="${id}"] .background-task-name, [data-steer-message-id="${id}"] .message-blocks`);
       if (!target) return;
       ranges = textRanges(target, query);
       for (const range of ranges) highlight.add(range);

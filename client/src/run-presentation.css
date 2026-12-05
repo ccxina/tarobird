@@ -204,3 +204,12 @@
 @media(max-width:760px),(hover:none) and (pointer:coarse){.scoped-task-description-heading>button{min-height:44px}}
 
 .run-command-output { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The owner's steers a running turn took, shown inside its reply where they
+   were sent: the user's own bubble, compact, on the user's side of the card. */
+.run-steers{list-style:none;margin:8px 0;padding:0;display:grid;gap:8px}
+.run-steer{display:grid;justify-items:end;gap:3px;min-width:0}
+.run-steer-meta{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted)}
+.run-steer-meta time{font-variant-numeric:tabular-nums}
+/* Beats the Bot reply's own bubble reset (.message.bot .message-blocks:has(>.markdown)). */
+.message .run-steer>.message-blocks,.message .run-steer>.message-blocks:has(>.markdown){width:auto;max-width:min(100%,480px);padding:7px 12px 8px;border:0;border-radius:14px 14px 4px 14px;background-color:var(--self-message-bg);color:var(--self-message-fg);overflow-wrap:anywhere}
+.run-steer .steering-receipt{margin-top:6px;padding-top:6px;border-top-color:color-mix(in srgb,currentColor 18%,transparent)}

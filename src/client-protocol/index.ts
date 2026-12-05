@@ -94,7 +94,7 @@ export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("audio"), attachmentId: idSchema, name: z.string().optional(), recording: z.boolean().optional() }),
   z.object({ type: z.literal("card"), title: z.string().optional(), summary: z.string().optional(), template: z.string().optional(), elements: z.array(cardElementSchema), layout: extraSchema.optional(), extra: extraSchema.optional() }),
   z.object({ type: z.literal("run"), phase: z.string(), elapsedMs: z.number().nonnegative(), thinking: z.string().optional(), tools: z.array(z.object({ id: z.string(), name: z.string(), status: z.string(), detail: z.string().optional() })), todos: z.array(z.object({ text: z.string(), done: z.boolean() })) }),
-  z.object({ type: z.literal("steering"), botId: idSchema, targetId: idSchema, outcome: z.enum(["pending", "accepted", "rejected", "unknown"]), reason: z.string().optional(), application: steeringApplicationSchema.optional(), mode: z.literal("message").optional(), nativeInput: nativeInputProgressSchema.optional() }),
+  z.object({ type: z.literal("steering"), botId: idSchema, targetId: idSchema, outcome: z.enum(["pending", "accepted", "rejected", "unknown"]), reason: z.string().optional(), sourceMessageId: idSchema.optional(), application: steeringApplicationSchema.optional(), mode: z.literal("message").optional(), nativeInput: nativeInputProgressSchema.optional() }),
   z.object({ type: z.literal("usage"), model: z.string().optional(), effort: z.string().optional(), contextPercent: z.number().optional(), inputTokens: z.number().optional(), outputTokens: z.number().optional() }),
 ]);
 export type Block = z.infer<typeof blockSchema>;

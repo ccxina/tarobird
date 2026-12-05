@@ -49,6 +49,8 @@ export interface CoreActiveRun {
   preparingMedia?: boolean;
   /** Seal the current native streaming reply bubble and open a continuation bubble below a newly adopted mid-turn steer or answered ask card. */
   splitRunCard?: (anchor?: CoreContinuationAnchor) => Promise<void>;
+  /** Record where an owner's steer was taken in the live reply card; the App shows it there. Never splits the card. */
+  markSteer?: (anchor?: CoreContinuationAnchor) => Promise<void>;
 }
 
 export interface CoreQueuePolicy {

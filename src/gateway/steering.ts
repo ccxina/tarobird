@@ -254,12 +254,15 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
         const steerText = !p.mode && p.workbench && !workbenchOpenerOnly(p.workbench)
           ? workbenchSteerText(p.conversationId, source.sourceMessageId, p.workbench, p.text)
           : p.text;
+        // An owner's steer stays inside the one reply of its turn: the card is
+        // never split. At adoption the card only records where the steer was
+        // taken; the Hub records which turn took it (sourceMessageId).
         const split = createSteerSplitCoordinator({
           bridge,
           engine,
           isCurrentTurn,
-          splitRunCard: run.splitRunCard,
-          splitAnchor: { ...(p.messageId ? { afterMessageId: p.messageId } : {}), afterClientMsg: { userId: p.userId, requestId: p.requestId } },
+          splitRunCard: run.markSteer,
+          splitAnchor: { afterClientMsg: { userId: p.userId, requestId: p.requestId } },
           mode: p.mode,
           ...(p.mode ? { reportNativeProgress: progressReporter(p) } : {}),
           ...(!p.mode && channel.transport?.capabilities.includes(STEERING_OUTCOME_CAPABILITY) ? {

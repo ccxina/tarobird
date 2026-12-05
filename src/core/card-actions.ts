@@ -2742,6 +2742,7 @@ async function runCoreCardChoice(input: {
     if (active?.abortController === abortController) {
       active.hasRunCard = Boolean(runCard);
       active.splitRunCard = runCard?.splitContinuation;
+      active.markSteer = runCard?.markSteer;
     }
     const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: input.chatId,
       conversationKey: input.conversationKey, replyTo: input.replyTo, replyInThread: input.replyInThread, locale });

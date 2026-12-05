@@ -4909,6 +4909,7 @@
   "排到下一轮，当前任务结束后处理": "Queue for next turn, after the current task finishes",
   "这里只选择发送方式，点击发送按钮才会发送。同一任务内会记住选择，其他对话互不影响。": "This only chooses how to send. Use the send button to send your message. The choice stays for this task and does not affect other conversations.",
   "补充": "Supplement",
+  "本轮补充": "Follow-ups in this turn",
   "排队": "Queue",
   "已填入输入框，未自动发送。": "Added to the composer; not automatically sent.",
   "显示的数据系列": "Visible data series",

@@ -72,6 +72,7 @@ import {
   renderCoreRunCardMinimal,
   resolveCoreFinalAnswerText,
   splitCoreAnswerIntoCardChunks,
+  streamTextCount,
   trimToStreamSafeBoundary,
   type CoreRunState,
 } from "./card-renderer.js";
@@ -2330,6 +2331,7 @@ async function runNormalizedCoreMessage(
       if (activeHandle?.abortController === runController) {
         activeHandle.hasRunCard = Boolean(runCard);
         activeHandle.splitRunCard = runCard?.splitContinuation;
+        activeHandle.markSteer = runCard?.markSteer;
       }
       const workspaceOverride = await resolveEngineWorkspace();
       const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: normalized.chatId,
@@ -3411,6 +3413,9 @@ export interface CoreRunFinishResult {
   reason: CoreRunFinishReason;
 }
 
+/** Where an owner's steer was taken in a live reply card: after `beforeText` streamed text elements. */
+export type SteerMark = { requestId: string; beforeText: number };
+
 export interface CoreRunCardController {
   apply(event: EngineStreamEvent): Promise<void>;
   /** The original controller, never a newer conversation run, owns this fence. */
@@ -3420,6 +3425,8 @@ export interface CoreRunCardController {
   splitContinuation?(anchor?: CoreContinuationAnchor): Promise<void>;
   /** Await any in-flight split publications and retry pending segment seals before resolving final turn text. */
   settlePendingSplits?(): Promise<void>;
+  /** Record that an owner's steer was taken now, after the text the live card already shows. */
+  markSteer?(anchor?: CoreContinuationAnchor): Promise<void>;
   /** Start a new engine attempt so repair-turn text cannot reuse an earlier attempt's narration. */
   beginAnswerAttempt(): void;
   /** Resolve a terminal result against user-visible assistant text from this attempt. */
@@ -3485,7 +3492,7 @@ export async function createCoreRunCardController(input: {
   });
   const withSegmentMeta = (
     card: Record<string, unknown>,
-    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[] },
+    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[]; steerMarks?: SteerMark[] },
   ): Record<string, unknown> => {
     if (!nativeApp) return card;
     const priorAnchors = segment.priorAnchors?.map(serializeAnchor).filter((a) => Object.keys(a).length > 0).slice(-64);
@@ -3496,6 +3503,7 @@ export async function createCoreRunCardController(input: {
         ...(segment.anchor ? serializeAnchor(segment.anchor) : {}),
         ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       },
+      ...(segment.steerMarks?.length ? { appSteerMarks: segment.steerMarks.slice(-64) } : {}),
     };
   };
   const initialSegmentMeta = { id: 0 };
@@ -3571,6 +3579,8 @@ export async function createCoreRunCardController(input: {
     id: number;
     anchor?: CoreContinuationAnchor;
     priorAnchors?: CoreContinuationAnchor[];
+    /** Owner steers taken while this card was live, and how many of its text elements came before each. */
+    steerMarks?: SteerMark[];
     messageId: string;
     handle: ManagedCardHandle | undefined;
     frozen?: FrozenSegment;
@@ -4539,8 +4549,17 @@ export async function createCoreRunCardController(input: {
       }
     });
   } : undefined;
+  const markSteer = nativeApp ? async (anchor?: CoreContinuationAnchor): Promise<void> => {
+    const requestId = anchor?.afterClientMsg?.requestId;
+    if (terminal || !requestId) return;
+    const marks = (activeSegment.steerMarks ??= []);
+    if (marks.some((mark) => mark.requestId === requestId)) return;
+    marks.push({ requestId, beforeText: streamTextCount(state, input.locale) });
+    scheduleUpdate(true);
+  } : undefined;
   return {
     isFinished: () => terminal,
+    ...(markSteer ? { markSteer } : {}),
     setPhase: (phase) => { if (!terminal && state.nativeRun && state.nativeRun.phase !== "stopping") { state.nativeRun.phase = phase; state.nativeRun.revision++; state.nativeRun.updatedAt = Date.now(); scheduleUpdate(true); } },
     ...(splitContinuation ? {
       splitContinuation,

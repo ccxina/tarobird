@@ -230,7 +230,7 @@ test("OMP composer discovers a ready native steer within the initial polling win
   }
 });
 
-test("steered follow-up streams below the steer message live, after reload, and on mobile (#381)", async ({ browser }) => {
+test("an owner's steer is shown inside the one reply card of its turn, live, after reload and on a phone (#381)", async ({ browser }) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "steering-order-381-"));
   const stateDir = path.join(root, "omp");
   await mkdir(stateDir);
@@ -263,6 +263,10 @@ test("steered follow-up streams below the steer message live, after reload, and 
         handleAuthorizedMessage: async (input) => {
           await input.onEngineEvent?.({ type: "assistant_text", text: "前期分析进行中", delta: true });
           emitPostSteer = async () => {
+            // The steered model works on (a tool call), then writes again: a
+            // new text element in the same card.
+            await input.onEngineEvent?.({ type: "tool_use", toolUseId: "read_381", toolName: "Read", toolInput: { file_path: "plan.md" } });
+            await input.onEngineEvent?.({ type: "tool_result", toolUseId: "read_381", output: "轻量方案", exitCode: 0 });
             await input.onEngineEvent?.({ type: "assistant_text", text: "已切换到轻量方案继续执行", delta: true });
           };
           await new Promise<void>((resolve) => {
@@ -279,18 +283,27 @@ test("steered follow-up streams below the steer message live, after reload, and 
       await select(page, chat.title);
     }
 
-    const assertOrder = async (page: Page) => {
-      const texts = await page.locator("[data-message-id]").allInnerTexts();
-      const idxTask = texts.findIndex((t) => t.includes("先做完整分析"));
-      const idxPre = texts.findIndex((t) => t.includes("前期分析进行中"));
-      const idxSteer = texts.findIndex((t) => t.includes("改用轻量方案"));
-      const idxPost = texts.findIndex((t) => t.includes("已切换到轻量方案继续执行"));
-      expect(idxTask).toBeGreaterThanOrEqual(0);
-      expect(idxPre).toBeGreaterThan(idxTask);
-      expect(idxSteer).toBeGreaterThan(idxPre);
-      expect(idxPost).toBeGreaterThan(idxSteer);
-      expect(texts[idxPre]).not.toContain("已切换到轻量方案继续执行");
-      expect(texts[idxPost]).not.toContain("前期分析进行中");
+    // One reply card for the turn, with the steer inside it and not as a
+    // separate row after the reply. Live, it sits between the text streamed
+    // before it was taken and the text after; finished, above the final answer.
+    const assertInside = async (page: Page, receipt: string, live: boolean) => {
+      await expect(page.locator("article[data-message-id]")).toHaveCount(2);
+      const reply = page.locator("article.message.bot");
+      await expect(reply).toHaveCount(1);
+      const steer = reply.locator(".run-steer");
+      await expect(steer).toHaveCount(1);
+      await expect(steer).toContainText("改用轻量方案");
+      await expect(steer.getByText(receipt, { exact: true })).toBeVisible();
+      await expect(page.locator("article.message.user")).not.toContainText("改用轻量方案");
+      const post = reply.locator(".native-run-prose .card-text").filter({ hasText: "已切换到轻量方案继续执行" });
+      await expect(post).toHaveCount(1);
+      const steerBox = (await steer.boundingBox())!, postBox = (await post.boundingBox())!;
+      expect(steerBox.y + steerBox.height).toBeLessThanOrEqual(postBox.y + 1);
+      if (live) {
+        const pre = reply.locator(".native-run-prose .card-text").filter({ hasText: "前期分析进行中" });
+        const preBox = (await pre.boundingBox())!;
+        expect(preBox.y + preBox.height).toBeLessThanOrEqual(steerBox.y + 1);
+      }
     };
 
     await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("先做完整分析");
@@ -304,35 +317,27 @@ test("steered follow-up streams below the steer message live, after reload, and 
     if (!await steerBtn.isVisible()) await desktop.getByRole("button", { name: "更多聊天操作", exact: true }).click();
     await steerBtn.click();
     for (const page of [desktop, phone]) {
-      await expect(page.getByText("CLI 已接收引导", { exact: true })).toBeVisible();
+      await expect(page.locator("article.message.bot .run-steer").getByText("CLI 已接收引导", { exact: true })).toBeVisible();
+      // The reply keeps running in the same card: not sealed, no second card.
+      await expect(page.locator("article.message.bot")).toHaveCount(1);
+      await expect(page.getByRole("button", { name: "停止当前轮次", exact: true }).first()).toBeVisible();
     }
-    // Before OMP confirms adoption, no premature continuation card is created.
-    await expect(desktop.locator("[data-message-id]")).toHaveCount(3);
     confirmSteerApplied?.();
-    for (const page of [desktop, phone]) {
-      await expect(page.getByText("补充已进入模型上下文", { exact: true })).toBeVisible();
-    }
-
-    // Stream follow-up while the turn is STILL LIVE and verify live DOM order on desktop + mobile.
     await emitPostSteer?.();
-    for (const page of [desktop, phone]) {
-      await expect(page.locator("[data-message-id]").getByText("已切换到轻量方案继续执行", { exact: true })).toBeVisible();
-      await assertOrder(page);
-    }
+    for (const page of [desktop, phone]) await assertInside(page, "补充已进入模型上下文", true);
 
     finishTurn();
     for (const page of [desktop, phone]) {
       await expect(page.getByRole("button", { name: "停止当前轮次", exact: true })).toHaveCount(0, { timeout: 10_000 });
-      await assertOrder(page);
+      await assertInside(page, "补充已进入模型上下文", false);
     }
 
-    // Reload both desktop and phone to verify persisted order matches live order.
+    // The same view after a reload, from the stored records.
     for (const page of [desktop, phone]) {
       await page.reload();
       await expect((page.viewportSize()?.width ?? 1360) <= 760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
       await select(page, chat.title);
-      await expect(page.locator("[data-message-id]").getByText("已切换到轻量方案继续执行", { exact: true })).toBeVisible();
-      await assertOrder(page);
+      await assertInside(page, "补充已进入模型上下文", false);
     }
   } finally {
     finishTurn();

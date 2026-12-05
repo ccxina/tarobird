@@ -3666,7 +3666,10 @@ export class HubServer {
           if (connection && (connection.designOpen || openSteerContext || storedWorkbench?.workbenchContextOmitted) && outcome.outcome !== "rejected") {
             for (const parent of runSource ? [runSource] : await this.liveRunSources(botId, conversationId)) if (parent !== message.id && await this.liveRunSource(botId, conversationId, parent, connection)) await this.store.bindRunInput(parent, message.id);
           }
-          await reply(200, await this.store.finishSteering(message.id, outcome)); return;
+          // The turn that took this input: the App shows the input inside that
+          // turn's reply. Recorded only for an accepted input bound to another record.
+          const turn = outcome.outcome === "accepted" && runSource && runSource !== message.id ? { sourceMessageId: runSource } : {};
+          await reply(200, await this.store.finishSteering(message.id, { ...outcome, ...turn })); return;
         } finally { if (connection && --flight.calls <= 0 && this.steersInFlight.get(message.id) === flight) this.steersInFlight.delete(message.id); }
       }
       if (route === "/api/avatars" && req.method === "GET") { await reply(200, await this.avatars.list(userId, session)); return; }

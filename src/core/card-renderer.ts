@@ -787,6 +787,16 @@ function streamTextElementId(index: number): string {
   return `md_${index}`;
 }
 
+/** How many streamed text elements (md_0, md_1, …) the live card shows now:
+ * an owner's steer taken at this moment belongs right after them. */
+export function streamTextCount(state: CoreRunState, locale: Locale): number {
+  let count = 0;
+  for (const group of groupBlocks(state.blocks)) {
+    if (group.kind === "text" && cleanCardText(group.content, locale, { streaming: true, sources: state.webSources })) count++;
+  }
+  return count;
+}
+
 function matchingStreamAnswerId(state: CoreRunState, answer: string, locale: Locale): string | undefined {
   // The App keys card elements by ID. Retain a matching streamed answer when
   // the process panels fold, instead of unmounting thousands of parsed nodes

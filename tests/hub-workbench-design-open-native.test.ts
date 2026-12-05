@@ -76,7 +76,9 @@ describe('design.open source for native inputs', () => {
     const record = await first.answer();
     const meta = await hub.store.db.get<{ value: string }>('SELECT value FROM meta WHERE key=?', [`workbench-context:${record.id}`]);
     expect(JSON.parse(meta!.value)).toEqual(closed('phone'));
-    expect(JSON.stringify(record.blocks)).not.toContain('sourceMessageId');
+    // The receipt records only the turn that took the input (shown inside that turn's reply), never the opener.
+    expect(record.blocks.find((block: { type: string }) => block.type === 'steering')).toMatchObject({ outcome: 'accepted', sourceMessageId: run });
+    expect(JSON.stringify(record.blocks)).not.toContain('opener');
     phone.peer.send({ type: 'workbench.unregister', windowId: 'phone-opener' });
     await until(async () => (await (await fetch(`${hub.url}/api/conversations/${conversationId}/workbench/targets`, { headers: { Authorization: `Bearer ${phone.token}` } })).json()).length === 1 || undefined);
     const retry = await steer({ requestId: 'n1-input', workbench: closed('phone') }, phone.token);

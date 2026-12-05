@@ -13,6 +13,7 @@ import { GroupRemoteReceipts, type GroupRemoteReceipt } from "./GroupRemoteRecei
 import { UserReplyStatus } from "./UserReplyStatus.js";
 import type { UserReply } from "./user-reply-status.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
+import { RunSteersContext } from "./run-steers-context.js";
 import { formatMessageTime } from "./conversation-inbox.js";
 import { messageExcerpt } from "./MessageReference.js";
 import { isAgentBusRecord } from "./agent-bus-record.js";
@@ -65,6 +66,8 @@ export type WorkspaceMessageRowProps = {
   referenceAuthor?: string;
   referenceAvailable: boolean;
   backgroundGroup?: BackgroundTaskGroupModel;
+  /** The owner's steers this reply card shows inside it (see foldRunSteers). */
+  runSteers?: readonly Message[];
   userReplies?: UserReply[];
   remoteReceipts?: readonly GroupRemoteReceipt[];
   labels: ReadonlyMap<string, string>;
@@ -121,6 +124,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   referenceAuthor,
   referenceAvailable,
   backgroundGroup,
+  runSteers,
   userReplies,
   remoteReceipts,
   labels,
@@ -296,16 +300,18 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
                 focusRequest={focusRequest}
               />
             ) : (
-              <ConversationMessageContent
-                focusRequest={focusRequest}
-                message={message}
-                original={original}
-                referenceAuthor={referenceAuthor}
-                referenceAvailable={referenceAvailable}
-                scheduledName={scheduledName}
-                connection={connection}
-                locate={onLocate}
-              />
+              <RunSteersContext.Provider value={runSteers}>
+                <ConversationMessageContent
+                  focusRequest={focusRequest}
+                  message={message}
+                  original={original}
+                  referenceAuthor={referenceAuthor}
+                  referenceAvailable={referenceAvailable}
+                  scheduledName={scheduledName}
+                  connection={connection}
+                  locate={onLocate}
+                />
+              </RunSteersContext.Provider>
             )}
           </WidgetComposeProvider>
           {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}/>}
