@@ -106,3 +106,39 @@ test("pages active group requests by their exact source without repeating or ski
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("bounds reads through disabled cards and follows empty pages to an old authorized approval", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-group-attention-bounds-"));
+  const store = await HubStore.open(root);
+  try {
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('writer','Writer','fixture')");
+    await store.db.run("INSERT INTO users(id,name,role) VALUES('viewer','Viewer','member')");
+    const group = await store.createConversation("owner", ["writer"], "Group", "bounded", { type: "group" });
+    const topic = await store.createConversation("owner", [], "Visible topic", "visible", { parentId: group.id });
+    const privateTopic = await store.createConversation("owner", [], "Private topic", "private", { parentId: group.id });
+    for (const room of [group, topic]) await store.db.run("INSERT INTO conversation_members VALUES(?,'user','viewer',0)", [room.id]);
+    const old = await store.publishBotMessage("writer", { conversationId: topic.id, blocks: [approval()], status: "complete" });
+    const forbidden = await store.publishBotMessage("writer", { conversationId: privateTopic.id, blocks: [approval()], status: "complete" });
+    await store.db.run(`WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<512)
+      INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,created_at)
+      SELECT printf('disabled_%03d',n),?,?, 'bot',?,'complete',1,? FROM rows`,
+    [topic.id, "writer", JSON.stringify([approval(true)]), old.createdAt - 1]);
+    await store.db.run(`WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<2000)
+      INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,created_at)
+      SELECT printf('ordinary_%04d',n),?,?,'bot',?,'complete',1,? FROM rows`,
+    [topic.id, "writer", JSON.stringify([{ type: "text", text: "Ordinary output" }]), old.createdAt + 1]);
+
+    let page = await readGroupAttention(store, "viewer", group.id, {});
+    for (let n = 1; n <= 8; n++) {
+      expect(page).toEqual({ groupId: group.id, items: [], next: { afterAt: old.createdAt - 1, afterId: `disabled_${String(n * 64).padStart(3, "0")}` } });
+      page = await readGroupAttention(store, "viewer", group.id, page.next);
+    }
+    expect(page.items.map(entry => entry.messageId)).toEqual([old.id]);
+    expect(page.next).toBeUndefined();
+    expect(await readGroupAttentionCard(store, "viewer", group.id, old.id)).toMatchObject({ message: { id: old.id } });
+    await expect(readGroupAttentionCard(store, "viewer", group.id, forbidden.id)).rejects.toMatchObject({ status: 404 });
+  } finally {
+    await store.db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

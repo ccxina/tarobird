@@ -463,6 +463,11 @@ CREATE TABLE IF NOT EXISTS group_handoff_stops (
 ) WITHOUT ROWID;
 `;
 
+// Superset of the native card classifier. The partial index keeps ordinary
+// conversation history out of the approval list's keyset scans.
+export const GROUP_ATTENTION_CANDIDATE_PREDICATE = `author_type='bot' AND
+  (instr(blocks_json,'"askq_submit"') > 0 OR instr(blocks_json,'"approval"') > 0 OR instr(blocks_json,'"ask_user_question"') > 0)`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS run_journal (
  message_id TEXT NOT NULL, run_id TEXT NOT NULL, bot_id TEXT NOT NULL,
@@ -607,6 +612,8 @@ CREATE TRIGGER IF NOT EXISTS push_outbox_receipt_guard BEFORE INSERT ON push_out
 CREATE INDEX IF NOT EXISTS action_deliveries_pending ON action_deliveries(bot_id,status,created_at);
 CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT, kind TEXT NOT NULL, detail_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id,created_at);
+CREATE INDEX IF NOT EXISTS messages_group_attention ON messages(conversation_id,created_at,id)
+  WHERE ${GROUP_ATTENTION_CANDIDATE_PREDICATE};
 -- Ticket settlement checks one input's replies repeatedly, not the worker
 -- conversation's full history. Keep the result order in the same small range.
 CREATE INDEX IF NOT EXISTS messages_bot_replies ON messages(conversation_id,reply_to,author_id,created_at,id) WHERE author_type='bot' AND status!='deleted';
