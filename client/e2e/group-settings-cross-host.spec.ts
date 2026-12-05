@@ -310,11 +310,17 @@ test("the @ picker writes a remote member's label, not its member key, and still
   const { hub, peer, group, member } = await fixture(root);
   try {
     // An older picker stored the member key itself in the message text.
-    await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "older_picker_key", text: `@${member.memberKey} 旧版提及`, mentions: [], attachments: [] });
+    const { message: olderMessage } = await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "older_picker_key", text: `@${member.memberKey} 旧版提及`, mentions: [], attachments: [] });
+    // A Bot reply and an owner quote both show an excerpt of that message.
+    const reply = await hub.store.publishBotMessage("alpha", { conversationId: group.id, replyTo: olderMessage.id, blocks: [{ type: "text", text: "已收到旧版提及" }] });
+    const { message: quoting } = await hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "quote_older_picker_key", text: "引用旧版提及", replyTo: olderMessage.id, mentions: [], attachments: [] });
     await pairAndOpenGroup(page, hub, group.title);
-    const older = page.locator("article.message").filter({ hasText: "旧版提及" });
-    await expect(older).toContainText("@远端助手 · 示例远端 旧版提及");
-    await expect(older).not.toContainText("remote:");
+    const row = (id: string) => page.locator(`[data-message-id="${id}"]`);
+    await expect(row(olderMessage.id)).toContainText("@远端助手 · 示例远端 旧版提及");
+    await expect(row(olderMessage.id)).not.toContainText("remote:");
+    await expect(row(reply.id).getByRole("button", { name: "查看回复对应的消息", exact: true })).toHaveText("回复：@远端助手 · 示例远端 旧版提及");
+    await expect(row(quoting.id).locator(".message-reference")).toContainText("@远端助手 · 示例远端 旧版提及");
+    for (const id of [reply.id, quoting.id]) await expect(row(id)).not.toContainText("remote:");
     const composer = page.getByRole("textbox", { name: "消息", exact: true });
     await composer.fill("@远端");
     await page.getByRole("button", { name: "远端助手 · 示例远端", exact: true }).click();

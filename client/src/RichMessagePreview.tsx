@@ -1,9 +1,10 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Image as ImageIcon, Mic } from "lucide-react";
 import type { Message } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 import { MarkdownText } from "./MarkdownText.js";
+import { GroupMentionLabelsContext, displayGroupMentionKeys } from "./group-mention-labels.js";
 import { messagePreview, type PreviewAttachment } from "./message-preview.js";
 import { useAttachment } from "./use-attachment.js";
 import { formatFileLimit } from "./files.js";
@@ -17,6 +18,7 @@ function PreviewImage({ item, connection }: { item: PreviewAttachment; connectio
 
 export function RichMessagePreview({ message, connection }: { message: Message; connection: HubConnection }) {
   useLocale();
+  const mentionLabels = useContext(GroupMentionLabelsContext);
   const preview = useMemo(() => messagePreview(message), [message]);
   const [expanded, setExpanded] = useState(false), [overflow, setOverflow] = useState(false);
   const viewport = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null), id = useId();
@@ -29,7 +31,7 @@ export function RichMessagePreview({ message, connection }: { message: Message; 
   }, [expanded, preview]);
   return <div className={`rich-message-preview${expanded ? " is-expanded" : ""}${overflow && !expanded ? " is-clipped" : ""}`}>
     {preview.text && <div ref={viewport} id={id} className="rich-preview-viewport" tabIndex={expanded ? 0 : undefined} role={expanded ? "region" : undefined} aria-label={expanded ? t("消息内容预览") : undefined}>
-      <div ref={content} className="rich-preview-content"><MarkdownText text={preview.text} preview/></div>
+      <div ref={content} className="rich-preview-content"><MarkdownText text={displayGroupMentionKeys(preview.text, mentionLabels)} preview/></div>
     </div>}
     {!!preview.attachments.length && <div className="rich-preview-attachments">{(expanded ? preview.attachments : preview.attachments.slice(0, 3)).map((item, i) => <div className={`rich-preview-attachment ${item.type}`} key={item.id} title={item.name}>
       {item.type === "image" && i < 3 ? <PreviewImage item={item} connection={connection}/> : item.type === "image" ? <ImageIcon size={16}/> : item.type === "audio" ? <Mic size={16}/> : <FileTypeIcon name={item.name} mime={item.mime} size={22}/>}
