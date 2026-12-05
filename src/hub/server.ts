@@ -3779,9 +3779,19 @@ export class HubServer {
         await reply(200, await readGroupWorkItems(this.store, userId, groupItemsRoute[1]!, Object.fromEntries(url.searchParams), validateInQueue));
         return;
       }
+      const groupAttentionRoute = route.match(/^\/api\/groups\/([A-Za-z0-9_-]+)\/attention(?:\/([A-Za-z0-9_-]+))?$/);
+      if (groupAttentionRoute && req.method === "GET") {
+        const { readGroupAttention, readGroupAttentionCard } = await import("./group-attention.js");
+        const groupId = groupAttentionRoute[1]!, messageId = groupAttentionRoute[2];
+        const data = messageId ? await readGroupAttentionCard(this.store, userId, groupId, messageId, validateInQueue)
+          : await readGroupAttention(this.store, userId, groupId, Object.fromEntries(url.searchParams), validateInQueue);
+        await reply(200, data);
+        return;
+      }
       const groupRoomActivityRoute = route.match(/^\/api\/groups\/([A-Za-z0-9_-]+)\/rooms\/([A-Za-z0-9_-]+)\/activity$/);
       if (groupRoomActivityRoute && req.method === "GET") {
-        await reply(200, await this.crossHostGroups.roomActivity(userId, groupRoomActivityRoute[1]!, groupRoomActivityRoute[2]!, validateInQueue));
+        const discussionId = idSchema.optional().parse(url.searchParams.get("discussion") ?? undefined);
+        await reply(200, await this.crossHostGroups.roomActivity(userId, groupRoomActivityRoute[1]!, groupRoomActivityRoute[2]!, validateInQueue, discussionId));
         return;
       }
       const groupRoomsRoute = route.match(/^\/api\/groups\/([A-Za-z0-9_-]+)\/rooms$/);

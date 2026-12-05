@@ -36,7 +36,6 @@ type PeerOutbox = { claimed_at: number | null; contacted_at: number | null; stop
 type PeerRequest = { runId: string; turnId: string; target: PeerSpeaker; input: GroupDiscussionPeerRequest };
 type Options = { designatedCapable?: boolean; remoteSpeakersCapable?: boolean };
 const PEER_INITIAL_CONTACT_MS = 20_000;
-const PEER_MAX_TURN_MS = 15 * 60_000;
 const PEER_STOP_MS = 15_000;
 type Proposal = { id: string; botId: string; text: string; turnId: string };
 type RunRow = {
@@ -474,8 +473,10 @@ export class HubGroupDiscussions {
       return;
     }
     if (!row.claimed_at && run.status !== "running") return;
-    const timedOut = !!row.claimed_at && (time - row.claimed_at >= PEER_MAX_TURN_MS ||
-      (row.contacted_at ? time - row.contacted_at >= GROUP_DISCUSSION_PEER_LEASE_MS : time - row.claimed_at >= PEER_INITIAL_CONTACT_MS));
+    // Valid status receipts renew contact even while the speaker is waiting
+    // for approval. The lease bounds silence, not the lifetime of a live turn.
+    const timedOut = !!row.claimed_at && (row.contacted_at
+      ? time - row.contacted_at >= GROUP_DISCUSSION_PEER_LEASE_MS : time - row.claimed_at >= PEER_INITIAL_CONTACT_MS);
     const stopping = !!(turn.stop_requested || !available || timedOut || row.stop_at);
     if (stopping && row.stop_at && time - row.stop_at >= PEER_STOP_MS) {
       await this.finishPeerTurn(run, turn, !available ? "unavailable" : row.contacted_at ? "remote_timeout" : "remote_unreachable", work);
@@ -548,7 +549,7 @@ export class HubGroupDiscussions {
       throw new HubError("group_discussion_peer_scope_mismatch", 403);
     }
     const relay = await this.db.get<PeerOutbox>("SELECT claimed_at,stop_at FROM group_discussion_peer_outbox WHERE turn_id=?", [turn.id]);
-    if (!relay?.claimed_at || relay.stop_at || Date.now() - relay.claimed_at >= PEER_MAX_TURN_MS)
+    if (!relay?.claimed_at || relay.stop_at)
       throw new HubError("group_discussion_peer_scope_mismatch", 403);
     await this.store.requireMember(run.created_by, run.conversation_id);
     return { run, turn };

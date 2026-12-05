@@ -111,8 +111,7 @@ for (const phone of [false, true]) {
         const latest = async (taskId: string) => (await hub.store.db.get<{ line_message_id: string }>(
           `SELECT handoff.line_message_id FROM group_project_task_steps step JOIN group_handoffs handoff ON handoff.id=step.handoff_id
            WHERE step.task_id=? ORDER BY handoff.rowid DESC LIMIT 1`, [taskId]))!;
-        await reply("lead", request, "[task] @文案 起草发布说明
-[task] @测试 检查登录");
+        await reply("lead", request, "[task] @文案 起草发布说明\n[task] @测试 检查登录");
         const tasks = await hub.store.db.all<{ id: string; worker_key: string }>(
           "SELECT id,worker_key FROM group_project_tasks WHERE input_id=? ORDER BY worker_key", [request]);
         expect(tasks.map(task => task.worker_key)).toEqual(["local:tester", "local:writer"]);
@@ -138,7 +137,7 @@ for (const phone of [false, true]) {
         await screenshot("items");
         await work.getByRole("button", { name: "查看本阶段回复", exact: true }).click();
         await expect(dialog).toBeHidden();
-        await expect(page.getByText("验收通过。", { exact: true })).toBeVisible();
+        await expect(page.getByRole("main").getByText("验收通过。", { exact: true })).toBeVisible();
 
         const approval = await hub.store.publishBotMessage("lead", { conversationId: group.id, replyTo: request, status: "complete",
           blocks: [{ type: "card", title: "确认查看登录日志", elements: [{ type: "button", text: "允许此次", actionId: "allow", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }] }] });

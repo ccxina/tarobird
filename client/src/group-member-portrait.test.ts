@@ -1,3 +1,4 @@
+import { scheduledSpeakerName } from "./group-recipient-options.js";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { GroupMemberSession } from "../../src/client-protocol/group-members.js";
@@ -52,4 +53,13 @@ describe("speaking order", () => {
     expect(unscheduledRemoteMembers(["alpha"], [member({}), remote]).map(value => value.memberKey)).toEqual([remote.memberKey]);
     expect(unscheduledRemoteMembers(["alpha", remote.memberKey], [member({}), remote])).toEqual([]);
   });
+});
+
+it("shows the scheduled speaker from the correct host when two Bots share an ID", () => {
+  const key = "remote:peer:writer";
+  const members = [{ id: "writer", label: "Local editor" }, { id: key, label: "Peer reviewer" }];
+  expect(scheduledSpeakerName("writer", [key], members)).toBe("Peer reviewer");
+  expect(scheduledSpeakerName("writer", ["local:writer"], members)).toBe("Local editor");
+  expect(scheduledSpeakerName("writer", [key], members.slice(0, 1), [{ botId: key, name: "Earlier peer" }])).toBe("Earlier peer");
+  expect(scheduledSpeakerName("writer", [key], members.slice(0, 1))).toBe("writer");
 });

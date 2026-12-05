@@ -1103,10 +1103,11 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     failReply = false;
     await b.hub.store.db.run("UPDATE group_mail_inbox SET reply_next_at=0 WHERE request_id=?", [pendingInbox!.request_id]);
     await b.hub.crossHostGroups.flushPendingReplies();
-    const afterFlush = await b.hub.store.db.get<{ reply_forwarded: number }>(
-      "SELECT reply_forwarded FROM group_mail_inbox WHERE request_id=?",
-      [pendingInbox!.request_id],
-    );
+    // The background flusher may already own this pass. Wait for its
+    // durable receipt before asserting the result and counting public replies.
+    const afterFlush = await waitFor(() => b.hub.store.db.get<{ reply_forwarded: number }>(
+      "SELECT reply_forwarded FROM group_mail_inbox WHERE request_id=?", [pendingInbox!.request_id],
+    ), row => row?.reply_forwarded === 1);
     expect(afterFlush?.reply_forwarded).toBe(1);
     const allRemoteMsgs = await a.hub.store.db.all<{ id: string }>(
       "SELECT id FROM messages WHERE conversation_id=? AND bot_source_json IS NOT NULL",

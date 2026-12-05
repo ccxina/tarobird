@@ -4,14 +4,21 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, groupDiscussionViewSchema } from "../src/client-protocol/group-discussion.js";
-import { GROUP_DISCUSSION_PEER_ROUTE } from "../src/client-protocol/group-discussion-peer.js";
+import type { CardElement } from "../src/client-protocol/index.js";
+import {
+  GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MAX_STEPS, GROUP_DISCUSSION_PROPOSAL_LIMIT, GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY,
+  GROUP_DISCUSSION_SUMMARY_LIMIT, GROUP_DISCUSSION_TEXT_LIMIT, groupDiscussionViewSchema, type GroupDiscussionDispatch,
+} from "../src/client-protocol/group-discussion.js";
+import {
+  GROUP_DISCUSSION_PEER_MAX_FILES, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerRequestSchema,
+} from "../src/client-protocol/group-discussion-peer.js";
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
 import { attachGateway } from "../src/gateway/service.js";
 import { hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
+import { MAX_GROUP_MAIL_REQUEST_BYTES } from "../src/hub/group-cross-host.js";
 import { omitWorkerCapabilities } from "./helpers/gateway-worker-capabilities.js";
 
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -39,6 +46,7 @@ async function connect(side: Awaited<ReturnType<typeof hubFixture>>, name: strin
       url: side.hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: run } });
     cleanup.push(() => gateway.disconnect());
     await expect.poll(async () => (await side.hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id=?", [botId]))?.online).toBe(1);
+    return gateway;
   } finally { hello?.mockRestore(); }
 }
 
@@ -47,7 +55,7 @@ async function groupFixture(local: CoreBridgeLike["handleAuthorizedMessage"], re
   a.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "Receiver", publicKey: b.hub.auth.publicKey, url: b.hub.url });
   b.hub.crossHostGroups.registerPeer({ hostId: "peer_a", hostName: "Sender", publicKey: a.hub.auth.publicKey, url: a.hub.url });
   await connect(a, "Local Speaker", local);
-  await connect(b, "Remote Speaker", remote, legacy);
+  const receiver = await connect(b, "Remote Speaker", remote, legacy);
   await b.hub.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "speaker");
   const group = await a.hub.store.createConversation("owner", ["speaker"], "Research", "group_peer", { type: "group" });
   const old = await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "before_join", text: "Previously public background", attachments: [] });
@@ -60,7 +68,7 @@ async function groupFixture(local: CoreBridgeLike["handleAuthorizedMessage"], re
     return (await a.hub.groupDiscussions.view("owner", room.id)).settings.revision;
   }
   const view = async () => groupDiscussionViewSchema.parse(await a.hub.groupDiscussions.view("owner", room.id)).run;
-  return { a, b, group, room, member, old, configure, view };
+  return { a, b, group, room, member, old, receiver, configure, view };
 }
 
 async function upload(hub: HubServer, conversationId: string, name: string, content: string) {
@@ -74,6 +82,39 @@ async function upload(hub: HubServer, conversationId: string, name: string, cont
 const position = (text: string, stance: object) => ({ text: text + "\n\n```group_stance\n" + JSON.stringify(stance) + "\n```" });
 const proposal = { stance: "propose", proposal: "Approve the specific plan.", summary: "proposed" };
 const agree = { stance: "agree", proposalId: "P1", summary: "agreed" };
+
+it("admits the full signed file manifest and bounds even heavily escaped scheduled context inside the mail limit", () => {
+  // An isolated UTF-16 surrogate expands to six bytes in JSON, the worst
+  // per-code-unit expansion even before the store normalizes UTF-8 strings.
+  const escaped = (units: number) => "\ud800".repeat(units);
+  const id = "a".repeat(128);
+  const speaker = { name: escaped(256), botId: `remote:${id}:${"b".repeat(124)}` };
+  const context: GroupDiscussionDispatch = {
+    v: 1, runId: id, turnId: id, conversationId: id, mode: "sequential", stage: "discussion", round: 5, maxRounds: 5,
+    position: 0, attempt: GROUP_DISCUSSION_MAX_STEPS, self: speaker, participants: Array(GROUP_DISCUSSION_MAX_MEMBERS).fill(speaker),
+    topic: escaped(GROUP_DISCUSSION_TEXT_LIMIT), topicAttachments: Array(16).fill(escaped(256)), topicQuote: escaped(4000), remainingRounds: 0,
+    // The scheduler budgets 40,000 characters across all references, ten
+    // notes of 2000 characters, and 24,000 wire bytes of prior room history.
+    references: Array.from({ length: GROUP_DISCUSSION_MAX_STEPS }, (_, index) => ({
+      ...speaker, round: 5, truncated: true,
+      text: escaped(Math.floor(40_000 / GROUP_DISCUSSION_MAX_STEPS) + Number(index < 40_000 % GROUP_DISCUSSION_MAX_STEPS)),
+    })),
+    positions: Array(GROUP_DISCUSSION_MAX_MEMBERS).fill({ ...speaker, stance: "disagree", proposalId: escaped(16), summary: escaped(GROUP_DISCUSSION_SUMMARY_LIMIT) }),
+    proposal: { ...speaker, id: "P1", text: escaped(GROUP_DISCUSSION_PROPOSAL_LIMIT) },
+    notes: Array(10).fill(escaped(2000)), roomHistory: [],
+  };
+  const files = Array.from({ length: GROUP_DISCUSSION_PEER_MAX_FILES }, (_, index) => ({
+    id: String(index).padStart(128, "f"), name: escaped(255), mime: `application/${"a".repeat(116)}`,
+    sha256: "0".repeat(64), size: Number.MAX_SAFE_INTEGER, recording: false,
+  }));
+  const packet = groupDiscussionPeerRequestSchema.parse({
+    action: "deliver", binding: { botId: "b".repeat(124), groupId: id, conversationId: id, runId: id, turnId: id, sessionId: id },
+    groupTitle: escaped(256), context, files,
+  });
+  expect(packet).toMatchObject({ files });
+  expect(files).toHaveLength(16 + 64 + 16);
+  expect(Buffer.byteLength(JSON.stringify(packet)) + 24_000).toBeLessThan(MAX_GROUP_MAIL_REQUEST_BYTES);
+});
 
 describe("scheduled discussions across two Hubs", () => {
   it("delivers them in order through actual Gateways, attributes identical IDs to distinct speakers and reaches consensus", async () => {
@@ -239,6 +280,87 @@ describe("scheduled discussions across two Hubs", () => {
       }
     } finally { release(); }
   }, 15_000);
+
+  it("renews an approval-waiting peer turn beyond fifteen minutes and across a coordinator restart", async () => {
+    let decision: string | undefined, remoteInvocations = 0;
+    const env = await groupFixture(
+      async () => position("Local accepts the approved proposal", agree),
+      async input => {
+        remoteInvocations++;
+        decision = (await input.onApprovalRequest!({ engine: "codex", toolName: "Bash", toolInput: { command: "echo fixture" } })).behavior;
+        const output = path.join(input.requestOutputDir!, "after-approval.txt");
+        await mkdir(path.dirname(output), { recursive: true });
+        await writeFile(output, "Result from an approved remote turn");
+        const artifact = await input.appPlatformTools!.call({ name: "app_send_file", callId: "long_approval_output", sessionId: "long_approval_session",
+          arguments: { path: output, kind: "file" }, abortSignal: new AbortController().signal });
+        expect(JSON.parse(artifact.text)).toMatchObject({ delivered: true });
+        return position("Remote proposed after approval", proposal);
+      },
+    );
+    const revision = await env.configure("sequential", 1, true);
+    const run = (await env.a.hub.groupDiscussions.start("owner", env.room.id, {
+      requestId: "start_long_approval", revision, text: "Check a long-running approval",
+    })).run!;
+    const turnId = run.steps[0]!.id;
+    await expect.poll(env.view, { timeout: 9000 }).toMatchObject({
+      status: "running", steps: [{ id: turnId, status: "running", attention: "approval" }],
+    });
+    const activity = (reader: string, discussionId?: string) => env.a.hub.crossHostGroups.roomActivity(reader, env.group.id, env.room.id, undefined, discussionId);
+    expect((await activity("owner")).discussionBindings).toBeUndefined();
+    expect((await activity("owner", run.id)).discussionBindings).toEqual([{
+      stepId: turnId, memberKey: env.member.memberKey, kind: "remote", botId: env.member.botId, hostId: env.member.hostId,
+      hostPublicKey: env.b.hub.auth.publicKey, sessionId: env.member.sessionId,
+    }]);
+    expect((await activity("owner", "unrelated_discussion")).discussionBindings).toEqual([]);
+    await env.a.hub.store.db.run("INSERT INTO users(id,name,role) VALUES('discussion_reader','Reader','member')");
+    await env.a.hub.store.db.run("INSERT INTO conversation_members VALUES(?,'user','discussion_reader',0)", [env.room.id]);
+    expect((await activity("discussion_reader", run.id)).discussionBindings).toEqual([]);
+    const readContact = () => env.a.hub.store.db.get<{ contacted_at: number; stop_at: number | null }>(
+      "SELECT contacted_at,stop_at FROM group_discussion_peer_outbox WHERE turn_id=?", [turnId]);
+    const readLease = () => env.b.hub.store.db.get<{ lease_until: number; stop_requested: number }>(
+      "SELECT lease_until,stop_requested FROM group_discussion_peer_inbox WHERE turn_id=?", [turnId]);
+    const lastContact = (await readContact())!.contacted_at;
+    const latestLease = (await readLease())!.lease_until;
+
+    // Age only the start timestamp to simulate many successful renewals.
+    // The live worker, approvals, signing clock and last peer contact stay real.
+    await env.a.hub.store.db.run("UPDATE group_discussion_peer_outbox SET claimed_at=?,poll_after=0 WHERE turn_id=?",
+      [Date.now() - 16 * 60_000, turnId]);
+    const previousHost = env.a.hub;
+    const port = Number(new URL(previousHost.url).port);
+    await previousHost.close();
+    env.a.hub = await HubServer.start({ stateDir: env.a.stateDir, port });
+    cleanup.push(() => env.a.hub.close());
+    expect(env.a.hub.auth.publicKey).toBe(previousHost.auth.publicKey);
+    env.a.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "Receiver", publicKey: env.b.hub.auth.publicKey, url: env.b.hub.url });
+
+    await expect.poll(async () => (await readContact())?.contacted_at, { timeout: 5000 }).toBeGreaterThan(lastContact);
+    expect(await readContact()).toMatchObject({ stop_at: null });
+    const lease = (await readLease())!;
+    expect(lease.lease_until).toBeGreaterThan(latestLease);
+    expect(lease.stop_requested).toBe(0);
+    expect(await env.view()).toMatchObject({ status: "running", steps: [{ id: turnId, attention: "approval" }] });
+
+    const buttons = (elements: CardElement[]): CardElement[] => elements.flatMap(element =>
+      element.type === "button" ? [element] : buttons(element.children ?? []));
+    const room = await env.b.hub.store.snapshot("owner", env.member.sessionId);
+    const approval = room.messages.flatMap(message => message.blocks.flatMap(block => block.type === "card"
+      ? buttons(block.elements).filter(button => button.value?.decision === "allow_once").map(button => ({ message, button })) : [])).at(0)!;
+    expect(approval).toBeDefined();
+    await env.receiver.transport.onCall!("interaction", {
+      receiptId: "long_approval", conversationId: env.member.sessionId, messageId: approval.message.id,
+      userId: "owner", actionId: approval.button.actionId!, value: approval.button.value!, values: {},
+    });
+    await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ status: "completed", outcome: "consensus" });
+    expect(decision).toBe("allow");
+    expect(remoteInvocations).toBe(1);
+    expect((await env.view())?.steps[0]).toMatchObject({ id: turnId, text: "Remote proposed after approval", attempt: 1, result: "answered" });
+    expect((await activity("owner", run.id)).discussionBindings).toEqual([]);
+    const result = await env.a.hub.store.db.get<{ id: string }>(`SELECT a.id FROM messages m JOIN message_attachments ma ON ma.message_id=m.id
+      JOIN attachments a ON a.id=ma.attachment_id WHERE m.reply_to=? AND a.name='after-approval.txt'`, [run.steps[0]!.inputMessageId!]);
+    const artifact = await env.a.hub.attachments.download({ userId: "owner" }, result!.id);
+    expect(await readFile(artifact.path, "utf8")).toBe("Result from an approved remote turn");
+  }, 20_000);
 
   it("stops the actual remote engine input and ignores its late output", async () => {
     let entered = false, stopped = false;

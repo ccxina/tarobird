@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { addGlobalListener } from "./global-event-hub.js";
 import { Check, ChevronRight, ListOrdered, LoaderCircle, MessageSquare, MessagesSquare, Paperclip, Pause, Play, Settings2, Square, UserCheck } from "lucide-react";
 import { groupDiscussionActive, groupDiscussionViewSchema, groupDiscussionStepSchema, GROUP_DISCUSSION_TEXT_LIMIT, hasVisibleGroupText, type GroupDiscussionAction, type GroupDiscussionRun, type GroupDiscussionStep, type GroupDiscussionView } from "../../src/client-protocol/group-discussion.js";
-import { groupMembersStateSchema, type GroupMemberSession } from "../../src/client-protocol/group-members.js";
+import { groupMembersStateSchema, type GroupMemberSession, type GroupRoomActivity } from "../../src/client-protocol/group-members.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
@@ -10,6 +10,7 @@ import { GROUP_REMOTE_SPEAKERS_CAPABILITY } from "../../src/client-protocol/grou
 import { GroupDefaultReplies } from "./GroupDefaultReplies.js";
 import { GroupSettings } from "./GroupSettings.js";
 import { DiscussionParticipants } from "./DiscussionParticipants.js";
+import { useRemoteMemberSession } from "./group-session-navigation.js";
 import { GroupMemberAvatar } from "./GroupMemberAvatar.js";
 import { MarkdownText } from "./MarkdownText.js";
 import { HubHttpError } from "./http-error.js";
@@ -45,12 +46,20 @@ function runLabel(run: GroupDiscussionRun): string {
   return speaker ? t("{0} 正在发言", speaker) : t("正在准备下一位发言");
 }
 /** Owns UI/read-back only. The Hub owns scheduling, ordering and termination. */
-export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, activityChanged, participants, participantNames }: {
+function RemoteDiscussionAttention({ connection, binding, name }: {
+  connection: HubConnection; binding: NonNullable<GroupRoomActivity["discussionBindings"]>[number]; name: string;
+}) {
+  const open = useRemoteMemberSession(connection, binding);
+  return open ? <button type="button" onClick={open}>{t("打开 {0} 的成员会话", name)}</button> : null;
+}
+
+export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, activityChanged, participants, participantNames, discussionBindings }: {
   connection: HubConnection; conversation: Conversation; group: Conversation; active: boolean; select: (id: string) => void;
   modeChanged?: (value: GroupReplyMode) => void;
   activityChanged?: (value: GroupDiscussionRun | undefined) => void;
   participants: { ids: string[]; ready: boolean; error: boolean; change: (ids: string[]) => void };
   participantNames: ReadonlyMap<string, string>;
+  discussionBindings?: GroupRoomActivity["discussionBindings"];
 }) {
   useLocale();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
@@ -396,12 +405,14 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
       <div className="discussion-turns">{run.steps.map((step, index) => {
         const who = run.participants.find(p => p.botId === step.botId)?.name ?? step.botId;
         const detail = stepDetails[step.id], shown = detail?.value ?? step;
+        const binding = step.attention && discussionBindings?.find(item => item.stepId === step.id && item.memberKey === step.botId);
         return <details key={step.id} className={`discussion-turn is-${step.status}`} onToggle={event => {
           const open = event.currentTarget.open;
           setExpanded(current => { const next = new Set(current); if (open) next.add(step.id); else next.delete(step.id); return next; });
           if (open) void readStep(step);
         }}>
           <summary><span className="discussion-turn-number">{String(index + 1).padStart(2, "0")}</span><GroupMemberAvatar memberKey={step.botId} portrait={(conversation.remoteAvatarMembers ?? group.remoteAvatarMembers)?.find(p => p.memberKey === step.botId)} name={who} size={26}/><strong>{who}</strong><small>{t("第 {0} 轮", step.round)}</small><span className="discussion-turn-state">{step.status === "completed" ? <><Check size={15} aria-hidden="true"/><span>{stanceLabel(step)}</span></> : step.attention ? step.attention === "approval" ? t("等待审批") : t("等待回答") : step.status === "running" ? <><LoaderCircle size={15} className="spin" aria-hidden="true"/><span className="sr-only">{t("正在发言")}</span></> : step.status === "queued" ? t("等待发言") : t("未完成")}</span></summary>
+          {binding && <RemoteDiscussionAttention connection={connection} binding={binding} name={who}/>}
           {expanded.has(step.id) && (shown.text ? <div className="discussion-turn-text">{shown.stance?.summary && <p className="discussion-position-summary">{shown.stance.summary}</p>}<MarkdownText text={shown.text}/>{shown.textTruncated && <p className="creation-help" role="status">{detail?.loading ? t("正在读取完整发言…") : t("当前只显示部分发言。")}{!detail?.loading && <button type="button" onClick={() => void readStep(step)}>{detail?.error ? t("重试") : t("读取完整发言")}</button>}</p>}</div> : <p className="creation-help">{step.status === "running" ? t("Bot 正在处理，请在群里查看运行过程或待回答的问题。") : step.status === "queued" ? run.status === "paused" || run.status === "pausing" ? step.dispatched ? t("这条发言已进入 Bot 队列，完成后暂停后续发言。") : t("继续讨论后再开始此发言。") : t("轮到后会自动开始。") : remoteDiscussionProblem(shown.error) ?? t("本次发言没有可展示的结果。")}</p>)}
         </details>;
       })}</div>

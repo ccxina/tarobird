@@ -391,11 +391,14 @@ export class HubStore {
   private async projectConversation(row: ConversationRow, includeWorkspace = true): Promise<Conversation> {
     const { id } = row;
     const bots = await this.db.all<{ member_id: string }>("SELECT member_id FROM conversation_members WHERE conversation_id=? AND member_type='bot' ORDER BY member_id", [id]);
-    const remoteAvatarMembers = row.type === "group" && !row.parent_id && bots.length < GROUP_AVATAR_LIMIT
+    const remoteRoster = row.type === "group" && !row.parent_id
+      ? await this.db.get<{ count: number }>("SELECT COUNT(*) AS count FROM group_session_members WHERE conversation_id=? AND kind='remote' AND active=1", [id])
+      : undefined;
+    const remoteAvatarMembers = remoteRoster?.count && bots.length < GROUP_AVATAR_LIMIT
       ? await this.remoteGroupAvatarMembers(id, GROUP_AVATAR_LIMIT - bots.length) : undefined;
     const modelOverrides = parseConversationModelOverrides(row.model_overrides_json);
     const effortOverrides = parseConversationEffortOverrides(row.effort_overrides_json);
-    return conversationSchema.parse({ ...(row.title_pending ? { titleFromFirstPrompt: true } : {}), ...(remoteAvatarMembers?.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), ...(modelOverrides ? { modelOverrides } : {}), ...(effortOverrides ? { effortOverrides } : {}), createdAt: row.created_at,
+    return conversationSchema.parse({ ...(row.title_pending ? { titleFromFirstPrompt: true } : {}), ...(remoteRoster?.count ? { remoteMemberCount: remoteRoster.count } : {}), ...(remoteAvatarMembers && remoteAvatarMembers.length ? { remoteAvatarMembers } : {}), ...(row.history_origin_json ? { historyOrigin: JSON.parse(row.history_origin_json) } : {}), id: row.id, type: row.type, title: row.title, ownerId: row.owner_id, ...(row.parent_id ? { parentId: row.parent_id } : {}), botIds: bots.map((b) => b.member_id), archived: !!row.archived, ...(row.session_id ? { sessionId: row.session_id } : {}), ...(row.binding_id ? { bindingId: row.binding_id } : {}), ...(includeWorkspace && row.workspace_path ? { workspacePath: row.workspace_path } : {}), ...(modelOverrides ? { modelOverrides } : {}), ...(effortOverrides ? { effortOverrides } : {}), createdAt: row.created_at,
       ...(row.hidden ? { hidden: true } : {}), ...(row.ticket_json ? { ticket: conversationTicketSchema.parse(JSON.parse(row.ticket_json)) } : {}) });
   }
   /** Persist or clear a single Bot's model override on one conversation (#343).

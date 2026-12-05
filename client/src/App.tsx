@@ -38,7 +38,7 @@ import { focusComposerBackground, useComposerPaste } from "./composer-paste.js";
 import { ComposerVoiceButton, ComposerVoiceRecording } from "./ComposerVoice.js";
 import { formatShortcut, isMacKeyboard, matchesShortcut, shortcutAriaKey, useKeyboardShortcuts } from "./keyboard-shortcuts.js";
 import { groupMentions } from "./group-mentions.js";
-import { groupRecipientOptions, insertScopedGroupMention } from "./group-recipient-options.js";
+import { groupRecipientOptions, insertScopedGroupMention, scheduledSpeakerName } from "./group-recipient-options.js";
 import { blocksModalHistory } from "./modal-history.js";
 import { isAgentBusRecord } from "./agent-bus-record.js";
 import { isActiveTranscriptionMessage, isTranscriptionMessage } from "../../src/client-protocol/voice-presentation.js";
@@ -826,7 +826,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const groupRoster = isGroup && state.groupRecipientKeysAvailable !== false ? replyMode?.remoteMembers : undefined;
   const groupMembers = useMemo(() => isGroup ? groupRecipientOptions(current.botIds, navigationBots, labels, hostName, groupRoster) : undefined, [isGroup, current?.botIds, navigationBots, labels, hostName, groupRoster]);
   const sharedRoomActivity = useGroupRoomActivity(connection, group?.id, current?.id,
-    chatVisible && searchResults === undefined && messagesReady && !messageReadFailed && !!groupRoster?.length);
+    chatVisible && searchResults === undefined && messagesReady && !messageReadFailed && !!groupRoster?.length,
+    groupActivityRun?.conversationId === current?.id && groupActivityRun?.steps.some(step => step.attention && step.botId.startsWith("remote:")) ? groupActivityRun.id : undefined);
   const roomQuestions = sharedRoomActivity?.data?.questions;
   const roomRemoteReceipts = useMemo(() => {
     const receipts = new Map<string, GroupRemoteReceipt[]>();
@@ -2555,8 +2556,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     {visible && (!phone || !sidebar) && share.entry}
     {/* Phones keep the topic strip; desktop uses the header's TopicSwitcher. */}
     {phone && visible && searchResults === undefined && group && current && <GroupTopics connection={connection} key={group.id} group={group} current={current} conversations={conversations} activity={activity} select={selectChat} create={() => setNewChat({ kind: "topic", group })}/>}
-    {searchResults === undefined && group && current && <GroupDiscussionBar key={`${connection.identity.hubPublicKey}:${current.id}`} connection={connection} conversation={current} group={group} active={visible && chatVisible} select={selectChat} modeChanged={setGroupReplyMode} activityChanged={setGroupActivityRun} participants={discussionParticipants} participantNames={labels}/>}
-    {searchResults === undefined && group && current && visible && chatVisible && live && !archivedHere && !connection.isReadOnly && <GroupApprovalDock key={`${connection.identity.hubPublicKey}:${state.user?.id}:${current.id}`} connection={connection} conversationId={current.id} messages={messages} labels={labels} locate={locateMessage}/>}
+    {searchResults === undefined && group && current && <GroupDiscussionBar key={`${connection.identity.hubPublicKey}:${current.id}`} connection={connection} conversation={current} group={group} active={visible && chatVisible} select={selectChat} modeChanged={setGroupReplyMode} activityChanged={setGroupActivityRun} participants={discussionParticipants} participantNames={labels} discussionBindings={sharedRoomActivity?.data?.discussionBindings}/>}
+    {searchResults === undefined && group && current && visible && chatVisible && live && !archivedHere && !connection.isReadOnly && <GroupApprovalDock key={`${connection.identity.hubPublicKey}:${state.user?.id}:${current.id}`} connection={connection} groupId={group.id} conversationId={current.id} topicTitle={current.title} messages={messages} labels={labels} conversations={conversations} activity={activity} locate={locateMessage}/>}
     <div className="conversation-notices"><div className="conversation-notices-content">
     {!connection.isReadOnly && state.status !== "online" && (phone ? <ConnectionNotice key={connection.identity.hubPublicKey} host={hostName} pending={offlinePending} retrying={!connection.isNetworkBlocked && (state.status === "connecting" || duplicatePaneRetry)} reason={!connection.isNetworkBlocked ? routeDiagnosisText : undefined}/> : <div className="offline-banner"><WifiOff size={15}/>{t("与「{0}」的连接已断开，已缓存的消息仍可阅读。", hostName)}{offlinePending > 0 && t("{0} 条消息将在重连后发送。", offlinePending)}{!!pane && !connection.isNetworkBlocked && duplicatePaneRetry && routeDiagnosisText ? ` ${routeDiagnosisText}` : ""}</div>)}
     {state.status === "online" && state.syncProgress && <div className="history-sync-status" role="status"><span>{syncLabel}</span><progress aria-label={syncLabel} value={state.syncProgress.indeterminate ? undefined : state.syncProgress.completed} max={state.syncProgress.total}/></div>}
@@ -2603,7 +2604,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const rowFocusRequest = focusTarget && (focusedHere || message.authorType === "user" && !!message.botSource && focusTarget.conversationId === message.conversationId) ? focusTarget : undefined;
   const botLabel = labels.get(message.authorId);
   const authorLabel = botLabel ?? (message.authorType === "user" ? t("我") : "TaroBird");
-  const scheduledName = labels.get(message.groupDiscussion?.botId ?? "") ?? botsById.get(message.groupDiscussion?.botId ?? "")?.name ?? t("Bot");
+  const scheduledName = scheduledSpeakerName(message.groupDiscussion?.botId, message.groupRecipientKeys,
+    recipientOptions, replyMode?.activeRun?.participants) ?? t("Bot");
   return <WorkspaceMessageRow
     key={key}
     rowKey={key}

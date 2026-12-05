@@ -43,7 +43,7 @@ Open **Items** in the header to see project tasks, room handoffs and authorized 
 
 Open the member activity button to see the current room’s participants. Select a member or a status, then open the source message. A separate session link appears when that exact conversation is accessible on the paired Host. If a still-open room request leads to a pending card in that session, member activity flags it and opens the paired session for the response. Away from a connected Host, the view distinguishes unknown activity from confirmed work.
 
-The pending requests button in the room opens the group's live approval and question cards. The existing card action handles the response in the owning conversation.
+The pending requests button reads unresolved approval and question cards from the Host for this group and its visible topics, including requests older than the chat history page. Open a request to respond through the original card or jump to its source in the owning conversation. Older Hosts show a labeled view of the requests already loaded in the current room. A remote discussion approval links to its exact member session only when it still matches the turn’s recorded binding and the device can open that session.
 
 The host CLI exposes the handoff record with `tarobot groups handoffs CONVERSATION`. Existing parallel-reply, sequential-discussion and independent-review modes retain their own speaker rules. For an explicitly configured multi-stage workflow, see [Team work](../teamwork-design.md).
 

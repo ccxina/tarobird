@@ -18,7 +18,10 @@ export const groupDiscussionPeerBindingSchema = z.object({
 }).strict();
 export type GroupDiscussionPeerBinding = z.infer<typeof groupDiscussionPeerBindingSchema>;
 export const groupDiscussionPeerFileSchema = uploadFieldsSchema.omit({ conversationId: true }).extend({ id: idSchema });
-export const groupDiscussionPeerFilesSchema = z.array(groupDiscussionPeerFileSchema).max(64)
+// A turn can bring 16 topic files, the 64 files of a quoted App message,
+// and 16 resources from the supplemental notes.
+export const GROUP_DISCUSSION_PEER_MAX_FILES = 96;
+export const groupDiscussionPeerFilesSchema = z.array(groupDiscussionPeerFileSchema).max(GROUP_DISCUSSION_PEER_MAX_FILES)
   .refine(files => new Set(files.map(file => file.id)).size === files.length);
 export type GroupDiscussionPeerFile = z.infer<typeof groupDiscussionPeerFileSchema>;
 export const groupDiscussionPeerFileRequestSchema = z.object({

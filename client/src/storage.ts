@@ -1621,6 +1621,20 @@ export class ClientCache {
     if (!current) await store.put(value);
     await tx.done; return current ?? value;
   }
+  async seedVisibleMessage(value: Message): Promise<boolean> {
+    // An authenticated detail read can precede sync. Keep any canonical
+    // update or personal deletion that arrived first. Do not advance cursors.
+    const tx = await this.write(["conversations", "messages"]);
+    const conversation = await tx.objectStore("conversations").get(value.conversationId);
+    const messages = tx.objectStore("messages");
+    const current = await messages.get(value.id);
+    const visible = conversation?.type === "group" && !conversation.hidden
+      && (current ? current.conversationId === value.conversationId && current.status !== "deleted" : value.status !== "deleted");
+    if (visible && !current) await messages.put(value);
+    await tx.done;
+    if (visible && !current) this.invalidateMessages(value.conversationId);
+    return visible;
+  }
   peekMessages(conversationId: string): readonly Message[] | undefined {
     if (this.closed) return undefined;
     this.ensureMessageChannel();

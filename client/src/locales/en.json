@@ -1,4 +1,8 @@
 {
+  "至少 {0} 项待处理请求": "At least {0} pending requests",
+  "此主机仅显示当前对话已加载的待处理请求。": "This host shows pending requests from the loaded history of the current room.",
+  "暂时无法读取群组待处理请求。": "Could not refresh pending group requests.",
+  "请求已处理或当前不可访问。": "The request was resolved or is currently unavailable.",
   "远端成员的交付回执": "Remote member delivery receipts",
   "查看远端回复": "View remote reply",
   "核对或重试发给 {0} 的提问": "Check or retry the question for {0}",

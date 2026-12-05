@@ -1366,12 +1366,12 @@ export class HubCrossHostGroups {
     return directory;
   }
 
-  async roomActivity(userId: string, groupId: string, conversationId: string, validate?: TransactionGuard): Promise<GroupRoomActivity> {
+  async roomActivity(userId: string, groupId: string, conversationId: string, validate?: TransactionGuard, discussionId?: string): Promise<GroupRoomActivity> {
     return this.store.db.serial(async () => {
       await validate?.();
       await this.store.requireMember(userId, conversationId);
       const room = await this.store.conversationInTransaction(conversationId);
-      if (room.type !== "group" || (room.parentId ?? room.id) !== groupId) throw new HubError("group_room_not_found", 404);
+      if (room.type !== "group" || room.hidden || (room.parentId ?? room.id) !== groupId) throw new HubError("group_room_not_found", 404);
       const scope = await this.store.groupMemberScopeInTransaction(conversationId, groupId);
       // An unbound local member has no distinct session. Never offer the
       // latest private conversation as a substitute. Remote bindings belong
@@ -1388,7 +1388,24 @@ export class HubCrossHostGroups {
            SELECT 1 FROM group_session_members s WHERE s.conversation_id=? AND s.member_key=q.member_key AND s.session_id=q.session_id AND s.active=1)
          ORDER BY q.created_at DESC,q.id DESC LIMIT 200`, [groupId, conversationId, scope]);
       const bindings = members.map(({ peerKey, ...member }) => peerKey ? { ...member, hostPublicKey: peerKey } : member);
-      return { groupId, conversationId, bindings, questions: questions.map(row => {
+      // An active discussion turn is bound to the member generation frozen
+      // when it was reserved. A recently switched session is a different
+      // target even when it has the same display name, Host and Bot.
+      const discussionBindings = discussionId === undefined ? undefined
+        : await this.store.db.all<NonNullable<GroupRoomActivity["discussionBindings"]>[number]>(
+          `SELECT t.id AS stepId,s.member_key AS memberKey,'remote' AS kind,s.bot_id AS botId,s.host_id AS hostId,
+             s.session_id AS sessionId,s.host_public_key AS hostPublicKey
+           FROM group_discussions d JOIN group_discussion_turns t ON t.discussion_id=d.id
+           JOIN json_each(d.participants_json) p ON json_extract(p.value,'$.botId')=t.bot_id
+           JOIN group_session_members s ON s.conversation_id=? AND s.member_key=t.bot_id AND s.kind='remote' AND s.active=1
+             AND s.host_id=json_extract(p.value,'$.remote.hostId') AND s.host_public_key=json_extract(p.value,'$.remote.publicKey')
+             AND s.bot_id=json_extract(p.value,'$.remote.botId') AND s.session_id=json_extract(p.value,'$.remote.sessionId')
+             AND s.joined_at=json_extract(p.value,'$.remote.joinedAt') AND s.conversation_id=json_extract(p.value,'$.remote.scope')
+           WHERE d.id=? AND d.group_id=? AND d.conversation_id=? AND d.status IN ('running','pausing','paused','ending')
+             AND t.state='active' AND t.attention IN ('approval','answer')
+             AND EXISTS (SELECT 1 FROM users WHERE id=? AND role='owner')`,
+          [scope, discussionId, groupId, conversationId, userId]);
+      return { groupId, conversationId, bindings, ...(discussionBindings ? { discussionBindings } : {}), questions: questions.map(row => {
         const { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId } = this.mapQuestionRow(row);
         return { id, conversationId, memberKey, sourceMessageId, requestId, status, stoppedUnanswered, createdAt, answeredAt, answerMessageId };
       }) };

@@ -53,7 +53,7 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
   return <ConversationDetailsFrame phone={phone} returnFocus={returnFocus} busy={false} close={close} suspended={suspended} resumeTarget={resumeTarget}>
     <div className="details-identity">
       <ConversationAvatar conversation={conversation} size={44}/>
-      <div><h3 title={conversation.title}>{conversation.title}</h3><p>{conversation.parentId ? (group ? t("{0} · 独立话题", group.title) : t("独立话题")) : group ? t("{0} 个 Bot", groupMembers?.length ?? conversation.botIds.length) : t("{0} · 独立对话", labels.get(conversation.botIds[0]!) ?? bot?.name ?? "Bot")}</p></div>
+      <div><h3 title={conversation.title}>{conversation.title}</h3><p>{conversation.parentId ? (group ? t("{0} · 独立话题", group.title) : t("独立话题")) : group ? t("{0} 个 Bot", groupMembers?.length ?? (conversation.botIds.length + (conversation.remoteMemberCount ?? conversation.remoteAvatarMembers?.length ?? 0))) : t("{0} · 独立对话", labels.get(conversation.botIds[0]!) ?? bot?.name ?? "Bot")}</p></div>
     </div>
     {conversation.historyOrigin && <ConversationHistoryOrigin details conversation={conversation} source={historySource} open={id => openHistorySource?.(id)}/>}
     <section className="details-section" aria-label={t("当前对话")}>
