@@ -144,11 +144,11 @@ export interface BridgeAuthorizedMessageInput {
   onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   onNativeGoal?: (update: ClaudeNativeGoalUpdate) => void;
+  teamworkBackgroundArtifactSignal?: AbortSignal;
   requestOutputDir?: string;
   workspaceOverride?: string;
   instructions?: string;
   turnInstructions?: string;
-  teamworkBackgroundArtifactSignal?: AbortSignal;
   reviewAdmission?: "native";
   nativeInput?: NativeInputObserver;
   appPlatformTools?: AppPlatformTools;
@@ -722,7 +722,6 @@ export class Bridge {
           const anchorAttempt = ++historyAttempt; historyObserverOpen = true;
           const adapterResponse = await this.adapter.sendUserMessage(nativeSessionId, {
             inputOwnerKey: scopeLockId,
-            teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
             ...(input.reviewAdmission && !receipt && !continuation ? { reviewAdmission: input.reviewAdmission, nativeInput: input.nativeInput } : {}),
             text,
             // A recovery continuation is the Host's own prompt, not something the owner typed.
@@ -735,6 +734,7 @@ export class Bridge {
               .join("\n\n") || undefined,
             turnInstructions: [botGuidance, input.turnInstructions].filter(Boolean).join("\n\n") || undefined,
             ...(input.appPlatformTools ? { appPlatformTools: botGuidance ? withBotFileGuidance(input.appPlatformTools, botGuidance) : input.appPlatformTools } : {}),
+            teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
             onEngineEvent: event => {
