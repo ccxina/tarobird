@@ -73,6 +73,7 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
 
 const UPSTREAM_QA_TIMEOUT_MS = 90_000;
 const POLL_INTERVAL_MS = 1200;
+const NODE_RECONNECT_GRACE_MS = 12_000;
 // Bound a stalled local cache read without discarding an in-flight snapshot on a timer tick.
 const CACHE_READ_TIMEOUT_MS = 15_000;
 
@@ -447,6 +448,7 @@ export class TeamworkOrchestrator {
 
     return await new Promise<{ output: string; messageId?: string; artifacts: TeamworkArtifactRef[] }>((resolve, reject) => {
       let settled = false;
+      let reconnectDeadline: number | undefined;
       let cacheReadStartedAt: number | undefined;
       const finish = (fn: () => void) => {
         if (settled) return;
@@ -462,10 +464,7 @@ export class TeamworkOrchestrator {
       const inspect = async () => {
         if (settled) return;
         const latestHost = this.findHost(input.callbacks.getHosts(), input.node);
-        if (!latestHost?.connection || latestHost.blocked || latestHost.connection.state.status !== "online") {
-          finish(() => reject(new Error("node_host_disconnected")));
-          return;
-        }
+        if (!canInspectReply(latestHost)) return;
         const checkingDeadline = !inactivity.remainingMs;
         if (cacheReadStartedAt !== undefined) {
           if (checkingDeadline && Date.now() - cacheReadStartedAt >= CACHE_READ_TIMEOUT_MS) {
@@ -477,7 +476,7 @@ export class TeamworkOrchestrator {
         cacheReadStartedAt = Date.now();
         const messages = await conn.cache.messages(conversationId).catch(() => [] as Message[]);
         cacheReadStartedAt = undefined;
-        if (settled) return;
+        if (settled || !canInspectReply(this.findHost(input.callbacks.getHosts(), input.node))) return;
         const newBotMessages = repliesToInput(messages, clientMsgId, input.node.botId);
         for (const reply of newBotMessages) {
           inactivity.observe(reply.id, reply.version, () => teamworkReplyContent(reply.blocks));
@@ -596,9 +595,31 @@ export class TeamworkOrchestrator {
         }
       };
 
-      const unsubscribe = conn.subscribe(() => { void inspect(); });
-      const timer = setInterval(() => { void inspect(); }, POLL_INTERVAL_MS);
-      void inspect();
+      const canInspectReply = (latestHost: AdhdHost | undefined) => {
+        const now = Date.now();
+        if (!latestHost || latestHost.connection !== conn || latestHost.blocked || conn.isReadOnly || conn.isClosed ||
+          (reconnectDeadline !== undefined && now >= reconnectDeadline)) {
+          finish(() => reject(new Error("node_host_disconnected")));
+          return false;
+        }
+        if (conn.state.status !== "online") {
+          // The Host owns the accepted turn. Keep watching its original input
+          // across a brief transport outage and let the connection resync it.
+          reconnectDeadline ??= now + NODE_RECONNECT_GRACE_MS;
+          return false;
+        }
+        reconnectDeadline = undefined;
+        return true;
+      };
+
+      const inspectWhenConnected = () => {
+        if (settled) return;
+        if (conn.state.status === "online") void inspect();
+        else canInspectReply(this.findHost(input.callbacks.getHosts(), input.node));
+      };
+      const unsubscribe = conn.subscribe(inspectWhenConnected);
+      const timer = setInterval(inspectWhenConnected, POLL_INTERVAL_MS);
+      inspectWhenConnected();
     });
   }
 
