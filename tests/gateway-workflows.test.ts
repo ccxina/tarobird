@@ -174,6 +174,7 @@ it.each([
   "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
+  "App workflow native file", "App workflow missing native file", "Host workflow native file", "Host workflow missing native file",
 ] as const)("keeps a Claude background draft out of a two-node Teamwork handoff (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
   const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
@@ -181,14 +182,34 @@ it.each([
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     kill: () => { child.emit("close", 0); },
   });
+  const nativeFile = scenario.includes("native file");
   const started = vi.fn();
-  child.stdin.on("data", started);
+  const nativeResponses: Array<{ response: { request_id: string; response: { mcp_response: {
+    result: { isError?: boolean; content: Array<{ text: string }> };
+  } } } }> = [];
+  child.stdin.on("data", (data: Buffer) => {
+    if (!nativeFile) {
+      started(data);
+      return;
+    }
+    const request = JSON.parse(data.toString());
+    if (request.type === "user") started(data);
+    if (request.type === "control_response" && request.response?.response?.mcp_response?.result) nativeResponses.push(request);
+    if (request.request?.subtype === "initialize") {
+      child.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: request.request_id } }) + "\n");
+      child.stdout.write(JSON.stringify({ type: "control_request", request_id: "list", request: {
+        subtype: "mcp_message", server_name: "tarocub_app",
+        message: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      } }) + "\n");
+    }
+  });
   const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null,
     ...(scenario === "foreground sweep" ? { taskNotificationStartGraceMs: 5 } : {}),
   });
   const interim = "The command is still running. I will reply when it finishes.";
   const deliverable = "Verified deliverable from the background operation.";
   const readInputs: string[] = [];
+  const consumedFiles: string[] = [];
   let engineAnswered = false;
   let appRun: ReturnType<TeamworkOrchestrator["start"]> | undefined;
   let appOrchestrator: TeamworkOrchestrator | undefined;
@@ -209,10 +230,20 @@ it.each([
       handleAuthorizedMessage: async input => {
         if (input.conversationKey === buildCoreConversationKey(reader.id)) {
           readInputs.push(input.text);
+          if (nativeFile) {
+            expect(input.files).toHaveLength(1);
+            const contents = await readFile(input.files[0]!, "utf8");
+            consumedFiles.push(contents);
+            return { text: contents };
+          }
           return { text: "Reader finished." };
         }
         const result = await adapter.sendUserMessage(fixtureSession, {
           text: input.text, files: [], onEngineEvent: input.onEngineEvent, abortSignal: input.abortSignal,
+          ...(nativeFile ? {
+            inputOwnerKey: input.conversationKey, appPlatformTools: input.appPlatformTools,
+            teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
+          } : {}),
         });
         engineAnswered = true;
         return result;
@@ -312,6 +343,76 @@ it.each([
     assistantText(interim);
     frame({ type: "result", subtype: "success", is_error: false, result: interim });
     await until(async () => engineAnswered);
+    if (nativeFile) {
+      const unrelated = await hub.store.createConversation("owner", ["alpha"], "Unrelated", "unrelated_fixture");
+      const workspace = path.join(stateDir, "workspace");
+      const artifact = path.join(workspace, "review.txt");
+      const missing = scenario.includes("missing");
+      await mkdir(workspace, { recursive: true });
+      if (!missing) await writeFile(artifact, "reviewed artifact");
+      finishTask("completed");
+      frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+        type: "text", text: "<task-notification><task-id>author-task</task-id><status>completed</status></task-notification>",
+      }] } });
+      const args = { path: artifact, kind: "file" };
+      frame({ type: "assistant", message: { content: [{
+        type: "tool_use", id: "file-call", name: "mcp__tarocub_app__app_send_file", input: args,
+      }] } });
+      const rpc = (requestId: string, input: typeof args) => frame({ type: "control_request", request_id: requestId, request: {
+        subtype: "mcp_message", server_name: "tarocub_app", message: { jsonrpc: "2.0", id: requestId,
+          method: "tools/call", params: { name: "app_send_file", arguments: input, _meta: { "claudecode/toolUseId": "file-call" } } },
+      } });
+      rpc("changed", { ...args, path: path.join(workspace, "another.txt") });
+      rpc("artifact", args);
+      rpc("replay", args);
+      const controlResult = (id: string) => {
+        const response = nativeResponses.find(item => item.response.request_id === id);
+        return response?.response.response.mcp_response.result;
+      };
+      await until(async () => !!controlResult("replay") && !!controlResult("artifact") && !!controlResult("changed"));
+      expect(controlResult("changed").isError).toBe(true);
+      expect(controlResult("artifact").isError).toBeUndefined();
+      expect(controlResult("artifact").content[0].text).toContain("Queued");
+      expect(controlResult("replay")).toEqual(controlResult("artifact"));
+      expect(readInputs).toHaveLength(0);
+      expect((await replies()).flatMap(message => message.blocks).filter(block => block.type === "file")).toHaveLength(0);
+      // The terminal frame carries no fabricated model answer. The file is
+      // the whole deliverable, declared by the review's App tool invocation.
+      frame({ type: "result", subtype: "success", is_error: false, task_id: "author-task", origin: { kind: "task-notification" } });
+      if (!appRun) await until(async () => (await snapshot()).status !== "running");
+      const completed = appRun ? await appRun : await snapshot();
+      rpc("late", args);
+      await until(async () => !!controlResult("late"));
+      expect(controlResult("late").isError).toBe(true);
+      const originalFiles = (await replies()).flatMap(message => message.blocks)
+        .filter(block => block.type === "file");
+      if (missing) {
+        expect(completed.status).toBe("failed");
+        expect(readInputs).toHaveLength(0);
+        expect(originalFiles).toHaveLength(0);
+        expect((await replies()).map(message => blocksText(message.blocks)).join("\n")).toMatch(/review\.txt|not found/i);
+      } else {
+        expect(completed.status).toBe("completed");
+        expect(readInputs).toHaveLength(1);
+        expect(readInputs[0]).not.toContain(interim);
+        expect(consumedFiles).toEqual(["reviewed artifact"]);
+        expect(originalFiles).toHaveLength(1);
+        const authorMessages = (await hub.store.snapshot("owner", author.id)).messages;
+        const authorInputs = authorMessages.filter(message => message.authorType === "user");
+        expect(authorInputs).toHaveLength(1);
+        const producerMessages = authorMessages.filter(message => message.authorType === "bot"
+          && message.blocks.some(block => block.type === "file"));
+        expect(producerMessages.map(message => message.replyTo)).toEqual([authorInputs[0]!.id]);
+        const inputs = (await hub.store.snapshot("owner", reader.id)).messages.filter(message => message.authorType === "user");
+        expect(inputs).toHaveLength(1);
+        const files = inputs[0]!.blocks.filter(block => block.type === "file");
+        expect(files).toMatchObject([{ name: "review.txt" }]);
+        const saved = await hub.attachments.download({ userId: "owner" }, files[0]!.attachmentId!);
+        expect(await readFile(saved.path, "utf8")).toBe("reviewed artifact");
+      }
+      expect((await hub.store.snapshot("owner", unrelated.id)).messages).toHaveLength(0);
+      return;
+    }
     if (appRun) {
       // The App polls at 1.2s. Show it the foreground boundary before releasing the review.
       await new Promise(resolve => setTimeout(resolve, 1500));

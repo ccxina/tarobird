@@ -183,6 +183,7 @@ export interface CoreBridgeLike {
     workspaceOverride?: string;
     instructions?: string;
     turnInstructions?: string;
+    teamworkBackgroundArtifactSignal?: AbortSignal;
     reviewAdmission?: "native";
     nativeInput?: NativeInputObserver;
     appPlatformTools?: AppPlatformTools;

@@ -26,6 +26,8 @@ export async function awaitTeamworkBackgroundAnswer(
   const consumed = new Set<string>();
   const deliver = input.onEngineEvent;
   const signal = input.abortSignal;
+  const artifacts = new AbortController();
+  const teamworkBackgroundArtifactSignal = signal ? AbortSignal.any([signal, artifacts.signal]) : artifacts.signal;
   const pending = () => [...calls.values()].some(call => call.detached || call.taskId !== undefined);
   let foreground: CodexAdapterResponse | undefined;
   let waiting = false;
@@ -77,7 +79,8 @@ export async function awaitTeamworkBackgroundAnswer(
   };
 
   try {
-    foreground = await run({ ...input, onEngineEvent: observe });
+    foreground = await run({ ...input, onEngineEvent: observe,
+      teamworkBackgroundArtifactSignal: input.suppressAppDelivery ? undefined : teamworkBackgroundArtifactSignal });
     signal?.throwIfAborted();
     if (!failure && pending()) {
       waiting = true;
@@ -103,10 +106,14 @@ export async function awaitTeamworkBackgroundAnswer(
 
     beginReviewedAnswer();
     for (const taskId of reports.keys()) consumed.add(taskId);
-    return { ...foreground, text: [...reports.values()].map(report => report.text).join("\n\n") };
+    const text = [...reports.values()]
+      .flatMap(report => [...(report.teamworkArtifactDirectives ?? []), report.text])
+      .filter(Boolean).join("\n\n");
+    return { ...foreground, text };
   } catch (error) {
     throw withFailedTurnUsage(error, foreground?.usage);
   } finally {
+    artifacts.abort();
     observing = false;
     const waitStatus = failure || pending() || signal?.aborted ? "cancelled" : "finished";
     const deliveries = [...reports].map(([taskId, report]) => Promise.resolve().then(() => deliver?.(
