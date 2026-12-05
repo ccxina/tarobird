@@ -489,8 +489,12 @@ const landscapeGroupViewports = [
   { width: 768, height: 360 },
 ];
 
+const landscapeToolbarLabels = [
+  '工作台', '文件', '会话工作区', '打开插件市场', '搜索当前对话', '打开连接设置', '更多聊天操作',
+];
+
 for (const groupTitle of landscapeGroups) {
-  androidLandscapeTest(`short Android landscape keeps both group and topic labels readable (${groupTitle.length} characters)`, async ({ page, androidIme: { hub, openChat, showKeyboard } }) => {
+  androidLandscapeTest(`short Android landscape keeps both group and topic labels readable (${groupTitle.length} characters)`, async ({ page, browserName, androidIme: { hub, openChat, showKeyboard } }) => {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','示例助手','fixture',1),('beta','测试助手','fixture',1)");
     const group = await hub.store.createConversation('owner', ['alpha', 'beta'], groupTitle, 'landscape-ime-group', { type: 'group' });
     const topic = await hub.store.createConversation('owner', ['alpha', 'beta'], '短屏联调话题', 'landscape-ime-topic', { type: 'group', parentId: group.id });
@@ -500,6 +504,11 @@ for (const groupTitle of landscapeGroups) {
     const name = header.locator('h1 .chat-identity > span[title]');
     const topicButton = header.locator('.header-topic');
     const topicLabel = topicButton.locator('.header-topic-label');
+    const toolbar = header.locator('.header-actions');
+    const action = (name: string) => toolbar.getByRole('button', { name, exact: true });
+    const scroll = () => toolbar.evaluate(node => ({
+      start: node.scrollLeft, end: node.scrollWidth - node.clientWidth - node.scrollLeft,
+    }));
     const items = header.getByRole('button', { name: '打开全群事项', exact: true });
     const input = shell.getByRole('textbox', { name: '消息', exact: true });
     const send = shell.getByRole('button', { name: '发送消息', exact: true });
@@ -519,10 +528,39 @@ for (const groupTitle of landscapeGroups) {
         expect.soft(width, await label.innerText()).toBeGreaterThanOrEqual(minimum - 0.01);
         expect.soft(await centerHit(label), await label.innerText()).toBe(true);
       }
+      if (topicText === '默认讨论') {
+        // The fixed default label fits alongside the minimum readable group name.
+        expect.soft(await topicLabel.evaluate(node => node.clientWidth)).toBe(await topicLabel.evaluate(node => node.scrollWidth));
+      }
       const box = (await items.boundingBox())!;
       expect(box.x + box.width).toBeLessThanOrEqual((await topicButton.boundingBox())!.x);
       expect(await centerHit(items)).toBe(true);
       expect(await centerHit(topicButton)).toBe(true);
+    };
+    const checkToolbar = async () => {
+      await expect(toolbar.getByRole('button')).toHaveCount(landscapeToolbarLabels.length);
+      expect((await scroll()).start).toBe(0);
+      expect(await centerHit(action('工作台'))).toBe(true);
+      for (const label of landscapeToolbarLabels) {
+        const button = action(label);
+        // Focusing a button should bring it inside the strip without scrolling the chat.
+        await button.focus();
+        await expect(button).toBeFocused();
+        await expect.poll(() => centerHit(button), { message: label }).toBe(true);
+        await expect.poll(() => button.evaluate(node => {
+          const button = node.getBoundingClientRect();
+          const strip = node.closest('.header-actions')!.getBoundingClientRect();
+          return button.left >= strip.left - 0.5 && button.right <= strip.right + 0.5;
+        }), { message: label }).toBe(true);
+      }
+      expect((await scroll()).end).toBeLessThanOrEqual(1);
+      const first = action('工作台');
+      await first.focus();
+      await expect(first).toBeFocused();
+      await expect.poll(() => centerHit(first)).toBe(true);
+      await toolbar.evaluate(node => { node.scrollLeft = 0; });
+      await input.focus();
+      expect((await scroll()).start).toBe(0);
     };
     const checkBands = async (heading: string, topicText: string) => {
       for (const viewport of landscapeGroupViewports) {
@@ -534,6 +572,7 @@ for (const groupTitle of landscapeGroups) {
             await showKeyboard(viewport.height - band);
             await expect(shell).toHaveCSS('height', band + 'px');
             await checkHeader(heading, topicText);
+            await checkToolbar();
             await expect(input).toHaveValue(draft);
             await expect(input).toBeFocused();
             expect(await centerHit(input)).toBe(true);
@@ -554,6 +593,12 @@ for (const groupTitle of landscapeGroups) {
 
     const activity = page.getByRole('dialog', { name: '群组活动', exact: true });
     const directory = page.getByRole('dialog', { name: '群内话题', exact: true });
+    if (groupTitle.length === 22) {
+      await header.getByRole('button', { name: /^群组活动 ·/ }).tap();
+      await expect(activity.getByRole('button', { name: '群组成员', exact: true })).toHaveAttribute('aria-pressed', 'true');
+      await activity.getByRole('button', { name: '关闭群组活动', exact: true }).tap();
+      await expect(activity).toHaveCount(0);
+    }
     await items.tap();
     await expect(activity.getByRole('button', { name: '全群事项', exact: true })).toHaveAttribute('aria-pressed', 'true');
     await expect(directory).toHaveCount(0);
@@ -573,6 +618,88 @@ for (const groupTitle of landscapeGroups) {
     await input.focus();
     await page.keyboard.insertText(draft);
     await checkBands(topic.title, group.title);
+
+    if (groupTitle.length === 22 && browserName === 'chromium') {
+      const session = await page.context().newCDPSession(page);
+      const swipe = async (towardsEnd: boolean) => {
+        const { x, y, width, height } = (await toolbar.boundingBox())!;
+        const start = towardsEnd ? x + width - 8 : x + 8;
+        const distance = (width - 16) * (towardsEnd ? -1 : 1);
+        const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x?: number) =>
+          session.send('Input.dispatchTouchEvent', { type, touchPoints: x === undefined ? [] : [{ x, y: y + height / 2 }] });
+        await touch('touchStart', start);
+        for (let step = 1; step <= 8; step++) await touch('touchMove', start + distance * step / 8);
+        await touch('touchEnd');
+      };
+      try {
+        expect((await scroll()).end).toBeGreaterThan(0);
+        await swipe(true);
+        await expect.poll(async () => (await scroll()).end).toBeLessThanOrEqual(1);
+        expect(await centerHit(action('更多聊天操作'))).toBe(true);
+        await expect(input).toBeFocused();
+        await swipe(false);
+        await expect.poll(async () => (await scroll()).start).toBeLessThanOrEqual(1);
+        expect(await centerHit(action('工作台'))).toBe(true);
+        await expect(input).toBeFocused();
+      } finally {
+        await session.detach();
+      }
+
+      const restoreIme = async () => {
+        await input.focus();
+        await showKeyboard(360 - 82);
+        await expect(shell).toHaveCSS('height', '82px');
+        await expect(input).toHaveValue(draft);
+      };
+      for (const label of ['工作台', '文件', '会话工作区']) {
+        const button = action(label);
+        await button.tap();
+        await expect(button).toHaveAttribute('aria-expanded', 'true');
+        await showKeyboard(0);
+        await expect(shell).toHaveCSS('height', '360px');
+        await button.tap();
+        await expect(button).toHaveAttribute('aria-expanded', 'false');
+        await restoreIme();
+      }
+
+      await action('打开插件市场').tap();
+      const market = page.getByRole('dialog', { name: '插件市场', exact: true });
+      await expect(market).toBeVisible();
+      await showKeyboard(0);
+      await market.getByRole('button', { name: '关闭插件页', exact: true }).tap();
+      await expect(market).toHaveCount(0);
+      await restoreIme();
+
+      await action('搜索当前对话').tap();
+      await expect(page.locator('.history-search-header')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.history-search-header')).toHaveCount(0);
+      await restoreIme();
+
+      await action('打开连接设置').tap();
+      const settings = page.getByRole('dialog', { name: '连接状态与线路', exact: true });
+      await expect(settings).toBeVisible();
+      await showKeyboard(0);
+      await page.keyboard.press('Escape');
+      await expect(settings).toHaveCount(0);
+      await restoreIme();
+
+      const more = action('更多聊天操作');
+      await more.tap();
+      await expect(more).toHaveAttribute('aria-expanded', 'true');
+      await page.keyboard.press('Escape');
+      await expect(more).toHaveAttribute('aria-expanded', 'false');
+      await restoreIme();
+
+      // The next IME session should start from the first action after a right-end tap.
+      await showKeyboard(0);
+      await expect(shell).toHaveCSS('height', '360px');
+      await restoreIme();
+      expect((await scroll()).start).toBe(0);
+      expect(await centerHit(action('工作台'))).toBe(true);
+      await checkHeader(topic.title, group.title);
+    }
+
     await send.tap();
     await expect.poll(async () => (await hub.store.snapshot('owner', topic.id)).messages
       .filter(message => message.authorType === 'user').flatMap(message => message.blocks))

@@ -387,12 +387,9 @@
     & > .conversation-main > .conversation-header:has(> .header-topic) {
       padding-inline: max(8px, var(--app-safe-left)) max(8px, var(--app-safe-right));
 
-      /* Reserve three em for each label before sharing the remaining width.
-         The title column also contains the two 32px activity buttons and gaps. */
-      & > .header-title {
-        flex-basis: auto;
-        min-width: calc(72px + 3rem);
-      }
+      /* Let the title grow into spare width after fitting the topic and actions.
+         Its minimum covers two 32px activity buttons, gaps and three em of text. */
+      & > .header-title { min-width: calc(72px + max(48px, 3rem)); }
       & .header-heading-row { gap: 4px; }
       & .chat-identity { padding-inline-end: 0; }
       & .chat-identity > :is(.profile-avatar, svg),
@@ -404,6 +401,7 @@
       }
       & > .header-topic {
         --ime-topic-affordances: 16px; /* 12px chevron and 4px gap */
+        flex: none;
         gap: 4px;
         min-width: calc(3em + var(--ime-topic-affordances));
         max-width: 10em;
@@ -414,15 +412,20 @@
       }
       & > .header-topic > svg:first-child { display: none; }
       & .header-topic .topic-unread-dot { flex: none; }
-      /* Extra toolbar buttons stay reachable if the remaining strip is narrow. */
+      /* Keep the first action visible at scroll start and overflow toward the
+         scrollable end. End alignment clips the first actions outside the range. */
       & > .header-actions {
         flex-shrink: 1;
-        min-width: 0;
+        min-width: 38px; /* One 32px action and the panel slider's padding. */
+        justify-content: flex-start;
         overflow-x: auto;
+        overscroll-behavior-inline: contain;
         scrollbar-width: none;
       }
       & .header-actions :is(.header-action-group, .header-panel-slider) {
         flex: none;
+        max-width: none;
+        flex-wrap: nowrap;
         gap: 0;
       }
       & .header-topic-count {

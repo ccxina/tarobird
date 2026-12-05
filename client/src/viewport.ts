@@ -106,7 +106,15 @@ export function installAppViewport(win: Window, doc: Document, nativeOverlay: Ke
       }
     } else if (resized || !value) settle();
     set('--app-height', value ? `${value.height}px` : ''); set('--app-top', value ? `${value.top}px` : '');
+    const opening = value?.keyboard && root.getAttribute('data-keyboard-open') !== 'true';
     root.setAttribute('data-keyboard-open', value?.keyboard ? 'true' : 'false');
+    if (opening && root.getAttribute('data-native-insets') === 'android') {
+      // A new IME session starts at Workbench even if the previous session
+      // ended with focus at the other edge of the scrollable group toolbar.
+      for (const actions of doc.querySelectorAll<HTMLElement>('.conversation-header:has(> .header-topic) > .header-actions')) {
+        if (actions.scrollLeft && win.getComputedStyle(actions).overflowX === 'auto') actions.scrollLeft = 0;
+      }
+    }
     if (revealPending && value?.keyboard) {
       revealPending = false;
       if (revealFrame) win.cancelAnimationFrame(revealFrame);
