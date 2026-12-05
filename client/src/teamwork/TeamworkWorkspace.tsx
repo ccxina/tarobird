@@ -1205,6 +1205,16 @@ export function TeamworkWorkspace({
 
   // Compute live node & edge runtime statuses (incorporating real-time Host online state & cross-host permissions!)
   const nodeById = useMemo(() => new Map(config.nodes.map(n => [n.id, n])), [config.nodes]);
+  const displayNodes = useMemo(() => config.nodes.map(node => {
+    const host = readyHosts.find(entry => entry.host.publicKey === node.hostPublicKey);
+    const connection = host?.connection;
+    const conversation = node.conversationId && connection && !connection.isReadOnly && !connection.isClosed
+      ? host?.directory?.conversations.find(chat => chat.id === node.conversationId && !chat.hidden)
+      : undefined;
+    // Keep the saved label as the fallback when the authorized directory has no entry.
+    return conversation?.title ? { ...node, conversationTitle: conversation.title } : node;
+  }), [config.nodes, readyHosts]);
+
 
   // Rendered card boxes: edges join the port circles drawn on each card,
   // and a card grows when it shows a role, an output excerpt or an approval.
@@ -1850,7 +1860,7 @@ export function TeamworkWorkspace({
             })}
 
             {/* Interactive Nodes */}
-            {config.nodes.map(node => {
+            {displayNodes.map(node => {
               const status = effectiveNodeStatus(node);
               const host = hosts.find(h => h.host.publicKey === node.hostPublicKey) ?? hosts.find(h => h.host.id === node.hostId);
               const hostOnline = !!host?.connection && !host.blocked && host.connection.state.status === "online";
@@ -2260,7 +2270,7 @@ export function TeamworkWorkspace({
                 </button>
               </header>
               <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                <strong>{selectedNode.conversationTitle || selectedNode.botName}</strong> · {selectedNode.hostName}
+                <strong>{displayNodes.find(node => node.id === selectedNode.id)?.conversationTitle || selectedNode.botName}</strong> · {selectedNode.hostName}
               </div>
               <label className="teamwork-field">
                 {t("本节点角色 / 专属指令（可选）")}
@@ -2285,7 +2295,7 @@ export function TeamworkWorkspace({
                     }}
                   >
                     <option value="">{t("选择下游节点…")}</option>
-                    {config.nodes
+                    {displayNodes
                       .filter(n => n.id !== selectedNode.id && !config.edges.some(edge => edge.fromNodeId === selectedNode.id && edge.toNodeId === n.id))
                       .map(n => (
                         <option key={n.id} value={n.id}>
@@ -2505,7 +2515,7 @@ export function TeamworkWorkspace({
                   {t("启动工作流后，每个节点的实时状态与输出会汇总显示在这里。")}
                 </p>
               ) : (
-                config.nodes.map(node => {
+                displayNodes.map(node => {
                   const st = activeRun.nodeStates[node.id];
                   return (
                     <div key={node.id} className="teamwork-audit-card">
