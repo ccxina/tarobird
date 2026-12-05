@@ -121,6 +121,7 @@ describe("group discussions through the real Hub and Gateways", () => {
 
   it.each([
     "completion", "inline completion", "inline injection", "inline output read", "other output read", "failed output read", "unowned read request",
+    "inline system notification", "unowned notification request", "unrelated foreground tool result",
     "system-only receipt", "foreground notification grace", "deferred injected receipt",
     "failed command", "stopped command", "sibling output", "unrelated output", "follow-up work", "end", "late reply", "late follow-up work", "end after timeout",
   ])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
@@ -185,9 +186,10 @@ describe("group discussions through the real Hub and Gateways", () => {
         : outcome === "stopped command" ? "The command stopped before producing data." : "The wait finished.";
       const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
       const readsOutput = ["inline output read", "other output read", "failed output read", "unowned read request"].includes(outcome);
-      const inline = outcome === "inline completion" || outcome === "inline injection" || outcome === "inline output read";
+      const systemNotification = ["inline system notification", "unowned notification request", "unrelated foreground tool result"].includes(outcome);
+      const inline = ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
       const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
-      if (outcome === "inline injection" || readsOutput) {
+      if (outcome === "inline injection" || outcome === "completion" || readsOutput || systemNotification) {
         send({ type: "command_lifecycle", command_uuid: command, state: "started" });
         send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
       }
@@ -199,10 +201,11 @@ describe("group discussions through the real Hub and Gateways", () => {
         launchBash("sibling-tool");
         taskStarted("sibling-tool", "sibling-bash");
       }
-      if (readsOutput) {
+      if (readsOutput || systemNotification) {
         // Sonnet has a foreground Bash open when the detached task finishes.
-        // Claude emits no injected user notification and no separate review
-        // when it reads the native output file within the same command.
+        // The next request of this command either answers from the notification
+        // or reads the exact native output file first. Neither flow has an
+        // injected user notification or a separate review.
         const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
         const output = "/fixture/tasks/slow-bash.output";
         send(request);
@@ -210,13 +213,16 @@ describe("group discussions through the real Hub and Gateways", () => {
         send({ type: "system", subtype: "task_started", task_id: "foreground-task", tool_use_id: "foreground-bash" });
         send({ ...terminal, output_file: output });
         send({ ...terminal, task_id: "foreground-task", tool_use_id: "foreground-bash" });
-        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "foreground-bash", content: "" }] } });
-        send(request);
-        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
-          input: { file_path: outcome === "other output read" ? "/fixture/tasks/other.output" : output } }] } });
-        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
-          content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
-        send(outcome === "unowned read request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+        send({ type: "user", message: { content: [{ type: "tool_result",
+          tool_use_id: outcome === "unrelated foreground tool result" ? "unknown-tool" : "foreground-bash", content: "" }] } });
+        send(outcome === "unowned notification request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+        if (readsOutput) {
+          send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
+            input: { file_path: outcome === "other output read" ? "/fixture/tasks/other.output" : output } }] } });
+          send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
+            content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
+          send(outcome === "unowned read request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+        }
       }
       if (outcome === "inline completion" || outcome === "system-only receipt" || deferred || graceDuringForeground) send(terminal);
       if (graceDuringForeground) {
@@ -230,6 +236,7 @@ describe("group discussions through the real Hub and Gateways", () => {
         // A full assistant frame can replay a draft streamed before the task
         // completed. It is not a fresh answer based on the terminal receipt.
         if (outcome === "completion") {
+          send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
           send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
           send(terminal);
         }
@@ -311,7 +318,7 @@ describe("group discussions through the real Hub and Gateways", () => {
       } else if (chained) {
         expect(reports()).toHaveLength(0);
         review("<status>completed</status>", finalAnswer, "follow-up-task");
-      } else if (outcome !== "inline output read") {
+      } else if (outcome !== "inline output read" && outcome !== "inline system notification") {
         const status = outcome === "failed command" ? "failed" : outcome === "stopped command" ? "stopped" : "completed";
         review(`<status>${status}</status>`, finalAnswer);
       }
