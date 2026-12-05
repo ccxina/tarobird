@@ -405,6 +405,13 @@ it.each([
       expect((await snapshot()).nodeStates.author?.status).toBe("running");
     }
     const unconfirmed = scenario === "unconfirmed" || scenario === "unconfirmed with late sibling" || scenario === "review engine error";
+    if (scenario === "review engine error") {
+      const acknowledge = hub.store.acknowledgeDelivery.bind(hub.store);
+      vi.spyOn(hub.store, "acknowledgeDelivery").mockImplementation(async (...args) => {
+        if (args[2]?.outcome === "incomplete") await new Promise(resolve => setTimeout(resolve, 1800));
+        return acknowledge(...args);
+      });
+    }
     frame({ type: "result", subtype: "success", is_error: scenario === "review engine error",
       result: scenario === "review engine error" ? "The review could not finish." : unconfirmed ? "" : deliverable,
       origin: { kind: "task-notification" } });

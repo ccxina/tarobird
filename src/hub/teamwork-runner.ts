@@ -29,6 +29,7 @@ import { HubError, newId, type HubStore, type TransactionGuard } from "./store.j
 import type { HubTeamworkWorkflows } from "./teamwork.js";
 
 const HUB_POLL_MS = 1000;
+const TURN_OUTCOME_GRACE_MS = 3000;
 const REMOTE_POLL_MAX_MS = 30_000;
 const LOCAL_HANDOFF_ATTACHMENT_LIMIT = 16;
 
@@ -223,6 +224,7 @@ export class HubTeamworkRunner {
 
     const inactivity = new TeamworkReplyInactivity();
     const pollMs = Math.max(10, this.hooks.pollMs ?? HUB_POLL_MS);
+    let firstProvisionalFailureAt: number | undefined;
     while (!signal.aborted && inactivity.remainingMs) {
       await sleep(Math.min(pollMs, inactivity.remainingMs), undefined, { signal });
       const { delivery, rows } = await this.store.db.serial(async () => ({
@@ -277,6 +279,13 @@ export class HubTeamworkRunner {
       });
       if (!anyActive && parsedRows.some(({ row, blocks }) => row.status === "error" ||
         (!deliveryOutcome && teamworkReplyFailed({ status: row.status, blocks })))) {
+        if (teamworkTurn && delivery?.status === "pending") {
+          // The run card can finish before Gateway stores the more specific
+          // workflow outcome. Give that receipt a bounded opportunity to arrive.
+          const now = Date.now();
+          firstProvisionalFailureAt ??= now;
+          if (now - firstProvisionalFailureAt < TURN_OUTCOME_GRACE_MS) continue;
+        }
         throw new Error("bot_turn_failed");
       }
       if (!anyActive && completed.length > 0 && delivery?.status === "accepted") {
