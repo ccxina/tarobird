@@ -180,3 +180,18 @@
 /* The room's default-reply dialog: how un-@ messages are answered, then which member. */
 .group-default-choices{display:grid;gap:4px}
 .group-default-heading{margin:14px 0 6px;font-size:12.5px;font-weight:600;color:var(--grey,var(--text))}
+/* Phone: the topic chip leads the mode row, so a group keeps two header rows.
+   A long topic name gives way first (the chip keeps about four characters; its
+   explicit minimum stands in for the nowrap name's min-content), then the mode
+   label; the start and settings buttons stay whole. */
+.group-discussion-strip.has-topic-chip{gap:6px;min-height:44px;padding-block:5px}
+.group-topic-chip{display:inline-flex;align-items:center;gap:5px;flex:0 10 auto;min-width:calc(4em + 84px);min-height:32px;padding:0 6px 0 10px;border:0;border-radius:999px;background:var(--surface-alt,var(--hover));color:var(--text);font-size:12.5px;font-weight:550;white-space:nowrap}
+.group-topic-chip>span{flex:0 1 auto;min-width:3em;overflow:hidden;text-overflow:ellipsis}
+.group-topic-chip>svg{flex-shrink:0;color:var(--muted)}
+.group-topic-chip>b{flex-shrink:0;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--bg);color:var(--muted);font-size:11px;font-weight:600;line-height:18px;text-align:center}
+.group-topic-chip>.topic-unread-dot{display:inline-block}
+.group-discussion-strip.has-topic-chip .group-discussion-summary{flex:0 1 auto;margin-right:auto}
+.group-discussion-strip.has-topic-chip .group-discussion-summary>span:not(.group-discussion-dot){color:var(--muted)}
+.group-discussion-strip.has-topic-chip :is(.group-discussion-start,.group-discussion-settings,.group-mention-hint){flex-shrink:0;margin-left:0}
+.group-discussion-strip.has-topic-chip .group-discussion-start{border-color:transparent;background:transparent;color:var(--text);font-size:12.5px;font-weight:600;padding-inline:6px}
+@media (max-width:340px){.group-discussion-strip.has-topic-chip .group-discussion-start{gap:0;padding-inline:8px;font-size:0}}

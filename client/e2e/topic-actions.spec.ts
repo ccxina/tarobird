@@ -34,7 +34,8 @@ for (const width of [390, 320]) test(`topic rename and recoverable deletion targ
     for (const page of [phone, observer]) await pair(page, hub);
     await selectConversation(phone, group.title);
     await composer(phone).fill("群组草稿");
-    await phone.getByRole("navigation", { name: "群组话题", exact: true }).getByRole("button").filter({ has: phone.getByText(topic.title, { exact: true }) }).click();
+    await phone.getByRole("button", { name: /全部话题$/ }).click();
+    await directory(phone).locator(".topic-directory-row").filter({ has: phone.getByText(topic.title, { exact: true }) }).click();
     await observer.locator(".conversation-row.topic-row").filter({ has: observer.getByText(topic.title, { exact: true }) }).click();
     await composer(phone).fill("这个话题的草稿");
     await phone.getByRole("button", { name: "更多聊天操作", exact: true }).click();
@@ -47,7 +48,7 @@ for (const width of [390, 320]) test(`topic rename and recoverable deletion targ
     await expect(composer(phone)).toHaveValue("这个话题的草稿");
     expect((await hub.store.conversations("owner")).find(c => c.id === group.id)!.title).toBe("开心乐园");
 
-    await phone.getByRole("button", { name: "全部话题", exact: true }).click();
+    await phone.getByRole("button", { name: /全部话题$/ }).click();
     const manageSibling = directory(phone).getByRole("button", { name: "管理话题「节目安排」", exact: true });
     const bounds = (await manageSibling.boundingBox())!;
     expect(bounds.width).toBeGreaterThanOrEqual(44); expect(bounds.height).toBeGreaterThanOrEqual(44);
@@ -93,7 +94,7 @@ for (const width of [390, 320]) test(`topic rename and recoverable deletion targ
     expect((await hub.store.conversations("owner")).find(c => c.id === group.id)!.archived).toBe(false);
     expect((await hub.store.snapshot("owner", topic.id)).messages).toHaveLength(1);
 
-    await phone.getByRole("button", { name: "全部话题", exact: true }).click();
+    await phone.getByRole("button", { name: /全部话题$/ }).click();
     await directory(phone).getByRole("button", { name: "已归档", exact: true }).click();
     await directory(phone).locator(".topic-directory-row").filter({ hasText: "周末活动" }).click();
     await expect(phone.locator(".message-blocks")).toContainText("这个话题的历史需要保留");
@@ -106,7 +107,7 @@ for (const width of [390, 320]) test(`topic rename and recoverable deletion targ
     await expect(removal(observer)).toContainText("周末活动"); await observer.keyboard.press("Escape");
     expect((await hub.store.conversations("owner")).find(c => c.id === topic.id)!.archived).toBe(false);
     // Deleting the current topic from the directory also returns to its group.
-    await phone.getByRole("button", { name: "全部话题", exact: true }).click();
+    await phone.getByRole("button", { name: /全部话题$/ }).click();
     await directory(phone).getByRole("button", { name: "管理话题「周末活动」", exact: true }).click();
     await actions(phone).getByRole("button", { name: "删除话题", exact: true }).click();
     await removal(phone).getByRole("button", { name: "删除话题", exact: true }).click();

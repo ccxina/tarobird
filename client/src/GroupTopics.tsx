@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Hash, List, MoreHorizontal, MessageSquare, Plus, Search, Users } from "lucide-react";
+import { ChevronDown, ChevronRight, Hash, MoreHorizontal, MessageSquare, Plus, Search, Users } from "lucide-react";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import type { ConversationActivity } from "./storage.js";
 import { CreationDialog } from "./CreationDialog.js";
@@ -12,21 +12,29 @@ import { TopicActions } from "./TopicActions.js";
 import "./topic-actions.css";
 
 type Props = { connection: HubConnection; group: Conversation; current: Conversation; conversations: Conversation[]; activity: Record<string, ConversationActivity>; select: (id: string) => void; create: () => void };
+/** Phone: one chip names where you are (the group discussion or the current
+ * topic) and opens the topic directory, which also switches back to the group
+ * discussion and creates topics. It leads the group's mode row, so the phone
+ * header stays at two rows. */
 export function GroupTopics({ connection, group, current, conversations, activity, select, create }: Props) {
   useLocale();
   const [directory, setDirectory] = useState(false);
-  const activeTab = useRef<HTMLButtonElement>(null);
-  const directoryTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const topics = conversations.filter((c) => c.parentId === group.id).sort((a, b) => conversationSortAt(activity[b.id], b.createdAt) - conversationSortAt(activity[a.id], a.createdAt));
-  const active = topics.filter((c) => !c.archived).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-  useEffect(() => { activeTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [current.id, active.length]);
+  const active = topics.filter((c) => !c.archived);
+  const unreadElsewhere = [group, ...active].some((c) => c.id !== current.id && Object.keys(activity[c.id]?.unread ?? {}).length > 0);
   const open = (id: string) => { setDirectory(false); select(id); };
-  // One row: group/back control, topic strip, directory and creation. Whether this
-  // is the group discussion or a topic (and of which group) is the header subtitle.
-  return <section className="group-topic-navigation" aria-label={t("群内话题导航")}>
-    <div className="topic-bar"><button className="group-breadcrumb" aria-label={t("返回群组「{0}」", group.title)} title={group.title} onClick={() => open(group.id)}>{current.parentId ? <ArrowLeft size={16}/> : <Users size={16}/>}<span>{group.title}</span></button><nav className="topic-tabs" aria-label={t("群组话题")}><button ref={current.id === group.id ? activeTab : undefined} aria-current={current.id === group.id ? "page" : undefined} onClick={() => open(group.id)}><MessageSquare size={14}/>{t("默认讨论")}</button>{active.map((topic) => <button key={topic.id} ref={current.id === topic.id ? activeTab : undefined} aria-current={current.id === topic.id ? "page" : undefined} title={topic.title} onClick={() => open(topic.id)}><Hash size={14}/><span>{topic.title}</span>{Object.keys(activity[topic.id]?.unread ?? {}).length > 0 && <i className="topic-unread-dot" aria-label={t("有未读消息")}/>}</button>)}</nav><button ref={directoryTrigger} className="topic-directory-button" aria-label={t("全部话题")} title={t("全部话题")} onClick={() => setDirectory(true)}><List size={16}/><span>{t("全部话题")}</span><span className="mobile-topic-label" aria-hidden="true">{t("话题")}</span><b>{active.length}</b></button><button className="topic-create" disabled={group.archived} title={t("新建话题")} onClick={create}><Plus size={16}/><span>{t("新建话题")}</span></button></div>
-    {directory && <TopicDirectory connection={connection} returnFocus={directoryTrigger} group={group} topics={topics} current={current.id} activity={activity} select={open} create={() => { setDirectory(false); create(); }} close={() => setDirectory(false)}/>}
-  </section>;
+  const label = current.parentId ? current.title : t("默认讨论");
+  return <>
+    <button ref={trigger} type="button" className="group-topic-chip" aria-haspopup="dialog" aria-label={`${label} · ${t("{0} 个话题", active.length)}${unreadElsewhere ? ` · ${t("有未读消息")}` : ""} · ${t("全部话题")}`} title={t("全部话题")} onClick={() => setDirectory(true)}>
+      {current.parentId ? <Hash size={15} aria-hidden="true"/> : <MessageSquare size={15} aria-hidden="true"/>}
+      <span>{label}</span>
+      <ChevronDown size={14} aria-hidden="true"/>
+      <b aria-hidden="true">{active.length}</b>
+      {unreadElsewhere && <i className="topic-unread-dot" aria-hidden="true"/>}
+    </button>
+    {directory && <TopicDirectory connection={connection} returnFocus={trigger} group={group} topics={topics} current={current.id} activity={activity} select={open} create={() => { setDirectory(false); create(); }} close={() => setDirectory(false)}/>}
+  </>;
 }
 
 /** Desktop: the topic strip collapses into one header control. Its label says where

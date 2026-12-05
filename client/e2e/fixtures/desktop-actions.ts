@@ -19,12 +19,24 @@ export async function revealDesktopAction(page: Page, name: string) {
   }
 }
 
+/** The phone topic chip names the current topic; its accessible name ends with 全部话题. */
+export function topicDirectoryButton(page: Page) {
+  return page.getByRole('button', { name: /全部话题$/ }).filter({ visible: true });
+}
+
 export async function clickAppAction(page: Page, name: string, target?: Locator) {
   if ((page.viewportSize()?.width ?? 1360) <= 760 && ['引导当前任务', '停止当前轮次'].includes(name) && !await page.getByRole('button', { name, exact: true }).filter({ visible: true }).count()) {
     await page.getByRole('button', { name: '更多聊天操作', exact: true }).click();
   }
-  if (name === '全部话题' && (page.viewportSize()?.width ?? 1360) > 760) {
-    await revealDesktopAction(page, name);
+  if (name === '全部话题') {
+    if ((page.viewportSize()?.width ?? 1360) > 760) await revealDesktopAction(page, name);
+    else await topicDirectoryButton(page).click();
+    return;
+  }
+  // Phone: new topics are created from the topic chip's directory.
+  if (name === '新建话题' && (page.viewportSize()?.width ?? 1360) <= 760 && !await page.getByRole('button', { name, exact: true }).filter({ visible: true }).count()) {
+    await topicDirectoryButton(page).click();
+    await page.getByRole('dialog', { name: '群内话题', exact: true }).getByRole('button', { name, exact: true }).click();
     return;
   }
   await revealDesktopAction(page, name);
