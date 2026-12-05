@@ -196,7 +196,7 @@ export class HubPromptQueue {
           JOIN group_discussion_peer_inbox t ON t.message_id=d.message_id JOIN messages m ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending'`, [botId]);
         for (const row of inbound) {
           await this.store.db.run("UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=? AND status='pending'", [row.message_id, botId]);
-          await this.store.db.run("UPDATE group_discussion_peer_inbox SET result='worker_update_required' WHERE message_id=?", [row.message_id]);
+          await this.store.db.run("UPDATE group_discussion_peer_inbox SET result='worker_update_required',context_json=NULL,admission_json=NULL,report_json=NULL,reply_files_json=NULL WHERE message_id=?", [row.message_id]);
           busEvents.push(await this.store.queueEventInTransaction(row.conversation_id, botId));
         }
         if (groupDiscussion === true) {

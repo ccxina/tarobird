@@ -6,6 +6,7 @@ export const GROUP_DISCUSSION_PEER_ROUTE = "/api/group-mail/discussion";
 export const GROUP_DISCUSSION_PEER_FILE_ROUTE = "/api/group-mail/discussion-file";
 export const GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT = Math.ceil(CHUNK_BYTES / 3) * 4 + 2048;
 export const GROUP_DISCUSSION_PEER_PROTOCOL = "groups.discussion.peer.v1";
+export const GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY = "groups.discussion.peer-admission.v1";
 export const GROUP_DISCUSSION_PEER_LEASE_MS = 45_000;
 
 export const groupDiscussionPeerBindingSchema = z.object({
@@ -35,6 +36,7 @@ export const groupDiscussionPeerFileResponseSchema = z.object({
 export const groupDiscussionPeerRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("deliver"), binding: groupDiscussionPeerBindingSchema, groupTitle: z.string().max(256), context: groupDiscussionDispatchSchema, files: groupDiscussionPeerFilesSchema.optional() }).strict(),
   z.object({ action: z.literal("status"), binding: groupDiscussionPeerBindingSchema }).strict(),
+  z.object({ action: z.literal("recover"), binding: groupDiscussionPeerBindingSchema }).strict(),
   z.object({ action: z.literal("stop"), binding: groupDiscussionPeerBindingSchema }).strict(),
 ]);
 export type GroupDiscussionPeerRequest = z.infer<typeof groupDiscussionPeerRequestSchema>;

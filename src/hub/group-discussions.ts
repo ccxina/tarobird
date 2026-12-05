@@ -32,11 +32,14 @@ const REQUEST_RETENTION_MS = 30 * 24 * 60 * 60_000;
 type RunStatus = "running" | "pausing" | "paused" | "ending" | "completed" | "ended" | "failed";
 type PeerSpeaker = { hostId: string; hostName: string; publicKey: string; botId: string; sessionId: string; joinedAt: number; scope: string };
 type Participant = { botId: string; name: string; remote?: PeerSpeaker };
-type PeerOutbox = { claimed_at: number | null; contacted_at: number | null; stop_at: number | null; files_json: string | null; group_title: string | null };
+type PeerOutbox = { claimed_at: number | null; contacted_at: number | null; stop_at: number | null; recover_at: number | null; files_json: string | null; group_title: string | null };
 type PeerRequest = { runId: string; turnId: string; target: PeerSpeaker; input: GroupDiscussionPeerRequest };
 type Options = { designatedCapable?: boolean; remoteSpeakersCapable?: boolean };
 const PEER_INITIAL_CONTACT_MS = 20_000;
 const PEER_STOP_MS = 15_000;
+// A receipt can be lost after the receiver renewed its own lease. Leave time
+// for that lease and the receiver's bounded stop attempts to settle.
+const PEER_RECOVERY_MS = GROUP_DISCUSSION_PEER_LEASE_MS + 25_000;
 type Proposal = { id: string; botId: string; text: string; turnId: string };
 type RunRow = {
   id: string; group_id: string; conversation_id: string; topic_message_id: string; created_by: string; settings_revision: string;
@@ -477,17 +480,24 @@ export class HubGroupDiscussions {
     // for approval. The lease bounds silence, not the lifetime of a live turn.
     const timedOut = !!row.claimed_at && (row.contacted_at
       ? time - row.contacted_at >= GROUP_DISCUSSION_PEER_LEASE_MS : time - row.claimed_at >= PEER_INITIAL_CONTACT_MS);
-    const stopping = !!(turn.stop_requested || !available || timedOut || row.stop_at);
+    const stopping = !!(turn.stop_requested || !available);
+    const recovering = !stopping && !!(row.recover_at || timedOut);
+    const recoverAt = recovering ? row.recover_at ?? time : null;
     if (stopping && row.stop_at && time - row.stop_at >= PEER_STOP_MS) {
       await this.finishPeerTurn(run, turn, !available ? "unavailable" : row.contacted_at ? "remote_timeout" : "remote_unreachable", work);
       return;
     }
-    await this.db.run("UPDATE group_discussion_peer_outbox SET claimed_at=COALESCE(claimed_at,?),stop_at=?,poll_after=? WHERE turn_id=?",
-      [time, stopping ? row.stop_at ?? time : null, time + (row.contacted_at ? 1500 : 750), turnId]);
+    if (recoverAt && time - recoverAt >= PEER_RECOVERY_MS) {
+      await this.finishPeerTurn(run, turn, row.contacted_at ? "remote_timeout" : "remote_unreachable", work);
+      return;
+    }
+    await this.db.run("UPDATE group_discussion_peer_outbox SET claimed_at=COALESCE(claimed_at,?),stop_at=?,recover_at=?,poll_after=? WHERE turn_id=?",
+      [time, stopping ? row.stop_at ?? time : null, recoverAt, time + (recovering ? 5000 : row.contacted_at ? 1500 : 750), turnId]);
     if (!row.claimed_at) await this.bump(run, work);
     const binding: GroupDiscussionPeerBinding = { groupId: run.group_id, conversationId: run.conversation_id, runId, turnId,
       botId: target.botId, sessionId: target.sessionId };
     if (stopping) return { runId, turnId, target, input: { action: "stop", binding } };
+    if (recovering) return { runId, turnId, target, input: { action: "recover", binding } };
     if (row.contacted_at) return { runId, turnId, target, input: { action: "status", binding } };
     const { seen: _seen, noteIds: _noteIds, ...context } = contextSchema.parse(JSON.parse(turn.context_json));
     const groupTitle = row.group_title ?? (await this.store.conversationInTransaction(run.conversation_id)).title;
@@ -531,7 +541,7 @@ export class HubGroupDiscussions {
       const { run, turn } = await this.requireRemoteFileTurn(binding, peerKey);
       const row = await this.db.get<PeerOutbox>("SELECT * FROM group_discussion_peer_outbox WHERE turn_id=?", [turn.id]);
       const file = row?.files_json && groupDiscussionPeerFilesSchema.parse(JSON.parse(row.files_json)).find(file => file.id === request.fileId);
-      if (!row?.claimed_at || !file) throw new HubError("group_discussion_peer_scope_mismatch", 403);
+      if (!row?.claimed_at || row.recover_at || !file) throw new HubError("group_discussion_peer_scope_mismatch", 403);
       return { file, userId: run.created_by };
     });
   }
@@ -593,7 +603,7 @@ export class HubGroupDiscussions {
       }
       const prior = await this.db.get<PeerOutbox>("SELECT * FROM group_discussion_peer_outbox WHERE turn_id=?", [turn.id]);
       if (receipt.status === "active") {
-        if (request.input.action === "stop") return work;
+        if (request.input.action === "stop" || request.input.action === "recover") return work;
         await this.db.run("UPDATE group_discussion_peer_outbox SET contacted_at=? WHERE turn_id=?", [Date.now(), turn.id]);
         if (Number(receipt.running) !== turn.started || (receipt.attention ?? null) !== turn.attention) {
           await this.db.run("UPDATE group_discussion_turns SET started=?,attention=? WHERE id=?", [Number(receipt.running), receipt.attention ?? null, turn.id]);
@@ -601,8 +611,10 @@ export class HubGroupDiscussions {
         }
         return work;
       }
-      const result = request.input.action === "stop" ? !available ? "unavailable" : turn.stop_requested ? "stopped" :
-        prior?.contacted_at ? "remote_timeout" : "remote_unreachable" : receipt.result;
+      const result = request.input.action === "stop" ? !available ? "unavailable" : receipt.result === "interrupted" ? "interrupted" : "stopped"
+        : request.input.action === "recover" && (receipt.result === "stopped" || receipt.result === "remote_timeout")
+          ? prior?.contacted_at ? "remote_timeout" : "remote_unreachable"
+          : receipt.result;
       await this.finishPeerTurn(run, turn, result, work, request.input.action === "stop" ? undefined : receipt.report, files);
       return work;
     });

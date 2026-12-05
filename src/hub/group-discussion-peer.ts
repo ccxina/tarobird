@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import type { HubEvent } from "../client-protocol/index.js";
 import { parseStoredDeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 import {
   GROUP_DISCUSSION_PEER_LEASE_MS, GROUP_DISCUSSION_PEER_PROTOCOL, groupDiscussionPeerRequestSchema,
-  groupDiscussionPeerFilesSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest,
+  groupDiscussionPeerFilesSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFile, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest,
 } from "../client-protocol/group-discussion-peer.js";
-import { groupDiscussionDispatchSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema, type GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
+import { groupDiscussionDispatchSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema, type GroupDiscussionDispatch, type GroupDiscussionStepResult } from "../client-protocol/group-discussion.js";
 import { readDiscussionReplies } from "./group-discussions.js";
 import type { GroupPeerEndpoint, HubCrossHostGroups } from "./group-cross-host.js";
 import { HubError, type HubStore } from "./store.js";
@@ -15,15 +16,21 @@ type Inbox = {
   peer_key: string; turn_id: string; binding_json: string; message_id: string | null; context_json: string | null;
   payload_hash: string | null; report_json: string | null; lease_until: number; stop_requested: number; result: string | null;
   admission_json: string | null; reply_files_json: string | null;
+  auth_check_at: number; stop_attempts: number; recovering: number;
 };
 type Admission = Extract<GroupDiscussionPeerRequest, { action: "deliver" }>;
+type ReplyBinding = Pick<GroupDiscussionPeerReceipt, "protocol" | "binding">;
 type Stop = { binding: GroupDiscussionPeerBinding; messageId: string };
+type PeerWork = { receipt: GroupDiscussionPeerReceipt; event?: HubEvent; stop?: Stop; released?: Stop; fetchFiles?: Admission; rejection?: HubError };
 type Hooks = {
   workerCapable(botId: string): boolean | undefined;
   stop(botId: string, conversationId: string, messageId: string): Promise<unknown>;
+  release(botId: string, messageId: string): void;
   stopping(): boolean;
   track(work: Promise<unknown>): void;
 };
+const STOP_RETRY_MS = 5000;
+const MAX_STOP_ATTEMPTS = 3;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** The receiving Host stores only its own signed turn, scoped to an authorized
@@ -41,7 +48,7 @@ export class HubGroupDiscussionPeer {
     const reply = { protocol: GROUP_DISCUSSION_PEER_PROTOCOL, binding } as const;
     const bindingJson = JSON.stringify(binding);
     const key = [peer.publicKey, binding.turnId];
-    const committed = await this.db.transaction(async () => {
+    const committed = await this.db.transaction(async (): Promise<PeerWork> => {
       const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE peer_key=? AND turn_id=?", key);
       if (row && row.binding_json !== bindingJson) throw new HubError("group_discussion_peer_scope_mismatch", 403);
       if (input.action === "stop") {
@@ -53,28 +60,36 @@ export class HubGroupDiscussionPeer {
             [...key, bindingJson, Date.now()]);
           return { receipt: { ...reply, status: "settled", result: "stopped" } as const };
         }
-        const stop = await this.requestStop(row, binding);
-        const receipt = await this.receipt(reply, row);
-        return { receipt: receipt.status === "settled" ? { ...reply, status: "settled", result: "stopped" } as const : receipt,
-          stop: receipt.status === "active" ? stop : undefined };
+        return this.stopReceipt(reply, row);
       }
       try { await this.groups.requirePeerDiscussionTargetInTransaction(peer, binding.botId, binding.sessionId); }
       catch (error) {
         if (!row || !(error instanceof HubError) || error.status >= 500) throw error;
-        const stop = await this.requestStop(row, binding);
-        return { receipt: { ...reply, status: "settled", result: "unavailable" } as const, stop, rejection: error };
+        const { stop, released } = await this.stopReceipt(reply, row);
+        return { receipt: { ...reply, status: "settled", result: "unavailable" } as const, stop, released, rejection: error };
       }
-      if (row?.stop_requested) {
-        const stop = await this.requestStop(row, binding);
-        const receipt = await this.receipt(reply, row);
-        return { receipt: receipt.status === "settled" ? { ...reply, status: "settled", result: "stopped" } as const : receipt,
-          stop: receipt.status === "active" ? stop : undefined };
+      if (row?.stop_requested) return this.stopReceipt(reply, row);
+      if (input.action === "recover") {
+        if (!row) {
+          // A delayed first send cannot execute after an authenticated recovery
+          // found no input. Keep the same durable key as a Stop tombstone.
+          await this.db.run(`INSERT INTO group_discussion_peer_inbox(peer_key,turn_id,binding_json,lease_until,recovering,result)
+            VALUES(?,?,?,?,1,'remote_timeout')`, [...key, Date.now()]);
+          return { receipt: { ...reply, status: "settled", result: "remote_timeout" } as const };
+        }
+        if (!row.result && !row.message_id) {
+          await this.settle(row, "remote_timeout");
+          return { receipt: { ...reply, status: "settled", result: "remote_timeout" } as const };
+        }
+        if (!row.result && !row.recovering) {
+          row.recovering = 1;
+          await this.db.run("UPDATE group_discussion_peer_inbox SET recovering=1 WHERE peer_key=? AND turn_id=?", key);
+        }
       }
-      if (row && row.lease_until <= Date.now()) {
+      if (row && (input.action === "recover" || row.lease_until <= Date.now())) {
         const receipt = await this.receipt(reply, row);
-        if (receipt.status === "settled") return { receipt };
-        const stop = await this.requestStop(row, binding);
-        return { receipt: await this.receipt(reply, row), stop };
+        if (receipt.status === "settled" || row.lease_until > Date.now()) return { receipt };
+        return this.stopReceipt(reply, row);
       }
       if (input.action === "deliver") {
         const { context } = input;
@@ -95,14 +110,16 @@ export class HubGroupDiscussionPeer {
         }
       }
       if (!row) return { receipt: { ...reply, status: "missing" } as const };
-      if (!row.result) await this.db.run("UPDATE group_discussion_peer_inbox SET lease_until=? WHERE peer_key=? AND turn_id=?",
+      const receipt = await this.receipt(reply, row);
+      if (receipt.status === "active" && !row.recovering) await this.db.run("UPDATE group_discussion_peer_inbox SET lease_until=? WHERE peer_key=? AND turn_id=?",
         [Date.now() + GROUP_DISCUSSION_PEER_LEASE_MS, ...key]);
-      const fetchFiles = !row.result && !row.message_id && row.admission_json
+      const fetchFiles = !row.result && !row.recovering && !row.message_id && row.admission_json
         ? this.parseAdmission(row.admission_json) : undefined;
-      return { receipt: await this.receipt(reply, row), fetchFiles };
+      return { receipt, fetchFiles };
     });
     if (committed.event) this.store.emitCommitted([committed.event]);
     if (committed.stop) this.stop(committed.stop);
+    if (committed.released) this.afterRelease(committed.released);
     if (committed.fetchFiles) this.materialize(peer, committed.fetchFiles);
     if (committed.rejection) throw committed.rejection;
     return committed.receipt;
@@ -143,7 +160,7 @@ export class HubGroupDiscussionPeer {
     this.hooks.track(this.receiveAndAdmit(peer, input).catch(async error => {
       // A temporary route failure resumes from the durable verified chunks.
       if (error instanceof HubError && (error.status >= 500 || error.status === 429 || error.code === "group_discussion_peer_scope_mismatch")) return;
-      await this.db.serial(() => this.db.run(`UPDATE group_discussion_peer_inbox SET result='remote_attachment_failed'
+      await this.db.serial(() => this.db.run(`UPDATE group_discussion_peer_inbox SET result='remote_attachment_failed',admission_json=NULL
         WHERE peer_key=? AND turn_id=? AND result IS NULL AND message_id IS NULL`, [peer.publicKey, binding.turnId]));
     }).catch(() => undefined).finally(() => this.receiving.delete(key)));
   }
@@ -153,7 +170,7 @@ export class HubGroupDiscussionPeer {
     const validate = async () => {
       if (this.hooks.stopping()) throw new HubError("hub_stopping", 503);
       const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE peer_key=? AND turn_id=?", [peer.publicKey, binding.turnId]);
-      if (!row || row.result || row.stop_requested || row.message_id || row.lease_until <= Date.now() || row.binding_json !== JSON.stringify(binding))
+      if (!row || row.result || row.stop_requested || row.recovering || row.message_id || row.lease_until <= Date.now() || row.binding_json !== JSON.stringify(binding))
         throw new HubError("group_discussion_peer_scope_mismatch", 403);
       await this.groups.requirePeerDiscussionTargetInTransaction(peer, binding.botId, binding.sessionId);
     };
@@ -175,13 +192,13 @@ export class HubGroupDiscussionPeer {
       const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE peer_key=? AND turn_id=?", [peer.publicKey, binding.turnId]);
       const files = row?.reply_files_json ? groupDiscussionPeerFilesSchema.parse(JSON.parse(row.reply_files_json)) : [];
       const file = files.find(file => file.id === request.fileId);
-      if (!row || row.binding_json !== JSON.stringify(binding) || !file || row.stop_requested)
+      if (!row || row.binding_json !== JSON.stringify(binding) || !file || row.stop_requested || (row.result !== "answered" && row.result !== "partial"))
         throw new HubError("group_discussion_peer_scope_mismatch", 403);
       return { file, userId: (await this.store.conversationInTransaction(binding.sessionId)).ownerId };
     });
   }
 
-  private async receipt(reply: { protocol: typeof GROUP_DISCUSSION_PEER_PROTOCOL; binding: GroupDiscussionPeerBinding }, row: Inbox): Promise<GroupDiscussionPeerReceipt> {
+  private async receipt(reply: ReplyBinding, row: Inbox): Promise<GroupDiscussionPeerReceipt> {
     let result = groupDiscussionStepResultSchema.safeParse(row.result).data;
     const report = row.report_json ? groupDiscussionReportSchema.parse(JSON.parse(row.report_json)) : undefined;
     let files = row.reply_files_json ? groupDiscussionPeerFilesSchema.parse(JSON.parse(row.reply_files_json)) : [];
@@ -191,9 +208,10 @@ export class HubGroupDiscussionPeer {
       const state = await readDiscussionReplies(this.store, row.message_id, reply.binding.botId);
       const outcome = parseStoredDeliveryTurnOutcome(delivery?.outcome_json)?.outcome;
       if (delivery?.status === "pending" || state.live) return { ...reply, status: "active", running: state.running, ...(state.attention ? { attention: state.attention } : {}) };
-      if (!delivery) result = "unavailable";
+      if (row.stop_requested) result = "stopped";
+      else if (!delivery) result = "unavailable";
       else if (delivery.status === "cancelled" || outcome === "cancelled" || state.phases.includes("stopped")) result = "stopped";
-      else if (delivery.status === "failed" || state.phases.includes("interrupted")) result = row.stop_requested ? "stopped" : "interrupted";
+      else if (delivery.status === "failed" || state.phases.includes("interrupted")) result = "interrupted";
       else if (state.phases.includes("error") || outcome && outcome !== "completed") result = "failed";
       else if (!report?.text.trim()) result = "no_reply";
       else result = state.phases.includes("partial") || state.error ? "partial" : "answered";
@@ -204,8 +222,7 @@ export class HubGroupDiscussionPeer {
         try { files = await discussionFileDescriptors(this.store, reply.binding.sessionId, attachments.map(file => file.id)); }
         catch { result = "remote_attachment_failed"; }
       }
-      await this.db.run("UPDATE group_discussion_peer_inbox SET result=?,reply_files_json=? WHERE peer_key=? AND turn_id=? AND result IS NULL",
-        [result, files.length ? JSON.stringify(files) : null, row.peer_key, row.turn_id]);
+      await this.settle(row, result, files);
     }
     if (!result) return { ...reply, status: "missing" };
     if (report && (result === "answered" || result === "partial")) {
@@ -215,26 +232,54 @@ export class HubGroupDiscussionPeer {
     return { ...reply, status: "settled", result };
   }
 
-  /** Must hold the write transaction. An undispatched input is withdrawn
-   * immediately; a claimed one is stopped through its exact worker input. */
-  private async requestStop(row: Inbox, binding: GroupDiscussionPeerBinding): Promise<Stop | undefined> {
-    if (row.result) {
-      if (!row.stop_requested) await this.db.run("UPDATE group_discussion_peer_inbox SET stop_requested=1 WHERE peer_key=? AND turn_id=?", [row.peer_key, row.turn_id]);
-      return;
-    }
-    if (!row.message_id) {
-      row.result = "stopped";
+  private async settle(row: Inbox, result: GroupDiscussionStepResult, files: GroupDiscussionPeerFile[] = []) {
+    const answered = result === "answered" || result === "partial";
+    row.result = result;
+    await this.db.run(`UPDATE group_discussion_peer_inbox SET result=?,context_json=NULL,admission_json=NULL,
+      report_json=?,reply_files_json=? WHERE peer_key=? AND turn_id=?`,
+    [result, answered ? row.report_json : null, answered && files.length ? JSON.stringify(files) : null, row.peer_key, row.turn_id]);
+  }
+
+  /** The durable stop fence takes effect immediately. Bound exact-input RPC
+   * retries independently of the origin lease and never replay this delivery. */
+  private async stopReceipt(reply: ReplyBinding, row: Inbox) {
+    const { binding } = reply;
+    const now = Date.now();
+    const key = [row.peer_key, row.turn_id];
+    const due = !row.stop_requested || row.auth_check_at <= now;
+    if (!row.stop_requested) {
       row.stop_requested = 1;
-      await this.db.run("UPDATE group_discussion_peer_inbox SET result='stopped',stop_requested=1,admission_json=NULL WHERE peer_key=? AND turn_id=?",
-        [row.peer_key, row.turn_id]);
-      return;
+      await this.db.run("UPDATE group_discussion_peer_inbox SET stop_requested=1 WHERE peer_key=? AND turn_id=?", key);
     }
-    row.stop_requested = 1;
-    await this.db.run("UPDATE group_discussion_peer_inbox SET stop_requested=1 WHERE peer_key=? AND turn_id=?", [row.peer_key, row.turn_id]);
-    const withdrawn = await this.db.run("UPDATE deliveries SET status='cancelled' WHERE message_id=? AND bot_id=? AND status='pending' AND dispatched=0", [row.message_id, binding.botId]);
-    if (!withdrawn.changes) return { binding, messageId: row.message_id };
-    row.result = "stopped";
-    await this.db.run("UPDATE group_discussion_peer_inbox SET result='stopped' WHERE peer_key=? AND turn_id=?", [row.peer_key, row.turn_id]);
+    const target = row.message_id ? { binding, messageId: row.message_id } : undefined;
+    const withdrawn = target && !row.result && await this.withdraw(target, false);
+    if (row.result || !target || withdrawn) {
+      const result = row.result === "interrupted" ? "interrupted" : "stopped";
+      if (row.result !== result) await this.settle(row, result);
+      return { receipt: { ...reply, status: "settled", result } as const, released: withdrawn ? target : undefined };
+    }
+    const receipt = await this.receipt(reply, row);
+    if (receipt.status !== "active" || !due || this.stopping.has(target.messageId)) return { receipt };
+    if (row.stop_attempts >= MAX_STOP_ATTEMPTS) {
+      // A lost acknowledgement cannot keep the worker FIFO blocked. The
+      // cancelled delivery and inbox fence both survive reconnection/restart.
+      const released = await this.withdraw(target, true) ? target : undefined;
+      await this.settle(row, "interrupted");
+      return { receipt: { ...reply, status: "settled", result: "interrupted" } as const, released };
+    }
+    await this.db.run("UPDATE group_discussion_peer_inbox SET stop_attempts=stop_attempts+1,auth_check_at=? WHERE peer_key=? AND turn_id=?",
+      [now + STOP_RETRY_MS, ...key]);
+    return { receipt, stop: target };
+  }
+
+  private async withdraw({ binding, messageId }: Stop, includeDispatched: boolean): Promise<boolean> {
+    const result = await this.db.run(`UPDATE deliveries SET status='cancelled'
+      WHERE message_id=? AND bot_id=? AND status='pending'${includeDispatched ? "" : " AND dispatched=0"}`, [messageId, binding.botId]);
+    return !!result.changes;
+  }
+
+  private afterRelease({ binding, messageId }: Stop): void {
+    this.hooks.release(binding.botId, messageId);
   }
 
   private stop({ binding, messageId }: Stop): void {
@@ -249,50 +294,58 @@ export class HubGroupDiscussionPeer {
     const actions = await this.db.transaction(async () => {
       const now = Date.now();
       const rows = await this.db.all<Inbox>(`SELECT * FROM group_discussion_peer_inbox
-        WHERE result IS NULL AND (lease_until<=? OR auth_check_at<=?) ORDER BY auth_check_at LIMIT 32`, [now, now]);
-      const stops: Stop[] = [];
+        WHERE result IS NULL AND (auth_check_at<=? OR (stop_requested=0 AND lease_until<=?))
+        ORDER BY auth_check_at LIMIT 32`, [now, now]);
+      const stops: Stop[] = [], releases: Stop[] = [];
       for (const row of rows) {
         const binding = JSON.parse(row.binding_json) as GroupDiscussionPeerBinding;
         const expired = row.lease_until <= now;
         const revoked = !row.stop_requested && !await this.groups.mayDispatchPeerDiscussionInTransaction(row.peer_key, binding.botId, binding.sessionId);
-        await this.db.run("UPDATE group_discussion_peer_inbox SET auth_check_at=? WHERE peer_key=? AND turn_id=?", [now + 5000, row.peer_key, row.turn_id]);
-        if (!expired && !revoked && !row.stop_requested) continue;
-        // Preserve an answer that was already terminal when an unreachable
-        // origin's lease expired, but stop promptly after permission loss.
-        if (expired && !revoked && !row.stop_requested) {
-          const receipt = await this.receipt({ protocol: GROUP_DISCUSSION_PEER_PROTOCOL, binding }, row);
-          if (receipt.status === "settled") continue;
+        const reply = { protocol: GROUP_DISCUSSION_PEER_PROTOCOL, binding } as const;
+        if (!expired && !revoked && !row.stop_requested) {
+          await this.db.run("UPDATE group_discussion_peer_inbox SET auth_check_at=? WHERE peer_key=? AND turn_id=?", [now + STOP_RETRY_MS, row.peer_key, row.turn_id]);
+          continue;
         }
-        const stop = await this.requestStop(row, binding);
-        const receipt = await this.receipt({ protocol: GROUP_DISCUSSION_PEER_PROTOCOL, binding }, row);
-        if (stop && receipt.status === "active") {
-          stops.push(stop);
-          // Move a disconnected worker behind other expiry work while the
-          // durable stop flag still prevents this input from replaying.
-          await this.db.run("UPDATE group_discussion_peer_inbox SET lease_until=? WHERE peer_key=? AND turn_id=?",
-            [now + 5000, row.peer_key, row.turn_id]);
-        }
+        // Preserve a completed answer on natural expiry only. Authorization
+        // loss and explicit Stop must suppress its report and file receipt.
+        if (expired && !revoked && !row.stop_requested && (await this.receipt(reply, row)).status === "settled") continue;
+        const { stop, released } = await this.stopReceipt(reply, row);
+        if (stop) stops.push(stop);
+        if (released) releases.push(released);
       }
-      return stops;
+      return { stops, releases };
     });
-    for (const stop of actions) this.stop(stop);
+    for (const stop of actions.stops) this.stop(stop);
+    for (const release of actions.releases) this.afterRelease(release);
   }
 
-  async dispatch(botId: string, messageId: string): Promise<GroupDiscussionDispatch | undefined> {
+  async dispatch(botId: string, messageId: string): Promise<{ context?: GroupDiscussionDispatch } | undefined> {
     return this.db.serial(async () => {
       const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE message_id=?", [messageId]);
-      const binding = row && JSON.parse(row.binding_json) as GroupDiscussionPeerBinding;
-      return row?.context_json && binding?.botId === botId ? groupDiscussionDispatchSchema.parse(JSON.parse(row.context_json)) : undefined;
+      if (!row) return;
+      const binding = JSON.parse(row.binding_json) as GroupDiscussionPeerBinding;
+      // The inbox survives context cleanup. A stale worker claim can never
+      // fall through to an ordinary direct-chat frame.
+      return row.context_json && !row.result && !row.stop_requested && binding.botId === botId
+        ? { context: groupDiscussionDispatchSchema.parse(JSON.parse(row.context_json)) }
+        : {};
     });
   }
 
   /** Called while the DB queue fences the exact delivery and the socket send. */
   async mayDispatchInTransaction(botId: string, messageId: string, sessionId: string): Promise<boolean> {
     const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE message_id=?", [messageId]);
-    if (!row || row.result || row.stop_requested || row.lease_until <= Date.now()) return false;
+    if (!row || row.result || row.stop_requested || row.recovering || row.lease_until <= Date.now()) return false;
     const binding = JSON.parse(row.binding_json) as GroupDiscussionPeerBinding;
     if (binding.botId !== botId || binding.sessionId !== sessionId) return false;
     return this.groups.mayDispatchPeerDiscussionInTransaction(row.peer_key, botId, sessionId);
+  }
+
+  mayStart(botId: string, messageId: string, sessionId: string): Promise<boolean> {
+    return this.db.serial(async () => {
+      const delivery = await this.db.get("SELECT 1 FROM deliveries WHERE message_id=? AND bot_id=? AND dispatched=1 AND status='pending'", [messageId, botId]);
+      return !!delivery && this.mayDispatchInTransaction(botId, messageId, sessionId);
+    });
   }
 
   async report(botId: string, raw: unknown): Promise<boolean> {

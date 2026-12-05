@@ -454,6 +454,22 @@ Regressions: `hub-group-parallel`, `hub-group-discussion`, `hub-group-discussion
 browser `group-discussion`, `group-settings`, `topics`, `topic-actions`,
 `mobile-conversation-actions` and ADHD group layout.
 
+Cross-Host lease recovery uses a signed `recover` request. It fences new
+admission and lease renewal for that turn while allowing the source to collect
+an already settled report and its verified file manifest. Stop and permission
+loss suppress those receipts. The receiver tries the exact-input stop at most
+three times, then cancels the pending delivery. A supporting Gateway rechecks
+the claim before submitting it to Core. An unreachable worker can leave a
+previously started native run unconfirmed. The Hub fences its replay and late
+source result regardless of the worker acknowledgement.
+
+The source outbox cascades with physical deletion of its source turn. Receiver
+inbox keys are independent and keep their binding, digest and terminal result.
+Terminal inbox rows drop prompt and admission context. Successful receipts
+retain the bounded report and file descriptors for transport recovery. Both
+Hosts need the new peer action to recover an answer after lease expiry. The
+Gateway admission check is negotiated in the existing Host handshake.
+
 Start here for most changes:
 1. App host entrypoint: `src/index.ts` → `src/hub/cli.ts` → `src/gateway/worker.ts`
 2. Shared engine and turn flow: `src/core/engine-factory.ts`, `src/core/message-handler.ts`, `src/runtime/bridge.ts`
