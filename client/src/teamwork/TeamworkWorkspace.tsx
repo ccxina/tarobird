@@ -72,8 +72,18 @@ import { Avatar, AvatarProvider } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
-import { topologyRelation } from "./relations.js";
-import { computeEdgeLayout, NODE_HEIGHT, NODE_WIDTH, nodeBox, portCenter, type NodeBox, type PortSide } from "./geometry.js";
+import { topologyRelation } from "../../../src/client-protocol/teamwork-relations.js";
+import {
+  computeEdgeDragPreview,
+  computeEdgeLayout,
+  NODE_HEIGHT,
+  NODE_WIDTH,
+  nodeBox,
+  portCenter,
+  type AdaptiveEdgeGeometry,
+  type NodeBox,
+  type PortSide,
+} from "./geometry.js";
 import {
   computeLayoutPreset,
   findOpenPositionForNewNode,
@@ -243,7 +253,11 @@ export function TeamworkWorkspace({
   const lastUndoCoalesceRef = useRef<{ key: string; at: number } | undefined>(undefined);
 
   // Node drag & snap guides
-  const [draggingNodeId, setDraggingNodeId] = useState<string | undefined>(undefined);
+  const [dragLayout, setDragLayout] = useState<{
+    startBox: NodeBox;
+    edges: ReadonlyMap<string, AdaptiveEdgeGeometry>;
+  }>();
+  const draggingNodeId = dragLayout?.startBox.id;
   const dragOrigin = useRef<{ nodeId: string; startX: number; startY: number; nodeX: number; nodeY: number; preDragConfig: TeamworkWorkflowConfig; moved: boolean } | undefined>(undefined);
   const [guides, setGuides] = useState<AlignmentGuide[]>([]);
   const [animatingLayout, setAnimatingLayout] = useState(false);
@@ -1033,7 +1047,7 @@ export function TeamworkWorkspace({
     if (dragOrigin.current) {
       const { nodeId: draggedId, preDragConfig, moved } = dragOrigin.current;
       dragOrigin.current = undefined;
-      setDraggingNodeId(undefined);
+      setDragLayout(undefined);
       setGuides([]);
       if (moved) {
         const nextUndo = [...undoStackRef.current.slice(-39), preDragConfig];
@@ -1230,19 +1244,34 @@ export function TeamworkWorkspace({
     [nodeById, effectiveNodeStatus, edgePermissionByEdgeId, activeRun],
   );
 
-  const edgeGeometries = useMemo(
-    () =>
-      computeEdgeLayout([...nodeBoxes.values()], config.edges, {
-        layoutPreset: config.layoutPreset,
-        labelWidth: edgeId => {
-          const edge = config.edges.find(e => e.id === edgeId);
-          if (!edge) return 76;
-          const status = effectiveEdgeStatus(edge);
-          return estimatePillWidth(edgePillText(edge, config.edges, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
-        },
-      }),
-    [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, activeRun],
-  );
+  const edgeGeometries = useMemo(() => {
+    if (dragLayout) {
+      const { startBox, edges } = dragLayout;
+      const dragged = nodeBoxes.get(startBox.id);
+      if (!dragged || (dragged.x === startBox.x && dragged.y === startBox.y && dragged.w === startBox.w && dragged.h === startBox.h)) return edges;
+
+      // Reuse the settled paths and label positions for unrelated edges.
+      // Releasing or cancelling clears the snapshot and restores full routing.
+      const preview = new Map(edges);
+      for (const edge of config.edges) {
+        if (edge.fromNodeId !== dragged.id && edge.toNodeId !== dragged.id) continue;
+        const from = nodeBoxes.get(edge.fromNodeId);
+        const to = nodeBoxes.get(edge.toNodeId);
+        const original = edges.get(edge.id);
+        if (from && to && original) preview.set(edge.id, computeEdgeDragPreview(from, to, original, edge.curveStyle));
+      }
+      return preview;
+    }
+    return computeEdgeLayout([...nodeBoxes.values()], config.edges, {
+      layoutPreset: config.layoutPreset,
+      labelWidth: edgeId => {
+        const edge = config.edges.find(e => e.id === edgeId);
+        if (!edge) return 76;
+        const status = effectiveEdgeStatus(edge);
+        return estimatePillWidth(edgePillText(edge, config.edges, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
+      },
+    });
+  }, [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, activeRun, dragLayout]);
 
   // Filter palette items across ALL hosts in the network
   const queryLower = paletteQuery.trim().toLocaleLowerCase();
@@ -1854,7 +1883,7 @@ export function TeamworkWorkspace({
                       setSelectedEdgeId(undefined);
                     }
                   }}
-                  className={`teamwork-node is-${status} ${isSelected ? "is-selected" : ""} ${animatingLayout && draggingNodeId !== node.id ? "is-animating-layout" : ""} ${isConnectTarget ? "is-connect-target" : ""}`}
+                  className={`teamwork-node is-${status} ${isSelected ? "is-selected" : ""} ${draggingNodeId === node.id ? "is-dragging" : animatingLayout ? "is-animating-layout" : ""} ${isConnectTarget ? "is-connect-target" : ""}`}
                   style={{ left: node.x, top: node.y }}
                   onPointerDown={e => {
                     if (e.button !== 0) return;
@@ -1864,7 +1893,7 @@ export function TeamworkWorkspace({
                     setKeyboardConnectFrom(undefined);
                     setSelectedNodeId(node.id);
                     setSelectedEdgeId(undefined);
-                    setDraggingNodeId(node.id);
+                    setDragLayout({ startBox: nodeBoxes.get(node.id)!, edges: edgeGeometries });
                     dragOrigin.current = {
                       nodeId: node.id,
                       startX: e.clientX,

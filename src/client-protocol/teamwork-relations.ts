@@ -1,4 +1,4 @@
-import type { TeamworkEdge, TeamworkEdgeRelation } from "../../../src/client-protocol/teamwork.js";
+import type { TeamworkEdge, TeamworkEdgeRelation } from "./teamwork.js";
 
 type RelationEdge = Pick<TeamworkEdge, "id" | "fromNodeId" | "toNodeId" | "relation">;
 

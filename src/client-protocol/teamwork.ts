@@ -1,3 +1,4 @@
+import { topologyRelation } from "./teamwork-relations.js";
 import { z } from "zod";
 import { idSchema } from "./index.js";
 
@@ -361,6 +362,7 @@ export function composeTeamworkNodePrompt(input: {
   goal: string;
   node: TeamworkNode;
   questionPolicy: TeamworkQuestionPolicy;
+  edges: readonly TeamworkEdge[];
   upstreamInputs: Array<{
     fromNode: TeamworkNode;
     edge: TeamworkEdge;
@@ -386,7 +388,7 @@ export function composeTeamworkNodePrompt(input: {
     for (const item of input.upstreamInputs) {
       const relationLabel = item.edge.relation === "review_loop"
         ? `review_loop (round ${item.round}/${item.edge.maxRounds})`
-        : item.edge.relation;
+        : topologyRelation(item.edge, input.edges);
       lines.push(
         `### 来自 ${item.fromNode.botName} (${item.fromNode.hostName}) · [${relationLabel}]`,
       );

@@ -679,6 +679,36 @@ function overlaps(a: { x: number; y: number; w: number; h: number }, b: { x: num
   return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
 }
 
+function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
+  const dx = route.end.x - route.start.x;
+  const dy = route.end.y - route.start.y;
+  return {
+    d: route.draw(),
+    startX: route.start.x,
+    startY: route.start.y,
+    endX: route.end.x,
+    endY: route.end.y,
+    labelX: label.x,
+    labelY: label.y,
+    angleDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
+    kind: route.kind,
+    length: route.length,
+    fromSide: route.fromSide,
+    toSide: route.toSide,
+  };
+}
+
+/** Follow the existing ports during a card drag without searching for a clear route or label. */
+export function computeEdgeDragPreview(
+  from: NodeBox,
+  to: NodeBox,
+  ports: Pick<AdaptiveEdgeGeometry, "fromSide" | "toSide">,
+  style: TeamworkCurveStyle = "auto",
+): AdaptiveEdgeGeometry {
+  const route = buildRoute(from, to, ports.fromSide, ports.toSide, style, 0);
+  return edgeGeometry(route, along(route.samples, 0.5));
+}
+
 /** Lays out every edge of a canvas at once: each edge joins two port
  * circles, avoids other cards, and gets a label spot that covers no card
  * and no other label. */
@@ -770,22 +800,7 @@ export function computeEdgeLayout(
       }
     }
     placed.push({ x: label.x - width / 2, y: label.y - LABEL_HEIGHT / 2, w: width, h: LABEL_HEIGHT });
-    const segDx = route.end.x - route.start.x;
-    const segDy = route.end.y - route.start.y;
-    result.set(edge.id, {
-      d: route.draw(),
-      startX: route.start.x,
-      startY: route.start.y,
-      endX: route.end.x,
-      endY: route.end.y,
-      labelX: label.x,
-      labelY: label.y,
-      angleDeg: (Math.atan2(segDy, segDx) * 180) / Math.PI,
-      kind: route.kind,
-      length: route.length,
-      fromSide: route.fromSide,
-      toSide: route.toSide,
-    });
+    result.set(edge.id, edgeGeometry(route, label));
   }
   return result;
 }
