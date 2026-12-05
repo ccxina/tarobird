@@ -253,8 +253,8 @@ describe("official catalog icon names", () => {
       ],
     };
     const parsed = officialPluginCatalogSchema.parse(catalog);
-    expect(parsed.entries.map(entry => entry.manifest.icon)).toEqual(["weather", "puzzle"]);
-    expect(parsed.entries.map(entry => entry.manifest.contributions[0]!.icon)).toEqual(["weather", undefined]);
+    expect(parsed.entries.map(entry => entry.manifest.icon)).toEqual(["weather", "telescope"]);
+    expect(parsed.entries.map(entry => entry.manifest.contributions[0]!.icon)).toEqual(["weather", "telescope"]);
   });
 });
 
@@ -778,6 +778,9 @@ describe("PluginRegistry verified remote discovery, opt-in updates, and fail-clo
       downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/weather-v1.1.0/weather-1.1.0.html",
       compatibility: { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["web-chromium"] },
     });
+    // A later App can recognize these glyphs after finding the same signed manifest on disk.
+    entryV2.manifest.icon = "telescope";
+    entryV2.manifest.contributions[0]!.icon = "night-sky";
     const incompatibleEntry = makeTestPluginEntry({
       id: "tarobird.future",
       name: "Future Only",
@@ -871,6 +874,8 @@ describe("PluginRegistry verified remote discovery, opt-in updates, and fail-clo
     })).rejects.toThrow("plugin_catalog_unverified");
 
     // Once Hub verifies the catalog in the new session, the installed official plugin becomes admitted cleanly.
+    expect(unverifiedReload.getPlugin("tarobird.weather")?.manifest.icon).toBe("telescope");
+    expect(unverifiedReload.getPlugin("tarobird.weather")?.manifest.contributions[0]?.icon).toBe("night-sky");
     unverifiedReload.applyOfficialCatalogResponse(respV2);
     expect(unverifiedReload.isVerifiedOfficialRecord(unverifiedReload.getPlugin("tarobird.weather")!)).toBe(true);
 

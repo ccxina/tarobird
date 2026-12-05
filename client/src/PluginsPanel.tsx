@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  displayPluginIcon,
   formatPluginSize,
   type PluginCapability,
   type PluginContribution,
@@ -70,8 +71,8 @@ export {
 } from "./plugin-marketplace.js";
 
 /** The plugin's own monochrome glyph; shared with the conversation header's plugin entry. */
-export function PluginGlyph({ icon, size = 18 }: { icon: PluginIcon; size?: number }) {
-  switch (icon) {
+export function PluginGlyph({ icon, fallbackIcon, size = 18 }: { icon?: string; fallbackIcon?: string; size?: number }) {
+  switch (displayPluginIcon(icon, fallbackIcon)) {
     case "canvas": return <LayoutGrid size={size} aria-hidden="true"/>;
     case "notes": return <NotebookPen size={size} aria-hidden="true"/>;
     case "clock": return <Clock size={size} aria-hidden="true"/>;
@@ -871,7 +872,7 @@ export function PluginsView({
           data-installed={installed ? "true" : undefined}
         >
           <div className="plugin-featured-art-wrap">
-            <FeaturedArtBanner icon={manifest.icon}/>
+            <FeaturedArtBanner icon={displayPluginIcon(manifest.icon)}/>
             {installed && (
               <span className="plugin-featured-installed-pill">
                 <CheckCircle2 size={12}/>
@@ -883,7 +884,7 @@ export function PluginsView({
           </div>
           <div className="plugin-featured-body">
             <div className="plugin-featured-head">
-              <PluginArtBadge icon={manifest.icon} size="md"/>
+              <PluginArtBadge icon={displayPluginIcon(manifest.icon)} size="md"/>
               <div className="plugin-card-title">
                 <div className="plugin-card-title-row">
                   <h4>
@@ -926,7 +927,7 @@ export function PluginsView({
         data-installed={installed ? "true" : undefined}
       >
         <div className="plugin-card-head">
-          <PluginArtBadge icon={manifest.icon} size="sm"/>
+          <PluginArtBadge icon={displayPluginIcon(manifest.icon)} size="sm"/>
           <div className="plugin-card-title">
             <div className="plugin-card-title-row">
               <h4>
@@ -1135,7 +1136,7 @@ export function PluginsView({
           </div>
 
           <header className="plugin-detail-hero">
-            <PluginArtBadge icon={manifest.icon} size="lg"/>
+            <PluginArtBadge icon={displayPluginIcon(manifest.icon)} size="lg"/>
             <div className="plugin-detail-hero-copy">
               <div className="plugin-detail-title-row">
                 <h3>{title}</h3>
@@ -1185,7 +1186,7 @@ export function PluginsView({
                     const label = contributionTitle(contribution, locale);
                     return (
                       <li key={contribution.id} className="plugin-detail-row">
-                        <span className="plugin-detail-row-icon"><PluginGlyph icon={contribution.icon ?? manifest.icon} size={16}/></span>
+                        <span className="plugin-detail-row-icon"><PluginGlyph icon={contribution.icon} fallbackIcon={manifest.icon} size={16}/></span>
                         <div className="plugin-detail-row-text">
                           <strong>{label}</strong>
                           <small>{contributionLabel(contribution.kind)} · <code>{contribution.id}</code></small>

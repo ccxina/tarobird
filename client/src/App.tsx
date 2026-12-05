@@ -2254,7 +2254,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     const { plugin, contribution } = entry, label = pluginLabel(contribution);
     const isOpen = pluginSideVisible && activePluginPanel?.pluginId === plugin.manifest.id && activePluginPanel?.contributionId === contribution.id;
     return [<button key={key} type="button" className={`plugin-panel-trigger is-pinned${isOpen ? " is-active" : ""}`} aria-label={label} title={label} aria-expanded={isOpen}
-      onClick={() => toggleSidePanelPlugin(plugin.manifest.id, contribution.id, label)}><PluginGlyph icon={contribution.icon ?? plugin.manifest.icon} size={16}/></button>];
+      onClick={() => toggleSidePanelPlugin(plugin.manifest.id, contribution.id, label)}><PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/></button>];
   });
   const pinPlugin = (key: string) => {
     const next = togglePinnedPlugin(pinnedPlugins, key);
@@ -2279,7 +2279,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         const full = !pinned && pinnedPlugins.length >= MAX_PINNED_PLUGINS;
         return <div className="plugin-menu-row" key={key}>
           <button type="button" className="plugin-menu-open" onClick={() => { closeMenu(); toggleSidePanelPlugin(plugin.manifest.id, contribution.id, label); }}>
-            <PluginGlyph icon={contribution.icon ?? plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span>
+            <PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span>
           </button>
           <button type="button" className={`plugin-menu-pin${pinned ? " is-pinned" : ""}`} aria-pressed={pinned} disabled={full}
             aria-label={pinned ? t("取消固定「{0}」", label) : t("固定「{0}」到顶栏", label)} title={full ? t("最多固定 {0} 个", MAX_PINNED_PLUGINS) : undefined}
@@ -2290,7 +2290,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         const label = pluginLabel(contribution);
         return <button type="button" key={pluginEntryKey(plugin.manifest.id, contribution.id)} disabled={!workbenchEligible}
           onClick={() => { closeMenu(); openPluginContribution(plugin.manifest.id, contribution.id, "workbench-item", label); }}>
-          <PluginGlyph icon={contribution.icon ?? plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span><span className="desktop-menu-value">{t("在工作台打开")}</span>
+          <PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span><span className="desktop-menu-value">{t("在工作台打开")}</span>
         </button>;
       })}
       <hr/>

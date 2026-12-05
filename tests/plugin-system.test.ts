@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   PLUGIN_HOST_PROTOCOL,
   comparePluginVersions,
+  displayPluginIcon,
   pluginManifestSchema,
   sha256Hex,
   verifyPluginArtifactHash,
@@ -605,8 +606,12 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
       expect(parsed.contributions[0]!.icon).toBe(icon);
     }
     const future = pluginManifestSchema.parse({ ...base, icon: "telescope", contributions: [{ kind: "side-panel", id: "main", title: "Main", icon: "telescope" }] });
-    expect(future.icon).toBe("puzzle");
-    expect(future.contributions[0]!.icon).toBeUndefined();
+    expect(future.icon).toBe("telescope");
+    expect(future.contributions[0]!.icon).toBe("telescope");
+    expect(displayPluginIcon(future.icon)).toBe("puzzle");
+    expect(displayPluginIcon(future.contributions[0]!.icon, "weather")).toBe("weather");
+    expect(displayPluginIcon("currency", "weather")).toBe("currency");
+    expect(displayPluginIcon(undefined, "weather")).toBe("weather");
     expect(pluginManifestSchema.parse({ ...base, icon: undefined }).icon).toBe("puzzle");
     for (const icon of ["Weather", "<svg>", "", "a".repeat(41), 7, null]) {
       expect(() => pluginManifestSchema.parse({ ...base, icon }), String(icon)).toThrow();
