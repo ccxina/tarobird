@@ -4,6 +4,7 @@ import sqlite3 from "sqlite3";
 import { randomUUID } from "node:crypto";
 import { pushSubscriptionSchema } from "../client-protocol/push.js";
 import { messageSchema } from "../client-protocol/index.js";
+import { pendingCardActionKind, type PendingCardActionKind } from "../client-protocol/message-clear.js";
 import { messageAttachmentIds } from "../client-protocol/forwarding.js";
 import { retainPushReceipts } from "./push/receipts.js";
 import { EVENT_HISTORY_SCHEMA } from "./event-history-sql.js";
@@ -129,6 +130,13 @@ export class HubDatabase {
         if (!messageColumns.some((c) => c.name === "preview_url")) await result.exec("ALTER TABLE messages ADD COLUMN preview_url TEXT");
         if (!messageColumns.some((c) => c.name === "link_preview_json")) await result.exec("ALTER TABLE messages ADD COLUMN link_preview_json TEXT");
         if (!messageColumns.some((c) => c.name === "preview_style")) await result.exec("ALTER TABLE messages ADD COLUMN preview_style TEXT");
+        if (!messageColumns.some(c => c.name === "group_attention_kind")) {
+          await result.exec("ALTER TABLE messages ADD COLUMN group_attention_kind TEXT CHECK(group_attention_kind IN ('approval','question'))");
+        }
+        if (!messageColumns.some(c => c.name === "group_attention_version")) {
+          await result.exec("ALTER TABLE messages ADD COLUMN group_attention_version INTEGER");
+        }
+        await backfillGroupAttention(result);
         // The 500 ms preview sweep shares the send/auth queue. Index only its
         // pending candidates so an empty sweep never scans historical bodies.
         // Create after the additive columns for old stores; the implicit rowid
@@ -462,6 +470,32 @@ CREATE TABLE IF NOT EXISTS group_handoff_stops (
   PRIMARY KEY (conversation_id, member_key)
 ) WITHOUT ROWID;
 `;
+
+// Former Hosts omit the projection columns. Only bot rows with candidate
+// markers and an unclassified version need their JSON read when the Hub opens.
+const GROUP_ATTENTION_BACKFILL = `author_type='bot' AND group_attention_version IS NOT version AND
+  (instr(blocks_json,'"askq_submit"') > 0 OR instr(blocks_json,'"approval"') > 0 OR instr(blocks_json,'"ask_user_question"') > 0)`;
+
+async function backfillGroupAttention(db: HubDatabase): Promise<void> {
+  await db.exec(`
+    DROP INDEX IF EXISTS messages_group_attention;
+    CREATE INDEX IF NOT EXISTS messages_group_attention_backfill ON messages(id)
+      WHERE ${GROUP_ATTENTION_BACKFILL};
+    CREATE INDEX IF NOT EXISTS messages_group_pending_attention ON messages(conversation_id,created_at,id)
+      WHERE author_type='bot' AND group_attention_kind IS NOT NULL AND group_attention_version=version
+        AND forwarded_json IS NULL AND bot_source_json IS NULL AND history_json IS NULL AND status NOT IN ('deleted','error');
+  `);
+  for (;;) {
+    const rows = await db.all<{ id: string; blocks_json: string }>(`SELECT id,blocks_json FROM messages
+      INDEXED BY messages_group_attention_backfill WHERE ${GROUP_ATTENTION_BACKFILL} ORDER BY id LIMIT 64`);
+    if (!rows.length) return;
+    for (const row of rows) {
+      let kind: PendingCardActionKind | undefined;
+      try { kind = pendingCardActionKind(JSON.parse(row.blocks_json)); } catch { /* Unreadable legacy content is not actionable. */ }
+      await db.run("UPDATE messages SET group_attention_kind=?,group_attention_version=version WHERE id=?", [kind ?? null, row.id]);
+    }
+  }
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS run_journal (

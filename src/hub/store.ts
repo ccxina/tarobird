@@ -10,7 +10,7 @@ import { botRoleSchema, conversationTicketSchema, type BotRole } from "../client
 import { nativeInputProgressSchema } from "../client-protocol/native-input.js";
 import { steeringApplicationSchema } from "../client-protocol/steering-outcome.js";
 import { deletedMessage, deleteMessagesSchema, personalMessageEvent, messageEventId } from "../client-protocol/message-deletion.js";
-import { MAX_CLEAR_MESSAGES, MESSAGE_CLEAR_ACTIVE, clearMessagesInputSchema, hasPendingCardAction, type ClearMessagesInput, type ClearMessagesPlan, type ClearMessagesResult } from "../client-protocol/message-clear.js";
+import { MAX_CLEAR_MESSAGES, MESSAGE_CLEAR_ACTIVE, clearMessagesInputSchema, hasPendingCardAction, pendingCardActionKind, type ClearMessagesInput, type ClearMessagesPlan, type ClearMessagesResult } from "../client-protocol/message-clear.js";
 import { isGoalTurnEnded, isRunActive, anyRun, nativeRun, scopedJournal, runSummarySchema } from "../client-protocol/run.js";
 import { RUN_PLAN_ACTIVITY, runPlanActivity, runPlanPreview } from "../client-protocol/run-plan.js";
 import { runChangesSummarySchema } from "../client-protocol/run-changes.js";
@@ -953,7 +953,23 @@ export class HubStore {
     // Store the complete logical message. Socket framing handles the physical
     // byte limit, including historical replay and full conversation snapshots.
     // The discussion marker is written once, at creation; updates never change it.
-    await this.db.run("INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,group_recipient_keys_json,teamwork_context_json,auto_sealed_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,link_preview_json=excluded.link_preview_json,auto_sealed_version=excluded.auto_sealed_version", [m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null, m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null, m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null, m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null, m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null, options?.teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(options.teamworkTurn)) : null, options?.autoSealed ? m.version : null]);
+    const attentionKind = m.authorType === "bot" ? pendingCardActionKind(m.blocks) : undefined;
+    await this.db.run(`INSERT INTO messages(
+      id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,
+      mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,
+      group_recipient_keys_json,teamwork_context_json,auto_sealed_version,group_attention_kind,group_attention_version
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,
+      link_preview_json=excluded.link_preview_json,auto_sealed_version=excluded.auto_sealed_version,
+      group_attention_kind=excluded.group_attention_kind,group_attention_version=excluded.group_attention_version`, [
+      m.id, m.conversationId, m.authorId, m.authorType, JSON.stringify(m.blocks), m.status, m.version, m.clientMsgId ?? null,
+      m.replyTo ?? null, m.createdAt, JSON.stringify(m.mentions ?? []), m.forwardedFrom ? JSON.stringify(m.forwardedFrom) : null,
+      m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null,
+      m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null,
+      m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null,
+      options?.teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(options.teamworkTurn)) : null, options?.autoSealed ? m.version : null,
+      attentionKind ?? null, m.authorType === "bot" ? m.version : null,
+    ]);
     if (m.status === "deleted") {
       await this.db.run("DELETE FROM run_journal WHERE message_id=?", [m.id]);
       await this.db.run("DELETE FROM run_journal_scoped WHERE message_id=?", [m.id]);

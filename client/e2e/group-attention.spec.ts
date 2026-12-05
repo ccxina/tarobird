@@ -21,6 +21,13 @@ for (const phone of [false, true]) {
         const approval = (conversationId: string, title: string) => hub.store.publishBotMessage("lead", { conversationId, status: "complete", blocks: [{
           type: "card", title, elements: [{ type: "button", text: "允许此次", actionId: "allow", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }],
         }] });
+        for (let n = 0; n < 64; n++) {
+          await hub.store.publishBotMessage("lead", { conversationId: topic.id, status: "complete", blocks: [{
+            type: "card", elements: [{ type: "column", disabled: true, children: [{
+              type: "button", text: "不应显示", actionId: "disabled", value: { cctb_lark: "approval", requestId: "fixture", decision: "allow_once" },
+            }] }],
+          }] });
+        }
         const earlier = await approval(topic.id, "确认查看发布日志");
         await approval(outside.id, "私聊审批");
         for (let n = 0; n < 55; n++) {
@@ -37,8 +44,8 @@ for (const phone of [false, true]) {
         await waitForClientOnline(page);
         await selectConversation(page, group.title);
         const requests = page.getByRole("button", { name: "1 项待处理请求", exact: true });
-        await requests.click();
         const dock = page.getByRole("dialog", { name: "群组待处理请求", exact: true });
+        await requests.click();
         await expect(dock).toContainText(topic.title);
         await expect(dock).toContainText("确认查看发布日志");
         await expect(dock).not.toContainText("私聊审批");
