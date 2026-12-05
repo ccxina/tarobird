@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Block, Message } from "../src/client-protocol/index.js";
 import { foldRunSteers, placeRunSteers } from "../client/src/run-steers.js";
 import { runProse } from "../client/src/run-presentation.js";
-import { initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact, streamTextCount, type CoreRunState } from "../src/core/card-renderer.js";
+import { applyCoreEngineEvent, cleanCardText, cleanStreamTextParts, markStreamTextBoundary, resolveCoreFinalAnswerText, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact, streamTextCount, type CoreRunState } from "../src/core/card-renderer.js";
 import { withChannelProfile } from "../src/core/channel-profile.js";
 import { translateCard } from "../src/gateway/card-translator.js";
 import type { RunSummary } from "../src/client-protocol/run.js";
@@ -78,6 +78,20 @@ describe("owner steers inside the reply card of their turn", () => {
     const messages = [prompt("p1", 1), first, reply("r2", "p1", 5), { ...steer("late", 6), clientMsgId: "req_late" }];
     expect(foldRunSteers(messages).byCard.get("r1")?.map(m => m.id)).toEqual(["late"]);
   });
+  it("keeps final text intact and removes a delivery directive that spans a steer", () => {
+    const start = initialCoreRunState("test");
+    const first = applyCoreEngineEvent(start, { type: "assistant_text", text: "Ready\n[send.", delta: true });
+    const marked = markStreamTextBoundary(first, "en");
+    const next = applyCoreEngineEvent(marked, { type: "assistant_text", text: "batch=private-fixture.png]\nFurther details.", delta: true });
+    expect(next.blocks).toHaveLength(1);
+    const block = next.blocks[0];
+    if (block?.kind !== "text") throw new Error("Expected assistant text");
+    expect(resolveCoreFinalAnswerText(next, "")).toBe(block.content);
+    const visible = cleanStreamTextParts(block, "en", next.webSources).join("");
+    expect(visible).toBe(cleanCardText(block.content, "en", { streaming: true }));
+    expect(visible).not.toContain("private-fixture");
+  });
+
   it("places a timed-out but applied input using the exact identity of its host mark", () => {
     const first = reply("one", "p1", 1), second = reply("two", "p2", 2);
     const block = first.blocks[0] as Extract<Block, { type: "card" }>;
