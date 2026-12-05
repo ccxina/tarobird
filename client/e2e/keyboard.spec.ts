@@ -353,3 +353,110 @@ for (const width of [320, 430]) test(`native overlay keeps the new Bot form and 
     await expect(dialog).toHaveCount(0);
   } finally { await page.close(); await hub.close(); await vite.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('short Android landscape keeps the draft line and touch Send above the native IME', async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'android-landscape-ime-'));
+  const vite = await createServer({ plugins: [{ name: 'android-landscape-ime-fixture', enforce: 'pre', transform(code, id) {
+    // Simulate the native overlap signal with the production viewport controller and browser pairing.
+    if (id.endsWith('/src/MobileViewport.tsx')) return code.replace("platform === 'ios' || platform === 'android' ? nativeKeyboardMotion[platform] : false", 'nativeKeyboardMotion.android');
+  } }], server: { port: 0, host: '127.0.0.1' } });
+  await vite.listen();
+  const url = vite.resolvedUrls!.local[0]!;
+  const hub = await HubServer.start({ stateDir: root, origins: [new URL(url).origin] });
+  const landscape = { width: 882, height: 344 };
+  const draft = 'Draft visible above the IME';
+  try {
+    await page.setViewportSize(landscape);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort,online) VALUES('example','示例助手','fixture','codex','gpt-5.4','xhigh',1)");
+    const chat = await hub.store.createConversation('owner', ['example'], '横屏输入验收', 'landscape-ime-chat');
+    await page.goto(url);
+    await page.getByLabel('Hub 地址', { exact: true }).fill(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole('button', { name: '配对此设备', exact: true }).click();
+    await hub.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
+    await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
+    await waitForClientOnline(page);
+    await selectConversation(page, chat.title);
+
+    await page.evaluate(() => {
+      document.documentElement.dataset.platform = 'android';
+      document.documentElement.dataset.nativeInsets = 'android';
+      document.documentElement.style.setProperty('--safe-area-inset-bottom', '24px');
+    });
+    const showKeyboard = (height: number) => page.evaluate(height =>
+      window.dispatchEvent(new CustomEvent('tarobot-keyboard', { detail: { height, at: Date.now() - 1000 } })), height);
+    const input = page.getByRole('textbox', { name: '消息', exact: true });
+    const send = page.getByRole('button', { name: '发送消息', exact: true });
+    const heading = page.getByRole('heading', { name: chat.title, exact: true });
+    const sidebar = page.locator('.host-workspace:not([hidden]) .sidebar');
+    const shell = page.locator('.host-workspace:not([hidden]) .app-shell');
+    const model = shell.locator('.composer-model-controls');
+
+    const lineVisible = () => input.evaluate((element: HTMLTextAreaElement) => {
+      const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+      const x = rect.left + parseFloat(style.paddingLeft);
+      const y = rect.top + parseFloat(style.paddingTop) + parseFloat(style.lineHeight) / 2 - element.scrollTop;
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.font = style.font;
+      const caretX = x + ctx.measureText(element.value.slice(0, element.selectionEnd)).width;
+      return document.elementFromPoint(x + 1, y) === element && document.elementFromPoint(caretX, y) === element;
+    });
+    const activeTarget = () => send.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      const band = element.closest('.app-shell')!.getBoundingClientRect();
+      return rect.width >= 44 && rect.height >= 44 && rect.top >= band.top && rect.bottom <= band.bottom + 1
+        && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    });
+
+    await expect(page.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
+    await expect(model).toBeVisible();
+    await input.tap();
+    await showKeyboard(212);
+    await expect(shell).toHaveCSS('height', '132px');
+    await page.keyboard.insertText(draft);
+    await expect(input).toHaveValue(draft);
+    await expect(input).toBeFocused();
+    expect(await input.evaluate((element: HTMLTextAreaElement) => element.selectionEnd)).toBe(draft.length);
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    await expect(sidebar).toBeInViewport();
+    await expect.soft.poll(lineVisible, { message: 'the typed line and caret must be inside the editable hit area' }).toBe(true);
+    await expect.poll(activeTarget, { message: 'the 44px touch Send target must be hittable' }).toBe(true);
+
+    await showKeyboard(0);
+    await expect(shell).toHaveCSS('height', '344px');
+    await expect(model).toBeVisible();
+    await expect(input).toHaveValue(draft);
+    await expect.poll(lineVisible).toBe(true);
+
+    await page.setViewportSize({ width: 344, height: 882 });
+    await expect(input).toHaveValue(draft);
+    await showKeyboard(360);
+    await expect(shell).toHaveCSS('height', '522px');
+    await expect.poll(lineVisible).toBe(true);
+    await input.fill('');
+    await expect(send).toBeDisabled();
+
+    await showKeyboard(0);
+    await page.setViewportSize(landscape);
+    await input.tap();
+    await showKeyboard(262);
+    await expect(shell).toHaveCSS('height', '82px');
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    await expect(sidebar).toBeInViewport();
+    await page.keyboard.insertText('Touch Send check');
+    await expect.poll(lineVisible).toBe(true);
+    await expect.poll(activeTarget).toBe(true);
+    await send.tap();
+    await expect.poll(async () => (await hub.store.snapshot('owner', chat.id)).messages
+      .filter(message => message.authorType === 'user').flatMap(message => message.blocks))
+      .toContainEqual({ type: 'text', text: 'Touch Send check' });
+    await expect(input).toHaveValue('');
+    expect(await page.locator('html').evaluate(el => getComputedStyle(el).getPropertyValue('--app-safe-bottom').trim())).toBe('0px');
+  } finally {
+    await page.close();
+    await hub.close();
+    await vite.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
