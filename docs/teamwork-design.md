@@ -24,6 +24,7 @@ Team work is the next-generation evolution of TaroBird's **Agent Bus**. It upgra
     - `broadcast` (Parallel Fan-out A → B, C, D)
     - `merge` (Fan-in B, C → D with `all` or `any` join policy)
     - `review_loop` (Bidirectional review cycle A ⇄ B with bounded `maxRounds`)
+  - The runners schedule `handoff`, `broadcast` and `merge` alike, so the canvas names an ordinary edge from its connections: an edge into a card with several inputs is a merge, an edge out of a card with several outputs is a broadcast, and any other edge is a handoff. The edge menu offers that name or a review loop. A new edge is saved with the name its connections give it; existing saved values are not rewritten.
   - **Payload mode**: Full reply or concise summary handoff.
 - **Execution modes**:
   - **On-demand run (`manual`)** *(default)*: Enter a goal → run along the graph topology → produce final outputs.

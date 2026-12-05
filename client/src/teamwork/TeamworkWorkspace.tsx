@@ -72,6 +72,7 @@ import { Avatar, AvatarProvider } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
+import { topologyRelation } from "./relations.js";
 import { computeEdgeLayout, NODE_HEIGHT, NODE_WIDTH, nodeBox, portCenter, type NodeBox, type PortSide } from "./geometry.js";
 import {
   computeLayoutPreset,
@@ -148,10 +149,10 @@ function relationLabel(relation: TeamworkEdgeRelation): string {
   return t("串联交接");
 }
 
-function edgePillText(edge: TeamworkEdge, status: TeamworkEdgeRuntimeStatus): string {
+function edgePillText(edge: TeamworkEdge, edges: readonly TeamworkEdge[], status: TeamworkEdgeRuntimeStatus): string {
   if (status === "blocked_permission") return t("未开跨主机权限 · 点此开启");
   if (status === "disconnected") return t("连接已断开");
-  return edge.taskPrompt.trim() || relationLabel(edge.relation);
+  return edge.taskPrompt.trim() || relationLabel(topologyRelation(edge, edges));
 }
 
 /** Approximate rendered width of an edge pill (11px text, 172px max) so
@@ -881,17 +882,12 @@ export function TeamworkWorkspace({
         return;
       }
       const reverse = edges.find(e => e.fromNodeId === toNodeId && e.toNodeId === fromNodeId);
-      const incomingCount = edges.filter(e => e.toNodeId === toNodeId).length;
-      const outgoingCount = edges.filter(e => e.fromNodeId === fromNodeId).length;
-      const relation: TeamworkEdgeRelation = reverse
-        ? "review_loop"
-        : incomingCount >= 1
-          ? "merge"
-          : outgoingCount >= 1
-            ? "broadcast"
-            : "handoff";
-
       const edgeId = makeId("twe");
+      // A new edge starts with the relation its connections give it; the
+      // canvas label follows the connections as edges come and go.
+      const plainEdge = { id: edgeId, fromNodeId, toNodeId, relation: "handoff" as const };
+      const relation: TeamworkEdgeRelation = reverse ? "review_loop" : topologyRelation(plainEdge, [...edges, plainEdge]);
+
       const newEdge: TeamworkEdge = {
         id: edgeId,
         fromNodeId,
@@ -1184,7 +1180,7 @@ export function TeamworkWorkspace({
           const edge = config.edges.find(e => e.id === edgeId);
           if (!edge) return 76;
           const status = effectiveEdgeStatus(edge);
-          return estimatePillWidth(edgePillText(edge, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
+          return estimatePillWidth(edgePillText(edge, config.edges, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
         },
       }),
     [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, activeRun],
@@ -1734,7 +1730,7 @@ export function TeamworkWorkspace({
               const status = effectiveEdgeStatus(edge);
               const runEdge = activeRun?.edgeStates[edge.id];
               const isSelected = selectedEdgeId === edge.id;
-              const pillText = edgePillText(edge, status);
+              const pillText = edgePillText(edge, config.edges, status);
 
               return (
                 <button
@@ -2036,22 +2032,27 @@ export function TeamworkWorkspace({
                 <div className="teamwork-field-row">
                   <label className="teamwork-field">
                     {t("会话关系")}
+                    {/* Handoff, broadcast and merge follow the connections; a review loop is the one real choice. */}
                     <select
-                      value={selectedEdge.relation}
-                      onChange={e =>
-                        updateConfig(prev => ({
-                          ...prev,
-                          edges: prev.edges.map(edge =>
-                            edge.id === selectedEdge.id
-                              ? { ...edge, relation: e.target.value as TeamworkEdgeRelation }
-                              : edge,
-                          ),
-                        }))
-                      }
+                      value={selectedEdge.relation === "review_loop" ? "review_loop" : "auto"}
+                      onChange={e => {
+                        const reviewLoop = e.target.value === "review_loop";
+                        updateConfig(prev => {
+                          const plain = prev.edges.map(edge => (edge.id === selectedEdge.id ? { ...edge, relation: "handoff" as const } : edge));
+                          return {
+                            ...prev,
+                            edges: prev.edges.map(edge =>
+                              edge.id === selectedEdge.id
+                                ? { ...edge, relation: reviewLoop ? "review_loop" : topologyRelation({ ...edge, relation: "handoff" }, plain) }
+                                : edge,
+                            ),
+                          };
+                        });
+                      }}
                     >
-                      <option value="handoff">{t("串联交接")}</option>
-                      <option value="broadcast">{t("并行分发")}</option>
-                      <option value="merge">{t("多路汇聚")}</option>
+                      <option value="auto">
+                        {t("{0}（按连线自动判断）", relationLabel(topologyRelation({ ...selectedEdge, relation: "handoff" }, config.edges.map(edge => (edge.id === selectedEdge.id ? { ...edge, relation: "handoff" as const } : edge)))))}
+                      </option>
                       <option value="review_loop">{t("审查回路")}</option>
                     </select>
                   </label>

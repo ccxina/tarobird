@@ -22,6 +22,21 @@ test.describe("Team work edges", () => {
     await server.close();
   });
 
+  test("one kind of connection gets one name: every fan-out branch is 并行分发 and every fan-in input is 多路汇聚", async ({ page }) => {
+    // The fixture saves all eight edges as handoffs.
+    await page.goto(`${baseUrl}?layout=fan`);
+    const pills = page.locator(".teamwork-edge-pill");
+    await expect(pills).toHaveCount(8);
+    await expect(pills.filter({ hasText: "并行分发" })).toHaveCount(4);
+    await expect(pills.filter({ hasText: "多路汇聚" })).toHaveCount(4);
+    await expect(pills.filter({ hasText: "串联交接" })).toHaveCount(0);
+    // The relation menu offers the connection-derived name or a review loop.
+    await pills.filter({ hasText: "并行分发" }).first().click();
+    const relation = page.getByRole("region", { name: "连线任务安排" }).getByRole("combobox", { name: "会话关系" });
+    await expect(relation.locator("option")).toHaveText(["并行分发（按连线自动判断）", "审查回路"]);
+    await expect(relation).toHaveValue("auto");
+  });
+
   for (const layout of ["row", "stack", "fan", "ring"]) {
     test(`${layout}: every edge joins two port circles, passes no other card, and its label covers nothing`, async ({ page }, info) => {
       await page.goto(`${baseUrl}?layout=${layout}`);
