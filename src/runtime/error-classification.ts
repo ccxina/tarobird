@@ -82,6 +82,13 @@ export function extractModelEffortMismatch(error: unknown): { model: string; eff
   return available.length ? { model: match[1]!, effort: match[2]!, available } : undefined;
 }
 export function renderEngineSettingsError(error: unknown, locale: Locale): string {
+  const reason = error instanceof Error ? error.message : error;
+  if (reason === "antigravity_preset_catalog_unavailable") {
+    return hostT(locale, "暂时无法确认 Antigravity 的模型预设。本轮未执行，请重新读取模型列表后重试。");
+  }
+  if (reason === "antigravity_preset_unavailable") {
+    return hostT(locale, "Antigravity 当前模型家族不提供所选强度。本轮未执行，请选择可用档位或恢复默认后重试。");
+  }
   if (error instanceof CodexModelUnavailableError) {
     return hostT(locale, "所选 Codex 模型不可用。请检查主机上的 Codex 账号权限，或在 Bot 的模型设置中选择可用模型后重试。原会话已保留。");
   }
@@ -266,6 +273,7 @@ export function classifyFailure(error: unknown): FailureCategory {
     return "engine-request-rejected";
   }
   if (error instanceof CodexModelUnavailableError) return "engine-settings";
+  if (error instanceof Error && /^antigravity_preset_(?:catalog_)?unavailable$/.test(error.message)) return "engine-settings";
   if (error instanceof PiRpcCommandError) {
     if (error.kind === "no-model" || error.kind === "model-unavailable") return "engine-settings";
     if (error.kind === "auth") return "auth";

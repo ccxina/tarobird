@@ -73,7 +73,10 @@ export async function modelCatalog(engine: InstanceEngine, env = process.env, cw
 }
 
 async function legacyModelCatalog(engine: InstanceEngine, env: NodeJS.ProcessEnv, reread: boolean): Promise<ModelCatalogRead> {
-  if (engine === "antigravity") { const models = await (reread ? discoverAntigravityModels(env, true) : discoverAntigravityModels(env)); return { choices: [{ id: "", efforts: [""] }, ...models], answered: models.length > 0 }; }
+  if (engine === "antigravity") {
+    const models = await discoverAntigravityModels(env, reread);
+    return { choices: [{ id: "", efforts: [""] }, ...models], status: models.length ? "ready" : "unavailable", answered: models.length > 0 };
+  }
   if (engine === "kimi") {
     const config = await readKimiModelConfig(env);
     const current = config.models.find(model => model.id === config.defaultModel);

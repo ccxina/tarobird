@@ -508,6 +508,30 @@ describe("AntigravityAcpAdapter core", () => {
     expect(exact.children[0]!.server.requests("session/set_mode")).toHaveLength(0);
   });
 
+  it("restores the native default in the same worker when an unconfigured Bot clears a conversation model", async () => {
+    const harness = createHarness();
+    const adapter = track(await adapterFor(harness, { approvalMode: "bypass" }));
+    const first = adapter.sendUserMessage("tarobot-1", {
+      text: "Scoped", files: [], engineOverride: { model: "gemini-4-argon-medium", antigravityConversation: true },
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    server.text("Scoped answer");
+    server.respondPrompt();
+    await expect(settleWithin(first)).resolves.toMatchObject({ sessionId: SESSION_A });
+
+    const second = adapter.sendUserMessage(SESSION_A, { text: "Default", files: [], engineOverride: { antigravityConversation: true } });
+    await waitFor(() => server.prompts.length === 2);
+    expect(harness.children).toHaveLength(1);
+    expect(server.requests("session/set_config_option").slice(-2).map(({ params }) => params)).toEqual([
+      { sessionId: SESSION_A, configId: "model", value: "gemini-4-neon" },
+      { sessionId: SESSION_A, configId: "thought_level", value: "high" },
+    ]);
+    server.text("Default answer");
+    server.respondPrompt();
+    await expect(settleWithin(second)).resolves.toMatchObject({ sessionId: SESSION_A, text: "Default answer" });
+  });
+
   it("applies a model that has no thinking levels and skips the saved effort", async () => {
     // The App saves the preset's own effort with gpt-oss-120b-medium; agy then offers no thought_level.
     const harness = createHarness();

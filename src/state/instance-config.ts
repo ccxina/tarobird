@@ -92,8 +92,13 @@ export function getEngineEffortValidationError(
   return undefined;
 }
 
-/** Model/effort for one conversation's turns (a dispatcher ticket); never written to config.json. */
-export interface EngineOverride { model?: string; effort?: EffortLevel }
+/** Model/effort for one conversation or dispatcher ticket, without changing Bot config. */
+export interface EngineOverride {
+  model?: string;
+  effort?: EffortLevel;
+  /** Ordinary AGY conversation effort selects a catalog preset in its model family. */
+  antigravityConversation?: true;
+}
 
 /** Phrased like a provider mismatch so Core reports it as engine-settings. */
 export function unsupportedEngineEffortError(engine: InstanceEngine, effort: string, model: string | undefined): Error {

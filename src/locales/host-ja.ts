@@ -2,6 +2,8 @@ import type { HOST_EN } from "./host-en.js";
 
 /** Japanese Host/Gateway/Core message catalog (Chinese source key -> Japanese text). */
 export const HOST_JA: Record<keyof typeof HOST_EN, string> = {
+  "暂时无法确认 Antigravity 的模型预设。本轮未执行，请重新读取模型列表后重试。": "Antigravity のモデルプリセットを確認できませんでした。モデル一覧を再読み込みしてから、もう一度お試しください。",
+  "Antigravity 当前模型家族不提供所选强度。本轮未执行，请选择可用档位或恢复默认后重试。": "現在の Antigravity モデルファミリーでは、選択した推論強度を使用できません。使用可能な強度を選ぶかデフォルトに戻してから、もう一度お試しください。",
   "请先在当前对话发送一条消息，再使用 OMP Fast Mode。": "OMP Fast Mode を使う前に、この会話でメッセージを送信してください。",
   "当前 OMP 会话未提供 Fast Mode 命令。": "この OMP セッションでは Fast Mode コマンドを利用できません。",
   "当前会话已经压缩，没有新的内容可压缩。": "このセッションはすでに圧縮されています。新たに圧縮できる内容はありません。",

@@ -1,3 +1,4 @@
+import { antigravityFamily } from "../client-protocol/antigravity-presets.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { cleanAntigravityGoalResult, isAntigravityGoalClear } from "./antigravity-goal-result.js";
 import { groupRecipientKeysSchema } from "../client-protocol/group-recipients.js";
@@ -264,13 +265,53 @@ export class HubStore {
       });
     });
   }
-  async botStatus(id: string, status: Partial<Pick<Bot, "engine" | "model" | "effort" | "online" | "workspacePath">>, validate?: TransactionGuard): Promise<void> {
-    await this.db.serial(async () => {
+  async botStatus(id: string, status: Partial<Pick<Bot, "engine" | "model" | "effort" | "online" | "workspacePath">>, validate?: TransactionGuard,
+    antigravity?: { supportedEfforts: readonly EffortValue[]; previousModel?: string },
+  ): Promise<Conversation[]> {
+    const update = async () => {
       await validate?.();
-      if (!await this.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", [id])) throw new HubError("bot_deleted", 410);
+      const current = await this.db.get<{ model: string }>("SELECT model FROM bots WHERE id=? AND deleted_at IS NULL", [id]);
+      if (!current) throw new HubError("bot_deleted", 410);
       for (const field of ["engine", "model", "effort", "online"] as const) if (status[field] !== undefined) await this.db.run(`UPDATE bots SET ${field}=? WHERE id=?`, [status[field]!, id]);
       if (status.workspacePath !== undefined) await this.db.run("UPDATE bots SET workspace_path=? WHERE id=?", [status.workspacePath || null, id]);
-    });
+      return antigravity && status.engine === "antigravity" && status.model !== undefined
+        ? this.clearInheritedAntigravityEffortInTransaction(id, antigravity.previousModel ?? current.model, status.model, antigravity.supportedEfforts)
+        : [];
+    };
+    return antigravity ? this.db.transaction(update) : this.db.serial(update);
+  }
+  private antigravityEffortRows(botId: string) {
+    return this.db.all<{ id: string; model_overrides_json: string | null; effort_overrides_json: string | null }>(
+      `SELECT c.id, c.model_overrides_json, c.effort_overrides_json
+         FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id
+        WHERE m.member_type='bot' AND m.member_id=? AND c.effort_overrides_json IS NOT NULL`,
+      [botId],
+    );
+  }
+  async hasInheritedAntigravityEffort(botId: string): Promise<boolean> {
+    return this.db.serial(async () => (await this.antigravityEffortRows(botId)).some(row =>
+      parseConversationEffortOverrides(row.effort_overrides_json)?.[botId]
+        && !parseConversationModelOverrides(row.model_overrides_json)?.[botId]));
+  }
+  /** Bot-level changes outside the conversation picker can replace the family
+   * that an unpinned chat used when it chose its preset. Retain the level when
+   * the new family offers it. Pinned chats retain their own model and effort. */
+  private async clearInheritedAntigravityEffortInTransaction(
+    botId: string, previousModel: string, nextModel: string, supportedEfforts: readonly EffortValue[],
+  ): Promise<Conversation[]> {
+    if (antigravityFamily(previousModel) === antigravityFamily(nextModel)) return [];
+    const rows = await this.antigravityEffortRows(botId);
+    const changed: Conversation[] = [];
+    for (const row of rows) {
+      const efforts = parseConversationEffortOverrides(row.effort_overrides_json) ?? {};
+      const effort = efforts[botId];
+      if (!effort || supportedEfforts.includes(effort) || parseConversationModelOverrides(row.model_overrides_json)?.[botId]) continue;
+      delete efforts[botId];
+      await this.db.run("UPDATE conversations SET effort_overrides_json=? WHERE id=?",
+        [Object.keys(efforts).length ? JSON.stringify(efforts) : null, row.id]);
+      changed.push(await this.conversationRow(row.id));
+    }
+    return changed;
   }
   botName(userId: string, id: string): Promise<{ name: string }> {
     return this.db.serial(async () => {
@@ -526,7 +567,10 @@ export class HubStore {
     botId: string,
     botPatch: { engine: string; model: string; effort: string },
     field: "model" | "effort",
-    options: { isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean } = {},
+    options: {
+      isEffortSupported?: (effort: Exclude<EffortValue, "">) => boolean;
+      presetModels?: ReadonlyMap<string, string>;
+    } = {},
     validate?: TransactionGuard,
   ): Promise<{
     priorBot: { engine: string; model: string; effort: string };
@@ -568,6 +612,12 @@ export class HubStore {
             modified = true;
           }
         } else {
+          const model = modelOverrides[botId];
+          const preset = model && options.presetModels?.get(model);
+          if (preset && preset !== model) {
+            modelOverrides[botId] = preset;
+            modified = true;
+          }
           if (botId in effortOverrides) {
             delete effortOverrides[botId];
             modified = true;

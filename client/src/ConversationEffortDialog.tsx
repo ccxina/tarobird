@@ -1,3 +1,4 @@
+import { antigravityConversationPreset, antigravityPreset, antigravityPresets } from "../../src/client-protocol/antigravity-presets.js";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Check, LoaderCircle } from "lucide-react";
 import type { Conversation } from "../../src/client-protocol/index.js";
@@ -6,7 +7,7 @@ import { deepSeekDefaultUnavailable, modelSettingsSchema, type ModelSettings } f
 import type { Bot, HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { HubHttpError } from "./http-error.js";
-import { botEffortLabel, modelOptionLabel, modelOptions } from "./model-selection.js";
+import { botEffortLabel, conversationModelChoice, modelOptionLabel, modelOptions, selectedModelOption } from "./model-selection.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked } from "./DeepSeekModelCatalog.js";
 import { PiModelCatalogNotice } from "./PiModelSelect.js";
 import { useModelPickerCatalog, type PreparedConversationCatalog } from "./use-model-picker-catalog.js";
@@ -86,28 +87,30 @@ export function effectiveConversationModel(
 } {
   const override = conversation?.modelOverrides?.[bot.id] ?? "";
   const botDefault = bot.model || "";
+  const model = override || botDefault;
+  const effort = conversation?.effortOverrides?.[bot.id];
   return {
     override,
     botDefault,
-    effective: override || botDefault,
+    effective: bot.engine === "antigravity" && effort ? antigravityConversationPreset(model, effort) : model,
   };
 }
 
 export function effectiveConversationEffort(
   conversation: Conversation | undefined,
   bot: Pick<Bot, "id" | "engine" | "model" | "effort">,
-): {
-  override: EffortValue;
-  botDefault: string;
-  effective: string;
-} {
-  const override = (conversation?.effortOverrides?.[bot.id] ?? "") as EffortValue;
-  const botDefault = botEffortLabel(bot);
-  return {
-    override,
-    botDefault,
-    effective: override || botDefault || t("跟随默认"),
-  };
+) {
+  const override = conversation?.effortOverrides?.[bot.id] ?? "";
+  const selectedModel = conversation?.modelOverrides?.[bot.id];
+  const usesModelDefault = bot.engine === "antigravity" && !!selectedModel;
+  const modelPreset = usesModelDefault ? antigravityPreset(selectedModel)?.effort : undefined;
+  const defaultEffort = usesModelDefault ? modelPreset || "" : botEffortLabel(bot);
+  const effective = override || defaultEffort || t("跟随默认");
+  const defaultLabel = modelPreset ? t("使用当前模型预设") : usesModelDefault ? t("跟随默认") : t("使用 Bot 默认");
+  const summary = override ? t("{0} · 覆盖 Bot 默认", override)
+    : usesModelDefault ? modelPreset ? t("使用当前模型预设（{0}）", modelPreset) : t("跟随默认")
+      : t("使用 Bot 默认（{0}）", effective);
+  return { override, defaultEffort, effective, defaultLabel, summary };
 }
 
 /** Exact effort levels supported for the given effective model (conversation model override
@@ -118,12 +121,43 @@ export function activeModelConversationEffortLevels(
 ): Exclude<EffortValue, "">[] {
   if (!settings) return [];
   const targetModel = effectiveModelId !== undefined ? effectiveModelId : settings.model;
+  if (settings.engine === "antigravity") {
+    const presets = antigravityPresets(settings.choices, targetModel);
+    return presets.length > 1 ? presets.map(preset => preset.effort) : [];
+  }
   const exact = settings.choices.find((choice) => choice.id === targetModel);
-  const raw = exact ? exact.efforts : settings.customEfforts;
-  const nonEmpty = raw.filter((level): level is Exclude<EffortValue, ""> => level !== "");
-  // Antigravity preset-encoded model IDs bind one fixed preset per model ID.
-  if (settings.engine === "antigravity" && nonEmpty.length <= 1) return [];
-  return nonEmpty;
+  return (exact?.efforts ?? settings.customEfforts).filter((level): level is Exclude<EffortValue, ""> => level !== "");
+}
+
+export function conversationEffortPicker(
+  conversation: Conversation, bot: Bot, settings: ModelSettings | undefined,
+  globalChanges: boolean, botModelOverrides: string[],
+) {
+  const configured = settings ? { ...bot, ...settings } : bot;
+  const { override, defaultEffort, defaultLabel: localDefaultLabel } = effectiveConversationEffort(conversation, configured);
+  const { override: modelOverride, effective: effectiveModel } = effectiveConversationModel(conversation, configured);
+  const engine = configured.engine;
+  const agy = engine === "antigravity";
+  const targetModelId = globalChanges ? configured.model : modelOverride || configured.model;
+  const levels = activeModelConversationEffortLevels(settings, targetModelId);
+  const globalIncompatibleLevel = (level: Exclude<EffortValue, "">) =>
+    globalChanges && !!settings && botModelOverrides.some(model => agy
+      ? !antigravityPresets(settings.choices, model).some(preset => preset.effort === level)
+      : !activeModelConversationEffortLevels(settings, model).includes(level));
+  const inherited = settings?.effort ?? bot.effort;
+  const botDefaultIncompatible = Boolean(!agy && !globalChanges && modelOverride && settings && inherited
+    && !activeModelConversationEffortLevels(settings, modelOverride).includes(inherited as Exclude<EffortValue, "">));
+  const preset = agy && globalChanges ? antigravityPreset(targetModelId) : undefined;
+  const defaultDisplay = defaultEffort || t("跟随默认");
+  const defaultLabel = globalChanges
+    ? preset ? t("沿用模型预设（{0}）", preset.effort) : t("跟随引擎默认")
+    : localDefaultLabel;
+  const defaultPressed = globalChanges ? !preset && !configured.effort && !override : !override;
+  const levelPressed = (level: EffortValue) => globalChanges
+    ? preset ? preset.effort === level : configured.effort === level && !override
+    : override === level;
+  return { engine, agy, override, effectiveModel, targetModelId, levels, defaultDisplay, defaultLabel,
+    defaultPressed, levelPressed, botDefaultIncompatible, globalIncompatibleLevel };
 }
 
 export function useConversationEffortState({ connection, conversation, bot, online, active = true, catalog }: {
@@ -175,7 +209,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     return () => { cancelled = true; };
   }, [active, bot.id, connection, conversation]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh = false) => {
     if (!active) return;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -184,7 +218,8 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     setLoading(true);
     setError(undefined);
     try {
-      const raw = await connection.http(`/api/bots/${encodeURIComponent(bot.id)}/model`, {
+      const query = refresh && bot.engine === "antigravity" ? "?refresh=1" : "";
+      const raw = await connection.http(`/api/bots/${encodeURIComponent(bot.id)}/model${query}`, {
         signal: AbortSignal.any([controller.signal, timeoutSignal(20_000)]),
       });
       const parsed = modelSettingsSchema.parse(raw);
@@ -199,7 +234,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current && seq === requestSeq.current) setLoading(false);
     }
-  }, [active, bot.id, connection]);
+  }, [active, bot.engine, bot.id, connection]);
 
   useEffect(() => {
     if (!active || !online || catalog) return;
@@ -291,14 +326,17 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
     ? options.filter((opt) => `${opt.label ?? ""} ${opt.id} ${opt.provider ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
     : options;
   const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const currentModel = globalChanges ? settings?.model ?? botDefault : effective;
+  const selectedOption = selectedModelOption(options, globalChanges ? settings?.model ?? botDefault : override);
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(modelId: string) {
     if (saving) return;
     // In Global changes mode, never short-circuit even if the chosen model equals Bot default:
     // other conversations may still carry overrides that must be cleared (#343).
-    if (!globalChanges && modelId === override) {
+    if (!globalChanges && (modelId === override
+      || engine === "antigravity" && !!modelId && !!override && modelId === currentModel)) {
       close();
       return;
     }
@@ -343,7 +381,7 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
           </span>
         </button>
         {settings && !catalogBlocked && shownOptions.map((option) => {
-          const pressed = globalChanges ? (settings.model === option.id && !override) : override === option.id;
+          const pressed = option === selectedOption && (!globalChanges || !override);
           return (
             <button
               key={option.id}
@@ -351,7 +389,7 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
               className="conversation-effort-option"
               aria-pressed={pressed}
               disabled={saving || loading || !online}
-              onClick={() => void choose(option.id)}
+              onClick={() => void choose(conversationModelChoice(options, option, currentModel))}
             >
               <span className="quick-setting-check">{pressed && <Check size={16} aria-hidden="true"/>}</span>
               <span className="action-label">{modelOptionLabel(option, t("引擎默认模型"))}</span>
@@ -362,11 +400,11 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{conversationModelErrorText(error)}</p>
-          <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="muted" role="status">{t("Bot 当前离线。连接恢复后再调整模型。")}</p>}
       <p className="quick-setting-scope">
@@ -387,22 +425,17 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
     online,
     catalog,
   });
-  const { override, botDefault, effective } = effectiveConversationEffort(conversation, bot);
-  const { override: modelOverride, effective: effectiveModel } = effectiveConversationModel(conversation, bot);
-  const engine = settings?.engine ?? bot.engine;
-  const targetModelId = globalChanges ? (settings?.model ?? bot.model) : (modelOverride || settings?.model || bot.model);
-  const exactChoice = settings?.choices.find((choice) => choice.id === targetModelId);
-  const activeModel = exactChoice ? modelOptionLabel(exactChoice, t("引擎默认模型")) : effectiveModel || settings?.model || bot.model || t("引擎默认模型");
-  const levels = activeModelConversationEffortLevels(settings, targetModelId);
-  const globalIncompatibleLevel = (level: Exclude<EffortValue, "">): boolean =>
-    Boolean(globalChanges && settings && botModelOverrides.some((m) => !activeModelConversationEffortLevels(settings, m).includes(level)));
-  const hasGlobalIncompatible = globalChanges && levels.some(globalIncompatibleLevel);
-  const inheritedBotEffort = (settings?.effort ?? bot.effort ?? "") as EffortValue;
-  const botDefaultIncompatible = Boolean(!globalChanges && modelOverride && settings && inheritedBotEffort && !activeModelConversationEffortLevels(settings, modelOverride).includes(inheritedBotEffort as Exclude<EffortValue, "">));
+  const { engine, agy, override, effectiveModel, targetModelId, levels, defaultDisplay, defaultLabel,
+    defaultPressed, levelPressed, botDefaultIncompatible, globalIncompatibleLevel } =
+    conversationEffortPicker(conversation, bot, settings, globalChanges, botModelOverrides);
+  const displayedModel = globalChanges ? targetModelId : effectiveModel;
+  const exactChoice = settings?.choices.find((choice) => choice.id === displayedModel);
+  const activeModel = exactChoice ? modelOptionLabel(exactChoice, t("引擎默认模型")) : displayedModel || t("引擎默认模型");
+  const hasGlobalIncompatible = levels.some(globalIncompatibleLevel);
+  const { effective, summary } = effectiveConversationEffort(conversation, settings ? { ...bot, ...settings } : bot);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
-  const defaultDisplay = settings?.effort || botDefault || t("跟随默认");
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(level: EffortValue) {
@@ -417,7 +450,7 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
 
   return <CreationDialog mobilePage title={t("此对话思考强度")} closeLabel={t("关闭此对话思考强度")} returnFocus={returnFocus} busy={saving} close={close}>
     <div className="conversation-effort-dialog" data-engine={engine} data-scope={scope}>
-      <p className="muted">{t("当前生效：{0}", override ? `${effective} · ${t("此对话覆盖")}` : `${t("使用 Bot 默认")}（${defaultDisplay}）`)}</p>
+      <p className="muted">{t("当前生效：{0}", override ? `${effective} · ${t("此对话覆盖")}` : summary)}</p>
       <p className="muted">{t("模型：{0} · {1}", activeModel, engine)}</p>
       {(engine === "pi" || engine === "omp") && settings && <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>}
       {engine === "deepseek" && settings && <DeepSeekModelCatalogNotice status={settings.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
@@ -426,20 +459,20 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
         <button
           type="button"
           className="conversation-effort-option"
-          aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
+          aria-pressed={defaultPressed}
           disabled={saving || (!!catalog && online && !settings) || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
-            {(globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override) && <Check size={16} aria-hidden="true"/>}
+            {defaultPressed && <Check size={16} aria-hidden="true"/>}
           </span>
           <span className="action-text">
-            <span className="action-label">{globalChanges ? t("跟随引擎默认") : t("使用 Bot 默认")}</span>
-            <small className="action-note">{globalChanges ? t("恢复 CLI 默认思考强度") : defaultDisplay}</small>
+            <span className="action-label">{defaultLabel}</span>
+            {(!globalChanges && defaultDisplay !== defaultLabel || globalChanges && !agy) && <small className="action-note">{globalChanges ? t("恢复 CLI 默认思考强度") : defaultDisplay}</small>}
           </span>
         </button>
         {settings && !catalogBlocked && levels.map((level) => {
-          const pressed = globalChanges ? (settings.effort === level && !override) : override === level;
+          const pressed = levelPressed(level);
           const levelIncompatible = globalIncompatibleLevel(level);
           return (
             <button
@@ -463,21 +496,22 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
         <p className="muted" role="status">{t("部分对话单独指定了其他模型，不支持的思考强度已禁用。")}</p>
       )}
       {settings && !loading && !catalogBlocked && !(defaultUnavailable && targetModelId === "") && levels.length === 0 && (
-        <p className="muted" role="status">{t("当前模型不支持调节思考强度")}</p>
+        <p className="muted" role="status">{agy && settings.catalogStatus === "unavailable" ? t("暂时无法读取模型目录，请稍后重试。") : t("当前模型不支持调节思考强度")}</p>
       )}
       {error !== undefined && (
         <>
           <p className="quick-setting-error" role="alert">{conversationEffortErrorText(error)}</p>
-          <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+          <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
         </>
       )}
       {showRefresh && (
-        <button type="button" disabled={loading || saving || !online} onClick={() => void load()}>{t("重新读取")}</button>
+        <button type="button" disabled={loading || saving || !online} onClick={() => void load(true)}>{t("重新读取")}</button>
       )}
       {!online && <p className="muted" role="status">{t("Bot 当前离线。连接恢复后再调整思考强度。")}</p>}
       <p className="quick-setting-scope">
         {globalChanges
-          ? t("全局修改已开启：将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话（各对话的模型保持不变）")
+          ? agy ? t("全局修改已开启：此 Bot 的所有对话都将使用所选强度，并保留各自的模型家族")
+            : t("全局修改已开启：将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话（各对话的模型保持不变）")
           : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话")}
       </p>
     </div>

@@ -54,7 +54,8 @@ export function selectedModelEffort(option: ModelOption | undefined, selection: 
 }
 
 export function botEffortLabel({ engine, model, effort }: { engine: string; model: string; effort: string }): string {
-  return effort || modelEffortPreset(engine, model)?.effort || "";
+  const preset = modelEffortPreset(engine, model);
+  return preset?.effort || effort || "";
 }
 export function selectModel(options: readonly ModelOption[], model: string, previous: Selection, customEfforts: Effort[] = [""]): Selection {
   const option = selectedModelOption(options, model);
@@ -65,6 +66,10 @@ export function selectModel(options: readonly ModelOption[], model: string, prev
   }
   const levels = option?.efforts ?? customEfforts;
   return { model, effort: levels.includes(previous.effort) ? previous.effort : "" };
+}
+export function conversationModelChoice(options: readonly ModelOption[], option: ModelOption, currentModel: string): string {
+  if (!option.variants) return option.id;
+  return selectModel(options, option.id, { model: currentModel, effort: "" }).model;
 }
 /** Unsupported selections are refused, never rewritten to an invented variant. */
 export function selectModelEffort(option: ModelOption | undefined, model: string, effort: Effort): Selection | undefined {

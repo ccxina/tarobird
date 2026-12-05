@@ -1,3 +1,5 @@
+import { antigravityPreset } from "../client-protocol/antigravity-presets.js";
+import { resolveAntigravityTurnModel } from "./antigravity-turn-model.js";
 import { raceAbort } from "../runtime/abort-race.js";
 import { createAcpReadable } from "./acp-jsonl-stream.js";
 import { randomUUID } from "node:crypto";
@@ -51,7 +53,7 @@ import {
 import { spawnEngine } from "../runtime/engine-process.js";
 import { APP_STOP_PROCESS_GRACE_MS, appStopKillOptions } from "../runtime/turn-cancellation.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, renderAntigravityLegacyCommandUnavailable, type ApprovalMode } from "../state/approval-mode.js";
-import { ANTIGRAVITY_EFFORT_LEVELS, readValidatedConfigFile, resolveEngineOverride } from "../state/instance-config.js";
+import { ANTIGRAVITY_EFFORT_LEVELS, readValidatedConfigFile } from "../state/instance-config.js";
 import type {
   AdapterUsage,
   CodexAdapter,
@@ -274,6 +276,7 @@ type Worker = {
   launchKey: string;
   configKey?: string;
   configOptions: ConfigSelect[];
+  defaultSelection?: { model: string; effort?: string };
   currentModeId?: string;
   /** True only after the user explicitly invoked `/plan` in this live worker. */
   planModeRequested: boolean;
@@ -382,7 +385,6 @@ function spawnsReactiveSubagent(tool: ToolState): boolean {
 }
 const NATIVE_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const ANTIGRAVITY_EFFORTS: ReadonlySet<string> = new Set(ANTIGRAVITY_EFFORT_LEVELS);
-const PRESET_SUFFIX = /-(low|medium|high|xhigh|max|ultra)$/;
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 };
@@ -1465,7 +1467,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const committedBase = input.committedConfig !== undefined
       ? { ...loadedConfig, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof loadedConfig.effort }
       : loadedConfig;
-    const config = resolveEngineOverride("antigravity", committedBase, input.engineOverride);
+    const config = await resolveAntigravityTurnModel(committedBase, input.engineOverride, this.executable, this.childEnv);
     input.onTurnConfigCaptured?.();
     const wholeTurnApproval = config.approvalMode === "normal" && config.legacyTurnApproval;
     const swarmCmd = parseSwarmCommand(input.text);
@@ -1670,6 +1672,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           `Antigravity ACP session/resume timed out after ${this.initializeTimeoutMs}ms`)) as unknown as Record<string, unknown>;
       }
       worker.configOptions = readSelectOptions(result.configOptions);
+      const defaultModel = findOption(worker.configOptions, "model")?.currentValue;
+      if (defaultModel) worker.defaultSelection = {
+        model: defaultModel,
+        effort: findOption(worker.configOptions, "thought_level")?.currentValue,
+      };
       const modes = asRecord(result.modes);
       if (typeof modes?.currentModeId === "string") worker.currentModeId = modes.currentModeId;
       if (worker.removed) throw worker.failure ?? new Error("Antigravity ACP worker is no longer available");
@@ -1705,15 +1712,19 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         const values = modelOption?.options.map((option) => option.value) ?? [];
         if (values.includes(config.model)) model = config.model;
         else {
-          const preset = config.model.match(PRESET_SUFFIX)?.[1];
-          const base = preset ? config.model.slice(0, -preset.length - 1) : undefined;
-          if (!base || !values.includes(base)) throw new Error(`Antigravity model ${config.model} is not available in this CLI`);
-          if (level && level !== preset) throw new Error(`Invalid model selection: --model ${config.model} conflicts with --effort=${level}`);
-          model = base;
-          level = preset;
+          const preset = antigravityPreset(config.model);
+          if (!preset || !values.includes(preset.family)) throw new Error(`Antigravity model ${config.model} is not available in this CLI`);
+          if (level && level !== preset.effort) throw new Error(`Invalid model selection: --model ${config.model} conflicts with --effort=${level}`);
+          model = preset.family;
+          level = preset.effort;
         }
-        if (modelOption?.currentValue !== model) await this.setConfigOption(worker, "model", model);
+      } else if (worker.defaultSelection) {
+        // AGY reports its default selection at new/resume. Restore it in an
+        // existing worker when the Bot follows the CLI default.
+        model = worker.defaultSelection.model;
+        level ??= worker.defaultSelection.effort;
       }
+      if (model && modelOption?.currentValue !== model) await this.setConfigOption(worker, modelOption?.id ?? "model", model);
       if (level) {
         // Changing the model returns that model's own thinking levels.
         const levels = findOption(worker.configOptions, "thought_level");

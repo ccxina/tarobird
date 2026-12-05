@@ -86,6 +86,46 @@ describe("per-conversation reasoning effort override (#343)", () => {
     }
   });
 
+  it("keeps Antigravity selections when its catalog becomes unavailable before saving", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-save-catalog-"));
+    const hub = await HubServer.start({ stateDir: root });
+    cleanups.push(async () => {
+      await hub.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const owner = await pairWs(hub, "owner_agy_catalog");
+    cleanups.push(async () => { owner.close(); });
+    const botId = "bot_agy_catalog";
+    const model = "gemini-4-neon-high";
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'antigravity',?,'high')",
+      [botId, "Catalog fixture", hashSecret(randomBytes(32).toString("hex")), model],
+    );
+    const chat = await hub.store.createConversation("owner", [botId], "Preset selection", "fixture-agy-catalog-save");
+    await hub.store.updateConversationEffort("owner", chat.id, botId, "low");
+    const gateway = hub as unknown as { callBot(id: string, method: string): Promise<unknown> };
+    const rpc = vi.spyOn(gateway, "callBot").mockImplementation(async (_id, method) => {
+      if (method !== "model.get") throw new Error("unexpected settings write");
+      return { ok: true, settings: {
+        scope: "bot", revision: "a".repeat(64), engine: "antigravity", model, effort: "high",
+        choices: [{ id: "", efforts: [""] }], customEfforts: [], activeTurns: 0, catalogStatus: "unavailable",
+      } };
+    });
+    for (const scope of ["conversation", "global"]) {
+      for (const [field, value] of [["effort", "medium"], ["model", "gemini-4-hydrogen-high"]] as const) {
+        const res = await fetch(`${hub.url}/api/conversations/${chat.id}/${field}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${owner.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ botId, scope, [field]: value }),
+        });
+        expect(res.status).toBe(409);
+        expect.soft(await res.json()).toMatchObject({ error: `${field}_catalog_unavailable` });
+      }
+    }
+    expect((await hub.store.conversation("owner", chat.id)).effortOverrides?.[botId]).toBe("low");
+    expect(rpc.mock.calls.map(call => call[1])).toEqual(Array(4).fill("model.get"));
+  });
+
   it("applies per-conversation effort across overlapping turns, preserves selected model, syncs across paired devices, handles mid-turn changes, and reverts to current Bot default when cleared", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "conv-effort-"));
     const hubDir = path.join(root, "hub");
