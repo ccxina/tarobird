@@ -1222,7 +1222,7 @@ export function TeamworkWorkspace({
       if (reason === "teamwork_previous_turn_unconfirmed") {
         setErrorBanner(t("上一轮 Bot 回复尚未确认结束，暂不能重试。"));
       } else if (reason === "teamwork_retry_source_reply_unavailable") {
-        setErrorBanner(t("无法读取上游回复。请连接发送主机后重试。"));
+        setErrorBanner(t("无法读取上游回复。请检查发送主机及节点关联的会话后重试。"));
       } else if (reason === "teamwork_retry_conflict" || reason === "teamwork_active_run") {
         setErrorBanner(t("运行状态已变化，请查看最新运行记录后重试。"));
       } else if (reason === "teamwork_conflict") {
@@ -2555,7 +2555,13 @@ export function TeamworkWorkspace({
                           {nodeDisplayStatusLabel(status)}
                         </span>
                       </header>
-                      {st?.error && st.error !== TEAMWORK_STOPPED && <div style={{ color: "#dc2626" }}>{st.error}</div>}
+                      {st?.error && st.error !== TEAMWORK_STOPPED && (
+                        <div style={{ color: "#dc2626" }}>
+                          {st.error === "teamwork_retry_source_reply_unavailable"
+                            ? t("无法读取上游回复。请检查发送主机及节点关联的会话后重试。")
+                            : st.error}
+                        </div>
+                      )}
                       {st?.fullOutput && <pre>{st.fullOutput}</pre>}
                     </div>
                   );

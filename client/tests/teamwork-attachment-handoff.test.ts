@@ -34,7 +34,7 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
     });
     const state = { status: "online" };
     const file = vi.fn();
-    const http = vi.fn(async () => ({}));
+    const http = vi.fn(async (_route: string): Promise<unknown> => ({}));
     const connection = { state, send: calls, file, http, subscribe: () => () => undefined,
       cache: { messages: async (id: string) => [...messages[id]!] },
     } as unknown as HubConnection;
@@ -140,7 +140,7 @@ it("reuses an existing zero-length attachment in its own conversation", async ()
 });
 
 
-it.each(["available", "unavailable"] as const)(
+it.each(["available", "Host history only", "unavailable"] as const)(
   "retries an all-input join when the completed sibling's attachment reply is %s",
   async siblingState => {
     const f = fixture();
@@ -150,11 +150,18 @@ it.each(["available", "unavailable"] as const)(
       authorId: "bot_sibling", authorType: "bot" as const, conversationId: "sibling", replyTo: "previous_input",
       status: "complete" as const, version: 1, createdAt: Date.now(),
     };
-    f.messages.sibling = [
-      { ...siblingReply, id: "sibling_first", blocks: [fileBlock(1)] },
-      ...(siblingState === "available" ? [{ ...siblingReply, id: "sibling_final", blocks: [fileBlock(2)] }] : []),
-      { ...siblingReply, id: "unrelated_reply", replyTo: "unrelated_input", blocks: [fileBlock(3)] },
-    ];
+    const siblingInput: Message = {
+      ...siblingReply, id: "previous_input", authorType: "user", authorId: "owner", replyTo: undefined, blocks: [],
+    };
+    const firstReply = { ...siblingReply, id: "sibling_first", blocks: [fileBlock(1)] };
+    const finalReply = { ...siblingReply, id: "sibling_final", blocks: [fileBlock(2)] };
+    const unrelated = { ...siblingReply, id: "unrelated_reply", replyTo: "unrelated_input", blocks: [fileBlock(3)] };
+    f.messages.sibling = siblingState === "available" ? [siblingInput, firstReply, finalReply, unrelated] : [];
+    if (siblingState === "Host history only") {
+      f.source.http.mockImplementation(async (route: string) => route.endsWith("?before=sibling_final")
+        ? { messages: [firstReply, siblingInput] }
+        : { messages: [unrelated, finalReply], nextBefore: "sibling_final" });
+    }
     const run: TeamworkRun = {
       id: "retry_run", workflowId: "workflow", goal: "Join all three files", triggerMode: "manual",
       questionPolicy: "auto_resolve", status: "failed", startedAt: 1, finishedAt: 2, snapshotSequence: 7,
@@ -177,19 +184,29 @@ it.each(["available", "unavailable"] as const)(
     await vi.advanceTimersByTimeAsync(0);
     f.reply("source", "bot_a", [fileBlock(0)]);
     await vi.advanceTimersByTimeAsync(1200);
+    let completion = retry;
     if (rejected) {
       await rejected;
       expect(f.target.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_b"))).toEqual([]);
       expect(run.status).toBe("failed");
-      return;
+      expect(run.nodeStates.b).toMatchObject({ status: "failed", error: "teamwork_retry_source_reply_unavailable" });
+      f.messages.sibling!.push(siblingInput, firstReply, finalReply, unrelated);
+      completion = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "b", callbacks: f.callbacks });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    if (siblingState === "Host history only") {
+      expect(f.source.http.mock.calls.map(([route]) => route)).toEqual([
+        "/api/conversations/sibling/messages", "/api/conversations/sibling/messages?before=sibling_final",
+      ]);
     }
     const joinInput = f.target.calls.mock.lastCall?.[0];
     expect(joinInput?.mentions).toEqual(["bot_b"]);
     expect(joinInput?.attachments).toEqual(["file-0", "file-1", "file-2"]);
     f.reply(f.targetConversation, "bot_b", [{ type: "text", text: "All files received" }]);
     await vi.advanceTimersByTimeAsync(1200);
-    await retry;
+    await completion;
     expect(run.status).toBe("completed");
+    expect(f.source.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_a"))).toHaveLength(1);
     expect(run.nodeStates.sibling?.lastMessageId).toBe("sibling_final");
   },
 );

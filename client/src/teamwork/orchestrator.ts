@@ -17,6 +17,7 @@ import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/clie
 import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
 import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../../../src/client-protocol/teamwork-reply.js";
 import type { AdhdHost } from "../AdhdBoard.js";
+import type { HubConnection } from "../connection.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
 import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
@@ -70,6 +71,67 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
     for (const block of msg.blocks) visitBlock(block, msg.conversationId);
   }
   return out;
+}
+
+/** Recover an exact completed turn's files, including on devices without its local history. */
+async function readRetryArtifacts(
+  connection: HubConnection,
+  conversationId: string,
+  botId: string,
+  hostPublicKey: string,
+  replyId: string,
+  signal: AbortSignal,
+): Promise<TeamworkArtifactRef[]> {
+  const belongsToBot = (message: Message) => message.conversationId === conversationId &&
+    message.authorType === "bot" && message.authorId === botId && message.status === "complete" && !isQuestionFormMessage(message);
+  const cached = await connection.cache.messages(conversationId).catch(() => []);
+  const cachedReply = cached.find(message => message.id === replyId && belongsToBot(message));
+  if (cachedReply && (!cachedReply.replyTo || cached.some(message => message.id === cachedReply.replyTo))) {
+    const replies = cachedReply.replyTo
+      ? cached.filter(message => message.replyTo === cachedReply.replyTo && belongsToBot(message))
+      : [cachedReply];
+    return extractMessageArtifacts(replies, hostPublicKey);
+  }
+
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+  const filesByInput = new Map<string, TeamworkArtifactRef[][]>();
+  const inputs = new Set<string>();
+  const cursors = new Set<string>();
+  let anchor: { replyTo?: string; files: TeamworkArtifactRef[] } | undefined;
+  let before: string | undefined;
+  try {
+    do {
+      requestSignal.throwIfAborted();
+      const query = before ? `?${new URLSearchParams({ before })}` : "";
+      const page = await connection.http<{ messages: Message[]; nextBefore?: string }>(
+        `/api/conversations/${conversationId}/messages${query}`, { signal: requestSignal },
+      );
+      if (!Array.isArray(page.messages)) break;
+      for (const message of page.messages) {
+        if (message.conversationId !== conversationId) continue;
+        if (message.authorType === "user") inputs.add(message.id);
+        if (!belongsToBot(message)) continue;
+        const files = extractMessageArtifacts([message], hostPublicKey);
+        if (message.id === replyId) anchor = { replyTo: message.replyTo, files };
+        if (message.replyTo && files.length) {
+          const batches = filesByInput.get(message.replyTo) ?? [];
+          batches.push(files);
+          filesByInput.set(message.replyTo, batches);
+        }
+      }
+      if (anchor && !anchor.replyTo) return anchor.files;
+      if (anchor?.replyTo && (inputs.has(anchor.replyTo) || !page.nextBefore)) {
+        // Host history is newest-first. Restore the reply order seen on a live turn.
+        return filesByInput.get(anchor.replyTo)?.reverse().flat() ?? [];
+      }
+      before = page.nextBefore;
+      if (before && cursors.has(before)) break;
+      if (before) cursors.add(before);
+    } while (before);
+  } catch {
+    signal.throwIfAborted();
+  }
+  throw new Error("teamwork_retry_source_reply_unavailable");
 }
 
 const UPSTREAM_QA_TIMEOUT_MS = 90_000;
@@ -1133,13 +1195,7 @@ export class TeamworkOrchestrator {
       const host = this.findHost(input.callbacks.getHosts(), fromNode);
       const connection = host?.connection;
       if (!connection || !fromNode.conversationId) throw new Error("teamwork_retry_source_reply_unavailable");
-      const messages = await connection.cache.messages(fromNode.conversationId).catch(() => []);
-      const owned = messages.filter(message =>
-        message.authorType === "bot" && message.authorId === fromNode.botId && message.status === "complete");
-      const reply = owned.find(message => message.id === msgId);
-      if (!reply) throw new Error("teamwork_retry_source_reply_unavailable");
-      const replies = reply.replyTo ? owned.filter(message => message.replyTo === reply.replyTo) : [reply];
-      return extractMessageArtifacts(replies, fromNode.hostPublicKey);
+      return readRetryArtifacts(connection, fromNode.conversationId, fromNode.botId, fromNode.hostPublicKey, msgId, retryController.signal);
     };
 
     const visitedInRetry = new Set<string>();
@@ -1189,7 +1245,20 @@ export class TeamworkOrchestrator {
         })
         .filter((x): x is NonNullable<typeof x> => !!x);
 
-      const upstreamArtifacts = (await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))).flat();
+      const upstreamArtifacts = await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))
+        .then(inputs => inputs.flat(), cause => {
+          if (started && !retryController.signal.aborted) {
+            // This join never sent a turn. Give it its own retry entry without
+            // asking the successfully retried worker to produce its result again.
+            input.run.nodeStates[targetNodeId] = {
+              ...input.run.nodeStates[targetNodeId]!,
+              status: "failed",
+              finishedAt: Date.now(),
+              error: cause instanceof Error ? cause.message : "teamwork_retry_failed",
+            };
+          }
+          throw cause;
+        });
 
       retryController.signal.throwIfAborted();
       if (targetNodeId === node.id) {
