@@ -397,7 +397,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
   if (command === "network" && !v.help && !["local", "select-lan", "status", "inspect", "recover", "create", "offer", "routes", "propose", "admit", "join", "reinstate", "leave", "remove"].includes(sub ?? "")) throw new Error("未知 network 命令。请执行 tarobot network --help。");
   if (v.help || !command || command === "help") { console.log(HOST_CLI_HELP); return; }
   if (extra.length) throw new Error("多余的位置参数。请执行 tarobot --help。");
-  const commands = ["managed-relay", "history", "attachments", "screens", "cloudflare", "workbench", "init", "run", "start", "stop", "restart", "status", "logs", "doctor", "enroll", "name", "drain", "drain-cancel", "service", "bots", "queue", "side", "tasks", "steer", "changes", "bus", "groups", "messages", "tickets", "widgets", "engines", "folders", "conversations", "devices", "pair", "network", "update", "backups", "backup", "restore", "directory", "integrations"];
+  const commands = ["managed-relay", "history", "attachments", "screens", "cloudflare", "workbench", "init", "run", "start", "stop", "restart", "status", "logs", "doctor", "enroll", "name", "drain", "drain-cancel", "service", "bots", "queue", "side", "tasks", "steer", "changes", "bus", "teamwork", "groups", "messages", "tickets", "widgets", "engines", "folders", "conversations", "devices", "pair", "network", "update", "backups", "backup", "restore", "directory", "integrations"];
   if (!commands.includes(command)) throw new Error(`未知命令：${command}。请执行 tarobot --help。`);
   const allowed: Record<string, string[]> = {
     "managed-relay": ["config", "apply", "verify-replacement", "watch", "stop-watch"],
@@ -422,6 +422,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     side: ["bot", "text", "text-file", "file", "timeout", "request-id"],
     changes: ["bot", "path", "preview", "message", "operation"],
     bus: ["from", "revision", "text-file", "request-id", "run", "yes", "coordinator", "members", "abandon"],
+    teamwork: ["from", "revision", "text-file", "request-id", "run", "yes"],
     groups: ["from", "revision", "text-file", "file", "run", "request-id", "reply-to", "participants", "supersedes", "then", "if-running", "host", "bot", "session", "member", "history", "new-session", "title", "to", "text", "context-message"],
   };
   for (const key of Object.keys(v)) if (!["state-dir", "json", "help", ...(allowed[command] ?? [])].includes(key)) throw new Error(`此命令不支持 --${key}。请执行 tarobot --help。`);

@@ -97,13 +97,13 @@ export async function runTeamworkCommand(
     return teamworkRunSchema.parse(await client.request(`${route}/runs/${runId}/stop`, "POST", input));
   }
 
-  const goal = options["text-file"]
+  const goal = options["text-file"] !== undefined
     ? await readInput(options["text-file"], 48_000 * 4)
     : "";
   const input = teamworkStartRunSchema.parse({
     requestId,
     goal,
-    ...(options.revision ? { revision: idSchema.parse(options.revision) } : {}),
+    revision: options.revision,
   });
   receipt(requestId);
   return teamworkRunSchema.parse(await client.request(`${route}/runs/start`, "POST", input));
