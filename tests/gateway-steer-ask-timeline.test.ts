@@ -1113,12 +1113,18 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
   });
 
-  it.each(["timeout", "disconnect"] as const)("retains an adopted steer in its original reply when the RPC result is lost (%s)", async failure => {
+  it.each([
+    { engine: "omp", failure: "timeout" },
+    { engine: "omp", failure: "disconnect" },
+    { engine: "claude", failure: "disconnect" },
+  ] as const)("retains an adopted $engine input in its original reply after $failure", async ({ engine, failure }) => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine, locale: "zh" }));
     const headers = await ownerHeaders();
     const chat = await hub.store.createConversation("owner", ["alpha"], "Timed-out steer", "direct");
     const runtime = createCoreServiceRuntime();
     const finishSteer = Promise.withResolvers<void>();
     const finishTurn = Promise.withResolvers<void>();
+    const nativeMode = engine === "claude";
     let emitEvent: ((event: EngineStreamEvent) => Promise<void>) | undefined;
     let attempts = 0;
 
@@ -1127,14 +1133,21 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       url: hub.instanceUrl.replace("http", "ws") + "/instance",
       botId: "alpha",
       secret,
-      engine: "omp",
+      engine,
       runtime,
       bridge: {
         supportsSteering: () => true,
         supportsSteerOutcome: () => true,
+        nativeInputCapability: async () => ({ sendNow: true, cancel: true, modelReceipt: true }),
         steerActiveTurn: async input => {
           attempts++;
-          input.onOutcome?.({ status: "applied", via: "fold" });
+          if (input.nativeInput) {
+            input.nativeInput.onProgress({ state: "queued" });
+            input.nativeInput.onProgress({ state: "dequeued" });
+            input.nativeInput.onProgress({ state: "received" });
+          } else {
+            input.onOutcome?.({ status: "applied", via: "fold" });
+          }
           await emitEvent?.({ type: "assistant_text", text: "\n\nAdopting the supplement.", delta: true });
           await finishSteer.promise;
           return true;
@@ -1155,19 +1168,21 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       await until(async () => blocksText(findReply(await visible(chat.id), first.id)?.blocks ?? []).includes("Working on the first turn."));
       const status = await steerStatus(headers, chat.id);
       const requestId = "timeout_steer";
-      const receipt = ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix");
+      const extra = nativeMode ? { mode: "message" } : {};
+      const receipt = ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix", extra);
+      const adoption = nativeMode ? { nativeInput: { state: "received" } } : { application: { status: "applied", via: "fold" } };
       await until(async () => {
         const messages = await visible(chat.id);
-        const steer = messages.find(message => message.clientMsgId === requestId);
-        return steeringOf(steer)?.application?.status === "applied"
-          && blocksText(findReply(messages, first.id)?.blocks ?? []).includes("Adopting the supplement.");
+        const control = steeringOf(messages.find(message => message.clientMsgId === requestId));
+        const taken = nativeMode ? control?.nativeInput?.state === "received" : control?.application?.status === "applied";
+        return taken && blocksText(findReply(messages, first.id)?.blocks ?? []).includes("Adopting the supplement.");
       });
       const pendingTimeline = await visible(chat.id);
       const pendingSteer = pendingTimeline.find(message => message.clientMsgId === requestId)!;
-      expect(steeringOf(pendingSteer)?.outcome).toBe("pending");
+      expect(steeringOf(pendingSteer)?.outcome).toBe(nativeMode ? "accepted" : "pending");
       if (failure === "disconnect") gateway!.transport.reconnectAfterDeliveryFailure();
       const steer = await receipt;
-      expect(steeringOf(steer)).toMatchObject({ outcome: "unknown", reason: "uncertain", application: { status: "applied", via: "fold" } });
+      expect(steeringOf(steer)).toMatchObject(nativeMode ? { outcome: "accepted", ...adoption } : { outcome: "unknown", reason: "uncertain", ...adoption });
       expect(steeringOf(steer)?.sourceMessageId).toBeUndefined();
 
       const live = await visible(chat.id);
@@ -1190,9 +1205,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
       expect(foldRunSteers(timeline.filter(message => message.id !== original.id)).anchors.has(steer.id)).toBe(false);
 
       finishSteer.resolve();
-      const rechecked = await ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix");
+      const rechecked = await ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix", extra);
       expect(rechecked.id).toBe(steer.id);
-      expect(steeringOf(rechecked)).toMatchObject({ outcome: "accepted", sourceMessageId: first.id });
+      expect(steeringOf(rechecked)?.outcome).toBe("accepted");
+      expect(steeringOf(rechecked)?.sourceMessageId).toBe(nativeMode ? undefined : first.id);
       expect(attempts).toBe(1);
     } finally {
       finishTurn.resolve();
