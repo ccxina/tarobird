@@ -45,7 +45,8 @@ const makeBot = (id: string, name: string, engine: string): Bot =>
   ({ id, name, engine, model: "demo", effort: "high", online: 1, managed: 1 }) as unknown as Bot;
 
 const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_kimi", "Kimi 总结员", "kimi")];
-const winBots = [makeBot("bot_claude", "Claude 构建审阅", "claude")];
+// The title scenario's text-only worker does not emit a Claude run journal.
+const winBots = [makeBot("bot_claude", "Claude 构建审阅", boundTitles ? "codex" : "claude")];
 const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
 
 const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") === "1")
