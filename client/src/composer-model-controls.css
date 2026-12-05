@@ -5,7 +5,9 @@
 .composer-model-controls>button>svg{flex:none}
 .composer-model-controls>.composer-model-trigger{flex:0 1 auto;max-width:170px}
 .composer-model-controls>.composer-effort-trigger{flex:none;max-width:100px;background:var(--accent-soft);color:var(--accent)}
-.composer-model-controls>.composer-effort-trigger[data-conversation-override=true]{box-shadow:inset 0 0 0 1px var(--accent);font-weight:600}
+/* A conversation that overrides the Bot default shows its level in bold. No
+   ring: after a choice it read as a stuck focus outline that never went away. */
+.composer-model-controls>.composer-effort-trigger[data-conversation-override=true]{font-weight:600}
 .conversation-effort-dialog{display:flex;flex-direction:column;gap:10px}
 .conversation-effort-dialog .conversation-effort-option[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600}
 .composer-model-controls>button:hover:not(:disabled){background:var(--surface-alt);color:var(--text)}
