@@ -6,7 +6,7 @@ import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
 import { withChannelProfile } from "../../src/core/channel-profile.js";
 import { createRunRecord, recordRunEvent } from "../../src/core/run-record.js";
-import { deferred } from "./helpers/deferred.js";
+import { deferred } from "../../tests/helpers/deferred.js";
 import { translateCard } from "../../src/gateway/card-translator.js";
 import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
 

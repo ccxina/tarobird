@@ -8,7 +8,7 @@ import {
   type TeamworkWorkflow,
   type TeamworkWorkflowConfig,
 } from "../../../src/client-protocol/teamwork.js";
-import type { AdhdHost } from "../AdhdBoard.js";
+import type { ConnectedHost } from "../host-connections.js";
 import type { HubConnection } from "../connection.js";
 import { HubHttpError } from "../http-error.js";
 import { acknowledgeTeamworkRunWrite, enqueueTeamworkRunWrite, readTeamworkRunWrites,
@@ -27,7 +27,9 @@ export class TeamworkLocalStorageError extends Error {
   }
 }
 
-export function primaryTeamworkHost(hosts: AdhdHost[], activeHostId: string): AdhdHost | undefined {
+type TeamworkHost = ConnectedHost & { blocked?: boolean };
+
+export function primaryTeamworkHost<T extends TeamworkHost>(hosts: readonly T[], activeHostId: string): T | undefined {
   const ready = hosts.filter(h => h.connection && !h.blocked && h.host.state === "ready" && !h.connection.isReadOnly);
   if (hosts.some(h => h.host.id === activeHostId)) return ready.find(h => h.host.id === activeHostId);
   return ready.find(h => h.connection?.state.status === "online" && h.connection.state.user?.role === "owner") ?? ready[0];
@@ -507,7 +509,7 @@ export async function flushTeamworkRunWrites(target: TeamworkStorageTarget, work
 
 /** Replays after App launch and after a scoped connection recovers, including
  * when the Team work canvas is closed. The per-run queue also gates new claims. */
-export function watchTeamworkRunWrites(getHosts: () => AdhdHost[]): () => void {
+export function watchTeamworkRunWrites(getHosts: () => readonly TeamworkHost[]): () => void {
   const flush = () => {
     for (const host of getHosts()) {
       if (host.blocked || host.host.state !== "ready" || !host.connection) continue;

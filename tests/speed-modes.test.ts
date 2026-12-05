@@ -1,3 +1,4 @@
+import { deferred } from "./helpers/deferred.js";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -825,11 +826,11 @@ describe("speedSettings runtime with mocked Codex/Claude/OMP CLI catalogs", () =
     await writeFile(file, initial);
     const read = await speedSettings(dir, "codex", 0, { env });
     if (!read.ok) throw new Error("unexpected fixture read failure");
-    const locked = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const locked = deferred<void>();
+    const release = deferred<void>();
     const holder = withFileMutex(file, async () => { locked.resolve(); await release.promise; });
     await locked.promise;
-    const observed = Promise.withResolvers<void>();
+    const observed = deferred<void>();
     const commit = vi.fn();
     const patch = { revision: read.settings.revision, tier: "default" };
     const write = () => speedSettings(dir, "codex", 0, {

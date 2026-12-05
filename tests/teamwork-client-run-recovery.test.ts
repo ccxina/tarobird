@@ -1,3 +1,4 @@
+import { deferred } from "./helpers/deferred.js";
 import "fake-indexeddb/auto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -136,8 +137,8 @@ it("retains the newest queued terminal snapshot through an older receipt and an 
   const host = connectionFixture("fixture_" + crypto.randomUUID(), "owner", async body => JSON.parse(body).run);
   const target = storage.teamworkStorageTarget(host.connection);
 
-  const early = Promise.withResolvers<TeamworkRun>();
-  const later = Promise.withResolvers<TeamworkRun>();
+  const early = deferred<TeamworkRun>();
+  const later = deferred<TeamworkRun>();
   host.http.mockReturnValueOnce(early.promise).mockReturnValueOnce(later.promise);
   const firstWrite = storage.saveTeamworkRun(older.workflowId, older, target);
   await expect.poll(() => host.http.mock.calls.length).toBe(1);

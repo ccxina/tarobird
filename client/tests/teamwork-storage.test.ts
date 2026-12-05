@@ -4,7 +4,7 @@ import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/te
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
 import type { HubConnection } from "../src/connection.js";
-import { deferred } from "./helpers/deferred.js";
+import { deferred } from "../../tests/helpers/deferred.js";
 import { HubHttpError } from "../src/http-error.js";
 import {
   createTeamworkWorkflow,
