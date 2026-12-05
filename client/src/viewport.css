@@ -355,6 +355,8 @@
   }
 }
 
+.conversation-header > .ime-notices-trigger { display: none; }
+
 /* A short Android landscape window can have less room than the two stacked
    composer rows even after the history collapses. Keep the editable line
    and the existing touch Send action in the same row, inside the IME band. */
@@ -381,6 +383,20 @@
       min-height: 0;
     }
     & .conversation-header .header-actions { flex-wrap: nowrap; gap: 0; }
+
+    /* Notices must stay reachable without occupying the remaining editor band. */
+    & > .conversation-main > .conversation-notices { display: none; }
+    & > .conversation-main > .conversation-header > .ime-notices-trigger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      width: 32px;
+      min-width: 32px;
+      color: var(--accent);
+      background: var(--surface-alt);
+    }
+
 
     /* The wide group header stays in one row here. Compact the controls
        within the title so they cannot overflow into the topic switcher. */
