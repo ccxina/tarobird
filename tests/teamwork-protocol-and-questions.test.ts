@@ -733,9 +733,9 @@ describe("Team work headless CLI and Hub runner", () => {
             if (input.operation === "resolve") return { conversationId: "remote_conv_1", conversationName: "Cross-Host · Claude" };
             if (input.operation === "upload") return { id: "remote_att_1" };
             if (input.operation === "chunk") return { ok: true };
-            if (input.operation === "complete") return { ok: true };
+            if (input.operation === "complete") return { id: "remote_att_1" };
             if (input.operation === "send") return { messageId: "remote_msg_1", conversationId: "remote_conv_1" };
-            if (input.operation === "wait") return { status: "completed", text: "全部校验通过，LGTM！" };
+            if (input.operation === "wait") return { status: "completed", text: "全部校验通过，LGTM！", files: [] };
             return {};
           },
         },

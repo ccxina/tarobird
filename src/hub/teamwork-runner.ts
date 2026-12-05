@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { CHUNK_BYTES, blocksText, idSchema, uploadSchema, type Block, type Conversation, type Message } from "../client-protocol/index.js";
+import { BOT_MESSAGE_ATTACHMENT_LIMIT } from "../client-protocol/bot-message-delivery.js";
 import { parseStoredDeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 import { messageAttachmentIds } from "../client-protocol/forwarding.js";
 import { hasPendingCardAction } from "../client-protocol/message-clear.js";
@@ -29,6 +30,7 @@ import type { HubTeamworkWorkflows } from "./teamwork.js";
 
 const HUB_POLL_MS = 1000;
 const REMOTE_POLL_MAX_MS = 30_000;
+const LOCAL_HANDOFF_ATTACHMENT_LIMIT = 16;
 
 function hasActiveRunCard(blocks: readonly Block[], onlyScoped = false): boolean {
   return blocks.some(block => {
@@ -148,6 +150,9 @@ export class HubTeamworkRunner {
       throw new Error("teamwork_reply_download_unavailable");
     }
     const { id: attachmentId, name, mime, size, sha256 } = reply.file;
+    // Import allocates a new upload, which requires positive size. An existing
+    // zero-byte attachment can still be reused by the local copy path.
+    if (size === 0) throw new Error("teamwork_attachment_empty_upload_unsupported");
     const input = uploadSchema.parse({ conversationId, name, mime, size, sha256 });
     const guard = async () => signal.throwIfAborted();
     const { id, chunkBytes } = await attachments.create(userId, input, guard);
@@ -189,15 +194,18 @@ export class HubTeamworkRunner {
     signal: AbortSignal,
   ): Promise<NodeTurnOutcome> {
     signal.throwIfAborted();
+    if (attachmentIds.length + remoteFiles.length > LOCAL_HANDOFF_ATTACHMENT_LIMIT) {
+      throw new Error("teamwork_attachment_limit_exceeded");
+    }
     const conversationId = await this.ensureLocalConversation(userId, workflow, node);
     const attachments: string[] = [];
-    for (const id of attachmentIds.slice(0, 16)) {
+    for (const id of attachmentIds) {
       signal.throwIfAborted();
       attachments.push(this.hooks.copyAttachment
         ? await this.hooks.copyAttachment(id, conversationId, userId)
         : id);
     }
-    for (const file of remoteFiles.slice(0, Math.max(0, 16 - attachments.length))) {
+    for (const file of remoteFiles) {
       attachments.push(await this.importRemoteReplyFile(userId, conversationId, file, signal));
     }
     const clientMsgId = newId("twmsg");
@@ -292,72 +300,81 @@ export class HubTeamworkRunner {
     sourceBot: string,
     targetHostId: string,
     targetBotId: string,
-    targetConversationId: string | undefined,
+    targetConversationId: string,
     localAttachmentIds: readonly string[],
     signal: AbortSignal,
   ): Promise<string[]> {
-    if (!this.hooks.botMessages || !this.hooks.attachments || localAttachmentIds.length === 0) return [];
+    if (localAttachmentIds.length === 0) return [];
+    const { attachments, botMessages } = this.hooks;
+    if (!attachments || !botMessages) throw new Error("teamwork_attachment_upload_unavailable");
     const uploadedIds: string[] = [];
     const guard = async () => signal.throwIfAborted();
 
-    for (const attId of localAttachmentIds.slice(0, 8)) {
-      try {
-        signal.throwIfAborted();
-        const downloaded = await this.hooks.attachments.download({ userId }, attId);
-        const bytes = await readFile(downloaded.path);
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
+    for (const attId of localAttachmentIds) {
+      signal.throwIfAborted();
+      const { row, bytes } = await attachments.download({ userId }, attId)
+        .then(async file => ({ row: file.row, bytes: await readFile(file.path, { signal }) }))
+        .catch(cause => {
+          signal.throwIfAborted();
+          throw new Error("teamwork_attachment_download_failed", { cause });
+        });
+      if (!bytes.length) throw new Error("teamwork_attachment_empty_upload_unsupported");
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
 
-        const init = (await this.hooks.botMessages.local(
+      try {
+        const init = (await botMessages.local(
           {
             operation: "upload",
             requestId: newId("twup"),
             host: targetHostId,
             bot: targetBotId,
-            ...(targetConversationId ? { conversation: targetConversationId } : {}),
-            data: { name: downloaded.row.name, mime: downloaded.row.mime, size: bytes.length, sha256 },
+            conversation: targetConversationId,
+            data: { name: row.name, mime: row.mime, size: bytes.length, sha256 },
           },
           sourceBot,
           guard,
           true,
         )) as { id?: string };
-        if (!init?.id) continue;
+        const uploadId = idSchema.parse(init?.id);
 
         let index = 0;
         for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
           const slice = bytes.subarray(offset, Math.min(bytes.length, offset + CHUNK_BYTES));
-          await this.hooks.botMessages.local(
+          const receipt = await botMessages.local(
             {
               operation: "chunk",
               requestId: newId("twch"),
               host: targetHostId,
               bot: targetBotId,
-              ...(targetConversationId ? { conversation: targetConversationId } : {}),
-              data: { uploadId: init.id, index, bytes: slice.toString("base64") },
+              conversation: targetConversationId,
+              data: { uploadId, index, bytes: slice.toString("base64") },
             },
             sourceBot,
             guard,
             true,
-          );
+          ) as { ok?: boolean } | undefined;
+          if (receipt?.ok !== true) throw new Error("teamwork_attachment_chunk_unconfirmed");
           index++;
         }
 
-        await this.hooks.botMessages.local(
+        const completed = await botMessages.local(
           {
             operation: "complete",
             requestId: newId("twcp"),
             host: targetHostId,
             bot: targetBotId,
-            ...(targetConversationId ? { conversation: targetConversationId } : {}),
-            data: { uploadId: init.id },
+            conversation: targetConversationId,
+            data: { uploadId },
           },
           sourceBot,
           guard,
           true,
-        );
-        uploadedIds.push(init.id);
-      } catch {
+        ) as { id?: string } | undefined;
+        if (completed?.id !== uploadId) throw new Error("teamwork_attachment_upload_unconfirmed");
+        uploadedIds.push(uploadId);
+      } catch (cause) {
         signal.throwIfAborted();
-        // Best-effort attachment copy: never fail the text handoff if a single attachment cannot be copied.
+        throw new Error("teamwork_attachment_upload_failed", { cause });
       }
     }
     return uploadedIds;
@@ -378,6 +395,9 @@ export class HubTeamworkRunner {
     signal.throwIfAborted();
     if (!this.hooks.botMessages) {
       throw new Error("cross_host_bot_messages_unavailable");
+    }
+    if (localAttachmentIds.length > BOT_MESSAGE_ATTACHMENT_LIMIT) {
+      throw new Error("teamwork_attachment_limit_exceeded");
     }
     const targetHostId = messageHostId(node.hostPublicKey);
     const guard = async () => signal.throwIfAborted();
@@ -503,11 +523,14 @@ export class HubTeamworkRunner {
 
       if (waited?.teamworkFailed && !approval.success) throw new Error("cross_host_turn_failed");
       if (!approval.success && (waited?.status === "complete" || waited?.status === "completed")) {
+        if (!Array.isArray(waited.files) || waited.files.some(file => !idSchema.safeParse(file?.id).success)) {
+          throw new Error("teamwork_reply_attachments_unavailable");
+        }
         return {
           output: (waited.teamworkText ?? waited.text ?? "").trim(),
           messageId: sendRes.messageId,
           localAttachmentIds: [],
-          remoteFiles: (waited.files ?? []).slice(0, 16).map(file => ({
+          remoteFiles: waited.files.map(file => ({
             host: targetHostId, bot: node.botId, conversation: remoteConvId, messageId: sendRes.messageId!,
             sourceBot, file,
           })),
@@ -589,7 +612,9 @@ export class HubTeamworkRunner {
         round: u.delivery.round,
       }));
       const upstreamAttachmentIds = [...new Set(upstreamDeliveries.flatMap(u => u.delivery.attachmentIds))];
-      const upstreamRemoteFiles = upstreamDeliveries.flatMap(u => u.delivery.remoteFiles ?? []);
+      const upstreamRemoteFiles = [...new Map(upstreamDeliveries.flatMap(u => u.delivery.remoteFiles ?? []).map(reply => [
+        JSON.stringify([reply.host, reply.bot, reply.conversation, reply.messageId, reply.sourceBot, reply.file.id]), reply,
+      ])).values()];
       const sourceBot = upstreamDeliveries[0]?.delivery.fromLocalBotId;
       const onInputUpdated = async (receipt: InputReceipt) => {
         run.nodeStates[nodeId] = { ...run.nodeStates[nodeId]!, ...receipt };
@@ -618,8 +643,14 @@ export class HubTeamworkRunner {
 
       try {
         const isRemote = !!node.hostPublicKey && node.hostPublicKey !== this.hooks.localPublicKey;
-        if (isRemote && (!sourceBot || upstreamDeliveries.some(u => u.delivery.fromLocalBotId !== sourceBot))) {
-          throw new Error("cross_host_source_bot_required");
+        if (isRemote) {
+          // A signed reply file can be fetched only by its original sender.
+          // Sending it onward would need authority from the remote source Bot,
+          // which this runner cannot sign for or borrow from a local Bot.
+          if (upstreamRemoteFiles.length) throw new Error("teamwork_remote_attachment_forwarding_unsupported");
+          if (!sourceBot || upstreamDeliveries.some(u => u.delivery.fromLocalBotId !== sourceBot)) {
+            throw new Error("cross_host_source_bot_required");
+          }
         }
         const res = isRemote
           ? await this.runCrossHostNodeTurn(userId, workflow, node, sourceBot!, prompt, upstreamAttachmentIds, onInputUpdated, onApproval, controller.signal)
