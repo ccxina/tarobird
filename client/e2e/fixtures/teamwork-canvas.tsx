@@ -269,6 +269,50 @@ const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") ==
     ]
   : [];
 
+// Edge-routing scenarios: cards in a row, a stack, a fan-out/fan-in and a ring.
+const layoutScenario = query.get("layout");
+if (layoutScenario) {
+  const node = (id: string, title: string, x: number, y: number) => ({
+    id, kind: "conversation" as const, hostId: "host_mac", hostPublicKey: pkMac, hostName: "Studio Mac",
+    botId: "bot_codex", botName: "Codex 架构师", conversationId: `conv_${id}`, conversationTitle: title, role: "", x, y,
+  });
+  const edge = (fromNodeId: string, toNodeId: string) => ({
+    id: `edge_${fromNodeId}_${toNodeId}`, fromNodeId, toNodeId, relation: "handoff" as const, taskPrompt: "",
+    mergePolicy: "all" as const, maxRounds: 2, payloadMode: "full_reply" as const, curveStyle: "auto" as const,
+  });
+  const scenarios: Record<string, Pick<TeamworkWorkflow, "layoutPreset" | "nodes" | "edges">> = {
+    row: {
+      layoutPreset: "horizontal",
+      nodes: [node("a", "发布纪要", 80, 220), node("b", "代码评审", 500, 220), node("c", "需求拆解", 920, 220)],
+      edges: [edge("c", "b"), edge("b", "a"), edge("c", "a")],
+    },
+    stack: {
+      layoutPreset: "vertical",
+      nodes: [node("a", "发布纪要", 420, 60), node("b", "代码评审", 420, 320), node("c", "需求拆解", 420, 580)],
+      edges: [edge("b", "a"), edge("c", "b"), edge("c", "a")],
+    },
+    fan: {
+      layoutPreset: "horizontal",
+      nodes: [
+        node("src", "需求拆解", 40, 330),
+        ...[0, 1, 2, 3].map(i => node(`m${i}`, ["接口设计", "界面设计", "数据迁移", "测试计划"][i]!, 460, 30 + i * 200)),
+        node("sink", "发布纪要", 880, 330),
+      ],
+      edges: [0, 1, 2, 3].flatMap(i => [edge("src", `m${i}`), edge(`m${i}`, "sink")]),
+    },
+    ring: {
+      layoutPreset: "ring",
+      nodes: [node("a", "需求拆解", 480, 60), node("b", "代码评审", 160, 420), node("c", "发布纪要", 800, 420)],
+      edges: [edge("a", "b"), edge("b", "c"), edge("a", "c")],
+    },
+  };
+  const scenario = scenarios[layoutScenario]!;
+  seededWorkflows.splice(0, seededWorkflows.length, {
+    id: "tw_layout", revision: "rev_layout_1", name: `Layout ${layoutScenario}`, description: "", triggerMode: "manual",
+    questionPolicy: "auto_resolve", createdAt: Date.now() - 10_000, updatedAt: Date.now() - 5_000, ...scenario,
+  } as TeamworkWorkflow);
+}
+
 if (watchRun) {
   const workflow = seededWorkflows[0]!;
   workflow.triggerMode = "watch";
@@ -681,7 +725,9 @@ function AppFixture() {
             ? "tw_live_flow"
             : query.get("seeded") === "1"
               ? "tw_demo_flow"
-              : undefined
+              : layoutScenario
+                ? "tw_layout"
+                : undefined
         }
         close={() => setClosed(true)}
         openConversation={(hostId, conversationId) => setOpened(`${hostId}:${conversationId}`)}

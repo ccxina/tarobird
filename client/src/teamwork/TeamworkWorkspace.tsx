@@ -72,7 +72,7 @@ import { Avatar, AvatarProvider } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
-import { computeAdaptiveEdgePath, hasReverseEdge, NODE_HEIGHT, NODE_WIDTH } from "./geometry.js";
+import { computeEdgeLayout, NODE_HEIGHT, NODE_WIDTH, nodeBox, portCenter, type NodeBox, type PortSide } from "./geometry.js";
 import {
   computeLayoutPreset,
   findOpenPositionForNewNode,
@@ -146,6 +146,21 @@ function relationLabel(relation: TeamworkEdgeRelation): string {
   if (relation === "merge") return t("多路汇聚");
   if (relation === "review_loop") return t("审查回路");
   return t("串联交接");
+}
+
+function edgePillText(edge: TeamworkEdge, status: TeamworkEdgeRuntimeStatus): string {
+  if (status === "blocked_permission") return t("未开跨主机权限 · 点此开启");
+  if (status === "disconnected") return t("连接已断开");
+  return edge.taskPrompt.trim() || relationLabel(edge.relation);
+}
+
+/** Approximate rendered width of an edge pill (11px text, 172px max) so
+ * labels can be kept off cards and off each other. */
+function estimatePillWidth(text: string, status: TeamworkEdgeRuntimeStatus, hasDuration: boolean): number {
+  let width = 0;
+  for (const ch of text) width += /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u30ff]/.test(ch) ? 11 : 6.3;
+  const icon = status === "blocked_permission" || status === "disconnected" || status === "completed" || status === "running" ? 17 : 0;
+  return Math.min(172, Math.ceil(width) + 20 + icon + (hasDuration ? 30 : 0));
 }
 
 function nodeStatusLabel(status: TeamworkNodeRuntimeStatus): string {
@@ -444,6 +459,55 @@ export function TeamworkWorkspace({
     }
     return map;
   }, [permissionChecks]);
+
+  // Measure each card so edges meet its port circles: a card grows when it
+  // shows a role, an output excerpt or an approval request.
+  const [nodeSizes, setNodeSizes] = useState<ReadonlyMap<string, { w: number; h: number }>>(() => new Map());
+  const sizeObserverRef = useRef<ResizeObserver | undefined>(undefined);
+  const observedNodesRef = useRef(new Set<Element>());
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(entries => {
+      setNodeSizes(prev => {
+        let next: Map<string, { w: number; h: number }> | undefined;
+        for (const entry of entries) {
+          const element = entry.target as HTMLElement;
+          const id = element.dataset.nodeId;
+          if (!id || !element.isConnected) continue;
+          const size = { w: element.offsetWidth, h: element.offsetHeight };
+          const old = (next ?? prev).get(id);
+          if (!size.w || !size.h || (old && old.w === size.w && old.h === size.h)) continue;
+          next ??= new Map(prev);
+          next.set(id, size);
+        }
+        return next ?? prev;
+      });
+    });
+    sizeObserverRef.current = observer;
+    const observed = observedNodesRef.current;
+    return () => {
+      observer.disconnect();
+      observed.clear();
+      sizeObserverRef.current = undefined;
+    };
+  }, []);
+  useEffect(() => {
+    const observer = sizeObserverRef.current;
+    const stage = stageRef.current;
+    if (!observer || !stage) return;
+    const current = new Set<Element>(stage.querySelectorAll(".teamwork-node[data-node-id]"));
+    for (const element of observedNodesRef.current) {
+      if (!current.has(element)) {
+        observer.unobserve(element);
+        observedNodesRef.current.delete(element);
+      }
+    }
+    for (const element of current) {
+      if (observedNodesRef.current.has(element)) continue;
+      observer.observe(element);
+      observedNodesRef.current.add(element);
+    }
+  });
 
   // Track stage size for live MiniMap viewport rect on mount & resize.
   useEffect(() => {
@@ -1074,24 +1138,13 @@ export function TeamworkWorkspace({
   // Compute live node & edge runtime statuses (incorporating real-time Host online state & cross-host permissions!)
   const nodeById = useMemo(() => new Map(config.nodes.map(n => [n.id, n])), [config.nodes]);
 
-  const edgeGeometries = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof computeAdaptiveEdgePath>>();
-    for (const edge of config.edges) {
-      const fromNode = nodeById.get(edge.fromNodeId);
-      const toNode = nodeById.get(edge.toNodeId);
-      if (!fromNode || !toNode) continue;
-      map.set(
-        edge.id,
-        computeAdaptiveEdgePath(fromNode, toNode, {
-          curveStyle: edge.curveStyle,
-          layoutPreset: config.layoutPreset,
-          hasReverse: hasReverseEdge(edge, config.edges),
-          obstacles: config.nodes,
-        }),
-      );
-    }
+  // Rendered card boxes: edges join the port circles drawn on each card,
+  // and a card grows when it shows a role, an output excerpt or an approval.
+  const nodeBoxes = useMemo(() => {
+    const map = new Map<string, NodeBox>();
+    for (const node of config.nodes) map.set(node.id, nodeBox(node, nodeSizes.get(node.id)));
     return map;
-  }, [config.edges, config.layoutPreset, config.nodes, nodeById]);
+  }, [config.nodes, nodeSizes]);
 
   const effectiveNodeStatus = useCallback(
     (node: TeamworkNode): TeamworkNodeRuntimeStatus => {
@@ -1123,6 +1176,20 @@ export function TeamworkWorkspace({
     [nodeById, effectiveNodeStatus, edgePermissionByEdgeId, activeRun],
   );
 
+  const edgeGeometries = useMemo(
+    () =>
+      computeEdgeLayout([...nodeBoxes.values()], config.edges, {
+        layoutPreset: config.layoutPreset,
+        labelWidth: edgeId => {
+          const edge = config.edges.find(e => e.id === edgeId);
+          if (!edge) return 76;
+          const status = effectiveEdgeStatus(edge);
+          return estimatePillWidth(edgePillText(edge, status), status, status === "completed" && activeRun?.edgeStates[edge.id]?.durationMs !== undefined);
+        },
+      }),
+    [nodeBoxes, config.edges, config.layoutPreset, effectiveEdgeStatus, activeRun],
+  );
+
   // Filter palette items across ALL hosts in the network
   const queryLower = paletteQuery.trim().toLocaleLowerCase();
   const paletteGroups = useMemo(() => {
@@ -1152,23 +1219,21 @@ export function TeamworkWorkspace({
   const legacyHost = readyHosts.find(h => h.host.id === legacyBusHostId) ?? primaryHost;
   const resolvedQuestionCount = activeRun?.resolvedQuestions.length ?? 0;
 
+  // Start a draft line a little outside the pressed port circle.
+  const startConnecting = (nodeId: string, port: PortSide) => {
+    const box = nodeBoxes.get(nodeId);
+    if (!box) return;
+    const center = portCenter(box, port);
+    const out = port === "top" ? { x: 0, y: -20 } : port === "bottom" ? { x: 0, y: 20 } : port === "left" ? { x: -20, y: 0 } : { x: 20, y: 0 };
+    setConnectingFrom({ nodeId, port, x: center.x + out.x, y: center.y + out.y });
+  };
+
   // Draft connection line geometry while dragging from any of the 4 directional ports
   const draftLinePath = useMemo(() => {
     if (!connectingFrom) return undefined;
-    const fromNode = nodeById.get(connectingFrom.nodeId);
-    if (!fromNode) return undefined;
-    const sx =
-      connectingFrom.port === "right"
-        ? fromNode.x + NODE_WIDTH
-        : connectingFrom.port === "left"
-          ? fromNode.x
-          : fromNode.x + NODE_WIDTH / 2;
-    const sy =
-      connectingFrom.port === "bottom"
-        ? fromNode.y + NODE_HEIGHT
-        : connectingFrom.port === "top"
-          ? fromNode.y
-          : fromNode.y + NODE_HEIGHT / 2;
+    const fromBox = nodeBoxes.get(connectingFrom.nodeId);
+    if (!fromBox) return undefined;
+    const { x: sx, y: sy } = portCenter(fromBox, connectingFrom.port);
     const ex = connectingFrom.x;
     const ey = connectingFrom.y;
     const tension = Math.min(140, Math.max(40, Math.hypot(ex - sx, ey - sy) * 0.35));
@@ -1176,7 +1241,7 @@ export function TeamworkWorkspace({
     if (connectingFrom.port === "top") return `M ${sx} ${sy} C ${sx} ${sy - tension}, ${ex} ${ey + tension}, ${ex} ${ey}`;
     if (connectingFrom.port === "left") return `M ${sx} ${sy} C ${sx - tension} ${sy}, ${ex + tension} ${ey}, ${ex} ${ey}`;
     return `M ${sx} ${sy} C ${sx + tension} ${sy}, ${ex - tension} ${ey}, ${ex} ${ey}`;
-  }, [connectingFrom, nodeById]);
+  }, [connectingFrom, nodeBoxes]);
 
   // MiniMap bounds calculation
   const minimapData = useMemo(() => {
@@ -1621,6 +1686,8 @@ export function TeamworkWorkspace({
                 return (
                   <g
                     key={edge.id}
+                    data-from={edge.fromNodeId}
+                    data-to={edge.toNodeId}
                     className={`teamwork-edge-group is-${status} ${isSelected ? "is-selected" : ""}`}
                   >
                     <path
@@ -1667,14 +1734,7 @@ export function TeamworkWorkspace({
               const status = effectiveEdgeStatus(edge);
               const runEdge = activeRun?.edgeStates[edge.id];
               const isSelected = selectedEdgeId === edge.id;
-              const pillText =
-                status === "blocked_permission"
-                  ? t("未开跨主机权限 · 点此开启")
-                  : status === "disconnected"
-                    ? t("连接已断开")
-                    : edge.taskPrompt.trim()
-                      ? edge.taskPrompt.trim()
-                      : relationLabel(edge.relation);
+              const pillText = edgePillText(edge, status);
 
               return (
                 <button
@@ -1712,6 +1772,7 @@ export function TeamworkWorkspace({
               return (
                 <article
                   key={node.id}
+                  data-node-id={node.id}
                   tabIndex={0}
                   role="group"
                   aria-label={node.conversationTitle || node.botName}
@@ -1878,7 +1939,7 @@ export function TeamworkWorkspace({
                     onPointerDown={e => {
                       if (e.button !== 0) return;
                       e.stopPropagation();
-                      setConnectingFrom({ nodeId: node.id, port: "top", x: node.x + NODE_WIDTH / 2, y: node.y - 20 });
+                      startConnecting(node.id, "top");
                     }}
                   />
                   <button
@@ -1894,7 +1955,7 @@ export function TeamworkWorkspace({
                       if (e.button !== 0) return;
                       e.stopPropagation();
                       setKeyboardConnectFrom(undefined);
-                      setConnectingFrom({ nodeId: node.id, port: "right", x: node.x + NODE_WIDTH + 20, y: node.y + NODE_HEIGHT / 2 });
+                      startConnecting(node.id, "right");
                     }}
                   />
                   <div
@@ -1903,7 +1964,7 @@ export function TeamworkWorkspace({
                     onPointerDown={e => {
                       if (e.button !== 0) return;
                       e.stopPropagation();
-                      setConnectingFrom({ nodeId: node.id, port: "bottom", x: node.x + NODE_WIDTH / 2, y: node.y + NODE_HEIGHT + 20 });
+                      startConnecting(node.id, "bottom");
                     }}
                   />
                   <div
@@ -1912,7 +1973,7 @@ export function TeamworkWorkspace({
                     onPointerDown={e => {
                       if (e.button !== 0) return;
                       e.stopPropagation();
-                      setConnectingFrom({ nodeId: node.id, port: "left", x: node.x - 20, y: node.y + NODE_HEIGHT / 2 });
+                      startConnecting(node.id, "left");
                     }}
                   />
                 </article>
