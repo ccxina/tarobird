@@ -5997,6 +5997,7 @@
   "环境与上下文": "Environment & Context",
   "引擎 / 模型": "Engine / Model",
   "群组成员": "Group members",
+  "暂时无法读取群组成员。": "Could not load group members.",
   "{0} 位 Bot": "{0} Bots",
   "话题 · {0}": "Topic · {0}",
   "进行中与队列": "Live Tasks & Queue",
