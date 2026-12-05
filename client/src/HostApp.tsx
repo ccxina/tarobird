@@ -962,6 +962,12 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
       target={teamworkTarget}
       initialWorkflowId={teamworkSelection?.scope === teamworkTarget.key ? teamworkSelection?.id : undefined}
       startBlank={teamworkSelection?.scope === teamworkTarget.key && !!teamworkSelection?.blank}
+      showing={workflowId => {
+        // Once a new draft is saved (or another workflow opened), a remount, e.g.
+        // after the Host goes away and comes back, reopens that workflow.
+        const scope = teamworkTarget.key;
+        if (scope) setTeamworkSelection(old => old?.id === workflowId && old.scope === scope && !old.blank ? old : { id: workflowId, scope, blank: false });
+      }}
       leaveGuard={teamworkLeaveGuard}
       close={() => setTeamworkOpen(false)}
       openConversation={(hostId, conversationId) => { setTeamworkOpen(false); setAdhd(false); command(hostId, { kind: "select", conversationId }); }}

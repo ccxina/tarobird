@@ -238,6 +238,21 @@ test("the sidebar Team work list has right-click actions, and 新建 opens a bla
     await expect(rename).toHaveCount(0);
     await expect(entry("发布检查 v2")).toBeVisible();
 
+    // Another device renames it while this rename is open. The save is refused,
+    // the dialog reads the latest copy and keeps the typed name, and the next save works.
+    await entry("发布检查 v2").click({ button: "right" });
+    await menu.getByRole("button", { name: "重命名" }).click();
+    await rename.getByRole("textbox", { name: "工作流名称" }).fill("发布检查 v3");
+    const elsewhere = (await f.hub.teamworks.list("owner")).find(item => item.name === "发布检查 v2")!;
+    const { description, triggerMode, questionPolicy, layoutPreset, nodes, edges } = elsewhere;
+    await f.hub.teamworks.update("owner", elsewhere.id, { revision: elsewhere.revision, config: { name: "别处改的名字", description, triggerMode, questionPolicy, layoutPreset, nodes, edges } });
+    await rename.getByRole("button", { name: "保存" }).click();
+    await expect(rename.getByRole("alert")).toHaveText("工作流已在别处修改，已读取最新版本，请核对后再试。");
+    await expect(rename.getByRole("textbox", { name: "工作流名称" })).toHaveValue("发布检查 v3");
+    await rename.getByRole("button", { name: "保存" }).click();
+    await expect(rename).toHaveCount(0);
+    await expect(entry("发布检查 v3")).toBeVisible();
+
     // The group heading: 新建 opens a blank draft, not the first saved workflow.
     await page.getByRole("button", { name: "收起 Team work 列表", exact: true }).click({ button: "right" });
     await expect(menu.getByRole("button", { name: "收起 Team work 列表" })).toBeVisible();
@@ -257,7 +272,7 @@ test("the sidebar Team work list has right-click actions, and 新建 opens a bla
     await confirm.getByRole("button", { name: "删除" }).click();
     await expect(confirm).toHaveCount(0);
     await expect(entry("回归测试")).toHaveCount(0);
-    await expect(entry("发布检查 v2")).toBeVisible();
+    await expect(entry("发布检查 v3")).toBeVisible();
     expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });

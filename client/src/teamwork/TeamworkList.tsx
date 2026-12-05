@@ -91,6 +91,8 @@ export function TeamworkList({
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** A workflow found deleted after a conflict; its dialog can only be closed. */
+  const [missing, setMissing] = useState<string>();
   const menuWorkflow = menu?.workflowId ? items.find(item => item.id === menu.workflowId) : undefined;
   useEffect(() => {
     if (!visible) setMenu(undefined);
@@ -109,10 +111,12 @@ export function TeamworkList({
     openMenu(event, workflowId);
   };
   const failure = (reason: unknown) =>
-    reason instanceof HubHttpError && reason.status === 409
-      ? t("工作流已更新，请重新打开后重试。")
-      : t("操作失败（{0}）", reason instanceof Error ? reason.message : String(reason));
-  const change = async (task: () => Promise<unknown>) => {
+    reason instanceof HubHttpError && reason.code === "teamwork_active_run"
+      ? t("运行中的工作流不能修改运行模式或删除。")
+      : reason instanceof HubHttpError && reason.status === 409
+        ? t("工作流已在别处修改，已读取最新版本，请核对后再试。")
+        : t("操作失败（{0}）", reason instanceof Error ? reason.message : String(reason));
+  const change = async (workflow: TeamworkWorkflow, task: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
     try {
@@ -120,6 +124,23 @@ export function TeamworkList({
       return true;
     } catch (reason) {
       setError(failure(reason));
+      if (reason instanceof HubHttpError && reason.status === 409) {
+        // A version conflict leaves the dialog or menu holding an old copy, so
+        // trying again would fail the same way. Read the latest copy; the name
+        // being typed stays as it is.
+        const list = await listTeamworkWorkflows(target).catch(() => undefined);
+        if (list) {
+          setItems(list);
+          const latest = list.find(item => item.id === workflow.id);
+          if (latest) {
+            setRenaming(current => (current?.id === workflow.id ? latest : current));
+            setDeleting(current => (current?.id === workflow.id ? latest : current));
+          } else {
+            setMissing(workflow.id);
+            setError(t("这个工作流已被删除。"));
+          }
+        }
+      }
       return false;
     } finally {
       setBusy(false);
@@ -127,7 +148,7 @@ export function TeamworkList({
   };
   const setTriggerMode = (workflow: TeamworkWorkflow, triggerMode: TeamworkTriggerMode) => {
     if (workflow.triggerMode === triggerMode) return;
-    void change(() => updateTeamworkDraft(workflow, { ...workflowConfig(workflow), triggerMode }, target)).then(done => {
+    void change(workflow, () => updateTeamworkDraft(workflow, { ...workflowConfig(workflow), triggerMode }, target)).then(done => {
       if (done) setMenu(undefined);
     });
   };
@@ -273,9 +294,9 @@ export function TeamworkList({
             onSubmit={event => {
               event.preventDefault();
               const next = name.trim();
-              if (!next || busy) return;
+              if (!next || busy || missing === renaming.id) return;
               if (next === renaming.name) { setRenaming(undefined); return; }
-              void change(() => updateTeamworkDraft(renaming, { ...workflowConfig(renaming), name: next }, target)).then(done => {
+              void change(renaming, () => updateTeamworkDraft(renaming, { ...workflowConfig(renaming), name: next }, target)).then(done => {
                 if (done) setRenaming(undefined);
               });
             }}
@@ -298,7 +319,7 @@ export function TeamworkList({
             {error && <p className="error-text" role="alert">{error}</p>}
             <footer>
               <button type="button" disabled={busy} onClick={() => setRenaming(undefined)}>{t("取消")}</button>
-              <button type="submit" className="primary" disabled={busy || !name.trim()}>{t("保存")}</button>
+              <button type="submit" className="primary" disabled={busy || !name.trim() || missing === renaming.id}>{t("保存")}</button>
             </footer>
           </form>
         </CreationDialog>
@@ -312,9 +333,9 @@ export function TeamworkList({
             <button
               type="button"
               className="danger"
-              disabled={busy || isRunning(deleting)}
+              disabled={busy || isRunning(deleting) || missing === deleting.id}
               onClick={() => {
-                void change(() => deleteTeamworkDraft(deleting, target)).then(done => {
+                void change(deleting, () => deleteTeamworkDraft(deleting, target)).then(done => {
                   if (done) setDeleting(undefined);
                 });
               }}
