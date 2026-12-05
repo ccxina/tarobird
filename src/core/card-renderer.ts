@@ -33,7 +33,7 @@ export interface CoreToolEntry {
 }
 
 export type CoreRunBlock =
-  | { kind: "text"; content: string; streaming: boolean }
+  | { kind: "text"; content: string; streaming: boolean; steerBreaks?: number[] }
   | { kind: "tool"; tool: CoreToolEntry };
 
 export interface CoreRunState {
@@ -459,9 +459,9 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
       elements.push(livePlan);
     }
     let streamTextIndex = 0;
-    for (const group of groupBlocks(state.blocks)) {
+    for (const group of streamGroups(state, locale)) {
       if (group.kind === "text") {
-        const cleaned = cleanCardText(group.content, locale, { streaming: true, sources: state.webSources });
+        const cleaned = group.content;
         if (cleaned) {
           // Cap each streamed text element — a long answer would otherwise
           // overflow Feishu's per-element limit and fail every card update.
@@ -782,12 +782,39 @@ function streamTextElementId(index: number): string {
   return `md_${index}`;
 }
 
+/** Separate rendered text at an accepted input while keeping the model's
+ * original text intact for final answers, retries, and citation cleanup. */
+export function markStreamTextBoundary(state: CoreRunState, locale: Locale): CoreRunState {
+  const last = state.blocks.at(-1);
+  if (last?.kind !== "text" || !last.streaming) return state;
+  const offset = cleanCardText(last.content, locale, { streaming: true, sources: state.webSources }).length;
+  const breaks = last.steerBreaks ?? [];
+  if (!offset || (breaks.at(-1) ?? 0) >= offset) return state;
+  return { ...state, blocks: [...state.blocks.slice(0, -1), { ...last, steerBreaks: [...breaks, offset] }] };
+}
+
+export function cleanStreamTextParts(block: Extract<CoreRunBlock, { kind: "text" }>, locale: Locale, sources: CoreRunState["webSources"]): string[] {
+  // Clean the complete block before splitting. A directive or citation can
+  // span the arrival of a steer and must never become visible as two raw pieces.
+  const text = cleanCardText(block.content, locale, { streaming: true, sources });
+  if (!block.steerBreaks?.length) return [text];
+  const parts: string[] = [];
+  let start = 0;
+  for (const end of block.steerBreaks) {
+    if (end >= text.length) break;
+    parts.push(text.slice(start, end));
+    start = end;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 /** How many streamed text elements (md_0, md_1, …) the live card shows now:
  * an owner's steer taken at this moment belongs right after them. */
 export function streamTextCount(state: CoreRunState, locale: Locale): number {
   let count = 0;
-  for (const group of groupBlocks(state.blocks)) {
-    if (group.kind === "text" && cleanCardText(group.content, locale, { streaming: true, sources: state.webSources })) count++;
+  for (const group of streamGroups(state, locale)) {
+    if (group.kind === "text" && group.content) count++;
   }
   return count;
 }
@@ -797,9 +824,9 @@ function matchingStreamAnswerId(state: CoreRunState, answer: string, locale: Loc
   // the process panels fold, instead of unmounting thousands of parsed nodes
   // and showing raw Markdown while the same document is parsed again.
   let index = 0, matched: string | undefined;
-  for (const group of groupBlocks(state.blocks)) {
+  for (const group of streamGroups(state, locale)) {
     if (group.kind !== "text") continue;
-    const text = cleanCardText(group.content, locale, { streaming: true, sources: state.webSources });
+    const text = group.content;
     if (!text) continue;
     if (answer.startsWith(text)) matched = streamTextElementId(index);
     index++;
@@ -853,18 +880,18 @@ export function liveRunCardStreamElement(
   if (state.status !== "running") {
     return null;
   }
-  const groups = [...groupBlocks(state.blocks)];
+  const groups = [...streamGroups(state, locale)];
   const last = groups[groups.length - 1];
   if (!last || last.kind !== "text") {
     return null;
   }
   let textIndex = -1;
   for (const group of groups) {
-    if (group.kind === "text" && cleanCardText(group.content, locale, { streaming: true, sources: state.webSources })) {
+    if (group.kind === "text" && group.content) {
       textIndex += 1;
     }
   }
-  const cleaned = cleanCardText(last.content, locale, { streaming: true, sources: state.webSources });
+  const cleaned = last.content;
   if (!cleaned || textIndex < 0) {
     return null;
   }
@@ -1450,9 +1477,9 @@ export function renderCoreReminderCard(body: string, locale: Locale = "zh"): Rec
 type ToolGroup = { kind: "tools"; tools: CoreToolEntry[] };
 type TextGroup = { kind: "text"; content: string };
 
-function* groupBlocks(blocks: CoreRunBlock[]): Generator<ToolGroup | TextGroup> {
+function* streamGroups(state: CoreRunState, locale: Locale): Generator<ToolGroup | TextGroup> {
   let toolBuf: CoreToolEntry[] = [];
-  for (const block of blocks) {
+  for (const block of state.blocks) {
     if (block.kind === "tool") {
       // TodoWrite is surfaced as the dedicated plan panel, not the tool list.
       if (block.tool.toolName === "TodoWrite") {
@@ -1465,7 +1492,7 @@ function* groupBlocks(blocks: CoreRunBlock[]): Generator<ToolGroup | TextGroup> 
       yield { kind: "tools", tools: toolBuf };
       toolBuf = [];
     }
-    yield { kind: "text", content: block.content };
+    for (const content of cleanStreamTextParts(block, locale, state.webSources)) yield { kind: "text", content };
   }
   if (toolBuf.length > 0) {
     yield { kind: "tools", tools: toolBuf };

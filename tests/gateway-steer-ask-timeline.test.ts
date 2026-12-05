@@ -595,7 +595,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(steeringOf(second)).toMatchObject({ outcome: "accepted", sourceMessageId: userMsg.id });
     await emitEvent?.({ type: "assistant_text", text: "\n\n段落三", delta: true });
     await until(async () => blocksText((await liveReply()).blocks).includes("段落三"));
-    expect((await liveReply()).status).toBe("streaming");
+    const live = await liveReply();
+    expect(live.status).toBe("streaming");
+    const card = live.blocks.find(block => block.type === "card");
+    const paragraphs = card?.elements.filter(element => element.id?.startsWith("md_")).map(element => element.text?.trim());
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
 
     finishTurn();
@@ -611,8 +614,9 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(reply.replyTo).toBe(userMsg.id);
     for (const part of ["段落一", "段落二", "段落三"]) expect(occurrences(blocksText(reply.blocks), part)).toBe(1);
     for (const steer of [msgs[2]!, msgs[3]!]) expect(steeringOf(steer)).toMatchObject({ outcome: "accepted", sourceMessageId: userMsg.id });
-    // Both steers were taken while the reply streamed one text element (paragraphs share it).
-    expect(steerMarksOf(reply)).toEqual([{ requestId: "ms_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }, { requestId: "ms_2", beforeText: 1, userId: "owner", targetId: expect.any(String) }]);
+    expect(paragraphs).toEqual(["段落一", "段落二", "段落三"]);
+    // A steer starts a new live text element even when the model streams continuously.
+    expect(steerMarksOf(reply)).toEqual([{ requestId: "ms_1", beforeText: 1, userId: "owner", targetId: expect.any(String) }, { requestId: "ms_2", beforeText: 2, userId: "owner", targetId: expect.any(String) }]);
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
     for (let i = 1; i < msgs.length; i++) {
       expect(msgs[i]!.createdAt).toBeGreaterThan(msgs[i - 1]!.createdAt);

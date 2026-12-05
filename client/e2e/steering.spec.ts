@@ -264,10 +264,7 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
         handleAuthorizedMessage: async (input) => {
           await input.onEngineEvent?.({ type: "assistant_text", text: "前期分析进行中", delta: true });
           emitPostSteer = async () => {
-            // The steered model works on (a tool call), then writes again: a
-            // new text element in the same card.
-            await input.onEngineEvent?.({ type: "tool_use", toolUseId: "read_381", toolName: "Read", toolInput: { file_path: "plan.md" } });
-            await input.onEngineEvent?.({ type: "tool_result", toolUseId: "read_381", output: "轻量方案", exitCode: 0 });
+            // The engine may write more text immediately, without a tool or answer boundary.
             await input.onEngineEvent?.({ type: "assistant_text", text: "已切换到轻量方案继续执行", delta: true });
           };
           await new Promise<void>((resolve) => {

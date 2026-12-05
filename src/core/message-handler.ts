@@ -6,7 +6,7 @@ import { backgroundTaskBody, backgroundTaskContext, backgroundTaskReplyTo } from
 import { createRunRecord, recordRunEvent } from "./run-record.js";
 import { createSteerSplitCoordinator } from "./steer-split.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
-import { channelProfile } from "./channel-profile.js";
+import { channelProfile, withChannelProfile } from "./channel-profile.js";
 import { hostT } from "../locales/index.js";
 import { workspaceArtifactRoot } from "./artifact-paths.js";
 import { applyGatewayGroupMode, gatewayNativeCommandHelp } from "./platform-policy.js";
@@ -64,6 +64,7 @@ import {
   hasCoreFileBlockDirective,
   initialCoreRunState,
   liveRunCardStreamElement,
+  markStreamTextBoundary,
   renderCoreNotificationCard,
   renderCoreQueueWaitCard,
   renderCoreQueueLifecycleCard,
@@ -4552,7 +4553,10 @@ export async function createCoreRunCardController(input: {
     const marks = (activeSegment.steerMarks ??= []);
     // Retain the earliest positions. Further inputs use the tail in sending order.
     if (marks.length >= MAX_RUN_STEER_MARKS || marks.some(mark => mark.userId === identity.userId && mark.requestId === identity.requestId)) return;
-    marks.push({ ...identity, beforeText: streamTextCount(state, input.locale) });
+    withChannelProfile("gateway", () => {
+      marks.push({ ...identity, beforeText: streamTextCount(state, input.locale) });
+      state = markStreamTextBoundary(state, input.locale);
+    });
     scheduleUpdate(true);
   } : undefined;
   return {
