@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,8 +32,12 @@ test("a renewal receipt requires the original download path, newly served leaf, 
     await new Promise<void>(resolve => server!.listen(0, "127.0.0.1", resolve));
     const origin = "https://127.0.0.1:" + (server.address() as { port: number }).port;
     const url = origin + "/certs/hub.pem";
-    const run = (downloadUrl?: string, issuedName = "issued.pem") => promisify(execFile)(process.execPath,
-      ["--import", "tsx", "scripts/check-relay-certificate-renewal.ts", origin, "original-fixture-hub",
+    const script = "scripts/check-relay-certificate-renewal.ts";
+    const linkedCheckout = join(directory, "checkout");
+    await symlink(process.cwd(), linkedCheckout, process.platform === "win32" ? "junction" : "dir");
+    const linkedScript = join(linkedCheckout, script);
+    const run = (downloadUrl?: string, issuedName = "issued.pem", entry = script) => promisify(execFile)(process.execPath,
+      ["--import", "tsx", entry, origin, "original-fixture-hub",
         join(directory, "previous.pem"), join(directory, issuedName), ...(downloadUrl === undefined ? [] : [downloadUrl])],
       { env: { ...process.env, NODE_EXTRA_CA_CERTS: join(directory, "ca.pem") }, timeout: 10_000 });
 
@@ -42,6 +46,7 @@ test("a renewal receipt requires the original download path, newly served leaf, 
       fingerprint256: expected.fingerprint256,
       expiresAt: new Date(expected.validTo).toISOString(),
     });
+    expect(JSON.parse((await run(url, "issued.pem", linkedScript)).stdout).fingerprint256).toBe(expected.fingerprint256);
     await expect(run("")).rejects.toThrow("Invalid URL");
     download = undefined;
     await expect(run(url)).rejects.toThrow("Certificate download returned HTTP 404");
@@ -54,6 +59,7 @@ test("a renewal receipt requires the original download path, newly served leaf, 
     server.setSecureContext({ key, cert: issued });
     publicKey = "different-fixture-hub";
     await expect(run(url)).rejects.toThrow("managed_relay_probe_identity_mismatch");
+    await expect(run(url, "issued.pem", linkedScript)).rejects.toThrow("managed_relay_probe_identity_mismatch");
     await expect(run(undefined, "previous.pem")).rejects.toThrow("extend the previous expiry");
   } finally {
     if (server) await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve()));

@@ -1,7 +1,7 @@
 import { X509Certificate } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { get } from "node:https";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { probeManagedRelay } from "../src/host-cli/managed-relay-probe.js";
 
 function httpsUrl(value: string): URL {
@@ -59,7 +59,12 @@ export async function checkRelayCertificateRenewal(
   return { fingerprint256: issued.fingerprint256, expiresAt: new Date(expiry).toISOString() };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node can resolve the module through a symlink while leaving argv[1] as typed.
+const entry = process.argv[1] && await realpath(process.argv[1]).catch((error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+  throw error;
+});
+if (entry && entry === await realpath(fileURLToPath(import.meta.url))) {
   try {
     const [origin, publicKey, previousPath, issuedPath, downloadUrl, ...extra] = process.argv.slice(2);
     if (!origin || !publicKey || !previousPath || !issuedPath || extra.length) {
