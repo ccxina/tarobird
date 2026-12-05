@@ -70,4 +70,26 @@ test.describe("Team work stability", () => {
     await page.getByRole("button", { name: "返回聊天", exact: true }).click();
     await expect(page.getByTestId("closed-state")).toBeVisible();
   });
+
+  test("when a retry fails again, reloading the app is the way forward", async ({ page }) => {
+    await page.goto(baseUrl);
+    await expect(page.getByRole("group", { name: "工作流画布" })).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("teamwork-crash-fixture-always")));
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    // The remount failed the same way: no second retry, reload is the main action.
+    await expect(page.getByText("重试无法恢复，请重新加载应用。")).toBeVisible();
+    await expect(page.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "重新加载应用" })).toHaveClass(/primary/);
+    await page.getByRole("button", { name: "返回聊天", exact: true }).click();
+    await expect(page.getByTestId("closed-state")).toBeVisible();
+  });
+
+  test("Team work code that fails to load offers a reload, not a retry", async ({ page }) => {
+    await page.goto(`${baseUrl}?importFailure=1`);
+    await expect(page.getByRole("heading", { name: "Team work 出错了" })).toBeVisible();
+    await expect(page.getByText("重试无法恢复，请重新加载应用。")).toBeVisible();
+    await expect(page.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "重新加载应用" })).toHaveClass(/primary/);
+    await expect(page.getByRole("button", { name: "返回聊天", exact: true })).toBeVisible();
+  });
 });

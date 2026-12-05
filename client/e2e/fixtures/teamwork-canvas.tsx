@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
 import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
@@ -648,17 +648,28 @@ if (legacyStorage && fixtureTarget.key) {
   if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
 }
 
+/** Set by "teamwork-crash-fixture-always": every render fails, retries too. */
+let crashAlways = false;
+
 /** Throws during render after a "teamwork-crash-fixture" event. */
 function CrashOnEvent() {
   const [crash, setCrash] = useState(false);
   useEffect(() => {
     const fail = () => setCrash(true);
+    const failAlways = () => { crashAlways = true; setCrash(true); };
     window.addEventListener("teamwork-crash-fixture", fail);
-    return () => window.removeEventListener("teamwork-crash-fixture", fail);
+    window.addEventListener("teamwork-crash-fixture-always", failAlways);
+    return () => {
+      window.removeEventListener("teamwork-crash-fixture", fail);
+      window.removeEventListener("teamwork-crash-fixture-always", failAlways);
+    };
   }, []);
-  if (crash) throw new Error("fixture render failure");
+  if (crash || crashAlways) throw new Error("fixture render failure");
   return null;
 }
+
+/** `?importFailure=1`: Team work code that fails to load, as after a lost chunk. */
+const FailedImport = lazy(() => Promise.reject(new TypeError("Failed to fetch dynamically imported module: fixture")));
 
 function AppFixture() {
   const [closed, setClosed] = useState(false);
@@ -687,6 +698,7 @@ function AppFixture() {
       {query.get("keyboard") === "1" && <button data-testid="outside-canvas" style={{ position: "fixed", zIndex: 99 }}>Outside canvas</button>}
       <TeamworkErrorBoundary close={() => setClosed(true)}>
       <CrashOnEvent />
+      {query.get("importFailure") === "1" && <Suspense fallback={null}><FailedImport /></Suspense>}
       <TeamworkWorkspace
         target={fixtureTarget}
         hosts={canvasHosts}
