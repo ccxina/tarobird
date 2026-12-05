@@ -1,6 +1,10 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { attachGateway } from "../src/gateway/service.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
@@ -33,6 +37,53 @@ const assign = (options: GroupAssignOptions, conversationId?: string) => runGrou
 const code = (promise: Promise<unknown>) => promise.then(() => "ok", (error: { code?: string; message: string }) => error.code ?? error.message);
 const handoffs = () => hub.store.db.all<{ kind: string; from_key: string; to_key: string; root_message_id: string }>(
   "SELECT kind, from_key, to_key, root_message_id FROM group_handoffs ORDER BY created_at, rowid");
+
+it.skipIf(process.platform === "win32")("uses the live turn's paired Node and CLI with an incompatible tarobot on PATH", async () => {
+  const exec = promisify(execFile);
+  const oldBin = path.join(root, "old cli");
+  await mkdir(oldBin);
+  await writeFile(path.join(oldBin, "tarobot"), "#!/bin/sh\nprintf 'old CLI rejects --to\\n' >&2\nexit 91\n", { mode: 0o700 });
+  const env = {
+    ...process.env, PATH: `${oldBin}${path.delimiter}${process.env.PATH ?? ""}`,
+    NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+    TAROBOT_HOST_DIR: root, TAROBOT_ACTIVE_INSTANCE: "lead", TAROBOT_ACTIVE_STATE_DIR: state("lead"),
+  };
+  await expect(exec("tarobot", ["groups", "assign", "--to", "Writer"], { env })).rejects.toMatchObject({ code: 91 });
+  vi.stubEnv("TAROBOT_NODE_EXECUTABLE", process.execPath);
+  vi.stubEnv("TAROBOT_CLI_ENTRYPOINT", path.resolve("src/index.ts"));
+  type Receipt = { taskId: string; to: { key: string } };
+  const work: Promise<{ writer: Receipt; reviewer: Receipt; replay: Receipt; instructions: string }>[] = [];
+  channel = await attachGateway({ stateDir: state("lead"), botId: "lead", secret: secrets.lead!, engine: "claude",
+    url: hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: {
+      handleAuthorizedMessage: async turn => {
+        const run = async () => {
+          const instructions = turn.turnInstructions ?? "";
+          const guide = /("\$TAROBOT_NODE_EXECUTABLE" "\$TAROBOT_CLI_ENTRYPOINT"|tarobot) groups assign --to NAME[^\n]*?--context-message (msg_[A-Za-z0-9_-]+)/.exec(instructions);
+          const assign = async (to: string, text: string, id: string) => {
+            if (!guide) throw new Error("assignment command missing from live turn");
+            const { stdout } = await exec("/bin/sh", ["-c", `${guide[1]} groups assign --to "$1" --text "$2" --context-message "$3" --request-id "$4" --state-dir "$5" --json`,
+              "fixture", to, text, guide[2]!, id, root], { env: { ...turn.extraEnv, ...env, TAROBOT_NODE_EXECUTABLE: turn.extraEnv?.TAROBOT_NODE_EXECUTABLE, TAROBOT_CLI_ENTRYPOINT: turn.extraEnv?.TAROBOT_CLI_ENTRYPOINT } });
+            return JSON.parse(stdout) as Receipt;
+          };
+          const writer = await assign("Writer", "Draft the first part", "writer-once");
+          const reviewer = await assign("Reviewer", "Check the second part", "reviewer-once");
+          const replay = await assign("Writer", "Draft the first part", "writer-once");
+          return { writer, reviewer, replay, instructions };
+        };
+        const result = run();
+        work.push(result);
+        await result.catch(() => undefined);
+        return { text: "Finished assignment attempt." };
+      },
+    } });
+  await hub.store.sendMessage("owner", { conversationId: room.id, clientMsgId: "fixture_old_cli", text: "Assign two tasks to the group", attachments: [], mentions: ["lead"] });
+  await until(async () => work.length === 1);
+  const result = await work[0]!;
+  expect(result).toMatchObject({ writer: { to: { key: "local:writer" } }, reviewer: { to: { key: "local:reviewer" } }, replay: { taskId: result.writer.taskId } });
+  expect(result.instructions).toContain('& "$env:TAROBOT_NODE_EXECUTABLE" "$env:TAROBOT_CLI_ENTRYPOINT" groups assign');
+  expect(result.instructions).toContain("Use the [task] text fallback only if the matching CLI is unavailable or explicitly unsupported");
+  expect((await handoffs()).map(row => row.to_key)).toEqual(["local:writer", "local:reviewer"]);
+}, 20_000);
 
 beforeEach(async () => {
   for (const key of ["TAROBOT_ACTIVE_INSTANCE", "TAROBOT_INSTANCE", "TAROBOT_ACTIVE_STATE_DIR", "TAROBOT_STATE_DIR", "TAROBOT_MESSAGE_ID"]) vi.stubEnv(key, undefined);

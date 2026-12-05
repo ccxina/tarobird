@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { MAX_FRAME_BYTES, MAX_TEXT_BYTES, blocksText, conversationSchema, idSchema, messageSchema, type GroupReplyGuard } from "../src/client-protocol/index.js";
 import { groupDiscussionRunSchema, groupDiscussionViewSchema } from "../src/client-protocol/group-discussion.js";
-import { GROUP_PROJECT_TASKS_CAPABILITY } from "../src/client-protocol/group-handoff.js";
+import { GROUP_PROJECT_TASKS_CAPABILITY, GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY } from "../src/client-protocol/group-handoff.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, groupMembersStateSchema } from "../src/client-protocol/group-members.js";
 import { roomHandoffParticipants } from "../src/hub/group-room-context.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
@@ -205,7 +205,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     }
   });
 
-  it("keeps signed project mail in an older Gateway's default direct FIFO without sending task fields", async () => {
+  it.each([false, true])("keeps signed project mail in the direct FIFO without task fields (identity capability=%s)", async identity => {
     const { a, b, group, post, addRemote } = await deliveryFixture();
     let releaseDirect!: () => void, releaseFirst!: () => void;
     const direct = new Promise<void>(resolve => { releaseDirect = resolve; });
@@ -215,10 +215,11 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       if (turn.text.includes("Hold direct")) { seen.push("direct"); await direct; return { text: "Direct finished." }; }
       keys.push(turn.conversationKey!);
       expect(turn.authoredText).toBeUndefined();
+      expect(turn.text).toContain('Assigned group member for this turn: {"name":"Remote"');
       if (turn.text.includes("First legacy task")) { seen.push("first"); await first; return { text: "Completed first legacy task." }; }
       seen.push("second");
       return { text: "Completed second legacy task." };
-    }, [GROUP_PROJECT_TASKS_CAPABILITY]);
+    }, [GROUP_PROJECT_TASKS_CAPABILITY, ...(identity ? [] : [GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY])]);
     const member = await addRemote();
     const claimedPayloads: unknown[] = [];
     const take = worker.transport.takeQueued.bind(worker.transport);
@@ -250,7 +251,14 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       await waitFor(() => reviews.length, n => n === 2);
       expect(seen).toEqual(["direct", "first", "second"]);
       expect(keys).toEqual([buildCoreConversationKey(member.sessionId), buildCoreConversationKey(member.sessionId)]);
-      expect(claimedPayloads).toEqual([undefined, undefined]);
+      if (identity) {
+        expect(claimedPayloads).toHaveLength(2);
+        for (const payload of claimedPayloads) {
+          expect(payload).toHaveProperty("roomMember.botId", "bot_remote");
+          expect(payload).not.toHaveProperty("taskId");
+          expect(payload).not.toHaveProperty("peerTask");
+        }
+      } else expect(claimedPayloads).toEqual([undefined, undefined]);
     } finally {
       releaseDirect(); releaseFirst(); takeSpy.mockRestore();
       await waitFor(() => !worker.isBusy() && !lead.isBusy(), Boolean);
@@ -985,6 +993,52 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const roomRemote = memberSessions.find((ms) => ms.memberKey === remoteMember.memberKey)!;
     expect(await a.hub.crossHostGroups.canSessionAccessGroup(room.id, roomRemote.sessionId)).toBe(true);
     expect(await a.hub.crossHostGroups.canSessionAccessGroup(room.id, remoteMember.sessionId)).toBe(false);
+  });
+
+  it("identifies same-named local and remote recipients in ordinary topic turns and an addressed reply", async () => {
+    const a = await startHub("Editorial Host"), b = await startHub("Review Host");
+    a.hub.crossHostGroups.registerPeer({ hostId: "review_host", hostName: "Review Host", publicKey: b.hub.auth.publicKey, url: b.hub.url });
+    b.hub.crossHostGroups.registerPeer({ hostId: "editorial_host", hostName: "Editorial Host", publicKey: a.hub.auth.publicKey, url: a.hub.url });
+    type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
+    const local: Turn[] = [], remote: Turn[] = [];
+    await connectBot(a.hub, a.stateDir, "shared", "Reviewer", async turn => { local.push(turn); return { text: "Editorial result." }; });
+    await connectBot(b.hub, b.stateDir, "shared", "Reviewer", async turn => { remote.push(turn); return { text: "Remote result." }; });
+    await b.hub.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "shared");
+    const group = await a.hub.store.createConversation("owner", ["shared"], "Project", "identity_group", { type: "group" });
+    await a.hub.crossHostGroups.addMember("owner", group.id, { hostId: "review_host", botId: "shared" });
+    const { room, memberSessions } = await a.hub.crossHostGroups.createRoom("owner", group.id, { title: "Scoped project topic" });
+    const memberKey = memberSessions.find(member => member.memberKey.startsWith("remote:"))!.memberKey;
+    await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "root_secret", text: "Other room history marker", attachments: [] });
+    const privateRoom = await a.hub.store.createConversation("owner", ["shared"], "Private work", "identity_direct", { type: "direct" });
+    await a.hub.store.publishBotMessage("shared", { conversationId: privateRoom.id, status: "complete", blocks: [{ type: "text", text: "Private work marker" }] });
+    const send = (clientMsgId: string, text: string, mentions: string[], replyTo?: string) => a.hub.store.sendMessage("owner", {
+      conversationId: room.id, clientMsgId, text, mentions, replyTo, attachments: [],
+    });
+    await send("directed", "Prepare the topic draft", ["local:shared", memberKey]);
+    await waitFor(() => local.length === 1 && remote.length === 1, Boolean);
+    expect.soft(local[0]!.turnInstructions).toContain('Assigned group member for this turn: {"name":"Reviewer","hostName":"Editorial Host","memberKey":"local:shared"}');
+    expect.soft(remote[0]!.text).toContain(`Assigned group member for this turn: {"name":"Reviewer","hostName":"Review Host","memberKey":"${memberKey}"}`);
+    expect(remote[0]!.turnInstructions).toContain('Assigned group member for this turn: {"name":"Reviewer","hostName":"Review Host","botId":"shared"}');
+    expect.soft(remote[0]!.text).not.toContain("run tarobot groups assign");
+    for (const turn of [local[0]!, remote[0]!]) {
+      expect(turn.text).not.toMatch(/Other room history marker|Private work marker/);
+      expect(turn.turnInstructions).not.toMatch(/Other room history marker|Private work marker/);
+    }
+    const answer = await waitFor(async () => (await a.hub.store.listMessages("owner", room.id)).messages.find(message => message.botSource?.botId === "shared"), Boolean);
+    await send("directed_reply", "Continue the remote review", [memberKey], answer!.id);
+    await waitFor(() => remote.length === 2, Boolean);
+    expect.soft(remote[1]!.text).toContain(`"memberKey":"${memberKey}"`);
+    expect(local).toHaveLength(1);
+    // A full-size task has no room for a compatibility preamble in the
+    // signed mail text. The updated receiver still supplies its identity.
+    const full = "x".repeat(MAX_TEXT_BYTES);
+    await send("max_size", full, [memberKey]);
+    await waitFor(() => remote.length === 3, Boolean);
+    expect(remote[2]!.text).toBe(full);
+    expect(remote[2]!.turnInstructions).toContain('Assigned group member for this turn: {"name":"Reviewer","hostName":"Review Host","botId":"shared"}');
+    await a.hub.store.sendMessage("owner", { conversationId: privateRoom.id, clientMsgId: "direct", text: "Continue privately", attachments: [] });
+    await waitFor(() => local.length === 2, Boolean);
+    expect(local[1]!.turnInstructions).not.toContain("Assigned group member for this turn");
   });
 
   it("wires live cross-host dispatch, remote Bot gateway reply forwarding with durable retry, live WS/FTS/push delivery, and local Gateway session binding", async () => {

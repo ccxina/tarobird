@@ -193,6 +193,7 @@ export type GroupMailReply = z.infer<typeof groupMailReplySchema>;
 export const groupLocalSessionDispatchSchema = z.object({
   projectAssignments: z.literal(true).optional(),
   roomMembers: z.array(z.string().max(256)).max(GROUP_MAX_TOTAL_MEMBERS).optional(),
+  roomMember: z.object({ name: z.string().max(256), hostName: z.string().max(256), memberKey: memberKey.optional(), botId: id.optional() }).strict().optional(),
   sessionId: id,
   taskId: z.string().regex(/^gho_[a-f0-9]{32}$/).optional(),
   peerTask: z.literal(true).optional(),
