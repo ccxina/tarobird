@@ -7,19 +7,17 @@
 .native-run-status.is-interrupted{color:var(--red)}
 .native-run-prose{margin:8px 0;overflow-wrap:anywhere}.native-run-prose:empty{display:none}
 .native-run-prose>.card-text+.card-text{margin-top:1em}
-/* Public thinking summary: a soft thought bubble trailing from the run status by two small dots, newest three lines only. */
-.run-thinking-preview{--think:var(--accent);--think-soft:color-mix(in srgb,var(--think) 11%,var(--raised,var(--bg)));position:relative;margin:16px 0 14px 12px;padding:10px 14px 11px;border-radius:16px;background:var(--think-soft);color:var(--grey);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}
-.run-thinking-preview::before,.run-thinking-preview::after{content:"";position:absolute;border-radius:50%;background:var(--think-soft)}
-.run-thinking-preview::before{left:-8px;top:-8px;width:10px;height:10px}
-.run-thinking-preview::after{left:-14px;top:-15px;width:5px;height:5px}
+/* Public thinking summary: a soft tinted panel under the run status. The
+   excerpt (about the last 180 characters, with a leading 「…」 when cut) is
+   shown whole: a height limit would hide its start and that 「…」. */
+.run-thinking-preview{--think:var(--accent);--think-soft:color-mix(in srgb,var(--think) 11%,var(--raised,var(--bg)));margin:10px 0;padding:10px 14px 11px;border-radius:12px;background:var(--think-soft);color:var(--grey);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}
 :root[data-palette=mono] .run-thinking-preview{--think:var(--mono-mark,var(--muted))}
 :root[data-palette=cli] .run-thinking-preview{border-radius:0}
-:root[data-palette=cli] .run-thinking-preview::before,:root[data-palette=cli] .run-thinking-preview::after{display:none}
 .run-thinking-label{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:color-mix(in srgb,var(--think) 45%,var(--text))}
 .run-thinking-dots{display:inline-flex;gap:3px}
 .run-thinking-dots>b{width:3.5px;height:3.5px;border-radius:50%;background:currentColor;animation:run-thinking-dot 1.2s ease-in-out infinite}
 .run-thinking-dots>b:nth-child(2){animation-delay:.15s}.run-thinking-dots>b:nth-child(3){animation-delay:.3s}
-.run-thinking-preview>p{margin:5px 0 0;display:flex;flex-direction:column;justify-content:flex-end;max-height:calc(1.7em * 3);overflow:hidden;white-space:pre-line}
+.run-thinking-preview>p{margin:5px 0 0;white-space:pre-line}
 @keyframes run-thinking-dot{0%,60%,100%{transform:none;opacity:.45}30%{transform:translateY(-3px);opacity:1}}
 @media (prefers-reduced-motion:reduce){.run-thinking-dots>b{animation:none}}
 .native-run-status>svg,.native-run-status>time{flex-shrink:0}

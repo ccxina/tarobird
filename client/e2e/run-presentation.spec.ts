@@ -59,10 +59,10 @@ for (const width of [390, 1360]) test(`live foreground thinking preview updates 
     await expect(preview).toContainText("先检查归档位置。");
     await expect(preview.locator(".run-thinking-label")).toHaveText("思考中");
     await expect(preview.locator(".run-thinking-dots")).toHaveCount(1);
-    // A thought bubble: rounded, tinted, no side bar, two small trailing dots up toward the run status.
-    const bubble = await preview.evaluate(node => { const style = getComputedStyle(node), small = getComputedStyle(node, "::after"), large = getComputedStyle(node, "::before");
-      return { radius: style.borderTopLeftRadius, side: style.borderLeftWidth, large: [large.width, large.borderTopLeftRadius], small: [small.width, small.borderTopLeftRadius] }; });
-    expect(bubble).toEqual({ radius: "16px", side: "0px", large: ["10px", "50%"], small: ["5px", "50%"] });
+    // A tinted rounded panel: no side bar, no trailing dots, not indented.
+    const panel = await preview.evaluate(node => { const style = getComputedStyle(node);
+      return { radius: style.borderTopLeftRadius, side: style.borderLeftWidth, indent: style.marginLeft, dots: [getComputedStyle(node, "::before").content, getComputedStyle(node, "::after").content] }; });
+    expect(panel).toEqual({ radius: "12px", side: "0px", indent: "0px", dots: ["none", "none"] });
     await expect(preview.locator(".run-thinking-dots > b").first()).not.toHaveCSS("animation-name", "none");
     await page.emulateMedia({ reducedMotion: "reduce" });
     await expect(preview.locator(".run-thinking-dots > b").first()).toHaveCSS("animation-name", "none");
@@ -80,6 +80,11 @@ for (const width of [390, 1360]) test(`live foreground thinking preview updates 
     await emit({ type: "thinking", text: "较长公开摘要".repeat(7000), delta: false });
     await emit({ type: "thinking", text: "长摘要之后仍能看到最新进展。", delta: true });
     await expect(preview).toContainText("长摘要之后仍能看到最新进展。");
+    // The whole excerpt is shown: its leading 「…」 sits inside the panel, not clipped above it.
+    const start = await preview.locator("p").evaluate(node => { const first = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode()!, range = document.createRange();
+      range.setStart(first, 0); range.setEnd(first, 1); const box = range.getBoundingClientRect(), panel = node.parentElement!.getBoundingClientRect();
+      return { char: first.textContent?.[0], inside: box.top >= panel.top && box.bottom <= panel.bottom }; });
+    expect(start).toEqual({ char: "…", inside: true });
     await emit({ type: "tool_result", toolUseId: "read", output: "DO_NOT_SHOW_TOOL_OUTPUT" });
     await emit({ type: "thinking", text: "对应关系已确认，准备给出结论。", delta: false });
     await expect(preview).toContainText("对应关系已确认，准备给出结论。");
