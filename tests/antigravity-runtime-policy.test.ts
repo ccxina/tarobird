@@ -195,12 +195,13 @@ async function flushMicrotasks(turns = 12): Promise<void> {
   for (let i = 0; i < turns; i++) await Promise.resolve();
 }
 
-async function waitUntil(predicate: () => boolean, maxTicks = 500): Promise<void> {
-  for (let i = 0; i < maxTicks; i++) {
-    if (predicate()) return;
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  // Worker startup uses real filesystem I/O while the adapter clock is faked.
+  const deadline = performance.now() + timeoutMs;
+  while (!predicate()) {
+    if (performance.now() >= deadline) throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  throw new Error("waitUntil timed out");
 }
 
 afterEach(async () => {
