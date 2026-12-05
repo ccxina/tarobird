@@ -119,11 +119,17 @@ describe("group discussions through the real Hub and Gateways", () => {
     return (await hub.groupDiscussions.view("owner", conversationId)).run!;
   }
 
-  it.each(["completion", "inline completion", "inline injection", "end", "late reply", "end after timeout"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
+  it.each([
+    "completion", "inline completion", "inline injection", "system-only receipt", "deferred injected receipt",
+    "failed command", "stopped command", "sibling output", "unrelated output", "follow-up work", "end", "late reply", "late follow-up work", "end after timeout",
+  ])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
     const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
     const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
-    const expires = outcome === "late reply" || outcome === "end after timeout";
-    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native, ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}) });
+    const chained = outcome === "follow-up work" || outcome === "late follow-up work";
+    const expires = outcome === "late reply" || outcome === "late follow-up work" || outcome === "end after timeout";
+    const deferred = outcome === "deferred injected receipt";
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native,
+      ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}), ...(deferred ? { taskNotificationStartGraceMs: 1 } : {}) });
     const nativeEvents: EngineStreamEvent[] = [];
     const sendUserMessage = adapter.sendUserMessage.bind(adapter);
     vi.spyOn(adapter, "sendUserMessage").mockImplementation((id, input) => sendUserMessage(id, {
@@ -141,10 +147,25 @@ describe("group discussions through the real Hub and Gateways", () => {
     const reports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.report");
     const lateReports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.lateReply");
     const send = (frame: object) => native.stdout.emit("data", JSON.stringify(frame) + "\n");
-    const review = (receipt: string, text: string) => {
-      send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>slow-bash</task-id>${receipt}</task-notification>` } });
+    const notify = (taskId: string, receipt: string) => {
+      send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>${taskId}</task-id>${receipt}</task-notification>` } });
+    };
+    const reviewResult = (taskId: string, text: string) => {
       send({ type: "assistant", message: { content: [{ type: "text", text }] } });
-      send({ type: "result", origin: { kind: "task-notification" }, task_id: "slow-bash", result: text });
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: taskId, result: text });
+    };
+    const review = (receipt: string, text: string, taskId = "slow-bash") => {
+      notify(taskId, receipt);
+      reviewResult(taskId, text);
+    };
+    const taskStarted = (toolId: string, taskId: string) => send({ type: "system", subtype: "task_started", tool_use_id: toolId, task_id: taskId });
+    const launchBash = (toolId: string) => {
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: toolId, name: "Bash", input: { command: "sleep 40", run_in_background: true } }] } });
+      send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: toolId, content: "Running in background" }] } });
+    };
+    const collect = (taskId: string, returnedId = taskId) => {
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "collect-output", name: "TaskOutput", input: { task_id: taskId, block: true } }] } });
+      send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "collect-output", content: `<task_id>${returnedId}</task_id><status>completed</status><output>done</output>` }] } });
     };
     let waiting = false, cancelSeen = false;
     // Replay Claude's native turn frames without opening an App MCP subprocess.
@@ -158,7 +179,8 @@ describe("group discussions through the real Hub and Gateways", () => {
       await hub.groupDiscussions.start("owner", chat.id, { requestId: "slow-discussion", revision, text: "Wait before replying" });
       await vi.waitFor(() => expect(stdin).toHaveBeenCalledTimes(1), { timeout: 20_000 });
       const interim = "Still waiting on a background tool.";
-      const answer = "The wait finished.";
+      const answer = outcome === "failed command" ? "The command failed and the log explains why."
+        : outcome === "stopped command" ? "The command stopped before producing data." : "The wait finished.";
       const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
       const inline = outcome === "inline completion" || outcome === "inline injection";
       const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
@@ -170,7 +192,12 @@ describe("group discussions through the real Hub and Gateways", () => {
       send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
         message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
       const terminal = { type: "system", subtype: "task_notification", task_id: "slow-bash", tool_use_id: "slow-tool", status: "completed" };
-      if (outcome === "inline completion") send(terminal);
+      if (outcome === "sibling output" || outcome === "unrelated output") {
+        launchBash("sibling-tool");
+        taskStarted("sibling-tool", "sibling-bash");
+      }
+      if (outcome === "inline completion" || outcome === "system-only receipt" || deferred) send(terminal);
+      if (outcome === "inline completion") collect("slow-bash");
       if (outcome === "inline injection") {
         send({ type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification><task-id>slow-bash</task-id><status>completed</status></task-notification>" } });
       } else {
@@ -186,6 +213,15 @@ describe("group discussions through the real Hub and Gateways", () => {
       await until(async () => waiting || reports().length > 0);
       const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
       const own = active.steps.find(step => step.botId === "alpha")!;
+      if (deferred) send({ type: "system", subtype: "init" });
+      if (chained) {
+        expect(reports()).toHaveLength(0);
+        notify("slow-bash", "<status>completed</status>");
+        launchBash("follow-up-tool");
+        reviewResult("slow-bash", "The first command finished; the follow-up is still running.");
+        // Native registration can follow the review's own terminal frame.
+        taskStarted("follow-up-tool", "follow-up-task");
+      }
       if (expires) {
         const read = () => hub.groupDiscussions.view("owner", chat.id);
         await until(async () => (await read()).run?.status === "paused");
@@ -196,15 +232,16 @@ describe("group discussions through the real Hub and Gateways", () => {
           await hub.groupDiscussions.control("owner", chat.id, timeout.id, { requestId: "end-late", revision: timeout.revision, action: "end" });
           await finished(chat.id);
         }
-        review("<status>completed</status>", finalAnswer);
-        review("<status>completed</status>", finalAnswer);
+        const task = chained ? "follow-up-task" : "slow-bash";
+        review("<status>completed</status>", finalAnswer, task);
+        review("<status>completed</status>", finalAnswer, task);
         expect(channels[0]!.transport.capabilities).toContain(GROUP_DISCUSSION_LATE_REPLY_CAPABILITY);
         expect(nativeEvents.filter(event => event.type === "task_notification" && event.lateDiscussionReply)).toHaveLength(1);
         await vi.waitFor(() => expect(lateReports()).toHaveLength(1), { timeout: 3_000 });
         await until(async () => channels.every(channel => !channel.isBusy()));
         const actual = (await read()).run!;
         const step = actual.steps.find(step => step.id === own.id)!;
-        if (outcome === "late reply") {
+        if (outcome !== "end after timeout") {
           expect(step).toEqual({ ...timedOutStep, lateReply: { text: answer } });
           expect({ ...actual, revision: timeout.revision, steps: timeout.steps }).toEqual(timeout);
           const duplicate = { messageId: own.inputMessageId, turnId: own.id, text: "Second copy must not replace the answer." };
@@ -230,18 +267,34 @@ describe("group discussions through the real Hub and Gateways", () => {
         expect(current.status).toBe("running");
         expect(current.steps.find(step => step.id === own.id)?.result).toBeUndefined();
         expect(reports()).toHaveLength(0);
-        review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
+        if (!chained) review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
         if (outcome === "end") {
           await hub.groupDiscussions.control("owner", chat.id, current.id, { requestId: "end-slow", revision: current.revision, action: "end" });
           await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
           await finished(chat.id);
         }
       }
-      review("<status>completed</status>", finalAnswer);
+      if (outcome === "sibling output" || outcome === "unrelated output") {
+        notify("slow-bash", "<status>completed</status>");
+        collect("sibling-bash", outcome === "unrelated output" ? "different-task" : "sibling-bash");
+        reviewResult("slow-bash", outcome === "unrelated output" ? interim : finalAnswer);
+        if (outcome === "unrelated output") {
+          expect(reports()).toHaveLength(0);
+          review("<status>completed</status>", finalAnswer, "sibling-bash");
+        }
+      } else if (chained) {
+        expect(reports()).toHaveLength(0);
+        review("<status>completed</status>", finalAnswer, "follow-up-task");
+      } else {
+        const status = outcome === "failed command" ? "failed" : outcome === "stopped command" ? "stopped" : "completed";
+        review(`<status>${status}</status>`, finalAnswer);
+      }
+      if (outcome !== "end") await vi.waitFor(() => expect(reports()).toHaveLength(1), { timeout: 3_000 });
       const run = await finished(chat.id);
       review("<event>Monitor expired</event>", `Duplicate status.${stance({ stance: "abstain", summary: "Already delivered" })}`);
       send(terminal);
       send({ type: "result", origin: { kind: "task-notification" }, task_id: "slow-bash", result: "Duplicate terminal answer." });
+      if (outcome === "sibling output") review("<status>completed</status>", "Already collected duplicate.", "sibling-bash");
       await finished(chat.id);
       const replies = (await messages(chat.id)).filter(message => message.authorId === "alpha");
       const bodies = replies.map(message => blocksText(message.blocks));
