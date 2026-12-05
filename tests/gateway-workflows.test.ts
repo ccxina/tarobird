@@ -174,6 +174,7 @@ it.each([
   "App workflow on older Host fast task with task API", "App workflow on older Host fast task without task API",
   "App workflow on older Host fast task without journal", "App workflow on older Host fast task reviewed",
   "App workflow on older Host fast task with empty review", "App workflow on older Host foreground",
+  "App workflow on older Host fast task reviewed with stale cache", "App workflow on older Host fast task with previous turn review",
   "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
@@ -198,6 +199,10 @@ it.each([
   let appCallbacks: TeamworkOrchestratorCallbacks | undefined;
   const legacy = scenario.includes("older Host");
   const fastLegacy = scenario.includes("fast task");
+  const staleCache = scenario.includes("stale cache") || scenario.includes("previous turn review");
+  const previousTurn = scenario.includes("previous turn review");
+  const reviewed = scenario.includes("task reviewed") || previousTurn;
+  let cachedForeground: Message[] | undefined;
   const appRead = Promise.withResolvers<void>();
   let legacyTaskRunning = true;
   let taskReads = 0;
@@ -240,6 +245,19 @@ it.each([
       const { token } = await loginFor(hub.auth, device);
       const request = (route: string, init?: RequestInit) =>
         fetch(hub.url + route, { ...init, headers: { Authorization: `Bearer ${token}` } });
+      const historyView = (messages: Message[]) => messages.map(message => {
+        const report = message.blocks.some(block => block.type === "card" && backgroundTaskNotice(block));
+        const otherTurn = previousTurn && (report || message.blocks.some(block => block.type === "file"));
+        return {
+          ...message,
+          ...(otherTurn ? { replyTo: "previous_input" } : {}),
+          blocks: message.blocks.map(block => {
+            if (block.type !== "card" || !backgroundTaskNotice(block)) return block;
+            const { scopedTask: _optional, ...extra } = block.extra ?? {};
+            return { ...block, extra };
+          }),
+        };
+      });
       const connection = {
         state: { status: "online", engineTasksAvailable: !scenario.includes("without task API"),
           bots: [{ id: "alpha", engine: "claude" }],
@@ -251,7 +269,10 @@ it.each([
           }
           const response = await request(route, init);
           if (!response.ok) throw new Error(await response.text());
-          return response.json();
+          const value = await response.json();
+          return reviewed && route.startsWith(`/api/conversations/${author.id}/messages`)
+            ? { ...value, messages: historyView(value.messages) }
+            : value;
         },
         beginFileTransfer: () => () => undefined,
         file: async (id: string) => {
@@ -262,12 +283,8 @@ it.each([
         cache: { messages: async (id: string) => {
           if (fastLegacy && id === author.id) await appRead.promise;
           const messages = (await hub.store.snapshot("owner", id)).messages;
-          if (scenario.endsWith("task reviewed")) {
-            return messages.map(message => ({ ...message, blocks: message.blocks.map(block => {
-              if (block.type !== "card" || !backgroundTaskNotice(block)) return block;
-              return { ...block, extra: { ...block.extra, scopedTask: undefined } };
-            }) }));
-          }
+          if (id === author.id && cachedForeground) return cachedForeground;
+          if (reviewed) return historyView(messages);
           if (!scenario.includes("without journal")) return messages;
           return messages.map(message => ({ ...message, blocks: message.blocks.map(block =>
             block.type === "card" ? { ...block, extra: undefined } : block) }));
@@ -347,7 +364,7 @@ it.each([
     }
     if (fastLegacy) {
       assistantText(interim);
-      finishTask("completed");
+      if (!staleCache) finishTask("completed");
       frame({ type: "result", subtype: "success", is_error: false, result: interim });
       await until(async () => engineAnswered);
       // Delay the first App snapshot until the actual Host has persisted the
@@ -359,12 +376,15 @@ it.each([
         return !!foreground;
       });
       expect(foreground!.blocks.some(block => block.type === "card"
-        && block.elements.some(element => element.id === "run_background_note"))).toBe(false);
+        && block.elements.some(element => element.id === "run_background_note"))).toBe(staleCache);
       const journal = await new RunJournal(hub.store).read("owner", foreground!.id, 0);
-      expect(journal.entries.map(entry => entry.name)).toEqual(expect.arrayContaining([
-        "background_task_started", "background_task_finished",
-      ]));
-      const reviewed = scenario.endsWith("task reviewed");
+      expect(journal.entries.map(entry => entry.name)).toContain("background_task_started");
+      if (staleCache) {
+        cachedForeground = (await hub.store.snapshot("owner", author.id)).messages;
+        finishTask("completed");
+      } else {
+        expect(journal.entries.map(entry => entry.name)).toContain("background_task_finished");
+      }
       if (reviewed || scenario.includes("empty review")) {
         frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
           type: "text", text: "<task-notification><task-id>author-task</task-id><status>completed</status></task-notification>",
@@ -382,11 +402,15 @@ it.each([
           ...(reviewText ? { result: reviewText } : {}), origin: { kind: "task-notification" } });
         await until(async () => (await replies()).some(reply => reply.status === "complete" &&
           reply.blocks.some(block => block.type === "card" && backgroundTaskNotice(block)?.status === "done")));
+        if (reviewed) await until(async () => (await replies()).some(reply =>
+          reply.replyTo === foreground!.replyTo && reply.blocks.some(block => block.type === "file")));
       }
       appRead.resolve();
       const result = await appRun!;
-      if (reviewed) {
+      if (reviewed && !previousTurn) {
         expect(result.status).toBe("completed");
+        expect(result.nodeStates.author?.roundsCompleted).toBe(1);
+        expect(started).toHaveBeenCalledTimes(1);
         expect(readInputs).toHaveLength(1);
         expect(readInputs[0]).toContain(deliverable);
         expect(readInputs[0]).not.toContain(interim);

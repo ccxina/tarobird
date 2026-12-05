@@ -2,6 +2,7 @@ import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, typ
 import { backgroundTaskNotice, backgroundTaskStatus } from "../../../src/client-protocol/background-task.js";
 import { engineTaskSnapshotSchema } from "../../../src/client-protocol/engine-tasks.js";
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
+import { messagePageSchema } from "../../../src/client-protocol/message-deletion.js";
 import { anyRun, isRunActive, nativeRun, runFinalAnswer, runPageSchema, scopedJournal, type RunEntry } from "../../../src/client-protocol/run.js";
 import {
   composeTeamworkNodePrompt,
@@ -265,6 +266,37 @@ function repliesToInput(messages: readonly Message[], clientMsgId: string, botId
     message.authorType === "bot" && message.authorId === botId &&
     message.replyTo === input.id && message.status !== "deleted",
   );
+}
+
+/** The old Host can have saved the review and its files while the App is
+ * still applying the foreground message's sync events. Read the producing
+ * conversation up to this exact input before deciding an old result is absent. */
+async function readLegacyTurnReplies(connection: TeamworkConnection, conversationId: string, inputId: string,
+  clientMsgId: string, botId: string, signal: AbortSignal): Promise<Message[] | undefined> {
+  const request = queueRequest([signal], 6_000);
+  const route = `/api/conversations/${encodeURIComponent(conversationId)}/messages`;
+  const messages: Message[] = [];
+  const cursors = new Set<string>();
+  let before: string | undefined;
+  try {
+    do {
+      const path = before ? `${route}?${new URLSearchParams({ before })}` : route;
+      const page = messagePageSchema.parse(await request.wait(connection.http(path, { signal: request.signal })));
+      messages.push(...page.messages.filter(message => message.conversationId === conversationId
+        && (message.id === inputId || message.replyTo === inputId)));
+      if (messages.some(message => message.id === inputId && message.authorType === "user"
+        && message.clientMsgId === clientMsgId && message.status !== "deleted")) {
+        return repliesToInput(messages.reverse(), clientMsgId, botId);
+      }
+      before = page.nextBefore;
+      if (!before || cursors.has(before)) return;
+      cursors.add(before);
+    } while (before);
+  } catch {
+    signal.throwIfAborted();
+  } finally {
+    request.dispose();
+  }
 }
 
 function makeClientId(prefix: string): string {
@@ -719,7 +751,7 @@ export class TeamworkOrchestrator {
         if (!hostWaitsForBackground && !final?.reply.blocks.some(block => block.type === "card" && runFinalAnswer(block))) {
           final = legacyForegroundReply(completed) ?? final;
         }
-        const artifacts = extractMessageArtifacts(completed, input.node.hostPublicKey);
+        let artifacts = extractMessageArtifacts(completed, input.node.hostPublicKey);
 
         if (!anyActive && errored) {
           finish(() => reject(new Error(errored.status === "error" ? messageVisibleText(errored) || "bot_turn_failed" : "bot_turn_failed")));
@@ -730,13 +762,28 @@ export class TeamworkOrchestrator {
             try {
               const count = await legacyBackgroundTaskCount(conn, completed, input.signal);
               if (count !== 0 || !final && !artifacts.length) {
-                const result = count === 1 ? await legacyReviewedReply(conn, completed, input.signal) : undefined;
+                const inputId = newBotMessages[0]?.replyTo;
+                const fresh = count === 1 && inputId
+                  ? await readLegacyTurnReplies(conn, conversationId, inputId, clientMsgId, input.node.botId, input.signal)
+                  : undefined;
+                const latest = fresh ?? [];
+                const stillActive = latest.some(reply => reply.status === "pending" || reply.status === "streaming" || hasActiveRunCard(reply.blocks))
+                  || findPendingQuestionCard(latest) || findPendingApprovalCard(latest);
+                if (stillActive && !expired) return;
+                const freshCompleted = latest.filter(reply => reply.status === "complete" &&
+                  !answeredQuestionMessageIds.has(reply.id) && !isQuestionFormMessage(reply));
+                // Catch any additional foreground reply absent from the cached snapshot.
+                const result = freshCompleted.length && !stillActive && !latest.some(teamworkReplyFailed)
+                  && await legacyBackgroundTaskCount(conn, freshCompleted, input.signal) === 1
+                  ? await legacyReviewedReply(conn, freshCompleted, input.signal)
+                  : undefined;
                 if (result === "pending" && !expired) return;
                 if (!result || result === "pending") {
                   finish(() => reject(new Error(t("未确认后台任务的最终结果。尚未交付给下游，请在节点对话中查看结果。"))));
                   return;
                 }
                 final = result;
+                artifacts = extractMessageArtifacts(freshCompleted, input.node.hostPublicKey);
               }
             } catch (error) {
               finish(() => reject(error));
