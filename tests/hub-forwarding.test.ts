@@ -167,6 +167,14 @@ describe("quoted replies and durable forwarding", () => {
     expect(clientFrameSchema.safeParse({ ...parsed, sourceMessageId: "../file" }).success).toBe(false);
   });
 
+  it("forwards an owner's supplement text without its original run receipt", async () => {
+    const input = await store.beginSteering("owner", { conversationId: source, botId: "alpha", requestId: "input", targetId: "active", text: "Use the smaller proposal" });
+    const accepted = await store.finishSteering(input.id, { outcome: "accepted", sourceMessageId: "original_turn" });
+    const copied = (await forward(accepted)).message;
+    expect(copied.blocks).toEqual([{ type: "text", text: "Use the smaller proposal" }]);
+    expect((await store.messageForUser("owner", input.id)).blocks).toContainEqual(expect.objectContaining({ type: "steering", sourceMessageId: "original_turn" }));
+  });
+
   it("strips nativeRunPlan metadata when forwarding a run card", async () => {
     const blocks: Block[] = [{
       type: "card",

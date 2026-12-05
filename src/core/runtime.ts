@@ -1,3 +1,4 @@
+import type { SteerInputIdentity } from "../client-protocol/run-steer-marks.js";
 import type { EngineApprovalDecision, EngineApprovalRequest } from "../codex/adapter.js";
 import type { Locale } from "../runtime/locale.js";
 import { delegateToInstance as defaultDelegateToInstance } from "../bus/bus-client.js";
@@ -45,10 +46,14 @@ export interface CoreActiveRun {
   startedAt?: number;
   /** The queued input this run executes, for an exactly targeted Stop. */
   sourceMessageId?: string;
+  /** A card-triggered run replies to the question/choice card. Display only. */
+  replyToMessageId?: string;
   /** True while preparing attachments / transcribing audio before any engine turn starts. */
   preparingMedia?: boolean;
   /** Seal the current native streaming reply bubble and open a continuation bubble below a newly adopted mid-turn steer or answered ask card. */
   splitRunCard?: (anchor?: CoreContinuationAnchor) => Promise<void>;
+  /** Record where an owner's steer was taken in the live reply card; the App shows it there. Never splits the card. */
+  markSteer?: (input: SteerInputIdentity) => Promise<void>;
 }
 
 export interface CoreQueuePolicy {

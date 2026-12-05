@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { messageActionTarget } from "./message-action-target.js";
 import { addGlobalListener } from "./global-event-hub.js";
 
 /** Delegated touch gesture: no per-message timers, pointer capture or blocked scrolling. */
@@ -19,19 +20,21 @@ export function useMessageHold(root: RefObject<HTMLElement | null>, scope: strin
       // explicitly opt in: short tap opens; holding acts on their owning message.
       const control = target.closest("button,a,input,textarea,select,label,summary,audio,video,pre,code,[role=button],[contenteditable=true]");
       if (control && !control.hasAttribute("data-message-hold")) return;
-      return target.closest<HTMLElement>("article[data-message-id]") ?? undefined;
+      return messageActionTarget(target);
     };
     const down = (event: PointerEvent) => {
       const wasPending = !!pending;
       cancel(); suppressClickUntil = 0;
       if (wasPending || !event.isPrimary || event.pointerType !== "touch" || event.button !== 0 || document.querySelector("dialog:modal")) return;
-      const row = eligible(event.target), messageId = row?.dataset.messageId;
-      if (!row || !messageId || document.getSelection()?.containsNode(row, true) && document.getSelection()?.isCollapsed === false) return;
+      const owner = eligible(event.target);
+      if (!owner) return;
+      const { element: row, id: messageId } = owner;
+      if (document.getSelection()?.containsNode(row, true) && document.getSelection()?.isCollapsed === false) return;
       pending = { id: event.pointerId, x: event.clientX, y: event.clientY, row, messageId, top: row.getBoundingClientRect().top, container: root.current! };
       pending.container.dataset.touchHold = "true";
       timer = setTimeout(() => {
         const held = pending; cancel();
-        if (!held || !held.row.isConnected || held.row.dataset.messageId !== held.messageId || document.hidden || document.querySelector("dialog:modal") || !root.current?.contains(held.row)) return;
+        if (!held || !held.row.isConnected || messageActionTarget(held.row)?.id !== held.messageId || document.hidden || document.querySelector("dialog:modal") || !root.current?.contains(held.row)) return;
         suppressClickUntil = Infinity;
         latest.current(held.messageId, held.row);
       }, 500);

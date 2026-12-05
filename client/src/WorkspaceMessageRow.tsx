@@ -13,6 +13,8 @@ import { GroupRemoteReceipts, type GroupRemoteReceipt } from "./GroupRemoteRecei
 import { UserReplyStatus } from "./UserReplyStatus.js";
 import type { UserReply } from "./user-reply-status.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
+import { messageActionTarget } from "./message-action-target.js";
+import { RunSteersContext } from "./run-steers-context.js";
 import { formatMessageTime } from "./conversation-inbox.js";
 import { messageExcerpt } from "./MessageReference.js";
 import { isAgentBusRecord } from "./agent-bus-record.js";
@@ -65,6 +67,8 @@ export type WorkspaceMessageRowProps = {
   referenceAuthor?: string;
   referenceAvailable: boolean;
   backgroundGroup?: BackgroundTaskGroupModel;
+  /** The owner's steers this reply card shows inside it (see foldRunSteers). */
+  runSteers?: readonly Message[];
   userReplies?: UserReply[];
   remoteReceipts?: readonly GroupRemoteReceipt[];
   labels: ReadonlyMap<string, string>;
@@ -121,6 +125,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   referenceAuthor,
   referenceAvailable,
   backgroundGroup,
+  runSteers,
   userReplies,
   remoteReceipts,
   labels,
@@ -156,6 +161,11 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   }
 
   const scheduled = message.groupDiscussion?.role === "input";
+  const openActionTarget = (element: HTMLElement) => {
+    const target = messageActionTarget(element);
+    const item = target?.id === message.id ? message : runSteers?.find(steer => steer.id === target?.id);
+    if (item && target) onOpenSheet(item, target.element);
+  };
   const hasBackgroundGroup = !!backgroundGroup;
   // An outbox bubble is not a stored message yet: no selection, sheet, or actions.
   const selecting = !pending && deletionActive;
@@ -189,12 +199,13 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
         if (
           phone &&
           !hasBackgroundGroup &&
-          event.target === event.currentTarget &&
+          event.target instanceof HTMLElement &&
+          (event.target === event.currentTarget || event.target.hasAttribute("data-steer-message-id")) &&
           (event.key === "Enter" || event.key === " " || event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
         ) {
           event.preventDefault();
           event.stopPropagation();
-          onOpenSheet(message, event.currentTarget);
+          openActionTarget(event.target);
         }
       }}
       onClick={(event) => {
@@ -205,8 +216,9 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
           onDeletionToggle(message.id);
           return;
         }
-        if (phone && !hasBackgroundGroup && event.detail === 0 && event.target === event.currentTarget) {
-          onOpenSheet(message, event.currentTarget);
+        if (phone && !hasBackgroundGroup && event.detail === 0 && event.target instanceof HTMLElement &&
+          (event.target === event.currentTarget || event.target.hasAttribute("data-steer-message-id"))) {
+          openActionTarget(event.target);
         }
       }}
       className={`message ${message.authorType}${pending ? " is-pending-outbox" : ""} ${scheduled ? "is-discussion-input" : ""} ${
@@ -296,16 +308,18 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
                 focusRequest={focusRequest}
               />
             ) : (
-              <ConversationMessageContent
-                focusRequest={focusRequest}
-                message={message}
-                original={original}
-                referenceAuthor={referenceAuthor}
-                referenceAvailable={referenceAvailable}
-                scheduledName={scheduledName}
-                connection={connection}
-                locate={onLocate}
-              />
+              <RunSteersContext.Provider value={runSteers}>
+                <ConversationMessageContent
+                  focusRequest={focusRequest}
+                  message={message}
+                  original={original}
+                  referenceAuthor={referenceAuthor}
+                  referenceAvailable={referenceAvailable}
+                  scheduledName={scheduledName}
+                  connection={connection}
+                  locate={onLocate}
+                />
+              </RunSteersContext.Provider>
             )}
           </WidgetComposeProvider>
           {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}/>}

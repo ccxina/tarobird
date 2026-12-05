@@ -15,9 +15,12 @@ export function useMessageDeletion(connection: HubConnection, conversationId: st
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const bar = useRef<HTMLDivElement | null>(null);
   const origin = useRef<HTMLElement | null>(null), cancel = useRef<HTMLButtonElement | null>(null);
+  const foldedOrigin = useRef<string | undefined>(undefined);
   const returnFocus = useMemo(() => ({ get current() {
     const node = origin.current;
-    return node?.isConnected && node.getClientRects().length ? node : fallback.current;
+    if (node?.isConnected && node.getClientRects().length) return node;
+    const id = foldedOrigin.current && CSS.escape(foldedOrigin.current);
+    return (id && fallback.current?.querySelector<HTMLElement>(`article[data-message-id="${id}"], [data-steer-message-id="${id}"]`)) || fallback.current;
   } }), [fallback]);
   const latest = useRef({ connection, conversationId, enabled, deleted, confirmation }); latest.current = { connection, conversationId, enabled, deleted, confirmation };
   const matches = (target: Target | undefined) => !!target && enabled && target.connection === connection && target.conversationId === conversationId;
@@ -29,11 +32,12 @@ export function useMessageDeletion(connection: HubConnection, conversationId: st
   const close = () => { setSelection(undefined); focus(); };
   useBackAction(bar, close);
   const start = (message: Message, trigger: HTMLElement | null) => {
+    foldedOrigin.current = trigger?.closest<HTMLElement>("[data-steer-message-id]")?.dataset.steerMessageId;
     origin.current = trigger; setSelection({ connection, conversationId, ids: [message.id] }); setError(""); focus();
   };
   const ask = (ids: string[], trigger?: HTMLElement | null) => {
     if (!ids.length) return;
-    if (trigger) origin.current = trigger;
+    if (trigger) { origin.current = trigger; foldedOrigin.current = undefined; }
     setError(""); setBusy(false); setConfirmation({ connection, conversationId, ids });
   };
   const toggle = (id: string) => {
@@ -48,7 +52,7 @@ export function useMessageDeletion(connection: HubConnection, conversationId: st
     try {
       const result = await target.connection.deleteMessages(target.conversationId, target.ids);
       if (!current()) return;
-      latest.current.deleted(result.deletedIds); origin.current = null; setConfirmation(undefined); setSelection(undefined); focus();
+      latest.current.deleted(result.deletedIds); origin.current = null; foldedOrigin.current = undefined; setConfirmation(undefined); setSelection(undefined); focus();
     } catch { if (current()) setError(t("删除未确认，请检查连接后重试。已选择的消息会保留。")); }
     finally { if (current()) setBusy(false); }
   };

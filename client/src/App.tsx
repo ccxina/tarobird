@@ -160,6 +160,7 @@ import { isRunActive, runSummarySchema } from "../../src/client-protocol/run.js"
 import { HubConnection, type Bot } from "./connection.js";
 import { addGlobalListener, subscribeMediaQuery } from "./global-event-hub.js";
 import { WorkspaceMessageRow } from "./WorkspaceMessageRow.js";
+import { foldRunSteers } from "./run-steers.js";
 import { MessageOverlayContext, useMessageOverlayRows } from "./message-overlay.js";
 import { GoogleExport } from "./Content.js";
 import { ConversationMessageContent } from "./ConversationMessageContent.js";
@@ -361,8 +362,12 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const menuId = useId(), createTrigger = useRef<HTMLButtonElement>(null), workspaceTrigger = useRef<HTMLButtonElement>(null), recipientTrigger = useRef<HTMLButtonElement>(null);
   const chatVisible = visible && (!phone || !sidebar); const [scheduledTasks, setScheduledTasks] = useState<"create" | "list">(); const [newBot, setNewBot] = useState(false); const [newChat, setNewChat] = useState<ConversationCreation>();
   const { messages, deletedClientMsgIds, readRevision: historyRevision, ready: messagesReady, failed: messageReadFailed, retry: retryMessageRead } = useConversationMessages(connection, selected, chatVisible, true);
-  const [individualBackgroundRecords, setIndividualBackgroundRecords] = useState(false);
-  const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualBackgroundRecords), [messages, state.runGroupsAvailable, individualBackgroundRecords]);
+  const [individualMessageRecords, setIndividualMessageRecords] = useState(false);
+  const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualMessageRecords), [messages, state.runGroupsAvailable, individualMessageRecords]);
+  // An owner's steer that a running turn took is shown inside that turn's reply card.
+  const runSteers = useMemo(() => foldRunSteers(backgroundGroups.messages, !individualMessageRecords), [backgroundGroups.messages, individualMessageRecords]);
+  // The row that shows a message: its background group or the reply card holding a steer.
+  const rowAnchor = useCallback((id: string) => runSteers.anchors.get(id) ?? backgroundGroups.anchors.get(id) ?? id, [runSteers.anchors, backgroundGroups.anchors]);
   const replyStatuses = useMemo(() => userReplyStatuses(messages, selected, new Set(state.status === "online" ? state.bots.filter(bot => bot.online).map(bot => bot.id) : [])), [messages, selected, state.status, state.bots]);
   // A long-running reply can precede any number of follow-ups or deliveries.
   // Collect activity during the existing index pass, not from a truncated tail
@@ -409,8 +414,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     [connection, queued, messages, state.status, state.user?.id],
   );
   const displayedMessages = useMemo(
-    () => (pendingMessages.length ? [...backgroundGroups.messages, ...pendingMessages] : backgroundGroups.messages),
-    [backgroundGroups.messages, pendingMessages],
+    () => (pendingMessages.length ? [...runSteers.messages, ...pendingMessages] : runSteers.messages),
+    [runSteers.messages, pendingMessages],
   );
   const offlinePending = pane ? queued.filter(item => !item.sent && !item.syncing && !item.error).length : state.outbox;
   const [commands, setCommands] = useState<{ command: string; description: { defaultValue?: string; i18n: Record<string, string | undefined> } }[]>([]);
@@ -912,7 +917,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const messageKey = useMemo(() => (index: number) => rowKey(displayedMessages[index]!), [displayedMessages, rowKey]);
   const retainMessageOverlay = messageOverlays.retain;
   const retainedMessageRows = new Set([...messageOverlays.rows.keys()].map(id => {
-    const anchorId = backgroundGroups.anchors.get(id) ?? id;
+    const anchorId = rowAnchor(id);
     return backgroundGroups.byAnchor.get(anchorId)?.key ?? anchorId;
   }));
   const followingTail = chatVisible && followLatest.current && !focusTarget && !searchResults;
@@ -1141,7 +1146,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // scrolled. New replies never pull the reader back; the highlight remains.
   useEffect(() => {
     if (!chatVisible || searchResults !== undefined || focusTarget?.conversationId !== selected || !focusTarget.messageId) return;
-    const targetId = backgroundGroups.anchors.get(focusTarget.messageId!) ?? focusTarget.messageId;
+    const targetId = rowAnchor(focusTarget.messageId!);
     const index = displayedMessages.findIndex((m) => m.id === targetId), previous = focusPosition.current;
     if (index < 0 || previous?.target === focusTarget && (previous.released || previous.index === index && previous.settled)) return;
     let frame = 0, settle = 0;
@@ -1155,6 +1160,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         if (!current || !latest || latest.target !== focusTarget || latest.released || latest.settled) return;
         const row = historyRows.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(targetId)}"]`);
         if (row) {
+          const input = targetId !== focusTarget.messageId && row.querySelector<HTMLElement>(`[data-steer-message-id="${CSS.escape(focusTarget.messageId!)}"]`);
+          if (input) {
+            const rect = input.getBoundingClientRect(), vp = current.getBoundingClientRect();
+            if (rect.top < vp.top || rect.bottom > vp.bottom) current.scrollTop += rect.top - vp.top - current.clientHeight / 3;
+            latest.settled = true;
+            return;
+          }
           const rect = row.getBoundingClientRect(), vp = current.getBoundingClientRect();
           if (rect.bottom > vp.top + 8 && rect.top < vp.bottom - 8) { latest.settled = true; return; }
         }
@@ -1175,7 +1187,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       align();
     });
     return () => { cancelAnimationFrame(frame); cancelAnimationFrame(settle); };
-  }, [focusTarget, selected, displayedMessages, backgroundGroups.anchors, virtualizer, chatVisible, searchResults]);
+  }, [focusTarget, selected, displayedMessages, rowAnchor, virtualizer, chatVisible, searchResults]);
   useSearchMessageHighlight(scroll, pane && chatVisible && searchResults === undefined && focusTarget?.conversationId === selected ? focusTarget.messageId : undefined, focusTarget?.searchQuery, range => {
     const node = scroll.current, positioned = focusPosition.current;
     if (!node || !positioned || positioned.target !== focusTarget || positioned.released) return;
@@ -1463,7 +1475,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const messageFocus = (conversationId: string, messageId: string, trigger: HTMLElement | null): HTMLElement | null => {
     if (currentSelection.current !== conversationId) return conversationFocus();
     if (trigger?.isConnected) return trigger;
-    const row = [...scroll.current?.querySelectorAll<HTMLElement>("article[data-message-id]") ?? []].find((node) => node.dataset.messageId === messageId);
+    const id = CSS.escape(messageId);
+    const row = scroll.current?.querySelector<HTMLElement>(`article[data-message-id="${id}"], [data-steer-message-id="${id}"]`);
     return row ?? conversationFocus();
   };
   const sheetReturn = useMemo(() => ({ get current() { const origin = sheetOrigin.current; return !origin ? null : origin.next?.isConnected ? origin.next : messageFocus(origin.conversationId, origin.messageId, origin.trigger); } }), []);
@@ -2174,7 +2187,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (forwarding && ids.includes(forwarding.id)) setForwarding(undefined);
     if (focusTarget?.messageId && ids.includes(focusTarget.messageId)) setFocusTarget(undefined);
   });
-  useLayoutEffect(() => setIndividualBackgroundRecords(deletion.active), [deletion.active]);
+  const startMessageSelection = (message: Message, trigger: HTMLElement | null) => {
+    if (runSteers.anchors.has(message.id)) setFocusTarget({ conversationId: message.conversationId, messageId: message.id });
+    deletion.start(message, trigger);
+  };
+  useLayoutEffect(() => setIndividualMessageRecords(deletion.active), [deletion.active]);
   // A different device can remove a quoted source while this composer stays open.
   // Other conversations' events cannot change this answer.
   const selectedRevision = connection.conversationRevision(selected);
@@ -2214,7 +2231,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const sheetActions: MessageSheetActions = {
     deletionAvailable: !!state.messageDeletionAvailable,
     history: sheetMessage ? Object.fromEntries(Object.entries(history.messageActions(sheetMessage) ?? {}).map(([name, action]) => [name, { ...action, run: (origin: HTMLElement | null) => { closeSheet(); action.run(origin); } }])) : undefined,
-    select: () => { if (sheetMessage) { deletion.start(sheetMessage, sheetOrigin.current?.trigger ?? null); closeSheet(); } },
+    select: () => { if (sheetMessage) { startMessageSelection(sheetMessage, sheetOrigin.current?.trigger ?? null); closeSheet(); } },
     delete: () => { if (sheetMessage) { deletion.ask([sheetMessage.id], sheetOrigin.current?.trigger); closeSheet(); } },
     copy: () => {
       const message = sheetMessage; if (!message) return;
@@ -2610,7 +2627,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const backgroundGroup = backgroundGroups.byAnchor.get(message.id);
   const key = rowKey(message);
   const pending = pendingById.get(message.id);
-  const focusedHere = (backgroundGroups.anchors.get(focusTarget?.messageId ?? "") ?? focusTarget?.messageId) === message.id;
+  const focusedHere = !!focusTarget?.messageId && rowAnchor(focusTarget.messageId) === message.id;
   const rowFocusRequest = focusTarget && (focusedHere || message.authorType === "user" && !!message.botSource && focusTarget.conversationId === message.conversationId) ? focusTarget : undefined;
   const botLabel = labels.get(message.authorId);
   const authorLabel = botLabel ?? (message.authorType === "user" ? t("我") : "TaroBird");
@@ -2651,6 +2668,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     referenceAuthor={original ? messageAuthor(original, botDirectory) : undefined}
     referenceAvailable={!message.forwardedFrom || conversationIdSet.has(message.forwardedFrom.conversationId)}
     backgroundGroup={backgroundGroup}
+    runSteers={runSteers.byCard.get(message.id)}
     userReplies={message.authorType === "user" ? replyStatuses.get(message.id) : undefined}
     remoteReceipts={roomRemoteReceipts.get(message.id)}
     labels={labels}
@@ -2757,7 +2775,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     // Retire a pending follow-to-end target at the reader's current position.
     if (scroll.current) virtualizer.scrollToOffset(scroll.current.scrollTop);
     if (copiesReadableMessages()) prepareMessagePlainText(message.blocks);
-  }} copyMessage={(message) => { if (copiesReadableMessages()) copyReadableMessage(message); else report(writeMessageSelection(blocksText(message.blocks))); }} root={scroll} scope={selected} enabled={visible && !phone && !!selected && searchResults === undefined && !deletion.active} deletionAvailable={!!state.messageDeletionAvailable} select={deletion.start} remove={(message, trigger) => deletion.ask([message.id], trigger)} messages={messages} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} quote={(message) => { setReply(message); composer.current?.focus(); }} forward={(message, trigger) => { forwardTrigger.current = trigger; setForwarding(message); }} copy={(text, html) => report(writeMessageSelection(text, html))}/>
+  }} copyMessage={(message) => { if (copiesReadableMessages()) copyReadableMessage(message); else report(writeMessageSelection(blocksText(message.blocks))); }} root={scroll} scope={selected} enabled={visible && !phone && !!selected && searchResults === undefined && !deletion.active} deletionAvailable={!!state.messageDeletionAvailable} select={startMessageSelection} remove={(message, trigger) => deletion.ask([message.id], trigger)} messages={messages} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} quote={(message) => { setReply(message); composer.current?.focus(); }} forward={(message, trigger) => { forwardTrigger.current = trigger; setForwarding(message); }} copy={(text, html) => report(writeMessageSelection(text, html))}/>
   {forwarding && <ForwardMessage message={forwarding} conversations={listedChats} connection={connection} returnFocus={forwardReturn} close={() => setForwarding(undefined)} sent={(id) => { setForwarding(undefined); setSelected(id); setFocusTarget(undefined); closeSearch(); setSidebar(false); followLatest.current = true; }}/>}
     {settings && settingsSection === "connection" && <ConnectionPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}
     {settings && settingsSection === "screen" && <ScreenControlPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}

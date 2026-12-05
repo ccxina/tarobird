@@ -1,4 +1,4 @@
-import { RUN_FINAL_ANSWER_ELEMENT } from "../client-protocol/run.js";
+import { RUN_DELIVERY_ANSWER_ELEMENT, RUN_FINAL_ANSWER_ELEMENT } from "../client-protocol/run.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebCitationOptions } from "../runtime/codex-web-citations.js";
 import { summarizeRun, type RunRecord } from "./run-record.js";
 import type { EngineStreamEvent, EngineApprovalScopes } from "../codex/adapter.js";
@@ -33,7 +33,7 @@ export interface CoreToolEntry {
 }
 
 export type CoreRunBlock =
-  | { kind: "text"; content: string; streaming: boolean }
+  | { kind: "text"; content: string; streaming: boolean; steerBreaks?: number[] }
   | { kind: "tool"; tool: CoreToolEntry };
 
 export interface CoreRunState {
@@ -53,6 +53,10 @@ export interface CoreRunState {
     | "idle_timeout"
     | "runtime_limit";
   blocks: CoreRunBlock[];
+  /** Locale used to measure the visible text around steers in this segment. */
+  steerMarkLocale?: Locale;
+  /** Number of visible stream elements removed by the bounded block window. */
+  evictedStreamTextCount?: number;
   reasoning: { content: string; active: boolean };
   /** Latest TodoWrite/Codex plan (the `{ todos: [...] }` input); rendered as the plan panel. */
   plan?: unknown;
@@ -169,7 +173,7 @@ export function applyCoreEngineEvent(
       }
       return {
         ...state,
-        blocks: capBlocks([
+        ...capBlocks(state, [
           ...closeStreamingText(state.blocks),
           {
             kind: "tool",
@@ -259,7 +263,7 @@ function appendAssistantText(state: CoreRunState, text: string, isDelta: boolean
   }
   return {
     ...state,
-    blocks: capBlocks([...state.blocks, { kind: "text", content: text, streaming: true }]),
+    ...capBlocks(state, [...state.blocks, { kind: "text", content: text, streaming: true }]),
     reasoning: { ...state.reasoning, active: false },
     footer: "streaming",
   };
@@ -358,12 +362,12 @@ function finalizeWithResult(state: CoreRunState, text: string): CoreRunState {
   // Non-streaming engines (e.g. Codex process) emit only the final result with
   // no incremental assistant_text. Seed a text block so the answer still shows.
   const finalBlocks = hasText || !text.trim()
-    ? blocks
-    : capBlocks([...blocks, { kind: "text", content: text, streaming: false }]);
+    ? { blocks }
+    : capBlocks(state, [...blocks, { kind: "text", content: text, streaming: false }]);
   return {
     ...state,
     status: "done",
-    blocks: finalBlocks,
+    ...finalBlocks,
     reasoning: { ...state.reasoning, active: false },
     footer: null,
     resultText: text,
@@ -376,8 +380,18 @@ function closeStreamingText(blocks: CoreRunBlock[]): CoreRunBlock[] {
   );
 }
 
-function capBlocks(blocks: CoreRunBlock[]): CoreRunBlock[] {
-  return blocks.length > MAX_BLOCKS ? blocks.slice(blocks.length - MAX_BLOCKS) : blocks;
+function capBlocks(state: CoreRunState, blocks: CoreRunBlock[]): Pick<CoreRunState, "blocks" | "evictedStreamTextCount"> {
+  const excess = blocks.length - MAX_BLOCKS;
+  if (excess <= 0) return { blocks };
+  const retained = blocks.slice(excess);
+  if (!state.steerMarkLocale) return { blocks: retained };
+  let evictedStreamTextCount = state.evictedStreamTextCount ?? 0;
+  for (const block of blocks.slice(0, excess)) {
+    if (block.kind === "text") {
+      evictedStreamTextCount += cleanStreamTextParts(block, state.steerMarkLocale, state.webSources).filter(Boolean).length;
+    }
+  }
+  return { blocks: retained, evictedStreamTextCount };
 }
 
 function appRunOutcome(
@@ -442,6 +456,7 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     if (started.size) elements.push(markdownElement(hostT(locale, "本轮回复结束时，仍有 {0} 个后台任务未收到结束回执。后续回报将单独显示。", started.size), "run_background_note"));
   }
 
+  const answer = state.status === "running" ? "" : terminalCardAnswerText(state, locale);
   if (state.status === "running") {
     // While the task runs, show the live process in full: thinking, every text
     // span, and tool panels interleaved as they happen.
@@ -458,9 +473,9 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
       elements.push(livePlan);
     }
     let streamTextIndex = 0;
-    for (const group of groupBlocks(state.blocks)) {
+    for (const group of streamGroups(state, locale)) {
       if (group.kind === "text") {
-        const cleaned = cleanCardText(group.content, locale, { streaming: true, sources: state.webSources });
+        const cleaned = group.content;
         if (cleaned) {
           // Cap each streamed text element — a long answer would otherwise
           // overflow Feishu's per-element limit and fail every card update.
@@ -489,24 +504,18 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
     // Once engine output is final, condense: show the answer prominently and fold the
     // whole process (thinking + every tool call) into one collapsed panel, so
     // the card doesn't become a giant scroll of intermediate steps.
-    const answer = terminalCardAnswerText(state, locale);
-    if (answer) {
-      const gateway = channelProfile() === "gateway";
-      const element = markdownElement(gateway ? answer : truncate(answer, COMPACT_ANSWER_MAX),
-        gateway ? matchingStreamAnswerId(state, answer, locale) : undefined);
-      elements.push(gateway && state.status === "done" ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT } : element);
-    }
+    elements.push(...terminalCardAnswerElements(state, answer, locale));
     const donePlan = todoPlanPanel(state, labels, false);
     if (donePlan) {
       elements.push(donePlan);
     }
-    const processPanel = condensedProcessPanel(state, labels, locale);
+    const processPanel = condensedProcessPanel(state, labels, locale, answer);
     if (processPanel) {
       elements.push(processPanel);
     }
   }
 
-  const hasPreservedProgress = state.status !== "running" && terminalCardAnswerText(state, locale).trim().length > 0;
+  const hasPreservedProgress = answer.trim().length > 0;
   if (state.status === "interrupted") {
     elements.push({ ...noteElement(`_⏹ ${labels.interrupted}_`), ...(state.nativeRun ? { element_id: "run_stop_notice" } : {}) });
   } else if (state.status === "runtime_limit") {
@@ -787,14 +796,57 @@ function streamTextElementId(index: number): string {
   return `md_${index}`;
 }
 
+/** Separate rendered text at an accepted input while keeping the model's
+ * original text intact for final answers, retries, and citation cleanup. */
+export function markStreamTextBoundary(state: CoreRunState, locale: Locale): CoreRunState {
+  if (state.steerMarkLocale !== locale) state = { ...state, steerMarkLocale: locale };
+  const last = state.blocks.at(-1);
+  if (last?.kind !== "text" || !last.streaming) return state;
+  const offset = cleanCardText(last.content, locale, { streaming: true, sources: state.webSources }).length;
+  const breaks = last.steerBreaks ?? [];
+  if (!offset || (breaks.at(-1) ?? 0) >= offset) return state;
+  return { ...state, blocks: [...state.blocks.slice(0, -1), { ...last, steerBreaks: [...breaks, offset] }] };
+}
+
+function cleanStreamTextParts(
+  block: Extract<CoreRunBlock, { kind: "text" }>,
+  locale: Locale,
+  sources: CoreRunState["webSources"],
+  streaming = true,
+): string[] {
+  // Clean the complete block before splitting. A directive or citation can
+  // span the arrival of a steer and must never become visible as two raw pieces.
+  const text = cleanCardText(block.content, locale, { streaming, sources });
+  if (!block.steerBreaks?.length) return [text];
+  const parts: string[] = [];
+  let start = 0;
+  for (const end of block.steerBreaks) {
+    if (end >= text.length) break;
+    parts.push(text.slice(start, end));
+    start = end;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** How many streamed text elements (md_0, md_1, …) the live card shows now:
+ * an owner's steer taken at this moment belongs right after them. */
+export function streamTextCount(state: CoreRunState, locale: Locale): number {
+  let count = 0;
+  for (const group of streamGroups(state, locale)) {
+    if (group.kind === "text" && group.content) count++;
+  }
+  return count;
+}
+
 function matchingStreamAnswerId(state: CoreRunState, answer: string, locale: Locale): string | undefined {
   // The App keys card elements by ID. Retain a matching streamed answer when
   // the process panels fold, instead of unmounting thousands of parsed nodes
   // and showing raw Markdown while the same document is parsed again.
   let index = 0, matched: string | undefined;
-  for (const group of groupBlocks(state.blocks)) {
+  for (const group of streamGroups(state, locale)) {
     if (group.kind !== "text") continue;
-    const text = cleanCardText(group.content, locale, { streaming: true, sources: state.webSources });
+    const text = group.content;
     if (!text) continue;
     if (answer.startsWith(text)) matched = streamTextElementId(index);
     index++;
@@ -848,18 +900,18 @@ export function liveRunCardStreamElement(
   if (state.status !== "running") {
     return null;
   }
-  const groups = [...groupBlocks(state.blocks)];
+  const groups = [...streamGroups(state, locale)];
   const last = groups[groups.length - 1];
   if (!last || last.kind !== "text") {
     return null;
   }
   let textIndex = -1;
   for (const group of groups) {
-    if (group.kind === "text" && cleanCardText(group.content, locale, { streaming: true, sources: state.webSources })) {
+    if (group.kind === "text" && group.content) {
       textIndex += 1;
     }
   }
-  const cleaned = cleanCardText(last.content, locale, { streaming: true, sources: state.webSources });
+  const cleaned = last.content;
   if (!cleaned || textIndex < 0) {
     return null;
   }
@@ -1122,13 +1174,56 @@ function terminalCardAnswerText(state: CoreRunState, locale: Locale): string {
   return cleanCardText(finalAnswerText(state), locale, { streaming: state.status === "running", sources: state.webSources });
 }
 
+/** Retain the live positions for stopped cards with steers. Final cleanup can
+ * also reveal text (such as an incomplete citation notice) that had no live id. */
+export function retainedStreamProgress(state: CoreRunState, locale: Locale): { id?: string; text: string }[] | undefined {
+  if (channelProfile() !== "gateway" || !state.steerMarkLocale || !preservesAllProgressBlocks(state)) return undefined;
+  const elements: { id?: string; text: string }[] = [];
+  let streamIndex = 0;
+  for (const block of state.blocks) {
+    if (block.kind !== "text") continue;
+    const live = cleanStreamTextParts(block, locale, state.webSources);
+    const settled = cleanStreamTextParts(block, locale, state.webSources, false);
+    for (let index = 0; index < Math.max(live.length, settled.length); index++) {
+      const id = live[index] ? streamTextElementId(streamIndex++) : undefined;
+      const text = settled[index];
+      if (text) elements.push({ text, id });
+    }
+  }
+  return elements;
+}
+
+function terminalCardAnswerElements(state: CoreRunState, answer: string, locale: Locale, compact = false): Record<string, unknown>[] {
+  if (!answer) return [];
+  const progress = retainedStreamProgress(state, locale);
+  if (progress?.length) return progress.map(({ text, id }) => markdownElement(text, id));
+  const gateway = channelProfile() === "gateway";
+  // Compact running cards still show the rolling preview. Native compact
+  // cards keep the entire answer, since the journal does not contain it.
+  const keepFullText = compact ? !!state.nativeRun : gateway;
+  let text = answer;
+  if (!keepFullText) {
+    text = state.status === "running" && exceedsCardAnswerBudget(answer)
+      ? rollingTailContent(answer, locale)
+      : truncate(answer, COMPACT_ANSWER_MAX);
+  }
+  const keepStreamId = gateway && (!compact || ["error", "partial", "interrupted", "runtime_limit", "idle_timeout"].includes(state.status));
+  const id = keepStreamId ? matchingStreamAnswerId(state, answer, locale) : undefined;
+  const element = markdownElement(text, id);
+  if (gateway && state.status === "done") return [{ ...element, name: RUN_FINAL_ANSWER_ELEMENT }];
+  if (gateway && (state.status === "delivering" || state.status === "delivery_error")) {
+    return [{ ...element, name: RUN_DELIVERY_ANSWER_ELEMENT }];
+  }
+  return [element];
+}
+
 function condensedProcessPanel(
   state: CoreRunState,
   labels: ReturnType<typeof runCardLabels>,
   locale: Locale,
+  answer: string,
 ): Record<string, unknown> | undefined {
   const allProgressInBody = preservesAllProgressBlocks(state);
-  const answer = terminalCardAnswerText(state, locale).trim();
   const parts: string[] = [];
   if (state.reasoning.content.trim()) {
     parts.push(`🧠 ${truncate(state.reasoning.content.trim(), 600)}`);
@@ -1290,24 +1385,7 @@ export function renderCoreRunCardCompact(state: CoreRunState, locale: Locale = "
     ));
   }
   const answer = terminalCardAnswerText(state, locale);
-  if (answer) {
-    // Degrade commonly hits MID-RUN on exactly the long, tool-heavy turns the
-    // rolling tail shipped for (their full card breaches Feishu's 30KB
-    // whole-card limit) — so a running compact card keeps the rolling-tail
-    // preview past the answer budget instead of re-freezing on a truncated
-    // prefix. Terminal legacy compact cards keep the plain truncated answer.
-    const element = markdownElement(
-      // The native journal carries process details separately, but its summary
-      // does not carry the answer. Compact fallback must retain the full native
-      // answer or a successful patch would silently discard the visible tail.
-      state.nativeRun ? answer : state.status === "running" && exceedsCardAnswerBudget(answer)
-        ? rollingTailContent(answer, locale)
-        : truncate(answer, COMPACT_ANSWER_MAX),
-    );
-    elements.push(channelProfile() === "gateway" && state.status === "done"
-      ? { ...element, name: RUN_FINAL_ANSWER_ELEMENT }
-      : element);
-  }
+  elements.push(...terminalCardAnswerElements(state, answer, locale, true));
 
   const hasPreservedProgress = state.status !== "running" && answer.trim().length > 0;
   if (state.status === "interrupted") {
@@ -1426,9 +1504,9 @@ export function renderCoreReminderCard(body: string, locale: Locale = "zh"): Rec
 type ToolGroup = { kind: "tools"; tools: CoreToolEntry[] };
 type TextGroup = { kind: "text"; content: string };
 
-function* groupBlocks(blocks: CoreRunBlock[]): Generator<ToolGroup | TextGroup> {
+function* streamGroups(state: CoreRunState, locale: Locale): Generator<ToolGroup | TextGroup> {
   let toolBuf: CoreToolEntry[] = [];
-  for (const block of blocks) {
+  for (const block of state.blocks) {
     if (block.kind === "tool") {
       // TodoWrite is surfaced as the dedicated plan panel, not the tool list.
       if (block.tool.toolName === "TodoWrite") {
@@ -1441,7 +1519,7 @@ function* groupBlocks(blocks: CoreRunBlock[]): Generator<ToolGroup | TextGroup> 
       yield { kind: "tools", tools: toolBuf };
       toolBuf = [];
     }
-    yield { kind: "text", content: block.content };
+    for (const content of cleanStreamTextParts(block, locale, state.webSources)) yield { kind: "text", content };
   }
   if (toolBuf.length > 0) {
     yield { kind: "tools", tools: toolBuf };

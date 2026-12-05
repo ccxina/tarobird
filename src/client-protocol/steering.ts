@@ -23,8 +23,9 @@ export const steerStatusCallSchema = z.object({ conversationId: idSchema, backgr
  * open panel context) is sent only to a worker advertising STEERING_WORKBENCH_CAPABILITY. */
 export const steerCallSchema = steerRequestSchema.omit({ botId: true }).extend({ conversationId: idSchema, userId: idSchema, messageId: idSchema.optional() }).strict();
 /** `sourceMessageId`: the source of the live run that admitted (or may have
- * admitted) the input. The Hub keeps it off the record's visible receipt. */
-export const steerResultSchema = z.object({ outcome: z.enum(["accepted", "rejected", "unknown"]), reason: steerReasonSchema.optional(), sourceMessageId: idSchema.optional() });
+ * admitted) the input. `replyToMessageId`: display anchor for a card-triggered
+ * turn that has no source input. Only the former can bind a Workbench input. */
+export const steerResultSchema = z.object({ outcome: z.enum(["accepted", "rejected", "unknown"]), reason: steerReasonSchema.optional(), sourceMessageId: idSchema.optional(), replyToMessageId: idSchema.optional() });
 export type SteerResult = z.infer<typeof steerResultSchema>;
 
 export const nativeInputControlRequestSchema = z.object({ requestId: idSchema, action: nativeInputActionSchema }).strict();

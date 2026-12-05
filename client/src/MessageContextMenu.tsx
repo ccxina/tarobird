@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type RefObject } from "react";
 import { Copy, Forward, MessageSquare, TextSelect, ListChecks, Trash2 } from "lucide-react";
 import type { Message } from "../../src/client-protocol/index.js";
+import { messageActionTarget } from "./message-action-target.js";
 import { DesktopMenu } from "./DesktopMenu.js";
 import { t, useLocale } from "./i18n.js";
 import { messageSelectionCopy, type MessageSelectionCopy } from "./message-selection-clipboard.js";
@@ -42,12 +43,14 @@ export function MessageContextMenu({ root, scope, enabled, messages, quoteBlocke
       if (event instanceof KeyboardEvent && !(event.key === "ContextMenu" || event.key === "F10" && event.shiftKey)) return;
       // Editable question cards keep cut/paste/undo and their native selection.
       if (event.target.closest("input,textarea,select,[contenteditable=true],[contenteditable=''],[role=textbox]")) return;
-      const row = event.target.closest<HTMLElement>("article[data-message-id]");
+      const owner = messageActionTarget(event.target);
+      if (!owner) return;
+      const { element: row, id: messageId } = owner;
       // A projected group represents several records. Single-message actions
       // must not silently target its first member (including keyboard menus).
-      if (row?.querySelector("[data-background-group-id]")) { event.preventDefault(); return; }
-      const found = row && latest.current.find(m => m.id === row.dataset.messageId && m.conversationId === scope && m.status !== "deleted");
-      if (!row || !node.contains(row) || !found) return;
+      if (row.querySelector("[data-background-group-id]")) { event.preventDefault(); return; }
+      const found = latest.current.find(m => m.id === messageId && m.conversationId === scope && m.status !== "deleted");
+      if (!node.contains(row) || !found) return;
       event.preventDefault(); event.stopPropagation();
       const rect = row.getBoundingClientRect(), selection = document.getSelection();
       // Capture before opening the menu changes focus/selection. Both keyboard
@@ -56,7 +59,7 @@ export function MessageContextMenu({ root, scope, enabled, messages, quoteBlocke
         ? messageSelectionCopy(selection) ?? { text: selection.toString() } : undefined;
       trigger.current = row;
       onOpen.current(found);
-      setTarget({ scope, id: row.dataset.messageId!, selection: selected, point: event instanceof MouseEvent && (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : { x: Math.max(8, rect.left + 40), y: Math.max(8, rect.top + 32) } });
+      setTarget({ scope, id: messageId, selection: selected, point: event instanceof MouseEvent && (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : { x: Math.max(8, rect.left + 40), y: Math.max(8, rect.top + 32) } });
     };
     // Below document-level native menu handling, above the message descendants.
     node.addEventListener("contextmenu", open);

@@ -6,7 +6,7 @@ import { backgroundTaskBody, backgroundTaskContext, backgroundTaskReplyTo } from
 import { createRunRecord, recordRunEvent } from "./run-record.js";
 import { createSteerSplitCoordinator } from "./steer-split.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
-import { channelProfile } from "./channel-profile.js";
+import { channelProfile, withChannelProfile } from "./channel-profile.js";
 import { hostT } from "../locales/index.js";
 import { workspaceArtifactRoot } from "./artifact-paths.js";
 import { applyGatewayGroupMode, gatewayNativeCommandHelp } from "./platform-policy.js";
@@ -64,14 +64,17 @@ import {
   hasCoreFileBlockDirective,
   initialCoreRunState,
   liveRunCardStreamElement,
+  markStreamTextBoundary,
   renderCoreNotificationCard,
   renderCoreQueueWaitCard,
   renderCoreQueueLifecycleCard,
   renderCoreRunCard,
   renderCoreRunCardCompact,
   renderCoreRunCardMinimal,
+  retainedStreamProgress,
   resolveCoreFinalAnswerText,
   splitCoreAnswerIntoCardChunks,
+  streamTextCount,
   trimToStreamSafeBoundary,
   type CoreRunState,
 } from "./card-renderer.js";
@@ -168,6 +171,7 @@ import { sendManagedCard, updateManagedCard, updateManagedCardElement, type Mana
 import { redactCoreErrorDetail } from "./redaction.js";
 import { isTaroCubCoreSlashCommand } from "./slash-command-registry.js";
 import { verifyCoreNumericIds } from "./id-map.js";
+import { MAX_RUN_STEER_MARKS, type RunSteerMark, type SteerInputIdentity } from "../client-protocol/run-steer-marks.js";
 import type { CoreActiveRun, CoreContinuationAnchor, CoreQueueCardRef, CoreServiceRuntime, PendingCoreBatch } from "./runtime.js";
 import { type LarkReactionSettings, withLarkMessageReactions } from "./reactions.js";
 import { ReceiptDeferredError, type CardUpdateOptions, type CoreBridgeLike, type CoreChannelLike, type CoreFetchedMessage, type CoreSendOptions } from "./types.js";
@@ -2330,6 +2334,7 @@ async function runNormalizedCoreMessage(
       if (activeHandle?.abortController === runController) {
         activeHandle.hasRunCard = Boolean(runCard);
         activeHandle.splitRunCard = runCard?.splitContinuation;
+        activeHandle.markSteer = runCard?.markSteer;
       }
       const workspaceOverride = await resolveEngineWorkspace();
       const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: normalized.chatId,
@@ -3420,6 +3425,8 @@ export interface CoreRunCardController {
   splitContinuation?(anchor?: CoreContinuationAnchor): Promise<void>;
   /** Await any in-flight split publications and retry pending segment seals before resolving final turn text. */
   settlePendingSplits?(): Promise<void>;
+  /** Record that an owner's steer was taken now, after the text the live card already shows. */
+  markSteer?(input: SteerInputIdentity): Promise<void>;
   /** Start a new engine attempt so repair-turn text cannot reuse an earlier attempt's narration. */
   beginAnswerAttempt(): void;
   /** Resolve a terminal result against user-visible assistant text from this attempt. */
@@ -3485,7 +3492,7 @@ export async function createCoreRunCardController(input: {
   });
   const withSegmentMeta = (
     card: Record<string, unknown>,
-    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[] },
+    segment: { id: number; anchor?: CoreContinuationAnchor; priorAnchors?: CoreContinuationAnchor[]; steerMarks?: RunSteerMark[] },
   ): Record<string, unknown> => {
     if (!nativeApp) return card;
     const priorAnchors = segment.priorAnchors?.map(serializeAnchor).filter((a) => Object.keys(a).length > 0).slice(-64);
@@ -3496,6 +3503,7 @@ export async function createCoreRunCardController(input: {
         ...(segment.anchor ? serializeAnchor(segment.anchor) : {}),
         ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       },
+      ...(segment.steerMarks?.length ? { appSteerMarks: segment.steerMarks.slice() } : {}),
     };
   };
   const initialSegmentMeta = { id: 0 };
@@ -3571,6 +3579,8 @@ export async function createCoreRunCardController(input: {
     id: number;
     anchor?: CoreContinuationAnchor;
     priorAnchors?: CoreContinuationAnchor[];
+    /** Owner steers taken while this card was live, and how many of its text elements came before each. */
+    steerMarks?: RunSteerMark[];
     messageId: string;
     handle: ManagedCardHandle | undefined;
     frozen?: FrozenSegment;
@@ -3583,6 +3593,18 @@ export async function createCoreRunCardController(input: {
     settled: false,
   };
   const allSegments: SegmentRecord[] = [activeSegment];
+  const applyCardEvent = (event: EngineStreamEvent): void => {
+    const next = applyCoreEngineEvent(state, event);
+    const evicted = (next.evictedStreamTextCount ?? 0) - (state.evictedStreamTextCount ?? 0);
+    if (evicted && activeSegment.steerMarks) {
+      // Text ids are local to the retained window. Keep old marks for receipt
+      // matching even if all of their preceding text has left that window.
+      activeSegment.steerMarks = activeSegment.steerMarks.map(mark => ({
+        ...mark, beforeText: Math.max(0, mark.beforeText - evicted),
+      }));
+    }
+    state = next;
+  };
   type UnsealedSegment = {
     record: SegmentRecord;
     messageId: string;
@@ -4274,7 +4296,10 @@ export async function createCoreRunCardController(input: {
         return { shown: reason === "fresh-card" ? true : answerFitsCard, noticeShown: true, progressShown: true, reason };
       }
       const renderedText = collectCardText(card.body);
-      const missingSegments = partialSegments.filter((seg) => !renderedText.includes(seg));
+      // Steer boundaries are presentation offsets within the original prose.
+      // Check each displayed part before deciding whether to send a fallback.
+      const displayedSegments = retainedStreamProgress(state, input.locale)?.map(({ text }) => text.trim()) ?? partialSegments;
+      const missingSegments = displayedSegments.filter((seg) => !renderedText.includes(seg));
       if (missingSegments.length > 0) {
         return {
           shown: false,
@@ -4539,8 +4564,20 @@ export async function createCoreRunCardController(input: {
       }
     });
   } : undefined;
+  const markSteer = nativeApp ? async (identity: SteerInputIdentity): Promise<void> => {
+    if (terminal) return;
+    const marks = (activeSegment.steerMarks ??= []);
+    // Retain the earliest positions. Further inputs use the tail in sending order.
+    if (marks.length >= MAX_RUN_STEER_MARKS || marks.some(mark => mark.userId === identity.userId && mark.requestId === identity.requestId)) return;
+    withChannelProfile("gateway", () => {
+      marks.push({ ...identity, beforeText: streamTextCount(state, input.locale) });
+      state = markStreamTextBoundary(state, input.locale);
+    });
+    scheduleUpdate(true);
+  } : undefined;
   return {
     isFinished: () => terminal,
+    ...(markSteer ? { markSteer } : {}),
     setPhase: (phase) => { if (!terminal && state.nativeRun && state.nativeRun.phase !== "stopping") { state.nativeRun.phase = phase; state.nativeRun.revision++; state.nativeRun.updatedAt = Date.now(); scheduleUpdate(true); } },
     ...(splitContinuation ? {
       splitContinuation,
@@ -4559,7 +4596,7 @@ export async function createCoreRunCardController(input: {
           // Only this confirmed metadata may amend the original card after it
           // settles. Reuse its message and status without replaying delivery.
           recordRunEvent(state.nativeRun, event);
-          state = applyCoreEngineEvent(state, event);
+          applyCardEvent(event);
           await tryUpdate(renderCoreRunCard(state, input.locale), state.status === "done" ? { runPlanRefresh: true } : undefined);
         });
         return;
@@ -4574,7 +4611,7 @@ export async function createCoreRunCardController(input: {
       // A child contributes public evidence, never parent answer text, tools or
       // terminal state. The scoped presenter handles detached/background work.
       if (event.type === "scoped") { scheduleUpdate(); return; }
-      state = applyCoreEngineEvent(state, event);
+      applyCardEvent(event);
       // Engine completion is not turn completion: files, images, continuation
       // cards, and durable delivery bookkeeping may still be pending while the
       // conversation queue remains intentionally held. Never show "Done" yet.
@@ -4628,7 +4665,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = { ...state, status: "delivering" };
       cancelScheduledUpdate(false);
       return await enqueuePatch(() => finalize(finalText));
@@ -4639,7 +4676,7 @@ export async function createCoreRunCardController(input: {
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
       // Reuse the reducer so non-streaming engines (which emit no incremental
       // assistant_text) still get the final answer seeded into the block stream.
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       if (options?.goalTurnEnded) state = { ...state, goalTurnEnded: true };
       cancelScheduledUpdate();
       // Returns whether/how the answer was shown in a card.
@@ -4649,7 +4686,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = {
         ...state,
         status: "delivery_error",
@@ -4663,7 +4700,7 @@ export async function createCoreRunCardController(input: {
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };
-      state = applyCoreEngineEvent(state, { type: "result", text: finalText });
+      applyCardEvent({ type: "result", text: finalText });
       state = {
         ...state,
         status: "partial",
