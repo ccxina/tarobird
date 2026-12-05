@@ -5,6 +5,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compareMessages } from "../client/src/message-lru-cache.js";
+import { foldRunSteers } from "../client/src/run-steers.js";
 import { blocksText, type Block, type CardElement, type Message } from "../src/client-protocol/index.js";
 import { hasPendingCardAction } from "../src/client-protocol/message-clear.js";
 import type { NativeInputObserver } from "../src/client-protocol/native-input.js";
@@ -757,6 +758,69 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect(blocksText(msgs[3]!.blocks)).toContain("收到，已按表格格式输出完毕。");
     expect(blocksText(msgs[3]!.blocks)).not.toContain("先整理现有条目");
     expect(msgs[3]!.createdAt).toBeGreaterThan(msgs[2]!.createdAt);
+  });
+
+  it("folds an owner steer into the new run started by answering a question after the original turn ended", async () => {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Queued answer steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    const finish = Promise.withResolvers<void>();
+    let turns = 0;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "codex",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        steerActiveTurn: async () => true,
+        handleAuthorizedMessage: async (input) => {
+          if (++turns === 1) {
+            await input.onEngineEvent?.({
+              type: "user_input_request",
+              toolName: "request_user_input_async",
+              requestId: "queued_question",
+              toolInput: { questions: [{ title: "Choose a format", options: ["Table", "List"] }] },
+            });
+            return { text: "Waiting for a format." };
+          }
+          await input.onEngineEvent?.({ type: "assistant_text", text: "Preparing the answer.", delta: true });
+          input.abortSignal?.addEventListener("abort", () => finish.resolve(), { once: true });
+          await finish.promise;
+          await input.onEngineEvent?.({ type: "assistant_text", text: "\n\nFollow-up complete.", delta: true });
+          return { text: "Preparing the answer.\n\nFollow-up complete." };
+        },
+      },
+    });
+
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "queued_question_origin", text: "Prepare a report", attachments: [], mentions: ["alpha"] });
+    const hasSubmit = (message: Message) => buttons(message).some(button => button.name === "askq_submit");
+    await until(async () => (await visible(chat.id)).some(hasSubmit) && !runtime.activeRuns.has(`lark:${chat.id}`));
+    const question = (await visible(chat.id)).find(hasSubmit)!;
+    await submitViaHub(question, buttons(question).find(button => button.name === "askq_submit")!, "queued_answer_submit", { q0: "0" });
+    const isFollowup = (message: Message) => message.authorType === "bot" && message.replyTo === question.id && !!runPhaseOf(message);
+    await until(async () => (await visible(chat.id)).some(message => isFollowup(message) && blocksText(message.blocks).includes("Preparing the answer.")));
+    const followup = (await visible(chat.id)).find(isFollowup)!;
+
+    // A card reply anchor does not make the follow-up a run started by a Bot message.
+    expect(await gateway.transport.onCall!("botMessage.steer.status", { conversationId: chat.id }))
+      .toEqual({ supported: true, reason: "no_active_turn" });
+    const status = await steerStatus(headers, chat.id);
+    const steer = await ownerSteer(headers, chat.id, status.targetId, "queued_answer_steer", "Include an overview");
+    expect(steeringOf(steer)).toMatchObject({ outcome: "accepted", sourceMessageId: question.id });
+    await until(async () => steerMarksOf((await visible(chat.id)).find(message => message.id === followup.id)).length === 1);
+    const timeline = await visible(chat.id);
+    expect(foldRunSteers(timeline).anchors.get(steer.id)).toBe(followup.id);
+
+    finish.resolve();
+    await until(async () => (await visible(chat.id)).some(message => message.id === followup.id && message.status === "complete"));
+    const replies = (await visible(chat.id)).filter(isFollowup);
+    expect(replies.map(message => message.id)).toEqual([followup.id]);
+    expect(blocksText(replies[0]!.blocks)).toContain("Follow-up complete.");
   });
 
   it("keeps the one reply card and creates no empty trailing card when an owner steer lands right before turn completion", async () => {

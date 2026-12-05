@@ -46,6 +46,8 @@ export interface CoreActiveRun {
   startedAt?: number;
   /** The queued input this run executes, for an exactly targeted Stop. */
   sourceMessageId?: string;
+  /** A card-triggered run replies to the question/choice card. Display only. */
+  replyToMessageId?: string;
   /** True while preparing attachments / transcribing audio before any engine turn starts. */
   preparingMedia?: boolean;
   /** Seal the current native streaming reply bubble and open a continuation bubble below a newly adopted mid-turn steer or answered ask card. */

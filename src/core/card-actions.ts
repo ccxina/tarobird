@@ -2728,7 +2728,7 @@ async function runCoreCardChoice(input: {
     if (activeBeforeClaim && !activeBeforeClaim.goalWatch) {
       activeBeforeClaim.abortController.abort();
     }
-    releaseRunSlot = claimCoreRunSlot(input.runtime, input.conversationKey, { abortController, startedAt: Date.now() });
+    releaseRunSlot = claimCoreRunSlot(input.runtime, input.conversationKey, { abortController, startedAt: Date.now(), replyToMessageId: input.replyTo });
     input.onProgress?.("processing");
     await appendCoreCardActionTurnEvent(input, {
       type: "turn.started",

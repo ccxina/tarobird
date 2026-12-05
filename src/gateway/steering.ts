@@ -248,6 +248,7 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
       // Which run may now contain this input: the Hub stops design.open there
       // from reaching the run's original device until adoption is proven.
       const source = idSchema.safeParse(run.sourceMessageId).success ? { sourceMessageId: run.sourceMessageId! } : {};
+      const replyTo = idSchema.safeParse(run.replyToMessageId);
       if (p.mode && (!channel.transport?.capabilities.includes(NATIVE_INPUT_CAPABILITY) || !await bridge.nativeInputCapability?.({ chatId: stableCoreNumericId(conversationKey), conversationKey }))) return { outcome: "rejected", reason: "unsupported" };
       if (!isCurrentTurn()) return { outcome: "rejected", reason: "stale" };
       try {
@@ -277,7 +278,9 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
           ...(p.mode ? { nativeInput: { id: nativeId(p.userId, p.requestId), onProgress: split.onNativeProgress } } : { onOutcome: split.onOutcome }),
         });
         if (accepted) await split.onAccepted();
-        return accepted ? { outcome: "accepted", ...source } : { outcome: "rejected", reason: "not_ready" };
+        return accepted
+          ? { outcome: "accepted", ...source, ...(replyTo.success ? { replyToMessageId: replyTo.data } : {}) }
+          : { outcome: "rejected", reason: "not_ready" };
       } catch (error) {
         return error instanceof EngineSteeringRejectedError
           ? { outcome: "rejected", reason: error.reason }
