@@ -1113,6 +1113,93 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     expect((await allMessages(chat.id)).filter((m) => m.authorType === "bot").map((m) => m.id)).toEqual([replyId]);
   });
 
+  it.each(["timeout", "disconnect"] as const)("retains an adopted steer in its original reply when the RPC result is lost (%s)", async failure => {
+    const headers = await ownerHeaders();
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Timed-out steer", "direct");
+    const runtime = createCoreServiceRuntime();
+    const finishSteer = Promise.withResolvers<void>();
+    const finishTurn = Promise.withResolvers<void>();
+    let emitEvent: ((event: EngineStreamEvent) => Promise<void>) | undefined;
+    let attempts = 0;
+
+    gateway = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "alpha",
+      secret,
+      engine: "omp",
+      runtime,
+      bridge: {
+        supportsSteering: () => true,
+        supportsSteerOutcome: () => true,
+        steerActiveTurn: async input => {
+          attempts++;
+          input.onOutcome?.({ status: "applied", via: "fold" });
+          await emitEvent?.({ type: "assistant_text", text: "\n\nAdopting the supplement.", delta: true });
+          await finishSteer.promise;
+          return true;
+        },
+        handleAuthorizedMessage: async input => {
+          if (input.text === "Start the next turn") return { text: "Next turn complete." };
+          emitEvent = input.onEngineEvent;
+          await emitEvent?.({ type: "assistant_text", text: "Working on the first turn.", delta: true });
+          await finishTurn.promise;
+          return { text: "Working on the first turn.\n\nAdopting the supplement." };
+        },
+      },
+    });
+
+    try {
+      const { message: first } = await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "timeout_turn_1", text: "Start the first turn", attachments: [], mentions: ["alpha"] });
+      const findReply = (messages: Message[], replyTo: string) => messages.find(message => message.authorType === "bot" && message.replyTo === replyTo && !!runPhaseOf(message));
+      await until(async () => blocksText(findReply(await visible(chat.id), first.id)?.blocks ?? []).includes("Working on the first turn."));
+      const status = await steerStatus(headers, chat.id);
+      const requestId = "timeout_steer";
+      const receipt = ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix");
+      await until(async () => {
+        const messages = await visible(chat.id);
+        const steer = messages.find(message => message.clientMsgId === requestId);
+        return steeringOf(steer)?.application?.status === "applied"
+          && blocksText(findReply(messages, first.id)?.blocks ?? []).includes("Adopting the supplement.");
+      });
+      const pendingTimeline = await visible(chat.id);
+      const pendingSteer = pendingTimeline.find(message => message.clientMsgId === requestId)!;
+      expect(steeringOf(pendingSteer)?.outcome).toBe("pending");
+      if (failure === "disconnect") gateway!.transport.reconnectAfterDeliveryFailure();
+      const steer = await receipt;
+      expect(steeringOf(steer)).toMatchObject({ outcome: "unknown", reason: "uncertain", application: { status: "applied", via: "fold" } });
+      expect(steeringOf(steer)?.sourceMessageId).toBeUndefined();
+
+      const live = await visible(chat.id);
+      const original = findReply(live, first.id)!;
+      expect(foldRunSteers(live).anchors.get(steer.id)).toBe(original.id);
+      expect(foldRunSteers(pendingTimeline).anchors.get(steer.id)).toBe(original.id);
+      expect(steerMarksOf(original)).toEqual([{ requestId, userId: "owner", targetId: status.targetId, beforeText: 1 }]);
+
+      if (failure === "disconnect") {
+        await until(async () => (await fetch(`${hub.url}/api/conversations/${chat.id}/steer?botId=alpha`, { headers })).ok);
+      }
+      finishTurn.resolve();
+      const { message: next } = await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "timeout_turn_2", text: "Start the next turn", attachments: [], mentions: ["alpha"] });
+      await until(async () => findReply(await visible(chat.id), next.id)?.status === "complete");
+      const timeline = await visible(chat.id);
+      const nextReply = findReply(timeline, next.id)!;
+      expect(timeline.filter(message => message.authorType === "bot" && message.replyTo === first.id).map(message => message.id)).toEqual([original.id]);
+      expect(steerMarksOf(nextReply)).toEqual([]);
+      expect(foldRunSteers(timeline).anchors.get(steer.id)).toBe(original.id);
+      expect(foldRunSteers(timeline.filter(message => message.id !== original.id)).anchors.has(steer.id)).toBe(false);
+
+      finishSteer.resolve();
+      const rechecked = await ownerSteer(headers, chat.id, status.targetId, requestId, "Include the appendix");
+      expect(rechecked.id).toBe(steer.id);
+      expect(steeringOf(rechecked)).toMatchObject({ outcome: "accepted", sourceMessageId: first.id });
+      expect(attempts).toBe(1);
+    } finally {
+      finishTurn.resolve();
+      finishSteer.resolve();
+    }
+  }, 25_000);
+
   it("never truncates continuation text sharing a word or same-line prefix with the sealed segment", async () => {
     const runtime = createCoreServiceRuntime();
     let finishTurn!: () => void;
