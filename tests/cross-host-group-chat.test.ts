@@ -1069,10 +1069,14 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     await a.hub.store.sendMessage("owner", { conversationId: g1.id, clientMsgId: "auto_local_2", text: "Second turn in g1", attachments: [], mentions: ["bot_local"] });
     await a.hub.store.sendMessage("owner", { conversationId: g2.id, clientMsgId: "auto_local_g2", text: "Turn in g2", attachments: [], mentions: ["bot_local"] });
     await waitFor(() => localCalls.length, (n) => n >= 3);
-    expect(localCalls[1]!.conversationKey).toContain(sessG1.id);
-    expect(localCalls[1]!.text).not.toContain("Pre-join architectural decision");
-    expect(localCalls[2]!.conversationKey).toContain(sessG2.id);
-    expect(localCalls[2]!.conversationKey).not.toBe(localCalls[0]!.conversationKey);
+    // Independent rooms may deliver in either order. Match the actual input
+    // before checking its session and the one-time history grant.
+    const g1Again = localCalls.slice(1).find(call => call.text.includes("Second turn in g1"));
+    const g2Turn = localCalls.slice(1).find(call => call.text.includes("Turn in g2"));
+    expect(g1Again?.conversationKey).toContain(sessG1.id);
+    expect(g1Again!.text).not.toContain("Pre-join architectural decision");
+    expect(g2Turn?.conversationKey).toContain(sessG2.id);
+    expect(g2Turn!.conversationKey).not.toBe(g1Again!.conversationKey);
 
     // Durable retry when Hub A is temporarily unreachable during remote reply forwarding!
     const origBTransport = b.hub.crossHostGroups["transport"];
