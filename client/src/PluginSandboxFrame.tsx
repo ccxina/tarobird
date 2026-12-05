@@ -47,8 +47,10 @@ type DomainPromptState = {
 const noopConnectionSubscribe = () => () => {};
 
 /** Isolated iframe runtime for an installed plugin. Loads the runtime-appropriate
- * `plugin-sandbox.html` shell inside `sandbox="allow-scripts"` WITHOUT `allow-same-origin`
- * (unique opaque origin) and injects a per-plugin CSP scoped strictly to validated
+ * `plugin-sandbox.html` shell inside `sandbox="allow-scripts allow-forms"` WITHOUT
+ * `allow-same-origin` (unique opaque origin). `allow-forms` only lets a form's submit
+ * event reach the plugin's own handler; the guest CSP keeps `form-action 'none'`, so a
+ * form can never navigate or post anywhere. It injects a per-plugin CSP scoped strictly to validated
  * `grantedDomains`, so the plugin cannot access App tokens, cookies, IndexedDB,
  * localStorage, native bridges, or the Hub API. */
 export function PluginSandboxFrame({
@@ -368,7 +370,7 @@ export function PluginSandboxFrame({
         ref={iframeRef}
         className="plugin-sandbox-frame"
         title={frameTitle}
-        sandbox="allow-scripts"
+        sandbox="allow-scripts allow-forms"
         referrerPolicy="no-referrer"
         allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
         src={sandboxSrc}

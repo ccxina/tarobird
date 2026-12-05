@@ -37,6 +37,18 @@ export function widgetNetworkRequest(details) {
   try { for (; frame; frame = frame.parent) { if (frame.url === WIDGET_RELAY) return true; if (frame.url !== 'about:srcdoc') return false; } } catch { /* A detached frame is not trusted. */ }
   return false;
 }
+/** A plugin guest is the single about:srcdoc frame directly under the fixed
+ * plugin relay, which itself sits directly in the App document (secureContents
+ * refuses any other placement or descendant). Its own CSP
+ * limits connect-src to the domains the person granted at install; here main
+ * only admits https/wss to public hosts from that frame. Widgets stay offline. */
+export function pluginNetworkRequest(details) {
+  if (!widgetNetworkURL(details?.url)) return false;
+  if (['mainFrame', 'subFrame'].includes(details.resourceType)) return false;
+  const frame = details.frame;
+  if (!frame) return false;
+  try { return frame.url === 'about:srcdoc' && frame.parent?.url === PLUGIN_RELAY && isEntryURL(frame.parent.parent?.url); } catch { return false; } // A detached frame is not trusted.
+}
 const withoutHeaders = (headers, pattern) => Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !pattern.test(name)));
 
 /** Only the owned App's main document can ask for microphone/camera access.
@@ -79,8 +91,9 @@ export function secureSession(session, { owns = () => false, systemPreferences, 
   session.setDevicePermissionHandler(() => false);
   session.on('will-download', event => event.preventDefault());
   // Widgets have no network (1.5.1 policy, restored 2026-11-23): every request that is not one of the App's own
-  // resources is cancelled here, outside the page. widgetNetworkRequest above is kept, unused, for a later design.
-  session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !internalResource(details.url) }));
+  // resources or an installed plugin's own guest frame is cancelled here, outside the page. widgetNetworkRequest
+  // above is kept, unused, for a later design.
+  session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !internalResource(details.url) && !pluginNetworkRequest(details) }));
   // Widget requests never carry or receive cookies or HTTP credentials. Every
   // allowed external request is a widget request, but its frame can detach
   // after onBeforeRequest (details.frame becomes null), so strip by URL alone.

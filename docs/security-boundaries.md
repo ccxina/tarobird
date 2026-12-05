@@ -1101,13 +1101,20 @@ a paired Host with the verification capability. An unsupported browser or
 native mobile WebView cannot run a saved installation.
 
 A trusted relay hosts the opaque plugin document. Both frames use
-`sandbox="allow-scripts"` without same-origin access. The relay's
+`sandbox="allow-scripts allow-forms"` without same-origin access.
+`allow-forms` only lets a form's submit event reach the plugin's own
+handler: both frames keep `form-action 'none'`, and Electron refuses any
+further navigation below the relay. The relay's
 `child-src about:` and `frame-src about:` permit the inner document.
 The guest uses `frame-src 'none'`, `child-src 'none'`, `worker-src 'none'`,
 `object-src 'none'`, `base-uri 'none'`, and `form-action 'none'`. The
 wrapper removes nested frame markup and speculative resource hints, disables
 DNS prefetch, and runs its WebRTC-global lockdown before guest scripts.
-The Electron session also filters guest requests. These controls were checked
+The Electron session cancels every request outside the App's own resources
+except https/wss requests to public hosts from the single plugin guest frame
+directly under the plugin relay. That guest's CSP `connect-src` lists only the
+domains granted at installation; a plugin without granted domains gets
+`connect-src 'none'`. Widgets remain offline. These controls were checked
 using harmless local documents, inert workers and resource hints. No live
 WebRTC transport or external DNS traffic was used to certify a network firewall.
 

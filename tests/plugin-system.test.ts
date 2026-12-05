@@ -808,8 +808,10 @@ describe("Plugin CSP wrapping, WebRTC hardening, domain filtering and theme reso
     const shell = await readFile("client/public/plugin-sandbox.html", "utf8");
     expect(shell).toContain("connect-src https: wss:");
     expect(shell).toContain("worker-src 'none'");
-    expect(shell).toContain('sandbox="allow-scripts"');
+    expect(shell).toContain('sandbox="allow-scripts allow-forms"');
+    expect(shell).toContain("form-action 'none'");
     expect(shell).not.toContain("allow-same-origin");
+    expect(shell).not.toMatch(/allow-(?:popups|top-navigation|modals|downloads)/);
     expect(shell).toContain("RTCPeerConnection");
     expect(shell).toContain("webkitRTCPeerConnection");
     expect(shell).toContain("RTCDataChannel");
