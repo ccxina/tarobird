@@ -38,6 +38,29 @@ async function finish(ticket: DispatchTicket, text: string, status: "complete" |
 }
 const notices = () => hub.store.db.all<{ blocks_json: string; bot_source_json: string }>("SELECT blocks_json,bot_source_json FROM messages WHERE conversation_id=? ORDER BY created_at,rowid", [home.id]);
 
+it.each([
+  { allocation: "explicit total", fields: { totalItems: 4, perNode: 2 }, ranges: [[1, 2], [3, 4]] },
+  { allocation: "per node without a total", fields: { perNode: 2 }, ranges: [[1, 2]] },
+])("preserves batch deliverables in previews and saved tickets ($allocation)", async ({ fields, ranges }) => {
+  await hub.profile.update({ name: "Fixture Host", revision: 0 });
+  for (const [requestId, request] of [
+    ["text-batch", "Reply in one line per assigned item. Do not use tools or create files."],
+    ["file-batch", "Save a separate JSON file for each assigned item."],
+  ] as const) {
+    const input = { requestId, request, engine: "codex", ...fields };
+    const preview = await hub.dispatch.plan(owner, "d", input);
+    expect(preview.batches.map(batch => [batch.itemStart, batch.itemEnd])).toEqual(ranges);
+    for (const batch of preview.batches) {
+      expect(batch.request.startsWith(`${request}\n\n[Batch `)).toBe(true);
+      expect(batch.request).toMatch(/\. If the task requires output files, save them in the ticket workspace\.\]$/);
+      expect(batch.request).not.toContain("summarize what you produced");
+    }
+
+    const saved = await hub.dispatch.plan(owner, "d", { ...input, create: true });
+    expect(saved.tickets?.map(ticket => ticket.request)).toEqual(preview.batches.map(batch => batch.request));
+  }
+});
+
 it("allows a dispatcher to have multiple direct conversations and join groups while keeping role metadata", async () => {
   const second = await hub.store.createConversation("owner", ["d"], "Second", "second");
   expect(second).toMatchObject({ type: "direct", botIds: ["d"], title: "Second" });
