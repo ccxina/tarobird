@@ -19,6 +19,12 @@
 @media(min-width:761px) and (max-width:1100px){
   :root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]) .host-workspace>.app-shell:has(>.conversation-details)>.conversation-main>.conversation-header{padding-left:var(--window-controls-width)}
 }
+/* Team work covers the whole window, so its top bar starts after the lights at
+   every width. The bar scrolls sideways in narrow windows, so the space is a
+   margin outside the scrolling box (padding would scroll away with the
+   buttons); the shell paints that strip like the bar. */
+:root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]) .teamwork-shell>.teamwork-topbar{margin-left:var(--window-controls-width)}
+:root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]) .teamwork-shell::before{content:"";position:absolute;z-index:12;top:0;left:0;width:var(--window-controls-width);height:52px;background:var(--surface,#fff);border-bottom:1px solid var(--border,rgba(0,0,0,.08))}
 /* The phone layout keeps the traffic lights (21-34px) in a strip above its headers via the shared top inset. */
 @media(max-width:760px){
   :root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]){--app-safe-top:40px}

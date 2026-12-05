@@ -170,6 +170,23 @@ test("the macOS overlay title bar keeps the traffic lights clear in every deskto
     expect(await underControls(page)).toEqual([null, null, null, null, null]);
     expect(await brand.locator(":scope>*").first().evaluate(node => node.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
     expect(await page.locator(".host-controls").filter({ visible: true }).first().evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(56);
+    // Team work covers the window; its top bar starts after the lights too.
+    await brand.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const back = page.getByRole("region", { name: "Team work" }).getByRole("button", { name: "返回聊天", exact: true });
+    await expect(back).toBeVisible();
+    expect(await underControls(page)).toEqual([null, null, null, null, null]);
+    expect(await back.evaluate(node => node.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
+    // A narrow window scrolls the bar sideways; nothing scrolls under the lights.
+    await page.setViewportSize({ width: 900, height: 760 });
+    const bar = page.locator(".teamwork-topbar");
+    expect(await bar.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+    await bar.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+    expect(await bar.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
+    expect(await underControls(page)).toEqual([null, null, null, null, null]);
+    expect(await bar.evaluate(node => node.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
+    await bar.evaluate(node => { node.scrollLeft = 0; });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await back.click(); await expect(back).toHaveCount(0);
     // A menu lives inside the draggable brand row. Its padding and section
     // headings must opt out too; native Tauri already excludes item buttons.
     await brand.getByRole("button", { name: "新建", exact: true }).click();
