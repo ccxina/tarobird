@@ -825,6 +825,64 @@ test("desktop header: Puzzle opens the market or lists enabled plugins and prese
   }
 });
 
+test("plugin cards offer uninstall with the same confirm as the detail page", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "plugins-card-uninstall-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','助手','fixture')");
+    await hub.store.createConversation("owner", ["alpha"], "卡片卸载对话", "plugins-card-uninstall-chat");
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await expect(page.getByRole("heading", { name: "卡片卸载对话", level: 1 })).toBeVisible();
+
+    const modal = page.getByRole("dialog", { name: "插件市场", exact: true });
+    await page.locator(".conversation-header").getByRole("button", { name: "打开插件市场", exact: true }).click();
+    await expect(modal).toBeVisible();
+    const install = async (card: ReturnType<typeof modal.locator>) => {
+      await card.getByRole("button", { name: "安装", exact: true }).click();
+      await modal.locator(".plugin-consent-box").getByRole("button", { name: "确认并安装" }).click();
+      await expect(card.getByRole("button", { name: "打开", exact: true })).toBeVisible();
+    };
+    const confirm = modal.getByRole("alertdialog", { name: "卸载确认", exact: true });
+    const detailActions = modal.locator(".plugin-detail-actions");
+
+    // Featured card on 探索: no uninstall before install, then the same confirm as the detail page.
+    const featured = modal.locator('.plugin-featured-card[data-plugin-id="tarobird.quick-scratchpad"]');
+    await expect(featured.getByRole("button", { name: "卸载", exact: true })).toHaveCount(0);
+    await install(featured);
+    await featured.getByRole("button", { name: "卸载", exact: true }).click();
+    await expect(confirm.getByText("卸载「速记面板」？", { exact: true })).toBeVisible();
+    await expect(detailActions).toHaveCount(0);
+    await confirm.locator(".plugin-consent-actions").getByRole("button", { name: "取消", exact: true }).click();
+    await expect(confirm).toHaveCount(0);
+    await expect(featured.getByRole("button", { name: "打开", exact: true })).toBeVisible();
+
+    await featured.getByRole("button", { name: "卸载", exact: true }).click();
+    await confirm.getByRole("button", { name: "仅卸载，保留数据", exact: true }).click();
+    await expect(modal.getByText("已卸载插件「速记面板」，本地扩展数据已保留。", { exact: true })).toBeVisible();
+    await expect(featured.getByRole("button", { name: "安装", exact: true })).toBeVisible();
+    await expect(featured.getByRole("button", { name: "卸载", exact: true })).toHaveCount(0);
+    await expect(detailActions).toHaveCount(0);
+
+    // Grid card on 已安装: uninstall and delete data empties the list.
+    await install(featured);
+    await modal.getByRole("tab", { name: /已安装/ }).click();
+    const grid = modal.locator('.plugin-card[data-plugin-id="tarobird.quick-scratchpad"]');
+    await grid.getByRole("button", { name: "卸载", exact: true }).click();
+    await confirm.getByRole("button", { name: "卸载并删除数据", exact: true }).click();
+    await expect(modal.getByText("已卸载插件「速记面板」，并清除其本地扩展数据。", { exact: true })).toBeVisible();
+    await expect(grid).toHaveCount(0);
+    await expect(modal.getByText("还没有安装任何插件。", { exact: true })).toBeVisible();
+  } finally {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Issue #101 acceptance: Official vs Third-party sections, card size/capabilities, default-off warning, hash-mismatch block, Infinite Canvas lifecycle & desktop/phone zh/en", async ({ browser }) => {
   const shotDir = process.env.TB_101_SCREENSHOT_DIR;
   const maybeShot = async (page: Page, filename: string) => {

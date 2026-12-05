@@ -783,6 +783,14 @@ export function PluginsView({
               {installed.enabled ? t("停用") : t("启用")}
             </button>
           )}
+          {/* Same confirm as the detail page, so uninstall is not hidden behind the plugin name. */}
+          <button
+            type="button"
+            className="text-danger"
+            onClick={() => setUninstallTarget(installed)}
+          >
+            <Trash2 size={13}/>{t("卸载")}
+          </button>
         </>
       );
     }
