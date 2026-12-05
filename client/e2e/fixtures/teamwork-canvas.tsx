@@ -47,6 +47,43 @@ const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_
 const winBots = [makeBot("bot_claude", "Claude 构建审阅", "claude")];
 const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
 
+type FixtureMessage = Record<string, unknown>;
+
+/** A 1.7.0 Host without teamwork.background.v1 publishes a Claude turn as a
+ * finished native run card: header, final markdown `md_0`, and `nativeRun`
+ * (shape from proof/teamwork-device-s1-170/t2-journal.txt). These fixture
+ * turns run no tools, so they have no process panel. */
+function legacyClaudeRunReply(message: FixtureMessage, claudeBots: ReadonlySet<string>): FixtureMessage {
+  const blocks = message.blocks as Array<{ type: string; text?: string }>;
+  if (message.authorType !== "bot" || message.status !== "complete" || !claudeBots.has(String(message.authorId))
+    || !blocks.length || blocks.some(block => block.type !== "text")) return message;
+  const text = blocks.map(block => block.text ?? "").join("\n\n");
+  const at = Number(message.createdAt);
+  const layout = { direction: "vertical", padding: "12px 12px 12px 12px" };
+  return {
+    ...message,
+    blocks: [{
+      type: "card",
+      summary: text,
+      elements: [{ type: "markdown", text: "**已完成**" }, { type: "markdown", id: "md_0", text }],
+      layout,
+      extra: {
+        schema: "2.0",
+        config: { streaming_mode: false, update_multi: true, summary: { content: text } },
+        body: layout,
+        nativeRun: {
+          version: 1, id: `run-${String(message.id)}`, revision: 1, phase: "done",
+          startedAt: at, updatedAt: at, endedAt: at, count: 0, completed: 0, failed: 0, truncated: false,
+        },
+      },
+    }],
+  };
+}
+
+/** `?runJournal=missing`: the old Host has no journal for the reply's run, so
+ * its `/run` read fails the way the Host's `run_not_found` 404 does. */
+const runJournalMissing = query.get("runJournal") === "missing";
+
 const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") === "1")
   ? [
       {
@@ -334,6 +371,9 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
   const listeners = new Set<() => void>();
   const messageMap = new Map<string, Array<Record<string, unknown>>>();
   const notify = () => listeners.forEach(fn => fn());
+  const claudeBots = new Set(bots.filter(bot => bot.engine === "claude").map(bot => bot.id));
+  const readMessages = (conversationId: string) =>
+    (messageMap.get(conversationId) ?? []).map(message => legacyClaudeRunReply(message, claudeBots));
   if (watchRun && kind === "mac") {
     window.addEventListener("teamwork-watch-fixture", event => {
       const phase = (event as CustomEvent<string>).detail;
@@ -385,13 +425,14 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       return () => { listeners.delete(fn); };
     },
     cache: {
-      messages: async (conversationId: string) => [...(messageMap.get(conversationId) ?? [])],
+      messages: async (conversationId: string) => readMessages(conversationId),
     },
     send: async (frame: Record<string, unknown>) => {
       const convId = String(frame.conversationId ?? "");
       const list = messageMap.get(convId) ?? [];
       messageMap.set(convId, list);
       if (frame.type === "message.send") {
+        window.dispatchEvent(new CustomEvent("teamwork-fixture-send", { detail: convId }));
         const userMsgId = `msg_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         list.push({
           id: userMsgId,
@@ -479,7 +520,10 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
               status: "complete",
               version: 1,
               createdAt: Date.now(),
-              blocks: [{ type: "text", text: "Windows 构建与测试全部通过，LGTM，无需修改！" }],
+              // `?reviewVerdict=changes` asks for another round, so the return edge would run.
+              blocks: [{ type: "text", text: query.get("reviewVerdict") === "changes"
+                ? "Windows 构建有 2 项测试失败，请修改后再提交审阅。"
+                : "Windows 构建与测试全部通过，LGTM，无需修改！" }],
             });
             notify();
           }, 180);
@@ -610,6 +654,15 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
         };
       }
       if (route === "/api/agent-buses") return { items: [] };
+      const runRoute = /^\/api\/messages\/([\w-]{1,128})\/run\?/.exec(route);
+      if (runRoute) {
+        const message = [...messageMap.keys()].flatMap(readMessages).find(entry => entry.id === runRoute[1]);
+        const hasRun = (message?.blocks as Array<{ extra?: { nativeRun?: unknown } }> | undefined)
+          ?.some(block => block.extra?.nativeRun);
+        if (!hasRun || runJournalMissing) throw new Error("run_not_found");
+        // A foreground turn without background tasks: `q=background` matches nothing.
+        return { entries: [], files: [], next: null, previous: null, expired: false };
+      }
       return {};
     },
     saveCrossHostMessageGrants: async (command: CrossHostMessageGrantsCommand) => {
