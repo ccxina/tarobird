@@ -110,6 +110,17 @@ export class HubDatabase {
         const teamworkRunColumns = await result.all<{ name: string }>("PRAGMA table_info(teamwork_runs)");
         if (!teamworkRunColumns.some(c => c.name === "headless")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN headless INTEGER");
         if (!teamworkRunColumns.some(c => c.name === "retry_claim_id")) await result.exec("ALTER TABLE teamwork_runs ADD COLUMN retry_claim_id TEXT");
+        const peerInboxColumns = await result.all<{ name: string }>("PRAGMA table_info(group_discussion_peer_inbox)");
+        if (!peerInboxColumns.some(c => c.name === "stop_attempts")) {
+          await result.exec(`ALTER TABLE group_discussion_peer_inbox ADD COLUMN stop_attempts INTEGER NOT NULL DEFAULT 0;
+            UPDATE group_discussion_peer_inbox SET context_json=NULL,admission_json=NULL,
+              report_json=CASE WHEN stop_requested=0 AND result IN ('answered','partial') THEN report_json END,
+              reply_files_json=CASE WHEN stop_requested=0 AND result IN ('answered','partial') THEN reply_files_json END
+            WHERE result IS NOT NULL;`);
+        }
+        if (!peerInboxColumns.some(c => c.name === "recovering")) await result.exec("ALTER TABLE group_discussion_peer_inbox ADD COLUMN recovering INTEGER NOT NULL DEFAULT 0");
+        const peerOutboxColumns = await result.all<{ name: string }>("PRAGMA table_info(group_discussion_peer_outbox)");
+        if (!peerOutboxColumns.some(c => c.name === "recover_at")) await result.exec("ALTER TABLE group_discussion_peer_outbox ADD COLUMN recover_at INTEGER");
         const messageColumns = await result.all<{ name: string }>("PRAGMA table_info(messages)");
         // Nullable message-local metadata. Existing rows keep ordinary version
         // semantics, and physical message removal also removes the marker.

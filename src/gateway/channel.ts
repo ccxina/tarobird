@@ -34,6 +34,7 @@ import { GatewayTransport, type GatewayCallMeta, type GatewayDeliveryMessage } f
 import { GatewayReceipts, ReceiptDeferredError } from "./receipts.js";
 import { GatewayRunWriter } from "./run-writer.js";
 import type { GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
+import { GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY } from "../client-protocol/group-discussion-peer.js";
 import type { GroupLocalSessionDispatch } from "../client-protocol/group-members.js";
 import type { AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { groupDiscussionPrompt } from "./group-discussion.js";
@@ -238,6 +239,22 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           // lookups, abort without side effects and restore the prior receipt state.
           if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
           if (groupTask?.controller.signal.aborted) return cancelled;
+          if (discussion?.peer && transport.capabilities.includes(GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY)) {
+            // A socket handoff or the worker's receipt queue can outlive the
+            // lease. Confirm the exact claimed input against the current Hub
+            // immediately before handing it to Core.
+            let admitted;
+            try {
+              admitted = await transport.requestLive("groupDiscussion.peer.admit", {
+                conversationId: conversation.id, messageId: message.id,
+              }, AbortSignal.timeout(4_000));
+            } catch {
+              transport.reconnectAfterDeliveryFailure();
+              throw new ReceiptDeferredError();
+            }
+            if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+            if (admitted !== true) return cancelled;
+          }
           for (const listener of this.events.listeners("message")) await (listener as (value: NormalizedMessage) => Promise<void>)(normalized);
           return turnContext.turnOutcome ? { turnOutcome: turnContext.turnOutcome } : null;
           }, 0, assertAdmitted);

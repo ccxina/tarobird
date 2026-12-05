@@ -1,5 +1,5 @@
 import { readDiscussionFile, receiveDiscussionFiles } from "./group-discussion-files.js";
-import { GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileRequestSchema } from "../client-protocol/group-discussion-peer.js";
+import { GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileRequestSchema } from "../client-protocol/group-discussion-peer.js";
 import { HubGroupDiscussionPeer } from "./group-discussion-peer.js";
 import { GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY } from "../client-protocol/group-handoff.js";
 import { recoverGroupSettlements } from "./group-handoff-recovery.js";
@@ -691,7 +691,12 @@ export class HubServer {
         const connection = this.bots.get(botId);
         return connection?.ready ? connection.groupDiscussion && connection.remoteGroupDiscussion && connection.botMessages : undefined;
       },
-      stop: (botId, conversationId, messageId) => this.callBot(botId, "stop", { conversationId, messageId }),
+      stop: (botId, conversationId, messageId) => this.callBot(botId, "stop", { conversationId, messageId }, 4000),
+      release: (botId, messageId) => {
+        this.trackTask(new HubPromptQueue(this.store).settled(botId, messageId)
+          .catch(() => this.options.onWarning?.("queue_dispatch_failed")));
+        this.scheduleDispatch(botId);
+      },
     });
     // A member's reply that names other members as @Name wakes them (Orca's
     // inline group hand-off); local and remote members alike.
@@ -1863,7 +1868,12 @@ export class HubServer {
           const agentBus = connection.agentBus ? await this.agentBuses.dispatch(id, message.id) : undefined;
           // Trusted turn metadata comes only from the Hub's own turn record.
           const peerDiscussion = connection.remoteGroupDiscussion ? await this.groupDiscussionPeer.dispatch(id, message.id) : undefined;
-          const groupDiscussion = peerDiscussion ?? (connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id, connection.remoteGroupDiscussion) : undefined);
+          const firstPeerClaim = peerDiscussion && queue.isFirstPeerClaim(message);
+          if (peerDiscussion && !peerDiscussion.context) {
+            if (firstPeerClaim) await this.groupDiscussionPeer.releaseBlockedFirstDispatch(id, message.id, conversation.id);
+            continue;
+          }
+          const groupDiscussion = peerDiscussion?.context ?? (connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id, connection.remoteGroupDiscussion) : undefined);
           if (!active()) { connection.replayQueue = true; break; }
           const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
           const deliveryMessage = await new HubGroupSchedules(this.store).deliveryMessage(id, await this.groupHandoffs.deliveryMessage(id, await this.store.workerDeliveryMessage(id, message)));
@@ -1875,7 +1885,11 @@ export class HubServer {
               ? this.crossHostGroups.roomHandoffMaySendInTransaction(id, conversation.id, message.id)
               : peerDiscussion ? this.groupDiscussionPeer.mayDispatchInTransaction(id, message.id, conversation.id)
                 : this.crossHostGroups.peerProjectTaskMaySendInTransaction(id, message));
-            if (sent === "blocked") { await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id); continue; }
+            if (sent === "blocked") {
+              if (firstPeerClaim) await this.groupDiscussionPeer.releaseBlockedFirstDispatch(id, message.id, conversation.id);
+              else if (!peerDiscussion) await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
+              continue;
+            }
             if (sent === "offline") { connection.replayQueue = true; break; }
           } else await this.send(connection.ws, frame);
           if (localBinding.blocked === false && localBinding.historyIncluded) {
@@ -2161,7 +2175,7 @@ export class HubServer {
           const ownsConnection = () => active() && this.bots.get(botId!) === connection;
           if (!await new HubPromptQueue(this.store).registerWorker(botId, queueCapable, ownsConnection, frame) || !ownsConnection()) return;
           connection.ready = true;
-          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, SWARM_TASKS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, GROUP_SCHEDULES_CAPABILITY] });
+          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, SWARM_TASKS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, GROUP_SCHEDULES_CAPABILITY, GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY] });
           // Never await RPC results in this socket's frame chain: its result
           // frames are handled by that same chain after hello completes.
           if (connection.history) this.trackTask(this.conversationHistory.recoverBot(botId).catch(() => this.options.onWarning?.("history_recovery_failed")));
@@ -2510,6 +2524,10 @@ export class HubServer {
       await this.settleDiscussion(() => this.groupDiscussions.published(botId, message));
       this.trackTask(this.crossHostGroups.onBotMessagePublished(botId, message).catch(() => this.options.onWarning?.("cross_host_reply_forward_failed")));
       return message;
+    }
+    if (method === "groupDiscussion.peer.admit") {
+      const { messageId, conversationId } = z.object({ messageId: idSchema, conversationId: idSchema }).strict().parse(params);
+      return this.groupDiscussionPeer.mayStart(botId, messageId, conversationId);
     }
     if (method === "fetch") return this.store.messageForBot(botId, z.object({ messageId: idSchema }).parse(params).messageId);
     if (method === "conversation") return this.store.conversationForBot(botId, z.object({ conversationId: idSchema }).parse(params).conversationId);
