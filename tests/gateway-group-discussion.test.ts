@@ -120,7 +120,8 @@ describe("group discussions through the real Hub and Gateways", () => {
   }
 
   it.each([
-    "completion", "inline completion", "inline injection", "system-only receipt", "deferred injected receipt",
+    "completion", "inline completion", "inline injection", "inline output read", "other output read", "failed output read", "unowned read request",
+    "system-only receipt", "foreground notification grace", "deferred injected receipt",
     "failed command", "stopped command", "sibling output", "unrelated output", "follow-up work", "end", "late reply", "late follow-up work", "end after timeout",
   ])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
     const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
@@ -128,8 +129,9 @@ describe("group discussions through the real Hub and Gateways", () => {
     const chained = outcome === "follow-up work" || outcome === "late follow-up work";
     const expires = outcome === "late reply" || outcome === "late follow-up work" || outcome === "end after timeout";
     const deferred = outcome === "deferred injected receipt";
+    const graceDuringForeground = outcome === "foreground notification grace";
     const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native,
-      ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}), ...(deferred ? { taskNotificationStartGraceMs: 1 } : {}) });
+      ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}), ...(deferred || graceDuringForeground ? { taskNotificationStartGraceMs: 1 } : {}) });
     const nativeEvents: EngineStreamEvent[] = [];
     const sendUserMessage = adapter.sendUserMessage.bind(adapter);
     vi.spyOn(adapter, "sendUserMessage").mockImplementation((id, input) => sendUserMessage(id, {
@@ -182,9 +184,10 @@ describe("group discussions through the real Hub and Gateways", () => {
       const answer = outcome === "failed command" ? "The command failed and the log explains why."
         : outcome === "stopped command" ? "The command stopped before producing data." : "The wait finished.";
       const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
-      const inline = outcome === "inline completion" || outcome === "inline injection";
+      const readsOutput = ["inline output read", "other output read", "failed output read", "unowned read request"].includes(outcome);
+      const inline = outcome === "inline completion" || outcome === "inline injection" || outcome === "inline output read";
       const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
-      if (outcome === "inline injection") {
+      if (outcome === "inline injection" || readsOutput) {
         send({ type: "command_lifecycle", command_uuid: command, state: "started" });
         send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
       }
@@ -196,7 +199,30 @@ describe("group discussions through the real Hub and Gateways", () => {
         launchBash("sibling-tool");
         taskStarted("sibling-tool", "sibling-bash");
       }
-      if (outcome === "inline completion" || outcome === "system-only receipt" || deferred) send(terminal);
+      if (readsOutput) {
+        // Sonnet has a foreground Bash open when the detached task finishes.
+        // Claude emits no injected user notification and no separate review
+        // when it reads the native output file within the same command.
+        const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
+        const output = "/fixture/tasks/slow-bash.output";
+        send(request);
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "foreground-bash", name: "Bash", input: { command: "sleep 20" } }] } });
+        send({ type: "system", subtype: "task_started", task_id: "foreground-task", tool_use_id: "foreground-bash" });
+        send({ ...terminal, output_file: output });
+        send({ ...terminal, task_id: "foreground-task", tool_use_id: "foreground-bash" });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "foreground-bash", content: "" }] } });
+        send(request);
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
+          input: { file_path: outcome === "other output read" ? "/fixture/tasks/other.output" : output } }] } });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
+          content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
+        send(outcome === "unowned read request" ? { ...request, user_message_uuids: ["another-command"] } : request);
+      }
+      if (outcome === "inline completion" || outcome === "system-only receipt" || deferred || graceDuringForeground) send(terminal);
+      if (graceDuringForeground) {
+        await new Promise(resolve => setTimeout(resolve, 12));
+        send({ type: "system", subtype: "init" });
+      }
       if (outcome === "inline completion") collect("slow-bash");
       if (outcome === "inline injection") {
         send({ type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification><task-id>slow-bash</task-id><status>completed</status></task-notification>" } });
@@ -285,7 +311,7 @@ describe("group discussions through the real Hub and Gateways", () => {
       } else if (chained) {
         expect(reports()).toHaveLength(0);
         review("<status>completed</status>", finalAnswer, "follow-up-task");
-      } else {
+      } else if (outcome !== "inline output read") {
         const status = outcome === "failed command" ? "failed" : outcome === "stopped command" ? "stopped" : "completed";
         review(`<status>${status}</status>`, finalAnswer);
       }

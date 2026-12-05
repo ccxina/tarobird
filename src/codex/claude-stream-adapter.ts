@@ -258,6 +258,7 @@ type PendingTurn = {
   approvalAbortController: AbortController;
   awaitBackgroundAnswer?: boolean;
   discussionTaskReceipts?: Map<string, string>;
+  discussionOutputReads?: Map<string, { taskId: string; phase: "reading" | "read" | "requested"; streamAtRequest?: ClaudePartialBlock }>;
   abortSignal?: AbortSignal;
   abortHandler?: () => void;
   /** Inactivity watchdog (see armTurnInactivityWatchdog); re-armed on every byte
@@ -460,6 +461,11 @@ type ClaudeDiscussionWork = {
   taskIds: Set<string>;
   timedOut?: boolean;
 };
+
+function ownsDiscussionAnswerTask(pending: PendingTurn, task: ClaudeBackgroundTask | undefined): task is ClaudeBackgroundTask {
+  return !!task?.discussionAnswerTask && !task.parentToolUseId
+    && task.turnId === pending.turnId && task.onEngineEvent === pending.onEngineEvent;
+}
 
 type ClaudeDiscussionAnswer = {
   locale?: Locale;
@@ -2530,6 +2536,15 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       // sink while an out-of-band task review owns this stream.
       const pending = worker.taskNotificationTurnActive ? undefined : this.activePendingTurn(worker);
       if (!pending || !pending.promptWritten) return;
+      if (parsed.subtype === "status" && (parsed.status === "requesting" || parsed.status === "compacting")) {
+        const ownRequest = !worker.stopFence?.openTurn && parsed.status === "requesting"
+          && markerList(parsed.user_message_uuids).includes(pending.nativeCommand);
+        for (const read of pending.discussionOutputReads?.values() ?? []) {
+          if (read.phase === "reading") continue;
+          read.phase = ownRequest ? "requested" : "read";
+          read.streamAtRequest = pending.partialText;
+        }
+      }
       if (parsed.subtype === "status" && parsed.status === "compacting" && !pending.compactionId) {
         pending.compactionId = randomUUID();
         void this.emitEngineEvent(worker, { type: "context_compaction", id: pending.compactionId, status: "started", sessionId: worker.currentSessionId ?? undefined });
@@ -2894,6 +2909,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
             if (taskId) {
               worker.taskOutputToolUseIds.set(item.id, taskId);
             }
+            if (item.name === "Read" && worker.pendingTurn.awaitBackgroundAnswer) {
+              this.trackDiscussionOutputRead(worker, worker.pendingTurn, item.id, item.input);
+            }
           }
           this.emitEngineEvent(worker, {
             type: "tool_use",
@@ -2911,6 +2929,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       }
       const text = sanitizeClaudeUserVisibleText(textParts.join(""));
       if (text) {
+        if (!parsed.isSynthetic && parsed.message?.model !== "<synthetic>" && !isClaudeNoResponsePlaceholder(text)) {
+          this.recordDiscussionOutputReads(worker, worker.pendingTurn);
+        }
         worker.pendingTurn.assistantText = appendAssistantText(worker.pendingTurn.assistantText, text);
         if (hasDeliveryTag(text)) {
           worker.pendingTurn.intermediateDeliveryText = appendAssistantText(worker.pendingTurn.intermediateDeliveryText, text);
@@ -2938,7 +2959,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         if (typeof item.tool_use_id === "string" && item.tool_use_id) {
           // Claude moved this blocking call aside; its task now reports later.
           if (moved) this.adoptBackgroundedCall(worker, item.tool_use_id, moved);
-          if (worker.pendingTurn.outstandingToolUseIds.delete(item.tool_use_id)) worker.pendingTurn.observedToolResults += 1;
+          const ownedToolResult = worker.pendingTurn.outstandingToolUseIds.delete(item.tool_use_id);
+          if (ownedToolResult) {
+            worker.pendingTurn.observedToolResults += 1;
+            const reads = worker.pendingTurn.discussionOutputReads;
+            const read = reads?.get(item.tool_use_id);
+            if (item.is_error) reads?.delete(item.tool_use_id);
+            else if (read) read.phase = "read";
+          }
           worker.pendingTurn.pendingToolNames.delete(item.tool_use_id);
           worker.scoped.finishDelegate(item.tool_use_id, worker.pendingTurn.turnId, item.is_error ? "error" : "done");
           const taskId = worker.taskOutputToolUseIds.get(item.tool_use_id);
@@ -3558,8 +3586,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       return;
     }
 
-    // Releasing the native notification slot is separate from dropping the
-    // discussion owner. An injected review or its answer can still arrive.
+    // The notification slot can expire before the originating model request
+    // returns. Keep that task owned through the discussion's own deadline.
+    const foreground = this.activePendingTurn(worker);
+    if (foreground && ownsDiscussionAnswerTask(foreground, task)) return;
     const work = task.discussionWork;
     if (work && (worker.discussionAnswer?.work === work || work.timedOut)) return;
 
@@ -5096,12 +5126,35 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private recordForegroundDiscussionReceipt(worker: ClaudeWorker, pending: PendingTurn, metadata: ClaudeTaskNotificationMetadata, task: ClaudeBackgroundTask | undefined): void {
-    // The caller verified that Claude injected this notification into the
-    // owning command. System-only completion frames are not model input.
-    if (worker.taskNotificationTurnActive || !task?.discussionAnswerTask || task.turnId !== pending.turnId
-      || task.onEngineEvent !== pending.onEngineEvent || !metadata.taskId || !metadata.status || metadata.isMonitorEvent
+    if (worker.taskNotificationTurnActive || !ownsDiscussionAnswerTask(pending, task)
+      || !metadata.taskId || !metadata.status || metadata.isMonitorEvent
       || (metadata.toolUseId && metadata.toolUseId !== task.toolUseId) || !TERMINAL_DISCUSSION_TASK_STATUS.test(metadata.status)) return;
     (pending.discussionTaskReceipts ??= new Map()).set(metadata.taskId, metadata.status);
+  }
+
+  private trackDiscussionOutputRead(worker: ClaudeWorker, pending: PendingTurn, callId: string, input: unknown): void {
+    const file = (input as { file_path?: unknown } | undefined)?.file_path;
+    if (typeof file !== "string" || !file || worker.stopFence?.openTurn) return;
+    // Only the engine's exact terminal output file can prove a system-only
+    // task was read. Never infer receipt from progress or a nearby answer.
+    const tasks = [...worker.backgroundTasks].filter(([, task]) => ownsDiscussionAnswerTask(pending, task)
+      && task.outputFile === file && TERMINAL_DISCUSSION_TASK_STATUS.test(task.status ?? ""));
+    if (tasks.length !== 1) return;
+    const reads = pending.discussionOutputReads ??= new Map();
+    if (!reads.has(callId)) reads.set(callId, { taskId: tasks[0]![0], phase: "reading" });
+  }
+
+  private recordDiscussionOutputReads(worker: ClaudeWorker, pending: PendingTurn): void {
+    const reads = pending.discussionOutputReads;
+    if (!reads || worker.stopFence?.openTurn) return;
+    for (const [callId, read] of reads) {
+      // The successful Read must have reached a later request of this command.
+      // A full frame can repeat a text block from before that request.
+      if (read.phase !== "requested" || (read.streamAtRequest && read.streamAtRequest === pending.partialText)) continue;
+      const task = worker.backgroundTasks.get(read.taskId);
+      if (task) this.recordForegroundDiscussionReceipt(worker, pending, task, task);
+      reads.delete(callId);
+    }
   }
 
   private collectForegroundDiscussionReceipts(worker: ClaudeWorker, pending: PendingTurn): void {
