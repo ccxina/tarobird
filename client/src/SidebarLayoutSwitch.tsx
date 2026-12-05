@@ -21,9 +21,6 @@ export function SidebarLayoutSwitch({ value, change, adhd }: { value: SidebarLay
   </div>;
 }
 
-/** 本主机 for the multi-Host sidebar, provided by the Host shell. */
-export const CurrentHostFilterContext = createContext<{ on: boolean; hostName: string; show: () => void } | undefined>(undefined);
-
 /** Empty-list message shared across combined, per-host, and standalone sidebars. */
 export function emptyInboxFilterMessage(filter: InboxFilter, hasHiddenMatches = false): string {
   if (hasHiddenMatches && filter !== "working") return t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。");
@@ -63,22 +60,20 @@ function visibleFilterCount(widths: number[], available: number, gap: number, do
 
 /** 全部 / 未读 / 待处理 / 工作中. 待处理 lists conversations where a Bot waits for the owner's answer or approval;
  * 工作中 matches Conversation Overview's working classification (active turns, including those waiting for an answer or approval).
- * With several Hosts, 本主机 is an additional choice: every chat of the current Host.
+ * There is no 本主机 choice (removed 2026-12-05): the Host menu above the list picks a Host.
  * The row stays on one line (owner, 2026-12-04, option 2): filters that do not fit fold into a trailing 「···」 menu,
  * and when the selected filter is folded away that chip shows its name instead. */
 export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, workingCount = 0, change }: { filter?: InboxFilter; unreadCount: number; pendingCount: number; workingCount?: number; change: (filter: InboxFilter | undefined) => void }) {
-  const currentHost = useContext(CurrentHostFilterContext);
   const overviewActive = useContext(SidebarOverviewContext)?.active;
   const group = useRef<HTMLDivElement>(null), measure = useRef<HTMLDivElement>(null), moreTrigger = useRef<HTMLButtonElement>(null);
   const [shown, setShown] = useState(Number.POSITIVE_INFINITY);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuId = useId();
   const items: FilterItem[] = [
-    { key: "all", pressed: !filter && !currentHost?.on, label: t("全部"), select: () => change(undefined) },
+    { key: "all", pressed: !filter, label: t("全部"), select: () => change(undefined) },
     { key: "unread", pressed: filter === "unread", label: t("未读"), count: unreadCount, countClass: "sidebar-unread-total", countText: t("{0} 条未读", unreadCount), select: () => change("unread") },
     { key: "pending", pressed: filter === "pending", label: t("待处理"), title: t("等你回答或审批的对话"), count: pendingCount, countClass: "sidebar-pending-total", countText: t("{0} 项待处理", pendingCount), select: () => change("pending") },
     { key: "working", pressed: filter === "working", label: t("工作中"), title: t("正在运行或等待回答、审批的对话"), count: workingCount, countClass: "sidebar-working-total", countText: t("{0} 个对话工作中", workingCount), select: () => change("working") },
-    ...currentHost ? [{ key: "host", pressed: currentHost.on, label: t("本主机"), title: t("只看当前主机 {0} 的对话", currentHost.hostName), select: currentHost.show }] : [],
   ];
   const selected = items.findIndex(item => item.pressed);
   const signature = items.map(item => `${item.label}:${item.count ?? ""}:${item.pressed ? 1 : 0}`).join("|");
@@ -110,7 +105,7 @@ export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, working
   const foldedSelected = folded.find(item => item.pressed);
   const chip = (item: FilterItem) => <button key={item.key} type="button" className="sidebar-filter-chip" aria-pressed={item.pressed} title={item.title} onClick={item.select}><FilterLabel item={item}/></button>;
   return <>
-    <div ref={group} className={`sidebar-unread-filter${currentHost ? " has-host-scope" : ""}`} role="group" aria-label={t("筛选会话")}>
+    <div ref={group} className="sidebar-unread-filter" role="group" aria-label={t("筛选会话")}>
       {visible.map(chip)}
       {!!folded.length && <button ref={moreTrigger} type="button" className="sidebar-filter-chip sidebar-filter-more" aria-pressed={!!foldedSelected} aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined} aria-label={foldedSelected ? `${foldedSelected.label}${t("，")}${t("更多筛选")}` : t("更多筛选")} title={t("更多筛选")} onClick={() => setMenuOpen(open => !open)}>
         {foldedSelected ? <><FilterLabel item={foldedSelected}/><ChevronDown size={11} aria-hidden="true"/></> : <MoreHorizontal size={14} aria-hidden="true"/>}
@@ -122,7 +117,7 @@ export function SidebarUnreadFilter({ filter, unreadCount, pendingCount, working
       </DesktopMenuPortalContext.Provider>
     </div>
     {/* Natural widths, measured off-screen so folding never depends on the current (folded) layout. */}
-    <div ref={measure} className={`sidebar-filter-measure${currentHost ? " has-host-scope" : ""}`} aria-hidden="true">
+    <div ref={measure} className="sidebar-filter-measure" aria-hidden="true">
       {items.map(item => <span key={item.key} className="sidebar-filter-chip" data-filter-width=""><FilterLabel item={item}/></span>)}
       <span className="sidebar-filter-chip sidebar-filter-more" data-filter-dots=""><MoreHorizontal size={14}/></span>
       <span data-filter-caret="" style={{ display: "inline-flex", paddingLeft: 4 }}><ChevronDown size={11}/></span>
