@@ -1,27 +1,25 @@
 import { GROUP_ATTENTION_PAGE_SIZE, groupAttentionQuerySchema, type GroupAttentionDetail, type GroupAttentionEntry, type GroupAttentionPage } from "../client-protocol/group-attention.js";
-import { pendingCardActionKind } from "../client-protocol/message-clear.js";
-import { GROUP_ATTENTION_CANDIDATE_PREDICATE } from "./database.js";
 import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 
-type CandidateKey = { id: string; created_at: number };
-type Candidate = CandidateKey & { conversation_id: string; topic_title: string; bot_id: string; bot_name: string; version: number; blocks_json: string };
-const PAGE_SCAN_SIZE = 64;
+type PendingCard = {
+  id: string; conversation_id: string; topic_title: string; bot_id: string; bot_name: string;
+  created_at: number; version: number; group_attention_kind: GroupAttentionEntry["kind"];
+};
 const VISIBLE_ROOMS = `
   FROM conversations room JOIN conversation_members reader ON reader.conversation_id=room.id
     AND reader.member_type='user' AND reader.member_id=?
   WHERE (room.id=? OR room.parent_id=?) AND room.type='group' AND room.hidden=0 AND room.archived=0
 `;
-// Callers constrain m to a known set of primary keys. Check room and sender
-// membership and personal deletions before loading any actual card content.
-const VISIBLE_CARDS = `
-  SELECT m.id,m.conversation_id,room.title AS topic_title,b.id AS bot_id,b.name AS bot_name,m.created_at,m.version,m.blocks_json
-  FROM messages m CROSS JOIN conversations room ON room.id=m.conversation_id
+const CARD_COLUMNS = `SELECT m.id,m.conversation_id,room.title AS topic_title,b.id AS bot_id,b.name AS bot_name,
+  m.created_at,m.version,m.group_attention_kind`;
+const VISIBLE_CARD_SCOPE = `
+  CROSS JOIN conversations room ON room.id=m.conversation_id
   CROSS JOIN conversation_members reader ON reader.conversation_id=room.id
     AND reader.member_type='user' AND reader.member_id=?
   CROSS JOIN bots b ON b.id=m.author_id AND b.deleted_at IS NULL
   WHERE (room.id=? OR room.parent_id=?) AND room.type='group' AND room.hidden=0 AND room.archived=0
     AND m.author_type='bot' AND m.forwarded_json IS NULL AND m.bot_source_json IS NULL AND m.history_json IS NULL
-    AND m.status NOT IN ('deleted','error')
+    AND m.status NOT IN ('deleted','error') AND m.group_attention_kind IS NOT NULL AND m.group_attention_version=m.version
     AND NOT EXISTS (SELECT 1 FROM message_deletions hide WHERE hide.user_id=reader.member_id AND hide.message_id=m.id)
     AND EXISTS (SELECT 1 FROM conversation_members member WHERE member.conversation_id=room.id
       AND member.member_type='bot' AND member.member_id=m.author_id)
@@ -35,49 +33,38 @@ async function requireAttentionGroup(store: HubStore, userId: string, groupId: s
   return group;
 }
 
-function describe(row: Candidate): GroupAttentionEntry | undefined {
-  const kind = pendingCardActionKind(JSON.parse(row.blocks_json));
-  return kind ? {
+function describe(row: PendingCard): GroupAttentionEntry {
+  return {
     messageId: row.id, conversationId: row.conversation_id, topicTitle: row.topic_title,
-    botId: row.bot_id, botName: row.bot_name, at: row.created_at, version: row.version, kind,
-  } : undefined;
+    botId: row.bot_id, botName: row.bot_name, at: row.created_at, version: row.version, kind: row.group_attention_kind,
+  };
 }
 
 export function readGroupAttention(store: HubStore, userId: string, groupId: string, input: unknown, validate?: TransactionGuard): Promise<GroupAttentionPage> {
   const cursor = groupAttentionQuerySchema.parse(input);
   return store.db.serial(async () => {
     const group = await requireAttentionGroup(store, userId, groupId, validate);
-    const items: GroupAttentionEntry[] = [];
-    if (group.archived) return { groupId, items };
+    if (group.archived) return { groupId, items: [] };
     const at = "afterAt" in cursor ? cursor.afterAt : 0;
     const id = "afterId" in cursor ? cursor.afterId : "";
-    const rooms = await store.db.all<{ id: string }>(`SELECT room.id ${VISIBLE_ROOMS}`, [userId, groupId, groupId]);
-    let candidates: CandidateKey[] = [];
+    const scope = [userId, groupId, groupId];
+    const rooms = await store.db.all<{ id: string }>(`SELECT room.id ${VISIBLE_ROOMS}`, scope);
+    const limit = GROUP_ATTENTION_PAGE_SIZE + 1;
+    let visible: PendingCard[] = [];
     for (const room of rooms) {
-      // Seek each authorized room's index. Merge only its bounded head into
-      // the group page, then materialize bodies for at most PAGE_SCAN_SIZE IDs.
-      const head = await store.db.all<CandidateKey>(`SELECT id,created_at FROM messages INDEXED BY messages_group_attention
-        WHERE conversation_id=? AND (${GROUP_ATTENTION_CANDIDATE_PREDICATE}) AND (created_at,id)>(?,?)
-        ORDER BY created_at,id LIMIT ?`, [room.id, at, id, PAGE_SCAN_SIZE + 1]);
-      candidates = candidates.concat(head).sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : Number(a.id > b.id)))
-        .slice(0, PAGE_SCAN_SIZE + 1);
+      // Each seek returns only actionable, visible cards. Published clients
+      // can open the dock from the first response without following a cursor.
+      const head = await store.db.all<PendingCard>(`${CARD_COLUMNS}
+        FROM messages m INDEXED BY messages_group_pending_attention ${VISIBLE_CARD_SCOPE}
+        AND m.conversation_id=? AND (m.created_at,m.id)>(?,?)
+        ORDER BY m.created_at,m.id LIMIT ?`, [...scope, room.id, at, id, limit]);
+      visible = visible.concat(head).sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : Number(a.id > b.id)))
+        .slice(0, limit);
     }
-    const batch = candidates.slice(0, PAGE_SCAN_SIZE);
-    if (!batch.length) return { groupId, items };
-    const visible = await store.db.all<Candidate>(`${VISIBLE_CARDS} AND m.id IN (${batch.map(() => "?").join(",")})
-      ORDER BY m.created_at,m.id`, [userId, groupId, groupId, ...batch.map(row => row.id)]);
-    for (const row of visible) {
-      const entry = describe(row);
-      if (!entry) continue;
-      if (items.length === GROUP_ATTENTION_PAGE_SIZE) {
-        const last = items.at(-1)!;
-        return { groupId, items, next: { afterAt: last.at, afterId: last.messageId } };
-      }
-      items.push(entry);
-    }
-    if (candidates.length > PAGE_SCAN_SIZE) {
-      const last = batch.at(-1)!;
-      return { groupId, items, next: { afterAt: last.created_at, afterId: last.id } };
+    const items = visible.slice(0, GROUP_ATTENTION_PAGE_SIZE).map(describe);
+    if (visible.length > items.length) {
+      const last = items.at(-1)!;
+      return { groupId, items, next: { afterAt: last.at, afterId: last.messageId } };
     }
     return { groupId, items };
   });
@@ -86,12 +73,12 @@ export function readGroupAttention(store: HubStore, userId: string, groupId: str
 export function readGroupAttentionCard(store: HubStore, userId: string, groupId: string, messageId: string, validate?: TransactionGuard): Promise<GroupAttentionDetail> {
   return store.db.serial(async () => {
     const group = await requireAttentionGroup(store, userId, groupId, validate);
-    const row = !group.archived && await store.db.get<Candidate>(`${VISIBLE_CARDS} AND m.id=?`, [userId, groupId, groupId, messageId]);
-    const entry = row ? describe(row) : undefined;
-    if (!entry) throw new HubError("group_attention_not_found", 404);
+    const row = !group.archived && await store.db.get<PendingCard>(`${CARD_COLUMNS}
+      FROM messages m ${VISIBLE_CARD_SCOPE} AND m.id=?`, [userId, groupId, groupId, messageId]);
+    if (!row) throw new HubError("group_attention_not_found", 404);
     // Preserve the actual card version, action IDs and source room. Unknown or
     // obsolete actions are still rechecked by the Hub on interaction.submit.
     const message = await store.messageForUserInTransaction(userId, messageId);
-    return { groupId, entry, message };
+    return { groupId, entry: describe(row), message };
   });
 }

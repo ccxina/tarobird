@@ -126,11 +126,10 @@ export function GroupApprovalDock({ connection, groupId, conversationId, topicTi
     }
   };
 
-  const canOpen = entries.length > 0 || !!page?.next || readError;
-  if (!open && !canOpen) return null;
+  if (!entries.length && !open && !readError) return null;
   return <div className="group-approval-dock">
-    {canOpen && <button ref={trigger} className="group-approval-trigger" type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
-      <Bell size={15} aria-hidden="true"/><span>{readError || !entries.length ? t("群组待处理请求") : page?.next ? t("至少 {0} 项待处理请求", entries.length) : t("{0} 项待处理请求", entries.length)}</span>
+    {(entries.length > 0 || readError) && <button ref={trigger} className="group-approval-trigger" type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      <Bell size={15} aria-hidden="true"/><span>{readError ? t("群组待处理请求") : page?.next ? t("至少 {0} 项待处理请求", entries.length) : t("{0} 项待处理请求", entries.length)}</span>
     </button>}
     {open && <CreationDialog title={t("群组待处理请求")} closeLabel={t("关闭待处理请求")}
       showHost={false} className="group-activity-dialog" returnFocus={trigger} close={close}>
@@ -151,7 +150,7 @@ export function GroupApprovalDock({ connection, groupId, conversationId, topicTi
           : detail?.id === sourceId && detail?.error ? <div role="status">{t("请求已处理或当前不可访问。")} <button type="button" onClick={() => { setDetail(undefined); setReloadCard(old => old + 1); }}>{t("重试")}</button></div>
           : <p role="status">{t("正在加载…")}</p>}
         {unavailableSource === sourceId && <p role="status">{t("原消息已删除或当前不可访问")}</p>}
-      </> : !readError && <p role="status">{page?.next ? t("本页没有待处理的群组请求") : page || !modern ? t("当前没有待处理的群组请求") : t("正在加载…")}</p>}
+      </> : !readError && <p role="status">{page || !modern ? t("当前没有待处理的群组请求") : t("正在加载…")}</p>}
       {(pages.length > 0 || page?.next) && <nav className="group-work-pagination" aria-label={t("群组待处理请求")}>
         <button type="button" disabled={!pages.length} onClick={() => { setPicked(""); setPages(old => old.slice(0, -1)); }}>{t("上一页")}</button>
         <small>{t("第 {0} 页", pages.length + 1)}</small>

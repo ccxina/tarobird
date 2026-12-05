@@ -21,14 +21,15 @@ for (const phone of [false, true]) {
         const approval = (conversationId: string, title: string) => hub.store.publishBotMessage("lead", { conversationId, status: "complete", blocks: [{
           type: "card", title, elements: [{ type: "button", text: "允许此次", actionId: "allow", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }],
         }] });
+        for (let n = 0; n < 64; n++) {
+          await hub.store.publishBotMessage("lead", { conversationId: topic.id, status: "complete", blocks: [{
+            type: "card", elements: [{ type: "column", disabled: true, children: [{
+              type: "button", text: "不应显示", actionId: "disabled", value: { cctb_lark: "approval", requestId: "fixture", decision: "allow_once" },
+            }] }],
+          }] });
+        }
         const earlier = await approval(topic.id, "确认查看发布日志");
         await approval(outside.id, "私聊审批");
-        await hub.store.db.run(`WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<128)
-          INSERT INTO messages(id,conversation_id,author_id,author_type,blocks_json,status,version,created_at)
-          SELECT printf('disabled_%03d',n),?,'lead','bot',?,'complete',1,? FROM rows`,
-        [topic.id, JSON.stringify([{ type: "card", elements: [{ type: "column", disabled: true, children: [{
-          type: "button", text: "不应显示", actionId: "disabled", value: { cctb_lark: "approval", requestId: "fixture", decision: "allow_once" },
-        }] }] }]), earlier.createdAt - 1]);
         for (let n = 0; n < 55; n++) {
           await hub.store.publishBotMessage("lead", { conversationId: topic.id, status: "complete", blocks: [{ type: "text", text: `检查记录 ${n}` }] });
         }
@@ -42,17 +43,9 @@ for (const phone of [false, true]) {
         await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
         await waitForClientOnline(page);
         await selectConversation(page, group.title);
-        const requests = page.getByRole("button", { name: "群组待处理请求", exact: true });
+        const requests = page.getByRole("button", { name: "1 项待处理请求", exact: true });
         const dock = page.getByRole("dialog", { name: "群组待处理请求", exact: true });
-        const findOldApproval = async () => {
-          await requests.click();
-          for (const number of [1, 2]) {
-            await expect(dock.getByText(`第 ${number} 页`, { exact: true })).toBeVisible();
-            await expect(dock.getByText("本页没有待处理的群组请求", { exact: true })).toBeVisible();
-            await dock.getByRole("button", { name: "下一页", exact: true }).click();
-          }
-        };
-        await findOldApproval();
+        await requests.click();
         await expect(dock).toContainText(topic.title);
         await expect(dock).toContainText("确认查看发布日志");
         await expect(dock).not.toContainText("私聊审批");
@@ -60,7 +53,7 @@ for (const phone of [false, true]) {
         await dock.getByRole("button", { name: "打开事项来源", exact: true }).click();
         await expect(page.getByRole("heading", { name: topic.title, exact: true, level: 1 })).toBeVisible();
         await expect(page.locator(`[data-message-id="${earlier.id}"]`)).toBeInViewport();
-        await findOldApproval();
+        await requests.click();
         await dock.getByRole("button", { name: "允许此次", exact: true }).click();
         await expect.poll(async () => await hub.store.db.get<{ id: string }>(
           "SELECT json_extract(params_json,'$.messageId') AS id FROM action_deliveries WHERE conversation_id=? AND bot_id='lead'",

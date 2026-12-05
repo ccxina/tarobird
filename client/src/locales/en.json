@@ -43,7 +43,6 @@
   "群组待处理请求": "Pending group requests",
   "关闭待处理请求": "Close pending requests",
   "选择请求": "Select a request",
-  "本页没有待处理的群组请求": "No pending group requests on this page",
   "当前没有待处理的群组请求": "No pending requests in this room",
   "成员会话有待处理请求": "Pending request in member session",
   "由 {0} 提问": "Question from {0}",
