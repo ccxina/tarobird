@@ -7957,6 +7957,7 @@
   "选择目标节点，按 Enter 完成连线，或按 Esc 取消。": "Focus the target node and press Enter to connect, or press Esc to cancel.",
   "工作流画布": "Workflow canvas",
   "无法写入 Team work 本地存储。请检查此设备的存储空间后重试。": "Could not write to Team work local storage. Check your device storage and try again.",
+  "本机已结束 Team work 运行，正在等待主机确认。": "This device finished the Team work run and is waiting for the host to confirm it.",
   "本次 Team work 运行记录未能保存到本地存储。": "This Team work run could not be saved to local storage.",
   "保存工作流失败": "Failed to save workflow",
   "请输入工作流名称": "Please enter a workflow name",

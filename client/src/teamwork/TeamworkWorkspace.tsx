@@ -90,9 +90,11 @@ import {
 import {
   createTeamworkWorkflow,
   deleteTeamworkDraft,
+  hasPendingTeamworkRunWrite,
   isRemoteTeamwork,
   listTeamworkWorkflows,
   readTeamworkDetail,
+  subscribeTeamworksChanged,
   type TeamworkStorageTarget,
   TeamworkLocalStorageError,
   mergeTeamworkBindings,
@@ -265,6 +267,8 @@ export function TeamworkWorkspace({
   const [activeRun, setActiveRun] = useState<TeamworkRun | undefined>(undefined);
   const [runHistory, setRunHistory] = useState<TeamworkRun[]>([]);
   const [runStorageFailure, setRunStorageFailure] = useState(false);
+  const [pendingRunSync, setPendingRunSync] = useState<{ target: TeamworkStorageTarget; workflowId: string }>();
+  const runSyncPending = pendingRunSync?.target === target && pendingRunSync.workflowId === currentWorkflow?.id;
   const runningRun = runHistory.find(runIsActive) ?? (runIsActive(activeRun) ? activeRun : undefined);
   const workflowIsExecuting = currentWorkflow && teamworkRuntime.isRunning(target, currentWorkflow.id);
   const running = !!runningRun || !!workflowIsExecuting;
@@ -299,6 +303,21 @@ export function TeamworkWorkspace({
       unsubRuntime();
       unsubBind();
     };
+  }, [currentWorkflow?.id, target]);
+
+  useEffect(() => {
+    const workflowId = currentWorkflow?.id;
+    if (!workflowId || !isRemoteTeamwork(target)) return;
+    let generation = 0;
+    const refreshPending = () => {
+      const current = ++generation;
+      void hasPendingTeamworkRunWrite(target, workflowId).then(pending => {
+        if (current === generation) setPendingRunSync(pending ? { target, workflowId } : undefined);
+      });
+    };
+    const unsubscribe = subscribeTeamworksChanged(refreshPending);
+    refreshPending();
+    return () => { generation++; unsubscribe(); };
   }, [currentWorkflow?.id, target]);
 
   useEffect(() => {
@@ -1377,6 +1396,12 @@ export function TeamworkWorkspace({
       {runStorageFailure && (
         <div className="teamwork-perm-bar" role="alert">
           {t("本次 Team work 运行记录未能保存到本地存储。")}
+        </div>
+      )}
+
+      {runSyncPending && (
+        <div className="teamwork-perm-bar" role="status">
+          {t("本机已结束 Team work 运行，正在等待主机确认。")}
         </div>
       )}
 
