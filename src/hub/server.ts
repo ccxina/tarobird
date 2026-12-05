@@ -4291,7 +4291,7 @@ export class HubServer {
             const getRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!getRes.ok) throw new HubError(getRes.error, 409);
             const settings = getRes.settings;
-            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
+            if (settings.catalogStatus === "unavailable" && (settings.engine === "deepseek" || (settings.engine === "antigravity" && input.model))) {
               throw new HubError("model_catalog_unavailable", 409);
             }
             if (!input.model && deepSeekDefaultUnavailable(settings.engine, settings.catalogStatus, settings.choices)) {
@@ -4370,7 +4370,7 @@ export class HubServer {
             const getRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!getRes.ok) throw new HubError(getRes.error, 409);
             const settings = getRes.settings;
-            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
+            if (settings.catalogStatus === "unavailable" && (settings.engine === "deepseek" || settings.engine === "antigravity")) {
               throw new HubError("model_catalog_unavailable", 409);
             }
             if (!settings.choices.some((choice) => choice.id === input.model)) {
@@ -4440,7 +4440,7 @@ export class HubServer {
             const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
             if (!modelRes.ok) throw new HubError(modelRes.error, 409);
             const settings = modelRes.settings;
-            if (settings.engine === "deepseek" && settings.catalogStatus === "unavailable") {
+            if (settings.catalogStatus === "unavailable" && (settings.engine === "deepseek" || (settings.engine === "antigravity" && input.effort))) {
               throw new HubError("effort_catalog_unavailable", 409);
             }
             const supportedEffortsFor = (modelId: string): EffortValue[] => {
@@ -4540,6 +4540,7 @@ export class HubServer {
             if (input.effort) {
               const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
               if (!modelRes.ok) throw new HubError(modelRes.error, 409);
+              if (modelRes.settings.catalogStatus === "unavailable") throw new HubError("effort_catalog_unavailable", 409);
               if (!antigravityPresets(modelRes.settings.choices, effectiveOverrideModel || modelRes.settings.model)
                 .some(preset => preset.effort === input.effort)) throw new HubError("effort_incompatible", 409);
             }
