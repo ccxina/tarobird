@@ -42,6 +42,7 @@ export interface CoreRunState {
   nativeRun?: RunRecord;
   conversationKey: string;
   bridgeChatType?: "private" | "group";
+  groupDiscussion?: boolean;
   status:
     | "running"
     | "delivering"
@@ -109,10 +110,11 @@ const TOOL_OUTPUT_MAX = 1200;
 const TOOL_BODY_TOTAL_MAX = 2500;
 const MAX_BLOCKS = 200;
 
-export function initialCoreRunState(conversationKey: string, bridgeChatType?: "private" | "group"): CoreRunState {
+export function initialCoreRunState(conversationKey: string, bridgeChatType?: "private" | "group", groupDiscussion?: boolean): CoreRunState {
   return {
     conversationKey,
     ...(bridgeChatType ? { bridgeChatType } : {}),
+    ...(groupDiscussion ? { groupDiscussion } : {}),
     status: "running",
     blocks: [],
     reasoning: { content: "", active: false },
@@ -453,7 +455,9 @@ export function renderCoreRunCard(state: CoreRunState, locale: Locale = "zh"): R
   if (state.status === "done" && state.nativeRun) {
     const started = new Set(state.nativeRun.entries.filter(e => e.name === "background_task_started").map(e => e.callId));
     for (const entry of state.nativeRun.entries) if (entry.name === "background_task_finished") started.delete(entry.callId);
-    if (started.size) elements.push(markdownElement(hostT(locale, "本轮回复结束时，仍有 {0} 个后台任务未收到结束回执。后续回报将单独显示。", started.size), "run_background_note"));
+    if (started.size) elements.push(markdownElement(hostT(locale, state.groupDiscussion
+      ? "本轮回复结束时，仍有 {0} 个后台任务未收到结束回执。"
+      : "本轮回复结束时，仍有 {0} 个后台任务未收到结束回执。后续回报将单独显示。", started.size), "run_background_note"));
   }
 
   const answer = state.status === "running" ? "" : terminalCardAnswerText(state, locale);

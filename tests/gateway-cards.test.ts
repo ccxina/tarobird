@@ -17,8 +17,20 @@ import { channelProfile, withChannelProfile } from "../src/gateway/platform-prof
 import { applyCoreEngineEvent, cleanCardText } from "../src/core/card-renderer.js";
 import { deliverCoreResponse } from "../src/core/delivery.js";
 import { renderLarkAccountCard } from "../src/core/account-card.js";
+import { createRunRecord, recordRunEvent } from "../src/core/run-record.js";
 
 describe("Gateway card translation", () => {
+  it("describes unfinished background tasks without promising separate discussion reports", () => {
+    const nativeRun = createRunRecord();
+    recordRunEvent(nativeRun, { type: "background_task_started", taskId: "fixture-task" });
+    const state = applyCoreEngineEvent({ ...initialCoreRunState("lark:test"), nativeRun }, { type: "result", text: "Answer" });
+    const notice = (groupDiscussion: boolean) => withChannelProfile("gateway", () => {
+      const card = JSON.parse(JSON.stringify(renderCoreRunCard({ ...state, groupDiscussion }, "en")));
+      return translateCard(card).elements.find(element => element.id === "run_background_note")?.text;
+    });
+    expect(notice(true)).toBe("When this reply ended, 1 background task(s) had no terminal receipt.");
+    expect(notice(false)).toContain("Follow-up reports appear separately.");
+  });
   it("keeps CommonMark quote emphasis repairs in the App without changing inline or fenced code", () => {
     const text = '卖方主张**“先支付”**，再办理。\n\n`**“原样”**`\n\n~~~text\n**“原样”**\n~~~';
     expect(withChannelProfile("gateway", () => cleanCardText(text))).toBe(text.replace('**“先支付”**', '“**先支付**”'));

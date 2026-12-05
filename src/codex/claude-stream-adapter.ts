@@ -257,6 +257,7 @@ type PendingTurn = {
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   approvalAbortController: AbortController;
   awaitBackgroundAnswer?: boolean;
+  discussionTaskReceipts?: Map<string, { status: string; answeredInTurn: boolean; streamAtReceipt?: ClaudePartialBlock }>;
   abortSignal?: AbortSignal;
   abortHandler?: () => void;
   /** Inactivity watchdog (see armTurnInactivityWatchdog); re-armed on every byte
@@ -1003,6 +1004,7 @@ function parseClaudeTaskOutputTerminal(content: unknown): { taskId: string; stat
 
 // Monitor subscriptions can outlive a discussion and only publish updates.
 const DISCUSSION_ANSWER_TOOLS = new Set(["Bash", "Agent", "Task"]);
+const TERMINAL_DISCUSSION_TASK_STATUS = /^(completed|done|success|succeeded|failed|error|stopped|cancelled|canceled|interrupted|aborted|killed)$/;
 
 function isExplicitBackgroundToolInput(input: unknown): boolean {
   return input !== null
@@ -2602,6 +2604,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         worker.queuedTaskNotifications.push({ entry: pendingEntry, reviewTurn: false });
         return;
       }
+      this.recordForegroundDiscussionReceipt(worker, metadata, task, false);
       worker.pendingTaskNotification = pendingEntry;
       return;
     }
@@ -2634,6 +2637,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         // Delivered inside the prompt's own running turn (Claude started its
         // command and has not completed it): the rest of this turn still
         // answers the prompt. Keep only the ownership metadata, as above.
+        this.recordForegroundDiscussionReceipt(worker, userTaskNotification, task, true);
         worker.pendingTaskNotification = reviewEntry;
         return;
       }
@@ -2892,6 +2896,13 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       }
       const text = sanitizeClaudeUserVisibleText(textParts.join(""));
       if (text) {
+        if (!isClaudeNoResponsePlaceholder(text)) {
+          for (const receipt of worker.pendingTurn.discussionTaskReceipts?.values() ?? []) {
+            // The full assistant frame can repeat text whose stream opened
+            // before the terminal receipt. That is still the earlier draft.
+            receipt.answeredInTurn ||= !receipt.streamAtReceipt || receipt.streamAtReceipt !== worker.pendingTurn.partialText;
+          }
+        }
         worker.pendingTurn.assistantText = appendAssistantText(worker.pendingTurn.assistantText, text);
         if (hasDeliveryTag(text)) {
           worker.pendingTurn.intermediateDeliveryText = appendAssistantText(worker.pendingTurn.intermediateDeliveryText, text);
@@ -3029,6 +3040,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         ? mergeIntermediateDeliveryText(parsed.result, pending.intermediateDeliveryText)
         : appendAssistantText(pending.assistantText, sanitizeClaudeUserVisibleText(pending.partialText?.raw ?? ""));
       const resultText = sanitizeClaudeUserVisibleText(rawResultText);
+      if (!sendNowCut && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) && !pending.abortSignal?.aborted) {
+        this.collectForegroundDiscussionReceipts(worker, pending);
+      }
       // A direct-result turn has no streamed answer block. When an init warning
       // created one, seed the actual result explicitly so the run card cannot
       // finish showing only the warning.
@@ -3144,7 +3158,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const reviewStatus = parsed.is_error ? "failed" : resultMetadata.status ?? pendingNotification?.status ?? resultTask?.status;
     // Only a terminal outcome for an owned task can stand in for a discussion
     // answer. Origin alone can also label progress and partial monitor reviews.
-    const discussionUpdate = discussionOwned && !/^(completed|done|success|succeeded|failed|error|stopped|cancelled|canceled|interrupted|aborted|killed)$/.test(reviewStatus ?? "");
+    const discussionUpdate = discussionOwned && !TERMINAL_DISCUSSION_TASK_STATUS.test(reviewStatus ?? "");
     if (registeredReview) { delete registeredReview.reviewIdentity; delete registeredReview.reviewInputToken; }
     const metadata = {
       taskId,
@@ -5051,6 +5065,31 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   private retireDiscussionTask(worker: ClaudeWorker, taskId: string): void {
     worker.retiredDiscussionTaskIds.add(taskId);
     while (worker.retiredDiscussionTaskIds.size > 1024) worker.retiredDiscussionTaskIds.delete(worker.retiredDiscussionTaskIds.values().next().value!);
+  }
+
+  private recordForegroundDiscussionReceipt(worker: ClaudeWorker, metadata: ClaudeTaskNotificationMetadata, task: ClaudeBackgroundTask | undefined, injected: boolean): void {
+    const pending = this.activePendingTurn(worker);
+    if (!pending?.awaitBackgroundAnswer || !pending.promptWritten || !worker.nativeTurnOpen || worker.taskNotificationTurnActive
+      || worker.stopFence?.openTurn || !task?.discussionAnswerTask || task.turnId !== pending.turnId
+      || task.onEngineEvent !== pending.onEngineEvent || !metadata.taskId || !metadata.status || metadata.isMonitorEvent
+      || !TERMINAL_DISCUSSION_TASK_STATUS.test(metadata.status)) return;
+    const receipts = pending.discussionTaskReceipts ??= new Map();
+    const receipt = receipts.get(metadata.taskId);
+    // A native user notification is already part of this command. With the
+    // older system-only frame, look for a fresh foreground answer after it.
+    if (receipt) receipt.answeredInTurn ||= injected;
+    else receipts.set(metadata.taskId, { status: metadata.status, answeredInTurn: injected, streamAtReceipt: pending.partialText });
+  }
+
+  private collectForegroundDiscussionReceipts(worker: ClaudeWorker, pending: PendingTurn): void {
+    for (const [taskId, receipt] of pending.discussionTaskReceipts ?? []) {
+      const streamedAnswer = pending.partialText?.visible.trim() && pending.partialText !== receipt.streamAtReceipt;
+      if (!receipt.answeredInTurn && !streamedAnswer) continue;
+      this.settleCollectedTask(worker, { taskId, status: receipt.status });
+      if (worker.pendingTaskNotification?.taskId === taskId) worker.pendingTaskNotification = null;
+      worker.queuedTaskNotifications = worker.queuedTaskNotifications.filter(({ entry }) => entry.taskId !== taskId);
+    }
+    pending.discussionTaskReceipts = undefined;
   }
 
   private discussionAnswerTasks(worker: ClaudeWorker, pending: PendingTurn): string[] {

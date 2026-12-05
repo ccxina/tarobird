@@ -118,7 +118,7 @@ describe("group discussions through the real Hub and Gateways", () => {
     return (await hub.groupDiscussions.view("owner", conversationId)).run!;
   }
 
-  it.each(["completion", "end"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
+  it.each(["completion", "inline completion", "inline injection", "end"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
     const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
     const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
     const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native });
@@ -150,32 +150,59 @@ describe("group discussions through the real Hub and Gateways", () => {
       await hub.groupDiscussions.start("owner", chat.id, { requestId: "slow-discussion", revision, text: "Wait before replying" });
       await vi.waitFor(() => expect(stdin).toHaveBeenCalledTimes(1), { timeout: 20_000 });
       const interim = "Still waiting on a background tool.";
+      const answer = "The wait finished.";
+      const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
+      const inline = outcome === "inline completion" || outcome === "inline injection";
+      const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
+      if (outcome === "inline injection") {
+        send({ type: "command_lifecycle", command_uuid: command, state: "started" });
+        send({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] });
+      }
       send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 40" } }] } });
       send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
         message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
-      send({ type: "assistant", message: { content: [{ type: "text", text: interim }] } });
-      send({ type: "result", result: interim });
+      const terminal = { type: "system", subtype: "task_notification", task_id: "slow-bash", tool_use_id: "slow-tool", status: "completed" };
+      if (outcome === "inline completion") send(terminal);
+      if (outcome === "inline injection") {
+        send({ type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification><task-id>slow-bash</task-id><status>completed</status></task-notification>" } });
+      } else {
+        // A full assistant frame can replay a draft streamed before the task
+        // completed. It is not a fresh answer based on the terminal receipt.
+        if (outcome === "completion") {
+          send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
+          send(terminal);
+        }
+        send({ type: "assistant", message: { content: [{ type: "text", text: inline ? finalAnswer : interim }] } });
+      }
+      send({ type: "result", user_message_uuid: command, result: inline ? finalAnswer : interim });
       await until(async () => waiting || reports().length > 0);
-      await until(async () => ["beta", "gamma"].every(id => calls.get(id)?.length === 1) && channels.slice(1).every(channel => !channel.isBusy()));
       const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
       const own = active.steps.find(step => step.botId === "alpha")!;
-      expect(active.status).toBe("running");
-      expect(own.result).toBeUndefined();
-      expect(reports()).toHaveLength(0);
-      review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
-      if (outcome === "end") await hub.groupDiscussions.control("owner", chat.id, active.id, { requestId: "end-slow", revision: active.revision, action: "end" });
-      const answer = "The wait finished.";
-      if (outcome === "end") {
-        await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
-        await finished(chat.id);
+      if (inline) {
+        expect(waiting).toBe(false);
+      } else {
+        await until(async () => ["beta", "gamma"].every(id => calls.get(id)?.length === 1) && channels.slice(1).every(channel => !channel.isBusy()));
+        const current = (await hub.groupDiscussions.view("owner", chat.id)).run!;
+        expect(current.status).toBe("running");
+        expect(current.steps.find(step => step.id === own.id)?.result).toBeUndefined();
+        expect(reports()).toHaveLength(0);
+        review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
+        if (outcome === "end") {
+          await hub.groupDiscussions.control("owner", chat.id, current.id, { requestId: "end-slow", revision: current.revision, action: "end" });
+          await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
+          await finished(chat.id);
+        }
       }
-      review("<status>completed</status>", `${answer}${stance({ stance: "abstain", summary: "Finished" })}`);
+      review("<status>completed</status>", finalAnswer);
       const run = await finished(chat.id);
       review("<event>Monitor expired</event>", `Duplicate status.${stance({ stance: "abstain", summary: "Already delivered" })}`);
+      send(terminal);
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: "slow-bash", result: "Duplicate terminal answer." });
+      await finished(chat.id);
       const replies = (await messages(chat.id)).filter(message => message.authorId === "alpha");
       const bodies = replies.map(message => blocksText(message.blocks));
       const final = run.steps.find(step => step.id === own.id)!;
-      if (outcome === "completion") {
+      if (outcome !== "end") {
         expect(final).toMatchObject({ result: "answered", text: answer, stance: { kind: "abstain", summary: "Finished" } });
         expect(reports()).toEqual([{ method: "groupDiscussion.report", payload: expect.objectContaining({ messageId: own.inputMessageId, turnId: own.id, text: answer }) }]);
         expect(replies.filter((_, index) => bodies[index]!.includes(answer)).map(reply => reply.replyTo)).toEqual([own.inputMessageId]);
@@ -185,7 +212,7 @@ describe("group discussions through the real Hub and Gateways", () => {
         expect(reports()).toHaveLength(0);
         expect(bodies.join("\n")).not.toContain(answer);
       }
-      expect(JSON.stringify(publications)).not.toMatch(/group_stance|Monitor update|Duplicate status/);
+      expect(JSON.stringify(publications)).not.toMatch(/group_stance|Monitor update|Duplicate status|Duplicate terminal answer/);
       expect(calls.get("alpha")).toHaveLength(1);
     } finally {
       await adapter.destroy();
