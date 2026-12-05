@@ -340,7 +340,7 @@ function RunSteers({ steers, connection }: { steers: readonly Message[]; connect
   const locale = useLocale();
   return <ol className="run-steers" aria-label={t("本轮补充")}>
     {steers.map(steer => <li key={steer.id} className="run-steer" tabIndex={0} data-steer-message-id={steer.id}>
-      <div className="run-steer-meta"><CornerDownRight size={13} aria-hidden="true"/><span>{t("补充")}</span><time>{formatMessageTime(steer.createdAt, locale, true)}</time></div>
+      <div className="run-steer-meta"><CornerDownRight size={13} aria-hidden="true"/><span>{t("补充")}</span>{connection.state.user && steer.authorId !== connection.state.user.id && <bdi>{steer.authorId}</bdi>}<time>{formatMessageTime(steer.createdAt, locale, true)}</time></div>
       <MessageContent message={steer} connection={connection}/>
     </li>)}
   </ol>;

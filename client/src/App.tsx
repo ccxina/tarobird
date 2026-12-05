@@ -1160,6 +1160,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         if (!current || !latest || latest.target !== focusTarget || latest.released || latest.settled) return;
         const row = historyRows.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(targetId)}"]`);
         if (row) {
+          const input = targetId !== focusTarget.messageId && row.querySelector<HTMLElement>(`[data-steer-message-id="${CSS.escape(focusTarget.messageId!)}"]`);
+          if (input) {
+            const rect = input.getBoundingClientRect(), vp = current.getBoundingClientRect();
+            if (rect.top < vp.top || rect.bottom > vp.bottom) current.scrollTop += rect.top - vp.top - current.clientHeight / 3;
+            latest.settled = true;
+            return;
+          }
           const rect = row.getBoundingClientRect(), vp = current.getBoundingClientRect();
           if (rect.bottom > vp.top + 8 && rect.top < vp.bottom - 8) { latest.settled = true; return; }
         }

@@ -1,35 +1,24 @@
+import { runSteerMarksSchema, type RunSteerMark } from "../../src/client-protocol/run-steer-marks.js";
 import { nativeRun } from "../../src/client-protocol/run.js";
 import type { Block, Message } from "../../src/client-protocol/index.js";
 
 type SteeringBlock = Extract<Block, { type: "steering" }>;
 
-/** The turn an owner's steer went into, when it is still part of that turn.
- * Only the Hub's record of the turn that took it counts; never a guess by time. */
-function steerTurn(message: Message): { block: SteeringBlock; sourceMessageId: string } | undefined {
-  if (message.authorType !== "user" || message.status === "deleted" || message.botSource || message.forwardedFrom || message.groupDiscussion) return undefined;
-  const block = message.blocks.find((candidate): candidate is SteeringBlock => candidate.type === "steering");
-  if (!block || block.outcome !== "accepted" || !block.sourceMessageId || block.sourceMessageId === message.id) return undefined;
-  // A later withdrawal or drop stays in the same place, in sending order, and
-  // its own receipt says so: the turn's inputs read in the order they were sent.
-  return { block, sourceMessageId: block.sourceMessageId };
+type CardBlock = Extract<Block, { type: "card" }>;
+
+function steerControl(message: Message): SteeringBlock | undefined {
+  if (message.authorType !== "user" || message.status === "deleted" || message.botSource || message.forwardedFrom || message.groupDiscussion) return;
+  return message.blocks.find((block): block is SteeringBlock => block.type === "steering");
 }
 
-/** A Bot's foreground reply card of a turn (not a background or sub-agent record). */
-function isRunReply(message: Message): boolean {
-  return message.authorType === "bot" && message.status !== "deleted" && !message.forwardedFrom && !message.botSource && !!message.replyTo
-    && message.blocks.some(block => block.type === "card" && block.extra?.nativeRun !== undefined && block.extra.scopedRun === undefined && !!nativeRun(block));
+function readMarks(block: CardBlock): RunSteerMark[] {
+  if (!block.extra?.runSteerMarks) return [];
+  const marks = runSteerMarksSchema.safeParse(block.extra.runSteerMarks);
+  return marks.success ? marks.data : [];
 }
 
-/** Steer request ids the host recorded as taken while this reply card was the live one. */
-function markedSteers(message: Message): string[] {
-  const ids: string[] = [];
-  for (const block of message.blocks) {
-    const marks = block.type === "card" ? block.extra?.runSteerMarks : undefined;
-    if (Array.isArray(marks)) for (const mark of marks) {
-      if (mark && typeof mark === "object" && !Array.isArray(mark) && typeof mark.requestId === "string") ids.push(mark.requestId);
-    }
-  }
-  return ids;
+function matchesInput(mark: RunSteerMark, message: Message, control: SteeringBlock): boolean {
+  return mark.requestId === message.clientMsgId && (!mark.userId || mark.userId === message.authorId) && (!mark.targetId || mark.targetId === control.targetId);
 }
 
 export type RunSteerFold = {
@@ -50,27 +39,46 @@ export type RunSteerFold = {
  */
 export function foldRunSteers(messages: Message[], enabled = true): RunSteerFold {
   if (!enabled) return { messages, byCard: new Map(), anchors: new Map() };
-  const cards = new Map<string, Message[]>();
+  const cards = new Map<string, { message: Message; marks: RunSteerMark[] }[]>();
+  const exact = new Map<string, Message | null>();
   for (const message of messages) {
-    if (!isRunReply(message)) continue;
-    const key = `${message.authorId}\u0000${message.replyTo}`;
+    if (message.authorType !== "bot" || message.status === "deleted" || !message.replyTo || message.forwardedFrom || message.botSource) continue;
+    const block = message.blocks.find((b): b is CardBlock => b.type === "card" && !!b.extra?.nativeRun && b.extra.scopedRun === undefined && !!nativeRun(b));
+    if (!block) continue;
+    const marks = readMarks(block);
+    const key = JSON.stringify([message.conversationId, message.authorId, message.replyTo]);
+    const card = { message, marks };
     const list = cards.get(key);
-    if (list) list.push(message); else cards.set(key, [message]);
+    if (list) list.push(card); else cards.set(key, [card]);
+    for (const mark of marks) {
+      if (!mark.userId || !mark.targetId) continue;
+      const input = JSON.stringify([message.conversationId, message.authorId, mark.userId, mark.targetId, mark.requestId]);
+      if (!exact.has(input)) exact.set(input, message);
+      else if (exact.get(input)?.id !== message.id) exact.set(input, null);
+    }
   }
   const byCard = new Map<string, Message[]>(), anchors = new Map<string, string>();
   if (cards.size) for (const message of messages) {
-    const turn = steerTurn(message);
-    if (!turn) continue;
-    const replies = cards.get(`${turn.block.botId}\u0000${turn.sourceMessageId}`);
-    if (!replies?.length) continue;
-    // A turn can have more than one reply card (an answered question card
-    // continues below it). The host records which card was live when it took
-    // the steer; without that record, the one current when it was sent.
-    let card = message.clientMsgId ? replies.find(reply => markedSteers(reply).includes(message.clientMsgId!)) : undefined;
-    if (!card) {
-      for (const reply of replies) if (reply.createdAt <= message.createdAt) card = reply;
-      if (!card) continue;
+    const control = steerControl(message);
+    if (!control || control.outcome === "rejected" || control.sourceMessageId === message.id) continue;
+    let card: Message | undefined;
+    if (control.outcome === "accepted" && control.sourceMessageId) {
+      const replies = cards.get(JSON.stringify([message.conversationId, control.botId, control.sourceMessageId]));
+      if (!replies) continue;
+      // Older hosts only marked the request ID. Use those marks exclusively
+      // inside the turn already identified by its accepted receipt.
+      card = replies.find(reply => reply.marks.some(mark => matchesInput(mark, message, control)))?.message;
+      if (!card) for (const reply of replies) if (reply.message.createdAt <= message.createdAt) card = reply.message;
+    } else {
+      // A gateway reply can time out after the engine has already taken the
+      // input. Require both a durable engine receipt and a unique full identity.
+      const taken = control.application?.status === "applied" || control.application?.status === "absorbed"
+        || control.nativeInput?.state === "dequeued" || control.nativeInput?.state === "received";
+      if (!taken || !message.clientMsgId) continue;
+      const marked = exact.get(JSON.stringify([message.conversationId, control.botId, message.authorId, control.targetId, message.clientMsgId]));
+      if (marked && (!control.sourceMessageId || control.sourceMessageId === marked.replyTo)) card = marked;
     }
+    if (!card) continue;
     const list = byCard.get(card.id);
     if (list) list.push(message); else byCard.set(card.id, [message]);
     anchors.set(message.id, card.id);

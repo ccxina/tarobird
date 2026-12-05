@@ -72,6 +72,24 @@ describe("owner steers inside the reply card of their turn", () => {
     const messages = [prompt("p1", 1), first, reply("r2", "p1", 5), { ...steer("late", 6), clientMsgId: "req_late" }];
     expect(foldRunSteers(messages).byCard.get("r1")?.map(m => m.id)).toEqual(["late"]);
   });
+  it("places a timed-out but applied input using the exact identity of its host mark", () => {
+    const first = reply("one", "p1", 1), second = reply("two", "p2", 2);
+    const block = first.blocks[0] as Extract<Block, { type: "card" }>;
+    block.extra!.runSteerMarks = [{ requestId: "req", targetId: "target", userId: "owner", beforeText: 1 }];
+    const uncertain = { ...steer("s", 3, { sourceMessageId: undefined, outcome: "unknown", application: { status: "applied", via: "fold" } }), clientMsgId: "req" };
+    expect(foldRunSteers([first, second, uncertain]).anchors.get("s")).toBe("one");
+    for (const [property, value] of [["authorId", "another"], ["clientMsgId", "other"], ["conversationId", "elsewhere"]]) {
+      expect(foldRunSteers([first, { ...uncertain, [property]: value }]).anchors.size).toBe(0);
+    }
+    for (const changes of [{ targetId: "other" }, { botId: "other" }, { sourceMessageId: "p2" }, { outcome: "rejected" as const }, { application: undefined }]) {
+      const input = { ...uncertain, blocks: uncertain.blocks.map(b => b.type === "steering" ? { ...b, ...changes } : b) };
+      expect(foldRunSteers([first, input]).anchors.size).toBe(0);
+    }
+    (second.blocks[0] as Extract<Block, { type: "card" }>).extra!.runSteerMarks = block.extra!.runSteerMarks;
+    expect(foldRunSteers([first, second, uncertain]).anchors.size).toBe(0);
+    block.extra!.runSteerMarks = [{ requestId: "req", beforeText: 1 }];
+    expect(foldRunSteers([first, uncertain]).anchors.size).toBe(0);
+  });
   it("does not use a background or plain text reply as the turn's card", () => {
     const plain: Message = { ...reply("plain", "p1", 2), blocks: [{ type: "text", text: "普通回复" }] };
     const messages = [prompt("p1", 1), plain, steer("s1", 3)];
