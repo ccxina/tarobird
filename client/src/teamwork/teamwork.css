@@ -570,6 +570,9 @@
 .teamwork-node.is-animating-layout {
   transition: left 360ms cubic-bezier(0.22, 1, 0.36, 1), top 360ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, border-color 180ms ease;
 }
+.teamwork-node.is-dragging {
+  z-index: 9;
+}
 .teamwork-node:hover {
   border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.085);

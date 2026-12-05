@@ -37,6 +37,55 @@ test.describe("Team work edges", () => {
     await expect(relation).toHaveValue("auto");
   });
 
+  for (const end of ["release outside the stage", "cancel"]) {
+    test(`card drag previews attached edges until ${end}`, async ({ page }) => {
+      await page.goto(`${baseUrl}?layout=row`);
+      const card = page.locator('.teamwork-node[data-node-id="b"]');
+      const skipEdge = page.locator('.teamwork-edge-group[data-from="c"][data-to="a"] .teamwork-edge-path');
+      const skipLabel = page.locator(".teamwork-edge-pill").last();
+      const labelPosition = () => skipLabel.evaluate(label => [label.style.left, label.style.top]);
+      await expect(skipEdge).toHaveAttribute("d", /[CQ]/);
+      const initialPath = await skipEdge.getAttribute("d");
+      const initialLabel = await labelPosition();
+      const header = (await card.locator(".teamwork-node-head").boundingBox())!;
+      const x = header.x + 30;
+      const y = header.y + 8;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      for (const dy of [65, 160, 240]) {
+        const oldTop = await card.evaluate(element => element.style.top);
+        await page.mouse.move(x, y + dy);
+        await expect.poll(() => card.evaluate(element => element.style.top)).not.toBe(oldTop);
+        expect(await skipEdge.getAttribute("d")).toBe(initialPath);
+        expect(await labelPosition()).toEqual(initialLabel);
+        // Check both the outgoing start and the incoming arrow on the moving card.
+        const portDistances = await card.evaluate(element => {
+          const ports = [...element.querySelectorAll(".teamwork-port")].map(port => port.getBoundingClientRect());
+          return [...document.querySelectorAll<SVGPathElement>(
+            '.teamwork-edge-group[data-from="b"] .teamwork-edge-path, .teamwork-edge-group[data-to="b"] .teamwork-edge-path',
+          )].map(path => {
+            const outgoing = path.parentElement!.getAttribute("data-from") === "b";
+            const point = path.getPointAtLength(outgoing ? 0 : path.getTotalLength()).matrixTransform(path.getScreenCTM()!);
+            return Math.min(...ports.map(port => Math.abs(
+              Math.hypot(point.x - port.x - port.width / 2, point.y - port.y - port.height / 2) - port.width / 2,
+            )));
+          });
+        });
+        expect(portDistances).toHaveLength(2);
+        for (const distance of portDistances) expect(distance).toBeLessThan(3);
+      }
+      if (end === "cancel") {
+        await page.evaluate(() => window.dispatchEvent(new PointerEvent("pointercancel")));
+      } else {
+        await page.mouse.move(2, 2);
+      }
+      await page.mouse.up();
+      // With B out of the way, the full layout can now route C→A in a straight line.
+      await expect(skipEdge).toHaveAttribute("d", /^M [^A-Z]+ L [^A-Z]+$/);
+      expect(await labelPosition()).not.toEqual(initialLabel);
+    });
+  }
+
   for (const layout of ["row", "stack", "fan", "ring"]) {
     test(`${layout}: every edge joins two port circles, passes no other card, and its label covers nothing`, async ({ page }, info) => {
       await page.goto(`${baseUrl}?layout=${layout}`);
