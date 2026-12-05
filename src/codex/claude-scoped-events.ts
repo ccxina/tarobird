@@ -9,6 +9,8 @@ export type ClaudeScope = {
   scope: RunScope; rootScope?: RunScope; owner: ClaudeScopeOwner;
   taskId?: string; background: boolean; launchedDetached: boolean; closed: boolean;
   tools: Set<string>;
+  streamMessageId?: string;
+  streamBlockIndex?: number;
   partialBlocks: Map<number, Partial>;
   seenFrames: Set<string>; deliveries: Set<Promise<void>>;
 };
@@ -109,12 +111,18 @@ export class ClaudeScopedEvents {
       while (state.seenFrames.size > 256) state.seenFrames.delete(state.seenFrames.values().next().value!);
     }
     if (frame.type === "stream_event") {
-      const e = frame.event as { type?: string; index?: number; content_block?: { type?: string; text?: string; thinking?: string }; delta?: { type?: string; text?: string; thinking?: string } } | undefined;
-      if (e?.type === "message_start") { state.partialBlocks.clear(); return; }
+      const e = frame.event as { type?: string; index?: number; message?: { id?: string }; content_block?: { type?: string; text?: string; thinking?: string }; delta?: { type?: string; text?: string; thinking?: string } } | undefined;
+      if (e?.type === "message_start") {
+        state.streamMessageId = e.message?.id;
+        state.streamBlockIndex = undefined;
+        state.partialBlocks.clear();
+        return;
+      }
       if (!e || !Number.isSafeInteger(e.index) || e.index! < 0) return;
+      const index = e.index!;
+      if (e.type === "content_block_start") state.streamBlockIndex = index;
       const kind = e.type === "content_block_start" ? e.content_block?.type : e.delta?.type === "text_delta" ? "text" : e.delta?.type === "thinking_delta" ? "thinking" : undefined;
       if (kind !== "text" && kind !== "thinking") return;
-      const index = e.index!;
       if (e.type === "content_block_start") {
         if (state.partialBlocks.size >= 64 && !state.partialBlocks.has(index)) return;
         const used = [...state.partialBlocks.entries()].reduce((sum, [id, part]) => sum + (id === index ? 0 : part.raw.length), 0);
@@ -136,22 +144,28 @@ export class ClaudeScopedEvents {
     }
     const content = Array.isArray(frame.message?.content) ? frame.message.content.filter(item => item && typeof item === "object") : [];
     if (frame.type === "assistant") {
+      const matchesStream = !state.streamMessageId || !frame.message?.id || state.streamMessageId === frame.message.id;
+      // Claude emits individual completed blocks as singleton assistant frames.
+      // Their array position is zero even when the stream index is higher.
+      const singletonIndex = content.length === 1 ? state.streamBlockIndex : undefined;
       for (const [index, item] of content.entries()) {
         if (item.type === "text" || item.type === "thinking") {
           const raw = item.type === "text" ? item.text : item.thinking;
           if (typeof raw !== "string") continue;
-          const streamed = state.partialBlocks.get(index);
+          const streamed = matchesStream ? state.partialBlocks.get(singletonIndex ?? index) : undefined;
           const partial = streamed?.kind === item.type ? streamed.visible : undefined, complete = this.helpers.sanitize(raw);
           const continued = !!partial && complete.startsWith(partial);
           const text = continued ? complete.slice(partial!.length) : complete;
-          state.partialBlocks.delete(index);
           if (text) this.emit(state, { type: item.type === "text" ? "assistant_text" : "thinking", text, delta: continued });
         } else if (item.type === "tool_use" && typeof item.name === "string") {
           if (typeof item.id === "string") this.registerDelegate(item.id, item.name, item.input, state.owner, state);
           this.emit(state, { type: "tool_use", toolName: item.name, toolInput: item.input, ...(typeof item.id === "string" ? { toolUseId: item.id } : {}) });
         }
       }
-      state.partialBlocks.clear();
+      if (matchesStream) {
+        if (singletonIndex === undefined) state.partialBlocks.clear();
+        else state.partialBlocks.delete(singletonIndex);
+      }
     } else if (frame.type === "user") {
       const results = content.filter(item => item.type === "tool_result");
       for (const item of results) {

@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
 import { EngineNativeInputUnsentError, type AppPlatformTools, type CodexUserMessageInput, type EngineStreamEvent } from "../src/codex/adapter.js";
 import type { NativeInputProgress } from "../src/client-protocol/native-input.js";
+import { createScopedRunPresentation, finishScopedRunPresentation } from "../src/core/scoped-run-presentation.js";
+import type { CoreChannelLike } from "../src/core/types.js";
 import { APP_USER_STOP_REASON } from "../src/runtime/turn-cancellation.js";
 import * as processTree from "../src/codex/process-tree.js";
 
@@ -27,13 +29,13 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 async function until(predicate: () => boolean) { for (let n = 0; n < 400; n++) { if (predicate()) return; await tick(); } throw new Error("fixture did not reach expected frame"); }
 const adapters: ClaudeStreamAdapter[] = [];
 afterEach(async () => { await Promise.all(adapters.splice(0).map(a => a.destroy())); vi.restoreAllMocks(); });
-async function fixture(options: { caps?: string[]; grace?: boolean; timeout?: number; tools?: AppPlatformTools; secondTask?: boolean } = {}) {
+async function fixture(options: { caps?: string[]; grace?: boolean; timeout?: number; tools?: AppPlatformTools; secondTask?: boolean; onOriginalEvent?: CodexUserMessageInput["onEngineEvent"] } = {}) {
   const kill = vi.spyOn(processTree, "killProcessTree").mockImplementation(() => Promise.resolve());
   const child = new Child();
   const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, taskNotificationStartGraceMs: 10_000, turnInactivityTimeoutMs: options.timeout ?? null }); adapters.push(adapter);
   const old: EngineStreamEvent[] = [], current: EngineStreamEvent[] = [], progress: NativeInputProgress[] = [];
   const oldApproval = vi.fn(async () => ({ behavior: "deny" as const })), newApproval = vi.fn(async () => ({ behavior: "deny" as const }));
-  const first = adapter.sendUserMessage(SESSION, { text: "Start background", files: [], appPlatformTools: options.tools, inputOwnerKey: OWNER, onEngineEvent: e => { old.push(e); }, onApprovalRequest: oldApproval });
+  const first = adapter.sendUserMessage(SESSION, { text: "Start background", files: [], appPlatformTools: options.tools, inputOwnerKey: OWNER, onEngineEvent: e => { old.push(e); return options.onOriginalEvent?.(e); }, onApprovalRequest: oldApproval });
   if (options.tools) {
     await until(() => child.controls("initialize").length === 1);
     child.ack(child.controls("initialize")[0], {});
@@ -63,6 +65,86 @@ function modelStarts(child: Child, uuid: string) {
   child.frame({ type: "system", subtype: "status", status: "requesting", user_message_uuids: [uuid] });
   child.frame({ type: "stream_event", user_message_uuid: uuid, event: { type: "message_start", message: { id: "answer", model: "claude-sonnet-5-5" } } });
 }
+
+it("publishes each Claude review block once in the active card and completes before the next prompt", async () => {
+  type Card = {
+    body: { elements: { content: string }[] };
+    appBackgroundTask: { status: string };
+    appRun: { summary: { phase: string } };
+  };
+  const cards = new Map<string, Card>();
+  const channel: CoreChannelLike = {
+    profile: "gateway", stream: vi.fn(), downloadResource: vi.fn(),
+    send: async (_to, input) => {
+      const messageId = `card-${cards.size}`;
+      cards.set(messageId, (input as { card: Card }).card);
+      return { messageId };
+    },
+    updateCard: async (id, card) => { cards.set(id, card as Card); },
+  };
+  const context = { channel, chatId: OWNER, conversationKey: `gateway:${OWNER}`, replyTo: "original-request", locale: "en" as const };
+  const presenter = createScopedRunPresentation(context);
+  const f = await fixture({ grace: true, onOriginalEvent: async event => {
+    if (event.type === "scoped") await presenter.apply(event);
+    if (event.type === "task_notification") await finishScopedRunPresentation(context, event);
+  } });
+  presenter.markForegroundEnded();
+  f.child.init();
+  const stream = (event: object) => f.child.frame({ type: "stream_event", event });
+  const startMessage = (id: string) => stream({ type: "message_start", message: { id } });
+  const finishMessage = () => stream({ type: "message_stop" });
+  const complete = (id: string, ...content: object[]) => f.child.frame({ type: "assistant", message: { id, content } });
+  const startText = (index: number) => stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+  const delta = (index: number, text: string) => stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+  const stopBlock = (index: number) => stream({ type: "content_block_stop", index });
+  const card = () => cards.get("card-0");
+  const body = () => card()?.body.elements.at(-1)?.content;
+  const next = f.adapter.sendUserMessage(SESSION, { text: "Next prompt", files: [], inputOwnerKey: OWNER });
+  void next.catch(() => undefined);
+
+  const sentence = "The sample has been verified.";
+  startMessage("review-progress");
+  stream({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+  stream({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Check the sample" } });
+  complete("review-progress", { type: "thinking", thinking: "Check the sample" });
+  stopBlock(0);
+  startText(1);
+  delta(1, "The sample ");
+  await vi.waitFor(() => expect(body()).toBe("The sample"));
+  delta(1, "has been verified.");
+  complete("review-progress", { type: "text", text: sentence });
+  stopBlock(1);
+  await vi.waitFor(() => expect(body()).toBe(sentence));
+  expect(card()?.appBackgroundTask.status).toBe("running");
+
+  startText(2);
+  delta(2, sentence);
+  complete("review-progress", { type: "text", text: sentence });
+  stopBlock(2);
+  finishMessage();
+  startMessage("review-repeat");
+  complete("review-repeat", { type: "text", text: sentence });
+  finishMessage();
+  startMessage("review-followup");
+  startText(0);
+  delta(0, "Checking");
+  complete("review-followup", { type: "text", text: "Checking the totals." });
+  stopBlock(0);
+  finishMessage();
+  await vi.waitFor(() => expect(body()).toBe([sentence, sentence, sentence, "Checking the totals."].join("\n\n")));
+  expect(f.child.prompts).toHaveLength(1);
+
+  f.child.result("The review is complete.", undefined, true);
+  await vi.waitFor(() => {
+    expect(cards.size).toBe(1);
+    expect(card()?.appBackgroundTask.status).toBe("done");
+    expect(card()?.appRun.summary.phase).toBe("done");
+    expect(body()).toBe("The review is complete.");
+  });
+  await until(() => f.child.prompts.length === 2);
+  f.child.result("Answer to the next prompt.", f.child.prompts[1].uuid);
+  await expect(next).resolves.toMatchObject({ text: "Answer to the next prompt." });
+});
 
 describe("ordinary input during a Claude background review", () => {
   it.each([true, false])("releases a confirmed stop after completed lifecycle, then accepts the next prompt (started frame=%s)", async started => {
