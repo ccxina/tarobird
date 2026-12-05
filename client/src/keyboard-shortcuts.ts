@@ -428,6 +428,16 @@ export type GlobalShortcutRuntimeState = {
 };
 
 let snapshot: KeyboardShortcutMap = readStoredShortcuts();
+let editsDuringReset: Set<ShortcutId> | undefined;
+
+function replaceSnapshot(next: KeyboardShortcutMap): void {
+  if (editsDuringReset) {
+    for (const { id } of SHORTCUT_DEFINITIONS) {
+      if (next[id] !== snapshot[id]) editsDuringReset.add(id);
+    }
+  }
+  snapshot = { ...next };
+}
 let globalRuntime: GlobalShortcutRuntimeState = {
   status: "idle",
   activeBinding: snapshot.show_app,
@@ -466,14 +476,14 @@ function ensureStorageListener(): void {
     if (event.key !== null && event.key !== KEYBOARD_SHORTCUTS_STORAGE_KEY) return;
     const updated = readStoredShortcuts();
     if (!sameMap(snapshot, updated)) {
-      snapshot = updated;
+      replaceSnapshot(updated);
       notify();
     }
   });
 }
 
 function commitShortcuts(next: KeyboardShortcutMap): void {
-  snapshot = { ...next };
+  replaceSnapshot(next);
   if (typeof localStorage !== "undefined") {
     try {
       const custom: Partial<KeyboardShortcutMap> = {};
@@ -500,7 +510,7 @@ export function getGlobalShortcutRuntimeState(): GlobalShortcutRuntimeState {
 export function reloadKeyboardShortcutsFromStorage(): KeyboardShortcutMap {
   const updated = readStoredShortcuts();
   if (!sameMap(snapshot, updated)) {
-    snapshot = updated;
+    replaceSnapshot(updated);
     globalRuntime = { status: "idle", activeBinding: updated.show_app, failedBinding: null };
     notify();
   }
@@ -705,30 +715,57 @@ export async function resetAllKeyboardShortcuts(): Promise<ShortcutUpdateResult>
     const needsGlobalReset = current.show_app !== DEFAULT_KEYBOARD_SHORTCUTS.show_app
       || globalRuntime.status === "failed"
       || globalRuntime.activeBinding !== DEFAULT_KEYBOARD_SHORTCUTS.show_app;
-    if (needsGlobalReset) {
-      pendingGlobalTarget = DEFAULT_KEYBOARD_SHORTCUTS.show_app;
-      let outcome: GlobalShortcutApplyOutcome;
-      try {
-        outcome = await applyGlobalShortcut("show_app", DEFAULT_KEYBOARD_SHORTCUTS.show_app, globalRuntime.activeBinding);
-      } finally {
-        pendingGlobalTarget = null;
-      }
-      if (!outcome.ok) {
-        setGlobalRuntime({
-          status: "failed",
-          activeBinding: outcome.activeBinding,
-          failedBinding: DEFAULT_KEYBOARD_SHORTCUTS.show_app,
-        });
-        return { ok: false, reason: "registration_failed", activeBinding: outcome.activeBinding };
-      }
-      setGlobalRuntime({
-        status: "ok",
-        activeBinding: outcome.activeBinding ?? DEFAULT_KEYBOARD_SHORTCUTS.show_app,
-        failedBinding: null,
-      });
-    }
     const next: KeyboardShortcutMap = { ...DEFAULT_KEYBOARD_SHORTCUTS };
+    if (!needsGlobalReset) {
+      commitShortcuts(next);
+      return { ok: true, shortcuts: next };
+    }
+    const beforeStorage = readStoredShortcuts();
+    const edits = new Set<ShortcutId>();
+    const priorActive = globalRuntime.activeBinding;
+    editsDuringReset = edits;
+    pendingGlobalTarget = next.show_app;
+    pendingGlobalFallback = priorActive;
+    let outcome: GlobalShortcutApplyOutcome;
+    try {
+      outcome = await applyGlobalShortcut("show_app", next.show_app, priorActive);
+    } finally {
+      editsDuringReset = undefined;
+      pendingGlobalTarget = null;
+      pendingGlobalFallback = null;
+    }
+
+    const latest = { ...getKeyboardShortcuts() };
+    const saved = readStoredShortcuts();
+    for (const { id } of SHORTCUT_DEFINITIONS) {
+      // A storage event from another window can arrive after the native reply.
+      if (saved[id] !== beforeStorage[id]) {
+        latest[id] = saved[id];
+        edits.add(id);
+      }
+      if (edits.has(id)) next[id] = latest[id];
+    }
+    if (!outcome.ok) {
+      setGlobalRuntime({
+        status: "failed",
+        activeBinding: outcome.activeBinding,
+        failedBinding: DEFAULT_KEYBOARD_SHORTCUTS.show_app,
+      });
+      return { ok: false, reason: "registration_failed", activeBinding: outcome.activeBinding };
+    }
+
+    // If a later accepted edit uses another action's default, keep that
+    // action's current binding too so reset cannot publish duplicate bindings.
+    for (;;) {
+      const conflict = SHORTCUT_DEFINITIONS.find(({ id }) => next[id] !== latest[id] && findShortcutConflict(id, next[id], next));
+      if (!conflict) break;
+      next[conflict.id] = latest[conflict.id];
+    }
     commitShortcuts(next);
+    const activeBinding = outcome.activeBinding ?? DEFAULT_KEYBOARD_SHORTCUTS.show_app;
+    setGlobalRuntime(activeBinding === next.show_app
+      ? { status: "ok", activeBinding, failedBinding: null }
+      : { status: "failed", activeBinding, failedBinding: next.show_app });
     return { ok: true, shortcuts: next };
   });
 }

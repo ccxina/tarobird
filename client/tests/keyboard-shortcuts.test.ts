@@ -322,6 +322,60 @@ describe("keyboard-shortcuts (#191)", () => {
     expect(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)).toBeNull();
   });
 
+  it.each(["local edit", "other window edit", "edit back to original", "edit that uses another default"] as const)(
+    "preserves the %s during reset and resets compatible untouched fields",
+    async source => {
+      const inApp = { voice_message: "Alt+Shift+B", toggle_side: "Mod+Shift+Y", search_conversation: "Mod+Shift+J" };
+      localStorage.setItem(KEYBOARD_SHORTCUTS_STORAGE_KEY, JSON.stringify({ ...inApp, show_app: "Mod+Shift+U" }));
+      reloadKeyboardShortcutsFromStorage();
+      let entered!: () => void;
+      let release!: () => void;
+      const nativeStarted = new Promise<void>(resolve => { entered = resolve; });
+      const nativeAck = new Promise<void>(resolve => { release = resolve; });
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          __tarobotGlobalShortcutUpdate: async (_action: string, accelerator: string) => {
+            entered();
+            await nativeAck;
+            return { ok: true, registered: true, accelerator };
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      const resetting = resetAllKeyboardShortcuts();
+      await nativeStarted;
+      const expected = source === "edit back to original" ? inApp.toggle_side
+        : source === "edit that uses another default" ? DEFAULT_KEYBOARD_SHORTCUTS.voice_message
+        : "Mod+Shift+X";
+      try {
+        if (source === "other window edit") {
+          // The renderer can receive the native reply before the storage event.
+          localStorage.setItem(KEYBOARD_SHORTCUTS_STORAGE_KEY, JSON.stringify({
+            ...inApp, show_app: "Mod+Shift+U", toggle_side: expected,
+          }));
+        } else {
+          const binding = source === "edit back to original" ? "Mod+Shift+X" : expected;
+          expect((await updateKeyboardShortcut("toggle_side", binding, true)).ok).toBe(true);
+          if (source === "edit back to original") {
+            expect((await updateKeyboardShortcut("toggle_side", expected, true)).ok).toBe(true);
+          }
+        }
+      } finally {
+        release();
+      }
+      const edited = { toggle_side: expected,
+        ...(source === "edit that uses another default" ? { voice_message: inApp.voice_message } : {}),
+      };
+      const shortcuts = { ...DEFAULT_KEYBOARD_SHORTCUTS, ...edited };
+      expect(await resetting).toEqual({ ok: true, shortcuts });
+      expect(reloadKeyboardShortcutsFromStorage()).toEqual(shortcuts);
+      expect(JSON.parse(localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY)!)).toEqual(edited);
+      expect(getGlobalShortcutRuntimeState().activeBinding).toBe(DEFAULT_KEYBOARD_SHORTCUTS.show_app);
+    },
+  );
+
   it("detects runtime overlap when boot global fallback collides with a legally saved in-app shortcut (#191 R7)", () => {
     const saved = { ...DEFAULT_KEYBOARD_SHORTCUTS, show_app: "Mod+Shift+U", toggle_side: "Mod+Shift+T" };
     expect(findGlobalFallbackConflict(saved, { status: "failed", activeBinding: "Mod+Shift+T", failedBinding: "Mod+Shift+U" }, true)).toBe("toggle_side");
