@@ -876,6 +876,16 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+/* Run settings show their whole choice; the row wraps instead when the bar is narrow. */
+.teamwork-command-controls > label {
+  max-width: 100%;
+  min-width: 0;
+}
+.teamwork-command-controls .teamwork-select {
+  max-width: 100%;
+  min-width: 0;
 }
 
 /* Right Slide-Over Drawer (Audit / Legacy Agent Bus) */
