@@ -3159,6 +3159,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         type: "task_notification",
         ...(reviewScope ? { scopeId: reviewScope.scope.id } : {}),
         text,
+        ...(!adopted && !parsed.is_error && !metadata.isMonitorEvent && /^(completed|done|success|succeeded)$/.test(metadata.status ?? "")
+          && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) ? { reviewedAnswer: true } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
         ...(!resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
         sessionId: worker.currentSessionId ?? undefined,
@@ -3186,6 +3188,16 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (!terminal || terminal.taskId !== expectedTaskId) {
       return;
     }
+    const review = worker.taskNotificationTurnActive ? worker.pendingTaskNotification : undefined;
+    const task = worker.backgroundTasks.get(expectedTaskId);
+    if (review?.taskId === expectedTaskId && task && !task.parentToolUseId && task.turnId !== undefined
+      && review.turnId === task.turnId && review.onEngineEvent === task.onEngineEvent) {
+      // TaskOutput inside the task's own review is evidence for the upcoming
+      // reviewed answer. It does not consume or end the review itself.
+      this.emitBackgroundTaskFinished(worker, terminal, task);
+      review.status = terminal.status;
+      return;
+    }
     this.settleCollectedTask(worker, terminal);
   }
 
@@ -3207,6 +3219,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     this.emitEngineEvent(worker, {
       type: "task_notification",
       text: `${task.summary?.trim() || "Background task"}: ${terminal.status}; result collected in the active turn.`,
+      ...(worker.pendingTurn && worker.pendingTurn.turnId === task.turnId && worker.pendingTurn.onEngineEvent === task.onEngineEvent
+        && !worker.taskNotificationTurnActive ? { collectedByTurn: true } : {}),
       sessionId: worker.currentSessionId ?? undefined,
       taskId: terminal.taskId,
       origin: task.turnId !== undefined && task.onEngineEvent ? "bound" : "unattributed",
@@ -3610,7 +3624,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       onApprovalRequest: owner?.onApprovalRequest, ...(childOwner ? { parentToolUseId: childOwner.parentToolUseId } : {}), lastSeenAt: Date.now() };
     worker.backgroundTasks.set(metadata.taskId, task);
     void this.emitEngineEvent(worker, { type: "background_task_started", origin: task.turnId !== undefined && task.onEngineEvent ? "bound" : "unattributed", taskId: metadata.taskId,
-      sessionId: worker.currentSessionId ?? undefined, ...(metadata.summary ? { description: metadata.summary } : {}),
+      sessionId: worker.currentSessionId ?? undefined, ...(metadata.toolUseId ? { toolUseId: metadata.toolUseId } : {}),
+      ...(metadata.summary ? { description: metadata.summary } : {}),
     }, task.onEngineEvent);
   }
 

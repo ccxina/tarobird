@@ -2,6 +2,7 @@ import type { HOST_EN } from "./host-en.js";
 
 /** Japanese Host/Gateway/Core message catalog (Chinese source key -> Japanese text). */
 export const HOST_JA: Record<keyof typeof HOST_EN, string> = {
+  "未确认后台任务的最终结果。请在此对话查看任务进展或随后到达的结果，再决定是否重试此步骤。": "バックグラウンドタスクの最終結果を確認できませんでした。このステップを再試行する前に、この会話で進捗や後から届く結果を確認してください。",
   "暂时无法确认 Antigravity 的模型预设。本轮未执行，请重新读取模型列表后重试。": "Antigravity のモデルプリセットを確認できませんでした。モデル一覧を再読み込みしてから、もう一度お試しください。",
   "Antigravity 当前模型家族不提供所选强度。本轮未执行，请选择可用档位或恢复默认后重试。": "現在の Antigravity モデルファミリーでは、選択した推論強度を使用できません。使用可能な強度を選ぶかデフォルトに戻してから、もう一度お試しください。",
   "请先在当前对话发送一条消息，再使用 OMP Fast Mode。": "OMP Fast Mode を使う前に、この会話でメッセージを送信してください。",

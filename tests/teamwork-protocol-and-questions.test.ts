@@ -372,7 +372,7 @@ describe("Team work headless CLI and Hub runner", () => {
     }
   });
 
-  it("fails a headless node when its delivery hits a runtime limit after emitting draft text", async () => {
+  it.each(["runtime_limit", "incomplete"] as const)("fails a headless node with an authoritative %s outcome after draft text", async outcome => {
     const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-delivery-outcome-"));
     tempDirs.push(dir);
     const store = await HubStore.open(dir);
@@ -397,9 +397,16 @@ describe("Team work headless CLI and Hub runner", () => {
       await store.publishBotMessage("bot_codex", {
         conversationId: conversation.id, replyTo: input.id, blocks: [{ type: "text", text: "Draft before timeout" }],
       });
-      await store.acknowledgeDelivery("bot_codex", input.id, { outcome: "runtime_limit", limitMinutes: 1 });
+      if (outcome === "incomplete") {
+        await store.publishBotMessage("bot_codex", { conversationId: conversation.id, replyTo: input.id, blocks: [{
+          type: "card", elements: [{ type: "markdown", text: "Background review running" }],
+          extra: { scopedRun: { version: 1, id: "review_fixture", revision: 1, phase: "working", startedAt: 1, updatedAt: 2,
+            count: 1, completed: 0, failed: 0, truncated: false } },
+        }] });
+      }
+      await store.acknowledgeDelivery("bot_codex", input.id, { outcome, ...(outcome === "runtime_limit" ? { limitMinutes: 1 } : {}) });
       await expect.poll(async () => (await workflows.detail("owner", workflow.id)).runs[0]).toMatchObject({
-        status: "failed", nodeStates: { [node!.id]: { status: "failed", error: "bot_turn_runtime_limit" } },
+        status: "failed", nodeStates: { [node!.id]: { status: "failed", error: `bot_turn_${outcome}` } },
       });
     } finally {
       runner.close();

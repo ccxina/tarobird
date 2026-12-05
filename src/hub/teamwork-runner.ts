@@ -248,7 +248,10 @@ export class HubTeamworkRunner {
       }
       const deliveryOutcome = parseStoredDeliveryTurnOutcome(delivery?.outcome_json);
       const activeScoped = parsedRows.some(({ blocks }) => hasActiveRunCard(blocks, true));
-      if (deliveryOutcome && !activeScoped && deliveryOutcome.outcome !== "completed") {
+      // An explicitly unfinished workflow reply has no handoff even if the
+      // original chat still has an active review that can report later.
+      if (deliveryOutcome && deliveryOutcome.outcome !== "completed"
+        && (!activeScoped || teamworkTurn && deliveryOutcome.outcome === "incomplete")) {
         throw new Error(`bot_turn_${deliveryOutcome.outcome}`);
       }
       if (!deliveryOutcome || activeScoped) {

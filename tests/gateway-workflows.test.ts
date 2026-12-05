@@ -2,10 +2,13 @@ import type { CodexAdapter, EngineStreamEvent } from "../src/codex/adapter.js";
 import { backgroundTaskNotice } from "../src/client-protocol/background-task.js";
 import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
 import { blocksText, type CardElement, type Message } from "../src/client-protocol/index.js";
 import { notificationPreferencesSchema } from "../src/client-protocol/push.js";
 import { attachGateway } from "../src/gateway/service.js";
@@ -119,6 +122,118 @@ const options = () => ({ stateDir, botId: "alpha", secret, engine: "codex" as co
 async function send(conversationId: string, text: string, clientMsgId: string) { await hub.store.sendMessage("owner", { conversationId, clientMsgId, text, attachments: [], mentions: ["alpha"] }); await until(async () => (await hub.store.pendingForBot("alpha")).length === 0); }
 function buttons(message: Message): CardElement[] { const walk = (elements: CardElement[]): CardElement[] => elements.flatMap((item) => [item, ...walk(item.children ?? [])]); return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((element) => element.type === "button") : []); }
 async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) { return gateway!.transport.onCall!("interaction", { receiptId, conversationId: message.conversationId, messageId: message.id, userId: "owner", actionId: button.actionId!, value: button.value ?? {}, values }); }
+
+it.each([
+  "reviewed", "late start", "unconfirmed", "stopped", "restarted", "ordinary chat",
+] as const)("keeps a Claude background draft out of a two-node Teamwork handoff (%s)", async scenario => {
+  const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
+  const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    kill: () => { child.emit("close", 0); },
+  });
+  const started = vi.fn();
+  child.stdin.on("data", started);
+  const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null });
+  const interim = "The command is still running. I will reply when it finishes.";
+  const deliverable = "Verified deliverable from the background operation.";
+  const readInputs: string[] = [];
+  let engineAnswered = false;
+  const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
+  try {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
+    gateway = await attachGateway({ ...options(), engine: "claude", runtime: createCoreServiceRuntime(), bridge: {
+      handleAuthorizedMessage: async input => {
+        if (input.conversationKey === buildCoreConversationKey(reader.id)) {
+          readInputs.push(input.text);
+          return { text: "Reader finished." };
+        }
+        const result = await adapter.sendUserMessage(fixtureSession, {
+          text: input.text, files: [], onEngineEvent: input.onEngineEvent, abortSignal: input.abortSignal,
+        });
+        engineAnswered = true;
+        return result;
+      },
+    } });
+    const workflow = await hub.teamworks.create("owner", { config: {
+      name: "Two-node fixture", questionPolicy: "auto_resolve",
+      nodes: [author, reader].map((conversation, index) => ({
+        id: index === 0 ? "author" : "reader", kind: "conversation", hostId: "local_fixture",
+        hostPublicKey: hub.auth.publicKey, hostName: "Fixture Host", botId: "alpha", botName: "Fixture Bot",
+        conversationId: conversation.id, x: index * 100, y: 0,
+      })),
+      edges: [{ id: "handoff", fromNodeId: "author", toNodeId: "reader" }],
+    } });
+    const ordinary = scenario === "ordinary chat";
+    const run = ordinary ? undefined : await hub.teamworkRunner.start("owner", workflow.id, { goal: "Produce and consume one artifact" });
+    if (ordinary) await hub.store.sendMessage("owner", { conversationId: author.id, clientMsgId: "ordinary_input", attachments: [],
+      text: "[TAROBIRD_TEAMWORK_AUTONOMOUS] run=fixture node=author policy=auto_resolve\nPlease run the command." });
+    const snapshot = async () => (await hub.teamworks.detail("owner", workflow.id)).runs.find(entry => entry.id === run?.id)!;
+    const replies = async () => (await hub.store.snapshot("owner", author.id)).messages.filter(message => message.authorType === "bot");
+    await until(async () => started.mock.calls.length > 0);
+    const frame = (data: object) => child.stdout.write(JSON.stringify({ session_id: fixtureSession, ...data }) + "\n");
+    const startTask = () => frame({ type: "system", subtype: "task_started", task_id: "author-task", tool_use_id: "call-author", task_type: "local_bash" });
+    frame({ type: "system", subtype: "init" });
+    frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "call-author", name: "Bash", input: { command: "sleep 90", run_in_background: true } }] } });
+    if (scenario !== "late start") startTask();
+    frame({ type: "assistant", message: { content: [{ type: "text", text: interim }] } });
+    frame({ type: "result", subtype: "success", is_error: false, result: interim });
+    await until(async () => engineAnswered);
+    if (scenario === "reviewed" || scenario === "late start") {
+      // Give the Hub time to observe a premature ACK before releasing Claude's review.
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      expect((await snapshot()).nodeStates.author?.status).toBe("running");
+      expect(readInputs).toEqual([]);
+    }
+    if (ordinary) {
+      await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
+      expect((await replies()).some(message => blocksText(message.blocks).includes(interim))).toBe(true);
+    }
+    if (scenario === "late start") startTask();
+    if (scenario === "stopped") {
+      const inputId = (await snapshot()).nodeStates.author?.lastInputMessageId;
+      expect(inputId).toBeDefined();
+      expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, {})).toMatchObject({ status: "stopped" });
+      expect(await gateway.transport.onCall!("stop", { conversationId: author.id, messageId: inputId })).toEqual({ stopped: true });
+      await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
+    }
+    if (scenario === "restarted") {
+      const port = Number(new URL(hub.instanceUrl).port);
+      await hub.close();
+      hub = await HubServer.start({ stateDir: path.join(root, "hub"), port });
+      expect(await snapshot()).toMatchObject({ status: "failed", error: "teamwork_hub_interrupted" });
+    }
+
+    frame({ type: "system", subtype: "task_notification", task_id: "author-task", tool_use_id: "call-author", status: "completed", summary: "Command exited" });
+    if (scenario === "reviewed") {
+      frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "collect", name: "TaskOutput", input: { task_id: "author-task" } }] } });
+      frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "collect", content: "<task_id>author-task</task_id><status>completed</status>" }] } });
+      expect((await snapshot()).nodeStates.author?.status).toBe("running");
+    }
+    frame({ type: "result", subtype: "success", is_error: false, result: scenario === "unconfirmed" ? "" : deliverable,
+      origin: { kind: "task-notification" } });
+    if (scenario === "reviewed" || scenario === "late start") {
+      await until(async () => (await snapshot()).status === "completed");
+      expect((await snapshot()).nodeStates.author?.fullOutput).toBe(deliverable);
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      expect(readInputs[0]).not.toContain(interim);
+    } else if (scenario === "unconfirmed") {
+      await until(async () => (await snapshot()).status === "failed");
+      expect((await snapshot()).nodeStates.author).toMatchObject({ error: "bot_turn_incomplete" });
+      expect((await replies()).some(message => blocksText(message.blocks).includes("final result could not be confirmed"))).toBe(true);
+      expect(readInputs).toEqual([]);
+      return;
+    } else {
+      await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
+      if (run) expect((await snapshot()).status).toBe(scenario === "stopped" ? "stopped" : "failed");
+      expect(readInputs).toEqual([]);
+    }
+    expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+  } finally {
+    await adapter.destroy();
+  }
+}, 15_000);
 
 it.each(["confirm", "cancel", "unsupported"] as const)("honors restart decision %s and preserves queued messages", async decision => {
   const chat = await hub.store.createConversation("owner", ["alpha"], "Restart fixture", "direct");

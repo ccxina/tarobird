@@ -1,0 +1,114 @@
+import { EngineIncompleteResponseError, withFailedTurnUsage, type CodexAdapterResponse, type EngineStreamEvent } from "../codex/adapter.js";
+import type { CoreBridgeLike } from "./types.js";
+
+const REVIEW_WAIT_MS = 120_000;
+const ANSWER_TOOLS = new Set(["Bash", "Agent", "Task"]);
+
+type Notification = Extract<EngineStreamEvent, { type: "task_notification" }>;
+type TurnInput = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
+
+export class TeamworkBackgroundAnswerError extends EngineIncompleteResponseError {
+  constructor() {
+    super("Teamwork background answer unconfirmed", "interrupted");
+  }
+}
+
+/** Use only Claude's owned task receipts for this turn's actual tool calls.
+ * A foreground draft or a command exit alone is not a reviewed deliverable. */
+export async function awaitTeamworkBackgroundAnswer(
+  input: TurnInput,
+  run: (input: TurnInput) => Promise<CodexAdapterResponse>,
+  beginReviewedAnswer: () => void,
+): Promise<CodexAdapterResponse> {
+  const calls = new Map<string, { detached: boolean; taskId?: string }>();
+  const tasks = new Map<string, string>();
+  const reports = new Map<string, Notification>();
+  const consumed = new Set<string>();
+  const deliver = input.onEngineEvent;
+  const signal = input.abortSignal;
+  const pending = () => [...calls.values()].some(call => call.detached || call.taskId !== undefined);
+  let foreground: CodexAdapterResponse | undefined;
+  let waiting = false;
+  let observing = true;
+  let failure = false;
+  let wake: (() => void) | undefined;
+
+  const observe = (event: EngineStreamEvent): void | Promise<void> => {
+    if (event.type === "task_notification" && event.origin === "bound" && event.taskId && consumed.has(event.taskId)) {
+      return deliver?.({ ...event, suppressUserDelivery: true });
+    }
+    if (!observing) return deliver?.(event);
+    if (event.type === "tool_use" && event.toolUseId && ANSWER_TOOLS.has(event.toolName)) {
+      const detached = (event.toolInput as { run_in_background?: unknown } | undefined)?.run_in_background === true;
+      if (!calls.has(event.toolUseId)) calls.set(event.toolUseId, { detached });
+    } else if (event.type === "tool_result" && event.toolUseId && event.isError && !calls.get(event.toolUseId)?.taskId) {
+      calls.delete(event.toolUseId);
+      wake?.();
+    } else if (event.type === "background_task_started" && event.origin === "bound" && event.toolUseId) {
+      const call = calls.get(event.toolUseId);
+      if (call && !call.taskId && !tasks.has(event.taskId) && !reports.has(event.taskId)) {
+        call.taskId = event.taskId;
+        tasks.set(event.taskId, event.toolUseId);
+      }
+    } else if (event.type === "task_notification" && event.origin === "bound" && event.taskId && event.status !== "update") {
+      const callId = tasks.get(event.taskId);
+      if (callId) {
+        calls.delete(callId);
+        tasks.delete(event.taskId);
+        if (event.reviewedAnswer && !event.suppressUserDelivery) {
+          reports.set(event.taskId, event);
+          wake?.();
+          return;
+        }
+        failure ||= !event.collectedByTurn;
+        wake?.();
+      } else if (reports.has(event.taskId)) return;
+    }
+    return deliver?.(event);
+  };
+
+  try {
+    foreground = await run({ ...input, onEngineEvent: observe });
+    signal?.throwIfAborted();
+    if (!failure && pending()) {
+      waiting = true;
+      const sessionId = foreground.sessionId;
+      void Promise.resolve().then(() => deliver?.({ type: "background_review_wait", status: "started", sessionId })).catch(() => undefined);
+      await new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", finish);
+          wake = undefined;
+          resolve();
+        };
+        const timer = setTimeout(finish, REVIEW_WAIT_MS);
+        signal?.addEventListener("abort", finish, { once: true });
+        wake = () => { if (failure || !pending()) finish(); };
+        if (signal?.aborted) finish();
+        else wake();
+      });
+    }
+    signal?.throwIfAborted();
+    if (failure || pending()) throw new TeamworkBackgroundAnswerError();
+    if (!reports.size) return foreground;
+
+    beginReviewedAnswer();
+    for (const taskId of reports.keys()) consumed.add(taskId);
+    return { ...foreground, text: [...reports.values()].map(report => report.text).join("\n\n") };
+  } catch (error) {
+    throw withFailedTurnUsage(error, foreground?.usage);
+  } finally {
+    observing = false;
+    const waitStatus = failure || pending() || signal?.aborted ? "cancelled" : "finished";
+    const deliveries = [...reports].map(([taskId, report]) => Promise.resolve().then(() => deliver?.(
+      { ...report, settlesCurrentTurn: consumed.has(taskId) },
+    )));
+    if (waiting) deliveries.push(Promise.resolve().then(() => deliver?.({ type: "background_review_wait", status: waitStatus, sessionId: foreground?.sessionId })));
+    // On stop or failure, buffered reviews remain visible in the original chat.
+    // On success, the normal answer path delivers their content once.
+    await Promise.allSettled(deliveries);
+    calls.clear();
+    tasks.clear();
+    reports.clear();
+  }
+}
