@@ -618,6 +618,33 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     }
   });
 
+  it("retains the earliest 64 input positions when a reply receives further steers", async () => {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Long-running turn");
+    const runtime = createCoreServiceRuntime();
+    let finish: (() => void) | undefined;
+    gateway = await attachGateway({
+      stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", botId: "alpha", secret, engine: "omp", runtime,
+      bridge: {
+        handleAuthorizedMessage: async input => {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "Working", delta: true });
+          await new Promise<void>(resolve => { finish = resolve; });
+          return { text: "Done" };
+        },
+      },
+    });
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "start_66", text: "Start", attachments: [], mentions: ["alpha"] });
+    try {
+      await until(() => !!finish && !!runtime.activeRuns.get(`lark:${chat.id}`)?.markSteer);
+      const run = runtime.activeRuns.get(`lark:${chat.id}`)!;
+      for (let index = 0; index < 66; index++) {
+        await run.markSteer!({ userId: "owner", targetId: "target", requestId: `input_${index}` });
+      }
+    } finally { finish?.(); }
+    await until(() => !runtime.activeRuns.has(`lark:${chat.id}`));
+    const card = (await visible(chat.id)).find(message => message.authorType === "bot");
+    expect(steerMarksOf(card).map(mark => mark.requestId)).toEqual(Array.from({ length: 64 }, (_, index) => `input_${index}`));
+  });
+
   it("places post-answer output below a blocking AskUserQuestion card and recalls empty pre-ask placeholders", async () => {
     const chat = await hub.store.createConversation("owner", ["alpha"], "Ask card order", "direct");
     const runtime = createCoreServiceRuntime();
