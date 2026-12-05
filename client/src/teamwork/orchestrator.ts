@@ -1,4 +1,6 @@
 import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
+import { backgroundTaskNotice, backgroundTaskStatus } from "../../../src/client-protocol/background-task.js";
+import { engineTaskSnapshotSchema } from "../../../src/client-protocol/engine-tasks.js";
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
 import { anyRun, isRunActive, nativeRun } from "../../../src/client-protocol/run.js";
 import {
@@ -23,6 +25,7 @@ import { TEAMWORK_BACKGROUND_CAPABILITY } from "../../../src/client-protocol/tea
 import { t } from "../i18n.js";
 import { uploadFile } from "../files.js";
 import { nativeQuestionData, type QuestionData } from "../question-draft.js";
+import { queueRequest } from "../prompt-queue-request.js";
 import { checkTeamworkCrossHostPermissions } from "./permissions.js";
 
 function hasActiveRunCard(blocks: readonly Block[]): boolean {
@@ -36,6 +39,14 @@ function hasActiveRunCard(blocks: readonly Block[]): boolean {
 function hasUnconfirmedBackground(blocks: readonly Block[]): boolean {
   return blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"
     && block.elements.some(element => element.id === "run_background_note"));
+}
+
+function isBoundTerminalBackgroundReport(reply: Message): boolean {
+  return reply.status === "complete" && reply.blocks.some(block => {
+    if (block.type !== "card" || backgroundTaskNotice(block)?.origin !== "bound") return false;
+    const status = backgroundTaskStatus(block);
+    return status === "done" || status === "error" || status === "stopped";
+  });
 }
 
 function isQuestionFormMessage(message: Message): boolean {
@@ -1183,7 +1194,27 @@ export class TeamworkOrchestrator {
           hasActiveRunCard(reply.blocks) || hasPendingCardAction(reply.blocks));
         const terminal = replies.some(reply => teamworkReplyFailed(reply) || !!teamworkReplyText(reply) ||
           reply.blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"));
-        if (active || !terminal || replies.some(reply => hasUnconfirmedBackground(reply.blocks))) {
+        let backgroundUnconfirmed = replies.some(reply => hasUnconfirmedBackground(reply.blocks));
+        // An older Host leaves its foreground note in place after sending a
+        // bound follow-up. Verify the selected Bot is no longer working before
+        // reusing a run that previously failed on that note.
+        if (backgroundUnconfirmed && !active && terminal && conn?.state.engineTasksAvailable
+          && targetNode.conversationId && replies.some(isBoundTerminalBackgroundReport)) {
+          const query = new URLSearchParams({ botId: targetNode.botId });
+          const lookup = queueRequest([retryController.signal], 6_000);
+          try {
+            const snapshot = engineTaskSnapshotSchema.parse(await lookup.wait(conn.http(
+              `/api/conversations/${encodeURIComponent(targetNode.conversationId)}/tasks?${query}`, { signal: lookup.signal },
+            )));
+            backgroundUnconfirmed = !snapshot.supported || Boolean(snapshot.recovery)
+              || snapshot.tasks.some(task => task.status === "running" || task.status === "unknown");
+          } catch {
+            retryController.signal.throwIfAborted();
+          } finally {
+            lookup.dispose();
+          }
+        }
+        if (active || !terminal || backgroundUnconfirmed) {
           if (targetNodeId === node.id) throw new Error("teamwork_previous_turn_unconfirmed");
           return;
         }

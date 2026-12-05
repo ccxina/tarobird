@@ -1225,9 +1225,10 @@ export class HubStore {
     // also makes default @-only workers and explicit retries use the same set.
     const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
     await this.saveMessage(message, { teamworkTurn: input.teamworkTurn });
-    if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
+    const recordRoomContext = ordinaryHumanGroup && !activeDiscussion && input.teamworkTurn?.policy !== "auto_resolve";
+    if (recordRoomContext && (policy?.mode === "mentions" || policy?.mode === "designated")) {
       await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
-    } else if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "parallel" || policy && automaticGroupDiscussion(policy.mode) && requestedMentions?.length === 1)) {
+    } else if (recordRoomContext && (policy?.mode === "parallel" || policy && automaticGroupDiscussion(policy.mode) && requestedMentions?.length === 1)) {
       await this.db.run("INSERT INTO group_context_only_posts(message_id) VALUES(?)", [message.id]);
     }
     let workbenchContextOmitted: "history_limit" | undefined;

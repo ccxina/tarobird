@@ -128,8 +128,10 @@ async function send(conversationId: string, text: string, clientMsgId: string) {
 function buttons(message: Message): CardElement[] { const walk = (elements: CardElement[]): CardElement[] => elements.flatMap((item) => [item, ...walk(item.children ?? [])]); return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((element) => element.type === "button") : []); }
 async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) { return gateway!.transport.onCall!("interaction", { receiptId, conversationId: message.conversationId, messageId: message.id, userId: "owner", actionId: button.actionId!, value: button.value ?? {}, values }); }
 
-it("admits an App Teamwork dispatch only from the owner and to the selected member", async () => {
-  const conversation = await hub.store.createConversation("owner", ["alpha"], "Teamwork dispatch", "teamwork_dispatch");
+it.each(["direct", "group"] as const)("admits an App Teamwork dispatch only from the owner and to the selected member (%s)", async type => {
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','Beta',?)", [hashSecret(secret)]);
+  const conversation = await hub.store.createConversation("owner", type === "group" ? ["alpha", "beta"] : ["alpha"],
+    "Teamwork dispatch", "teamwork_dispatch", { type });
   await hub.store.db.run("INSERT INTO users VALUES('member','Member','member')");
   const owner = testDevice("tw_authenticated_owner");
   const member = testDevice("tw_authenticated_member");
@@ -150,6 +152,11 @@ it("admits an App Teamwork dispatch only from the owner and to the selected memb
   expect(messages).toHaveLength(1);
   expect(messages[0]).not.toHaveProperty("teamworkBackground");
   expect(messages[0]).not.toHaveProperty("teamworkTurn");
+  expect(await hub.store.pendingForBot("beta")).toEqual([]);
+  if (type === "group") {
+    expect(await hub.store.db.get("SELECT 1 AS posted FROM group_room_posts WHERE message_id=?", [receipt.messageId]))
+      .toEqual({ posted: 1 });
+  }
 });
 
 it.each([
@@ -174,6 +181,8 @@ it.each([
   let engineAnswered = false;
   let appRun: ReturnType<TeamworkOrchestrator["start"]> | undefined;
   let appOrchestrator: TeamworkOrchestrator | undefined;
+  let appCallbacks: TeamworkOrchestratorCallbacks | undefined;
+  let legacyTaskRunning = true;
   const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
   try {
     await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
@@ -207,9 +216,13 @@ it.each([
       const request = (route: string, init?: RequestInit) =>
         fetch(hub.url + route, { ...init, headers: { Authorization: `Bearer ${token}` } });
       const connection = {
-        state: { status: "online", hostCapabilities: scenario === "App workflow on older Host" ? [] : [TEAMWORK_BACKGROUND_CAPABILITY] },
+        state: { status: "online", engineTasksAvailable: true,
+          hostCapabilities: scenario === "App workflow on older Host" ? [] : [TEAMWORK_BACKGROUND_CAPABILITY] },
         send: (frame: Parameters<typeof hub.store.sendMessage>[1]) => hub.store.sendMessage("owner", frame),
         http: async (route: string, init: RequestInit) => {
+          if (route.includes("/tasks?botId=")) return { supported: true, tasks: legacyTaskRunning
+            ? [{ id: "live_task", label: "Another pending report", kind: "shell", mode: "background", status: "running", canStop: true, updatedAt: Date.now() }]
+            : [] };
           const response = await request(route, init);
           if (!response.ok) throw new Error(await response.text());
           return response.json();
@@ -225,8 +238,9 @@ it.each([
       };
       const hosts = [{ host: { publicKey: hub.auth.publicKey, id: "local_fixture" }, connection }] as unknown as ReturnType<TeamworkOrchestratorCallbacks["getHosts"]>;
       appOrchestrator = new TeamworkOrchestrator();
+      appCallbacks = { getHosts: () => hosts, onRunUpdate: () => undefined, onNodeConversationBound: () => undefined };
       appRun = appOrchestrator.start({ workflowId: workflow.id, workflow: workflowConfig(workflow), goal: "Produce and consume one artifact",
-        callbacks: { getHosts: () => hosts, onRunUpdate: () => undefined, onNodeConversationBound: () => undefined } });
+        callbacks: appCallbacks });
       void appRun.catch(() => undefined);
     }
     const run = ordinary || appRun ? undefined : await hub.teamworkRunner.start("owner", workflow.id, { goal: "Produce and consume one artifact" });
@@ -290,10 +304,24 @@ it.each([
         const blocked = await appRun;
         expect(blocked.status).toBe("failed");
         expect(blocked.nodeStates.author?.error).toContain("未确认后台任务的最终结果");
+        const retry = () => appOrchestrator!.retryNode({ workflow: workflowConfig(workflow), run: blocked, nodeId: "author", callbacks: appCallbacks! });
+        await expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");
         finishTask("completed");
         frame({ type: "result", subtype: "success", is_error: false, result: deliverable, origin: { kind: "task-notification" } });
         await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
         expect(readInputs).toEqual([]);
+        await expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+        legacyTaskRunning = false;
+        const priorInputs = started.mock.calls.length;
+        const retried = retry();
+        void retried.catch(() => undefined);
+        await Promise.race([retried, until(async () => started.mock.calls.length > priorInputs)]);
+        assistantText(deliverable);
+        frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+        await retried;
+        expect(blocked.status).toBe("completed");
+        expect(readInputs).toHaveLength(1);
+        expect(readInputs[0]).toContain(deliverable);
         return;
       }
       if (scenario === "App workflow without a confirmed review") {
