@@ -867,9 +867,11 @@ export function TeamworkWorkspace({
 
   const handleStagePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (panning && panOrigin.current) {
-      const dx = event.clientX - panOrigin.current.x;
-      const dy = event.clientY - panOrigin.current.y;
-      setViewport(v => ({ ...v, x: panOrigin.current!.vx + dx, y: panOrigin.current!.vy + dy }));
+      // Read the origin now: a release clears it before React runs a queued update.
+      const origin = panOrigin.current;
+      const x = origin.vx + event.clientX - origin.x;
+      const y = origin.vy + event.clientY - origin.y;
+      setViewport(v => ({ ...v, x, y }));
       return;
     }
     if (dragOrigin.current) {

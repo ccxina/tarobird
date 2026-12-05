@@ -9,6 +9,7 @@ import { setLocale } from "../../src/i18n.js";
 import { KeyboardShortcutsSettings } from "../../src/KeyboardShortcutsSettings.js";
 import { teamworkRuntime } from "../../src/teamwork/runtime-manager.js";
 import { teamworkStorageTarget } from "../../src/teamwork/storage.js";
+import { TeamworkErrorBoundary } from "../../src/teamwork/TeamworkErrorBoundary.js";
 import { TeamworkWorkspace } from "../../src/teamwork/TeamworkWorkspace.js";
 import "../../src/styles.css";
 import "../../src/brand-theme.css";
@@ -647,6 +648,18 @@ if (legacyStorage && fixtureTarget.key) {
   if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
 }
 
+/** Throws during render after a "teamwork-crash-fixture" event. */
+function CrashOnEvent() {
+  const [crash, setCrash] = useState(false);
+  useEffect(() => {
+    const fail = () => setCrash(true);
+    window.addEventListener("teamwork-crash-fixture", fail);
+    return () => window.removeEventListener("teamwork-crash-fixture", fail);
+  }, []);
+  if (crash) throw new Error("fixture render failure");
+  return null;
+}
+
 function AppFixture() {
   const [closed, setClosed] = useState(false);
   const [opened, setOpened] = useState("");
@@ -672,6 +685,8 @@ function AppFixture() {
     <>
       {opened && <div data-testid="opened-conv" style={{ position: "fixed", top: 4, left: 4, zIndex: 99 }}>{opened}</div>}
       {query.get("keyboard") === "1" && <button data-testid="outside-canvas" style={{ position: "fixed", zIndex: 99 }}>Outside canvas</button>}
+      <TeamworkErrorBoundary close={() => setClosed(true)}>
+      <CrashOnEvent />
       <TeamworkWorkspace
         target={fixtureTarget}
         hosts={canvasHosts}
@@ -686,6 +701,7 @@ function AppFixture() {
         close={() => setClosed(true)}
         openConversation={(hostId, conversationId) => setOpened(`${hostId}:${conversationId}`)}
       />
+      </TeamworkErrorBoundary>
     </>
   );
 }

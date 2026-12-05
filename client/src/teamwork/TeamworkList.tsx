@@ -4,6 +4,7 @@ import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js"
 import { t, useLocale } from "../i18n.js";
 import { listTeamworkWorkflows, subscribeTeamworksChanged, type TeamworkStorageTarget } from "./storage.js";
 import { teamworkRuntime } from "./runtime-manager.js";
+import { TeamworkErrorBoundary } from "./TeamworkErrorBoundary.js";
 import "../conversation-folders.css";
 import "../agent-bus.css";
 
@@ -34,7 +35,7 @@ function toggleCollapsed() {
 }
 
 /** Sidebar entry list replacing the former Agent Bus list with Team work workflows. */
-export function TeamworkList({
+function TeamworkListContent({
   target,
   visible,
   open,
@@ -133,5 +134,14 @@ export function TeamworkList({
         </div>
       </div>
     </section>
+  );
+}
+
+/** A failure in the list hides it instead of blanking the whole sidebar. */
+export function TeamworkList(props: Parameters<typeof TeamworkListContent>[0]) {
+  return (
+    <TeamworkErrorBoundary>
+      <TeamworkListContent {...props} />
+    </TeamworkErrorBoundary>
   );
 }
