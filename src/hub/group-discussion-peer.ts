@@ -3,9 +3,9 @@ import type { HubEvent } from "../client-protocol/index.js";
 import { parseStoredDeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 import {
   GROUP_DISCUSSION_PEER_LEASE_MS, GROUP_DISCUSSION_PEER_PROTOCOL, groupDiscussionPeerRequestSchema,
-  groupDiscussionPeerFilesSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFile, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest,
+  groupDiscussionPeerFilesSchema, groupDiscussionPeerBindingSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFile, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest,
 } from "../client-protocol/group-discussion-peer.js";
-import { groupDiscussionDispatchSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema, type GroupDiscussionDispatch, type GroupDiscussionStepResult } from "../client-protocol/group-discussion.js";
+import { groupDiscussionDispatchSchema, groupDiscussionLateReplySchema, groupDiscussionLateTextSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema, type GroupDiscussionDispatch, type GroupDiscussionStepResult } from "../client-protocol/group-discussion.js";
 import { readDiscussionReplies } from "./group-discussions.js";
 import type { GroupPeerEndpoint, HubCrossHostGroups } from "./group-cross-host.js";
 import { HubError, type HubStore } from "./store.js";
@@ -17,6 +17,7 @@ type Inbox = {
   payload_hash: string | null; report_json: string | null; lease_until: number; stop_requested: number; result: string | null;
   admission_json: string | null; reply_files_json: string | null;
   auth_check_at: number; stop_attempts: number; recovering: number;
+  late_reply_json: string | null;
 };
 type Admission = Extract<GroupDiscussionPeerRequest, { action: "deliver" }>;
 type ReplyBinding = Pick<GroupDiscussionPeerReceipt, "protocol" | "binding">;
@@ -38,6 +39,7 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 export class HubGroupDiscussionPeer {
   private stopping = new Set<string>();
   private receiving = new Set<string>();
+  private sendingLateReplies = false;
   constructor(private readonly store: HubStore, private readonly groups: HubCrossHostGroups, private readonly attachments: HubAttachments, private readonly hooks: Hooks) {}
   private get db() { return this.store.db; }
 
@@ -320,6 +322,7 @@ export class HubGroupDiscussionPeer {
     });
     for (const stop of actions.stops) this.stop(stop);
     for (const release of actions.releases) this.afterRelease(release);
+    await this.flushLateReplies();
   }
 
   async dispatch(botId: string, messageId: string): Promise<{ context?: GroupDiscussionDispatch } | undefined> {
@@ -385,5 +388,47 @@ export class HubGroupDiscussionPeer {
       }
       return true;
     });
+  }
+
+  async lateReply(botId: string, raw: unknown): Promise<boolean> {
+    const { messageId, turnId, ...text } = groupDiscussionLateReplySchema.parse(raw);
+    const handled = await this.db.transaction(async () => {
+      const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE message_id=?", [messageId]);
+      if (!row) return false;
+      const binding = groupDiscussionPeerBindingSchema.parse(JSON.parse(row.binding_json));
+      if (binding.botId !== botId || binding.turnId !== turnId) throw new HubError("group_discussion_turn_forbidden", 403);
+      if (!row.stop_requested && !row.report_json && !row.late_reply_json && (!row.result || ["failed", "no_reply"].includes(row.result)) &&
+        await this.db.get("SELECT 1 FROM deliveries WHERE message_id=? AND bot_id=? AND dispatched=1 AND status IN ('pending','accepted')", [messageId, botId])) {
+        await this.db.run("UPDATE group_discussion_peer_inbox SET late_reply_json=?,late_reply_pending_at=? WHERE message_id=?", [JSON.stringify(text), Date.now(), messageId]);
+      }
+      return true;
+    });
+    if (handled) this.hooks.track(this.flushLateReplies());
+    return handled;
+  }
+
+  private async flushLateReplies(): Promise<void> {
+    if (this.sendingLateReplies || this.hooks.stopping()) return;
+    this.sendingLateReplies = true;
+    try {
+      const pending = await this.db.serial(() => this.db.all<Inbox>(`SELECT * FROM group_discussion_peer_inbox
+        WHERE late_reply_pending_at<=? ORDER BY late_reply_pending_at LIMIT 4`, [Date.now()]));
+      await Promise.all(pending.map(async row => {
+        const binding = groupDiscussionPeerBindingSchema.parse(JSON.parse(row.binding_json));
+        const key = [row.peer_key, row.turn_id];
+        const allowed = await this.db.serial(async () => {
+          const current = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE peer_key=? AND turn_id=?", key);
+          return !!current && !current.stop_requested && (!current.result || ["failed", "no_reply"].includes(current.result))
+            && await this.groups.mayDispatchPeerDiscussionInTransaction(row.peer_key, binding.botId, binding.sessionId);
+        });
+        try {
+          if (allowed) await this.groups.sendDiscussionPeerLateReply(row.peer_key, { binding, ...groupDiscussionLateTextSchema.parse(JSON.parse(row.late_reply_json!)) });
+        } catch {
+          await this.db.serial(() => this.db.run("UPDATE group_discussion_peer_inbox SET late_reply_pending_at=? WHERE peer_key=? AND turn_id=?", [Date.now() + STOP_RETRY_MS, ...key]));
+          return;
+        }
+        await this.db.serial(() => this.db.run("UPDATE group_discussion_peer_inbox SET late_reply_pending_at=NULL WHERE peer_key=? AND turn_id=?", key));
+      }));
+    } finally { this.sendingLateReplies = false; }
   }
 }

@@ -136,6 +136,11 @@ export class HubDatabase {
         const turnColumns = await result.all<{ name: string }>("PRAGMA table_info(group_discussion_turns)");
         if (!turnColumns.some(c => c.name === "attention")) await result.exec("ALTER TABLE group_discussion_turns ADD COLUMN attention TEXT");
         if (!turnColumns.some(c => c.name === "started")) await result.exec("ALTER TABLE group_discussion_turns ADD COLUMN started INTEGER NOT NULL DEFAULT 0");
+        if (!turnColumns.some(c => c.name === "late_reply_json")) await result.exec("ALTER TABLE group_discussion_turns ADD COLUMN late_reply_json TEXT");
+        const peerTurnColumns = await result.all<{ name: string }>("PRAGMA table_info(group_discussion_peer_inbox)");
+        if (!peerTurnColumns.some(c => c.name === "late_reply_json")) await result.exec("ALTER TABLE group_discussion_peer_inbox ADD COLUMN late_reply_json TEXT");
+        if (!peerTurnColumns.some(c => c.name === "late_reply_pending_at")) await result.exec("ALTER TABLE group_discussion_peer_inbox ADD COLUMN late_reply_pending_at INTEGER");
+        await result.exec("CREATE INDEX IF NOT EXISTS group_discussion_peer_late_pending ON group_discussion_peer_inbox(late_reply_pending_at) WHERE late_reply_pending_at IS NOT NULL");
         if (!messageColumns.some((c) => c.name === "mentions_json")) await result.exec("ALTER TABLE messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]'");
         if (!messageColumns.some((c) => c.name === "forwarded_json")) await result.exec("ALTER TABLE messages ADD COLUMN forwarded_json TEXT");
         if (!messageColumns.some((c) => c.name === "preview_url")) await result.exec("ALTER TABLE messages ADD COLUMN preview_url TEXT");

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { blocksText, type Message } from "../src/client-protocol/index.js";
-import { groupDiscussionActive, type GroupDiscussionDispatch, type GroupDiscussionRun } from "../src/client-protocol/group-discussion.js";
+import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY, groupDiscussionActive, type GroupDiscussionDispatch, type GroupDiscussionRun } from "../src/client-protocol/group-discussion.js";
 import { attachGateway } from "../src/gateway/service.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
 import { groupDiscussionReference, parseGroupStance } from "../src/gateway/group-discussion.js";
@@ -16,6 +16,7 @@ import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { stopCoreRunForMessage } from "../src/core/card-actions.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
 import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
+import type { EngineStreamEvent } from "../src/codex/adapter.js";
 import { Bridge, type AccessStoreLike, type SessionManagerLike } from "../src/runtime/bridge.js";
 
 type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
@@ -118,20 +119,27 @@ describe("group discussions through the real Hub and Gateways", () => {
     return (await hub.groupDiscussions.view("owner", conversationId)).run!;
   }
 
-  it.each(["completion", "inline completion", "inline injection", "end"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
+  it.each(["completion", "inline completion", "inline injection", "end", "late reply", "end after timeout"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
     const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
     const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
-    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native });
+    const expires = outcome === "late reply" || outcome === "end after timeout";
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native, ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}) });
+    const nativeEvents: EngineStreamEvent[] = [];
+    const sendUserMessage = adapter.sendUserMessage.bind(adapter);
+    vi.spyOn(adapter, "sendUserMessage").mockImplementation((id, input) => sendUserMessage(id, {
+      ...input, onEngineEvent: event => { nativeEvents.push(event); return input.onEngineEvent?.(event); },
+    }));
     const sessions: SessionManagerLike = { getOrCreateSession: async () => ({ sessionId: "native-example" }), bindSession: vi.fn() };
     const bridge = new Bridge({} as AccessStoreLike, sessions, adapter).createAuthenticatedSurface();
     const { chat, revision } = await setup("independent", 1);
     const publications: object[] = [];
     const enqueue = channels[0]!.transport.enqueue.bind(channels[0]!.transport);
     vi.spyOn(channels[0]!.transport, "enqueue").mockImplementation((method, payload) => {
-      if (["publish", "run.write", "groupDiscussion.report"].includes(method)) publications.push({ method, payload });
+      if (["publish", "run.write", "groupDiscussion.report", "groupDiscussion.lateReply"].includes(method)) publications.push({ method, payload });
       return enqueue(method, payload);
     });
     const reports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.report");
+    const lateReports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.lateReply");
     const send = (frame: object) => native.stdout.emit("data", JSON.stringify(frame) + "\n");
     const review = (receipt: string, text: string) => {
       send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>slow-bash</task-id>${receipt}</task-notification>` } });
@@ -178,6 +186,42 @@ describe("group discussions through the real Hub and Gateways", () => {
       await until(async () => waiting || reports().length > 0);
       const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
       const own = active.steps.find(step => step.botId === "alpha")!;
+      if (expires) {
+        const read = () => hub.groupDiscussions.view("owner", chat.id);
+        await until(async () => (await read()).run?.status === "paused");
+        const timeout = (await read()).run!;
+        const timedOutStep = timeout.steps.find(step => step.id === own.id)!;
+        expect(timedOutStep).toMatchObject({ status: "failed", result: "no_reply" });
+        if (outcome === "end after timeout") {
+          await hub.groupDiscussions.control("owner", chat.id, timeout.id, { requestId: "end-late", revision: timeout.revision, action: "end" });
+          await finished(chat.id);
+        }
+        review("<status>completed</status>", finalAnswer);
+        review("<status>completed</status>", finalAnswer);
+        expect(channels[0]!.transport.capabilities).toContain(GROUP_DISCUSSION_LATE_REPLY_CAPABILITY);
+        expect(nativeEvents.filter(event => event.type === "task_notification" && event.lateDiscussionReply)).toHaveLength(1);
+        await vi.waitFor(() => expect(lateReports()).toHaveLength(1), { timeout: 3_000 });
+        await until(async () => channels.every(channel => !channel.isBusy()));
+        const actual = (await read()).run!;
+        const step = actual.steps.find(step => step.id === own.id)!;
+        if (outcome === "late reply") {
+          expect(step).toEqual({ ...timedOutStep, lateReply: { text: answer } });
+          expect({ ...actual, revision: timeout.revision, steps: timeout.steps }).toEqual(timeout);
+          const duplicate = { messageId: own.inputMessageId, turnId: own.id, text: "Second copy must not replace the answer." };
+          await expect(hub.groupDiscussions.lateReply("beta", duplicate)).rejects.toMatchObject({ code: "group_discussion_turn_forbidden" });
+          await hub.groupDiscussions.lateReply("alpha", duplicate);
+          expect((await read()).run).toEqual(actual);
+          expect(await hub.groupDiscussions.step("owner", chat.id, actual.id, own.id)).toEqual(step);
+        } else {
+          expect(actual).toMatchObject({ status: "ended", outcome: "stopped" });
+          expect(step.lateReply).toBeUndefined();
+        }
+        expect(reports()).toEqual([]);
+        expect(JSON.stringify(publications)).not.toContain("group_stance");
+        expect((await messages(chat.id)).map(message => blocksText(message.blocks)).join("\n")).not.toContain(answer);
+        expect(calls.get("alpha")).toHaveLength(1);
+        return;
+      }
       if (inline) {
         expect(waiting).toBe(false);
       } else {
@@ -202,6 +246,7 @@ describe("group discussions through the real Hub and Gateways", () => {
       const replies = (await messages(chat.id)).filter(message => message.authorId === "alpha");
       const bodies = replies.map(message => blocksText(message.blocks));
       const final = run.steps.find(step => step.id === own.id)!;
+      expect(lateReports()).toHaveLength(0);
       if (outcome !== "end") {
         expect(final).toMatchObject({ result: "answered", text: answer, stance: { kind: "abstain", summary: "Finished" } });
         expect(reports()).toEqual([{ method: "groupDiscussion.report", payload: expect.objectContaining({ messageId: own.inputMessageId, turnId: own.id, text: answer }) }]);

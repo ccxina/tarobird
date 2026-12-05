@@ -111,7 +111,7 @@ describe("Claude discussion background answers", () => {
   it.each(["discussion", "cancelled", "expired", "empty review", "chat"])("handles a moved Bash result in %s", async mode => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const { children, spawnFn } = createSpawnHarness();
-    const adapter = new ClaudeStreamAdapter("claude", { spawnFn, turnInactivityTimeoutMs: 5_000 });
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn, turnInactivityTimeoutMs: mode === "expired" ? 120_000 : 5_000 });
     const abort = new AbortController(), events: EngineStreamEvent[] = [];
     const options = {
       text: "Wait before answering", files: [], abortSignal: abort.signal,
@@ -147,8 +147,9 @@ describe("Claude discussion background answers", () => {
       await vi.advanceTimersByTimeAsync(0);
       if (mode !== "chat") expect(settled).toBe(false);
       if (mode === "cancelled") abort.abort(APP_USER_STOP_REASON);
-      if (mode === "expired") await vi.advanceTimersByTimeAsync(5_001);
+      if (mode === "expired") await vi.advanceTimersByTimeAsync(120_000);
       if (mode === "cancelled" || mode === "expired") expect(await result).toBeInstanceOf(Error);
+      if (mode === "expired") await vi.advanceTimersByTimeAsync(30_000);
       const answer = 'Finished the wait.\n\n```group_stance\n{"stance":"abstain","summary":"Done"}\n```';
       if (mode === "empty review") {
         notify("bash-task", "<status>completed</status><summary>Native task finished</summary>", "");
@@ -156,6 +157,9 @@ describe("Claude discussion background answers", () => {
       } else {
         notify("bash-task", "<status>completed</status>", answer, mode === "discussion");
       }
+      if (mode === "expired") notify("bash-task", "<status>completed</status>", answer);
+      const late = events.filter(event => event.type === "task_notification" && event.lateDiscussionReply);
+      expect(late).toEqual(mode === "expired" ? [expect.objectContaining({ origin: "bound", text: answer, suppressUserDelivery: true })] : []);
       if (mode === "discussion") {
         await vi.advanceTimersByTimeAsync(0);
         expect(settled).toBe(true);

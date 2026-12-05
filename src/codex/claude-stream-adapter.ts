@@ -453,6 +453,7 @@ type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   reviewIdentity?: object;
   discussionOwned?: boolean;
   discussionAnswerTask?: boolean;
+  lateDiscussionTasks?: Set<string>;
 };
 
 type ClaudeDiscussionAnswer = {
@@ -3196,6 +3197,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const wait = worker.discussionAnswer;
     const reviewed = !parsed.is_error && /^(completed|done|success|succeeded)$/.test(metadata.status ?? "")
       && Boolean(resultText.trim()) && !isClaudeNoResponsePlaceholder(resultText);
+    const lateTasks = registeredReview?.lateDiscussionTasks;
+    const lateDiscussionReply = !adopted && !metadata.isMonitorEvent && reviewed && taskId
+      && lateTasks?.delete(taskId) && lateTasks.size === 0;
     if (!adopted && !metadata.isMonitorEvent && taskId && wait && wait.turnId === metadata.turnId && wait.taskIds.delete(taskId)) {
       if (!reviewed) wait.finish({ error: new EngineIncompleteResponseError(hostT(wait.locale, "引擎复核这个后台结果时失败了。"), "interrupted") });
       else if (wait.taskIds.size === 0) wait.finish({ text: resultText });
@@ -3215,6 +3219,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         summary: metadata.summary,
         outputFile: metadata.outputFile,
         ...(settlesCurrentTurn ? { settlesCurrentTurn: true } : {}),
+        ...(lateDiscussionReply ? { lateDiscussionReply: true } : {}),
         ...(discussionOwned ? { suppressUserDelivery: true } : {}),
       }, metadata.onEngineEvent);
       void deliver();
@@ -3248,8 +3253,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
     const review = worker.pendingTaskNotification;
     const discussion = worker.discussionAnswer;
-    if (worker.taskNotificationTurnActive && review?.taskId === terminal.taskId && discussion
-      && review.turnId === discussion.turnId && discussion.taskIds.has(terminal.taskId)) {
+    if (worker.taskNotificationTurnActive && review?.taskId === terminal.taskId && review.turnId === task.turnId
+      && (discussion?.taskIds.has(terminal.taskId) || task.lateDiscussionTasks?.has(terminal.taskId))) {
       // TaskOutput inside this task's own review is evidence for the model's
       // forthcoming answer. Keep the review's ownership until its result.
       this.emitBackgroundTaskFinished(worker, terminal, task);
@@ -5122,9 +5127,17 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     // Discussion can be paused/retried after this bound even when no native
     // review receipt arrives. This does not interrupt the shared Claude worker.
     const timeoutMs = Math.min(120_000, this.turnInactivityTimeoutMs || 120_000);
-    const timer = setTimeout(() => wait.finish({ error: new EngineIncompleteResponseError(
-      hostT(pending.locale, "引擎没有在限定时间内完成对这个后台结果的复核。"), "interrupted",
-    ) }), timeoutMs);
+    const timer = setTimeout(() => {
+      if (worker.discussionAnswer !== wait || signal?.aborted) return;
+      const lateTasks = new Set(taskIds);
+      for (const id of lateTasks) {
+        const task = worker.backgroundTasks.get(id);
+        if (task?.turnId === pending.turnId && task.onEngineEvent === pending.onEngineEvent) task.lateDiscussionTasks = lateTasks;
+      }
+      wait.finish({ error: new EngineIncompleteResponseError(
+        hostT(pending.locale, "引擎没有在限定时间内完成对这个后台结果的复核。"), "interrupted",
+      ) });
+    }, timeoutMs);
     timer.unref?.();
     worker.discussionAnswer = wait;
     signal?.addEventListener("abort", onAbort, { once: true });

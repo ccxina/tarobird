@@ -503,6 +503,8 @@ type UnscopedEngineStreamEvent =
       type: "task_notification";
       /** Host-created review scope, never a CLI session or another conversation. */
       scopeId?: string;
+      /** The owned discussion review answered after the adapter's natural wait deadline. */
+      lateDiscussionReply?: true;
       contentKind?: "command_output";
       text: string;
       /** Whether this callback belongs to the task's original request. */

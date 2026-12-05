@@ -205,7 +205,9 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
     void draftWrites.current.then(() => { if (alive.current) setDraftError(false); }, () => { if (alive.current) setDraftError(true); });
   };
   const readStep = async (step: GroupDiscussionStep) => {
-    if (!run || !step.textTruncated || stepDetails[step.id]?.value || detailRequests.current.has(step.id)) return;
+    const cached = stepDetails[step.id]?.value;
+    const needsDetail = step.textTruncated && !cached?.text || step.lateReply?.truncated && !cached?.lateReply;
+    if (!run || !needsDetail || detailRequests.current.has(step.id)) return;
     detailRequests.current.add(step.id);
     setStepDetails(old => ({ ...old, [step.id]: { loading: true } }));
     try {
@@ -422,15 +424,24 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
       <div className="discussion-turns">{run.steps.map((step, index) => {
         const who = run.participants.find(p => p.botId === step.botId)?.name ?? step.botId;
         const detail = stepDetails[step.id], shown = detail?.value ?? step;
+        const late = detail?.value?.lateReply ?? step.lateReply;
         const binding = step.attention && discussionBindings?.find(item => item.stepId === step.id && item.memberKey === step.botId);
         return <details key={step.id} className={`discussion-turn is-${step.status}`} onToggle={event => {
           const open = event.currentTarget.open;
           setExpanded(current => { const next = new Set(current); if (open) next.add(step.id); else next.delete(step.id); return next; });
           if (open) void readStep(step);
         }}>
-          <summary><span className="discussion-turn-number">{String(index + 1).padStart(2, "0")}</span><GroupMemberAvatar memberKey={step.botId} portrait={(conversation.remoteAvatarMembers ?? group.remoteAvatarMembers)?.find(p => p.memberKey === step.botId)} name={who} size={26}/><strong>{who}</strong><small>{t("第 {0} 轮", step.round)}</small><span className="discussion-turn-state">{step.status === "completed" ? <><Check size={15} aria-hidden="true"/><span>{stanceLabel(step)}</span></> : step.attention ? step.attention === "approval" ? t("等待审批") : t("等待回答") : step.status === "running" ? <><LoaderCircle size={15} className="spin" aria-hidden="true"/><span className="sr-only">{t("正在发言")}</span></> : step.status === "queued" ? t("等待发言") : t("未完成")}</span></summary>
+          <summary><span className="discussion-turn-number">{String(index + 1).padStart(2, "0")}</span><GroupMemberAvatar memberKey={step.botId} portrait={(conversation.remoteAvatarMembers ?? group.remoteAvatarMembers)?.find(p => p.memberKey === step.botId)} name={who} size={26}/><strong>{who}</strong><small>{t("第 {0} 轮", step.round)}</small><span className="discussion-turn-state">{step.status === "completed" ? <><Check size={15} aria-hidden="true"/><span>{stanceLabel(step)}</span></> : step.attention ? step.attention === "approval" ? t("等待审批") : t("等待回答") : step.status === "running" ? <><LoaderCircle size={15} className="spin" aria-hidden="true"/><span className="sr-only">{t("正在发言")}</span></> : step.status === "queued" ? t("等待发言") : late ? <span>{t("迟到回复")}</span> : t("未完成")}</span></summary>
           {binding && <RemoteDiscussionAttention connection={connection} binding={binding} name={who}/>}
           {expanded.has(step.id) && (shown.text ? <div className="discussion-turn-text">{shown.stance?.summary && <p className="discussion-position-summary">{shown.stance.summary}</p>}<MarkdownText text={shown.text}/>{shown.textTruncated && <p className="creation-help" role="status">{detail?.loading ? t("正在读取完整发言…") : t("当前只显示部分发言。")}{!detail?.loading && <button type="button" onClick={() => void readStep(step)}>{detail?.error ? t("重试") : t("读取完整发言")}</button>}</p>}</div> : <p className="creation-help">{step.status === "running" ? t("Bot 正在处理，请在群里查看运行过程或待回答的问题。") : step.status === "queued" ? run.status === "paused" || run.status === "pausing" ? step.dispatched ? t("这条发言已进入 Bot 队列，完成后暂停后续发言。") : t("继续讨论后再开始此发言。") : t("轮到后会自动开始。") : remoteDiscussionProblem(shown.error) ?? t("本次发言没有可展示的结果。")}</p>)}
+          {late && expanded.has(step.id) && <div className="discussion-turn-text">
+            <p className="discussion-position-summary">{t("原发言已超时")}</p>
+            <MarkdownText text={late.text}/>
+            {late.truncated && <p className="creation-help" role="status">
+              {detail?.loading ? t("正在读取完整发言…") : t("当前只显示部分发言。")}
+              {!detail?.loading && !detail?.value?.lateReply && <button type="button" onClick={() => void readStep(step)}>{detail?.error ? t("重试") : t("读取完整发言")}</button>}
+            </p>}
+          </div>}
         </details>;
       })}</div>
       {visibleError && <p role="alert" className="error-text">{visibleError}</p>}
