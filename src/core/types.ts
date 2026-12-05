@@ -183,6 +183,8 @@ export interface CoreBridgeLike {
     workspaceOverride?: string;
     instructions?: string;
     turnInstructions?: string;
+    /** An authenticated discussion keeps its reply open for owned Claude background work. */
+    awaitBackgroundAnswer?: boolean;
     reviewAdmission?: "native";
     nativeInput?: NativeInputObserver;
     appPlatformTools?: AppPlatformTools;

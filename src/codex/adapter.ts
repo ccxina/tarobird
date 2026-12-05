@@ -573,6 +573,8 @@ export interface CodexUserMessageInput {
   instructions?: string;
   /** Private guidance for this request only. Must never participate in worker settings. */
   turnInstructions?: string;
+  /** An authenticated discussion keeps its reply open for owned Claude background work. */
+  awaitBackgroundAnswer?: boolean;
   appPlatformTools?: AppPlatformTools;
   onProgress?: (partialText: string) => void;
   onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;

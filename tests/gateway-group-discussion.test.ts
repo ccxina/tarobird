@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,8 @@ import { HubServer } from "../src/hub/server.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { stopCoreRunForMessage } from "../src/core/card-actions.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
+import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
+import { Bridge, type AccessStoreLike, type SessionManagerLike } from "../src/runtime/bridge.js";
 
 type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
 type Engine = (input: Turn) => Promise<{ text: string }>;
@@ -114,6 +117,80 @@ describe("group discussions through the real Hub and Gateways", () => {
     await until(async () => channels.every(channel => !channel.isBusy()));
     return (await hub.groupDiscussions.view("owner", conversationId)).run!;
   }
+
+  it.each(["completion", "end"])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
+    const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
+    const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native });
+    const sessions: SessionManagerLike = { getOrCreateSession: async () => ({ sessionId: "native-example" }), bindSession: vi.fn() };
+    const bridge = new Bridge({} as AccessStoreLike, sessions, adapter).createAuthenticatedSurface();
+    const { chat, revision } = await setup("independent", 1);
+    const publications: object[] = [];
+    const enqueue = channels[0]!.transport.enqueue.bind(channels[0]!.transport);
+    vi.spyOn(channels[0]!.transport, "enqueue").mockImplementation((method, payload) => {
+      if (["publish", "run.write", "groupDiscussion.report"].includes(method)) publications.push({ method, payload });
+      return enqueue(method, payload);
+    });
+    const reports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.report");
+    const send = (frame: object) => native.stdout.emit("data", JSON.stringify(frame) + "\n");
+    const review = (receipt: string, text: string) => {
+      send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>slow-bash</task-id>${receipt}</task-notification>` } });
+      send({ type: "assistant", message: { content: [{ type: "text", text }] } });
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: "slow-bash", result: text });
+    };
+    let waiting = false, cancelSeen = false;
+    // Replay Claude's native turn frames without opening an App MCP subprocess.
+    engines.set("alpha", input => bridge.handleAuthorizedMessage({ ...input, appPlatformTools: undefined, onEngineEvent: event => {
+      if (event.type === "background_review_wait" && event.status === "started") waiting = true;
+      if (event.type === "background_review_wait" && event.status === "cancelled") cancelSeen = true;
+      return input.onEngineEvent?.(event);
+    } }));
+    for (const id of ["beta", "gamma"]) engines.set(id, async () => ({ text: `${id} answered.` }));
+    try {
+      await hub.groupDiscussions.start("owner", chat.id, { requestId: "slow-discussion", revision, text: "Wait before replying" });
+      await vi.waitFor(() => expect(stdin).toHaveBeenCalledTimes(1), { timeout: 20_000 });
+      const interim = "Still waiting on a background tool.";
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 40" } }] } });
+      send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
+        message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      send({ type: "assistant", message: { content: [{ type: "text", text: interim }] } });
+      send({ type: "result", result: interim });
+      await until(async () => waiting || reports().length > 0);
+      await until(async () => ["beta", "gamma"].every(id => calls.get(id)?.length === 1) && channels.slice(1).every(channel => !channel.isBusy()));
+      const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
+      const own = active.steps.find(step => step.botId === "alpha")!;
+      expect(active.status).toBe("running");
+      expect(own.result).toBeUndefined();
+      expect(reports()).toHaveLength(0);
+      review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
+      if (outcome === "end") await hub.groupDiscussions.control("owner", chat.id, active.id, { requestId: "end-slow", revision: active.revision, action: "end" });
+      const answer = "The wait finished.";
+      if (outcome === "end") {
+        await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
+        await finished(chat.id);
+      }
+      review("<status>completed</status>", `${answer}${stance({ stance: "abstain", summary: "Finished" })}`);
+      const run = await finished(chat.id);
+      review("<event>Monitor expired</event>", `Duplicate status.${stance({ stance: "abstain", summary: "Already delivered" })}`);
+      const replies = (await messages(chat.id)).filter(message => message.authorId === "alpha");
+      const bodies = replies.map(message => blocksText(message.blocks));
+      const final = run.steps.find(step => step.id === own.id)!;
+      if (outcome === "completion") {
+        expect(final).toMatchObject({ result: "answered", text: answer, stance: { kind: "abstain", summary: "Finished" } });
+        expect(reports()).toEqual([{ method: "groupDiscussion.report", payload: expect.objectContaining({ messageId: own.inputMessageId, turnId: own.id, text: answer }) }]);
+        expect(replies.filter((_, index) => bodies[index]!.includes(answer)).map(reply => reply.replyTo)).toEqual([own.inputMessageId]);
+      } else {
+        expect(run).toMatchObject({ status: "ended", outcome: "stopped" });
+        expect(final).toMatchObject({ result: "stopped" });
+        expect(reports()).toHaveLength(0);
+        expect(bodies.join("\n")).not.toContain(answer);
+      }
+      expect(JSON.stringify(publications)).not.toMatch(/group_stance|Monitor update|Duplicate status/);
+      expect(calls.get("alpha")).toHaveLength(1);
+    } finally {
+      await adapter.destroy();
+    }
+  }, 60_000);
 
   it("parallel replies reach every independent Bot before any answer finishes; @ narrows recipients and peers never trigger another turn", async () => {
     let release!: () => void;

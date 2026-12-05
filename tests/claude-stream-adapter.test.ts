@@ -106,6 +106,84 @@ function createSpawnHarness() {
   return { children, calls, spawnFn };
 }
 
+
+describe("Claude discussion background answers", () => {
+  it.each(["discussion", "cancelled", "expired", "empty review", "chat"])("handles a moved Bash result in %s", async mode => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const { children, spawnFn } = createSpawnHarness();
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn, turnInactivityTimeoutMs: 5_000 });
+    const abort = new AbortController(), events: EngineStreamEvent[] = [];
+    const options = {
+      text: "Wait before answering", files: [], abortSignal: abort.signal,
+      awaitBackgroundAnswer: mode !== "chat", onEngineEvent: (event: EngineStreamEvent) => { events.push(event); },
+    };
+    try {
+      const result = adapter.sendUserMessage("discussion-background", options).then(
+        reply => reply.text, error => error as Error,
+      );
+      let settled = false;
+      void result.then(() => { settled = true; });
+      await waitFor(() => children[0]?.stdin.lines.length === 1);
+      const send = (frame: object) => children[0].stdout.emitData(JSON.stringify(frame) + "\n");
+      const notify = (taskId: string, receipt: string, text: string, collect = false) => {
+        send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>${taskId}</task-id>${receipt}</task-notification>` } });
+        if (collect) {
+          send({ type: "assistant", message: { content: [{ type: "tool_use", id: "review-output", name: "TaskOutput", input: { task_id: taskId, block: true } }] } });
+          send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "review-output", content: `<task_id>${taskId}</task_id><status>completed</status><output>done</output>` }] } });
+        }
+        send({ type: "result", origin: { kind: "task-notification" }, task_id: taskId, result: text });
+      };
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "bash-call", name: "Bash", input: { command: "sleep 40" } }] } });
+      send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "bash-task" },
+        message: { content: [{ type: "tool_result", tool_use_id: "bash-call", content: "Running in the background" }] } });
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "monitor-call", name: "Monitor", input: {} }] } });
+      send({ type: "system", subtype: "task_started", is_backgrounded: true, tool_use_id: "monitor-call", task_id: "monitor-task" });
+      send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "monitor-call", content: "Monitor armed" }] } });
+      send({ type: "result", result: "Still waiting for Bash." });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(mode === "chat");
+      notify("bash-task", "<event>Monitor progress</event>", "Progress only.");
+      notify("unrelated", "<status>completed</status>", "Another task's answer.");
+      await vi.advanceTimersByTimeAsync(0);
+      if (mode !== "chat") expect(settled).toBe(false);
+      if (mode === "cancelled") abort.abort(APP_USER_STOP_REASON);
+      if (mode === "expired") await vi.advanceTimersByTimeAsync(5_001);
+      if (mode === "cancelled" || mode === "expired") expect(await result).toBeInstanceOf(Error);
+      const answer = 'Finished the wait.\n\n```group_stance\n{"stance":"abstain","summary":"Done"}\n```';
+      if (mode === "empty review") {
+        notify("bash-task", "<status>completed</status><summary>Native task finished</summary>", "");
+        expect(await result).toMatchObject({ name: "EngineIncompleteResponseError" });
+      } else {
+        notify("bash-task", "<status>completed</status>", answer, mode === "discussion");
+      }
+      if (mode === "discussion") {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(settled).toBe(true);
+        expect(await result).toBe(answer);
+        const nextEvents: EngineStreamEvent[] = [];
+        const next = adapter.sendUserMessage("discussion-background", { text: "Ordinary chat", files: [], onEngineEvent: event => { nextEvents.push(event); } });
+        await waitFor(() => children[0].stdin.lines.length === 2);
+        notify("bash-task", "<event>Late monitor</event>", answer);
+        notify("bash-task", "<status>completed</status>", answer);
+        send({ type: "result", result: "Ordinary answer." });
+        expect((await next).text).toBe("Ordinary answer.");
+        expect(nextEvents.filter(event => event.type === "task_notification")).toEqual([]);
+      }
+      if (mode === "chat") {
+        expect(await result).toBe("Still waiting for Bash.");
+        const notification = events.find(event => event.type === "task_notification" && event.taskId === "bash-task" && event.text === answer);
+        expect(notification).toBeDefined();
+        expect(notification).not.toHaveProperty("suppressUserDelivery");
+      } else {
+        expect(events.filter(event => event.type === "result").map(event => event.text)).toEqual(mode === "discussion" ? [answer] : []);
+      }
+    } finally {
+      await adapter.destroy();
+      vi.useRealTimers();
+    }
+  });
+});
+
 it("captures Claude status/boundary compaction once without leaking child or idle events", async () => {
   const harness = createSpawnHarness(), probe = nativeRunProbe();
   const adapter = new ClaudeStreamAdapter("claude", { spawnFn: harness.spawnFn });

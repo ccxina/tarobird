@@ -353,7 +353,7 @@ export class HubGroupDiscussions {
     await this.db.transaction(async () => {
       const turn = await this.db.get<TurnRow>("SELECT * FROM group_discussion_turns WHERE id=? AND input_message_id=? AND bot_id=?", [input.turnId, input.messageId, botId]);
       if (!turn) throw new HubError("group_discussion_turn_forbidden", 403);
-      if (turn.state !== "active") return;
+      if (turn.state !== "active" || turn.stop_requested) return;
       const delivery = await this.db.get<{ status: string; dispatched: number }>("SELECT status,dispatched FROM deliveries WHERE message_id=? AND bot_id=?", [turn.input_message_id, botId]);
       if (!delivery?.dispatched || !["pending", "accepted"].includes(delivery.status)) return;
       // One report per turn: the speaker's primary answer and position. A later

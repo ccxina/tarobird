@@ -168,6 +168,7 @@ type ClaudeStreamEvent = {
   task_id?: string;
   tool_use_id?: string;
   task_type?: string;
+  is_backgrounded?: boolean;
   status?: string;
   summary?: string;
   output_file?: string;
@@ -255,6 +256,7 @@ type PendingTurn = {
   onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   approvalAbortController: AbortController;
+  awaitBackgroundAnswer?: boolean;
   abortSignal?: AbortSignal;
   abortHandler?: () => void;
   /** Inactivity watchdog (see armTurnInactivityWatchdog); re-armed on every byte
@@ -448,6 +450,15 @@ type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   launchResultSeen?: boolean;
   /** Identity of one review slot, shared with calls launched from that slot. */
   reviewIdentity?: object;
+  discussionOwned?: boolean;
+  discussionAnswerTask?: boolean;
+};
+
+type ClaudeDiscussionAnswer = {
+  turnId: number;
+  locale?: Locale;
+  taskIds: Set<string>;
+  finish: (outcome: { text: string } | { error: Error }) => void;
 };
 
 function reportAnswerProgress(task: ClaudeBackgroundTask | null | undefined, progress: EngineAnswerProgress): void {
@@ -484,6 +495,8 @@ type ClaudeWorker = {
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   backgroundTasks: Map<string, ClaudeBackgroundTask>;
   finishedBackgroundTaskIds: Set<string>;
+  retiredDiscussionTaskIds: Set<string>;
+  discussionAnswer?: ClaudeDiscussionAnswer;
   /** Tasks whose terminal result was consumed through TaskOutput in a user turn.
    *  A late out-of-band task-notification must not deliver them a second time. */
   collectedBackgroundTaskIds: Set<string>;
@@ -987,6 +1000,9 @@ function parseClaudeTaskOutputTerminal(content: unknown): { taskId: string; stat
   }
   return { taskId, status };
 }
+
+// Monitor subscriptions can outlive a discussion and only publish updates.
+const DISCUSSION_ANSWER_TOOLS = new Set(["Bash", "Agent", "Task"]);
 
 function isExplicitBackgroundToolInput(input: unknown): boolean {
   return input !== null
@@ -1951,7 +1967,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   private goalQueryReady(worker: ClaudeWorker): boolean {
     if (worker.retired || this.destroyPromise || !this.nativeGoalCommandSeen) return false;
     this.advanceTaskNotificationQueue(worker);
-    return !worker.pendingTurn && !worker.continuationTurn && !worker.stopFence
+    return !worker.pendingTurn && !worker.continuationTurn && !worker.discussionAnswer && !worker.stopFence
       && !this.taskNotificationTurnBusy(worker) && !worker.pendingTaskNotification && worker.queuedTaskNotifications.length === 0;
   }
 
@@ -2211,6 +2227,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       onEngineEvent: undefined,
       backgroundTasks: new Map(),
       finishedBackgroundTaskIds: new Set(),
+      retiredDiscussionTaskIds: new Set(),
       collectedBackgroundTaskIds: new Set(),
       taskOutputToolUseIds: new Map(),
       explicitBackgroundToolUseIds: new Set(),
@@ -2529,6 +2546,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
     if (parsed.type === "system" && parsed.subtype === "task_started") {
       const metadata = toTaskNotificationMetadata(parsed);
+      if (parsed.is_backgrounded === true && worker.pendingTurn?.awaitBackgroundAnswer) {
+        this.adoptBackgroundedCall(worker, metadata.toolUseId, metadata.taskId);
+      }
       // Claude 2.1.222 emits task_started/task_notification for foreground
       // local Bash calls once they run for a few seconds. Only a matching tool
       // use with run_in_background=true is detached work; treating the
@@ -2547,7 +2567,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
     if (parsed.type === "system" && parsed.subtype === "task_notification") {
       const metadata = toTaskNotificationMetadata(parsed);
-      if (metadata.taskId && worker.collectedBackgroundTaskIds.has(metadata.taskId)) {
+      if (metadata.taskId && (worker.collectedBackgroundTaskIds.has(metadata.taskId) || worker.retiredDiscussionTaskIds.has(metadata.taskId))) {
         // Preserve the id until the associated origin=result arrives so that a
         // result without task_id can still be recognized and suppressed.
         const collectedEntry = {
@@ -2707,7 +2727,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           reportAnswerProgress(worker.pendingTaskNotification, { phase: "working", toolName: item.name });
           if (isExplicitBackgroundToolInput(item.input)) {
             const owner = worker.pendingTaskNotification;
-            if (owner) this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: owner.inputOwnerKey, turnId: owner.turnId, onEngineEvent: owner.onEngineEvent, onApprovalRequest: owner.onApprovalRequest, reviewIdentity: owner.reviewIdentity, lastSeenAt: Date.now() });
+            if (owner) this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: owner.inputOwnerKey, turnId: owner.turnId, onEngineEvent: owner.onEngineEvent, onApprovalRequest: owner.onApprovalRequest, reviewIdentity: owner.reviewIdentity, discussionOwned: owner.discussionOwned, lastSeenAt: Date.now() });
           }
           const taskId = taskOutputTaskId(item.name, item.input);
           if (taskId) {
@@ -2848,7 +2868,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
               emit: worker.pendingTurn.onEngineEvent, turnId: worker.pendingTurn.turnId, origin: "bound", inputOwnerKey: worker.pendingTurn.inputOwnerKey,
             });
             if (isExplicitBackgroundToolInput(item.input)) {
-              this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: worker.pendingTurn.inputOwnerKey, turnId: worker.pendingTurn.turnId, onEngineEvent: worker.pendingTurn.onEngineEvent, onApprovalRequest: worker.pendingTurn.onApprovalRequest, lastSeenAt: Date.now() });
+              this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: worker.pendingTurn.inputOwnerKey, turnId: worker.pendingTurn.turnId, onEngineEvent: worker.pendingTurn.onEngineEvent, onApprovalRequest: worker.pendingTurn.onApprovalRequest, discussionOwned: worker.pendingTurn.awaitBackgroundAnswer,
+                discussionAnswerTask: worker.pendingTurn.awaitBackgroundAnswer && DISCUSSION_ANSWER_TOOLS.has(item.name ?? ""), lastSeenAt: Date.now() });
             }
             const taskId = taskOutputTaskId(item.name, item.input);
             if (taskId) {
@@ -3091,7 +3112,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const clearOwnedReview = (hasReply = false) => {
       if (!ownsReviewSlot) return;
       reportAnswerProgress(activeReview, { phase: parsed.is_error ? "interrupted" : hasReply ? "finished" : "unknown" });
-      if (!adopted) worker.nativeTurnOpen = false;
+      if (!adopted && (worker.taskNotificationTurnActive || !this.activePendingTurn(worker))) worker.nativeTurnOpen = false;
       worker.pendingTaskNotification = null;
       worker.suppressNextTaskNotificationAssistant = false;
       worker.taskNotificationTurnActive = false;
@@ -3100,7 +3121,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       this.anchorQueuedTaskNotifications(worker, eventSeenAt);
       this.resolveTaskNotificationWaiters(worker);
     };
-    if (collectedTaskId && worker.collectedBackgroundTaskIds.delete(collectedTaskId)) {
+    if (collectedTaskId && (worker.collectedBackgroundTaskIds.delete(collectedTaskId) || worker.retiredDiscussionTaskIds.has(collectedTaskId))) {
       if (reviewScope) void worker.scoped.finish(reviewScope, "unknown");
       clearOwnedReview();
       return;
@@ -3119,16 +3140,21 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
     const taskId = resultMetadata.taskId ?? pendingNotification?.taskId;
     const registeredReview = taskId ? worker.backgroundTasks.get(taskId) : undefined;
+    const discussionOwned = registeredReview?.discussionOwned ?? pendingNotification?.discussionOwned;
+    const reviewStatus = parsed.is_error ? "failed" : resultMetadata.status ?? pendingNotification?.status ?? resultTask?.status;
+    // Only a terminal outcome for an owned task can stand in for a discussion
+    // answer. Origin alone can also label progress and partial monitor reviews.
+    const discussionUpdate = discussionOwned && !/^(completed|done|success|succeeded|failed|error|stopped|cancelled|canceled|interrupted|aborted|killed)$/.test(reviewStatus ?? "");
     if (registeredReview) { delete registeredReview.reviewIdentity; delete registeredReview.reviewInputToken; }
     const metadata = {
       taskId,
       toolUseId: resultMetadata.toolUseId
         ?? pendingNotification?.toolUseId
         ?? resultTask?.toolUseId,
-      status: parsed.is_error ? "failed" : resultMetadata.status ?? pendingNotification?.status ?? resultTask?.status,
+      status: reviewStatus,
       summary: resultMetadata.summary ?? pendingNotification?.summary ?? resultTask?.summary,
       outputFile: resultMetadata.outputFile ?? pendingNotification?.outputFile ?? resultTask?.outputFile,
-      isMonitorEvent: pendingNotification?.isMonitorEvent ?? resultTask?.isMonitorEvent,
+      isMonitorEvent: discussionUpdate || (pendingNotification?.isMonitorEvent ?? resultTask?.isMonitorEvent),
       parentToolUseId: pendingNotification?.parentToolUseId ?? resultTask?.parentToolUseId,
       turnId: pendingNotification?.turnId ?? resultTask?.turnId,
       onEngineEvent: pendingNotification?.onEngineEvent ?? resultTask?.onEngineEvent ?? worker.onEngineEvent,
@@ -3136,6 +3162,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     };
     if (taskId && !metadata.isMonitorEvent) {
       worker.backgroundTasks.delete(taskId);
+      if (discussionOwned) this.retireDiscussionTask(worker, taskId);
     }
     if (metadata.toolUseId && !metadata.isMonitorEvent) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(metadata.toolUseId, metadata.parentToolUseId));
@@ -3152,6 +3179,13 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       else worker.scoped.accept(reviewScope, { ...parsed, result: resultText });
     }
     clearOwnedReview(Boolean(resultText.trim()));
+    const wait = worker.discussionAnswer;
+    const reviewed = !parsed.is_error && /^(completed|done|success|succeeded)$/.test(metadata.status ?? "")
+      && Boolean(resultText.trim()) && !isClaudeNoResponsePlaceholder(resultText);
+    if (!adopted && !metadata.isMonitorEvent && taskId && wait && wait.turnId === metadata.turnId && wait.taskIds.delete(taskId)) {
+      if (!reviewed) wait.finish({ error: new EngineIncompleteResponseError(hostT(wait.locale, "引擎复核这个后台结果时失败了。"), "interrupted") });
+      else if (wait.taskIds.size === 0) wait.finish({ text: resultText });
+    }
     const text = adopted && !resultText.trim() ? "" : renderBackgroundTaskTurnResult(metadata, resultText);
     if (text) {
       const settlesCurrentTurn = !adopted && !metadata.isMonitorEvent && metadata.turnId !== undefined && worker.pendingTurn?.turnId === metadata.turnId && !worker.pendingTurn.assistantError;
@@ -3167,9 +3201,12 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         summary: metadata.summary,
         outputFile: metadata.outputFile,
         ...(settlesCurrentTurn ? { settlesCurrentTurn: true } : {}),
+        ...(discussionOwned ? { suppressUserDelivery: true } : {}),
       }, metadata.onEngineEvent);
       void deliver();
-      if (!adopted) this.armBackgroundTaskTurnSettlement(worker, metadata, text, parsed.is_error === true);
+      if (!adopted && (!discussionOwned || reviewed && registeredReview?.discussionAnswerTask)) {
+        this.armBackgroundTaskTurnSettlement(worker, metadata, text, parsed.is_error === true);
+      }
     } else if (reviewScope) {
       // A monitor may intentionally have no separate report. Still close an
       // already-published process card instead of leaving it delivering.
@@ -3195,11 +3232,23 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       return;
     }
 
+    const review = worker.pendingTaskNotification;
+    const discussion = worker.discussionAnswer;
+    if (worker.taskNotificationTurnActive && review?.taskId === terminal.taskId && discussion
+      && review.turnId === discussion.turnId && discussion.taskIds.has(terminal.taskId)) {
+      // TaskOutput inside this task's own review is evidence for the model's
+      // forthcoming answer. Keep the review's ownership until its result.
+      this.emitBackgroundTaskFinished(worker, terminal, task);
+      review.status = terminal.status;
+      return;
+    }
+
     const status = terminal.status === "completed" ? "done" : /^(failed|error)$/.test(terminal.status) ? "error" : "unknown";
     worker.scoped.finishTask(terminal.taskId, status);
     if (task.reviewScope) void worker.scoped.finish(task.reviewScope, status);
     worker.backgroundTasks.delete(terminal.taskId);
     worker.collectedBackgroundTaskIds.add(terminal.taskId);
+    if (task.discussionOwned) this.retireDiscussionTask(worker, terminal.taskId);
     if (task.toolUseId) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(task.toolUseId, task.parentToolUseId));
       worker.backgroundToolOwners.delete(backgroundCallKey(task.toolUseId, task.parentToolUseId));
@@ -3276,7 +3325,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       // event clears this timer, so the dangerous case is a LONG SILENT tool call:
       // settling there would resolve the turn with the background task's text and
       // throw away the real answer (and its usage) that arrives seconds later.
-      if (pending.outstandingToolUseIds.size > 0) {
+      if (pending.outstandingToolUseIds.size > 0 || (pending.awaitBackgroundAnswer && this.discussionAnswerTasks(worker, pending).length)) {
         return;
       }
       worker.scoped.finishTurn(pending.turnId, reviewFailed ? "error" : "done");
@@ -3411,7 +3460,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
   backgroundInputTarget(sessionId: string, ownerKey: string): string | undefined {
     const worker = this.workers.get(sessionId);
-    if (!worker || this.destroyPromise || worker.pendingTurn || worker.continuationTurn || !this.taskNotificationTurnBusy(worker)
+    if (!worker || this.destroyPromise || worker.pendingTurn || worker.continuationTurn || worker.discussionAnswer || !this.taskNotificationTurnBusy(worker)
       || !this.canAdmitReviewInput(worker, { inputOwnerKey: ownerKey, reviewAdmission: "native" })) return undefined;
     const review = worker.pendingTaskNotification!;
     review.reviewInputToken ??= randomUUID();
@@ -3477,6 +3526,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (pending.reviewScope) void worker.scoped.finish(pending.reviewScope, "unknown");
     worker.backgroundTasks.delete(taskId);
     worker.collectedBackgroundTaskIds.add(taskId);
+    if (task.discussionOwned) this.retireDiscussionTask(worker, taskId);
     const toolUseId = pending.toolUseId ?? task.toolUseId;
     if (toolUseId) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(toolUseId, pending.parentToolUseId ?? task.parentToolUseId));
@@ -3592,7 +3642,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private trackBackgroundTask(worker: ClaudeWorker, metadata: ClaudeTaskNotificationMetadata, childOwner?: ClaudeBackgroundTask): void {
-    if (!metadata.taskId) return;
+    if (!metadata.taskId || worker.retiredDiscussionTaskIds.has(metadata.taskId)) return;
     // The CLI can report task_started AFTER the originating foreground turn
     // completed. A call-id binding outranks whichever turn is active now.
     const captured = metadata.toolUseId ? worker.backgroundToolOwners.get(backgroundCallKey(metadata.toolUseId, childOwner?.parentToolUseId)) : undefined;
@@ -3607,7 +3657,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     worker.finishedBackgroundTaskIds.delete(metadata.taskId);
     const task: ClaudeBackgroundTask = { ...metadata, inputOwnerKey: owner?.inputOwnerKey, turnId: owner?.turnId,
       onEngineEvent: owner?.onEngineEvent ?? (!metadata.toolUseId ? worker.onEngineEvent : undefined),
-      onApprovalRequest: owner?.onApprovalRequest, ...(childOwner ? { parentToolUseId: childOwner.parentToolUseId } : {}), lastSeenAt: Date.now() };
+      onApprovalRequest: owner?.onApprovalRequest, discussionOwned: owner?.discussionOwned,
+      discussionAnswerTask: owner?.discussionAnswerTask, ...(childOwner ? { parentToolUseId: childOwner.parentToolUseId } : {}), lastSeenAt: Date.now() };
     worker.backgroundTasks.set(metadata.taskId, task);
     void this.emitEngineEvent(worker, { type: "background_task_started", origin: task.turnId !== undefined && task.onEngineEvent ? "bound" : "unattributed", taskId: metadata.taskId,
       sessionId: worker.currentSessionId ?? undefined, ...(metadata.summary ? { description: metadata.summary } : {}),
@@ -3615,7 +3666,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private ensureReviewScope(worker: ClaudeWorker, task: ClaudeBackgroundTask): void {
-    if (task.taskId && worker.collectedBackgroundTaskIds.has(task.taskId)) return;
+    if (task.taskId && (worker.collectedBackgroundTaskIds.has(task.taskId) || worker.retiredDiscussionTaskIds.has(task.taskId))) return;
     task.reviewIdentity ??= {};
     const registered = task.taskId ? worker.backgroundTasks.get(task.taskId) : undefined;
     // Native notification replays copy the registered task into a fresh slot
@@ -3921,12 +3972,11 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (input.reviewAdmission === "native" && !this.canAdmitReviewInput(worker, input)) this.rejectReviewInput(input);
     // The host's own goal command is not a user turn: later background output
     // keeps reporting to the last real turn's observer.
-    const previousEngineEvent = worker.onEngineEvent;
-    if (input.reviewAdmission !== "native" && !options.internal) worker.onEngineEvent = input.onEngineEvent;
-
-    if (worker.pendingTurn || worker.continuationTurn) {
+    if (worker.pendingTurn || worker.continuationTurn || worker.discussionAnswer) {
       throw new Error("Claude session already has an in-flight turn");
     }
+    const previousEngineEvent = worker.onEngineEvent;
+    if (input.reviewAdmission !== "native" && !options.internal) worker.onEngineEvent = input.onEngineEvent;
 
     return await new Promise<CodexAdapterResponse>((resolve, reject) => {
       this.markWorkerActivity(worker);
@@ -3948,6 +3998,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         onProgress: input.onProgress,
         onApprovalRequest: input.onApprovalRequest,
         onEngineEvent: input.onEngineEvent,
+        awaitBackgroundAnswer: input.awaitBackgroundAnswer,
         approvalAbortController: new AbortController(),
         inactivityTimeoutDisabled: input.disableRuntimeTimeout === true,
         outstandingToolUseIds: new Set<string>(),
@@ -4232,7 +4283,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const worker = this.workers.get(sessionId);
     if (!worker || worker.retired) return undefined;
     if (worker.goal.armed) return "goal_active";
-    if (worker.pendingTurn || worker.continuationTurn || worker.stopFence || worker.nativeTurnOpen) return "busy";
+    if (worker.pendingTurn || worker.continuationTurn || worker.discussionAnswer || worker.stopFence || worker.nativeTurnOpen) return "busy";
     return this.workerHasPendingWork(worker) ? "background_work" : undefined;
   }
 
@@ -4284,7 +4335,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private workerHasPendingWork(worker: ClaudeWorker): boolean {
-    return Boolean(worker.pendingTurn || worker.continuationTurn || worker.stopFence
+    return Boolean(worker.pendingTurn || worker.continuationTurn || worker.discussionAnswer || worker.stopFence
       || [...worker.backgroundTasks.keys()].some(taskId => !worker.finishedBackgroundTaskIds.has(taskId))
       || this.unstartedBackgroundCalls(worker).some(owner => Date.now() - owner.lastSeenAt < this.taskNotificationStartGraceMs)
       || this.taskNotificationTurnBusy(worker) || this.hasPendingQueuedTaskNotifications(worker)
@@ -4842,7 +4893,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (!toolUseId || !taskId || !pending || worker.taskNotificationTurnActive || worker.backgroundTasks.has(taskId)
       || !pending.outstandingToolUseIds.has(toolUseId)) return;
     if (!worker.explicitBackgroundToolUseIds.has(toolUseId)) {
-      this.rememberBackgroundTool(worker, toolUseId, { inputOwnerKey: pending.inputOwnerKey, turnId: pending.turnId, onEngineEvent: pending.onEngineEvent, onApprovalRequest: pending.onApprovalRequest, lastSeenAt: Date.now() });
+      this.rememberBackgroundTool(worker, toolUseId, { inputOwnerKey: pending.inputOwnerKey, turnId: pending.turnId, onEngineEvent: pending.onEngineEvent, onApprovalRequest: pending.onApprovalRequest, discussionOwned: pending.awaitBackgroundAnswer,
+        discussionAnswerTask: pending.awaitBackgroundAnswer && DISCUSSION_ANSWER_TOOLS.has(pending.pendingToolNames.get(toolUseId) ?? ""), lastSeenAt: Date.now() });
     }
     const summary = worker.control.task(taskId)?.description;
     this.trackBackgroundTask(worker, { taskId, toolUseId, ...(summary ? { summary } : {}) });
@@ -4996,8 +5048,64 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     this.settleTurnSuccess(worker, pending, text, continuation.usage, continuation.dropped);
   }
 
+  private retireDiscussionTask(worker: ClaudeWorker, taskId: string): void {
+    worker.retiredDiscussionTaskIds.add(taskId);
+    while (worker.retiredDiscussionTaskIds.size > 1024) worker.retiredDiscussionTaskIds.delete(worker.retiredDiscussionTaskIds.values().next().value!);
+  }
+
+  private discussionAnswerTasks(worker: ClaudeWorker, pending: PendingTurn): string[] {
+    return [...worker.backgroundTasks].flatMap(([id, task]) => task.discussionAnswerTask
+      && task.turnId === pending.turnId && task.onEngineEvent === pending.onEngineEvent ? [id] : []);
+  }
+
+  private waitForDiscussionAnswer(worker: ClaudeWorker, pending: PendingTurn, taskIds: Set<string>, usage: Promise<AdapterUsage | undefined>, dropped: number): void {
+    const signal = pending.abortSignal;
+    const sessionId = worker.currentSessionId ?? undefined;
+    const reportWait = (status: "started" | "finished" | "cancelled") => {
+      if (pending.onEngineEvent) void this.emitEngineEvent(worker, { type: "background_review_wait", status, sessionId }, pending.onEngineEvent);
+    };
+    const onAbort = () => wait.finish({ error: new Error(APP_USER_STOP_REASON.message) });
+    const wait: ClaudeDiscussionAnswer = {
+      turnId: pending.turnId, locale: pending.locale, taskIds,
+      finish: outcome => {
+        if (worker.discussionAnswer !== wait) return;
+        worker.discussionAnswer = undefined;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reportWait("error" in outcome ? "cancelled" : "finished");
+        if ("error" in outcome) {
+          void usage.then(value => pending.reject(withFailedTurnUsage(outcome.error, value)), () => pending.reject(outcome.error));
+        } else {
+          this.publishTurnSuccess(worker, pending, appendClaudeMcpWarnings(outcome.text, pending.engineWarnings), usage, dropped);
+        }
+      },
+    };
+    // Discussion can be paused/retried after this bound even when no native
+    // review receipt arrives. This does not interrupt the shared Claude worker.
+    const timeoutMs = Math.min(120_000, this.turnInactivityTimeoutMs || 120_000);
+    const timer = setTimeout(() => wait.finish({ error: new EngineIncompleteResponseError(
+      hostT(pending.locale, "引擎没有在限定时间内完成对这个后台结果的复核。"), "interrupted",
+    ) }), timeoutMs);
+    timer.unref?.();
+    worker.discussionAnswer = wait;
+    signal?.addEventListener("abort", onAbort, { once: true });
+    reportWait("started");
+    if (signal?.aborted) onAbort();
+  }
+
   private settleTurnSuccess(worker: ClaudeWorker, pending: PendingTurn, text: string, usage: Promise<AdapterUsage | undefined>, dropped: number): void {
     this.clearPendingTurnTimeout(pending);
+    if (pending.awaitBackgroundAnswer) {
+      const taskIds = this.discussionAnswerTasks(worker, pending);
+      if (taskIds.length) {
+        this.waitForDiscussionAnswer(worker, pending, new Set(taskIds), usage, dropped);
+        return;
+      }
+    }
+    this.publishTurnSuccess(worker, pending, text, usage, dropped);
+  }
+
+  private publishTurnSuccess(worker: ClaudeWorker, pending: PendingTurn, text: string, usage: Promise<AdapterUsage | undefined>, dropped: number): void {
     // The turn ended with this result; its promise settles after the usage record.
     this.releaseGoalEvidence(worker, pending);
     const eventText = withDroppedSteerNotice(text, dropped, pending.locale);
@@ -5075,7 +5183,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const workers = [...new Set(this.workers.values())];
     this.workers.clear();
     for (const worker of workers) {
-      this.rejectTaskNotificationWaiters(worker, new Error("Adapter destroyed"));
+      const error = new Error("Adapter destroyed");
+      this.rejectTaskNotificationWaiters(worker, error);
+      worker.discussionAnswer?.finish({ error });
       if (worker.pendingTurn) {
         this.rememberInterruptedTurn(worker, worker.pendingTurn);
         this.clearPendingTurnTimeout(worker.pendingTurn);
@@ -5265,6 +5375,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     this.releaseStopFence(worker);
     reportAnswerProgress(worker.pendingTaskNotification, { phase: "interrupted" });
     this.rejectTaskNotificationWaiters(worker, error);
+    worker.discussionAnswer?.finish({ error });
     if (worker.pendingTurn) {
       const pending = worker.pendingTurn;
       this.rememberInterruptedTurn(worker, pending);

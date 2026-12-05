@@ -356,6 +356,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         let response = await runWithTurnConfigContext(
           { committedConfig, onTurnConfigCaptured: markTurnConfigReady },
           () => target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+          ...(discussionTurn ? { awaitBackgroundAnswer: true } : {}),
           ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
           ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
           ...(assertBeforeInputCommit ? { assertBeforeInputCommit } : {}),
@@ -379,6 +380,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         );
         markTurnConfigReady();
         if (discussionTurn) {
+          input.abortSignal?.throwIfAborted();
           const parsed = parseGroupStance(response.text);
           // A reply that is only a position block still shows that position.
           const position = parsed.stance;
