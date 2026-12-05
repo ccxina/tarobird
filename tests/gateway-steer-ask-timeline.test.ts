@@ -18,6 +18,7 @@ import { attachGateway } from "../src/gateway/service.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
 import { HubStore } from "../src/hub/store.js";
+import { deferred } from "./helpers/deferred.js";
 import { bootstrapTrusted } from "./helpers/pairing-invite.js";
 
 function visibleMessages(messages: Message[]): Message[] {
@@ -619,7 +620,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
   });
 
   it("retains the earliest 64 input positions when a reply receives further steers", async () => {
-    const chat = await hub.store.createConversation("owner", ["alpha"], "Long-running turn");
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Long-running turn", "long_turn");
     const runtime = createCoreServiceRuntime();
     let finish: (() => void) | undefined;
     gateway = await attachGateway({
@@ -792,7 +793,7 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     const headers = await ownerHeaders();
     const chat = await hub.store.createConversation("owner", ["alpha"], "Queued answer steer", "direct");
     const runtime = createCoreServiceRuntime();
-    const finish = Promise.withResolvers<void>();
+    const finish = deferred<void>();
     let turns = 0;
 
     gateway = await attachGateway({
@@ -1122,10 +1123,10 @@ describe("steering and ask-card continuation timeline ordering (#381)", () => {
     const headers = await ownerHeaders();
     const chat = await hub.store.createConversation("owner", ["alpha"], "Timed-out steer", "direct");
     const runtime = createCoreServiceRuntime();
-    const finishSteer = Promise.withResolvers<void>();
-    const finishTurn = Promise.withResolvers<void>();
+    const finishSteer = deferred<void>();
+    const finishTurn = deferred<void>();
     const nativeMode = engine === "claude";
-    let emitEvent: ((event: EngineStreamEvent) => Promise<void>) | undefined;
+    let emitEvent: ((event: EngineStreamEvent) => void | Promise<void>) | undefined;
     let attempts = 0;
 
     gateway = await attachGateway({
