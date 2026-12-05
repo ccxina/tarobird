@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Block, Message } from "../src/client-protocol/index.js";
 import { foldRunSteers, placeRunSteers } from "../client/src/run-steers.js";
 import { runProse } from "../client/src/run-presentation.js";
-import { applyCoreEngineEvent, cleanCardText, cleanStreamTextParts, markStreamTextBoundary, resolveCoreFinalAnswerText, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact, streamTextCount, type CoreRunState } from "../src/core/card-renderer.js";
+import { applyCoreEngineEvent, cleanCardText, markStreamTextBoundary, resolveCoreFinalAnswerText, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact, streamTextCount, type CoreRunState } from "../src/core/card-renderer.js";
 import { withChannelProfile } from "../src/core/channel-profile.js";
 import { translateCard } from "../src/gateway/card-translator.js";
 import type { RunSummary } from "../src/client-protocol/run.js";
@@ -87,7 +87,8 @@ describe("owner steers inside the reply card of their turn", () => {
     const block = next.blocks[0];
     if (block?.kind !== "text") throw new Error("Expected assistant text");
     expect(resolveCoreFinalAnswerText(next, "")).toBe(block.content);
-    const visible = cleanStreamTextParts(block, "en", next.webSources).join("");
+    const card = withChannelProfile("gateway", () => translateCard(renderCoreRunCard(next, "en")));
+    const visible = runProse(card).filter(part => part.id?.startsWith("md_")).map(part => part.text).join("");
     expect(visible).toBe(cleanCardText(block.content, "en", { streaming: true }));
     expect(visible).not.toContain("private-fixture");
   });
