@@ -121,6 +121,8 @@ describe("per-conversation reasoning effort override (#343)", () => {
     const gateA = createGate("overlap-A");
     const gateB = createGate("overlap-B");
     const gateMid = createGate("mid-turn-1");
+    let markSecondTurnObserved!: () => void;
+    const secondTurnObserved = new Promise<void>((resolve) => { markSecondTurnObserved = resolve; });
 
     const attachBot = () => attachGateway({
       stateDir: botDir,
@@ -146,6 +148,7 @@ describe("per-conversation reasoning effort override (#343)", () => {
           if (text === "overlap-A") { gateA.markStarted(); await gateA.wait; }
           if (text === "overlap-B") { gateB.markStarted(); await gateB.wait; }
           if (text === "mid-turn-1") { gateMid.markStarted(); await gateMid.wait; }
+          if (text === "mid-turn-2") markSecondTurnObserved();
           return { text: `ok:${resolved.model}:${resolved.effort}` };
         },
       },
@@ -242,10 +245,9 @@ describe("per-conversation reasoning effort override (#343)", () => {
     // Queue Turn 2 while Turn 1 is still running.
     await sendChat(convA.id, "mid-turn-2");
     gateMid.release();
-    await vi.waitFor(() => {
-      expect(observedTurns.find((t) => t.text === "mid-turn-1")).toMatchObject({ effectiveModel: "gpt-5.4", effectiveEffort: "low" });
-      expect(observedTurns.find((t) => t.text === "mid-turn-2")).toMatchObject({ effectiveModel: "gpt-5.4", effectiveEffort: "xhigh" });
-    });
+    await secondTurnObserved;
+    expect(observedTurns.find((t) => t.text === "mid-turn-1")).toMatchObject({ effectiveModel: "gpt-5.4", effectiveEffort: "low" });
+    expect(observedTurns.find((t) => t.text === "mid-turn-2")).toMatchObject({ effectiveModel: "gpt-5.4", effectiveEffort: "xhigh" });
 
     // 6. Persistence across Hub restart.
     await gw.disconnect();

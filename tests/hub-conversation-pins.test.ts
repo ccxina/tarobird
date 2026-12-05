@@ -125,13 +125,20 @@ describe("HubServer conversation pins sync", () => {
     await hub.auth.approve(pair.code, "local-owner", userId);
     const ws = new WebSocket(hub.url.replace("http", "ws") + "/ws"); sockets.push(ws);
     const frames: Record<string, any>[] = [];
-    ws.on("message", raw => frames.push(JSON.parse(raw.toString())));
+    let finishSync!: () => void;
+    const syncCompleteOrClosed = new Promise<void>((resolve) => { finishSync = resolve; });
+    ws.on("message", raw => {
+      const frame = JSON.parse(raw.toString());
+      frames.push(frame);
+      if (frame.type === "sync.complete") finishSync();
+    });
+    ws.once("close", finishSync);
     await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
     const send = (frame: object) => ws.send(JSON.stringify({ v: 1, ...frame }));
     send({ type: "hello", deviceId: id, nonce, protocolVersions: [1], capabilities: [], cursors: {} });
     await vi.waitFor(() => expect(frames.some(f => f.type === "challenge")).toBe(true));
     send({ type: "auth", signature: sign(null, deviceProof(id, frames.find(f => f.type === "challenge")!.nonce, nonce), keys.privateKey).toString("base64") });
-    return { ws, frames, send };
+    return { frames, syncCompleteOrClosed };
   }
 
   it("syncs pins and globalPins between two devices of the owner and isolates other users", async () => {
@@ -191,7 +198,7 @@ describe("HubServer conversation pins sync", () => {
     async raw => {
       await hub.store.db.run("INSERT INTO meta(key,value) VALUES('conversation-pins:owner',?)", [raw]);
       const peer = await connect("device");
-      await vi.waitFor(() => expect(peer.frames.some(f => f.type === "sync.complete") || peer.ws.readyState === WebSocket.CLOSED).toBe(true));
+      await peer.syncCompleteOrClosed;
       const ready = peer.frames.find(f => f.type === "ready");
       expect(ready).toBeDefined();
       expect(ready).not.toHaveProperty("conversationPins");
