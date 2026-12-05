@@ -1,3 +1,4 @@
+import { antigravityPresets } from "../client-protocol/antigravity-presets.js";
 import { readDiscussionFile, receiveDiscussionFiles } from "./group-discussion-files.js";
 import { GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileRequestSchema } from "../client-protocol/group-discussion-peer.js";
 import { HubGroupDiscussionPeer } from "./group-discussion-peer.js";
@@ -2023,7 +2024,11 @@ export class HubServer {
       const key = `pending-global-clear:${botId}:${field}`;
       const row = markerRows.find((r) => r.key === key);
       if (!row) continue;
-      let marker: { model?: string; effort?: string; supportedEfforts?: string[]; priorModel?: string; priorEffort?: string; priorRevision?: string };
+      let marker: {
+        model?: string; effort?: string; supportedEfforts?: string[];
+        presetModels?: [string, string][];
+        priorModel?: string; priorEffort?: string; priorRevision?: string;
+      };
       try {
         const parsed: unknown = JSON.parse(row.value);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_marker");
@@ -2041,7 +2046,10 @@ export class HubServer {
             botId,
             { engine, model, effort },
             field,
-            supported ? { isEffortSupported: (eff) => supported.includes(eff) } : {},
+            {
+              ...(supported ? { isEffortSupported: (eff: Exclude<EffortValue, "">) => supported.includes(eff) } : {}),
+              ...(Array.isArray(marker.presetModels) ? { presetModels: new Map(marker.presetModels) } : {}),
+            },
           );
           await this.store.db.serial(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
           if (broadcastStatus) await this.broadcastBotStatus(botId);
@@ -2053,10 +2061,11 @@ export class HubServer {
           // (next ping, reconnect, or turn dispatch) completes reconciliation cleanly.
         }
       };
-      const committed = field === "model"
+      const writesModel = field === "model" || marker.model !== undefined;
+      const committed = writesModel
         ? bot.model === (marker.model ?? "") && bot.effort === (marker.effort ?? "")
         : bot.effort === (marker.effort ?? "");
-      const unchanged = field === "model"
+      const unchanged = writesModel
         ? bot.model === (marker.priorModel ?? "")
         : bot.effort === (marker.priorEffort ?? "");
       if (committed) {
@@ -2072,7 +2081,7 @@ export class HubServer {
         if (!this.bots.get(botId)?.ready) continue;
         // Authoritative probe acquires Gateway's config.json file mutex, so it waits for any
         // in-flight rename to finish before returning the post-commit revision (#343).
-        if (field === "model") {
+        if (writesModel) {
           const probe = await this.callBot(botId, "model.get", {}, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS)
             .then((raw) => modelResultSchema.parse(raw))
             .catch(() => undefined);
@@ -2186,14 +2195,17 @@ export class HubServer {
           if (frame.status && this.bots.get(botId)?.ws === ws) {
             const status = frame.status;
             const nextWorkspace = status.workspacePath?.trim() || undefined;
-            const change = await this.store.db.serial(async () => {
+            const change = await this.store.db.transaction(async () => {
               const current = await this.store.db.get<{ engine: string; model: string; effort: string; workspace_path: string | null }>("SELECT engine,model,effort,workspace_path FROM bots WHERE id=?", [botId!]);
-              if (this.bots.get(botId!)?.ws !== ws || !current) return { meta: false, workspace: false };
+              if (this.bots.get(botId!)?.ws !== ws || !current) return { meta: false, workspace: false, cleared: [] };
               const meta = current.engine !== status.engine || current.model !== status.model || current.effort !== status.effort;
               const workspace = nextWorkspace !== undefined && nextWorkspace !== (current.workspace_path?.trim() || undefined);
-              if (!meta && !workspace) return { meta: false, workspace: false };
+              if (!meta && !workspace) return { meta: false, workspace: false, cleared: [] };
               await this.store.db.run("UPDATE bots SET engine=?,model=?,effort=?,workspace_path=? WHERE id=?", [status.engine, status.model, status.effort, nextWorkspace ?? current.workspace_path, botId!]);
-              return { meta, workspace };
+              const cleared = status.engine === "antigravity" && meta
+                ? await this.store.clearInheritedAntigravityEffortInTransaction(botId!, current.model, status.model)
+                : [];
+              return { meta, workspace, cleared };
             });
             const pingBotId = botId;
             if (change.meta || change.workspace) {
@@ -2208,6 +2220,9 @@ export class HubServer {
               this.trackTask((async () => {
                 await this.reconcilePendingGlobalOverrides(pingBotId).catch(() => undefined);
                 await this.broadcastBotStatus(pingBotId).catch(() => undefined);
+                for (const conv of change.cleared) {
+                  await this.broadcastConversation(conv, client => client.conversationIds.has(conv.id));
+                }
                 if (metaChanged) this.scheduleDispatch(pingBotId);
               })());
             } else {
@@ -4161,7 +4176,9 @@ export class HubServer {
           const result = modelResultSchema.parse(await this.callBot(botId, patch ? "model.set" : "model.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
           const { engine, model: value, effort } = result.settings;
-          await this.store.botStatus(botId, { engine, model: value, effort }); await this.broadcastBotStatus(botId);
+          const cleared = await this.store.botStatus(botId, { engine, model: value, effort });
+          await this.broadcastBotStatus(botId);
+          for (const conv of cleared) await this.broadcastConversation(conv, client => client.conversationIds.has(conv.id));
           if (req.method === "PUT") await this.store.audit("bot.model_updated", session.deviceId, { botId, model: value, effort });
           await reply(200, result.settings);
         }, req.method === "PUT", req.method === "PUT");
@@ -4242,6 +4259,7 @@ export class HubServer {
           const bot = (await this.store.bots(userId)).find((candidate) => candidate.id === botId);
           if (!bot) throw new HubError("bot_forbidden", 403);
           const supportedEffortsFor = (settings: ModelSettings, modelId: string): EffortValue[] => {
+            if (settings.engine === "antigravity") return ["", ...antigravityPresets(settings.choices, modelId).map(preset => preset.effort)];
             const exact = settings.choices.find((choice) => choice.id === modelId);
             return exact ? exact.efforts : settings.customEfforts;
           };
@@ -4260,7 +4278,7 @@ export class HubServer {
               throw new HubError("model_unavailable", 409);
             }
             const nextSupported = supportedEffortsFor(settings, input.model);
-            const nextBotEffort: EffortValue = nextSupported.includes(settings.effort) ? settings.effort : "";
+            const nextBotEffort: EffortValue = settings.engine !== "antigravity" && nextSupported.includes(settings.effort) ? settings.effort : "";
             // Commit Gateway config.json first so concurrent turns never observe uncommitted
             // intermediate state and definite Gateway rejections (4xx) never touch SQLite or
             // overwrite another Bot's concurrent group-chat edits (#343).
@@ -4358,6 +4376,9 @@ export class HubServer {
               if (getRes?.ok) {
                 const supported = supportedEffortsFor(getRes.settings, getRes.settings.model);
                 isEffortSupported = (eff) => supported.includes(eff);
+              } else if (bot.engine === "antigravity") {
+                // An offline reset cannot verify a sibling against the new model.
+                isEffortSupported = () => false;
               }
             }
           }
@@ -4403,43 +4424,62 @@ export class HubServer {
               const exact = settings.choices.find((choice) => choice.id === modelId);
               return exact ? exact.efforts : settings.customEfforts;
             };
-            if (input.effort && !supportedEffortsFor(settings.model).includes(input.effort)) {
+            // AGY effort selects a sibling for each affected model family.
+            // Validate the entire change, including archived chats, before the
+            // Gateway commits the Bot default.
+            const agy = settings.engine === "antigravity";
+            const presetFor = (model: string) => antigravityPresets(settings.choices, model)
+              .find(choice => choice.effort === input.effort)?.id;
+            const preset = agy && input.effort ? presetFor(settings.model) : undefined;
+            if (input.effort && (agy ? !preset : !supportedEffortsFor(settings.model).includes(input.effort))) {
               throw new HubError("effort_incompatible", 409);
             }
-            // Global effort preserves each conversation's independent model override, so validate
-            // the requested effort against EVERY conversation model override on this Bot (including
-            // archived chats) before writing anything (#343).
+            const presetModels = new Map<string, string>();
             if (input.effort) {
               const convModels = await this.store.botConversationModelOverrides(botId);
-              for (const entry of convModels) {
-                if (!supportedEffortsFor(entry.model).includes(input.effort)) {
+              for (const { model } of convModels) {
+                if (agy) {
+                  const sibling = presetFor(model);
+                  if (!sibling) throw new HubError("effort_incompatible", 409);
+                  presetModels.set(model, sibling);
+                } else if (!supportedEffortsFor(model).includes(input.effort)) {
                   throw new HubError("effort_incompatible", 409);
                 }
               }
             }
-            let setRes: Extract<z.infer<typeof effortResultSchema>, { ok: true }>;
+            const nextEffort: EffortValue = agy ? "" : input.effort;
+            const nextModel = preset ?? settings.model;
+            const readSettings = async () => agy
+              ? modelResultSchema.parse(await settingsRpc("model.get", {}))
+              : effortResultSchema.parse(await settingsRpc("effort.get", {}));
+            const writeSettings = async (revision: string, model: string, effort: EffortValue) => agy
+              ? modelResultSchema.parse(await settingsRpc("model.set", { revision, model, effort }))
+              : effortResultSchema.parse(await settingsRpc("effort.set", { revision, effort }));
+            let applied: ModelSettings | Extract<z.infer<typeof effortResultSchema>, { ok: true }>["settings"];
             try {
-              const rawSet = effortResultSchema.parse(await settingsRpc("effort.set", { revision: settings.revision, effort: input.effort }));
-              if (!rawSet.ok) throw new HubError(rawSet.error, 409);
-              setRes = rawSet;
+              const result = await writeSettings(settings.revision, nextModel, nextEffort);
+              if (!result.ok) throw new HubError(result.error, 409);
+              applied = result.settings;
             } catch (err) {
               if (err instanceof HubError && (err.status >= 400 && err.status < 500 || this.confirmedGatewayTimeouts.has(err))) throw err;
-              const probe = await settingsRpc("effort.get", {})
-                .then((raw) => effortResultSchema.parse(raw))
-                .catch(() => undefined);
-              if (probe?.ok && probe.settings.revision !== settings.revision && probe.settings.effort === input.effort) {
-                setRes = probe;
+              const probe = await readSettings().catch(() => undefined);
+              if (probe?.ok && probe.settings.revision !== settings.revision && probe.settings.effort === nextEffort
+                  && (!agy || probe.settings.model === nextModel)) {
+                applied = probe.settings;
               } else {
                 if (!probe?.ok) {
                   await this.store.db.serial(() => this.store.db.run(
                     "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    [`pending-global-clear:${botId}:effort`, JSON.stringify({ effort: input.effort, priorEffort: settings.effort, priorRevision: settings.revision })],
+                    [`pending-global-clear:${botId}:effort`, JSON.stringify({
+                      effort: nextEffort, priorEffort: settings.effort, priorRevision: settings.revision,
+                      ...(agy ? { model: nextModel, priorModel: settings.model, presetModels: [...presetModels] } : {}),
+                    })],
                   )).catch(() => undefined);
                 }
                 throw err;
               }
             }
-            const { engine, model: botModel, effort: appliedEffort } = setRes.settings;
+            const { engine, model: botModel, effort: appliedEffort } = applied;
             let tx: { cleared: Conversation[] };
             try {
               tx = await this.store.updateBotAndClearConversationOverrides(
@@ -4447,12 +4487,13 @@ export class HubServer {
                 botId,
                 { engine, model: botModel, effort: appliedEffort },
                 "effort",
-                {},
+                { presetModels },
                 validateInQueue,
               );
               await this.store.db.run("DELETE FROM meta WHERE key=?", [`pending-global-clear:${botId}:effort`]).catch(() => undefined);
             } catch (dbErr) {
-              await settingsRpc("effort.set", { revision: setRes.settings.revision, effort: settings.effort }).catch(() => undefined);
+              const priorEffort = agy && !supportedEffortsFor(settings.model).includes(settings.effort) ? "" : settings.effort;
+              await writeSettings(applied.revision, settings.model, priorEffort).catch(() => undefined);
               throw dbErr;
             }
             await this.broadcastBotStatus(botId);
@@ -4461,7 +4502,7 @@ export class HubServer {
             }
             const currentConv = tx.cleared.find((c) => c.id === conversationId) ?? await this.store.conversation(userId, conversationId);
             await this.store.audit("bot.effort_updated", session.deviceId, { botId, conversationId, scope: "global", effort: appliedEffort, clearedConversations: tx.cleared.length });
-            await reply(200, { conversation: currentConv, settings: setRes.settings, scope: "global" });
+            await reply(200, { conversation: currentConv, settings: applied, scope: "global" });
             return;
           }
 
@@ -4472,7 +4513,14 @@ export class HubServer {
           }
           const freshConv = await this.store.conversation(userId, conversationId);
           const effectiveOverrideModel = freshConv.modelOverrides?.[botId];
-          if (input.effort) {
+          if (bot.engine === "antigravity") {
+            if (input.effort) {
+              const modelRes = modelResultSchema.parse(await settingsRpc("model.get", {}));
+              if (!modelRes.ok) throw new HubError(modelRes.error, 409);
+              if (!antigravityPresets(modelRes.settings.choices, effectiveOverrideModel || modelRes.settings.model)
+                .some(preset => preset.effort === input.effort)) throw new HubError("effort_incompatible", 409);
+            }
+          } else if (input.effort) {
             // Validate against this conversation's EFFECTIVE model (model override or Bot default),
             // not only the Bot default model (#343).
             if (effectiveOverrideModel) {

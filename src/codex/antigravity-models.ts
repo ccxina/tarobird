@@ -1,14 +1,18 @@
 import { spawnEngine } from "../runtime/engine-process.js";
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import path from "node:path";
 import os from "node:os";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+import { resolvePlatformHome } from "./adapter-account-quota.js";
+import { antigravityPreset } from "../client-protocol/antigravity-presets.js";
 import { EFFORT_LEVELS, type EffortLevel } from "../state/config-file-schema.js";
 
 const run = promisify(execFile);
 export type AntigravityModel = { id: string; label?: string; efforts: ("" | EffortLevel)[] };
 export function antigravityPresetEffort(model: string | undefined): EffortLevel | undefined {
-  return model?.match(/-(low|medium|high|xhigh|max|ultra)$/)?.[1] as EffortLevel | undefined;
+  return antigravityPreset(model)?.effort;
 }
 /** agy models advertises concrete provider variants, not the CLI flag's union. */
 export function parseAntigravityModels(output: string): AntigravityModel[] {
@@ -19,8 +23,8 @@ export function parseAntigravityModels(output: string): AntigravityModel[] {
   }
   return [...labels].map(([id, label]) => {
     // A concrete preset already fixes the effort. agy rejects a different
-    // --effort even when a sibling model supports it. The App's grouped picker
-    // changes both model and effort atomically when choosing another preset.
+    // --effort even when a sibling model supports it. Family-aware pickers
+    // select another concrete ID from this catalog.
     const effort = antigravityPresetEffort(id);
     return { id, label, efforts: ["", ...(effort ? [effort] : [])] };
   });
@@ -51,7 +55,15 @@ export function discoverAntigravityModels(
 ): Promise<AntigravityModel[]> {
   const executable = (quotaScope?.executable ?? (env.ANTIGRAVITY_EXECUTABLE || "agy")).trim().replace(/^"(.*)"$/, "$1");
   const cwd = quotaScope?.cwd ?? os.tmpdir();
-  const key = createHash("sha256").update(JSON.stringify([executable, cwd, env, quotaScope?.credentialRevision])).digest("hex");
+  // Key cached catalogs to native sign-in changes without opening credential files.
+  const gemini = path.join(resolvePlatformHome(env), ".gemini");
+  const accountRevision = ["antigravity-cli/antigravity-oauth-token", "google_accounts.json", "oauth_creds.json"].map(file => {
+    try {
+      const stat = statSync(path.join(gemini, file));
+      return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+    } catch { return null; }
+  });
+  const key = createHash("sha256").update(JSON.stringify([executable, cwd, env, accountRevision, quotaScope?.credentialRevision])).digest("hex");
   const current = cache.get(key); if (current && (reread ? !current.settled : current.expires > Date.now())) return current.result;
   let command = executable, args = ["models"];
   if (/\.(cmd|bat)$/i.test(command)) { args = ["/d", "/s", "/c", command, ...args]; command = env.ComSpec || "cmd.exe"; }

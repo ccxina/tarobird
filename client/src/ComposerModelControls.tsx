@@ -7,9 +7,9 @@ import type { Bot, HubConnection } from "./connection.js";
 import { DesktopMenu, DesktopMenuPortalContext } from "./DesktopMenu.js";
 import { useModelPickerCatalog, type PreparedConversationCatalog } from "./use-model-picker-catalog.js";
 import { modelSettingsErrorText } from "./ModelControl.js";
-import { botEffortLabel, modelOptionLabel, modelOptions, selectedModelOption, selectedModelEffort, selectModel, selectModelEffort } from "./model-selection.js";
+import { botEffortLabel, conversationModelChoice, modelOptionLabel, modelOptions, selectedModelOption, selectedModelEffort, selectModel, selectModelEffort } from "./model-selection.js";
 import {
-  activeModelConversationEffortLevels,
+  conversationEffortPicker,
   conversationEffortErrorText,
   conversationModelErrorText,
   effectiveConversationEffort,
@@ -98,7 +98,8 @@ export function ComposerModelControls({
     ? t("仅拥有者可修改 Bot 设置")
     : perConversationEffort
       ? (globalChanges
-        ? t("全局修改已开启：修改将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
+        ? bot.engine === "antigravity" ? t("全局修改已开启：此 Bot 的所有对话都将使用所选强度，并保留各自的模型家族")
+          : t("全局修改已开启：修改将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
         : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话"))
       : modelTitle;
 
@@ -151,10 +152,11 @@ export function ComposerModelControls({
         saved={(next) => {
           restoreFocus.current = effortTrigger.current;
           setNotice(globalChanges
-            ? t("已全局将此 Bot 及全部对话思考强度设为 {0}", next || t("跟随引擎默认"))
+            ? !next && bot.engine === "antigravity" ? t("已更新此 Bot 的默认预设")
+              : t("已全局将此 Bot 及全部对话思考强度设为 {0}", next || t("跟随引擎默认"))
             : next
               ? t("此对话思考强度已设为 {0}", next)
-              : t("此对话已恢复使用 Bot 默认思考强度"));
+              : bot.engine === "antigravity" && modelOverride ? t("已恢复使用当前模型预设") : t("此对话已恢复使用 Bot 默认思考强度"));
         }}
       />
     )}
@@ -229,7 +231,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
     (panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
   }, [settings, loading, error, id]);
 
-  const { override, botDefault } = effectiveConversationModel(conversation, bot);
+  const { override, botDefault, effective } = effectiveConversationModel(conversation, bot);
   const engine = settings?.engine ?? bot.engine;
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
@@ -238,13 +240,16 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
     ? options.filter((opt) => `${opt.label ?? ""} ${opt.id} ${opt.provider ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
     : options;
   const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
+  const currentModel = globalChanges ? settings?.model ?? botDefault : effective;
+  const selectedOption = selectedModelOption(options, globalChanges ? settings?.model ?? botDefault : override);
   const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
   const busy = loading || saving;
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(modelId: string) {
     if (saving) return;
-    if (!globalChanges && modelId === override) {
+    if (!globalChanges && (modelId === override
+      || engine === "antigravity" && !!modelId && !!override && modelId === currentModel)) {
       trigger.current?.focus({ preventScroll: true });
       close();
       return;
@@ -293,7 +298,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
         </button>
       )}
       {settings && !catalogBlocked && shownOptions.map((option) => {
-        const pressed = globalChanges ? (settings.model === option.id && !override) : override === option.id;
+        const pressed = option === selectedOption && (!globalChanges || !override);
         return (
           <button
             key={option.id}
@@ -301,7 +306,7 @@ function ConversationModelMenu({ id, connection, conversation, bot, online, glob
             data-menu-keep=""
             aria-pressed={pressed}
             disabled={busy || !online || error !== undefined}
-            onClick={() => void choose(option.id)}
+            onClick={() => void choose(conversationModelChoice(options, option, currentModel))}
           >
             <span className="quick-setting-check">{pressed && <Check size={14}/>}</span>
             <span className="desktop-menu-label">{modelOptionLabel(option, t("引擎默认模型"))}</span>
@@ -347,19 +352,12 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
     const panel = document.getElementById(id);
     (panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
   }, [settings, loading, error, id]);
-  const { override, botDefault } = effectiveConversationEffort(conversation, bot);
-  const { override: modelOverride } = effectiveConversationModel(conversation, bot);
-  const engine = settings?.engine ?? bot.engine;
-  const targetModelId = globalChanges ? (settings?.model ?? bot.model) : (modelOverride || settings?.model || bot.model);
-  const levels = activeModelConversationEffortLevels(settings, targetModelId);
-  const globalIncompatibleLevel = (level: Exclude<EffortValue, "">): boolean =>
-    Boolean(globalChanges && settings && botModelOverrides.some((m) => !activeModelConversationEffortLevels(settings, m).includes(level)));
-  const hasGlobalIncompatible = globalChanges && levels.some(globalIncompatibleLevel);
-  const inheritedBotEffort = (settings?.effort ?? bot.effort ?? "") as EffortValue;
-  const botDefaultIncompatible = Boolean(!globalChanges && modelOverride && settings && inheritedBotEffort && !activeModelConversationEffortLevels(settings, modelOverride).includes(inheritedBotEffort as Exclude<EffortValue, "">));
+  const { engine, agy, override, effectiveModel, targetModelId, levels, defaultDisplay, defaultLabel,
+    defaultPressed, levelPressed, botDefaultIncompatible, globalIncompatibleLevel } =
+    conversationEffortPicker(conversation, bot, settings, globalChanges, botModelOverrides);
+  const hasGlobalIncompatible = levels.some(globalIncompatibleLevel);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
-  const defaultDisplay = settings?.effort || botDefault || t("跟随默认");
   const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek") && settings !== undefined && settings.catalogStatus !== "ready";
   const busy = loading || saving;
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
@@ -382,7 +380,7 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
     <DesktopMenu id={id} label={globalChanges ? t("思考强度（全局修改）") : t("此对话思考强度")} open close={() => { if (!saving) close(); }} trigger={trigger} placement="up-end" className="composer-settings-menu">
       <p className="desktop-menu-heading">
         <span>{globalChanges ? t("思考强度（全局修改）") : t("此对话思考强度")}</span>
-        <span className="desktop-menu-value">{targetModelId || t("引擎默认模型")}</span>
+        <span className="desktop-menu-value">{(globalChanges ? targetModelId : effectiveModel) || t("引擎默认模型")}</span>
       </p>
       {(engine === "pi" || engine === "omp") && settings && <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>}
       {engine === "deepseek" && settings && <DeepSeekModelCatalogNotice status={settings.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
@@ -390,19 +388,19 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
         <button
           type="button"
           data-menu-keep=""
-          aria-pressed={globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override}
+          aria-pressed={defaultPressed}
           disabled={saving || (online && (!!catalog && !settings || error !== undefined)) || botDefaultIncompatible || (globalChanges ? !online : (!online && !override))}
           onClick={() => void choose("")}
         >
           <span className="quick-setting-check">
-            {(globalChanges ? (settings?.effort ?? bot.effort) === "" && !override : !override) && <Check size={14}/>}
+            {defaultPressed && <Check size={14}/>}
           </span>
-          <span className="desktop-menu-label">{globalChanges ? t("跟随引擎默认") : t("使用 Bot 默认")}</span>
-          <span className="desktop-menu-value">{globalChanges ? t("跟随默认") : defaultDisplay}</span>
+          <span className="desktop-menu-label">{defaultLabel}</span>
+          {(!globalChanges && defaultDisplay !== defaultLabel || globalChanges && !agy) && <span className="desktop-menu-value">{globalChanges ? t("跟随默认") : defaultDisplay}</span>}
         </button>
       )}
       {settings && !catalogBlocked && levels.map((level) => {
-        const pressed = globalChanges ? (settings.effort === level && !override) : override === level;
+        const pressed = levelPressed(level);
         const levelIncompatible = globalIncompatibleLevel(level);
         return (
           <button
@@ -440,7 +438,8 @@ function ConversationEffortMenu({ id, connection, conversation, bot, online, glo
       {!online && <p className="desktop-menu-note" role="status">{t("连接恢复后即可操作")}</p>}
       <p className="quick-setting-scope">
         {globalChanges
-          ? t("全局修改已开启：将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
+          ? agy ? t("全局修改已开启：此 Bot 的所有对话都将使用所选强度，并保留各自的模型家族")
+            : t("全局修改已开启：将更新此 Bot 默认思考强度并同步到该 Bot 的所有对话")
           : t("仅影响当前对话（运行中修改将在下次任务生效）；开启设置中的「全局修改」可同步更改此 Bot 的全部对话")}
       </p>
     </DesktopMenu>

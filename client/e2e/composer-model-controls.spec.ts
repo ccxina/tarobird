@@ -220,7 +220,7 @@ for (const spec of [
   {engine:"claude",model:"claude-opus-5-5[1m]",effort:"xhigh",levels:["使用 Bot 默认xhigh","low","medium","high","xhigh","max"]},
   {engine:"kimi",model:"kimi-for-coding",effort:"high",levels:["使用 Bot 默认high","low","high","max"]},
   {engine:"deepseek",model:"fixture/deepseek-v4-pro",effort:"high",levels:["使用 Bot 默认high","关闭推理（off）","low","medium","high"]},
-  {engine:"antigravity",model:"gemini-3.8-flash-high",effort:"",levels:["使用 Bot 默认high"]},
+  {engine:"antigravity",model:"gemini-3.8-flash-high",effort:"",levels:["使用 Bot 默认high","low","medium","high"]},
 ] as const) test(`quick effort uses ${spec.engine} model capabilities`,async({page})=>{
   const previous=process.env.ANTIGRAVITY_EXECUTABLE;
   if(spec.engine==="antigravity")process.env.ANTIGRAVITY_EXECUTABLE=path.resolve("../tests/fixtures/agy-models.mjs");
@@ -249,8 +249,6 @@ for (const spec of [
       expect(await f.config("alpha")).toMatchObject({model:spec.model,effort:spec.effort});
       expect((await f.hub.store.conversation("owner", f.direct.id)).effortOverrides).toEqual({alpha:"low"});
       await effort.click();await expect(menu.getByRole("button",{name:"low",exact:true})).toHaveAttribute("aria-pressed","true");
-    } else {
-      await expect(menu).toContainText("当前模型不支持调节思考强度");
     }
     await page.keyboard.press("Escape");
     if(spec.engine==="antigravity") {

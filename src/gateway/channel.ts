@@ -580,9 +580,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const effort = settingsConversation.ticket?.effort
       || (this.transport.options.engine === "pi" ? undefined : (conversation.effortOverrides?.[this.transport.options.botId] ?? settingsConversation.effortOverrides?.[this.transport.options.botId]))
       || undefined;
+    const antigravityConversation = this.transport.options.engine === "antigravity" && !settingsConversation.ticket?.model && !settingsConversation.ticket?.effort;
     const workspace = settingsConversation.ticket?.workspace
       ?? (sessionOverride ? sessionOverride.workspacePath : settingsConversation.workspacePath);
-    return { ...(message.botSource ? { botSource: message.botSource } : {}), ...(model || effort ? { engineOverride: { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } } : {}), ...(workspace ? { workspaceOverride: workspace } : {}), messageId: message.id, chatId: message.conversationId, chatType: conversation.type === "direct" ? "p2p" : "group", senderId: `gwuser_${message.authorId}`, content: prefix + content, asrRoutingText, rawContentType: "text", resources, mentions: [], mentionedBot: conversation.type === "direct" || !!message.mentions?.includes(this.transport.options.botId), mentionAll: false, ...(message.replyTo ? { replyToMessageId: message.replyTo } : {}), createTime: message.createdAt };
+    return { ...(message.botSource ? { botSource: message.botSource } : {}), ...(model || effort || antigravityConversation ? { engineOverride: { ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(antigravityConversation ? { antigravityConversation: true } : {}) } } : {}), ...(workspace ? { workspaceOverride: workspace } : {}), messageId: message.id, chatId: message.conversationId, chatType: conversation.type === "direct" ? "p2p" : "group", senderId: `gwuser_${message.authorId}`, content: prefix + content, asrRoutingText, rawContentType: "text", resources, mentions: [], mentionedBot: conversation.type === "direct" || !!message.mentions?.includes(this.transport.options.botId), mentionAll: false, ...(message.replyTo ? { replyToMessageId: message.replyTo } : {}), createTime: message.createdAt };
   }
   private forgetMessage(id: string): void {
     const old = this.messageCache.get(id);

@@ -64,7 +64,10 @@ export async function modelSettings(
           : choice),
         status: "ready" as const,
       }
-      : await readModelCatalog(engine, process.env, workspace, fresh, { deepseekConfigSource: initial?.deepseekConfigSource });
+      : await readModelCatalog(engine, process.env, workspace, fresh, {
+        deepseekConfigSource: initial?.deepseekConfigSource,
+        reread: engine === "antigravity" && refresh,
+      });
     const choices = catalog.choices;
     assertNotCancelled();
     const settings = await withFileMutex(file, async () => {

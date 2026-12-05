@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveAntigravityTurnModel } from "../src/codex/antigravity-turn-model.js";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,17 @@ describe("Antigravity provider model capabilities", () => {
     expect(antigravityEffortChoices(models, "unknown")).toEqual([""]);
     expect(antigravityEffortChoices(models, "")).toEqual([""]);
     expect(antigravityEffortChoices(models, "not-listed")).toEqual([""]);
+  });
+  it("resolves only advertised conversation presets and safely handles stale and ticket settings", async () => {
+    const executable = path.resolve("tests/fixtures/agy-models.mjs");
+    const configured = { model: "gemini-4-neon-xhigh", effort: "xhigh" };
+    const resolve = (model: string, effort: "medium" | "xhigh") =>
+      resolveAntigravityTurnModel(configured, { model, effort, antigravityConversation: true }, executable, process.env);
+    await expect(resolve("gemini-4-hydrogen-high", "medium")).resolves.toEqual({ model: "gemini-4-hydrogen-medium", effort: undefined });
+    await expect(resolve("gemini-4-carbon-medium", "xhigh")).resolves.toEqual({ model: "gemini-4-carbon-medium", effort: undefined });
+    await expect(resolve("gemini-pro-orchestrator", "xhigh")).resolves.toEqual({ model: "gemini-pro-orchestrator", effort: undefined });
+    await expect(resolveAntigravityTurnModel(configured, { model: "gemini-4-argon-medium", effort: "medium" }, executable, process.env))
+      .resolves.toEqual({ model: "gemini-4-argon-medium", effort: "medium" });
   });
   it("coalesces CLI discovery and returns only its model table", async () => {
     const env = { ...process.env, ANTIGRAVITY_EXECUTABLE: path.resolve("tests/fixtures/agy-models.mjs") };

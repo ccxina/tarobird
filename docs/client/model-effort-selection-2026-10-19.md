@@ -39,6 +39,28 @@ capability sets, fixed effort, unsupported legacy settings, stale saves, default
 model, custom IDs and no session/chat side effects. The native model providers
 are not invoked by these tests. This change does not publish or install an App.
 
+## Antigravity conversation controls
+
+Desktop and phone use the effective preset when selecting a family. They
+keep the current level if the new family advertises it and otherwise select
+the first advertised preset. The model and effort labels reflect the selected
+preset as soon as the Host accepts the setting.
+
+A local effort change selects a sibling in the conversation's current family.
+Clearing local effort returns to its selected model preset, or to the Bot's
+preset if the conversation follows the Bot's model. A global effort change
+updates the Bot and all of its conversations, including archived ones. The Host
+validates the proposed preset in every pinned family before committing the
+change. The Host applies the new preset in each family and clears local effort
+overrides in the same conversation transaction.
+
+The next normal conversation turn uses that preset. ACP sets the concrete model
+option when present, or the advertised model family and `thought_level` options
+when ACP exposes them separately. Legacy print starts or resumes with the exact
+`--model` ID for a concrete preset. The conversation's session binding and
+history are retained. Existing Host CLI model operations use the same catalog
+and exact IDs.
+
 Verification on 2026-10-19:
 
 - Focused unit/integration regression: 53 passed across `client-model-selection`,

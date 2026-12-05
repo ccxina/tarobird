@@ -1,3 +1,4 @@
+import { resolveAntigravityTurnModel } from "./antigravity-turn-model.js";
 import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { spawnEngine } from "../runtime/engine-process.js";
 import { readValidatedConfigFile } from "../state/instance-config.js";
@@ -25,7 +26,7 @@ import { killProcessTree } from "./process-tree.js";
 import { appStopKillOptions } from "../runtime/turn-cancellation.js";
 import { renderPrivateTurnInstructions } from "./turn-instructions.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, type ApprovalMode } from "../state/approval-mode.js";
-import { ANTIGRAVITY_EFFORT_LEVELS, resolveEngineOverride } from "../state/instance-config.js";
+import { ANTIGRAVITY_EFFORT_LEVELS } from "../state/instance-config.js";
 import { discoverAntigravityModels } from "./antigravity-models.js";
 
 type SpawnOptions = {
@@ -542,12 +543,12 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       text: input.text,
       files: input.files,
     });
-    // The override joins the session worker's settings key: only this session gets its --model/--effort.
+    // The override joins the session worker's settings key: only this session gets its model selection.
     const loadedConfig = await this.loadRuntimeConfig();
     const committedBase = input.committedConfig !== undefined
       ? { ...loadedConfig, model: input.committedConfig.model, effort: input.committedConfig.effort as typeof loadedConfig.effort }
       : loadedConfig;
-    const runtimeConfig = resolveEngineOverride("antigravity", committedBase, input.engineOverride);
+    const runtimeConfig = await resolveAntigravityTurnModel(committedBase, input.engineOverride, this.antigravityExecutable, this.childEnv);
     input.onTurnConfigCaptured?.();
     if (runtimeConfig.approvalMode === "normal" && this.configPath && !input.onApprovalRequest) throw new Error("Antigravity normal mode requires a whole-turn approval handler");
     let permissionFlags = permissionFlagsForApprovalMode(runtimeConfig.approvalMode);
