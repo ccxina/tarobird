@@ -241,6 +241,62 @@ describe("Team work adaptive edge geometry", () => {
       for (const p of samplePath(layout.get(edge.id)!.d)) for (const box of others) expect(insideBox(p, box)).toBe(false);
     }
   });
+
+  describe("a curve between facing ports bows out in one arc", () => {
+    const curve = (d: string) => {
+      const [sx, sy, c1x, c1y, c2x, c2y, ex, ey] = (d.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
+      expect(d).toMatch(/^M [-\d.]+ [-\d.]+ C /);
+      return { start: { x: sx, y: sy }, c1: { x: c1x, y: c1y }, c2: { x: c2x, y: c2y }, end: { x: ex, y: ey } };
+    };
+    /** The curve turns one way all along: it never bends back the other way. */
+    const turnsOneWay = (d: string) => {
+      const points = samplePath(d);
+      const turns = new Set<number>();
+      for (let i = 2; i < points.length; i++) {
+        const [a, b, c] = [points[i - 2], points[i - 1], points[i]];
+        const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if (Math.abs(cross) > 1e-3) turns.add(Math.sign(cross));
+      }
+      return turns.size === 1;
+    };
+
+    it("leaves its port straight and enters the target at an angle, without swinging past the target port", () => {
+      // Two cards close to the left of the card they join, as in a fan-in.
+      const boxes = [
+        { id: "a", x: 0, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+        { id: "b", x: 0, y: 320, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+        { id: "sink", x: NODE_WIDTH + 56, y: 160, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      ];
+      const layout = computeEdgeLayout(boxes, [makeEdge("a", "a", "sink"), makeEdge("b", "b", "sink")], { layoutPreset: "horizontal" });
+      for (const id of ["a", "b"]) {
+        const geom = layout.get(id)!;
+        expect([geom.fromSide, geom.toSide, geom.kind, geom.arcEnd]).toEqual(["right", "left", "bezier", "end"]);
+        const { start, c1, c2, end } = curve(geom.d);
+        expect(c1.y).toBeCloseTo(start.y, 5);
+        expect(Math.abs(c2.y - end.y)).toBeGreaterThan(20);
+        expect(turnsOneWay(geom.d)).toBe(true);
+        for (const p of samplePath(geom.d)) expect(p.x).toBeLessThanOrEqual(end.x + 0.5);
+      }
+    });
+
+    it("spreads fan-out branches from the source port and enters each card straight", () => {
+      const boxes = [
+        { id: "src", x: 0, y: 200, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+        { id: "up", x: 420, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+        { id: "down", x: 420, y: 400, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      ];
+      const layout = computeEdgeLayout(boxes, [makeEdge("up", "src", "up"), makeEdge("down", "src", "down")], { layoutPreset: "horizontal" });
+      for (const id of ["up", "down"]) {
+        const geom = layout.get(id)!;
+        expect([geom.fromSide, geom.toSide, geom.arcEnd]).toEqual(["right", "left", "start"]);
+        const { start, c1, c2, end } = curve(geom.d);
+        expect(c2.y).toBeCloseTo(end.y, 5);
+        expect(Math.abs(c1.y - start.y)).toBeGreaterThan(20);
+        expect(turnsOneWay(geom.d)).toBe(true);
+        for (const p of samplePath(geom.d)) expect(p.x).toBeGreaterThanOrEqual(start.x - 0.5);
+      }
+    });
+  });
 });
 
 describe("Team work ordered-freedom layout presets & snap guides", () => {
