@@ -7,11 +7,12 @@ import { clickAppAction } from "./fixtures/desktop-actions.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
 import { holdMessage } from "./fixtures/message-actions.js";
+import { recordMessageRowRenders } from "./fixtures/message-row-renders.js";
 
 for (const phone of [false, true]) {
   test.describe(phone ? "phone viewport" : "desktop", () => {
     test.use({ serviceWorkers: "block", ...(phone ? { viewport: { width: 390, height: 780 }, isMobile: true, hasTouch: true } : {}) });
-    test("shows live per-member activity, scopes it to the current topic and locates its source", async ({ page }) => {
+    test("shows live per-member activity, scopes it to the current topic and locates its source", async ({ page }, info) => {
       const root = await mkdtemp(path.join(os.tmpdir(), "group-member-activity-"));
       const hub = await HubServer.start({ stateDir: path.join(root, "owner"), clientDir: path.resolve("dist") });
       const peer = await HubServer.start({ stateDir: path.join(root, "peer"), origins: [hub.url] });
@@ -39,6 +40,7 @@ for (const phone of [false, true]) {
         }] });
         await hub.store.publishBotMessage("beta", { id: "topic_work", conversationId: topic.id, replyTo: topicSource.id, status: "streaming", blocks: [{ type: "text", text: "正在检查本话题的素材" }] });
 
+        const rowRenders = await recordMessageRowRenders(page);
         await page.goto(hub.url);
         await page.getByLabel("主机名称", { exact: true }).fill("创作主机");
         await preparePairing(page, hub);
@@ -69,6 +71,25 @@ for (const phone of [false, true]) {
         await expect(inlineReceipt).toContainText("等待远端回复", { timeout: 12_000 });
         await expect(inlineReceipt).toContainText("故事编辑 · 制作主机");
         await expect(inlineReceipt).not.toContainText("创作主机");
+        const receiptMessage = await inlineReceipt.evaluate(node => node.closest("[data-message-id]")?.getAttribute("data-message-id"));
+        await composer.focus();
+        const sampledRows = await page.locator(".virtual-messages > article[data-message-id]").evaluateAll(nodes =>
+          nodes.map(node => node.getAttribute("data-message-id")!).sort());
+        expect(sampledRows).toEqual(expect.arrayContaining(["group_work", "group_failed", receiptMessage]));
+        await rowRenders.start(sampledRows);
+        await composer.pressSequentially("draft");
+        await expect(composer).toHaveValue("draft");
+        const typing = await rowRenders.finish();
+        await info.attach("unchanged row renders while typing", { body: JSON.stringify(typing), contentType: "application/json" });
+        expect(typing.mounted).toEqual(sampledRows);
+        expect(typing.commits).toBeGreaterThanOrEqual(5);
+        expect(typing.rendered).toEqual({});
+        if (!phone) {
+          await composer.fill(`@${remote.memberKey} 待发送`);
+          await localReply.hover();
+          await expect(localReply.getByRole("button", { name: /^回复 故事编辑/ })).toHaveAttribute("aria-disabled", "true");
+        }
+        await composer.fill("");
         const inlineQuestion = (await hub.crossHostGroups.getState("owner", group.id, false)).questions[0]!;
         await hub.store.db.run("UPDATE group_remote_questions SET status='uncertain' WHERE id=?", [inlineQuestion.id]);
         await expect(inlineReceipt).toContainText("交付未确认", { timeout: 12_000 });

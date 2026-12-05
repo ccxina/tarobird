@@ -20,7 +20,7 @@ export async function revealDesktopAction(page: Page, name: string) {
 }
 
 export async function clickAppAction(page: Page, name: string, target?: Locator) {
-  if ((page.viewportSize()?.width ?? 1360) <= 760 && ['引导当前任务', '停止当前轮次'].includes(name) && !await page.getByRole('button', { name, exact: true }).filter({ visible: true }).count()) {
+  if ((page.viewportSize()?.width ?? 1360) <= 760 && ['引导当前任务', '停止当前轮次', '停止此话题的所有成员'].includes(name) && !await page.getByRole('button', { name, exact: true }).filter({ visible: true }).count()) {
     await page.getByRole('button', { name: '更多聊天操作', exact: true }).click();
   }
   if (name === '全部话题' && (page.viewportSize()?.width ?? 1360) > 760) {

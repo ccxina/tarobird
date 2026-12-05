@@ -117,7 +117,7 @@ import { useMessageDeletion } from "./MessageDeletion.js";
 import { MessageContextMenu } from "./MessageContextMenu.js";
 import { writeMessageSelection } from "./message-selection-clipboard.js";
 import { copyMessagePlainText, MessageCopySuperseded, prepareMessagePlainText } from "./message-plain-text.js";
-import { MessageActionSheet, type GroupMessageMemberActions, type MessageSheetActions } from "./MessageActions.js";
+import { MessageActionSheet, type MessageSheetActions } from "./MessageActions.js";
 import { MessageRail } from "./MessageRail.js";
 import { buildMessageRailItems, resolveRailScrollAnchor, type MessageRailItem } from "./message-rail.js";
 import { ReplyActivity } from "./ReplyActivity.js";
@@ -2260,7 +2260,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     write.then(readable => { if (!asked()) return; confirmed?.(); if (!readable) setError(t("未能整理格式，已复制原文。")); },
       error => { if (error instanceof MessageCopySuperseded || !asked()) return; clearTimeout(copiedTimer.current); setCopied(undefined); setError(t("无法写入剪贴板，请检查权限后重试。")); });
   };
-  const messageMemberActions = (message: Message, fromSheet = false): GroupMessageMemberActions | undefined => {
+  const groupMessageMember = (message: Message) => {
     if (!group || !current || message.conversationId !== current.id || message.historyContext || discussionComposer || group.archived
       || current.archived || connection.isReadOnly || groupSending) return;
     const memberId = groupMessageMemberId(message);
@@ -2270,28 +2270,37 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     const disabledReason = !member ? memberId.startsWith("remote:") && groupRoster === undefined
       ? t("正在确认此话题的远端成员。") : t("该成员当前不在此话题中。")
       : draftMentions.ids.length || draftMentions.unresolved.length ? t("请先修改草稿中的 @ 提及。") : undefined;
-    const localActive = member && !message.botSource && live && ["pending", "streaming"].includes(message.status);
     return {
-      reply: { label: label ? t("回复 {0}", label) : t("回复该成员"), disabledReason, run: dialog => {
-        if (!member || disabledReason || currentSelection.current !== current.id) return;
-        setRecipients([member.id]);
-        if (fromSheet) {
-          if (sheetOrigin.current && !composer.current?.disabled) sheetOrigin.current.next = composer.current;
-          dialog?.close();
-          closeSheet();
-        }
-        composer.current?.focus();
-      } },
-      ...(localActive ? { stop: { label: t("停止 {0} 在此对话中的任务", member.label), run: () => {
-        if (fromSheet) closeSheet();
-        report(turnStop.request(current.id, member.botId));
-      } } } : {}),
+      member, replyLabel: label ? t("回复 {0}", label) : t("回复该成员"), disabledReason,
+      stopLabel: member && !message.botSource && live && ["pending", "streaming"].includes(message.status)
+        ? t("停止 {0} 在此对话中的任务", member.label) : undefined,
     };
   };
+  const replyToGroupMember = (message: Message, fromSheet = false, dialog?: HTMLDialogElement | null) => {
+    const target = groupMessageMember(message);
+    if (!target?.member || target.disabledReason || currentSelection.current !== message.conversationId) return;
+    setRecipients([target.member.id]);
+    if (fromSheet) {
+      if (sheetOrigin.current && !composer.current?.disabled) sheetOrigin.current.next = composer.current;
+      dialog?.close();
+      closeSheet();
+    }
+    composer.current?.focus();
+  };
+  const stopGroupMember = (message: Message, fromSheet = false) => {
+    const target = groupMessageMember(message);
+    if (!target?.member || !target.stopLabel || currentSelection.current !== message.conversationId) return;
+    if (fromSheet) closeSheet();
+    report(turnStop.request(message.conversationId, target.member.botId));
+  };
+  const sheetMember = sheetMessage && groupMessageMember(sheetMessage);
   // Apply actions to the live message the sheet targets; Copy uses readable text.
   const sheetActions: MessageSheetActions = {
     deletionAvailable: !!state.messageDeletionAvailable,
-    member: sheetMessage ? messageMemberActions(sheetMessage, true) : undefined,
+    member: sheetMessage && sheetMember ? {
+      reply: { label: sheetMember.replyLabel, disabledReason: sheetMember.disabledReason, run: dialog => replyToGroupMember(sheetMessage, true, dialog) },
+      stop: sheetMember.stopLabel ? { label: sheetMember.stopLabel, run: () => stopGroupMember(sheetMessage, true) } : undefined,
+    } : undefined,
     history: sheetMessage ? Object.fromEntries(Object.entries(history.messageActions(sheetMessage) ?? {}).map(([name, action]) => [name, { ...action, run: (origin: HTMLElement | null) => { closeSheet(); action.run(origin); } }])) : undefined,
     select: () => { if (sheetMessage) { startMessageSelection(sheetMessage, sheetOrigin.current?.trigger ?? null); closeSheet(); } },
     delete: () => { if (sheetMessage) { deletion.ask([sheetMessage.id], sheetOrigin.current?.trigger); closeSheet(); } },
@@ -2464,6 +2473,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     setForwarding,
     retryMessage,
     openMessageSheet,
+    replyToGroupMember,
+    stopGroupMember,
+    stopRemoteWait,
+    retryRemoteReceipt,
     deletion,
     setFocusTarget,
     setSelected,
@@ -2487,6 +2500,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     setForwarding,
     retryMessage,
     openMessageSheet,
+    replyToGroupMember,
+    stopGroupMember,
+    stopRemoteWait,
+    retryRemoteReceipt,
     deletion,
     setFocusTarget,
     setSelected,
@@ -2522,6 +2539,18 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     actions.report(actions.retryMessage(message));
   }, []);
   const onOpenSheetRow = useCallback((message: Message, trigger: HTMLElement) => rowActionsRef.current.openMessageSheet(message, trigger), []);
+  const onReplyMemberRow = useCallback((message: Message) => rowActionsRef.current.replyToGroupMember(message), []);
+  const onStopMemberRow = useCallback((message: Message) => rowActionsRef.current.stopGroupMember(message), []);
+  const onStopRemoteWaitRow = useCallback(async (conversationId: string, memberKey: string) => {
+    const stop = rowActionsRef.current.stopRemoteWait;
+    if (conversationId !== currentSelection.current || !stop) throw new Error("remote_wait_unavailable");
+    await stop(memberKey);
+  }, []);
+  const onRetryRemoteReceiptRow = useCallback(async (conversationId: string, questionId: string) => {
+    const retry = rowActionsRef.current.retryRemoteReceipt;
+    if (conversationId !== currentSelection.current || !retry) throw new Error("remote_retry_unavailable");
+    await retry(questionId);
+  }, []);
   const onDeletionToggle = useCallback((id: string) => rowActionsRef.current.deletion.toggle(id), []);
   const onDeletionClose = useCallback(() => rowActionsRef.current.deletion.close(), []);
   const renderDeletionCheck = useCallback((id: string) => rowActionsRef.current.deletion.check(id), []);
@@ -2695,6 +2724,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const authorLabel = botLabel ?? (message.authorType === "user" ? t("我") : "TaroBird");
   const scheduledName = scheduledSpeakerName(message.groupDiscussion?.botId, message.groupRecipientKeys,
     recipientOptions, replyMode?.activeRun?.participants) ?? t("Bot");
+  const member = phone ? undefined : groupMessageMember(message);
+  const remoteReceipts = roomRemoteReceipts.get(message.id);
   return <WorkspaceMessageRow
     key={key}
     rowKey={key}
@@ -2732,10 +2763,14 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     backgroundGroup={backgroundGroup}
     runSteers={runSteers.byCard.get(message.id)}
     userReplies={message.authorType === "user" ? replyStatuses.get(message.id) : undefined}
-    remoteReceipts={roomRemoteReceipts.get(message.id)}
-    memberActions={messageMemberActions(message)}
-    stopRemoteWait={stopRemoteWait}
-    retryRemoteReceipt={retryRemoteReceipt}
+    remoteReceipts={remoteReceipts}
+    replyMemberLabel={member?.replyLabel}
+    replyMemberDisabledReason={member?.disabledReason}
+    stopMemberLabel={member?.stopLabel}
+    onReplyMember={onReplyMemberRow}
+    onStopMember={onStopMemberRow}
+    stopRemoteWait={remoteReceipts && stopRemoteWait ? onStopRemoteWaitRow : undefined}
+    retryRemoteReceipt={remoteReceipts && retryRemoteReceipt ? onRetryRemoteReceiptRow : undefined}
     labels={labels}
     widgetOwner={widgetOwner}
     widgetActive={!pending && !message.historyContext && widgetAllowed(selected)}

@@ -75,9 +75,9 @@ test("header activity counts each working Bot once and clears only its settled r
     await hub.store.deleteMessages("owner", chat.id, { messageIds: ["research"] }); await expect(header).toBeEmpty();
     // A queued reply is not evidence of execution, but its existing Stop action
     // remains available until the queue itself settles.
-    await expect(page.getByRole("button", { name: "停止当前轮次", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "停止此话题的所有成员", exact: true })).toBeVisible();
     await publish("gamma", "queued", "complete");
-    await expect(page.getByRole("button", { name: "停止当前轮次", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "停止此话题的所有成员", exact: true })).toHaveCount(0);
     await expect(header).toBeEmpty();
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });

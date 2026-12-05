@@ -239,6 +239,9 @@ test.describe("desktop", () => {
       await answer.getByRole("button", { name: /^回复 远端助手/ }).click();
       await expect(composer).toHaveValue("保留这条追问");
       await expect(page.getByRole("button", { name: /让谁回复：远端助手.*示例远端/ })).toBeVisible();
+      await page.getByRole("button", { name: "发送消息", exact: true }).click();
+      await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions
+        .find(item => item.id !== question!.id)).toMatchObject({ memberKey: member.memberKey, status: "delivered" });
     } finally {
       await page.close();
       await Promise.all([hub.close(), peer.close()]);

@@ -10,7 +10,6 @@ import { HistoryExclusion } from "./ConversationHistoryDialog.js";
 import { DispatchNotice } from "./DispatchTickets.js";
 import { GoogleExport } from "./Content.js";
 import { GroupRemoteReceipts, type GroupRemoteReceipt } from "./GroupRemoteReceipts.js";
-import type { GroupMessageMemberActions } from "./MessageActions.js";
 import { UserReplyStatus } from "./UserReplyStatus.js";
 import type { UserReply } from "./user-reply-status.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
@@ -72,9 +71,13 @@ export type WorkspaceMessageRowProps = {
   runSteers?: readonly Message[];
   userReplies?: UserReply[];
   remoteReceipts?: readonly GroupRemoteReceipt[];
-  memberActions?: GroupMessageMemberActions;
-  stopRemoteWait?: (memberKey: string) => Promise<void>;
-  retryRemoteReceipt?: (questionId: string) => Promise<void>;
+  replyMemberLabel?: string;
+  replyMemberDisabledReason?: string;
+  stopMemberLabel?: string;
+  onReplyMember?: (message: Message) => void;
+  onStopMember?: (message: Message) => void;
+  stopRemoteWait?: (conversationId: string, memberKey: string) => Promise<void>;
+  retryRemoteReceipt?: (conversationId: string, questionId: string) => Promise<void>;
   labels: ReadonlyMap<string, string>;
   widgetOwner: string;
   widgetActive: boolean;
@@ -132,7 +135,11 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   runSteers,
   userReplies,
   remoteReceipts,
-  memberActions,
+  replyMemberLabel,
+  replyMemberDisabledReason,
+  stopMemberLabel,
+  onReplyMember,
+  onStopMember,
   stopRemoteWait,
   retryRemoteReceipt,
   labels,
@@ -276,11 +283,11 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
                   <MessageSquare size={13} />
                   <span>{t("引用")}</span>
                 </button>
-                {memberActions && <button type="button" aria-label={memberActions.reply.label} title={memberActions.reply.disabledReason ?? memberActions.reply.label}
-                  aria-disabled={!!memberActions.reply.disabledReason} onClick={() => { if (!memberActions.reply.disabledReason) memberActions.reply.run(); }}>
+                {replyMemberLabel && <button type="button" aria-label={replyMemberLabel} title={replyMemberDisabledReason ?? replyMemberLabel}
+                  aria-disabled={!!replyMemberDisabledReason} onClick={() => { if (!replyMemberDisabledReason) onReplyMember?.(message); }}>
                   <Reply size={13}/>
                 </button>}
-                {memberActions?.stop && <button type="button" aria-label={memberActions.stop.label} title={memberActions.stop.label} onClick={memberActions.stop.run}>
+                {stopMemberLabel && <button type="button" aria-label={stopMemberLabel} title={stopMemberLabel} onClick={() => onStopMember?.(message)}>
                   <CircleStop size={13}/>
                 </button>}
                 <button
@@ -337,7 +344,8 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
             )}
           </WidgetComposeProvider>
           {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}
-            stopWaiting={stopRemoteWait} retry={retryRemoteReceipt}/>}
+            stopWaiting={stopRemoteWait && (memberKey => stopRemoteWait(message.conversationId, memberKey))}
+            retry={retryRemoteReceipt && (questionId => retryRemoteReceipt(message.conversationId, questionId))}/>}
         </div>
       </div>
     </article>
