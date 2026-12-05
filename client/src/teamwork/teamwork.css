@@ -878,8 +878,12 @@
   flex-wrap: wrap;
   min-width: 0;
 }
-/* Run settings show their whole choice; the row wraps instead when the bar is narrow. */
+/* Run settings show their whole choice. The row wraps when the bar is narrow,
+   and a setting whose name and menu no longer fit side by side puts the menu
+   under its name, where it has the whole row. */
 .teamwork-command-controls > label {
+  flex-wrap: wrap;
+  row-gap: 4px;
   max-width: 100%;
   min-width: 0;
 }

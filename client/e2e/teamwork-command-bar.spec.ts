@@ -20,11 +20,13 @@ test.describe("Team work command bar", () => {
     await server.close();
   });
 
-  for (const [lang, width] of [["zh", 1440], ["en", 1440], ["zh", 900], ["en", 900]] as const) {
+  // 768px and 700px keep the left conversation panel open, the narrowest bar.
+  for (const [lang, width] of [["zh", 1440], ["en", 1440], ["zh", 900], ["en", 900], ["zh", 768], ["en", 768], ["zh", 700], ["en", 700]] as const) {
     test(`run settings show their whole choice (${lang}, ${width}px)`, async ({ page }, info) => {
       await page.setViewportSize({ width, height: 900 });
       await page.goto(`${baseUrl}${lang === "en" ? "?lang=en" : ""}`);
       const bar = page.locator(".teamwork-command-bar");
+      await expect(page.getByRole("complementary", { name: lang === "en" ? /conversations and Bots/i : "网络会话与 Bot 列表" })).toBeVisible();
       const selects = bar.locator("select");
       await expect(selects).toHaveCount(2);
       for (const select of await selects.all()) {
