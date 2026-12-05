@@ -17,9 +17,8 @@ export type ClearMessagesResult = z.infer<typeof clearMessagesResultSchema>;
 /** Raised for the whole page, before any write, when it reaches unfinished work. */
 export const MESSAGE_CLEAR_ACTIVE = "message_clear_active";
 
-// Mirrors client/src/question-draft.ts nativeQuestionData and
-// client/src/attention.ts messageAttention, so the Host refuses exactly the
-// questions and approvals an App still offers as actionable.
+// The form shape mirrors nativeQuestionData in the App. The Host's history
+// clear and the App both use the same actionable-card classification below.
 const questionSchema = z.object({
   question: z.string(), header: z.string(), multiSelect: z.boolean(), required: z.boolean(), allowFreeText: z.boolean(),
   input: z.object({ kind: z.enum(["text", "multiline"]), placeholder: z.string().max(1000).optional(), prefill: z.string().max(16000).optional() }).optional(),

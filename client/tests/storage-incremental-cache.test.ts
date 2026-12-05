@@ -324,11 +324,13 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
       expect(await cache.seedVisibleMessage(reply)).toBe(true);
       expect(await cache.cursor("topic")).toBe(0);
       expect(await cache.messages("topic")).toEqual([reply]);
+      await cache.apply(messageEvent("topic", 1, "message.created", reply));
+      expect((await cache.activity()).topic).toMatchObject({ lastContentSeq: 1, unread: { [reply.id]: 1 } });
       const settled = { ...reply, version: 2, blocks: [{ type: "text" as const, text: "Settled" }] };
-      await cache.apply(messageEvent("topic", 1, "message.updated", settled));
+      await cache.apply(messageEvent("topic", 2, "message.updated", settled));
       expect(await cache.seedVisibleMessage(reply)).toBe(true);
       expect(await cache.messages("topic")).toEqual([settled]);
-      await cache.apply(messageEvent("topic", 2, "message.updated", { ...settled, status: "deleted", version: 3, blocks: [] }));
+      await cache.apply(messageEvent("topic", 3, "message.updated", { ...settled, status: "deleted", version: 3, blocks: [] }));
       expect(await cache.seedVisibleMessage(reply)).toBe(false);
       expect(await cache.messageStatus("topic", reply.id)).toBe("deleted");
     } finally { cache.close(); }
