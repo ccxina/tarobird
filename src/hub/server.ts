@@ -1868,7 +1868,11 @@ export class HubServer {
           const agentBus = connection.agentBus ? await this.agentBuses.dispatch(id, message.id) : undefined;
           // Trusted turn metadata comes only from the Hub's own turn record.
           const peerDiscussion = connection.remoteGroupDiscussion ? await this.groupDiscussionPeer.dispatch(id, message.id) : undefined;
-          if (peerDiscussion && !peerDiscussion.context) continue;
+          const firstPeerClaim = peerDiscussion && queue.isFirstPeerClaim(message);
+          if (peerDiscussion && !peerDiscussion.context) {
+            if (firstPeerClaim) await this.groupDiscussionPeer.releaseBlockedFirstDispatch(id, message.id, conversation.id);
+            continue;
+          }
           const groupDiscussion = peerDiscussion?.context ?? (connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id, connection.remoteGroupDiscussion) : undefined);
           if (!active()) { connection.replayQueue = true; break; }
           const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
@@ -1882,7 +1886,8 @@ export class HubServer {
               : peerDiscussion ? this.groupDiscussionPeer.mayDispatchInTransaction(id, message.id, conversation.id)
                 : this.crossHostGroups.peerProjectTaskMaySendInTransaction(id, message));
             if (sent === "blocked") {
-              if (!peerDiscussion) await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
+              if (firstPeerClaim) await this.groupDiscussionPeer.releaseBlockedFirstDispatch(id, message.id, conversation.id);
+              else if (!peerDiscussion) await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
               continue;
             }
             if (sent === "offline") { connection.replayQueue = true; break; }

@@ -77,13 +77,16 @@ export class HubGroupDiscussionPeer {
             VALUES(?,?,?,?,1,'remote_timeout')`, [...key, Date.now()]);
           return { receipt: { ...reply, status: "settled", result: "remote_timeout" } as const };
         }
-        if (!row.result && !row.message_id) {
-          await this.settle(row, "remote_timeout");
-          return { receipt: { ...reply, status: "settled", result: "remote_timeout" } as const };
-        }
-        if (!row.result && !row.recovering) {
-          row.recovering = 1;
-          await this.db.run("UPDATE group_discussion_peer_inbox SET recovering=1 WHERE peer_key=? AND turn_id=?", key);
+        if (!row.result) {
+          const target = row.message_id ? { binding, messageId: row.message_id } : undefined;
+          if (!target || await this.withdraw(target, false)) {
+            await this.settle(row, "remote_timeout");
+            return { receipt: { ...reply, status: "settled", result: "remote_timeout" } as const, released: target };
+          }
+          if (!row.recovering) {
+            row.recovering = 1;
+            await this.db.run("UPDATE group_discussion_peer_inbox SET recovering=1 WHERE peer_key=? AND turn_id=?", key);
+          }
         }
       }
       if (row && (input.action === "recover" || row.lease_until <= Date.now())) {
@@ -330,6 +333,27 @@ export class HubGroupDiscussionPeer {
         ? { context: groupDiscussionDispatchSchema.parse(JSON.parse(row.context_json)) }
         : {};
     });
+  }
+
+  /** A fresh queue claim that never reached the socket needs no worker stop
+   * acknowledgement. A blocked reconnect replay cannot prove the same. */
+  async releaseBlockedFirstDispatch(botId: string, messageId: string, sessionId: string): Promise<void> {
+    const released = await this.db.transaction(async () => {
+      const row = await this.db.get<Inbox>("SELECT * FROM group_discussion_peer_inbox WHERE message_id=?", [messageId]);
+      if (!row || row.result) return;
+      const binding = JSON.parse(row.binding_json) as GroupDiscussionPeerBinding;
+      if (binding.botId !== botId || binding.sessionId !== sessionId) return;
+      const target = { binding, messageId };
+      if (!await this.withdraw(target, true)) return;
+      const timedOut = !row.stop_requested && (row.recovering || row.lease_until <= Date.now())
+        && await this.groups.mayDispatchPeerDiscussionInTransaction(row.peer_key, botId, sessionId);
+      if (!timedOut && !row.stop_requested) {
+        await this.db.run("UPDATE group_discussion_peer_inbox SET stop_requested=1 WHERE peer_key=? AND turn_id=?", [row.peer_key, row.turn_id]);
+      }
+      await this.settle(row, timedOut ? "remote_timeout" : "stopped");
+      return target;
+    });
+    if (released) this.afterRelease(released);
   }
 
   /** Called while the DB queue fences the exact delivery and the socket send. */

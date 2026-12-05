@@ -14,7 +14,12 @@ export const supportsPromptQueueEngine = (engine: string): boolean => (PROMPT_QU
 /** Owns only inputs not yet handed to a Gateway. Claim and edits share the same
  * write transaction, so a started/uncertain delivery can never become editable. */
 export class HubPromptQueue {
+  private readonly firstPeerClaims = new WeakSet<Message>();
   constructor(private readonly store: HubStore, private readonly onUnsupportedPeerTask?: (messageId: string) => void) {}
+
+  /** Only a claim made in this dispatch batch proves there was no prior send. */
+  isFirstPeerClaim(message: Message): boolean { return this.firstPeerClaims.has(message); }
+
   async registerWorker(botId: string, supported: boolean, active: () => boolean = () => true, status?: { engine: string; model: string; effort: string; workspacePath?: string }): Promise<boolean> {
     return this.store.db.transaction(async () => {
       if (!active()) return false;
@@ -274,7 +279,8 @@ export class HubPromptQueue {
         if (managed && pull && pullHere && lastCommand < 0 && queued.length && !regular.some(entry => entry.row.dispatched)) pull.ready.add(conversationId);
         if (replay) messages.push(...pending.filter(entry => entry.row.dispatched).map(entry => entry.message));
         for (const entry of [...separate.filter(entry => !entry.row.dispatched), ...claimed]) {
-          await this.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=? AND status='pending' AND dispatched=0", [entry.row.message_id, botId]);
+          const claim = await this.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=? AND status='pending' AND dispatched=0", [entry.row.message_id, botId]);
+          if (entry.row.peer_discussion && claim.changes) this.firstPeerClaims.add(entry.message);
           messages.push(entry.message);
         }
         if (managed && claimed.length) events.push(await this.store.queueEventInTransaction(conversationId, botId));

@@ -457,8 +457,10 @@ browser `group-discussion`, `group-settings`, `topics`, `topic-actions`,
 Cross-Host lease recovery uses a signed `recover` request. It fences new
 admission and lease renewal for that turn while allowing the source to collect
 an already settled report and its verified file manifest. Stop and permission
-loss suppress those receipts. The receiver tries the exact-input stop at most
-three times, then cancels the pending delivery. A supporting Gateway rechecks
+loss suppress those receipts. The receiver withdraws an unclaimed input or a
+fresh claim blocked before its first socket send. If the Gateway might have
+received the input, the receiver tries the exact-input stop at most three
+times before cancelling the pending delivery. A supporting Gateway rechecks
 the claim before submitting it to Core. An unreachable worker can leave a
 previously started native run unconfirmed. The Hub fences its replay and late
 source result regardless of the worker acknowledgement.

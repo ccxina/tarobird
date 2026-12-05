@@ -27,6 +27,12 @@ afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function hubFixture() {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), "tarobird-discussion-peer-"));
   const hub = await HubServer.start({ stateDir });
@@ -435,8 +441,8 @@ describe("scheduled discussions across two Hubs", () => {
   }, 12_000);
 
   it("recovers a terminal remote report and its file after natural lease expiry", async () => {
-    const entered = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
+    const entered = gate();
+    const finish = gate();
     const env = await groupFixture(async () => ({ text: "Local next speaker" }), async input => {
       entered.resolve();
       await finish.promise;
@@ -469,7 +475,7 @@ describe("scheduled discussions across two Hubs", () => {
       expect(outgoing.mock.calls.some(([, request]) => request.action === "stop")).toBe(false);
       const result = await env.a.hub.store.db.get<{ id: string; blocks_json: string }>(`SELECT a.id,m.blocks_json FROM messages m
         JOIN message_attachments ma ON ma.message_id=m.id JOIN attachments a ON a.id=ma.attachment_id
-        WHERE m.reply_to=? AND a.name='lease-result.txt'`, [turn.inputMessageId]);
+        WHERE m.reply_to=? AND a.name='lease-result.txt'`, [turn.inputMessageId!]);
       expect(result?.blocks_json).toContain("Recovered peer report");
       const file = await env.a.hub.attachments.download({ userId: "owner" }, result!.id);
       expect(await readFile(file.path, "utf8")).toBe("Recovered peer artifact");
@@ -522,9 +528,59 @@ describe("scheduled discussions across two Hubs", () => {
     expect(await env.a.hub.store.db.get("SELECT 1 FROM messages WHERE reply_to=? AND author_type='bot'", [run.run!.steps[0]!.inputMessageId!])).toBeUndefined();
   }, 15_000);
 
+  it("releases a blocked first peer claim so the next direct input runs before lease expiry", async () => {
+    const claimed = gate();
+    const release = gate();
+    const inputs: string[] = [];
+    const env = await groupFixture(async () => ({ text: "Unexpected local turn" }), async input => {
+      inputs.push(input.text);
+      return { text: "Direct work completed" };
+    });
+    const store = env.b.hub.store;
+    const workerDeliveryMessage = store.workerDeliveryMessage.bind(store);
+    const preparation = vi.spyOn(store, "workerDeliveryMessage").mockImplementation(async (botId, message) => {
+      if (message.clientMsgId?.startsWith("gdpeer_")) {
+        claimed.resolve();
+        await release.promise;
+      }
+      return workerDeliveryMessage(botId, message);
+    });
+    const exchange = vi.spyOn(env.a.hub.crossHostGroups, "exchangeDiscussionTurn");
+    try {
+      const revision = await env.configure("sequential", 1, true);
+      const started = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "lease_before_first_send", revision, text: "A blocked peer input" });
+      const turn = started.run!.steps[0]!;
+      await claimed.promise;
+      const [target, deliver] = exchange.mock.calls.find(([, packet]) => packet.action === "deliver")!;
+      await env.a.hub.store.db.run("UPDATE group_discussion_peer_outbox SET poll_after=? WHERE turn_id=?", [Date.now() + 60_000, turn.id]);
+      const read = () => store.db.get<{ dispatched: number; status: string; result: string | null; stop_attempts: number; lease_until: number }>(
+        `SELECT d.dispatched,d.status,i.result,i.stop_attempts,i.lease_until FROM deliveries d
+        JOIN group_discussion_peer_inbox i ON i.message_id=d.message_id WHERE i.turn_id=?`, [turn.id]);
+      expect(await read()).toMatchObject({ dispatched: 1, status: "pending", result: null });
+      expect(inputs).toEqual([]);
+      await env.a.hub.crossHostGroups.exchangeDiscussionTurn(target, { action: "recover", binding: deliver.binding });
+      await store.sendMessage("owner", { conversationId: env.member.sessionId, clientMsgId: "after_blocked_peer",
+        text: "A new direct message", attachments: [] });
+      release.resolve();
+
+      await expect.poll(() => inputs).toEqual(["A new direct message"]);
+      const terminal = await read();
+      expect(terminal).toMatchObject({ dispatched: 1, status: "cancelled", result: "remote_timeout", stop_attempts: 0 });
+      expect(terminal!.lease_until).toBeGreaterThan(Date.now());
+      await expect(env.a.hub.crossHostGroups.exchangeDiscussionTurn(target, deliver)).resolves.toMatchObject({ status: "settled", result: "remote_timeout" });
+      await expect(env.a.hub.crossHostGroups.exchangeDiscussionTurn(target, { action: "stop", binding: deliver.binding }))
+        .resolves.toMatchObject({ status: "settled", result: "stopped" });
+      expect(inputs).toEqual(["A new direct message"]);
+    } finally {
+      release.resolve();
+      preparation.mockRestore();
+      exchange.mockRestore();
+    }
+  });
+
   it("prevents an already-dispatched Gateway handoff from starting after recovery", async () => {
-    const admission = Promise.withResolvers<void>();
-    const released = Promise.withResolvers<void>();
+    const admission = gate();
+    const released = gate();
     let executions = 0;
     const env = await groupFixture(async () => ({ text: "Unexpected local turn" }), async () => {
       executions++;
@@ -566,8 +622,8 @@ describe("scheduled discussions across two Hubs", () => {
   }, 12_000);
 
   it("bounds exact stop attempts for dispatched work with no worker acknowledgement and never replays it", async () => {
-    const entered = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
+    const entered = gate();
+    const finish = gate();
     let executions = 0;
     const env = await groupFixture(async () => ({ text: "Unexpected local turn" }), async () => {
       executions++;
@@ -575,12 +631,16 @@ describe("scheduled discussions across two Hubs", () => {
       await finish.promise;
       return { text: "Unacknowledged remote work" };
     });
-    const hub = env.b.hub as unknown as { callBot(botId: string, method: string, params: unknown, timeout?: number): Promise<unknown> };
+    const hub = env.b.hub as unknown as {
+      callBot(botId: string, method: string, params: unknown, timeout?: number): Promise<unknown>;
+      dispatchTails: ReadonlyMap<string, Promise<void>>;
+    };
     const callBot = hub.callBot.bind(hub);
     const stop = vi.fn(async () => { throw new HubError("bot_offline", 503); });
     const calls = vi.spyOn(hub, "callBot").mockImplementation((id, method, params, timeout) =>
       method === "stop" ? stop() : callBot(id, method, params, timeout));
     const exchange = vi.spyOn(env.a.hub.crossHostGroups, "exchangeDiscussionTurn");
+    const dispatchGate = vi.spyOn(env.b.hub.groupDiscussionPeer, "mayDispatchInTransaction");
     try {
       const revision = await env.configure("sequential", 1, true);
       const started = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "lease_no_worker", revision, text: "Lose the worker acknowledgement" });
@@ -591,9 +651,21 @@ describe("scheduled discussions across two Hubs", () => {
         .toEqual({ status: "pending", dispatched: 1 });
       const [target, deliver] = exchange.mock.calls.find(([, input]) => input.action === "deliver")!;
       await env.receiver.transport.disconnect();
-      env.a.hub.crossHostGroups.unregisterPeer("peer_b");
       const inbox = () => env.b.hub.store.db.get<{ lease_until: number; context_json: string | null; result: string | null; message_id: string }>(
         "SELECT lease_until,context_json,result,message_id FROM group_discussion_peer_inbox WHERE turn_id=?", [turn.id]);
+      await env.a.hub.store.db.run("UPDATE group_discussion_peer_outbox SET poll_after=? WHERE turn_id=?", [Date.now() + 60_000, turn.id]);
+      await expect(env.a.hub.crossHostGroups.exchangeDiscussionTurn(target, { action: "recover", binding: deliver.binding }))
+        .resolves.toMatchObject({ status: "active" });
+      const beforeReplay = (await inbox())!;
+      dispatchGate.mockClear();
+      await env.receiver.transport.connect();
+      await expect.poll(() => dispatchGate.mock.calls).toContainEqual(["speaker", beforeReplay.message_id, env.member.sessionId]);
+      await hub.dispatchTails.get("speaker");
+      expect(await inbox()).toEqual(beforeReplay);
+      expect(await env.b.hub.store.db.get("SELECT status FROM deliveries WHERE message_id=?", [beforeReplay.message_id])).toEqual({ status: "pending" });
+      expect(executions).toBe(1);
+      await env.receiver.transport.disconnect();
+      env.a.hub.crossHostGroups.unregisterPeer("peer_b");
       await env.b.hub.store.db.run("UPDATE group_discussion_peer_inbox SET lease_until=0,auth_check_at=0 WHERE turn_id=?", [turn.id]);
       for (let attempt = 1; attempt <= 3; attempt++) {
         await env.b.hub.groupDiscussionPeer.expire();
@@ -631,6 +703,7 @@ describe("scheduled discussions across two Hubs", () => {
       finish.resolve();
       calls.mockRestore();
       exchange.mockRestore();
+      dispatchGate.mockRestore();
     }
   }, 12_000);
 
