@@ -2,10 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { REMOTE_SCREEN_UDP_BOOST_CAPABILITY } from "../../src/client-protocol/remote-screen.js";
 import type { ClientCache, Identity } from "../src/storage.js";
 
-const io = vi.hoisted(() => ({ socket: vi.fn(), sign: vi.fn(), verify: vi.fn() }));
+const io = vi.hoisted(() => ({ socket: vi.fn(), fetch: vi.fn(), sign: vi.fn(), verify: vi.fn() }));
 vi.mock("../src/storage.js", () => ({ cache: {}, ClientCache: class {}, defaultPreferences: {} }));
 vi.mock("../src/identity.js", () => ({ randomNonce: () => "fixture-nonce", signChallenge: io.sign, verifyHub: io.verify }));
-vi.mock("../src/transport.js", () => ({ hubSocket: io.socket, hubFetch: vi.fn(), usesPinnedTransport: () => false }));
+vi.mock("../src/transport.js", () => ({ hubSocket: io.socket, hubFetch: io.fetch, usesPinnedTransport: () => false }));
 import { HubConnection } from "../src/connection.js";
 
 beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); vi.stubGlobal("window", new EventTarget()); vi.stubGlobal("document", new EventTarget()); });
@@ -19,15 +19,89 @@ it("allows remote browser authentication the same jitter budget as native connec
   await vi.advanceTimersByTimeAsync(4000);
   expect(ws.close).toHaveBeenCalled();
 });
-function fixture(discardSnapshot: () => Promise<void>) {
-  const identity: Identity = { deviceId: "fixture", name: "Fixture", publicKey: "fixture", routes: [] };
+function fixture(discardSnapshot: () => Promise<void>, routes?: Identity["routes"]) {
+  const identity: Identity = { deviceId: "fixture", name: "Fixture", publicKey: "fixture", hubPublicKey: "key", routes: routes ?? [] };
   const cache = { discardSnapshot, syncResume: vi.fn().mockResolvedValue({ cursors: {}, syncLineages: {} }), selectedConversation: vi.fn().mockResolvedValue("") };
   const connection = new HubConnection(identity, cache as unknown as ClientCache);
   vi.spyOn(Reflect.get(connection, "routePerformance"), "failed");
-  Reflect.set(connection, "selectRoute", async () => ({ route: { name: "Direct", url: "https://hub.example" }, latency: 1 }));
+  if (routes) io.fetch.mockImplementation(async () => Response.json({ ok: true, publicKey: identity.hubPublicKey }));
+  else Reflect.set(connection, "selectRoute", async () => ({ route: { name: "Direct", url: "https://hub.example" }, latency: 1 }));
   const connect = () => (Reflect.get(connection, "connect") as () => Promise<void>).call(connection);
-  return { connection, cache, connect };
+  return { connection, identity, cache, connect };
 }
+
+const loopback = { name: "Direct", url: "http://localhost:8788" } as const;
+const relay = { name: "VPS", url: "https://relay.example" } as const;
+async function authenticate(ws: ReturnType<typeof socket>) {
+  ws.onopen!();
+  await vi.advanceTimersByTimeAsync(0);
+  ws.onmessage!({ data: JSON.stringify({ v: 1, type: "challenge", nonce: "nonce", signature: "signed", publicKey: "key" }) });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ v: 1, type: "auth", signature: "device-proof" }));
+}
+
+async function receiveReady(ws: ReturnType<typeof socket>) {
+  ws.onmessage!({ data: JSON.stringify({
+    v: 1, type: "ready", serverCapabilities: [], sessionToken: "token", expiresAt: Date.now() + 60_000,
+    user: { id: "owner", name: "Owner", role: "owner" }, bots: [], conversations: [],
+  }) });
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+it("completes approved loopback-only pairing with a cold ready and then reconnects warm", async () => {
+  const cold = socket(), warm = socket();
+  io.socket.mockReturnValueOnce(cold).mockReturnValueOnce(warm);
+  io.sign.mockResolvedValue("device-proof");
+  const { connection, identity, cache, connect } = fixture(async () => {}, [loopback]);
+  identity.pendingPairing = { code: "12345678", expiresAt: Date.now() + 60_000 };
+  Object.assign(cache, { saveConversations: vi.fn(), saveProfiles: vi.fn(), outbox: async () => [] });
+  await connect();
+  await authenticate(cold);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(cold.close).not.toHaveBeenCalled();
+  expect(connection.state.status).toBe("connecting");
+  await receiveReady(cold);
+  expect(connection.state).toMatchObject({ status: "online", route: loopback, routeSelection: { reason: "initial" } });
+
+  identity.pendingPairing = undefined;
+  cold.readyState = WebSocket.CLOSED;
+  cold.onclose!({ code: 1000 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(io.socket).toHaveBeenNthCalledWith(2, loopback.url, "key");
+  await authenticate(warm);
+  await vi.advanceTimersByTimeAsync(1000);
+  await receiveReady(warm);
+  expect(connection.state).toMatchObject({ status: "online", route: loopback, routeSelection: { reason: "reconnected" } });
+});
+
+it("fails over promptly if the loopback WebSocket never opens", async () => {
+  const stalled = socket(), backup = socket();
+  stalled.readyState = WebSocket.CONNECTING;
+  io.socket.mockReturnValueOnce(stalled).mockReturnValueOnce(backup);
+  const { connect } = fixture(async () => {}, [loopback, relay]);
+  await connect();
+  expect(io.socket).toHaveBeenCalledExactlyOnceWith(loopback.url, "key");
+  await vi.advanceTimersByTimeAsync(1799);
+  expect(stalled.close).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(2);
+  expect(stalled.close).toHaveBeenCalled();
+  expect(io.socket).toHaveBeenNthCalledWith(2, relay.url, "key");
+});
+
+it("bounds the wait for loopback ready even when the socket keeps sending frames", async () => {
+  const stalled = socket();
+  io.socket.mockReturnValue(stalled);
+  io.sign.mockResolvedValue("device-proof");
+  const { connect } = fixture(async () => {}, [loopback]);
+  await connect();
+  await authenticate(stalled);
+  await vi.advanceTimersByTimeAsync(6000);
+  stalled.onmessage!({ data: '{"v":1,"type":"pong"}' });
+  await vi.advanceTimersByTimeAsync(999);
+  expect(stalled.close).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(stalled.close).toHaveBeenCalledOnce();
+});
 
 it("explains failed local cache preparation without sending an unauthenticated hello", async () => {
   const ws = socket(); io.socket.mockReturnValue(ws);
