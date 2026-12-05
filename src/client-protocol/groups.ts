@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { groupRecipientKeySchema } from "./group-recipients.js";
 import { idSchema } from "./index.js";
 import { groupDiscussionPolicySchema } from "./group-discussion.js";
 
@@ -12,6 +13,9 @@ export const groupSettingsSchema = z.object({
   expectedTitle: z.string().max(256),
   expectedBotIds: members,
   policy: groupDiscussionPolicySchema.optional(),
+  designatedMemberKey: groupRecipientKeySchema.nullable().optional(),
+  expectedDesignatedMemberKey: groupRecipientKeySchema.nullable().optional(),
   expectedRevision: z.string().min(1).max(128).optional(),
-}).strict().refine(value => (value.policy === undefined) === (value.expectedRevision === undefined), "policy_revision_pair");
+}).strict().refine(value => (value.designatedMemberKey === undefined) === (value.expectedDesignatedMemberKey === undefined) &&
+  (value.designatedMemberKey === undefined || value.policy !== undefined), "designated_policy_pair").refine(value => (value.policy === undefined) === (value.expectedRevision === undefined), "policy_revision_pair");
 export type GroupSettingsInput = z.infer<typeof groupSettingsSchema>;

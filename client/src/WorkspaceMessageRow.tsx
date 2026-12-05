@@ -9,6 +9,7 @@ import { ConversationMessageContent } from "./ConversationMessageContent.js";
 import { HistoryExclusion } from "./ConversationHistoryDialog.js";
 import { DispatchNotice } from "./DispatchTickets.js";
 import { GoogleExport } from "./Content.js";
+import { GroupRemoteReceipts, type GroupRemoteReceipt } from "./GroupRemoteReceipts.js";
 import { UserReplyStatus } from "./UserReplyStatus.js";
 import type { UserReply } from "./user-reply-status.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
@@ -65,6 +66,7 @@ export type WorkspaceMessageRowProps = {
   referenceAvailable: boolean;
   backgroundGroup?: BackgroundTaskGroupModel;
   userReplies?: UserReply[];
+  remoteReceipts?: readonly GroupRemoteReceipt[];
   labels: ReadonlyMap<string, string>;
   widgetOwner: string;
   widgetActive: boolean;
@@ -120,6 +122,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   referenceAvailable,
   backgroundGroup,
   userReplies,
+  remoteReceipts,
   labels,
   widgetOwner,
   widgetActive,
@@ -305,6 +308,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
               />
             )}
           </WidgetComposeProvider>
+          {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}/>}
         </div>
       </div>
     </article>

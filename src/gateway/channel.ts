@@ -148,7 +148,11 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       };
       // Only a Hub-dispatched turn record selects discussion execution, and only
       // for the conversation the Hub froze it for.
-      const discussion = groupDiscussion?.conversationId === conversation.id && conversation.type === "group" ? groupDiscussion : undefined;
+      const discussion = groupDiscussion?.conversationId === conversation.id &&
+        (conversation.type === "group" && !groupDiscussion.peer || conversation.type === "direct" && groupDiscussion.peer &&
+          !conversation.parentId && !conversation.ticket && !conversation.archived && !conversation.hidden && message.conversationId === conversation.id &&
+          message.botSource?.requestId === groupDiscussion.turnId && message.clientMsgId?.startsWith("gdpeer_"))
+        ? groupDiscussion : undefined;
       // Prefer the explicit Hub-stamped ticketNotice signal; when talking to an
       // older Hub, require the Hub-owned `tn_` clientMsgId prefix so caller-controlled
       // Bot-message request IDs (`bm_*`) can never spoof a Host ticket notice.
@@ -176,6 +180,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           executed = true;
           const cancelled = { turnOutcome: { outcome: "cancelled" } };
           if (groupTask?.controller.signal.aborted) return cancelled;
+          if (groupDiscussion && !discussion) throw new Error("group_discussion_invalid_delivery_scope");
           if (groupSession?.peerTask && !groupTask) throw new Error("group_task_invalid_delivery_scope");
           if (groupTask) {
             const target = groupTask.memberConversationId;
@@ -566,10 +571,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     // Hub-owned ticket marker, per-conversation model/effort overrides (#343), and conversation-pinned folder:
     // the Bot's own config.json stays unchanged.
     const model = settingsConversation.ticket?.model?.trim()
-      || (this.transport.options.engine === "pi" ? undefined : settingsConversation.modelOverrides?.[this.transport.options.botId]?.trim())
+      || (this.transport.options.engine === "pi" ? undefined : (conversation.modelOverrides?.[this.transport.options.botId] ?? settingsConversation.modelOverrides?.[this.transport.options.botId])?.trim())
       || undefined;
     const effort = settingsConversation.ticket?.effort
-      || (this.transport.options.engine === "pi" ? undefined : settingsConversation.effortOverrides?.[this.transport.options.botId])
+      || (this.transport.options.engine === "pi" ? undefined : (conversation.effortOverrides?.[this.transport.options.botId] ?? settingsConversation.effortOverrides?.[this.transport.options.botId]))
       || undefined;
     const workspace = settingsConversation.ticket?.workspace
       ?? (sessionOverride ? sessionOverride.workspacePath : settingsConversation.workspacePath);

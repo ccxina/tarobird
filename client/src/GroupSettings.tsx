@@ -1,7 +1,7 @@
 import { anySignal, timeoutSignal } from "./abort-signals.js";
 import { BotName } from "./BotName.js";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { CircleStop, Laptop, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { CircleStop, Cpu, Laptop, MessagesSquare, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
 import { Avatar, AvatarEditor } from "./Avatar.js";
 import { useBotLabels } from "./BotReferences.js";
 import { CreationDialog } from "./CreationDialog.js";
@@ -10,9 +10,13 @@ import { t, useLocale } from "./i18n.js";
 import type { Bot, HubConnection } from "./connection.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { defaultGroupDiscussionPolicy, groupSettingsSnapshotSchema, GROUP_DISCUSSION_MAX_MEMBERS, automaticGroupDiscussion, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../../src/client-protocol/group-discussion.js";
-import { groupMembersStateSchema, type GroupHistoryVisibility, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
+import { GROUP_REMOTE_SPEAKERS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility, type GroupMemberSession, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
 import { requestGroupRoom } from "./group-room-creation.js";
 import { GroupDiscussionOptions } from "./GroupDiscussionOptions.js";
+import { GroupMemberAvatar } from "./GroupMemberAvatar.js";
+import { groupSpeakerOrder, groupSpeakers, unscheduledRemoteMembers } from "./group-member-portrait.js";
+import { ConversationEffortDialog, ConversationModelDialog, effectiveConversationEffort, effectiveConversationModel } from "./ConversationEffortDialog.js";
+import { useRemoteMemberSession } from "./group-session-navigation.js";
 import "./group-settings.css";
 
 function historyVisibilityLabel(v: GroupHistoryVisibility): string {
@@ -30,13 +34,15 @@ function questionStatusLabel(status: RemoteGroupQuestionStatus): string {
   }
 }
 
-export function GroupSettings({ connection, group, bots, close, returnFocus, membersFirst = false }: {
+export function GroupSettings({ connection, group, room = group, bots, close, returnFocus, membersFirst = false }: {
   connection: HubConnection; group: Conversation; bots: Bot[]; close: () => void;
+  /** The room or topic the user opened settings from; local model/effort overrides apply there. */
+  room?: Conversation;
   returnFocus: RefObject<HTMLElement | null>; membersFirst?: boolean;
 }) {
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
-  const [{ group: baseline, policy: baselinePolicy, revision: policyRevision }, setBaseline] = useState<Omit<GroupSettingsSnapshot, "revision"> & { revision?: string }>(() => ({
+  const [{ group: baseline, policy: baselinePolicy, revision: policyRevision, designatedMemberKey: baselineDesignated }, setBaseline] = useState<Omit<GroupSettingsSnapshot, "revision"> & { revision?: string }>(() => ({
     group, policy: defaultGroupDiscussionPolicy(group.botIds),
   }));
   const [titleDraft, setTitleDraft] = useState<string>();
@@ -45,7 +51,8 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
   // The snapshot owns the saved values. Each draft field overrides only what the user edited.
   const title = titleDraft ?? baseline.title;
   const chosen = [...new Set([...baseline.botIds, ...memberChoices.keys()])].filter(id => memberChoices.get(id) ?? true);
-  const botOrder = [...new Set([...(policyDraft.botOrder ?? baselinePolicy.botOrder), ...baselinePolicy.botOrder, ...chosen])].filter(id => chosen.includes(id));
+  // Remote speakers come only from the Host's saved order; settings never add or drop them.
+  const botOrder = groupSpeakerOrder(policyDraft.botOrder, baselinePolicy.botOrder, chosen);
   const policy: GroupDiscussionPolicy = { ...baselinePolicy, ...policyDraft, botOrder };
   const [loadingPolicy, setLoadingPolicy] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [confirmClose, setConfirmClose] = useState(false);
@@ -56,14 +63,28 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
   const [addSessionId, setAddSessionId] = useState("");
   const [addHistory, setAddHistory] = useState<"none" | "recent:20" | "all">("recent:20");
   const [memberBusy, setMemberBusy] = useState(false);
+  // The default responder is part of the draft: Cancel discards it, Save writes it.
+  const [designatedDraft, setDesignatedDraft] = useState<string>();
+  const [botSetting, setBotSetting] = useState<{ kind: "model" | "effort"; bot: Bot }>();
+  const botSettingTrigger = useRef<HTMLElement | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<GroupMemberSession>();
   const saving = useRef(false), alive = useRef(false), pickerInitialized = useRef(false), titleInput = useRef<HTMLInputElement>(null), members = useRef<HTMLFieldSetElement>(null);
   const pendingRoom = useRef<{ key: string; id: string } | undefined>(undefined);
   const settingsRead = useRef(0), appliedSettingsRead = useRef(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const allowed = state.status === "online" && state.user?.id === group.ownerId && !group.archived;
-  const dirty = title.trim() !== baseline.title || chosen.length !== baseline.botIds.length || chosen.some(id => !baseline.botIds.includes(id)) || !!state.groupDiscussionAvailable && JSON.stringify(policy) !== JSON.stringify(baselinePolicy);
+  const settingsDirty = title.trim() !== baseline.title || chosen.length !== baseline.botIds.length || chosen.some(id => !baseline.botIds.includes(id)) || !!state.groupDiscussionAvailable && JSON.stringify(policy) !== JSON.stringify(baselinePolicy);
+  // A Host that returns the responder with the settings snapshot saves it atomically with them.
+  const atomicDesignated = baselineDesignated !== undefined;
+  const savedDesignated = atomicDesignated ? baselineDesignated ?? ""
+    : memberState?.designatedMemberKey && memberState.members.some(member => member.memberKey === memberState.designatedMemberKey) ? memberState.designatedMemberKey : "";
+  // A drafted member that has since left falls back to the saved choice.
+  const designated = designatedDraft !== undefined && (!designatedDraft || memberState?.members.some(member => member.memberKey === designatedDraft)) ? designatedDraft : savedDesignated;
+  const designatedDirty = !!memberState && policy.mode === "designated" && designated !== savedDesignated;
+  const dirty = settingsDirty || designatedDirty;
   const validMembers = chosen.length > 0 && chosen.length <= 32;
-  const validPolicy = !state.groupDiscussionAvailable || (policyRevision && (policy.mode !== "parallel" || state.groupParallelAvailable) && (policy.mode !== "designated" || state.crossHostGroupsAvailable) && (!automaticGroupDiscussion(policy.mode) || chosen.length >= 2 && chosen.length <= GROUP_DISCUSSION_MAX_MEMBERS));
+  // Automatic discussions count every scheduled speaker, local and cross-Host.
+  const validPolicy = !state.groupDiscussionAvailable || (policyRevision && (policy.mode !== "parallel" || state.groupParallelAvailable) && (policy.mode !== "designated" || state.crossHostGroupsAvailable) && (!automaticGroupDiscussion(policy.mode) || botOrder.length >= 2 && botOrder.length <= GROUP_DISCUSSION_MAX_MEMBERS));
 
   const loadMemberState = useCallback(async () => {
     if (!state.crossHostGroupsAvailable) return;
@@ -170,6 +191,7 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
         body: JSON.stringify({ createNew: true }),
       });
       await loadMemberState();
+      await syncSettingsBaseline();
       if (alive.current) setMemberFeedback(t("已为该成员切换到新会话，旧会话历史保留。"));
     } catch {
       if (alive.current) setError(t("切换会话失败，请稍后重试。"));
@@ -191,23 +213,6 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
       if (alive.current) setMemberFeedback(t("已移出成员并回收访问权限，原会话历史保留。"));
     } catch {
       if (alive.current) setError(t("移出成员失败，请稍后重试。"));
-    } finally {
-      if (alive.current) setMemberBusy(false);
-    }
-  };
-
-  const handleSetDesignated = async (memberKey: string) => {
-    if (memberBusy || !allowed) return;
-    setMemberBusy(true); setError("");
-    try {
-      await connection.http(`/api/groups/${group.id}/designated`, {
-        method: "PUT",
-        signal: timeoutSignal(15_000),
-        body: JSON.stringify({ memberKey: memberKey || null }),
-      });
-      await loadMemberState();
-    } catch {
-      if (alive.current) setError(t("设置默认回复成员失败，请稍后重试。"));
     } finally {
       if (alive.current) setMemberBusy(false);
     }
@@ -250,6 +255,7 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
       await requestGroupRoom(connection, group.id, requestId, {});
       clearRequest();
       await loadMemberState();
+      await syncSettingsBaseline();
       if (alive.current) setMemberFeedback(t("已新建讨论房间，所有成员已切换到新会话。"));
     } catch (error) {
       if (error instanceof HubHttpError && ["group_member_changed", "idempotency_conflict"].includes(error.code)) clearRequest();
@@ -296,7 +302,27 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
     if (saving.current || loadingPolicy || !allowed || !title.trim() || !validMembers || !validPolicy) return;
     saving.current = true; setBusy(true); setError("");
     try {
-      await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({ title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, ...(state.groupDiscussionAvailable ? { policy, expectedRevision: policyRevision } : {}) }) });
+      if (atomicDesignated && state.groupDiscussionAvailable && policyRevision) {
+        // One revision-checked write: mode, order and responder change together or not at all.
+        await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({
+          title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, policy, expectedRevision: policyRevision,
+          ...(designatedDirty ? { designatedMemberKey: designated || null, expectedDesignatedMemberKey: savedDesignated || null } : {}),
+        }) });
+        if (alive.current) close();
+        return;
+      }
+      // Older Hosts: the responder row is inert outside designated mode, so write
+      // it before the mode; the room never answers through a member the user did not pick.
+      if (designatedDirty) {
+        try {
+          await connection.http(`/api/groups/${group.id}/designated`, { method: "PUT", signal: timeoutSignal(15_000), body: JSON.stringify({ memberKey: designated || null }) });
+        } catch {
+          if (alive.current) setError(t("设置默认回复成员失败，请稍后重试。"));
+          return;
+        }
+        if (alive.current) { setMemberState(current => current && { ...current, designatedMemberKey: designated || null }); setDesignatedDraft(undefined); }
+      }
+      if (settingsDirty) await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({ title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, ...(state.groupDiscussionAvailable ? { policy, expectedRevision: policyRevision } : {}) }) });
       if (alive.current) close();
     } catch (e) {
       if (alive.current) setError(e instanceof HubHttpError && e.message === "group_settings_conflict" ? t("群组已在其他设备修改，请重新读取后再保存。")
@@ -305,6 +331,7 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
         : e instanceof HubHttpError && e.message === "group_parallel_discussion_active" ? t("请先结束群内讨论，再切换为并行回复。")
         : e instanceof HubHttpError && e.message === "group_designated_client_update_required" ? t("此群已开启指定 Bot 回复，请更新 App 后再修改群组设置。")
         : e instanceof HubHttpError && e.status === 403 ? t("当前账号无权修改此群组或添加所选 Bot。")
+        : e instanceof HubHttpError && e.message === "group_member_not_found" ? t("所选默认回复成员已不在群内，请重新选择。")
         : e instanceof HubHttpError && e.status === 404 ? t("群组或 Bot 不可用，请检查主机已更新并重新读取。")
         : t("未能确认操作结果，请核对最新状态后再试。"));
     } finally { saving.current = false; if (alive.current) setBusy(false); }
@@ -320,22 +347,22 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
     finally { saving.current = false; if (alive.current) setBusy(false); }
   };
 
+  const remoteSpeakersAvailable = !!state.hostCapabilities?.includes(GROUP_REMOTE_SPEAKERS_CAPABILITY);
+  const speakers = groupSpeakers(policy.botOrder, memberState?.members, id => labels.get(id) ?? bots.find(bot => bot.id === id)?.name);
+  // A Host without cross-Host speakers schedules only local Bots; say so instead of hiding them.
+  const unscheduled = remoteSpeakersAvailable ? [] : unscheduledRemoteMembers(policy.botOrder, memberState?.members);
+  const roomTitle = room.parentId ? t("本话题") : t("本群");
+  const botSettingAllowed = (kind: "model" | "effort", bot: Bot | undefined): bot is Bot => !!bot && state.user?.role === "owner" && !connection.isReadOnly && !room.archived && !bot.deletedAt && bot.engine !== "pi"
+    && !!(kind === "model" ? state.conversationModelAvailable : state.conversationEffortAvailable);
+  const openBotSetting = (kind: "model" | "effort", bot: Bot, trigger: HTMLElement) => { botSettingTrigger.current = trigger; setBotSetting({ kind, bot }); };
+
   return <CreationDialog mobilePage title={t("群组设置")} closeLabel={t("关闭群组设置")} className="group-settings" movable busy={busy} close={requestClose} returnFocus={returnFocus} initialFocus={membersFirst ? members : titleInput}>
     <AvatarEditor kind="group" id={group.id} name={group.title} ownerId={group.ownerId} label={t("群头像")}/>
     <form onSubmit={event => { event.preventDefault(); void save(); }}>
       <label>{t("群组名称")}<input ref={titleInput} value={title} maxLength={256} required disabled={busy || !allowed} onChange={event => setTitleDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault(); }}/></label>
-      {state.groupDiscussionAvailable ? <GroupDiscussionOptions value={policy} change={changePolicy} bots={bots} parallelAvailable={!!state.groupParallelAvailable} crossHostAvailable={!!state.crossHostGroupsAvailable} disabled={busy || !allowed}/> : <p className="creation-help">{t("更新主机后，可设置轮流讨论和独立评议。")}</p>}
-      {policy.mode === "designated" && memberState && memberState.members.length > 0 && (
-        <label className="group-designated-picker">
-          <span>{t("指定默认回复成员")}</span>
-          <select disabled={!allowed || memberBusy} value={memberState.designatedMemberKey ?? ""} onChange={e => void handleSetDesignated(e.target.value)}>
-            <option value="">{t("未指定（仅 @ 时回复）")}</option>
-            {memberState.members.map(m => (
-              <option key={m.memberKey} value={m.memberKey}>{m.nameSnapshot} · {m.hostName}</option>
-            ))}
-          </select>
-        </label>
-      )}
+      {state.groupDiscussionAvailable ? <GroupDiscussionOptions value={policy} change={changePolicy} bots={bots} parallelAvailable={!!state.groupParallelAvailable} crossHostAvailable={!!state.crossHostGroupsAvailable} disabled={busy || !allowed}
+        speakers={speakers} unscheduled={unscheduled}
+        designated={memberState && memberState.members.length > 0 ? { members: memberState.members, value: designated, change: setDesignatedDraft } : undefined}/> : <p className="creation-help">{t("更新主机后，可设置轮流讨论和独立评议。")}</p>}
       {state.groupDiscussionAvailable && policy.mode !== baselinePolicy.mode && <p className="group-mode-footnote" role="status">{policy.mode === "parallel" ? t("如有进行中的讨论，请先结束，再切换为并行回复。") : t("如有进行中的讨论，新方式在其结束后生效；如需立即切换，请先结束讨论。")}</p>}
       {loadingPolicy && <p className="muted" role="status">{t("正在读取群聊方式…")}</p>}
 
@@ -343,30 +370,15 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
         <section className="group-session-members" aria-label={t("按会话与跨主机成员")}>
           <div className="group-session-head">
             <h4>{t("成员会话与所在电脑")} · {memberState.members.length}/32</h4>
-            <div className="group-quick-controls">
-              <button type="button" className="secondary" disabled={!allowed || memberBusy} onClick={() => void handleNewRoom()}><Plus size={14}/>{t("新建房间")}</button>
-              <button type="button" className="text-danger" disabled={!allowed || memberBusy} onClick={() => void handleStopGroup()}><CircleStop size={14}/>{t("停止整群")}</button>
-            </div>
           </div>
 
           <ul className="group-session-list">
             {memberState.members.map((member) => (
-              <li key={member.memberKey} className="group-session-row" data-kind={member.kind}>
-                <div className="group-session-info">
-                  <div className="group-session-title">
-                    <strong>{member.nameSnapshot}</strong>
-                    <span className="group-host-pill"><Laptop size={12}/>{member.hostName}</span>
-                    <span className="group-engine-pill">{member.engineSnapshot}</span>
-                  </div>
-                  <small className="muted">
-                    {t("会话：{0}", member.sessionTitle)} · {historyVisibilityLabel(member.historyVisibility)}
-                  </small>
-                </div>
-                <div className="group-session-actions">
-                  <button type="button" className="secondary" disabled={!allowed || memberBusy} onClick={() => void handleSwitchNewSession(member.memberKey)}><RefreshCw size={13}/>{t("换新会话")}</button>
-                  <button type="button" className="text-danger" disabled={!allowed || memberBusy} onClick={() => void handleRemoveSessionMember(member.memberKey)}><Trash2 size={13}/>{t("移出")}</button>
-                </div>
-              </li>
+              <GroupMemberRow key={member.memberKey} connection={connection} member={member} bot={member.kind === "local" ? bots.find(bot => bot.id === member.botId) : undefined}
+                room={room} roomTitle={roomTitle} disabled={!allowed || memberBusy} navigationBlocked={dirty}
+                canEdit={botSettingAllowed} openSetting={openBotSetting}
+                switchSession={() => void handleSwitchNewSession(member.memberKey)} close={close}
+                remove={() => baselinePolicy.mode === "designated" && savedDesignated === member.memberKey ? setConfirmRemove(member) : void handleRemoveSessionMember(member.memberKey)}/>
             ))}
           </ul>
 
@@ -420,7 +432,31 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
               </button>
             </div>
           )}
+          {memberFeedback && <p className="muted" role="status">{memberFeedback}</p>}
+        </section>
+      )}
 
+      <fieldset ref={members} tabIndex={-1} disabled={busy || !allowed}><legend>{t("本机群组 Bot")} · {chosen.length}/32</legend>
+        <p className="creation-help">{t("勾选以添加 Bot，取消勾选以移除。群内话题同步使用这些 Bot，历史消息和各自的会话保留。")}</p>
+        <div className="group-member-options">{directory.map(bot => <label className="bot-option" key={bot.id}>
+          <input type="checkbox" aria-label={labels.get(bot.id) ?? bot.name} checked={chosen.includes(bot.id)} disabled={!chosen.includes(bot.id) && chosen.length >= 32} onChange={event => {
+            const checked = event.target.checked;
+            setMemberChoices(choices => new Map(choices).set(bot.id, checked));
+          }}/>
+          <Avatar kind="bot" id={bot.id} name={labels.get(bot.id) ?? bot.name} size={32}/><span className="bot-option-copy"><strong><BotName id={bot.id} name={labels.get(bot.id) ?? bot.name} bot={bots.find(value => value.id === bot.id)}/></strong></span>
+        </label>)}</div>
+      </fieldset>
+      {!chosen.length && <p role="status" className="muted">{t("群组至少保留一个 Bot。")}</p>}
+      {state.groupDiscussionAvailable && automaticGroupDiscussion(policy.mode) && botOrder.length < 2 && <p role="status" className="muted">{t("自动讨论至少需要两个 Bot。")}</p>}
+
+      {memberState && (
+        <section className="group-room-controls" aria-label={t("房间与运行")}>
+          <h4>{t("房间与运行")}</h4>
+          <div className="group-quick-controls">
+            <button type="button" className="secondary" disabled={!allowed || memberBusy} onClick={() => void handleNewRoom()}><Plus size={14}/>{t("新建房间")}</button>
+            <button type="button" className="text-danger" disabled={!allowed || memberBusy} onClick={() => void handleStopGroup()}><CircleStop size={14}/>{t("停止整群")}</button>
+          </div>
+          <p className="muted">{t("新建房间：全员换到新会话开始，旧会话历史保留。停止整群：停止群内所有进行中的任务，其他电脑上未回复的提问会标为已停止。")}</p>
           {memberState.questions.length > 0 && (
             <div className="group-remote-questions">
               <h5>{t("跨主机提问状态")}</h5>
@@ -437,28 +473,65 @@ export function GroupSettings({ connection, group, bots, close, returnFocus, mem
               </ul>
             </div>
           )}
-          {memberFeedback && <p className="muted" role="status">{memberFeedback}</p>}
         </section>
       )}
-
-      <fieldset ref={members} tabIndex={-1} disabled={busy || !allowed}><legend>{t("本机群组 Bot")} · {chosen.length}/32</legend>
-        <p className="creation-help">{t("勾选以添加 Bot，取消勾选以移除。群内话题同步使用这些 Bot，历史消息和各自的会话保留。")}</p>
-        <div className="group-member-options">{directory.map(bot => <label className="bot-option" key={bot.id}>
-          <input type="checkbox" aria-label={labels.get(bot.id) ?? bot.name} checked={chosen.includes(bot.id)} disabled={!chosen.includes(bot.id) && chosen.length >= 32} onChange={event => {
-            const checked = event.target.checked;
-            setMemberChoices(choices => new Map(choices).set(bot.id, checked));
-          }}/>
-          <Avatar kind="bot" id={bot.id} name={labels.get(bot.id) ?? bot.name} size={32}/><span className="bot-option-copy"><strong><BotName id={bot.id} name={labels.get(bot.id) ?? bot.name} bot={bots.find(value => value.id === bot.id)}/></strong></span>
-        </label>)}</div>
-      </fieldset>
-      {!chosen.length && <p role="status" className="muted">{t("群组至少保留一个 Bot。")}</p>}
-      {state.groupDiscussionAvailable && automaticGroupDiscussion(policy.mode) && chosen.length < 2 && <p role="status" className="muted">{t("自动讨论至少需要两个 Bot。")}</p>}
       {!allowed && <p className="muted" role="status">{state.status !== "online" ? t("连接恢复后即可操作") : t("仅群组创建者可修改名称和 Bot。")}</p>}
       {error && <div role="alert" className="error-text"><p>{error}</p><button type="button" disabled={busy || state.status !== "online"} onClick={() => void reload()}>{t("重新读取群组设置")}</button></div>}
       <div className="rename-conversation-actions"><button type="button" disabled={busy} onClick={requestClose}>{t("取消")}</button><button type="submit" className="primary" disabled={busy || loadingPolicy || !validPolicy || !allowed || !dirty || !title.trim() || !validMembers}>{busy ? t("正在保存…") : t("保存")}</button></div>
     </form>
+    {botSetting?.kind === "model" && <ConversationModelDialog connection={connection} conversation={room} bot={botSetting.bot} online={state.status === "online" && !!botSetting.bot.online && !connection.isReadOnly} returnFocus={botSettingTrigger} close={() => setBotSetting(undefined)}/>}
+    {botSetting?.kind === "effort" && <ConversationEffortDialog connection={connection} conversation={room} bot={botSetting.bot} online={state.status === "online" && !!botSetting.bot.online && !connection.isReadOnly} returnFocus={botSettingTrigger} close={() => setBotSetting(undefined)}/>}
+    {confirmRemove && <CreationDialog title={t("移出默认回复成员？")} closeLabel={t("关闭")} close={() => setConfirmRemove(undefined)}>
+      <p>{t("{0} 是不 @ 时的默认回复成员。移出后，不 @ 的消息只会记录，直到重新指定。", confirmRemove.nameSnapshot)}</p>
+      <div className="rename-conversation-actions"><button onClick={() => setConfirmRemove(undefined)}>{t("取消")}</button><button className="text-danger" onClick={() => { const key = confirmRemove.memberKey; setConfirmRemove(undefined); void handleRemoveSessionMember(key); }}>{t("移出")}</button></div>
+    </CreationDialog>}
     {confirmClose && <CreationDialog title={t("放弃尚未保存的群组设置？")} closeLabel={t("继续编辑")} close={() => setConfirmClose(false)}>
       <p>{t("放弃尚未保存的群组设置？")}</p><div className="rename-conversation-actions"><button onClick={() => setConfirmClose(false)}>{t("继续编辑")}</button><button onClick={close}>{t("放弃更改")}</button></div>
     </CreationDialog>}
   </CreationDialog>;
+}
+
+/** One member session: who (picture, host, engine), where its turns run, and
+ * the per-room model settings that apply here. A local Bot's settings for this
+ * room are edited in place; a cross-Host member's settings stay with its own
+ * Host, reachable through this device's pairing there when it has one. */
+function GroupMemberRow({ connection, member, bot, room, roomTitle, disabled, navigationBlocked, canEdit, openSetting, switchSession, remove, close }: {
+  connection: HubConnection; member: GroupMemberSession; bot: Bot | undefined; room: Conversation; roomTitle: string;
+  disabled: boolean; navigationBlocked: boolean;
+  canEdit: (kind: "model" | "effort", bot: Bot | undefined) => bot is Bot;
+  openSetting: (kind: "model" | "effort", bot: Bot, trigger: HTMLElement) => void;
+  switchSession: () => void; remove: () => void; close: () => void;
+}) {
+  const openRemote = useRemoteMemberSession(connection, member);
+  const model = bot ? effectiveConversationModel(room, bot) : undefined;
+  const effort = bot ? effectiveConversationEffort(room, bot) : undefined;
+  const scope = t("只影响{0}中这个 Bot 的回复，不改 Bot 默认和其他对话。", roomTitle);
+  return <li className="group-session-row" data-kind={member.kind} data-member={member.memberKey}>
+    <GroupMemberAvatar memberKey={member.memberKey} name={member.nameSnapshot} member={member} size={32}/>
+    <div className="group-session-info">
+      <div className="group-session-title">
+        <strong>{member.nameSnapshot}</strong>
+        <span className="group-host-pill"><Laptop size={12}/>{member.hostName}</span>
+        <span className="group-engine-pill">{member.engineSnapshot}</span>
+      </div>
+      <small className="muted">
+        {t("会话：{0}", member.sessionTitle)} · {historyVisibilityLabel(member.historyVisibility)}
+      </small>
+      {member.kind === "local" ? (canEdit("model", bot) || canEdit("effort", bot)) && <div className="group-member-settings" role="group" aria-label={t("{0}在{1}的模型设置", member.nameSnapshot, roomTitle)}>
+        {canEdit("model", bot) && model && <button type="button" className="group-member-setting" title={scope} aria-label={t("{0}在{1}的模型：{2}", member.nameSnapshot, roomTitle, model.effective || t("跟随默认"))} onClick={event => openSetting("model", bot, event.currentTarget)}>
+          <Cpu size={12} aria-hidden="true"/>{model.effective || t("跟随默认")}{model.override ? <em>{t("已覆盖")}</em> : null}</button>}
+        {canEdit("effort", bot) && effort && <button type="button" className="group-member-setting" title={scope} aria-label={t("{0}在{1}的思考强度：{2}", member.nameSnapshot, roomTitle, effort.effective)} onClick={event => openSetting("effort", bot, event.currentTarget)}>
+          <Zap size={12} aria-hidden="true"/>{effort.effective}{effort.override ? <em>{t("已覆盖")}</em> : null}</button>}
+      </div> : <div className="group-member-settings">
+        {openRemote
+          ? <button type="button" className="group-member-setting" disabled={navigationBlocked} title={navigationBlocked ? t("请先保存或取消当前修改") : undefined} onClick={() => { close(); openRemote(); }}>
+            <MessagesSquare size={12} aria-hidden="true"/>{t("到 {0} 调整模型和思考强度", member.hostName)}</button>
+          : <small className="muted">{t("模型和思考强度由 {0} 管理", member.hostName)}</small>}
+      </div>}
+    </div>
+    <div className="group-session-actions">
+      <button type="button" className="secondary" disabled={disabled} onClick={switchSession}><RefreshCw size={13}/>{t("换新会话")}</button>
+      <button type="button" className="text-danger" disabled={disabled} onClick={remove}><Trash2 size={13}/>{t("移出")}</button>
+    </div>
+  </li>;
 }

@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { GROUP_WORK_ITEMS_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY } from "../../src/client-protocol/group-members.js";
 import { GROUP_WORK_ITEM_PAGE_SIZE, groupWorkItemsSchema, type GroupWorkItem, type GroupWorkItemPhase, type GroupWorkItems as WorkItems } from "../../src/client-protocol/group-work-items.js";
 import { dispatchTicketSchema, type DispatchTicket } from "../../src/client-protocol/dispatch.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { anySignal, timeoutSignal } from "./abort-signals.js";
 import type { HubConnection } from "./connection.js";
+import { checkRemoteGroupQuestion } from "./group-question-retry.js";
 import { HubHttpError } from "./http-error.js";
 import { t } from "./i18n.js";
+import { GroupProjectItemDetail, GroupProjectRequest, projectItemStatus, projectMemberLabel, type GroupProjectKickoff } from "./GroupProjectTasks.js";
 
 const FIRST_PAGE = { running: 0, planned: 0, closed: 0 };
 
@@ -29,6 +31,7 @@ function itemStatus(item: GroupWorkItem): string {
       case "unknown": return t("活动状态待确认");
     }
   }
+  if (item.kind === "project") return projectItemStatus(item);
   if (item.paused && item.status !== "done" && item.status !== "cancelled") return t("已暂停");
   if (item.waitingFor) return item.waitingFor === "approval" ? t("等待审批") : t("待你回答");
   switch (item.status) {
@@ -42,27 +45,32 @@ function itemStatus(item: GroupWorkItem): string {
   }
 }
 
-export function GroupWorkItems({ connection, group, conversations, openSource, openMessage, openQueue }: {
+export function GroupWorkItems({ connection, group, conversations, openSource, openMessage, openQueue, kickoff }: {
   connection: HubConnection;
   group: Conversation;
   conversations: readonly Conversation[];
   openSource: (conversationId: string) => void;
   openMessage: (conversationId: string, messageId: string) => void;
   openQueue: (conversationId: string, botId: string) => void;
+  kickoff?: GroupProjectKickoff;
 }) {
   const user = connection.state.user;
   const online = connection.state.status === "online" && !!user && !connection.isReadOnly;
   const supported = !!connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
+  const projectsSupported = !!connection.state.hostCapabilities?.includes(GROUP_PROJECT_ITEMS_CAPABILITY);
   const [memberId, setMemberId] = useState("");
   const [pages, setPages] = useState(FIRST_PAGE);
   const [sectionsOpen, setSectionsOpen] = useState({ running: true, planned: true, closed: true });
   const [view, setView] = useState<{ key: string; reader: string; data: WorkItems }>();
   const [error, setError] = useState("");
   const [detailItem, setDetailItem] = useState<Extract<GroupWorkItem, { kind: "ticket" }>>();
+  const [openProjectId, setOpenProjectId] = useState("");
+  const [refresh, setRefresh] = useState(0);
   const [detail, setDetail] = useState<{ ticket?: DispatchTicket; error?: boolean }>({});
   const params = new URLSearchParams({
     running: String(pages.running), planned: String(pages.planned), closed: String(pages.closed),
     ...(memberId ? { memberId } : {}),
+    ...(projectsSupported ? { projectTasks: "1" } : {}),
   }).toString();
   const reader = JSON.stringify([user?.id, user?.role]);
   const readScope = JSON.stringify([reader, params]);
@@ -88,7 +96,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [connection, group.id, online, supported, params, memberId, readScope, reader]);
+  }, [connection, group.id, online, supported, params, memberId, readScope, reader, refresh]);
 
   const detailId = detailItem?.id;
   const detailConversationId = detailItem?.conversationId;
@@ -103,27 +111,37 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
     return () => controller.abort();
   }, [connection, online, supported, detailId, detailConversationId]);
 
-  if (!online) return <p className="group-activity-empty" role="status">{t("连接主机后可查看群组事项")}</p>;
-  if (!supported) return <p className="group-activity-empty">{t("此主机暂不支持群组事项")}</p>;
+  const checkDelivery = online && user?.id === group.ownerId ? async (conversationId: string, questionId: string) => {
+    if (connection.state.user?.id !== user.id || connection.state.status !== "online") return false;
+    const checked = await checkRemoteGroupQuestion(connection, group.id, conversationId, questionId);
+    setRefresh(old => old + 1);
+    return checked.status !== "failed" && checked.status !== "uncertain";
+  } : undefined;
+
   const data = view?.key === readScope ? view.data : undefined;
   const visibleMembers = view?.reader === reader ? view.data.members : [];
   const memberNames = new Map(visibleMembers.map(member => [member.id, member.name]));
   const phases: Record<GroupWorkItemPhase, string> = { running: t("进行中"), planned: t("已计划"), closed: t("已关闭") };
   const selectItem = (item: GroupWorkItem) => {
     if (item.kind === "room") { openMessage(item.conversationId, item.sourceMessageId); return; }
+    if (item.kind === "project") { setOpenProjectId(old => old === item.id ? "" : item.id); return; }
     setDetail({});
     setDetailItem(old => old?.id === item.id ? undefined : item);
   };
   const movePage = (phase: GroupWorkItemPhase, page: number) => {
     setDetail({});
     setDetailItem(undefined);
+    setOpenProjectId("");
     setPages(old => ({ ...old, [phase]: page }));
   };
 
   return <section className="group-work-items" aria-label={t("全群事项")}>
+    {projectsSupported && <GroupProjectRequest kickoff={kickoff} online={online}/>}
+    {!online ? <p className="group-activity-empty" role="status">{t("连接主机后可查看群组事项")}</p>
+      : !supported ? <p className="group-activity-empty">{t("此主机暂不支持群组事项")}</p> : <>
     <label className="group-work-items-filter"><span>{t("负责成员")}</span>
       <select value={memberId} onChange={event => {
-        setMemberId(event.target.value); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({});
+        setMemberId(event.target.value); setPages(FIRST_PAGE); setDetailItem(undefined); setDetail({}); setOpenProjectId("");
       }}>
         <option value="">{t("全部成员")}</option>
         {visibleMembers.map(member => <option key={member.id} value={member.id}>{member.hostName ? `${member.name} · ${member.hostName}` : member.name}</option>)}
@@ -140,7 +158,7 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         {!items.length && <p className="group-activity-empty">{t("暂无事项")}</p>}
         <ul>
           {items.map(item => {
-            const expanded = item.kind === "ticket" && detailItem?.id === item.id;
+            const expanded = item.kind === "project" ? item.id === openProjectId : item.kind === "ticket" && detailItem?.id === item.id;
             const source = conversations.find(conversation => conversation.id === item.conversationId);
             const full = detail.ticket;
             const title = item.kind === "room"
@@ -149,15 +167,18 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
                 return name ? `@${name}` : token;
               }))
               : item.title;
-            const details = [item.memberName, item.hostName, item.conversationTitle, item.kind === "room" && item.handoffFrom ? item.handoffKind === "question" ? t("由 {0} 提问", item.handoffFrom) : item.handoffKind === "answer" ? t("由 {0} 回答", item.handoffFrom) : t("由 {0} 交接", item.handoffFrom) : ""].filter(Boolean);
-            return <li key={item.kind === "ticket" ? item.id : `${item.sourceMessageId}:${item.memberKey}`} data-status={item.status} data-kind={item.kind}>
-              <button className="group-work-row" type="button" aria-expanded={item.kind === "ticket" ? expanded : undefined}
+            const details = item.kind === "project"
+              ? [t("{0} 分派 · {1} 执行", projectMemberLabel(item.lead), projectMemberLabel(item.worker)), item.conversationTitle]
+              : [item.memberName, item.hostName, item.conversationTitle, item.kind === "room" && item.handoffFrom ? item.handoffKind === "question" ? t("由 {0} 提问", item.handoffFrom) : item.handoffKind === "answer" ? t("由 {0} 回答", item.handoffFrom) : t("由 {0} 交接", item.handoffFrom) : ""].filter(Boolean);
+            return <li key={item.kind === "room" ? `${item.sourceMessageId}:${item.memberKey}` : item.id} data-status={item.status} data-kind={item.kind}>
+              <button className="group-work-row" type="button" aria-expanded={item.kind === "room" ? undefined : expanded}
                 title={item.kind === "room" ? t("打开事项来源") : undefined} onClick={() => selectItem(item)}>
                 <ClipboardList size={16} aria-hidden="true"/>
                 <span><strong>{title || t("附件消息")}</strong><small>{details.join(" · ")}</small></span>
                 <small>{itemStatus(item)}</small>
               </button>
-              {expanded && <div className="group-work-detail">
+              {item.kind === "project" && expanded && <GroupProjectItemDetail key={item.latestMessageId} item={item} openMessage={openMessage} checkDelivery={checkDelivery}/>}
+              {item.kind === "ticket" && expanded && <div className="group-work-detail">
                 {detail.error ? <p role="status">{t("无法读取工单原文")}</p> : full ? <>
                   <p className="group-work-request">{full.request}</p>
                   {full.result && <p className="group-work-result">{full.result}</p>}
@@ -178,5 +199,6 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
         </nav>}
       </>}
     </section>)}
+    </>}
   </section>;
 }

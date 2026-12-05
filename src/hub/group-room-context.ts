@@ -1,6 +1,6 @@
 import type { Block } from "../client-protocol/index.js";
 import type { GroupLocalSessionDispatch, GroupMemberSession } from "../client-protocol/group-members.js";
-import { runFinalAnswer } from "../client-protocol/run.js";
+import { RUN_FINAL_ANSWER_ELEMENT, runFinalAnswer } from "../client-protocol/run.js";
 import { activityEventColumns } from "./message-activity-sql.js";
 import type { HubDatabase } from "./database.js";
 
@@ -30,11 +30,25 @@ export function legacyRoomJoinKey(room: string, botId: string): string {
   return `group-room-joined:${room}:${botId}`;
 }
 
+// Shared by the current-room and join-time transcript readers. Scheduler
+// inputs and any withheld first round stay private. Successful replies use
+// the frozen report, never the Bot's tool cards, snippets or file blocks.
+export const DISCUSSION_TRANSCRIPT_JOINS = `
+  LEFT JOIN group_discussion_turns speaking ON speaking.input_message_id=m.reply_to
+  LEFT JOIN group_discussions discussion ON discussion.id=speaking.discussion_id AND discussion.conversation_id=m.conversation_id`;
+export const DISCUSSION_TRANSCRIPT_ALLOWED = `(speaking.id IS NULL OR (
+  m.author_type='bot' AND speaking.state='settled' AND speaking.result IN ('answered','partial')
+  AND discussion.stage='discussion' AND discussion.status IN ('completed','ended','failed') AND speaking.report_text IS NOT NULL
+  AND ((m.bot_source_json IS NULL AND speaking.bot_id=m.author_id) OR json_extract(m.bot_source_json,'$.requestId')=speaking.id)
+  AND EXISTS(SELECT 1 FROM json_each(m.blocks_json) b WHERE
+    json_extract(b.value,'$.type')='text' OR EXISTS(SELECT 1 FROM json_each(b.value,'$.elements') element
+      WHERE json_extract(element.value,'$.name')='${RUN_FINAL_ANSWER_ELEMENT}'))))`;
+
 /** Called in the Hub read transaction. The per-room journal order is the
  * boundary, including when a reply started before the prompt and finished
  * after it. Only completed public text can cross to another member. */
 export async function unreadRoomContext(db: HubDatabase, room: string, userId: string, sourceId: string,
-  member: Reader, joinedAfterSeq: number): Promise<ContextLine[]> {
+  member: Reader, joinedAfterSeq: number, discussionBoundary = false): Promise<ContextLine[]> {
   const coverage = await db.get<{ through_seq: number | null; head: number; floor: number }>(
     `SELECT (SELECT through_seq FROM conversation_activity WHERE conversation_id=?) through_seq,
       (SELECT COALESCE(MAX(seq),0) FROM events WHERE conversation_id=?) head,
@@ -54,36 +68,42 @@ export async function unreadRoomContext(db: HubDatabase, room: string, userId: s
       ) GROUP BY message_id
     )`;
   const rows = await db.all<{
-    seq: number; created_at: number; blocks_json: string; name: string; seen: number; own: number; author_type: string;
+    seq: number; created_at: number; blocks_json: string; name: string; seen: number; own: number; author_type: string; speaker_turn: string | null; speaker_text: string | null;
   }>(`${prefix} SELECT a.last_seq AS seq, m.created_at, m.blocks_json, m.author_type,
-      COALESCE(q.bot_name_snapshot, b.name, u.name, m.author_id) AS name,
+      COALESCE(q.bot_name_snapshot, CASE WHEN speaking.id IS NOT NULL THEN json_extract(m.bot_source_json,'$.botName') END, b.name, u.name, m.author_id) AS name,
+      speaking.id AS speaker_turn, speaking.report_text AS speaker_text,
       CASE WHEN ?='local' THEN EXISTS(SELECT 1 FROM deliveries d WHERE d.bot_id=? AND d.message_id=m.id AND d.status='accepted'
           AND (d.outcome_json IS NULL OR (json_valid(d.outcome_json) AND json_extract(d.outcome_json,'$.outcome')='completed')))
         ELSE EXISTS(SELECT 1 FROM group_remote_questions sent WHERE sent.conversation_id=m.conversation_id
           AND sent.source_message_id=m.id AND sent.member_key=? AND sent.session_id=? AND sent.status='delivered') END AS seen,
-      (m.author_type='bot' AND (CASE WHEN q.id IS NULL THEN ?='local' AND m.author_id=? ELSE q.member_key=? END)) AS own
+      (m.author_type='bot' AND (CASE WHEN speaking.id IS NOT NULL THEN speaking.bot_id=?
+        WHEN q.id IS NULL THEN ?='local' AND m.author_id=? ELSE q.member_key=? END)) AS own
     FROM ${activity} a
     JOIN messages m ON m.id=a.message_id AND m.conversation_id=a.conversation_id
     LEFT JOIN users u ON m.author_type='user' AND u.id=m.author_id
     LEFT JOIN bots b ON m.author_type='bot' AND b.id=m.author_id
     LEFT JOIN group_remote_questions q ON m.author_type='bot' AND q.conversation_id=m.conversation_id AND q.answer_message_id=m.id
+    ${DISCUSSION_TRANSCRIPT_JOINS}
     WHERE a.conversation_id=? AND a.first_seq>?
       AND a.last_seq < (SELECT first_seq FROM ${activity} WHERE conversation_id=a.conversation_id AND message_id=?)
       AND m.status='complete' AND (m.author_type IN ('user','bot') OR
-        (m.author_type='system' AND EXISTS(SELECT 1 FROM group_room_posts handoff WHERE handoff.message_id=m.id))) AND (m.bot_source_json IS NULL OR q.id IS NOT NULL)
-      AND EXISTS(SELECT 1 FROM group_room_posts src WHERE src.message_id=?)
+        (m.author_type='system' AND EXISTS(SELECT 1 FROM group_room_posts handoff WHERE handoff.message_id=m.id))) AND (m.bot_source_json IS NULL OR q.id IS NOT NULL OR speaking.id IS NOT NULL)
+      AND (? OR EXISTS(SELECT 1 FROM group_context_posts src WHERE src.message_id=?))
       AND m.discussion_json IS NULL AND m.teamwork_context_json IS NULL AND m.forwarded_json IS NULL
-      AND NOT EXISTS(SELECT 1 FROM group_discussion_turns t WHERE t.input_message_id=m.id OR t.input_message_id=m.reply_to)
+      AND NOT EXISTS(SELECT 1 FROM group_discussion_turns t WHERE t.input_message_id=m.id)
+      AND ${DISCUSSION_TRANSCRIPT_ALLOWED}
       AND NOT EXISTS(SELECT 1 FROM message_deletions h WHERE h.message_id=m.id AND h.user_id=?)
     ORDER BY a.last_seq DESC LIMIT 40`,
-    [...(indexed ? [] : [room, through, room, room, through]), member.kind, member.botId, member.memberKey, member.sessionId, member.kind, member.botId, member.memberKey,
-      room, joinedAfterSeq, sourceId, sourceId, userId]);
+    [...(indexed ? [] : [room, through, room, room, through]), member.kind, member.botId, member.memberKey, member.sessionId, member.kind === "local" ? member.botId : member.memberKey, member.kind, member.botId, member.memberKey,
+      room, joinedAfterSeq, sourceId, Number(discussionBoundary), sourceId, userId]);
   const lines: ContextLine[] = [];
+  const spoken = new Set<string>();
   for (const row of rows) {
     if (row.seen) break;
     if (row.own || row.author_type === "system") continue;
-    const blocks = JSON.parse(row.blocks_json) as Block[];
-    const text = roomTranscriptText(blocks).slice(-4000);
+    if (row.speaker_turn && spoken.has(row.speaker_turn)) continue;
+    if (row.speaker_turn) spoken.add(row.speaker_turn);
+    const text = (row.speaker_text ?? roomTranscriptText(JSON.parse(row.blocks_json) as Block[])).slice(-4000);
     if (text) lines.push({ seq: row.seq, authorName: row.name.slice(0, 256), createdAt: row.created_at, text });
   }
   return lines.reverse();

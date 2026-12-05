@@ -35,7 +35,7 @@ import { HubAudit } from "./audit.js";
 import { localDesktopControllersInTransaction } from "./local-controller.js";
 import { groupSettingsSchema, type GroupSettingsInput } from "../client-protocol/groups.js";
 import { legacyRoomJoinKey } from "./group-room-context.js";
-import { GROUP_AVATAR_LIMIT, makeGroupMemberKey, type RemoteGroupAvatarMember } from "../client-protocol/group-members.js";
+import { GROUP_AVATAR_LIMIT, GROUP_MAX_TOTAL_MEMBERS, makeGroupMemberKey, type RemoteGroupAvatarMember } from "../client-protocol/group-members.js";
 import { GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MIN_MEMBERS, automaticGroupDiscussion, defaultGroupDiscussionPolicy, groupDiscussionPolicySchema, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../client-protocol/group-discussion.js";
 import { renameBotSchema, type RenameBotInput } from "../client-protocol/bots.js";
 import { effortValueSchema, type EffortValue } from "../client-protocol/effort.js";
@@ -111,9 +111,18 @@ export function groupSettingsCompatRevision(revision: string): string {
 /** Projects `designated` as `mentions` with a distinct compat revision for clients
  * without `groups.cross-host.v1`, keeping their strict Zod parsers & composer usable
  * for explicit @-mentions while preventing unmentioned sends or silent policy overwrites. */
-export function compatGroupSettings(settings: GroupSettingsSnapshot, designatedCapable: boolean): GroupSettingsSnapshot {
-  if (designatedCapable || settings.policy.mode !== "designated") return settings;
-  return { ...settings, policy: { ...settings.policy, mode: "mentions" }, revision: groupSettingsCompatRevision(settings.revision) };
+export function compatGroupSettings(settings: GroupSettingsSnapshot, designatedCapable: boolean, remoteSpeakersCapable = true): GroupSettingsSnapshot {
+  const policy = settings.policy;
+  const hideDesignated = !designatedCapable && policy.mode === "designated";
+  const hidePeers = !remoteSpeakersCapable && policy.botOrder.some(id => id.startsWith("remote:"));
+  if (!hideDesignated && !hidePeers && remoteSpeakersCapable) return settings;
+  const { designatedMemberKey, ...snapshot } = settings;
+  return {
+    ...snapshot, ...(remoteSpeakersCapable ? { designatedMemberKey } : {}),
+    policy: { ...policy, mode: hideDesignated ? "mentions" : policy.mode,
+      botOrder: hidePeers ? policy.botOrder.filter(id => !id.startsWith("remote:")) : policy.botOrder },
+    revision: hideDesignated ? groupSettingsCompatRevision(settings.revision) : settings.revision,
+  };
 }
 export type BotPublishInput = { runPlanRefresh?: true; id?: string; conversationId: string; blocks: Block[]; status?: Message["status"]; replyTo?: string; version?: number };
 export function newId(prefix: string): string { return `${prefix}_${randomUUID().replaceAll("-", "")}`; }
@@ -729,25 +738,30 @@ export class HubStore {
   }
   /** Effective discussion policy of a root group. The saved order follows the
    * current membership: removed Bots drop out and new members are appended. */
-  async groupPolicyInTransaction(group: Conversation): Promise<GroupDiscussionPolicy> {
+  async groupPolicyInTransaction(group: Conversation, remotes?: ActiveRemoteGroupMember[]): Promise<GroupDiscussionPolicy> {
+    const peers = remotes ?? await this.loadActiveRemoteMembersInTransaction(group.id, group.id);
+    const speakers = [...group.botIds, ...peers.map(member => member.member_key)];
     const row = await this.db.get<{ mode: GroupDiscussionPolicy["mode"]; order_json: string; max_rounds: number }>("SELECT mode,order_json,max_rounds FROM group_discussion_settings WHERE group_id=?", [group.id]);
-    if (!row) return defaultGroupDiscussionPolicy(group.botIds);
+    if (!row) return defaultGroupDiscussionPolicy(speakers);
     const saved = z.array(z.string()).catch([]).parse(JSON.parse(row.order_json));
-    const order = [...saved.filter(id => group.botIds.includes(id)), ...group.botIds.filter(id => !saved.includes(id))];
+    const order = [...saved.filter(id => speakers.includes(id)), ...speakers.filter(id => !saved.includes(id))];
     return groupDiscussionPolicySchema.parse({ mode: row.mode, botOrder: order, maxRounds: row.max_rounds });
   }
   /** Caller holds the queue. Settings revision covers everything a start depends on. */
-  async groupSettingsInTransaction(groupId: string): Promise<GroupSettingsSnapshot> {
+  async groupSettingsInTransaction(groupId: string, conversationId = groupId): Promise<GroupSettingsSnapshot> {
     const group = await this.conversationRow(groupId);
     if (group.type !== "group" || group.parentId) throw new HubError("group_required");
-    const policy = await this.groupPolicyInTransaction(group);
-    const revision = `gs_${createHash("sha256").update(JSON.stringify([group.title, [...group.botIds].sort(), policy.mode, policy.botOrder, policy.maxRounds])).digest("hex").slice(0, 40)}`;
-    return { group, policy, revision };
+    const peers = await this.loadActiveRemoteMembersInTransaction(conversationId, groupId);
+    const policy = await this.groupPolicyInTransaction(group, peers);
+    const bindings = peers.map(peer => [peer.member_key, peer.session_id]);
+    const revision = `gs_${createHash("sha256").update(JSON.stringify([group.title, [...group.botIds].sort(), policy.mode, policy.botOrder, policy.maxRounds, ...bindings])).digest("hex").slice(0, 40)}`;
+    const designated = await this.db.get<{ member_key: string }>("SELECT member_key FROM group_designated_member WHERE group_id=?", [groupId]);
+    return { group, policy, revision, designatedMemberKey: designated?.member_key ?? null };
   }
-  groupSettings(userId: string, groupId: string, validate?: TransactionGuard, options: { designatedCapable?: boolean } = {}): Promise<GroupSettingsSnapshot> {
+  groupSettings(userId: string, groupId: string, validate?: TransactionGuard, options: { designatedCapable?: boolean; remoteSpeakersCapable?: boolean } = {}): Promise<GroupSettingsSnapshot> {
     return this.db.serial(async () => {
       await validate?.(); await this.requireMember(userId, groupId);
-      const settings = compatGroupSettings(await this.groupSettingsInTransaction(groupId), options.designatedCapable ?? true);
+      const settings = compatGroupSettings(await this.groupSettingsInTransaction(groupId), options.designatedCapable ?? true, options.remoteSpeakersCapable ?? true);
       if (settings.group.workspacePath && !await this.isOwnerInTransaction(userId)) {
         const { workspacePath: _workspacePath, ...group } = settings.group;
         return { ...settings, group };
@@ -755,7 +769,7 @@ export class HubStore {
       return settings;
     });
   }
-  async updateGroup(userId: string, id: string, input: GroupSettingsInput, validate?: TransactionGuard): Promise<Conversation[]> {
+  async updateGroup(userId: string, id: string, input: GroupSettingsInput, validate?: TransactionGuard, remoteSpeakersCapable = true): Promise<Conversation[]> {
     const change = groupSettingsSchema.parse(input);
     let event: HubEvent | undefined;
     const result = await this.db.transaction(async () => {
@@ -768,17 +782,39 @@ export class HubStore {
       const same = (a: string[], b: string[]) => a.length === b.length && a.every(value => b.includes(value));
       const rows = await this.db.all<{ id: string }>("SELECT id FROM conversations WHERE id=? OR parent_id=?", [id, id]);
       const settings = await this.groupSettingsInTransaction(id);
+      const remoteSpeakers = settings.policy.botOrder.filter(id => id.startsWith("remote:"));
+      const speakersAfterEdit = [...change.botIds, ...remoteSpeakers];
+      if (speakersAfterEdit.length > GROUP_MAX_TOTAL_MEMBERS) throw new HubError("group_member_limit", 409);
+      if (!remoteSpeakersCapable && change.policy && remoteSpeakers.length) {
+        // Older clients can only order local members. Preserve remote slots even when
+        // a title edit sends the entire (projected) policy back to the Host.
+        const local = [...change.policy.botOrder];
+        if (!same(local, change.botIds)) throw new HubError("group_discussion_order_invalid");
+        const restored: string[] = [];
+        for (const key of settings.policy.botOrder) {
+          if (key.startsWith("remote:")) restored.push(key);
+          else if (local.length) restored.push(local.shift()!);
+        }
+        change.policy = { ...change.policy, botOrder: [...restored, ...local] };
+      }
       const samePolicy = !change.policy || JSON.stringify(change.policy) === JSON.stringify(settings.policy);
       // A repeated request after a lost response is a read, not a second edit.
-      if (current.title === change.title && same(current.botIds, change.botIds) && samePolicy) return Promise.all(rows.map(row => this.conversationRow(row.id)));
+      const sameDesignated = change.designatedMemberKey === undefined || change.designatedMemberKey === settings.designatedMemberKey;
+      if (current.title === change.title && same(current.botIds, change.botIds) && samePolicy && sameDesignated) return Promise.all(rows.map(row => this.conversationRow(row.id)));
       // Requests without a policy keep the original title/member comparison and
       // can never reset a saved discussion mode. A policy edit compares the full
       // settings revision, so a stale mode/order/round view cannot overwrite.
       if (change.policy && settings.policy.mode === "designated" && change.expectedRevision === groupSettingsCompatRevision(settings.revision)) throw new HubError("group_designated_client_update_required", 409);
       if (current.title !== change.expectedTitle || !same(current.botIds, change.expectedBotIds) || change.policy && change.expectedRevision !== settings.revision) throw new HubError("group_settings_conflict", 409);
+      if (change.designatedMemberKey !== undefined) {
+        if (!remoteSpeakersCapable) throw new HubError("group_designated_client_update_required", 409);
+        if (change.expectedDesignatedMemberKey !== settings.designatedMemberKey) throw new HubError("group_settings_conflict", 409);
+        const key = change.designatedMemberKey;
+        if (key !== null && !(key.startsWith("local:") ? change.botIds.includes(key.slice(6)) : remoteSpeakers.includes(key))) throw new HubError("group_member_not_found", 404);
+      }
       if (change.policy) {
-        if (change.policy.botOrder.length !== change.botIds.length || !same(change.policy.botOrder, change.botIds)) throw new HubError("group_discussion_order_invalid");
-        if (automaticGroupDiscussion(change.policy.mode) && (change.botIds.length < GROUP_DISCUSSION_MIN_MEMBERS || change.botIds.length > GROUP_DISCUSSION_MAX_MEMBERS)) throw new HubError("group_discussion_member_count");
+        if (!same(change.policy.botOrder, speakersAfterEdit)) throw new HubError("group_discussion_order_invalid");
+        if (automaticGroupDiscussion(change.policy.mode) && (speakersAfterEdit.length < GROUP_DISCUSSION_MIN_MEMBERS || speakersAfterEdit.length > GROUP_DISCUSSION_MAX_MEMBERS)) throw new HubError("group_discussion_member_count");
       }
       const user = await this.db.get<User>("SELECT * FROM users WHERE id=?", [userId]);
       for (const bot of change.botIds.filter(bot => !current.botIds.includes(bot))) {
@@ -792,7 +828,7 @@ export class HubStore {
       // them would strand its next turn. Mode/order/round edits apply next time.
       const active = await this.db.get<{ participants_json: string }>("SELECT participants_json FROM group_discussions WHERE group_id=? AND status IN ('running','pausing','paused','ending')", [id]);
       if (active && change.policy?.mode === "parallel") throw new HubError("group_parallel_discussion_active", 409);
-      if (active && z.array(z.object({ botId: z.string() }).passthrough()).parse(JSON.parse(active.participants_json)).some(participant => !change.botIds.includes(participant.botId))) throw new HubError("group_discussion_active", 409);
+      if (active && z.array(z.object({ botId: z.string() }).passthrough()).parse(JSON.parse(active.participants_json)).some(participant => !participant.botId.startsWith("remote:") && !change.botIds.includes(participant.botId))) throw new HubError("group_discussion_active", 409);
       // Topics inherit membership, including archived topics when restored.
       // Never remove access while a queued/active delivery or working ticket still needs it.
       for (const row of rows) for (const bot of (await this.conversationRow(row.id)).botIds.filter(bot => !change.botIds.includes(bot))) {
@@ -835,6 +871,10 @@ export class HubStore {
           [id, change.policy.mode, JSON.stringify(change.policy.botOrder), change.policy.maxRounds, userId, Date.now()]);
         await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), userId, "group.discussion_policy", JSON.stringify({ groupId: id, mode: change.policy.mode, members: change.policy.botOrder.length, maxRounds: change.policy.maxRounds })]);
       }
+      if (!sameDesignated) {
+        if (change.designatedMemberKey) await this.db.run("INSERT INTO group_designated_member(group_id, member_key) VALUES(?,?) ON CONFLICT(group_id) DO UPDATE SET member_key=excluded.member_key", [id, change.designatedMemberKey]);
+        else await this.db.run("DELETE FROM group_designated_member WHERE group_id=?", [id]);
+      }
       // Policy-only edits do not change the Conversation; tell other devices.
       event = await this.append(id, "turn.state", { groupSettings: { groupId: id, revision: (await this.groupSettingsInTransaction(id)).revision } }, false);
       return Promise.all(rows.map(row => this.conversationRow(row.id)));
@@ -869,12 +909,12 @@ export class HubStore {
     const latestAt = Math.max(latestMsg?.created_at ?? 0, latestAction?.created_at ?? 0);
     return now < latestAt + 1 ? latestAt + 1 : now;
   }
-  async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
+  async insertDiscussionInputInTransaction(input: { userId: string; conversationId: string; clientMsgId: string; botId: string; text: string; replyTo: string; resources?: Block[]; remoteMemberKey?: string; marker: NonNullable<Message["groupDiscussion"]> }): Promise<{ message: Message; event: HubEvent }> {
     if (await this.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [input.userId, input.clientMsgId])) throw new HubError("idempotency_conflict", 409);
     const message: Message = { groupDiscussion: input.marker, id: newId("msg"), conversationId: input.conversationId, authorId: input.userId, authorType: "user", blocks: [{ type: "text", text: input.text }, ...input.resources ?? []], previewUrl: null,
-      status: "complete", version: 1, clientMsgId: input.clientMsgId, mentions: [input.botId], replyTo: input.replyTo, createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
+      status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(input.remoteMemberKey ? { groupRecipientKeys: [input.remoteMemberKey] } : { mentions: [input.botId] }), replyTo: input.replyTo, createdAt: await this.nextMessageCreatedAtInTransaction(input.conversationId) };
     await this.saveMessage(message);
-    await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.botId, input.botId]);
+    if (!input.remoteMemberKey) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, input.botId, input.botId]);
     return { message, event: await this.append(input.conversationId, "message.created", message) };
   }
   /** Caller holds db.transaction. A Hub-authored room line ("X asked Y"); it is
@@ -1011,7 +1051,7 @@ export class HubStore {
       : input.mentions;
     if (input.groupReplyGuard) {
       if (conv.type !== "group" || input.botSource || input.groupDiscussion) throw new HubError("group_reply_mode_changed", 409);
-      const settings = await this.groupSettingsInTransaction(rootGroup!.id);
+      const settings = await this.groupSettingsInTransaction(rootGroup!.id, conv.id);
       if (await this.db.get("SELECT 1 FROM group_discussions WHERE group_id=? AND status IN ('running','pausing','paused','ending')", [settings.group.id])) {
         throw new HubError("group_reply_mode_changed", 409);
       }
@@ -1040,7 +1080,7 @@ export class HubStore {
     let targets: string[] = [];
     let remoteTargets: ActiveRemoteGroupMember[] = [];
     let mentions: string[] | undefined;
-    const scopedAddressing = ordinaryHumanGroup && !activeDiscussion && policy !== undefined && !automaticGroupDiscussion(policy.mode);
+    const scopedAddressing = ordinaryHumanGroup && !activeDiscussion && policy !== undefined && (!automaticGroupDiscussion(policy.mode) || requestedMentions?.length === 1);
     if (requestedMentions?.length) {
       const requested = [...new Set(requestedMentions)];
       const remotes = ordinaryHumanGroup && !activeDiscussion ? await loadActiveRemoteMembers() : [];
@@ -1118,6 +1158,8 @@ export class HubStore {
     await this.saveMessage(message, { teamworkTurn: input.teamworkTurn });
     if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
       await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
+    } else if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "parallel" || policy && automaticGroupDiscussion(policy.mode) && requestedMentions?.length === 1)) {
+      await this.db.run("INSERT INTO group_context_only_posts(message_id) VALUES(?)", [message.id]);
     }
     let workbenchContextOmitted: "history_limit" | undefined;
     if (context) {
@@ -2011,9 +2053,10 @@ export class HubStore {
    * input. Decided by joining the Hub's turn records, never by message fields. */
   async requireUnsealedInTransaction(botId: string, messageIds: string[]): Promise<void> {
     if (!messageIds.length) return;
-    const sealed = await this.db.get(`SELECT 1 FROM messages m JOIN group_discussion_turns t ON t.input_message_id=m.reply_to AND t.bot_id=m.author_id AND t.blind=1
-      JOIN group_discussions d ON d.id=t.discussion_id AND d.stage='blind' AND d.status IN ('running','pausing','paused','ending')
-      WHERE m.id IN (SELECT value FROM json_each(?)) AND m.author_type='bot' AND m.author_id!=? LIMIT 1`, [JSON.stringify(messageIds), botId]);
+    const sealed = await this.db.get(`SELECT 1 FROM messages m JOIN group_discussion_turns t ON t.input_message_id=m.reply_to AND t.blind=1
+        AND ((m.bot_source_json IS NULL AND t.bot_id=m.author_id) OR json_extract(m.bot_source_json,'$.requestId')=t.id)
+      JOIN group_discussions d ON d.id=t.discussion_id AND d.stage='blind'
+      WHERE m.id IN (SELECT value FROM json_each(?)) AND m.author_type='bot' AND (m.bot_source_json IS NOT NULL OR m.author_id!=?) LIMIT 1`, [JSON.stringify(messageIds), botId]);
     if (sealed) throw new HubError("group_discussion_sealed", 403);
   }
   async requireAttachmentUnsealed(botId: string, attachmentId: string): Promise<void> {

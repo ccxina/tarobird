@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { conversationSchema, idSchema } from "./index.js";
-import { remoteGroupRosterSchema } from "./group-recipients.js";
+import { groupRecipientKeySchema, remoteGroupRecipientKeySchema, remoteGroupRosterSchema } from "./group-recipients.js";
 
 export const GROUP_DISCUSSION_CAPABILITY = "groups.discussion.v1";
 export const GROUP_DISCUSSION_COMPOSER_CAPABILITY = "groups.discussion.composer.v1";
@@ -9,6 +9,7 @@ export const GROUP_DISCUSSION_COMPOSER_CAPABILITY = "groups.discussion.composer.
 export const GROUP_DISCUSSION_RECOVERY_CAPABILITY = "groups.discussion.recovery.v1";
 export const GROUP_PARALLEL_CAPABILITY = "groups.parallel.v1";
 export const GROUP_DISCUSSION_WORKER_CAPABILITY = "group-discussion.worker.v1";
+export const GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY = "group-discussion.cross-host.worker.v1";
 export const GROUP_DISCUSSION_MIN_MEMBERS = 2;
 export const GROUP_DISCUSSION_MAX_MEMBERS = 8;
 export const GROUP_DISCUSSION_MAX_ROUNDS = 5;
@@ -29,9 +30,10 @@ export const groupDiscussionModeSchema = z.enum(["designated", "mentions", "para
 export function automaticGroupDiscussion(mode: string): mode is "sequential" | "independent" {
   return mode === "sequential" || mode === "independent";
 }
+export const groupDiscussionSpeakerSchema = z.union([idSchema, remoteGroupRecipientKeySchema]);
 export const groupDiscussionPolicySchema = z.object({
   mode: groupDiscussionModeSchema,
-  botOrder: z.array(idSchema).max(32).refine(ids => new Set(ids).size === ids.length),
+  botOrder: z.array(groupDiscussionSpeakerSchema).max(32).refine(ids => new Set(ids).size === ids.length),
   maxRounds: z.number().int().min(1).max(GROUP_DISCUSSION_MAX_ROUNDS),
 }).strict();
 export type GroupDiscussionPolicy = z.infer<typeof groupDiscussionPolicySchema>;
@@ -41,6 +43,7 @@ export function defaultGroupDiscussionPolicy(botIds: string[]): GroupDiscussionP
 export const groupSettingsSnapshotSchema = z.object({
   group: conversationSchema,
   policy: groupDiscussionPolicySchema,
+  designatedMemberKey: groupRecipientKeySchema.nullable().optional(),
   revision: z.string().min(1).max(128),
 });
 export type GroupSettingsSnapshot = z.infer<typeof groupSettingsSnapshotSchema>;
@@ -58,10 +61,10 @@ export const groupStanceSchema = z.object({
 });
 export type GroupStance = z.infer<typeof groupStanceSchema>;
 
-export const groupDiscussionStepResultSchema = z.enum(["answered", "partial", "failed", "stopped", "interrupted", "no_reply", "unavailable", "cancelled", "worker_update_required"]);
+export const groupDiscussionStepResultSchema = z.enum(["answered", "partial", "failed", "stopped", "interrupted", "no_reply", "unavailable", "cancelled", "worker_update_required", "remote_host_update_required", "remote_unreachable", "remote_timeout", "remote_attachment_failed"]);
 export type GroupDiscussionStepResult = z.infer<typeof groupDiscussionStepResultSchema>;
 export const groupDiscussionStepSchema = z.object({
-  id: idSchema, botId: idSchema, round: z.number().int().positive(),
+  id: idSchema, botId: groupDiscussionSpeakerSchema, round: z.number().int().positive(),
   phase: z.enum(["opinion", "vote"]),
   status: z.enum(["queued", "running", "completed", "failed", "cancelled", "interrupted"]),
   text: z.string().max(GROUP_DISCUSSION_TEXT_LIMIT).optional(),
@@ -92,8 +95,8 @@ export const groupDiscussionRunSchema = z.object({
   status: z.enum(["running", "pausing", "paused", "ending", "completed", "ended", "failed", "interrupted"]),
   phase: z.enum(["opinion", "vote", "finished"]),
   round: z.number().int().positive(), maxRounds: z.number().int().positive(),
-  participants: z.array(z.object({ botId: idSchema, name: z.string(), active: z.boolean().optional() })).max(GROUP_DISCUSSION_MAX_MEMBERS),
-  currentBotId: idSchema.optional(),
+  participants: z.array(z.object({ botId: groupDiscussionSpeakerSchema, name: z.string(), active: z.boolean().optional() })).max(GROUP_DISCUSSION_MAX_MEMBERS),
+  currentBotId: groupDiscussionSpeakerSchema.optional(),
   steps: z.array(groupDiscussionStepSchema).max(GROUP_DISCUSSION_MAX_STEPS),
   outcome: z.enum(["consensus", "different_views", "stopped", "failed", "interrupted"]).optional(),
   conclusion: z.string().max(GROUP_DISCUSSION_TEXT_LIMIT).optional(),
@@ -105,14 +108,14 @@ export const groupDiscussionRunSchema = z.object({
   createdBy: idSchema.optional(),
   /** blind: first independent round, answers withheld from members; discussion: sequential speaking. */
   stage: z.enum(["blind", "discussion"]).optional(),
-  currentBotIds: z.array(idSchema).max(GROUP_DISCUSSION_MAX_MEMBERS).optional(),
+  currentBotIds: z.array(groupDiscussionSpeakerSchema).max(GROUP_DISCUSSION_MAX_MEMBERS).optional(),
   pauseReason: z.string().max(64).optional(),
-  proposal: z.object({ id: z.string().max(16), botId: idSchema, text: z.string().max(GROUP_DISCUSSION_PROPOSAL_LIMIT) }).optional(),
+  proposal: z.object({ id: z.string().max(16), botId: groupDiscussionSpeakerSchema, text: z.string().max(GROUP_DISCUSSION_PROPOSAL_LIMIT) }).optional(),
   /** Actions this reader may submit now; never a substitute for the Hub's own checks. */
   actions: z.array(groupDiscussionActionSchema).max(4).optional(),
   /** Each member's latest structured position (the consensus evidence). */
   positions: z.array(z.object({
-    botId: idSchema, stance: groupStanceSchema.shape.stance.or(z.literal("none")), proposalId: z.string().max(16).optional(),
+    botId: groupDiscussionSpeakerSchema, stance: groupStanceSchema.shape.stance.or(z.literal("none")), proposalId: z.string().max(16).optional(),
     summary: z.string().max(GROUP_DISCUSSION_SUMMARY_LIMIT).optional(), turnId: idSchema.optional(), agreesWithProposal: z.boolean(),
   })).max(GROUP_DISCUSSION_MAX_MEMBERS).optional(),
   /** Step texts were shortened for a brief read; fetch a step for its full text. */
@@ -125,9 +128,9 @@ export const groupDiscussionRunSchema = z.object({
   unseenNoteCount: z.number().int().nonnegative().optional(),
   unseenNotes: z.array(idSchema).max(GROUP_DISCUSSION_UNSEEN_NOTE_IDS).optional(),
   /** The speaking slot Continue (or normal progress) schedules next; absent when none remains. */
-  next: z.object({ botId: idSchema, round: z.number().int().positive(), position: z.number().int().nonnegative() }).optional(),
+  next: z.object({ botId: groupDiscussionSpeakerSchema, round: z.number().int().positive(), position: z.number().int().nonnegative() }).optional(),
   /** Unfinished turns that Retry re-runs (every unacknowledged first-round failure at once). */
-  retryTargets: z.array(z.object({ stepId: idSchema, botId: idSchema, round: z.number().int().positive(), position: z.number().int().nonnegative() })).max(GROUP_DISCUSSION_MAX_MEMBERS).optional(),
+  retryTargets: z.array(z.object({ stepId: idSchema, botId: groupDiscussionSpeakerSchema, round: z.number().int().positive(), position: z.number().int().nonnegative() })).max(GROUP_DISCUSSION_MAX_MEMBERS).optional(),
 });
 export type GroupDiscussionRun = z.infer<typeof groupDiscussionRunSchema>;
 export const groupDiscussionViewSchema = z.object({
@@ -143,7 +146,7 @@ export const groupDiscussionStartSchema = z.object({
   attachments: z.array(idSchema).max(16).optional(),
   replyTo: idSchema.optional(),
   /** This run's speakers: a subset of the saved order, which they keep. Omitted = every member. */
-  participants: z.array(idSchema).min(GROUP_DISCUSSION_MIN_MEMBERS).max(GROUP_DISCUSSION_MAX_MEMBERS).refine(ids => new Set(ids).size === ids.length, "participants_duplicate").optional(),
+  participants: z.array(groupDiscussionSpeakerSchema).min(GROUP_DISCUSSION_MIN_MEMBERS).max(GROUP_DISCUSSION_MAX_MEMBERS).refine(ids => new Set(ids).size === ids.length, "participants_duplicate").optional(),
   /** Atomically end this paused run (no speaking turn) and start the new topic. */
   supersedes: z.object({ runId: idSchema }).strict().optional(),
 }).strict();
@@ -172,7 +175,7 @@ export function groupDiscussionActive(run: GroupDiscussionRun): boolean {
 /** Hub -> worker metadata for one discussion input. Built and frozen by the Hub
  * when the turn is created; the worker never derives it from message text. */
 const referenceSchema = z.object({
-  botId: idSchema, name: z.string().max(256), round: z.number().int().positive(),
+  botId: groupDiscussionSpeakerSchema, name: z.string().max(256), round: z.number().int().positive(),
   text: z.string().max(GROUP_DISCUSSION_TEXT_LIMIT), truncated: z.boolean().optional(),
 }).strict();
 export const groupDiscussionDispatchSchema = z.object({
@@ -180,17 +183,21 @@ export const groupDiscussionDispatchSchema = z.object({
   mode: z.enum(["sequential", "independent"]), stage: z.enum(["blind", "discussion"]),
   round: z.number().int().positive(), maxRounds: z.number().int().positive(),
   position: z.number().int().nonnegative(), attempt: z.number().int().positive(),
-  self: z.object({ botId: idSchema, name: z.string().max(256) }).strict(),
-  participants: z.array(z.object({ botId: idSchema, name: z.string().max(256) }).strict()).min(1).max(GROUP_DISCUSSION_MAX_MEMBERS),
+  self: z.object({ botId: groupDiscussionSpeakerSchema, name: z.string().max(256) }).strict(),
+  participants: z.array(z.object({ botId: groupDiscussionSpeakerSchema, name: z.string().max(256) }).strict()).min(1).max(GROUP_DISCUSSION_MAX_MEMBERS),
   topic: z.string().max(GROUP_DISCUSSION_TEXT_LIMIT),
   topicAttachments: z.array(z.string().max(256)).max(16),
   references: z.array(referenceSchema).max(GROUP_DISCUSSION_MAX_STEPS),
   /** Older unseen member texts left out to respect the context bound. */
   omittedReferences: z.number().int().positive().optional(),
-  positions: z.array(z.object({ botId: idSchema, name: z.string().max(256), stance: groupStanceSchema.shape.stance.or(z.literal("none")), proposalId: z.string().max(16).optional(), summary: z.string().max(GROUP_DISCUSSION_SUMMARY_LIMIT).optional() }).strict()).max(GROUP_DISCUSSION_MAX_MEMBERS),
-  proposal: z.object({ id: z.string().max(16), botId: idSchema, name: z.string().max(256), text: z.string().max(GROUP_DISCUSSION_PROPOSAL_LIMIT) }).strict().optional(),
+  positions: z.array(z.object({ botId: groupDiscussionSpeakerSchema, name: z.string().max(256), stance: groupStanceSchema.shape.stance.or(z.literal("none")), proposalId: z.string().max(16).optional(), summary: z.string().max(GROUP_DISCUSSION_SUMMARY_LIMIT).optional() }).strict()).max(GROUP_DISCUSSION_MAX_MEMBERS),
+  proposal: z.object({ id: z.string().max(16), botId: groupDiscussionSpeakerSchema, name: z.string().max(256), text: z.string().max(GROUP_DISCUSSION_PROPOSAL_LIMIT) }).strict().optional(),
   notes: z.array(z.string().max(2000)).max(10),
   remainingRounds: z.number().int().nonnegative(),
+  topicQuote: z.string().max(4000).optional(),
+  roomHistory: z.array(z.object({ authorName: z.string().max(256), text: z.string().max(4000) }).strict()).max(200).optional(),
+  /** Target Hub stamped: the exact direct session receives signed discussion mail. */
+  peer: z.literal(true).optional(),
 }).strict();
 export type GroupDiscussionDispatch = z.infer<typeof groupDiscussionDispatchSchema>;
 /** Worker -> Hub: the engine's completed final text for this input, with the

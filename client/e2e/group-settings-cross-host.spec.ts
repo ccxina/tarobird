@@ -1,0 +1,204 @@
+import { test, expect, type Page } from "@playwright/test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { HubServer } from "../../src/hub/server.js";
+import { preparePairing } from "./fixtures/pairing-invite.js";
+import { selectConversation, showDisconnectedBots } from "./fixtures/mobile.js";
+
+// Synthetic two-Host fixture: a room Host with two local Bots and one Bot on a
+// paired peer Host that joined the group by session.
+async function fixture(root: string) {
+  const hub = await HubServer.start({ stateDir: path.join(root, "room"), clientDir: path.resolve("dist") });
+  const peer = await HubServer.start({ stateDir: path.join(root, "peer") });
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','研究助手','fixture'),('beta','写作助手','fixture')");
+  await peer.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('shared','远端助手','fixture',1)");
+  const profile = await peer.profile.read();
+  await peer.profile.update({ name: "示例远端", revision: profile.revision });
+  hub.crossHostGroups.registerPeer({ hostId: "example_peer", hostName: "示例远端", publicKey: peer.auth.publicKey, url: peer.url });
+  peer.crossHostGroups.registerPeer({ hostId: "example_owner", hostName: "示例主机", publicKey: hub.auth.publicKey, url: hub.url });
+  await peer.crossHostGroups.grantPeerBot(hub.auth.publicKey, "shared");
+  const group = await hub.store.createConversation("owner", ["alpha", "beta"], "跨主机设置示例群", "example_group", { type: "group" });
+  const member = await hub.crossHostGroups.addMember("owner", group.id, { hostId: "example_peer", botId: "shared" });
+  return { hub, peer, group, member };
+}
+
+async function pairAndOpenGroup(page: Page, hub: HubServer, title: string) {
+  await page.goto(hub.url);
+  await preparePairing(page, hub);
+  await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+  await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+  await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+  await showDisconnectedBots(page);
+  await selectConversation(page, title);
+}
+
+/** The details panel's member list links straight to the member section on both layouts. */
+async function openMembersFromDetails(page: Page, phone: boolean) {
+  if (phone) {
+    await page.getByRole("button", { name: "更多聊天操作", exact: true }).click();
+    await page.getByRole("button", { name: "对话详情", exact: true }).click();
+  } else {
+    await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
+  }
+  const roster = page.getByRole("list", { name: "群组成员", exact: true });
+  await expect(roster.getByRole("listitem")).toHaveCount(3);
+  // Every roster row carries a picture, the cross-Host member included.
+  await expect(roster.locator(".profile-avatar")).toHaveCount(3);
+  await expect(roster.locator('.profile-avatar[data-avatar="remote:example_peer:shared"]')).toHaveCount(1);
+  await page.getByRole("button", { name: "管理成员", exact: true }).click();
+  return page.getByRole("dialog", { name: "群组设置", exact: true });
+}
+
+for (const phone of [false, true]) {
+  test.describe(phone ? "phone viewport" : "desktop", () => {
+    test.use({ serviceWorkers: "block", ...(phone ? { viewport: { width: 390, height: 740 }, isMobile: true, hasTouch: true } : {}) });
+
+    test("group settings show every member with a picture and route a cross-Host default responder", async ({ page }) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "group-settings-cross-host-"));
+      const { hub, peer, group, member } = await fixture(root);
+      try {
+        await pairAndOpenGroup(page, hub, group.title);
+        const settings = await openMembersFromDetails(page, phone);
+
+        // Member rows: local Bots through this Host's profile, the peer Bot by its member key.
+        const rows = settings.locator(".group-session-row");
+        await expect(rows).toHaveCount(3);
+        await expect(rows.filter({ hasText: "研究助手" }).locator('.profile-avatar[data-avatar="bot:alpha"]')).toBeVisible();
+        const remoteRow = rows.filter({ hasText: "远端助手" });
+        await expect(remoteRow.locator('.profile-avatar[data-avatar="remote:example_peer:shared"]')).toBeVisible();
+        await expect(remoteRow.getByText("示例远端", { exact: true })).toBeVisible();
+        // No remote configuration writes from here; this device is not paired with the peer.
+        await expect(remoteRow.getByText("模型和思考强度由 示例远端 管理", { exact: true })).toBeVisible();
+        await expect(remoteRow.getByRole("button", { name: /模型|思考强度/ })).toHaveCount(0);
+        // A local member's per-room model entry is the existing owner-only override.
+        await expect(rows.filter({ hasText: "研究助手" }).getByRole("button", { name: /^研究助手在本群的模型：/ })).toBeVisible();
+
+        // Automatic discussions schedule the cross-Host member too.
+        await settings.getByRole("radio", { name: /^轮流讨论/ }).check();
+        const order = settings.locator(".group-discussion-order > li");
+        await expect(order).toHaveCount(3);
+        await expect(order.filter({ has: page.locator(`[data-avatar="${member.memberKey}"]`) })).toContainText("远端助手");
+        await expect(settings.getByText("3 位参与者", { exact: true })).toBeVisible();
+        if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
+          await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-settings-order-${phone ? "phone" : "desktop"}.png`) });
+        }
+
+        // Designated: the peer Bot is selectable, and it stays a draft until Save.
+        await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
+        const picker = settings.getByRole("group", { name: "指定默认回复成员", exact: true });
+        await expect(picker.getByRole("radio")).toHaveCount(4);
+        await picker.getByRole("radio", { name: "远端助手 · 示例远端", exact: true }).check();
+        expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey ?? null).toBeNull();
+        if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
+          await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, `group-settings-default-${phone ? "phone" : "desktop"}.png`) });
+        }
+        await settings.getByRole("button", { name: "保存", exact: true }).click();
+        await expect(settings).toHaveCount(0);
+        expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey).toBe(member.memberKey);
+        expect((await hub.store.groupSettings("owner", group.id)).policy).toMatchObject({ mode: "designated", botOrder: ["alpha", "beta", member.memberKey] });
+
+        // An un-@ message really reaches the peer Bot's bound session, and no local Bot.
+        if (phone) await page.getByRole("button", { name: "返回聊天", exact: true }).click();
+        else await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
+        const composer = page.getByRole("textbox", { name: "消息", exact: true });
+        await composer.fill("Example question for the designated member");
+        await page.getByRole("button", { name: "发送消息", exact: true }).click();
+        await expect.poll(async () => (await hub.crossHostGroups.getState("owner", group.id, false)).questions
+          .map(question => [question.memberKey, question.sessionId, question.status])).toEqual([[member.memberKey, member.sessionId, "delivered"]]);
+        expect(await hub.store.db.all("SELECT bot_id FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?)", [group.id])).toEqual([]);
+      } finally {
+        await page.close();
+        await hub.close();
+        await peer.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  });
+}
+
+test.describe("desktop", () => {
+  test.use({ serviceWorkers: "block" });
+  test("cancelling discards a picked default responder and member changes keep the save revision fresh", async ({ page }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "group-settings-cross-host-cancel-"));
+    const { hub, peer, group, member } = await fixture(root);
+    try {
+      await pairAndOpenGroup(page, hub, group.title);
+      let settings = await openMembersFromDetails(page, false);
+      await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
+      await settings.getByRole("group", { name: "指定默认回复成员", exact: true }).getByRole("radio", { name: "远端助手 · 示例远端", exact: true }).check();
+      await settings.getByRole("button", { name: "取消", exact: true }).click();
+      await page.getByRole("dialog", { name: "放弃尚未保存的群组设置？", exact: true }).getByRole("button", { name: "放弃更改", exact: true }).click();
+      await expect(settings).toHaveCount(0);
+      expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey ?? null).toBeNull();
+      expect((await hub.store.groupSettings("owner", group.id)).policy.mode).toBe("mentions");
+
+      // A new session for the peer member changes the settings revision; a later save must not conflict.
+      settings = page.getByRole("dialog", { name: "群组设置", exact: true });
+      await page.getByRole("button", { name: "管理成员", exact: true }).click();
+      await settings.locator(".group-session-row").filter({ hasText: "远端助手" }).getByRole("button", { name: "换新会话", exact: true }).click();
+      await expect(settings.getByText("已为该成员切换到新会话，旧会话历史保留。", { exact: true })).toBeVisible();
+      await settings.getByRole("radio", { name: /^独立评议/ }).check();
+      await settings.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(settings).toHaveCount(0);
+      expect((await hub.store.groupSettings("owner", group.id)).policy).toMatchObject({ mode: "independent", botOrder: ["alpha", "beta", member.memberKey] });
+
+      // Removing the default responder warns first (Orca: "Removing {{name}} changes Replies…").
+      await page.getByRole("button", { name: "管理成员", exact: true }).click();
+      await settings.getByRole("radio", { name: /^指定 Bot 回复/ }).check();
+      await settings.getByRole("group", { name: "指定默认回复成员", exact: true }).getByRole("radio", { name: "远端助手 · 示例远端", exact: true }).check();
+      await settings.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(settings).toHaveCount(0);
+      await page.getByRole("button", { name: "管理成员", exact: true }).click();
+      await settings.locator(".group-session-row").filter({ hasText: "远端助手" }).getByRole("button", { name: "移出", exact: true }).click();
+      const confirm = page.getByRole("dialog", { name: "移出默认回复成员？", exact: true });
+      await expect(confirm).toContainText("不 @ 的消息只会记录");
+      await confirm.getByRole("button", { name: "取消", exact: true }).click();
+      await expect(confirm).toHaveCount(0);
+      await expect(settings.locator(".group-session-row").filter({ hasText: "远端助手" })).toHaveCount(1);
+      expect((await hub.crossHostGroups.getState("owner", group.id, false)).designatedMemberKey).toBe(member.memberKey);
+    } finally {
+      await page.close();
+      await hub.close();
+      await peer.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("changes the room default from the conversation and preserves a concurrent choice", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "room-default-replies-"));
+  const { hub, peer, group, member } = await fixture(root);
+  try {
+    await pairAndOpenGroup(page, hub, group.title);
+    const open = page.getByRole("button", { name: "设置全群默认回复", exact: true });
+    const dialog = page.getByRole("dialog", { name: "全群默认回复", exact: true });
+    await open.click();
+    const remoteChoice = dialog.getByRole("button", { name: /远端助手/ });
+    await expect(remoteChoice).toBeVisible();
+    if (process.env.GROUP_ACTIVITY_SCREENSHOTS) {
+      await page.screenshot({ animations: "disabled", path: path.join(process.env.GROUP_ACTIVITY_SCREENSHOTS, "room-default-replies.png") });
+    }
+    await remoteChoice.click();
+    await expect(dialog).toHaveCount(0);
+    const first = await hub.store.groupSettings("owner", group.id);
+    expect(first).toMatchObject({ policy: { mode: "designated" }, designatedMemberKey: member.memberKey });
+    await open.click();
+    await expect(remoteChoice).toHaveAttribute("aria-pressed", "true");
+    // Another device selects a different default while this menu is open.
+    await hub.store.updateGroup("owner", group.id, {
+      title: group.title, expectedTitle: group.title, botIds: group.botIds, expectedBotIds: group.botIds,
+      policy: first.policy, expectedRevision: first.revision, designatedMemberKey: "local:alpha", expectedDesignatedMemberKey: member.memberKey,
+    });
+    await dialog.getByRole("button", { name: "全员回复", exact: true }).click();
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    expect((await hub.store.groupSettings("owner", group.id)).designatedMemberKey).toBe("local:alpha");
+    await dialog.getByRole("button", { name: "重新读取", exact: true }).click();
+    await dialog.getByRole("button", { name: "全员回复", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect((await hub.store.groupSettings("owner", group.id)).policy.mode).toBe("parallel");
+  } finally {
+    await Promise.all([hub.close(), peer.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});

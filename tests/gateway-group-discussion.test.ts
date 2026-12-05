@@ -119,7 +119,7 @@ describe("group discussions through the real Hub and Gateways", () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const { chat } = await setup('parallel');
-    for (const id of ids) engines.set(id, async () => { await gate; return { text: `${id}_PRIVATE_REPLY` }; });
+    for (const id of ids) engines.set(id, async () => { await gate; return { text: `${id}_ROOM_REPLY` }; });
     try {
       await hub.store.sendMessage('owner', { conversationId: chat.id, clientMsgId: 'parallel-all', text: 'Please answer me individually', attachments: [] });
       await until(async () => ids.every(id => calls.get(id)?.length === 1));
@@ -139,12 +139,15 @@ describe("group discussions through the real Hub and Gateways", () => {
       await hub.store.sendMessage('owner', { conversationId: chat.id, clientMsgId: 'parallel-alpha', text: 'Only Alpha this time', attachments: [], mentions: ['alpha'] });
       await until(async () => calls.get('alpha')?.length === 2 && channels.every(channel => !channel.isBusy()));
       expect(calls.get('beta')).toHaveLength(1); expect(calls.get('gamma')).toHaveLength(1);
-      expect(calls.get('alpha')![1]!.text).not.toContain('beta_PRIVATE_REPLY');
-      expect(calls.get('alpha')![1]!.text).not.toContain('gamma_PRIVATE_REPLY');
+      expect(calls.get('alpha')![1]!.text).toContain('beta_ROOM_REPLY');
+      expect(calls.get('alpha')![1]!.text).toContain('gamma_ROOM_REPLY');
       expect(calls.get('alpha')![1]!.conversationKey).toBe(calls.get('alpha')![0]!.conversationKey);
       await hub.store.sendMessage('owner', { conversationId: chat.id, clientMsgId: 'parallel-next', text: 'Everyone again', attachments: [] });
       await until(async () => calls.get('alpha')?.length === 3 && calls.get('beta')?.length === 2 && calls.get('gamma')?.length === 2 && channels.every(channel => !channel.isBusy()));
-      for (const id of ids) expect(calls.get(id)!.at(-1)!.text).not.toContain('_PRIVATE_REPLY');
+      // The next user turn can quote earlier completed public replies. Each Bot
+      // retains its own native history without being prompted again by a peer.
+      expect(calls.get('beta')!.at(-1)!.text).toContain('alpha_ROOM_REPLY');
+      expect(calls.get('gamma')!.at(-1)!.text).toContain('alpha_ROOM_REPLY');
       expect(await hub.store.db.get("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'")).toEqual({ n: 0 });
     } finally { release(); }
   });

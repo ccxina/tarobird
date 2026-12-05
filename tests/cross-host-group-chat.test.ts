@@ -336,6 +336,68 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(binding.groupSession?.contextMessages?.map(m => [m.authorName, m.text])).toEqual([[remote.nameSnapshot, "The peer found case seven"]]);
   });
 
+  it("counts the active remote roster when an older client edits local members without a policy", async () => {
+    const { a, group, addRemote } = await deliveryFixture();
+    const peer = await addRemote();
+    const bots = Array.from({ length: 31 }, (_, i) => `local_${i}`);
+    for (const bot of bots) await a.hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [bot, bot, "fixture"]);
+    await expect(a.hub.store.updateGroup("owner", group.id, {
+      title: group.title, expectedTitle: group.title, botIds: [...group.botIds, ...bots], expectedBotIds: group.botIds,
+    }, undefined, false)).rejects.toThrow("group_member_limit");
+    expect((await a.hub.store.groupSettings("owner", group.id)).policy.botOrder).toEqual([...group.botIds, peer.memberKey]);
+  });
+
+  it("saves a peer as the first scheduled speaker and protects its slot through a legacy client edit", async () => {
+    const { a, group, addRemote } = await deliveryFixture();
+    const peer = await addRemote();
+    const store = a.hub.store;
+    const edit = { botIds: group.botIds, expectedBotIds: group.botIds, expectedTitle: group.title, title: group.title };
+    const settings = await store.groupSettings("owner", group.id);
+    expect(settings.policy.botOrder).toEqual(["bot_local", peer.memberKey]);
+    const policy = { mode: "sequential" as const, botOrder: [peer.memberKey, "bot_local"], maxRounds: 2 };
+    await store.updateGroup("owner", group.id, { ...edit, policy, expectedRevision: settings.revision });
+    expect((await store.groupSettings("owner", group.id)).policy).toEqual(policy);
+    const legacy = await store.groupSettings("owner", group.id, undefined, { remoteSpeakersCapable: false });
+    expect(legacy.policy.botOrder).toEqual(["bot_local"]);
+    await store.updateGroup("owner", group.id, { ...edit, title: "Renamed", policy: legacy.policy, expectedRevision: legacy.revision }, undefined, false);
+    const current = await store.groupSettings("owner", group.id);
+    expect(current.policy).toEqual(policy);
+    await expect(store.updateGroup("owner", group.id, { ...edit, expectedTitle: "Renamed", policy: { ...policy, botOrder: ["bot_local", "remote:other:bot_remote"] }, expectedRevision: current.revision }))
+      .rejects.toThrow("group_discussion_order_invalid");
+    const topic = await store.createConversation("owner", [], "Separate roster", "separate_roster", { parentId: group.id });
+    expect((await store.db.serial(() => store.groupSettingsInTransaction(group.id, topic.id))).policy).toEqual(policy);
+    // A topic with its own membership still excludes a member removed from it.
+    await store.db.run("INSERT INTO group_session_members SELECT ?,group_id,member_key,kind,host_id,host_name,host_public_key,bot_id,session_id,session_title,name_snapshot,avatar_snapshot,engine_snapshot,joined_at,joined_after_seq,history_visibility_json,history_backfilled,0,1 FROM group_session_members WHERE conversation_id=? AND member_key=?", [topic.id, group.id, peer.memberKey]);
+    expect((await store.db.serial(() => store.groupSettingsInTransaction(group.id, topic.id))).policy.botOrder).toEqual(["bot_local"]);
+    expect((await store.groupSettings("owner", group.id)).policy).toEqual(policy);
+  });
+
+  it("shares earlier public turns across paired Hosts in parallel mode without triggering a handoff", async () => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    const peer = await addRemote();
+    const before = await a.hub.store.groupSettings("owner", group.id);
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title,
+      botIds: group.botIds, expectedBotIds: group.botIds, policy: { ...before.policy, mode: "parallel" }, expectedRevision: before.revision });
+    const received: string[] = [];
+    await connectBot(a.hub, a.stateDir, "bot_local", "Writer", async () => ({ text: "Public result: four green checks. @Reader" }));
+    await connectBot(b.hub, b.stateDir, "bot_remote", "Reader", async turn => {
+      received.push(turn.text);
+      return { text: "Receipt from Reader" };
+    });
+    await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "writer_first", text: "Run the checks", mentions: ["local:bot_local"], attachments: [] });
+    await waitFor(() => a.hub.store.snapshot("owner", group.id), result => result.messages.some(message =>
+      message.authorType === "bot" && message.status === "complete" && JSON.stringify(message.blocks).includes("four green checks")));
+    const other = await a.hub.store.createConversation("owner", [], "Other room", "sibling", { parentId: group.id });
+    await a.hub.store.sendMessage("owner", { conversationId: other.id, clientMsgId: "sibling_only", text: "Sibling-specific detail", attachments: [], mentions: ["local:bot_local"] });
+    expect(received).toHaveLength(0);
+    await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "reader_next", text: "What was the result?", mentions: [peer.memberKey], attachments: [] });
+    await waitFor(() => received, turns => turns.length > 0);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toContain("four green checks");
+    expect(received[0]).not.toContain("Sibling-specific detail");
+    expect(await a.hub.groupHandoffs.list("owner", group.id, 20)).toHaveLength(0);
+  });
+
   it("recovers unread context from an unindexed room and does not advance past an unsuccessful delivery", async () => {
     const { a, group } = await deliveryFixture();
     const send = (clientMsgId: string, text: string, mentions: string[] = []) => a.hub.store.sendMessage("owner",
@@ -1079,7 +1141,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const reopened = await startHub("macmini", stateDirA);
     reopened.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "studio-b", publicKey: b.hub.auth.publicKey, url: b.hub.url });
 
-    expect(await reopened.hub.store.db.get("SELECT value FROM meta WHERE key='schema_version'")).toEqual({ value: "28" });
+    expect(await reopened.hub.store.db.get("SELECT value FROM meta WHERE key='schema_version'")).toEqual({ value: "29" });
 
     // Saving mode='designated' succeeds cleanly without SQLITE_CONSTRAINT!
     const current = await reopened.hub.store.groupSettings("owner", group.id);
@@ -1468,10 +1530,10 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     const curS = await a.hub.store.groupSettings("owner", group.id);
     await a.hub.store.updateGroup("owner", group.id, {
       title: group.title, expectedTitle: group.title, botIds: ["b1", "b2"], expectedBotIds: ["b1", "b2"],
-      policy: { mode: "sequential", botOrder: ["b1", "b2"], maxRounds: 1 }, expectedRevision: curS.revision,
+      policy: { mode: "sequential", botOrder: curS.policy.botOrder, maxRounds: 1 }, expectedRevision: curS.revision,
     });
     const afterS = await a.hub.store.groupSettings("owner", group.id);
-    const disc = await a.hub.groupDiscussions.start("owner", group.id, { requestId: "stop_disc", revision: afterS.revision, text: "Test stop" });
+    const disc = await a.hub.groupDiscussions.start("owner", group.id, { requestId: "stop_disc", revision: afterS.revision, text: "Test stop", participants: ["b1", "b2"] });
     expect(disc.run?.status).toBe("running");
     await expect(a.hub.crossHostGroups.removeMember("owner", group.id, "local:b2")).rejects.toThrow("group_discussion_active");
     await a.hub.crossHostGroups.stopGroup("owner", group.id);
@@ -1781,6 +1843,33 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       }
     },
   );
+
+  it("requires actual topic membership before reading a remote question receipt or triggering a retry", async () => {
+    const { a, group, addRemote } = await deliveryFixture();
+    const member = await addRemote();
+    const room = await a.hub.store.createConversation("owner", [], "Private topic", "private_receipt_topic", { parentId: group.id });
+    await a.hub.store.db.run("INSERT INTO users VALUES('root_reader','Fixture reader','member')");
+    await a.hub.store.db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES(?,'user','root_reader')", [group.id]);
+    const source = await a.hub.store.sendMessage("owner", { conversationId: room.id, clientMsgId: "topic_source", text: "Topic-only task", attachments: [] });
+    const transport = a.hub.crossHostGroups["transport"];
+    const calls: Array<"GET" | "POST"> = [];
+    a.hub.crossHostGroups.setTransport(async (peer, method, route, headers, body) => {
+      calls.push(method);
+      if (method === "POST") throw new Error("ECONNREFUSED");
+      return transport(peer, method, route, headers, body);
+    });
+    const [question] = await a.hub.crossHostGroups.sendToRemoteMembers("owner", group.id, room.id, source.message, { targetMemberKeys: [member.memberKey] });
+    expect(question).toMatchObject({ status: "failed", conversationId: room.id });
+    calls.length = 0;
+    const read = await a.hub.crossHostGroups.getState("root_reader", group.id, false);
+    expect(read.questions.map(question => question.id)).not.toContain(question.id);
+    await expect(a.hub.crossHostGroups.reconcileOrRetryQuestion("root_reader", group.id, question.id)).rejects.toMatchObject({ code: "conversation_forbidden", status: 403 });
+    expect(calls).toEqual([]);
+    await a.hub.store.db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES(?,'user','root_reader')", [room.id]);
+    const retried = await a.hub.crossHostGroups.reconcileOrRetryQuestion("root_reader", group.id, question.id);
+    expect(retried).toMatchObject({ id: question.id, conversationId: room.id, status: "failed" });
+    expect(calls).toEqual(["GET", "POST"]);
+  });
 
   it("keeps group reconciliation retryable after status and reply failures without losing a late answer", async () => {
     const { a, b, group, addRemote, post } = await deliveryFixture();
@@ -2340,7 +2429,9 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     send("example_room_route", addressed.ids, room.id, guard, draft);
     const roomAck = await ack("example_room_route");
     expect(roomAck?.type).toBe("message.ack");
-    send("example_topic_route", [memberB.memberKey], topic.id, guard);
+    send("wrong_room_revision", [memberB.memberKey], topic.id, guard);
+    expect(await ack("wrong_room_revision")).toMatchObject({ type: "error", code: "group_reply_mode_changed" });
+    send("example_topic_route", [memberB.memberKey], topic.id, { mode: "mentions", revision: topicView.settings.revision });
     const topicAck = await ack("example_topic_route");
     expect(topicAck?.type).toBe("message.ack");
     const roomMessage = (await a.hub.store.snapshot("owner", room.id)).messages.find(message => message.id === roomAck!.messageId);
@@ -2365,7 +2456,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect((await rejected("example_other_group_route"))?.code).toBe("mention_forbidden");
     send("example_room_root_only", [memberC.memberKey], room.id, guard);
     expect((await rejected("example_room_root_only"))?.code).toBe("mention_forbidden");
-    send("example_empty_room_route", [memberB.memberKey], emptyRoom.id, guard);
+    send("example_empty_room_route", [memberB.memberKey], emptyRoom.id, { mode: "mentions", revision: emptyView.settings.revision });
     expect((await rejected("example_empty_room_route"))?.code).toBe("mention_forbidden");
     send("example_room_ungranted", ["remote:example_b:ungranted"], room.id, guard);
     expect((await rejected("example_room_ungranted"))?.code).toBe("mention_forbidden");
@@ -2393,7 +2484,7 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(await inbox(c.hub)).toEqual([{ bot_id: "shared_bot", session_id: memberC.sessionId }]);
     expect(await inbox(b.hub)).toHaveLength(3);
 
-    send("example_legacy_local_route", ["shared_bot"], topic.id, guard);
+    send("example_legacy_local_route", ["shared_bot"], topic.id, { mode: "mentions", revision: topicView.settings.revision });
     const localTopic = await ack("example_legacy_local_route");
     expect(localTopic?.type).toBe("message.ack");
     expect(await a.hub.store.db.all("SELECT bot_id FROM deliveries WHERE message_id=?", [localTopic!.messageId])).toEqual([{ bot_id: "shared_bot" }]);
@@ -2423,7 +2514,8 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     expect(await refresh(room.id, roomView.viewRevision)).toHaveProperty("remoteMembers", []);
     expect(await refresh(topic.id, topicView.viewRevision)).toHaveProperty("remoteMembers", [view.remoteMembers![1]]);
     expect(await refresh(emptyRoom.id, emptyView.viewRevision)).toEqual({ unchanged: true });
-    send("example_room_removed", [memberB.memberKey], room.id, guard);
+    const afterRemoval = (await a.hub.groupDiscussions.view("owner", room.id)).settings;
+    send("example_room_removed", [memberB.memberKey], room.id, { mode: "mentions", revision: afterRemoval.revision });
     expect((await rejected("example_room_removed"))?.code).toBe("mention_forbidden");
     expect((await a.hub.store.snapshot("owner", room.id)).messages.map(message => message.id)).toEqual([roomAck!.messageId, roomReply.messageId]);
     send("example_removed_route", [memberB.memberKey]);
@@ -2435,12 +2527,13 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       policy: { ...settings.policy, mode: "sequential" }, expectedRevision: settings.revision,
     });
     send("example_discussion_route", [memberC.memberKey]);
-    expect((await rejected("example_discussion_route"))?.code).toBe("mention_forbidden");
+    expect((await ack("example_discussion_route"))?.type).toBe("message.ack");
+    await waitFor(() => inbox(c.hub), rows => rows.length === 2);
     send("example_stale_room_guard", [memberB.memberKey], room.id, guard);
     expect((await rejected("example_stale_room_guard"))?.code).toBe("group_reply_mode_changed");
 
     expect(await inbox(b.hub)).toHaveLength(3);
-    expect(await inbox(c.hub)).toHaveLength(1);
+    expect(await inbox(c.hub)).toHaveLength(2);
   }, 20_000);
   it("resends the recorded local or remote group recipient without reinterpreting its Bot ID", async () => {
     const local = await startHub("example-owner");

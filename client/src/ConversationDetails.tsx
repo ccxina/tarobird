@@ -14,6 +14,7 @@ import { useBotLabels } from "./BotReferences.js";
 import { ConversationDetailsFrame } from "./ConversationDetailsFrame.js";
 import { t, useLocale } from "./i18n.js";
 import { ConversationHistoryOrigin } from "./ConversationHistoryDialog.js";
+import { GroupMemberAvatar } from "./GroupMemberAvatar.js";
 
 type Destination = "manage" | "conversation-files" | "files" | "capabilities" | "operations" | "connection";
 /** Keep conversation, shared Bot settings and host tools in distinct scopes. */
@@ -28,8 +29,8 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
   const members = bots.filter(bot => conversation.botIds.includes(bot.id)).map(bot => ({ ...bot, name: labels.get(bot.id) ?? bot.name }));
-  const [groupSettings, setGroupSettings] = useState(false), [botSettings, setBotSettings] = useState(false);
-  const groupTrigger = useRef<HTMLButtonElement>(null), botTrigger = useRef<HTMLButtonElement>(null);
+  const [groupSettings, setGroupSettings] = useState<"settings" | "members">(), [botSettings, setBotSettings] = useState(false);
+  const groupTrigger = useRef<HTMLButtonElement>(null), membersTrigger = useRef<HTMLButtonElement>(null), botTrigger = useRef<HTMLButtonElement>(null);
   const [selection, setSelection] = useState(conversation.botIds[0]);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
@@ -63,12 +64,14 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
       {conversation.type === "direct" && !conversation.parentId && <button ref={avatarTrigger} className="details-link" aria-label={t("设置{0}", t("对话头像"))} aria-describedby={`${scopeId}-avatar`} disabled={!canEditConversationAvatar(state, conversation)} onClick={() => setAvatarOpen(true)}><Camera size={20}/><span><strong>{t("设置{0}", t("对话头像"))}</strong><small id={`${scopeId}-avatar`}>{avatarHint}</small></span><ChevronRight size={16}/></button>}
       <button className="details-link" data-details-destination="manage" aria-label={t("对话设置")} aria-describedby={`${scopeId}-conversation`} onClick={() => navigate("manage")}><Settings size={20}/><span><strong>{t("对话设置")}</strong><small id={`${scopeId}-conversation`}>{t("名称、通知与上下文")}</small></span><ChevronRight size={16}/></button>
       <button className="details-link" data-details-destination="conversation-files" aria-label={t("此对话文件")} aria-describedby={`${scopeId}-files`} onClick={() => navigate("conversation-files")}><FolderOpen size={20}/><span><strong>{t("此对话文件")}</strong><small id={`${scopeId}-files`}>{t("在这段对话中收发的文件")}</small></span><ChevronRight size={16}/></button>
-      {group && <button ref={groupTrigger} className="details-link" aria-label={t("群组设置")} onClick={() => setGroupSettings(true)}><Users size={20}/><span><strong>{t("群组设置")}</strong><small>{conversation.parentId ? t("所属群：{0}", group.title) : t("群头像、名称与群组 Bot")}</small></span><ChevronRight size={16}/></button>}
+      {group && <button ref={groupTrigger} className="details-link" aria-label={t("群组设置")} onClick={() => setGroupSettings("settings")}><Users size={20}/><span><strong>{t("群组设置")}</strong><small>{conversation.parentId ? t("所属群：{0}", group.title) : t("群聊方式、成员与群头像")}</small></span><ChevronRight size={16}/></button>}
       <ClearHistoryControl connection={connection} conversationId={conversation.id} disabled={suspended} variant="details"/>
     </section>
     {!!groupMembers?.length && <section className="details-section">
-      <h4>{t("群组成员")}</h4>
+      <div className="details-section-heading"><h4>{t("群组成员")}</h4>{group && <button ref={membersTrigger} type="button" className="details-members-manage" onClick={() => setGroupSettings("members")}>{t("管理成员")}</button>}</div>
       <ul className="details-group-members" aria-label={t("群组成员")}>{groupMembers.map(member => <li key={member.id}>
+        <GroupMemberAvatar memberKey={member.id.startsWith("remote:") ? member.id : `local:${member.id}`} name={member.name} size={22}
+          portrait={group?.remoteAvatarMembers?.find(portrait => portrait.memberKey === member.id)}/>
         <span>{member.name}</span>{member.source && <small>{member.source}</small>}
       </li>)}</ul>
     </section>}
@@ -87,7 +90,7 @@ export function ConversationDetails({ connection, conversation, group, groupMemb
         <button className="details-link" data-details-destination="connection" onClick={() => navigate("connection")}><Wifi size={20}/><span><strong>{t("连接设置")}</strong><small>{hostName}</small></span><ChevronRight size={16}/></button>
       </div>
     </section>
-    {groupSettings && group && <GroupSettings connection={connection} group={group} bots={bots} returnFocus={groupTrigger} close={() => setGroupSettings(false)}/>}
+    {groupSettings && group && <GroupSettings connection={connection} group={group} room={conversation} bots={bots} membersFirst={groupSettings === "members"} returnFocus={groupSettings === "members" ? membersTrigger : groupTrigger} close={() => setGroupSettings(undefined)}/>}
     {botSettings && bot && <BotSettings connection={connection} bot={bot} name={bot.name} choices={[bot, ...members.filter(value => value.id !== bot.id)]} returnFocus={botTrigger} close={() => setBotSettings(false)}/>}
     {avatarOpen && <ConversationAvatarDialog conversation={conversation} returnFocus={avatarTrigger} close={() => setAvatarOpen(false)}/>}
     {modelOpen && canEditModel && bot && <ConversationModelDialog connection={connection} conversation={conversation} bot={bot} online={state.status === "online" && !!bot.online && !connection.isReadOnly} globalChanges={globalChanges} returnFocus={modelTrigger} close={() => setModelOpen(false)}/>}

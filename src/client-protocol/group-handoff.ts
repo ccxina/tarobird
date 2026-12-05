@@ -159,15 +159,50 @@ export function groupReplyMentions(reply: string, members: readonly GroupHandoff
   return [...tasks, ...ordinary].sort((left, right) => left.start - right.start);
 }
 
+/**
+ * Opus may prefix its public review with balanced creative_writing_mode
+ * blocks. Only this observed wrapper is recognized. Keep all other offsets
+ * aligned with the original reply, including Markdown code and quotes.
+ */
+function groupReviewDirectiveBody(text: string): { body: string; prose: string } {
+  const prose = blankUnaddressedProse(text);
+  const spans: { start: number; end: number }[] = [];
+  let depth = 0, start = 0;
+  for (const tag of prose.matchAll(/<\/?creative_writing_mode>/giu)) {
+    if (tag[0].startsWith("</")) {
+      if (depth && --depth === 0) spans.push({ start, end: tag.index + tag[0].length });
+    } else if (depth++ === 0) {
+      start = tag.index;
+    }
+  }
+  // An open block has no confirmed public suffix.
+  if (depth) spans.push({ start, end: text.length });
+  if (!spans.length) return { body: text, prose };
+
+  let prefix = 0, offset = 0;
+  const visible: string[] = [];
+  for (const span of spans) {
+    if (offset === prefix && !text.slice(prefix, span.start).trim()) {
+      prefix = offset = span.end;
+    } else {
+      visible.push(prose.slice(offset, span.start), blank(prose.slice(span.start, span.end)));
+      offset = span.end;
+    }
+  }
+  visible.push(prose.slice(offset));
+  return { body: text.slice(prefix), prose: visible.join("") };
+}
+
 /** A standalone review directive. Quoted examples or code are never instructions. */
 export function groupRevisionRequest(review: string): string | undefined {
+  const publicReview = groupReviewDirectiveBody(review);
   // Some CLI responses wrap a rejected submission in a refusal element.
   // A refusal with no actionable instructions cannot approve the submission.
-  const refusal = /^\s*<refusal>([\s\S]*)<\/refusal>\s*$/iu.exec(review);
-  const body = refusal ? refusal[1]!.trim() : review;
-  const marker = /^[ \t]{0,3}(?:\[(?:revise|返工)\]|【(?:revise|返工)】)/imu.exec(blankUnaddressedProse(body));
+  const refusal = /^\s*<refusal>([\s\S]*)<\/refusal>\s*$/iu.exec(publicReview.body);
+  const { body, prose } = refusal ? groupReviewDirectiveBody(refusal[1]!) : publicReview;
+  const marker = /^[ \t]{0,3}(?:\[(?:revise|返工)\]|【(?:revise|返工)】)/imu.exec(prose);
   if (marker) return body.slice(marker.index + marker[0].length).trim();
-  return refusal ? "" : undefined;
+  return refusal || (!body.trim() && review.trim()) ? "" : undefined;
 }
 
 /** A reply that opens with `[进度]`, `【进度】` or `[progress]` is a progress

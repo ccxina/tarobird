@@ -4,7 +4,7 @@ import { PROMPT_QUEUE_ENGINES, promptQueueMutationSchema, type PromptQueueMutati
 import { deletedMessage } from "../client-protocol/message-deletion.js";
 import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 
-type Delivery = { message_id: string; bot_id: string; conversation_id: string; queue_position: number; dispatched: number; queue_paused: number; targets: number; peer_task: number };
+type Delivery = { message_id: string; bot_id: string; conversation_id: string; queue_position: number; dispatched: number; queue_paused: number; targets: number; peer_task: number; peer_discussion: number };
 // Match the worker's slash-token grammar, not Unix paths such as /tmp/log.
 // Unknown slash tokens stay barriers too: an engine may add its own commands.
 const commandText = (text: string) => /^\/[a-z][\w.-]*(?:@[a-z0-9_][\w.-]*)?(?=\s|$)/i.test(text.trim());
@@ -31,7 +31,8 @@ export class HubPromptQueue {
   }
   private rows(botId: string, conversationId?: string): Promise<Delivery[]> {
     return this.store.db.all<Delivery>(`SELECT d.*,m.conversation_id,(SELECT COUNT(*) FROM deliveries x WHERE x.message_id=d.message_id) AS targets,
-      EXISTS(SELECT 1 FROM group_project_inbox t WHERE t.message_id=d.message_id) AS peer_task
+      EXISTS(SELECT 1 FROM group_project_inbox t WHERE t.message_id=d.message_id) AS peer_task,
+      EXISTS(SELECT 1 FROM group_discussion_peer_inbox t WHERE t.message_id=d.message_id) AS peer_discussion
       FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' AND m.status!='deleted'
       ${conversationId ? "AND m.conversation_id=?" : ""} ORDER BY d.queue_position,m.created_at,m.rowid`, conversationId ? [botId, conversationId] : [botId]);
   }
@@ -55,7 +56,7 @@ export class HubPromptQueue {
       const hidden = !!await this.store.db.get("SELECT 1 FROM message_deletions WHERE user_id=? AND message_id=?", [userId, message.id]);
       // An Agent Bus input is stopped through its run, which owns its status.
       const control = command(message);
-      const candidate = supported && !row.dispatched && row.targets === 1 && message.authorType === "user" && message.authorId === userId;
+      const candidate = supported && !row.peer_discussion && !row.dispatched && row.targets === 1 && message.authorType === "user" && message.authorId === userId;
       const bus = (control || candidate) && await this.agentBusInput(message.id);
       const editable = candidate && !control && !bus;
       // Bot-origin inputs have an owning ticket/task lifecycle. Holding only
@@ -173,7 +174,7 @@ export class HubPromptQueue {
    * caller's function settles those inputs in this transaction; without one
    * they are only withheld. Either way they are never dispatched as chat. */
   async claim(botId: string, queueCapable: boolean, replay: boolean, active: () => boolean = () => true, botMessages = true, agentBus: boolean | ((messageIds: string[]) => Promise<HubEvent[]>) = true,
-    groupDiscussion: boolean | ((messageIds: string[]) => Promise<HubEvent[]>) = true, pull?: { ready: Set<string> }, projectTasks = false): Promise<Message[]> {
+    groupDiscussion: boolean | ((messageIds: string[]) => Promise<HubEvent[]>) = true, pull?: { ready: Set<string> }, projectTasks = false, peerDiscussions = false, rejectMixedDiscussions?: (messageIds: string[]) => Promise<HubEvent[]>): Promise<Message[]> {
     const unsupportedPeerTasks: string[] = [];
     const result = await this.store.db.transaction(async () => {
       if (!active()) return { messages: [], events: [] };
@@ -189,6 +190,23 @@ export class HubPromptQueue {
           JOIN group_discussion_turns t ON t.input_message_id=d.message_id AND t.bot_id=d.bot_id WHERE d.bot_id=? AND d.status='pending'`, [botId])).map(row => row.message_id);
         if (discussionInputs.length && typeof groupDiscussion === "function") busEvents.push(...await groupDiscussion(discussionInputs));
         for (const id of discussionInputs) busInputs.add(id);
+      }
+      if (!peerDiscussions) {
+        const inbound = await this.store.db.all<{ message_id: string; conversation_id: string }>(`SELECT d.message_id,m.conversation_id FROM deliveries d
+          JOIN group_discussion_peer_inbox t ON t.message_id=d.message_id JOIN messages m ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending'`, [botId]);
+        for (const row of inbound) {
+          await this.store.db.run("UPDATE deliveries SET status='failed' WHERE message_id=? AND bot_id=? AND status='pending'", [row.message_id, botId]);
+          await this.store.db.run("UPDATE group_discussion_peer_inbox SET result='worker_update_required' WHERE message_id=?", [row.message_id]);
+          busEvents.push(await this.store.queueEventInTransaction(row.conversation_id, botId));
+        }
+        if (groupDiscussion === true) {
+          const mixed = await this.store.db.all<{ message_id: string }>(`SELECT d.message_id FROM deliveries d
+            JOIN group_discussion_turns t ON t.input_message_id=d.message_id AND t.bot_id=d.bot_id
+            JOIN group_discussions r ON r.id=t.discussion_id
+            WHERE d.bot_id=? AND d.status='pending' AND EXISTS(SELECT 1 FROM json_each(r.participants_json) p WHERE json_type(p.value,'$.remote')='object')`, [botId]);
+          if (mixed.length && rejectMixedDiscussions) busEvents.push(...await rejectMixedDiscussions(mixed.map(row => row.message_id)));
+          for (const row of mixed) busInputs.add(row.message_id);
+        }
       }
       // A paused discussion holds its next speaker's input until resume; the
       // decision shares this claim transaction with the pause itself.
@@ -248,7 +266,7 @@ export class HubPromptQueue {
         const separate = projectTasks ? pending.filter(entry => entry.row.peer_task) : [];
         const regular = projectTasks ? pending.filter(entry => !entry.row.peer_task) : pending;
         const queued = regular.filter(entry => !entry.row.dispatched);
-        const pullHere = pull && (!queued[0] || !await this.agentBusInput(queued[0].message.id));
+        const pullHere = pull && (!queued[0] || !queued[0].row.peer_discussion && !await this.agentBusInput(queued[0].message.id));
         // Bus goals never execute as slash commands. Only slash-shaped
         // candidates need an indexed run lookup; normal prompts stay unchanged.
         let lastCommand = -1; for (let i = 0; i < queued.length; i++) if (command(queued[i]!.message) && !await this.agentBusInput(queued[i]!.message.id)) lastCommand = i;
@@ -281,7 +299,7 @@ export class HubPromptQueue {
       const row = rows.find(row => !row.queue_paused); if (!row) return;
       const message = await this.store.queuedMessageInTransaction(row.message_id);
       // Controls and Bus inputs keep their existing dedicated dispatch path.
-      if (command(message) || message.botSource && !botMessages || await this.agentBusInput(message.id)) return;
+      if (row.peer_discussion || command(message) || message.botSource && !botMessages || await this.agentBusInput(message.id)) return;
       await this.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=? AND bot_id=? AND status='pending' AND dispatched=0", [message.id, botId]);
       return { message, event: await this.store.queueEventInTransaction(conversationId, botId) };
     });

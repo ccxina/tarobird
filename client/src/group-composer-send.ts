@@ -30,8 +30,21 @@ const pendingSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("note"), signature: z.string(), intentId: z.string().optional(), runId: z.string(), body: groupDiscussionNoteSchema }),
 ]);
 
+export function remoteDiscussionProblem(code?: string): string | undefined {
+  switch (code?.replace(/^group_discussion_|^turn_/, "")) {
+    case "remote_host_update_required": return t("请更新远端主机和 Bot，再重试这次发言。");
+    case "remote_unreachable": return t("未连接到远端主机。请检查连接后重试。");
+    case "remote_timeout": return t("远端主机未及时确认发言结果。请先核对群内记录。");
+    case "remote_attachment_failed": return t("远端附件传输未完成。请检查主机连接并重试。");
+    case "cross_host_client_update_required": return t("请更新此设备上的 App 后管理含远端成员的讨论。");
+  }
+  return undefined;
+}
+
 export function discussionSendProblem(error: unknown): string {
   if (error instanceof HubHttpError) {
+    const remoteProblem = remoteDiscussionProblem(error.code);
+    if (remoteProblem) return remoteProblem;
     if (error.message === "group_discussion_empty_topic" || error.message === "empty_message") return t("请输入可见的讨论内容或添加附件。");
     if (error.message === "group_discussion_worker_update_required") return t("参与 Bot 的运行组件需要更新。请更新主机并重启这些 Bot 后再试。");
     if (error.message === "group_discussion_not_active") return t("原讨论已结束，草稿已保留。请刷新状态后再发送。");

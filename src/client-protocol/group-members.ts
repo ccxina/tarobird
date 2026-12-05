@@ -3,7 +3,9 @@ import { z } from "zod";
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const memberKey = z.string().min(1).max(260).regex(/^[A-Za-z0-9_.:-]+$/);
 
+export const GROUP_REMOTE_SPEAKERS_CAPABILITY = "groups.remote-speakers.v1" as const;
 export const CROSS_HOST_GROUPS_CAPABILITY = "groups.cross-host.v1" as const;
+export const GROUP_PROJECT_ITEMS_CAPABILITY = "groups.project-items.v1" as const;
 export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
 export const GROUP_ROOM_ACTIVITY_CAPABILITY = "groups.room-activity.v1" as const;
 export const GROUP_ROOM_IDEMPOTENCY_CAPABILITY = "groups.rooms.idempotency.v1" as const;

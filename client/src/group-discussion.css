@@ -136,3 +136,9 @@
 
 .mention-send-recovery{display:grid;gap:6px;flex:1;min-width:0;overflow-wrap:anywhere}
 .error-banner .mention-send-recovery>button{justify-self:start;margin:0;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--accent);font-size:12px;line-height:1.5;text-align:left}
+
+.group-default-choices { display: grid; gap: 4px; }
+.group-default-choices > button { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 7px 10px; border-radius: 8px; color: var(--text); text-align: start; }
+.group-default-choices > button:is(:hover,[aria-pressed=true]) { background: var(--hover); }
+.group-default-choices > button > span:not(.avatar) { flex: 1; }
+.group-default-choices small { color: var(--muted); }

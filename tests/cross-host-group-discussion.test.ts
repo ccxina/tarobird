@@ -1,0 +1,366 @@
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, groupDiscussionViewSchema } from "../src/client-protocol/group-discussion.js";
+import { GROUP_DISCUSSION_PEER_ROUTE } from "../src/client-protocol/group-discussion-peer.js";
+import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import type { CoreBridgeLike } from "../src/core/types.js";
+import { attachGateway } from "../src/gateway/service.js";
+import { hashSecret } from "../src/hub/auth.js";
+import { HubServer } from "../src/hub/server.js";
+import { omitWorkerCapabilities } from "./helpers/gateway-worker-capabilities.js";
+
+const cleanup: Array<() => Promise<unknown>> = [];
+afterEach(async () => {
+  for (const dispose of cleanup.splice(0).reverse()) await dispose();
+});
+
+async function hubFixture() {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "tarobird-discussion-peer-"));
+  const hub = await HubServer.start({ stateDir });
+  cleanup.push(() => rm(stateDir, { recursive: true, force: true }), () => hub.close());
+  return { hub, stateDir };
+}
+
+async function connect(side: Awaited<ReturnType<typeof hubFixture>>, name: string, run: CoreBridgeLike["handleAuthorizedMessage"], legacy = false) {
+  const botId = "speaker"; // Deliberate collision across both Hosts.
+  const secret = randomBytes(32).toString("base64url");
+  const botDir = path.join(side.stateDir, "bots", botId);
+  await mkdir(botDir, { recursive: true });
+  await writeFile(path.join(botDir, "config.json"), JSON.stringify({ engine: "codex", approvalMode: "bypass" }));
+  await side.hub.store.db.run("INSERT INTO bots(id,name,engine,secret_hash) VALUES(?,?,'codex',?)", [botId, name, hashSecret(secret)]);
+  const hello = legacy ? omitWorkerCapabilities(botId, GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) : undefined;
+  try {
+    const gateway = await attachGateway({ stateDir: botDir, botId, secret, engine: "codex",
+      url: side.hub.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: run } });
+    cleanup.push(() => gateway.disconnect());
+    await expect.poll(async () => (await side.hub.store.db.get<{ online: number }>("SELECT online FROM bots WHERE id=?", [botId]))?.online).toBe(1);
+  } finally { hello?.mockRestore(); }
+}
+
+async function groupFixture(local: CoreBridgeLike["handleAuthorizedMessage"], remote: CoreBridgeLike["handleAuthorizedMessage"], legacy = false) {
+  const a = await hubFixture(), b = await hubFixture();
+  a.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "Receiver", publicKey: b.hub.auth.publicKey, url: b.hub.url });
+  b.hub.crossHostGroups.registerPeer({ hostId: "peer_a", hostName: "Sender", publicKey: a.hub.auth.publicKey, url: a.hub.url });
+  await connect(a, "Local Speaker", local);
+  await connect(b, "Remote Speaker", remote, legacy);
+  await b.hub.crossHostGroups.grantPeerBot(a.hub.auth.publicKey, "speaker");
+  const group = await a.hub.store.createConversation("owner", ["speaker"], "Research", "group_peer", { type: "group" });
+  const old = await a.hub.store.sendMessage("owner", { conversationId: group.id, clientMsgId: "before_join", text: "Previously public background", attachments: [] });
+  const member = await a.hub.crossHostGroups.addMember("owner", group.id, { hostId: "peer_b", botId: "speaker", historyVisibility: { kind: "none" } });
+  const room = group;
+  async function configure(mode: "sequential" | "independent", maxRounds: number, remoteFirst = false) {
+    const settings = await a.hub.store.groupSettings("owner", group.id);
+    await a.hub.store.updateGroup("owner", group.id, { title: group.title, botIds: group.botIds, expectedTitle: group.title, expectedBotIds: group.botIds,
+      expectedRevision: settings.revision, policy: { mode, maxRounds, botOrder: remoteFirst ? [member.memberKey, "speaker"] : ["speaker", member.memberKey] } });
+    return (await a.hub.groupDiscussions.view("owner", room.id)).settings.revision;
+  }
+  const view = async () => groupDiscussionViewSchema.parse(await a.hub.groupDiscussions.view("owner", room.id)).run;
+  return { a, b, group, room, member, old, configure, view };
+}
+
+async function upload(hub: HubServer, conversationId: string, name: string, content: string) {
+  const bytes = Buffer.from(content);
+  const upload = await hub.attachments.create("owner", { conversationId, name, mime: "text/plain", size: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex") });
+  await hub.attachments.putChunk("owner", upload.id, 0, bytes);
+  await hub.attachments.complete("owner", upload.id);
+  return upload.id;
+}
+const position = (text: string, stance: object) => ({ text: text + "\n\n```group_stance\n" + JSON.stringify(stance) + "\n```" });
+const proposal = { stance: "propose", proposal: "Approve the specific plan.", summary: "proposed" };
+const agree = { stance: "agree", proposalId: "P1", summary: "agreed" };
+
+describe("scheduled discussions across two Hubs", () => {
+  it("delivers them in order through actual Gateways, attributes identical IDs to distinct speakers and reaches consensus", async () => {
+    const seen: Array<{ name: string; prompt: string; key?: string }> = [];
+    const env = await groupFixture(
+      async input => { seen.push({ name: "local", prompt: input.text }); return position("Local wants a specific plan.", proposal); },
+      async input => { seen.push({ name: "remote", prompt: input.text, key: input.conversationKey }); return position("Remote confirms the plan.", agree); },
+    );
+    await env.a.hub.store.sendMessage("owner", { conversationId: env.room.id, clientMsgId: "after_join", text: "Recent room context", attachments: [] });
+    const revision = await env.configure("sequential", 2);
+    const start = { requestId: "start_sequential", revision, text: "Choose a plan" };
+    const initial = await env.a.hub.groupDiscussions.start("owner", env.room.id, start);
+    expect(initial.run?.participants.map(p => p.botId)).toEqual(["speaker", env.member.memberKey]);
+    await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ status: "completed", outcome: "consensus" });
+    expect(seen.map(entry => entry.name)).toEqual(["local", "remote"]);
+    expect(seen[1]?.key).toBe(buildCoreConversationKey(env.member.sessionId));
+    expect(seen[1]?.prompt).toContain("Local wants a specific plan.");
+    expect(seen[1]?.prompt).toContain("Recent room context");
+    expect(seen[1]?.prompt).not.toContain("Previously public background");
+    const final = (await env.view())!;
+    expect(final.steps.map(step => step.result)).toEqual(["answered", "answered"]);
+    expect(final.steps[1]?.text).toBe("Remote confirms the plan.");
+    expect(final.positions?.map(position => position.botId)).toEqual(["speaker", env.member.memberKey]);
+    expect(await env.a.hub.store.db.get("SELECT COUNT(*) n FROM deliveries WHERE message_id=?", [final.steps[1]!.inputMessageId!])).toEqual({ n: 0 });
+    expect(await env.a.hub.store.db.get("SELECT COUNT(*) n FROM messages WHERE reply_to=? AND json_extract(bot_source_json,'$.hostId')='peer_b'", [final.steps[1]!.inputMessageId!])).toEqual({ n: 1 });
+    expect(await env.b.hub.store.db.get("SELECT COUNT(*) n FROM group_discussion_peer_inbox")).toEqual({ n: 1 });
+    expect((await env.a.hub.groupDiscussions.start("owner", env.room.id, start)).run?.id).toBe(final.id);
+    expect((await env.a.hub.groupDiscussions.view("owner", env.room.id, undefined, { remoteSpeakersCapable: false })).run).toBeNull();
+    await expect(env.a.hub.groupDiscussions.step("owner", env.room.id, final.id, final.steps[1]!.id, undefined, { remoteSpeakersCapable: false })).rejects.toThrow("group_discussion_cross_host_client_update_required");
+    const followupRevision = (await env.a.hub.groupDiscussions.view("owner", env.room.id)).settings.revision;
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_followup", revision: followupRevision, text: "Reconsider the plan" });
+    await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ status: "completed" });
+    const nextLocal = seen.filter(entry => entry.name === "local")[1]!;
+    expect(nextLocal.prompt).toContain("Remote Speaker: Remote confirms the plan.");
+    expect(nextLocal.prompt).not.toContain("Local wants a specific plan.");
+    expect(nextLocal.prompt).not.toContain("group_stance");
+    await env.a.hub.store.sendMessage("owner", { conversationId: env.room.id, clientMsgId: "ordinary_followup",
+      text: "Follow up with the local speaker", attachments: [], mentions: ["speaker"] });
+    await expect.poll(() => seen.filter(entry => entry.name === "local").length).toBe(3);
+    const ordinary = seen.filter(entry => entry.name === "local")[2]!;
+    expect(ordinary.prompt).toContain("Remote Speaker");
+    expect(ordinary.prompt).toContain("Remote confirms the plan.");
+    expect(ordinary.prompt).not.toContain("group_stance");
+  }, 15_000);
+
+  it("launches independent answers without peer output and reveals only after the other speaker settles", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const localInputs: string[] = [], remoteInputs: string[] = [];
+    const env = await groupFixture(
+      async input => { localInputs.push(input.text); if (localInputs.length === 1) await hold; return position("Private local observation.", proposal); },
+      async input => { remoteInputs.push(input.text); return position("Private remote observation.", { stance: "disagree", summary: "independent view" }); },
+    );
+    try {
+      const revision = await env.configure("independent", 2);
+      await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_blind", revision, text: "Independent topic" });
+      await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ stage: "blind", steps: [{ blind: true }, { blind: true, result: "answered" }] });
+      expect(remoteInputs).toHaveLength(1);
+      expect(remoteInputs[0]).not.toContain("Private local observation.");
+      const current = (await env.view())!;
+      const emitted = await env.a.hub.store.db.get<{ id: string }>("SELECT id FROM messages WHERE reply_to=? AND author_type='bot'", [current.steps[1]!.inputMessageId!]);
+      await expect(env.a.hub.store.messageForBot("speaker", emitted!.id)).rejects.toThrow("group_discussion_sealed");
+      release();
+      await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ status: "completed", stage: "discussion" });
+      expect(localInputs[0]).not.toContain("Private remote observation.");
+      expect(localInputs[1]).toContain("Private remote observation.");
+      expect(remoteInputs[1]).toContain("Private local observation.");
+    } finally { release(); }
+  }, 20_000);
+
+  it("keeps a cancelled independent answer sealed in later room prompts", async () => {
+    const localInputs: string[] = [], remoteInputs: string[] = [];
+    const env = await groupFixture(async input => {
+      localInputs.push(input.text);
+      if (localInputs.length === 1) {
+        await new Promise<void>(resolve => {
+          if (input.abortSignal?.aborted) resolve();
+          else input.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      return position("Local proposal after stop", proposal);
+    }, async input => {
+      remoteInputs.push(input.text);
+      if (input.text.includes("Sealed topic")) return position("Permanently sealed peer answer", agree);
+      return position("Second topic peer answer", agree);
+    });
+    const revision = await env.configure("independent", 2);
+    const start = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_sealed", revision, text: "Sealed topic" });
+    await expect.poll(env.view, { timeout: 8000 }).toMatchObject({ stage: "blind", steps: [{ blind: true }, { blind: true, result: "answered" }] });
+    const current = (await env.view())!;
+    await env.a.hub.groupDiscussions.control("owner", env.room.id, current.id, { requestId: "stop_blind", revision: current.revision, action: "end" });
+    await expect.poll(env.view, { timeout: 8000 }).toMatchObject({ status: "ended", stage: "blind" });
+    const sealed = await env.a.hub.store.db.get<{ id: string }>("SELECT id FROM messages WHERE reply_to=? AND author_type='bot'", [start.run!.steps[1]!.inputMessageId!]);
+    await expect(env.a.hub.store.messageForBot("speaker", sealed!.id)).rejects.toThrow("group_discussion_sealed");
+    const nextRevision = await env.configure("sequential", 2);
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "after_sealed", revision: nextRevision, text: "A subsequent topic", replyTo: sealed!.id });
+    await expect.poll(env.view, { timeout: 8000 }).toMatchObject({ status: "completed" });
+    expect(localInputs[1]).not.toContain("Permanently sealed peer answer");
+    expect(remoteInputs[1]).not.toContain("Permanently sealed peer answer");
+  }, 15_000);
+
+  it("fails closed when the receiver advertises only the original discussion worker", async () => {
+    let ran = false;
+    const env = await groupFixture(async () => ({ text: "Wrong order" }), async () => { ran = true; return { text: "Plain chat leak" }; }, true);
+    const revision = await env.configure("sequential", 1, true);
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_legacy", revision, text: "This task must never reach an old worker" });
+    await expect.poll(env.view).toMatchObject({ status: "paused", steps: [{ botId: env.member.memberKey, result: "worker_update_required" }] });
+    expect(ran).toBe(false);
+    expect(await env.b.hub.store.db.get("SELECT COUNT(*) n FROM group_discussion_peer_inbox")).toEqual({ n: 0 });
+  }, 12_000);
+
+  it("moves authorized topic, quoted and supplemental file bytes to the remote engine and returns its published artifact", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const inputFiles: string[] = [];
+    let deliveredArtifact = false, remotePrompt = "";
+    const env = await groupFixture(async () => {
+      await hold;
+      return position("A local proposal", proposal);
+    }, async input => {
+      remotePrompt = input.text;
+      for (const file of input.files) inputFiles.push(await readFile(file, "utf8"));
+      const output = path.join(input.requestOutputDir!, "peer-result.txt");
+      await mkdir(path.dirname(output), { recursive: true });
+      await writeFile(output, "Synthetic reply bytes");
+      const receipt = await input.appPlatformTools!.call({ name: "app_send_file", callId: "test_peer_output", sessionId: "test_peer_session",
+        arguments: { path: output, kind: "file" }, abortSignal: new AbortController().signal });
+      deliveredArtifact = JSON.parse(receipt.text).delivered === true;
+      return position("Remote checked the files", agree);
+    });
+    try {
+      const room = env.room.id;
+      const [topicFile, quoteFile, noteFile, unrelatedFile] = await Promise.all([
+        upload(env.a.hub, room, "topic.txt", "Synthetic topic bytes"),
+        upload(env.a.hub, room, "quote.txt", "Synthetic quote bytes"),
+        upload(env.a.hub, room, "note.txt", "Synthetic note bytes"),
+        upload(env.a.hub, room, "unrelated.txt", "Unrelated private bytes"),
+      ]);
+      const quoted = await env.a.hub.store.sendMessage("owner", { conversationId: room, clientMsgId: "quoted", text: "Prior shared material", attachments: [quoteFile] });
+      const revision = await env.configure("sequential", 2);
+      const start = await env.a.hub.groupDiscussions.start("owner", room, { requestId: "start_files", revision, text: "Read the shared files",
+        attachments: [topicFile], replyTo: quoted.message.id });
+      await env.a.hub.groupDiscussions.note("owner", room, start.run!.id, { requestId: "file_note", text: "Also consider this note",
+        attachments: [noteFile] });
+      release();
+      await expect.poll(env.view, { timeout: 9000 }).toMatchObject({ status: "completed", outcome: "consensus" });
+      expect(inputFiles.sort()).toEqual(["Synthetic note bytes", "Synthetic quote bytes", "Synthetic topic bytes"]);
+      expect(deliveredArtifact).toBe(true);
+      expect(remotePrompt).toContain("quoted by the user with the topic");
+      expect(remotePrompt).toContain("Prior shared material");
+      const final = (await env.view())!;
+      const result = await env.a.hub.store.db.get<{ id: string }>(`SELECT a.id FROM messages m JOIN message_attachments ma ON ma.message_id=m.id
+        JOIN attachments a ON a.id=ma.attachment_id WHERE m.reply_to=? AND a.name='peer-result.txt'`, [final.steps[1]!.inputMessageId!]);
+      const file = await env.a.hub.attachments.download({ userId: "owner" }, result!.id);
+      expect(await readFile(file.path, "utf8")).toBe("Synthetic reply bytes");
+      expect(await env.b.hub.store.db.get("SELECT 1 FROM attachments WHERE name='unrelated.txt'")).toBeUndefined();
+      const input = { groupId: env.group.id, conversationId: room, runId: final.id, turnId: final.steps[1]!.id, botId: "speaker", sessionId: env.member.sessionId };
+      // Exact turn manifests do not grant a general file read, even to paired Hosts.
+      for (const fileId of [topicFile, unrelatedFile]) {
+        await expect(env.b.hub.crossHostGroups.readDiscussionPeerChunk(env.a.hub.auth.publicKey, {
+          binding: input, fileId, index: 0, direction: "input",
+        })).rejects.toThrow("group_discussion_remote_attachment_failed");
+      }
+    } finally { release(); }
+  }, 15_000);
+
+  it("stops the actual remote engine input and ignores its late output", async () => {
+    let entered = false, stopped = false;
+    const env = await groupFixture(async () => ({ text: "Unexpected local turn" }), async input => {
+      entered = true;
+      await new Promise<void>(resolve => {
+        if (input.abortSignal?.aborted) resolve();
+        else input.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      stopped = true;
+      return { text: "A late answer must not be published in the source room" };
+    });
+    const revision = await env.configure("sequential", 1, true);
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_stop", revision, text: "A cancellable turn" });
+    await expect.poll(() => entered).toBe(true);
+    const run = (await env.view())!;
+    await env.a.hub.groupDiscussions.control("owner", env.room.id, run.id, { requestId: "stop_peer", revision: run.revision, action: "end" });
+    await expect.poll(env.view, { timeout: 7000 }).toMatchObject({ status: "ended", steps: [{ result: "stopped" }] });
+    expect(stopped).toBe(true);
+    expect(await env.a.hub.store.db.get("SELECT 1 FROM messages WHERE reply_to=? AND author_type='bot'", [run.steps[0]!.inputMessageId!])).toBeUndefined();
+  }, 12_000);
+
+  it("withdraws a removed speaker's queued turn while the unrelated direct chat keeps running", async () => {
+    let entered = false, directStopped = false, discussions = 0;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const env = await groupFixture(async () => ({ text: "Unexpected scheduled local" }), async input => {
+      if (input.text.includes("An unrelated direct turn")) {
+        entered = true;
+        input.abortSignal?.addEventListener("abort", () => { directStopped = true; }, { once: true });
+        await hold;
+        return { text: "Unrelated direct result" };
+      }
+      discussions++;
+      return { text: "Removed speaker must not answer" };
+    });
+    try {
+      await env.b.hub.store.sendMessage("owner", { conversationId: env.member.sessionId, clientMsgId: "unrelated_busy",
+        text: "An unrelated direct turn", attachments: [] });
+      await expect.poll(() => entered).toBe(true);
+      const revision = await env.configure("sequential", 1, true);
+      await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_remove", revision, text: "Check member removal" });
+      await expect.poll(async () => env.b.hub.store.db.get("SELECT message_id FROM group_discussion_peer_inbox WHERE message_id IS NOT NULL")).toBeDefined();
+      await env.a.hub.crossHostGroups.removeMember("owner", env.room.id, env.member.memberKey);
+      await expect.poll(env.view, { timeout: 7000 }).toMatchObject({ status: "paused", steps: [{ result: "unavailable" }] });
+      expect(directStopped).toBe(false);
+      expect(discussions).toBe(0);
+      release();
+      await expect.poll(async () => env.b.hub.store.db.get("SELECT 1 FROM messages WHERE author_type='bot' AND blocks_json LIKE '%Unrelated direct result%'")).toBeDefined();
+      expect(discussions).toBe(0);
+    } finally { release(); }
+  }, 12_000);
+
+  it("recognizes an old peer Host without falling back to an unscoped group message", async () => {
+    const routes: string[] = [];
+    const previousHost = createServer((req, res) => {
+      routes.push(req.url!);
+      res.writeHead(404, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "not_found" }));
+    });
+    await new Promise<void>(resolve => previousHost.listen(0, "127.0.0.1", resolve));
+    cleanup.push(() => new Promise<void>(resolve => previousHost.close(() => resolve())));
+    const address = previousHost.address() as { port: number };
+    const env = await groupFixture(async () => ({ text: "Wrong order" }), async () => ({ text: "Wrong delivery" }));
+    env.a.hub.crossHostGroups.registerPeer({ hostId: "peer_b", hostName: "Receiver", publicKey: env.b.hub.auth.publicKey,
+      url: `http://127.0.0.1:${address.port}` });
+    const revision = await env.configure("sequential", 1, true);
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_old_host", revision, text: "A scheduled turn" });
+    await expect.poll(env.view).toMatchObject({ status: "paused", steps: [{ result: "remote_host_update_required" }] });
+    expect(routes).toEqual([GROUP_DISCUSSION_PEER_ROUTE]);
+    expect(await env.b.hub.store.db.get("SELECT COUNT(*) n FROM group_mail_inbox")).toEqual({ n: 0 });
+  }, 12_000);
+
+  it("recovers an expired unconfirmed send as unreachable without putting the whole group in limbo", async () => {
+    const env = await groupFixture(async () => ({ text: "Wrong order" }), async () => ({ text: "Wrong delivery" }));
+    env.a.hub.crossHostGroups.unregisterPeer("peer_b");
+    const revision = await env.configure("sequential", 1, true);
+    const start = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_expiry", revision, text: "A scheduled turn" });
+    await expect.poll(async () => env.a.hub.store.db.get("SELECT claimed_at FROM group_discussion_peer_outbox WHERE claimed_at IS NOT NULL")).toBeDefined();
+    await env.a.hub.store.db.run("UPDATE group_discussion_peer_outbox SET claimed_at=?,stop_at=?,poll_after=0 WHERE turn_id=?",
+      [Date.now() - 60_000, Date.now() - 40_000, start.run!.steps[0]!.id]);
+    await expect.poll(env.view).toMatchObject({ status: "paused", steps: [{ result: "remote_unreachable" }] });
+    expect(await env.b.hub.store.db.get("SELECT COUNT(*) n FROM group_discussion_peer_inbox")).toEqual({ n: 0 });
+  }, 12_000);
+
+  it("stops the receiving engine promptly when the target Host revokes its group Bot grant", async () => {
+    let entered = false, aborted = false;
+    const env = await groupFixture(async () => ({ text: "Wrong order" }), async input => {
+      entered = true;
+      await new Promise<void>(resolve => {
+        if (input.abortSignal?.aborted) resolve();
+        else input.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      aborted = true;
+      return { text: "The revoked speaker must not produce a source result" };
+    });
+    const revision = await env.configure("sequential", 1, true);
+    const run = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_grant_revoked", revision, text: "A scheduled turn" });
+    await expect.poll(() => entered).toBe(true);
+    await env.b.hub.store.db.run("UPDATE meta SET value=json_set(value,'$.revoked',json('true')) WHERE key LIKE 'bot-messages:grant:%'");
+    await expect.poll(() => aborted, { timeout: 7000 }).toBe(true);
+    await expect.poll(env.view, { timeout: 7000 }).toMatchObject({ status: "paused", steps: [{ result: "unavailable" }] });
+    expect(await env.a.hub.store.db.get("SELECT 1 FROM messages WHERE reply_to=? AND author_type='bot'", [run.run!.steps[0]!.inputMessageId!])).toBeUndefined();
+  }, 15_000);
+
+  it("lets the receiver enforce expired lease cancellation if the origin is unreachable", async () => {
+    let entered = false, aborted = false;
+    const env = await groupFixture(async () => ({ text: "Wrong order" }), async input => {
+      entered = true;
+      await new Promise<void>(resolve => {
+        if (input.abortSignal?.aborted) resolve();
+        else input.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      aborted = true;
+      return { text: "An expired receipt cannot be published" };
+    });
+    const revision = await env.configure("sequential", 1, true);
+    const run = await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_receiver_expiry", revision, text: "A leased remote turn" });
+    await expect.poll(() => entered).toBe(true);
+    env.a.hub.crossHostGroups.unregisterPeer("peer_b");
+    await env.b.hub.store.db.run("UPDATE group_discussion_peer_inbox SET lease_until=0,auth_check_at=0 WHERE turn_id=?", [run.run!.steps[0]!.id]);
+    await env.b.hub.groupDiscussionPeer.expire();
+    await expect.poll(() => aborted, { timeout: 7000 }).toBe(true);
+    expect(await env.b.hub.store.db.get("SELECT stop_requested FROM group_discussion_peer_inbox WHERE turn_id=?", [run.run!.steps[0]!.id])).toEqual({ stop_requested: 1 });
+  }, 12_000);
+});

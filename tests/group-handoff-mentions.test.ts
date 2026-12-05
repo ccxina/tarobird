@@ -43,6 +43,25 @@ describe("group reply mentions (Orca inline hand-off rules)", () => {
     expect(groupRevisionRequest("Approved.\n> [revise] old request\n```\n[返工]示例\n```")).toBeUndefined();
   });
 
+  it("unwraps balanced leading Opus reasoning before a standalone revision directive", () => {
+    expect(groupRevisionRequest("<creative_writing_mode>\nMissing the ID.\n</creative_writing_mode>[revise] Add the required ID.")).toBe("Add the required ID.");
+    expect(groupRevisionRequest("  <creative_writing_mode>[revise] Example</creative_writing_mode>\n<creative_writing_mode>Think through the test.</creative_writing_mode>\n【返工】 补用例。\n附上输出。")).toBe("补用例。\n附上输出。");
+    expect(groupRevisionRequest("<refusal><creative_writing_mode>Review failed.</creative_writing_mode>[返工] 补充编号。</refusal>")).toBe("补充编号。");
+  });
+
+  it("ignores wrapped review examples, arbitrary markup and unbalanced reasoning", () => {
+    expect(groupRevisionRequest("<creative_writing_mode>\n[revise] Example\n</creative_writing_mode>Approved.")).toBeUndefined();
+    expect(groupRevisionRequest("<creative_writing_mode>\n[revise] Private deliberation only.\n</creative_writing_mode>")).toBe("");
+    expect(groupRevisionRequest("<creative_writing_mode>\n[revise] Incomplete wrapper.")).toBe("");
+    expect(groupRevisionRequest("<creative_writing_mode>Private text</creative_writing_mode>[revise]")).toBe("");
+    expect(groupRevisionRequest("<note>custom annotation</note>[revise] Ignore this.")).toBeUndefined();
+    expect(groupRevisionRequest("<creative_writing_mode label=\"other\">Ordinary markup</creative_writing_mode>[revise] Ignore this.")).toBeUndefined();
+    expect(groupRevisionRequest("Approved, with an example <creative_writing_mode>review</creative_writing_mode>[revise] Ignore this.")).toBeUndefined();
+    expect(groupRevisionRequest("> <creative_writing_mode>Example</creative_writing_mode>[revise] Example.")).toBeUndefined();
+    expect(groupRevisionRequest("```xml\n<creative_writing_mode>Example</creative_writing_mode>[revise] Example.\n```")).toBeUndefined();
+    expect(groupRevisionRequest("<creative_writing_mode>Plan</creative_writing_mode>\n    [revise] An indented code sample.")).toBeUndefined();
+  });
+
   it("reads CJK prose like the App composer", () => {
     expect(keys("请@GG1看一下")).toEqual(["local:gg1"]);
     expect(keys("请＠审稿助手，帮忙审一下")).toEqual(["local:reviewer"]);

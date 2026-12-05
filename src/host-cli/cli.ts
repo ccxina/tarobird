@@ -255,7 +255,9 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   groups start CONVERSATION --text-file FILE --revision REV [--file FILE]... [--request-id ID]
     [--participants BOT,BOT] [--supersedes RUN_ID]
     按已保存的轮流讨论 / 独立评议设置开始一次讨论；REV 来自 groups show，设置变化时拒绝
-    --participants 只让所选 Bot（2–8 个）发言，顺序仍按群设置；--supersedes 结束该已暂停讨论并改用新课题
+    --participants 只让所选 Bot（2–8 个）发言，顺序仍按群设置
+    本机使用 Bot ID，跨主机使用 groups members 返回的 memberKey
+    --supersedes 结束该已暂停讨论并改用新课题
   groups note CONVERSATION --run RUN_ID [--text-file FILE] [--file FILE]... [--request-id ID]
     [--then resume|retry --revision REV] [--if-running]
     补充到指定讨论；CONVERSATION 用 groups status 的 run.conversationId（实际话题 ID）

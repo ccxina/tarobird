@@ -82,6 +82,15 @@ const outcome = async (messageId: string) => {
   return row?.outcome_json && JSON.parse(row.outcome_json);
 };
 
+it("uses room-specific model and effort for task work and revisions while keeping the member workspace", async () => {
+  const topic = { ...room, modelOverrides: { [botId]: "room-model" }, effortOverrides: { [botId]: "high" as const } };
+  for (const text of ["work from the room", "review in the room"]) {
+    const input = await deliver(topic, text, taskId("c"));
+    await expect.poll(() => outcome(input)).toMatchObject({ outcome: "completed" });
+    expect(callFor(text)?.[1]).toMatchObject({ engineOverride: { model: "room-model", effort: "high" }, workspaceOverride: workspace });
+  }
+});
+
 it("runs distinct formal tasks concurrently, resumes revisions in the same native session and publishes to the room", async () => {
   await hub.store.sendMessage("owner", { conversationId: direct.id, text: "owner-chat", clientMsgId: "owner-chat", attachments: [] });
   await expect.poll(() => callFor("owner-chat"), { timeout: 8000 }).toBeDefined();
