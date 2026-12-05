@@ -1,5 +1,6 @@
 import { botAvatarById } from "../../src/client-protocol/bot-avatar-catalog.js";
-import type { GroupMemberSession, RemoteGroupAvatarMember } from "../../src/client-protocol/group-members.js";
+import type { BotSource } from "../../src/client-protocol/bot-messages.js";
+import { makeGroupMemberKey, type GroupMemberSession, type RemoteGroupAvatarMember } from "../../src/client-protocol/group-members.js";
 import { botMessageHostId } from "./bot-message-hosts.js";
 
 /** A discussion speaker is a local Bot ID or a `remote:HOST:BOT` member key. */
@@ -17,6 +18,15 @@ export function remoteMemberPortrait(member: Pick<GroupMemberSession, "memberKey
     try { hostId = botMessageHostId(member.hostPublicKey); } catch { hostId = undefined; }
   }
   return { memberKey: member.memberKey, ...(preset ? { preset } : {}), ...(hostId ? { profile: { hostId, botId: member.botId } } : {}) };
+}
+
+/** Reuse the room portrait for the authenticated sender. Older room snapshots
+ * can name a peer by its saved alias and carry the canonical Host in `profile`. */
+export function groupReplyPortrait(source: BotSource, members: readonly RemoteGroupAvatarMember[] = []): RemoteGroupAvatarMember {
+  const memberKey = makeGroupMemberKey("remote", source.hostId, source.botId);
+  return members.find(member => member.memberKey === memberKey)
+    ?? members.find(member => member.profile?.hostId === source.hostId && member.profile.botId === source.botId)
+    ?? { memberKey };
 }
 
 /** The saved speaking order after local membership edits. Local Bots follow
