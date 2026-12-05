@@ -27,7 +27,7 @@ import { buildCoreConversationKey, stableCoreNumericId } from "../src/core/messa
 import { Bridge, type AccessStoreLike } from "../src/runtime/bridge.js";
 import { SessionManager } from "../src/runtime/session-manager.js";
 import { SessionStore } from "../src/state/session-store.js";
-import { anyRun } from "../src/client-protocol/run.js";
+import { anyRun, nativeRun, RUN_CAPABILITY } from "../src/client-protocol/run.js";
 import { RunJournal } from "../src/hub/run-journal.js";
 import { FileWorkflowStore } from "../src/state/file-workflow-store.js";
 import * as delivery from "../src/core/delivery.js";
@@ -171,6 +171,9 @@ it.each(["direct", "group"] as const)("admits an App Teamwork dispatch only from
 });
 
 it.each([
+  "App workflow on older Host fast task with task API", "App workflow on older Host fast task without task API",
+  "App workflow on older Host fast task without journal", "App workflow on older Host fast task reviewed",
+  "App workflow on older Host fast task with empty review", "App workflow on older Host foreground",
   "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
@@ -193,6 +196,9 @@ it.each([
   let appRun: ReturnType<TeamworkOrchestrator["start"]> | undefined;
   let appOrchestrator: TeamworkOrchestrator | undefined;
   let appCallbacks: TeamworkOrchestratorCallbacks | undefined;
+  const legacy = scenario.includes("older Host");
+  const fastLegacy = scenario.includes("fast task");
+  const appRead = Promise.withResolvers<void>();
   let legacyTaskRunning = true;
   let taskReads = 0;
   const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
@@ -235,10 +241,14 @@ it.each([
       const request = (route: string, init?: RequestInit) =>
         fetch(hub.url + route, { ...init, headers: { Authorization: `Bearer ${token}` } });
       const connection = {
-        state: { status: "online", engineTasksAvailable: true,
-          hostCapabilities: scenario === "App workflow on older Host" ? [] : [TEAMWORK_BACKGROUND_CAPABILITY] },
+        state: { status: "online", engineTasksAvailable: !scenario.includes("without task API"),
+          bots: [{ id: "alpha", engine: "claude" }],
+          hostCapabilities: legacy ? [RUN_CAPABILITY] : [TEAMWORK_BACKGROUND_CAPABILITY] },
         send: (frame: Parameters<typeof hub.store.sendMessage>[1]) => hub.store.sendMessage("owner", frame),
         http: async (route: string, init: RequestInit) => {
+          if (scenario.includes("without journal") && /^\/api\/messages\/[^/]+\/run\?/.test(route)) {
+            throw new Error("run_not_found");
+          }
           const response = await request(route, init);
           if (!response.ok) throw new Error(await response.text());
           return response.json();
@@ -249,7 +259,13 @@ it.each([
           if (!response.ok) throw new Error(await response.text());
           return { blob: await response.blob(), dispose: () => undefined };
         },
-        cache: { messages: async (id: string) => (await hub.store.snapshot("owner", id)).messages },
+        cache: { messages: async (id: string) => {
+          if (fastLegacy && id === author.id) await appRead.promise;
+          const messages = (await hub.store.snapshot("owner", id)).messages;
+          if (!scenario.includes("without journal")) return messages;
+          return messages.map(message => ({ ...message, blocks: message.blocks.map(block =>
+            block.type === "card" ? { ...block, extra: undefined } : block) }));
+        } },
         subscribe: () => () => undefined,
       };
       const hosts = [{ host: { publicKey: hub.auth.publicKey, id: "local_fixture" }, connection }] as unknown as ReturnType<TeamworkOrchestratorCallbacks["getHosts"]>;
@@ -280,6 +296,20 @@ it.each([
       expect(readInputs[0]).not.toContain(interim);
     };
     frame({ type: "system", subtype: "init" });
+    if (scenario === "App workflow on older Host foreground") {
+      frame({ type: "assistant", message: { content: [{
+        type: "tool_use", id: "foreground-only", name: "Bash", input: { command: "echo fixture" },
+      }] } });
+      frame({ type: "user", message: { content: [{
+        type: "tool_result", tool_use_id: "foreground-only", content: "fixture",
+      }] } });
+      assistantText(deliverable);
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+      expect((await appRun!).status).toBe("completed");
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      return;
+    }
     launch("call-author");
     if (scenario !== "late start") startTask();
     if (scenario === "unconfirmed with late sibling") {
@@ -308,6 +338,68 @@ it.each([
       frame({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
       finishTask("completed");
       // Claude repeats the pre-receipt stream in its full assistant frame.
+    }
+    if (fastLegacy) {
+      assistantText(interim);
+      finishTask("completed");
+      frame({ type: "result", subtype: "success", is_error: false, result: interim });
+      await until(async () => engineAnswered);
+      // Delay the first App snapshot until the actual Host has persisted the
+      // terminal foreground card and its journal, after the command ended.
+      let foreground: Message | undefined;
+      await until(async () => {
+        foreground = (await replies()).find(reply => reply.status === "complete"
+          && reply.blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"));
+        return !!foreground;
+      });
+      expect(foreground!.blocks.some(block => block.type === "card"
+        && block.elements.some(element => element.id === "run_background_note"))).toBe(false);
+      const journal = await new RunJournal(hub.store).read("owner", foreground!.id, 0);
+      expect(journal.entries.map(entry => entry.name)).toEqual(expect.arrayContaining([
+        "background_task_started", "background_task_finished",
+      ]));
+      const reviewed = scenario.endsWith("task reviewed");
+      if (reviewed || scenario.includes("empty review")) {
+        frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+          type: "text", text: "<task-notification><task-id>author-task</task-id><status>completed</status></task-notification>",
+        }] } });
+        let reviewText: string | undefined;
+        if (reviewed) {
+          const workspace = path.join(stateDir, "workspace");
+          const file = path.join(workspace, "legacy-review.txt");
+          await mkdir(workspace, { recursive: true });
+          await writeFile(file, "Old Host reviewed file");
+          reviewText = `${deliverable}\n\n[send-file:${file}]`;
+          assistantText(reviewText);
+        }
+        frame({ type: "result", subtype: "success", is_error: false, task_id: "author-task",
+          ...(reviewText ? { result: reviewText } : {}), origin: { kind: "task-notification" } });
+        await until(async () => (await replies()).some(reply => reply.status === "complete" &&
+          reply.blocks.some(block => block.type === "card" && backgroundTaskNotice(block)?.status === "done")));
+      }
+      appRead.resolve();
+      const result = await appRun!;
+      if (reviewed) {
+        expect(result.status).toBe("completed");
+        expect(readInputs).toHaveLength(1);
+        expect(readInputs[0]).toContain(deliverable);
+        expect(readInputs[0]).not.toContain(interim);
+        const message = (await hub.store.snapshot("owner", reader.id)).messages.find(item => item.authorType === "user");
+        const files = message?.blocks.filter(block => block.type === "file");
+        expect(files).toHaveLength(1);
+        const file = await hub.attachments.download({ userId: "owner" }, files![0]!.attachmentId!);
+        expect(await readFile(file.path, "utf8")).toBe("Old Host reviewed file");
+      } else {
+        expect(readInputs).toEqual([]);
+        expect(result.status).toBe("failed");
+        expect(result.nodeStates.author?.error).toContain("尚未交付给下游");
+        if (scenario.endsWith("fast task with task API")) {
+          await expect(appOrchestrator!.retryNode({
+            workflow: workflowConfig(workflow), run: result, nodeId: "author", callbacks: appCallbacks!,
+          })).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+        }
+      }
+      return;
     }
     assistantText(interim);
     frame({ type: "result", subtype: "success", is_error: false, result: interim });
@@ -439,6 +531,7 @@ it.each([
     expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
   } finally {
     appOrchestrator?.stop();
+    appRead.resolve();
     await appRun?.catch(() => undefined);
     await adapter.destroy();
   }
