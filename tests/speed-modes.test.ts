@@ -817,6 +817,45 @@ describe("speedSettings runtime with mocked Codex/Claude/OMP CLI catalogs", () =
     }
   });
 
+  it("rejects an expired observation after waiting for the config lock with an unchanged revision", async () => {
+    const dir = await makeTempDir("speed-observation-lock-");
+    const file = path.join(dir, "config.json");
+    const initial = JSON.stringify({ engine: "codex", model: "gpt-6.2-sol" });
+    const env = { TAROBOT_MODEL_DISCOVERY: "0", CODEX_HOME: dir };
+    await writeFile(file, initial);
+    const read = await speedSettings(dir, "codex", 0, { env });
+    if (!read.ok) throw new Error("unexpected fixture read failure");
+    const locked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = withFileMutex(file, async () => { locked.resolve(); await release.promise; });
+    await locked.promise;
+    const observed = Promise.withResolvers<void>();
+    const commit = vi.fn();
+    const patch = { revision: read.settings.revision, tier: "default" };
+    const write = () => speedSettings(dir, "codex", 0, {
+      env, patch, cancel: { onCommitStart: commit },
+      sessionBridge: { getSpeedState: async () => { observed.resolve(); return null; } },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const pending = write();
+      await observed.promise;
+      // Let the observation finish and the write join the held mutex queue.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      vi.setSystemTime(Date.now() + 4_001);
+      release.resolve();
+      await expect(pending).resolves.toEqual({ ok: false, error: "speed_session_unavailable" });
+      expect(await readFile(file, "utf8")).toBe(initial);
+      expect(commit).not.toHaveBeenCalled();
+      await expect(write()).resolves.toMatchObject({ ok: true, settings: { configured: "default" } });
+      expect(commit).toHaveBeenCalledOnce();
+    } finally {
+      release.resolve();
+      await holder;
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects a model edit made during observation and drops cancelled observations", async () => {
     const dir = await makeTempDir("speed-observation-conflict-");
     const file = path.join(dir, "config.json");
