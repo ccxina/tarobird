@@ -29,7 +29,10 @@ it("the guest document closes connections, frames, objects and forms by name", a
   for (const directive of ["connect-src 'none'", "frame-src 'none'", "object-src 'none'", "base-uri 'none'", "form-action 'none'"]) expect(guest).toContain(directive);
 });
 
-it("Electron cancels every request that is not one of the App's own resources", async () => {
+// Owner decision 2026-12-05: installed plugins may reach the domains granted at
+// installation (their guest CSP narrows connect-src). Widgets stay offline.
+it("Electron cancels every request except the App's own resources and a plugin guest's", async () => {
   const source = await readFile("client/electron/security.mjs", "utf8");
-  expect(source).toContain("session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !internalResource(details.url) }));");
+  expect(source).toContain("session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !internalResource(details.url) && !pluginNetworkRequest(details) }));");
+  expect(source.match(/onBeforeRequest\([^\n]*/)?.[0]).not.toContain("widgetNetworkRequest");
 });

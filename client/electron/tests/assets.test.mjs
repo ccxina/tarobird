@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { assetPath, assetHandler, APP_CSP, PLUGIN_CSP } from '../assets.mjs';
 import { developmentPaths, isolatedRoot } from '../isolation.mjs';
-import { internalResource, secureContents, secureSession, secureWebPreferences, widgetNetworkRequest } from '../security.mjs';
+import { internalResource, pluginNetworkRequest, secureContents, secureSession, secureWebPreferences, widgetNetworkRequest } from '../security.mjs';
 import { EventEmitter } from 'node:events';
 
 async function fixture(t) {
@@ -99,6 +99,35 @@ test('both permission check and request paths deny unimplemented capabilities', 
   session.send({ url: 'https://cdn.example.com/a.png', resourceType: 'image', frame: guest, requestHeaders: { Cookie: 'a=1', Authorization: 'x', Accept: '*/*' } }, result => assert.deepEqual(result, { requestHeaders: { Accept: '*/*' } }));
   session.receive({ url: 'https://cdn.example.com/a.png', resourceType: 'image', frame: guest, responseHeaders: { 'Set-Cookie': ['a=1'], 'Content-Type': ['image/png'] } }, result => assert.deepEqual(result, { responseHeaders: { 'Content-Type': ['image/png'] } }));
   session.send({ url: 'https://evil.example', resourceType: 'image', requestHeaders: { Cookie: 'a=1' } }, result => assert.deepEqual(result, { requestHeaders: {} }));
+});
+
+// Installed plugins reach the network only from their single guest frame
+// under the plugin relay; the guest CSP narrows that to the granted domains.
+test('only a plugin guest under the plugin relay may reach public https/wss hosts', () => {
+  const app = { url: 'tarobot://app/index.html', parent: null };
+  const relay = { url: 'tarobot-widget://sandbox/plugin-sandbox.html', parent: app };
+  const guest = { url: 'about:srcdoc', parent: relay };
+  const nested = { url: 'about:srcdoc', parent: guest };
+  const widget = { url: 'about:srcdoc', parent: { url: 'tarobot-widget://sandbox/widget-sandbox.html', parent: app } };
+  const strayRelay = { url: 'about:srcdoc', parent: { url: 'tarobot-widget://sandbox/plugin-sandbox.html', parent: widget } };
+  assert.equal(pluginNetworkRequest({ url: 'https://api.open-meteo.com/v1/forecast', resourceType: 'xhr', frame: guest }), true);
+  assert.equal(pluginNetworkRequest({ url: 'wss://stream.example.com/', resourceType: 'webSocket', frame: guest }), true);
+  for (const frame of [null, undefined, app, relay, nested, widget, strayRelay]) assert.equal(pluginNetworkRequest({ url: 'https://api.example.com/', resourceType: 'xhr', frame }), false, frame?.url ?? String(frame));
+  assert.equal(pluginNetworkRequest({ url: 'https://api.example.com/', resourceType: 'subFrame', frame: guest }), false);
+  for (const url of ['http://api.example.com/', 'https://127.0.0.1/', 'https://192.168.1.2/', 'https://10.0.0.1/', 'https://[::1]/', 'https://printer.home.arpa/', 'https://router/', 'https://user:pw@api.example.com/', 'file:///etc/passwd'])
+    assert.equal(pluginNetworkRequest({ url, resourceType: 'xhr', frame: guest }), false, url);
+  const detached = { get url() { throw new Error('detached'); }, parent: relay };
+  assert.equal(pluginNetworkRequest({ url: 'https://api.example.com/', resourceType: 'xhr', frame: detached }), false);
+
+  const session = new EventEmitter(); Object.assign(session, {
+    setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setDevicePermissionHandler() {},
+    webRequest: { onBeforeRequest: fn => session.network = fn, onBeforeSendHeaders: fn => session.send = fn, onHeadersReceived: fn => session.receive = fn },
+  });
+  secureSession(session);
+  session.network({ url: 'https://api.dictionaryapi.dev/api/v2/entries/en/hi', resourceType: 'xhr', frame: guest }, result => assert.deepEqual(result, { cancel: false }));
+  for (const frame of [widget, relay, nested, strayRelay, null]) session.network({ url: 'https://api.example.com/', resourceType: 'xhr', frame }, result => assert.deepEqual(result, { cancel: true }));
+  session.send({ url: 'https://api.example.com/', resourceType: 'xhr', frame: guest, requestHeaders: { Cookie: 'a=1', Authorization: 'x', Accept: '*/*' } }, result => assert.deepEqual(result, { requestHeaders: { Accept: '*/*' } }));
+  session.receive({ url: 'https://api.example.com/', resourceType: 'xhr', frame: guest, responseHeaders: { 'Set-Cookie': ['a=1'], 'Content-Type': ['application/json'] } }, result => assert.deepEqual(result, { responseHeaders: { 'Content-Type': ['application/json'] } }));
 });
 
 // Electron documents details.frame as null once the frame is gone. A widget

@@ -35,7 +35,7 @@ it('negotiates and reuses gzip for public built scripts without changing decoded
   const next = Buffer.from('console.log("b synthetic public bundle")\n'.repeat(5_000));
   await writeFile(path.join(clientDir, script), old);
   const restrictedAssets = [
-    ['plugin-sandbox.html', 'sandbox allow-scripts', 'media-src data: blob:'],
+    ['plugin-sandbox.html', 'sandbox allow-scripts allow-forms', "form-action 'none'"],
     ['widget-sandbox.html', 'sandbox allow-scripts', 'media-src https:'],
     ['assets/canvas-node.worker-fixture.js', "connect-src 'none'", "worker-src 'none'"],
   ] as const;
