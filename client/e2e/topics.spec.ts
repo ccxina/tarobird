@@ -26,7 +26,7 @@ test("each device reopens its own group or topic while navigation targets overri
       await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
       await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
       await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-      if (page === phone) { await enterMobileChat(phone, group.title); await phone.getByRole("navigation", { name: "群组话题", exact: true }).getByRole("button", { name: topic.title, exact: true }).click(); }
+      if (page === phone) { await enterMobileChat(phone, group.title); await clickAppAction(phone, "全部话题"); await phone.getByRole("dialog", { name: "群内话题", exact: true }).locator(".topic-directory-row").filter({ hasText: topic.title }).click(); }
       await expect(page.getByRole("heading", { name: topic.title, exact: true })).toBeVisible();
     }
     await desktop.getByRole("button", { name: `返回群组「${group.title}」`, exact: true }).click();
@@ -41,7 +41,7 @@ test("each device reopens its own group or topic while navigation targets overri
     await expect.poll(() => saved(phone)).toBe(topic.id);
     for (const [page, title, draft] of [[desktop, group.title, "电脑草稿"], [phone, topic.title, "手机草稿"]] as const) {
       await page.reload(); await expect(page.locator(".connection-pill.online")).toHaveCount(1);
-      if (page === phone) { await enterMobileChat(phone, group.title); await phone.getByRole("navigation", { name: "群组话题", exact: true }).getByRole("button", { name: topic.title, exact: true }).click(); }
+      if (page === phone) { await enterMobileChat(phone, group.title); await clickAppAction(phone, "全部话题"); await phone.getByRole("dialog", { name: "群内话题", exact: true }).locator(".topic-directory-row").filter({ hasText: topic.title }).click(); }
       await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
       await expect(page.getByRole("textbox", { name: "消息", exact: true })).toHaveValue(draft);
     }
@@ -87,7 +87,7 @@ test("group topics stay organized, searchable and recoverable on desktop and pho
     await expect(page.locator(".topic-row")).toHaveCount(0);
     await page.getByRole("button", { name: `展开「${group.title}」的话题`, exact: true }).click();
     await expect(page.locator(".topic-row")).toHaveCount(7);
-    await clickAppAction(page, "全部话题", page.getByRole("button", { name: "全部话题", exact: true }));
+    await clickAppAction(page, "全部话题");
     let directory = page.getByRole("dialog", { name: "群内话题", exact: true });
     await expect(directory.getByText(group.title, { exact: true })).toBeVisible();
     await directory.getByRole("textbox", { name: "搜索群内话题", exact: true }).fill("设计");
@@ -105,7 +105,7 @@ test("group topics stay organized, searchable and recoverable on desktop and pho
     await expect(page.locator(".message-body").getByText("设计方案等待讨论", { exact: true })).toHaveCount(0);
     await page.getByRole("textbox", { name: "消息", exact: true }).fill("只发送到登录话题"); await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(page.locator(".message-body").getByText("只发送到登录话题", { exact: true })).toBeVisible();
-    await clickAppAction(page, "全部话题", page.getByRole("button", { name: "全部话题", exact: true }));
+    await clickAppAction(page, "全部话题");
     directory = page.getByRole("dialog", { name: "群内话题", exact: true });
     await directory.getByRole("textbox", { name: "搜索群内话题", exact: true }).fill("界面设计"); await directory.locator(".topic-directory-row").click();
     await expect(page.getByRole("textbox", { name: "消息", exact: true })).toHaveValue("设计话题草稿");
@@ -121,15 +121,16 @@ test("group topics stay organized, searchable and recoverable on desktop and pho
     }
     await page.screenshot({ path: info.outputPath("group-topics-desktop.png"), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 }); await expect(page.locator(".sidebar")).not.toBeInViewport();
-    await expect(page.getByRole("button", { name: `返回群组「${group.title}」`, exact: true })).toBeInViewport();
-    await expect(page.getByRole("button", { name: "新建话题", exact: true })).toBeInViewport();
-    await clickAppAction(page, "全部话题", page.getByRole("button", { name: "全部话题", exact: true }));
+    // Phone: the topic chip leads the mode row; going back to the group and new topics live in its directory.
+    await expect(page.getByRole("button", { name: /全部话题$/ })).toBeInViewport();
+    await expect(page.locator(".group-topic-navigation, .topic-create")).toHaveCount(0);
+    await clickAppAction(page, "全部话题");
     directory = page.getByRole("dialog", { name: "群内话题", exact: true });
     await expect(directory.locator(".topic-directory-row")).toHaveCount(8);
     await page.screenshot({ path: info.outputPath("group-topics-phone-active.png"), fullPage: true });
     await page.keyboard.press("Escape"); await expect(directory).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "全部话题", exact: true })).toBeFocused();
-    await clickAppAction(page, "全部话题", page.getByRole("button", { name: "全部话题", exact: true }));
+    await expect(page.getByRole("button", { name: /全部话题$/ })).toBeFocused();
+    await clickAppAction(page, "全部话题");
     await directory.getByRole("button", { name: "已归档", exact: true }).click();
     await expect(directory.locator(".topic-directory-row")).toHaveCount(1);
     await page.screenshot({ path: info.outputPath("group-topics-phone-directory.png"), fullPage: true });
@@ -138,7 +139,9 @@ test("group topics stay organized, searchable and recoverable on desktop and pho
     await expect(page.getByRole("textbox", { name: "消息", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "管理话题", exact: true }).click(); await page.getByRole("button", { name: "恢复到会话列表", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "消息", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: `返回群组「${group.title}」`, exact: true }).click();
+    // Phone: back to the group discussion through the topic chip's directory.
+    await clickAppAction(page, "全部话题");
+    await page.getByRole("dialog", { name: "群内话题", exact: true }).locator(".topic-default-row").click();
     await expect(page.getByRole("heading", { name: group.title, exact: true })).toBeVisible();
     await expect(page.locator(".message-body").getByText("只发送到登录话题", { exact: true })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("group-topics-phone.png"), fullPage: true });

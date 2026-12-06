@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { addGlobalListener } from "./global-event-hub.js";
 import { Check, ChevronRight, ListOrdered, LoaderCircle, MessageSquare, MessagesSquare, Paperclip, Pause, Play, Settings2, Square, UserCheck } from "lucide-react";
 import { groupDiscussionActive, groupDiscussionViewSchema, groupDiscussionStepSchema, GROUP_DISCUSSION_TEXT_LIMIT, hasVisibleGroupText, type GroupDiscussionAction, type GroupDiscussionRun, type GroupDiscussionStep, type GroupDiscussionView } from "../../src/client-protocol/group-discussion.js";
@@ -54,8 +54,10 @@ function RemoteDiscussionAttention({ connection, binding, name }: {
   return open ? <button type="button" onClick={open}>{t("打开 {0} 的成员会话", name)}</button> : null;
 }
 
-export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, activityChanged, participants, participantNames, discussionBindings }: {
+export function GroupDiscussionBar({ connection, conversation, group, active, select, modeChanged, activityChanged, participants, participantNames, discussionBindings, phoneTopics }: {
   connection: HubConnection; conversation: Conversation; group: Conversation; active: boolean; select: (id: string) => void;
+  /** Phone: the topic chip leads this row instead of a separate topic strip. */
+  phoneTopics?: ReactNode;
   modeChanged?: (value: GroupReplyMode) => void;
   activityChanged?: (value: GroupDiscussionRun | undefined) => void;
   participants: { ids: string[]; ready: boolean; error: boolean; change: (ids: string[]) => void };
@@ -329,19 +331,22 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
     } catch { setError(t("课题或发送记录已在其他窗口变化，请重新打开后核对。")); }
     finally { mutation.current = false; setBusy(false); }
   };
-  if (!state.groupDiscussionAvailable) return null;
+  // Hosts without group discussion still need the phone topic chip.
+  if (!state.groupDiscussionAvailable) return phoneTopics ? <section className="group-discussion-strip has-topic-chip" aria-label={t("群内话题导航")}>{phoneTopics}</section> : null;
   const mode = view?.settings.policy.mode ?? "mentions";
   const allowed = (action: GroupDiscussionAction) => canControl && (run?.actions?.includes(action) ?? false);
   const otherConversation = run && run.conversationId !== conversation.id && running;
   const showSettings = () => setDialog("settings");
   return <>
-    <section className={`group-discussion-strip${running ? " is-active" : ""}`} aria-label={t("群聊方式与讨论状态")}>
+    <section className={`group-discussion-strip${running ? " is-active" : ""}${phoneTopics ? " has-topic-chip" : ""}`} aria-label={t("群聊方式与讨论状态")}>
+      {phoneTopics}
       <button ref={trigger} className="group-discussion-summary" aria-label={t("群聊方式与讨论状态")} disabled={!view} onClick={() => setDialog(run ? "details" : "settings")}>
         {running ? <span className={`group-discussion-dot${run.status === "paused" ? " is-paused" : ""}`}/> : mode === "designated" ? <UserCheck size={15}/> : mode === "mentions" ? <MessageSquare size={15}/> : mode === "parallel" ? <MessagesSquare size={15}/> : <ListOrdered size={15}/>}
         <span role="status" aria-live="polite">{!view ? t("正在读取讨论状态…") : run && mode !== "parallel" && mode !== "designated" ? runLabel(run) : modeLabel(mode)}</span>
         {running && <small>{t("第 {0}/{1} 轮", run.round, run.maxRounds)}</small>}<ChevronRight size={14}/>
       </button>
-      {view && !running && canStart && state.user?.id === group.ownerId && state.hostCapabilities?.includes(GROUP_REMOTE_SPEAKERS_CAPABILITY) &&
+      {/* The phone row has no room for this shortcut; 设置群聊方式 offers the same choices. */}
+      {!phoneTopics && view && !running && canStart && state.user?.id === group.ownerId && state.hostCapabilities?.includes(GROUP_REMOTE_SPEAKERS_CAPABILITY) &&
         <GroupDefaultReplies key={group.id} connection={connection} groupId={group.id} refresh={refresh}/>}
       {(!!startReceipt || receiptError || !running && (mode === "sequential" || mode === "independent")) && <button className="group-discussion-start" disabled={!canStart || !view} onClick={() => void openStart()}><Play size={13}/>{startReceipt || receiptError ? t("核对上次发送") : t("发起讨论")}</button>}
       {!running && view && mode === "mentions" && <small className="group-mention-hint">{t("不 @ 仅记录")}</small>}

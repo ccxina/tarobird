@@ -39,11 +39,8 @@ for (const phone of [false, true]) {
         const open = async () => {
           await waitForClientOnline(page);
           await selectConversation(page, group.title);
-          if (phone) await page.locator(".topic-create").click();
-          else {
-            await page.locator(".header-topic").click();
-            await page.getByRole("dialog", { name: "群内话题", exact: true }).getByRole("button", { name: "新建话题", exact: true }).click();
-          }
+          await page.locator(phone ? ".group-topic-chip" : ".header-topic").click();
+          await page.getByRole("dialog", { name: "群内话题", exact: true }).getByRole("button", { name: "新建话题", exact: true }).click();
         };
         const dialog = page.getByRole("dialog", { name: "新建话题", exact: true });
         const title = dialog.getByRole("textbox", { name: "话题名称（可选）" });

@@ -295,7 +295,7 @@ test('mobile IM root, unread, group topics, drafts and native Back follow visibl
     await page.getByRole('button',{name:'更多聊天操作',exact:true}).click();
     expect(await back(page)).toBe(true);await expect(home(page)).toBeHidden();
     await page.getByRole('button',{name:'打开会话列表',exact:true}).click();
-    await openRow(page,'产品工作群');await clickAppAction(page, '全部话题', page.getByRole('button',{name:'全部话题',exact:true}));
+    await openRow(page,'产品工作群');await clickAppAction(page, '全部话题');
     await page.getByRole('dialog',{name:'群内话题',exact:true}).getByRole('button').filter({has:page.getByText('界面体验',{exact:true})}).click();
     await expect(page.getByRole('heading',{name:'界面体验',exact:true})).toBeVisible();
     await expect(page.locator('.message-blocks')).toContainText('话题最新消息');

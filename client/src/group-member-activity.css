@@ -116,6 +116,9 @@ button.group-activity-row:hover { background: var(--hover); }
 .group-work-section li[data-status="revision_requested"] .group-work-row > small { color: var(--accent); }
 @media (max-width: 760px) {
   .group-activity-trigger:not(.group-items-trigger):has(+ .group-items-trigger) > span { display: none; }
+  /* Phone header: 事项 is an icon like 成员; its name stays in aria-label. */
+  .group-items-trigger { background: transparent; color: var(--muted); }
+  .group-items-trigger > span { display: none; }
   .group-project-request button, .group-project-detail button { min-height: 44px; }
 }
 
