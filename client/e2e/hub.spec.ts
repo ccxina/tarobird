@@ -1,5 +1,6 @@
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { clickAppAction } from "./fixtures/desktop-actions.js";
+import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
 import { openSettings } from "./fixtures/settings.js";
 import { test, expect } from "@playwright/test";
 import { createHash, randomBytes } from "node:crypto";
@@ -7,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import net from "node:net";
 import path from "node:path";
+import { blocksText } from "../../src/client-protocol/index.js";
 import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
@@ -80,4 +82,57 @@ test("pair, render a real streamed reply, use offline outbox, search and revoke"
     await removal.getByRole("checkbox").check(); await removal.getByRole("button", {name:"确认移除",exact:true}).click(); await expect(page.getByRole("heading", { name: "连接你的 TaroBird" })).toBeVisible();
     const remaining = await page.evaluate(async () => { const db = await new Promise<IDBDatabase>((resolve, reject) => { const req = indexedDB.open("tarocub-v1"); req.onsuccess = () => resolve(req.result); req.onerror = reject; }); const counts = await Promise.all(["conversations", "messages", "outbox", "cursors"].map((name) => new Promise<number>((resolve) => { const request = db.transaction(name).objectStore(name).count(); request.onsuccess = () => resolve(request.result); }))); db.close(); return counts; }); expect(remaining).toEqual([0, 0, 0, 0]);
   } finally { for (const socket of sockets) socket.destroy(); await new Promise<void>((resolve) => proxy.close(() => resolve())); await gateway?.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("shell variables display literally in a sent message and copy retains the original Markdown", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "shell-variables-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const stateDir = path.join(root, "bot");
+  const secret = randomBytes(32).toString("base64url");
+  const received: string[] = [];
+  const command = 'run-task "$TOOL_PATH" "$TOOL_CONFIG" --input "$PWD/example.txt"';
+  const source = command + '\n\nUse $x^2$ and an escaped \\$literal.';
+  let gateway: GatewayChannel | undefined;
+  try {
+    await mkdir(stateDir);
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','示例助手',?)", [hashSecret(secret)]);
+    gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "alpha",
+      engine: "codex", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async input => {
+        received.push(input.text);
+        return { text: "已收原文。" };
+      } },
+    });
+    const chat = await hub.store.createConversation("owner", ["alpha"], "命令示例", "shell-fixture");
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await waitForClientOnline(page);
+    await selectConversation(page, chat.title);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (value: string) => {
+        document.body.dataset.copied = value;
+      } } });
+    });
+
+    await page.getByRole("textbox", { name: "消息", exact: true }).fill(source);
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect.poll(() => received).toEqual([source]);
+    const sent = (await hub.store.snapshot("owner", chat.id)).messages.find(message => message.authorType === "user")!;
+    expect(blocksText(sent.blocks)).toBe(source);
+    const row = page.locator(`[data-message-id="${sent.id}"]`);
+    await expect(row.locator(".markdown p").first()).toHaveText(command);
+    await expect(row.locator(".katex annotation")).toHaveText(["x^2"]);
+    await expect(row.locator(".markdown")).toContainText("escaped $literal.");
+    await row.locator(".markdown p").first().click({ button: "right" });
+    await page.getByRole("menuitem", { name: "复制消息", exact: true }).click();
+    await expect(page.locator("body")).toHaveAttribute("data-copied", source);
+  } finally {
+    await page.close();
+    await gateway?.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
