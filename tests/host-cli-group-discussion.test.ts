@@ -1,11 +1,14 @@
+import { execFile } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deviceProof } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
+import { startHubControl } from "../src/hub/service.js";
 import { HOST_CLI_HELP, runHostCli } from "../src/host-cli/cli.js";
 import { LocalHostClient } from "../src/host-cli/client.js";
 import { runGroupsCommand } from "../src/host-cli/groups.js";
@@ -217,6 +220,65 @@ describe("groups CLI against the real Hub API", () => {
 });
 
 describe("tarobot groups entry point", () => {
+  it("uses the target conversation's settings revision through the public CLI", async () => {
+    await initializeHost(root, "Group CLI fixture");
+    hub = await HubServer.start({ stateDir: root });
+    const control = await startHubControl(root, {
+      running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey,
+    }, () => {}, { enrollController: value => hub.enrollLocalController(value) });
+    const exec = promisify(execFile);
+    const cli = (...args: string[]) => exec(process.execPath, [path.resolve("bin/tarobot.mjs"), ...args, "--state-dir", root], { timeout: 15_000 });
+    const groups = (...args: string[]) => cli("groups", ...args, "--json");
+    const read = async <T>(...args: string[]): Promise<T> => JSON.parse((await groups(...args)).stdout);
+    try {
+      (await LocalHostClient.connect(root, { enroll: true })).close();
+      const botIds = ["alpha", "beta"];
+      for (const id of botIds) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [id, id, "fixture"]);
+      const group = await hub.store.createConversation("owner", botIds, "Panel", "revision-panel", { type: "group" });
+      const initial = await hub.store.groupSettings("owner", group.id);
+      await hub.store.updateGroup("owner", group.id, {
+        title: group.title, expectedTitle: group.title, botIds, expectedBotIds: botIds,
+        expectedRevision: initial.revision, policy: { ...initial.policy, mode: "sequential" },
+      });
+      const { room } = await read<{ room: { id: string } }>("room", group.id, "--title", "Topic");
+      // The room already owns its roster. A later peer binding on the root
+      // changes the root settings revision without changing the room's revision.
+      await hub.store.db.run(`INSERT INTO group_session_members(
+        conversation_id,group_id,member_key,kind,host_id,host_name,bot_id,session_id,
+        session_title,name_snapshot,engine_snapshot,joined_at,joined_after_seq,history_visibility_json)
+        VALUES(?,?,'remote:fixture_peer:reviewer','remote','fixture_peer','Fixture Peer','reviewer','peer_session',
+        'Peer chat','Reviewer','codex',?,0,'{"kind":"none"}')`, [group.id, group.id, Date.now()]);
+      const file = path.join(root, "prompt.txt");
+      await writeFile(file, "Compare the fixture plans.");
+      const help = (await cli("--help")).stdout;
+      expect.soft(help).toContain("groups status CONVERSATION --json");
+      expect.soft(help).toContain("settings.revision");
+      for (const target of [group.id, room.id]) {
+        await expect.soft(groups("start", target, "--text-file", file)).rejects.toMatchObject({
+          code: 1, stdout: "", stderr: expect.stringContaining(`tarobot groups status ${target} --json，使用返回的 settings.revision`),
+        });
+      }
+
+      const rootSettings = await read<GroupSettingsSnapshot>("show", group.id);
+      const rootStatus = await read<GroupDiscussionView>("status", group.id);
+      const topicStatus = await read<GroupDiscussionView>("status", room.id);
+      expect(rootStatus.settings.revision).toBe(rootSettings.revision);
+      expect(topicStatus.settings.revision).not.toBe(rootStatus.settings.revision);
+      await expect(groups("show", room.id)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("group_required") });
+      await expect(groups("start", room.id, "--text-file", file, "--revision", rootSettings.revision)).rejects.toMatchObject({
+        code: 1, stderr: expect.stringContaining("group_settings_conflict"),
+      });
+      expect((await read<GroupDiscussionView>("status", room.id)).run).toBeNull();
+
+      const rootRun = await read<GroupDiscussionView>("start", group.id, "--text-file", file, "--revision", rootStatus.settings.revision,
+        "--participants", botIds.join(","));
+      expect(rootRun.run).toMatchObject({ conversationId: group.id, status: "running" });
+      await groups("end", group.id, "--run", rootRun.run!.id, "--revision", rootRun.run!.revision);
+      const topicRun = await read<GroupDiscussionView>("start", room.id, "--text-file", file, "--revision", topicStatus.settings.revision);
+      expect(topicRun.run).toMatchObject({ conversationId: room.id, status: "running" });
+    } finally { await control(); }
+  }, 60_000);
+
   it("routes flags, allows repeated --file and prints request IDs to stderr", async () => {
     await initializeHost(root, "CLI fixture");
     const view = { settings: { group: { id: "g", type: "group", title: "G", ownerId: "owner", botIds: ["a", "b"], archived: false, createdAt: 1 }, policy: { mode: "sequential", botOrder: ["a", "b"], maxRounds: 2 }, revision: "gs_x" }, run: null };
