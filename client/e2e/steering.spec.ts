@@ -323,6 +323,16 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
     confirmSteerApplied?.();
     await emitPostSteer?.();
     for (const page of [desktop, phone]) await assertInside(page, "补充已进入模型上下文", true);
+    // The quote bar takes the black-and-white palette's accent (点缀色), not its black accent.
+    const bar = phone.locator("article.message.bot .run-steer > .message-blocks");
+    const look = (accent: string) => phone.evaluate(accent => { Object.assign(document.documentElement.dataset, { palette: "mono", monoAccent: accent }); }, accent);
+    for (const [accent, rgb] of [["mist", "rgb(125, 142, 163)"], ["rose", "rgb(184, 149, 141)"]] as const) {
+      await look(accent);
+      await expect(bar).toHaveCSS("border-left-color", rgb);
+    }
+    await look("none");
+    const accentColor = await phone.evaluate(() => { const probe = document.body.appendChild(document.createElement("i")); probe.style.color = "var(--accent)"; const color = getComputedStyle(probe).color; probe.remove(); return color; });
+    await expect(bar).toHaveCSS("border-left-color", accentColor);
 
     finishTurn();
     for (const page of [desktop, phone]) {
