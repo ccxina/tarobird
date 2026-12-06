@@ -275,6 +275,7 @@ export function TeamworkWorkspace({
   hostsRef.current = hosts;
 
   const [workflows, setWorkflows] = useState<TeamworkWorkflow[]>([]);
+  const workflowChoicesRequest = useRef<{ epoch: number } | undefined>(undefined);
   const [currentWorkflow, setCurrentWorkflow] = useState<TeamworkWorkflow | undefined>(undefined);
   const [config, setConfig] = useState<TeamworkWorkflowConfig>(() => emptyWorkflowConfig());
   const [graphDirty, setDirty] = useState(false);
@@ -383,6 +384,7 @@ export function TeamworkWorkspace({
   const running = !!runningRun || !!workflowIsExecuting;
 
   useLayoutEffect(() => () => { workflowEpochRef.current += 1; assistantRequest.current?.abort(); }, []);
+  useLayoutEffect(() => () => { workflowChoicesRequest.current = undefined; }, [target]);
 
   useEffect(() => {
     const wfId = currentWorkflow?.id;
@@ -467,6 +469,23 @@ export function TeamworkWorkspace({
     const y = (rect.height - bh * zoom) / 2 - minY * zoom;
     setViewport({ x: Math.round(x), y: Math.round(y), zoom: Number(zoom.toFixed(2)) });
   }, []);
+
+  const refreshWorkflowChoices = async () => {
+    const epoch = workflowEpochRef.current;
+    if (workflowChoicesRequest.current?.epoch === epoch || savingRef.current) return;
+    const request = { epoch };
+    workflowChoicesRequest.current = request;
+    try {
+      const list = await listTeamworkWorkflows(target);
+      if (workflowChoicesRequest.current !== request || workflowEpochRef.current !== epoch) return;
+      // A load, save or binding update may have replaced the list during this read.
+      setWorkflows(previous => previous === workflows ? list : previous);
+    } catch {
+      // Keep the choices usable if a refresh fails.
+    } finally {
+      if (workflowChoicesRequest.current === request) workflowChoicesRequest.current = undefined;
+    }
+  };
 
   // Load saved workflows
   const loadWorkflows = useCallback(async (selectId?: string) => {
@@ -1483,6 +1502,9 @@ export function TeamworkWorkspace({
   const selectedNode = selectedNodeId ? config.nodes.find(n => n.id === selectedNodeId) : undefined;
   const legacyHost = readyHosts.find(h => h.host.id === legacyBusHostId) ?? primaryHost;
   const resolvedQuestionCount = activeRun?.resolvedQuestions.length ?? 0;
+  const showWorkflowSwitcher = workflows.some(item => item.id !== currentWorkflow?.id) ||
+    (target.remote && !!currentWorkflow);
+  const missingCurrentChoice = currentWorkflow && !workflows.some(item => item.id === currentWorkflow.id);
 
   // Start a draft line a little outside the pressed port circle.
   const startConnecting = (nodeId: string, port: PortSide) => {
@@ -1540,14 +1562,20 @@ export function TeamworkWorkspace({
             <Workflow size={14} />
             Team work
           </span>
-          {(workflows.length > 1 || (workflows.length === 1 && !currentWorkflow)) && (
+          {showWorkflowSwitcher && (
             <select
               className="teamwork-select"
               aria-label={t("切换工作流")}
               value={currentWorkflow?.id ?? ""}
+              onFocus={() => { void refreshWorkflowChoices(); }}
+              onPointerDown={e => { if (e.button === 0) void refreshWorkflowChoices(); }}
+              onKeyDown={e => {
+                if ([" ", "Enter", "F4", "ArrowDown", "ArrowUp"].includes(e.key)) void refreshWorkflowChoices();
+              }}
               onChange={e => { const nextId = e.target.value; if (nextId) guardUnsaved(() => { void loadWorkflows(nextId); }); }}
             >
               {!currentWorkflow && <option value="">{t("未保存工作流")}</option>}
+              {missingCurrentChoice && <option value={currentWorkflow.id}>{currentWorkflow.name}</option>}
               {workflows.map(item => (
                 <option key={item.id} value={item.id}>
                   {item.name}
