@@ -2921,3 +2921,57 @@ test("Bus offline editing keeps focus and drafts while remote actions stay disab
     expect(f.errors).toEqual([]);
   } finally { await restored?.close(); await f.close(); }
 });
+
+test("the sidebar brand row renders the Flow · TW pill cleanly across themes and macOS overlay chrome", async ({ page }, info) => {
+  const f = await setup(page, []);
+  try {
+    const brand = page.locator(".host-workspace:not([hidden]) .app-shell > .sidebar > .brand");
+    const entry = brand.getByRole("button", { name: "打开 Team work", exact: true });
+    const create = brand.getByRole("button", { name: "新建", exact: true });
+    const wordmark = brand.locator(".wordmark");
+    await expect(entry).toBeVisible();
+    await expect(entry.locator(".teamwork-flow-glyph")).toBeVisible();
+    await expect(entry.locator(".teamwork-entry-divider")).toBeVisible();
+    await expect(entry.locator(".teamwork-entry-label")).toHaveText("TW");
+    await expect(entry.locator(".teamwork-entry-label")).toHaveAttribute("aria-hidden", "true");
+
+    const checkNoOverlap = async () => {
+      const [wmBox, entryBox, createBox, brandBox] = await Promise.all([
+        wordmark.boundingBox(),
+        entry.boundingBox(),
+        create.boundingBox(),
+        brand.boundingBox(),
+      ]);
+      expect(wmBox && entryBox && createBox && brandBox).toBeTruthy();
+      expect(wmBox!.x + wmBox!.width).toBeLessThanOrEqual(entryBox!.x + 0.5);
+      expect(entryBox!.x + entryBox!.width).toBeLessThanOrEqual(createBox!.x + 0.5);
+      expect(createBox!.x + createBox!.width).toBeLessThanOrEqual(brandBox!.x + brandBox!.width + 1);
+    };
+
+    await checkNoOverlap();
+    await page.screenshot({ path: info.outputPath("flow-tw-light.png"), animations: "disabled" });
+
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    await expect(entry).toHaveCSS("background-color", "rgb(28, 28, 28)");
+    await page.screenshot({ path: info.outputPath("flow-tw-dark.png"), animations: "disabled" });
+
+    await page.evaluate(() => { document.documentElement.dataset.palette = "cli"; });
+    await expect(entry).toHaveCSS("border-radius", "0px");
+    await expect(entry).toHaveCSS("box-shadow", "none");
+    await page.screenshot({ path: info.outputPath("flow-tw-cli.png"), animations: "disabled" });
+
+    await page.evaluate(() => {
+      document.documentElement.dataset.palette = "mono";
+      document.documentElement.dataset.theme = "light";
+      document.documentElement.dataset.windowChrome = "mac-overlay";
+    });
+    await checkNoOverlap();
+    const wmLeft = await wordmark.evaluate(node => node.getBoundingClientRect().left);
+    expect(wmLeft).toBeGreaterThanOrEqual(88);
+
+    await entry.click();
+    await expect(page.getByRole("region", { name: "Team work", exact: true })).toBeVisible();
+    await page.getByRole("region", { name: "Team work", exact: true }).getByRole("button", { name: "返回聊天", exact: true }).click();
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
