@@ -126,6 +126,13 @@ export class HubDatabase {
         // semantics, and physical message removal also removes the marker.
         if (!messageColumns.some(c => c.name === "auto_sealed_version")) await result.exec("ALTER TABLE messages ADD COLUMN auto_sealed_version INTEGER");
         if (!messageColumns.some(c => c.name === "teamwork_context_json")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_context_json TEXT");
+        if (!messageColumns.some(c => c.name === "teamwork_background")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_background INTEGER");
+        // Unreleased #619 builds stored the App background wait as this exact
+        // context value. Move it to its own column once; other values stay.
+        if (!await result.get("SELECT 1 FROM meta WHERE key='teamwork_background_v1'")) {
+          await result.run(`UPDATE messages SET teamwork_background=1, teamwork_context_json=NULL WHERE teamwork_context_json='{"policy":"client_background"}'`);
+          await result.run("INSERT INTO meta(key,value) VALUES('teamwork_background_v1','1')");
+        }
         if (!messageColumns.some(c => c.name === "history_json")) await result.exec("ALTER TABLE messages ADD COLUMN history_json TEXT");
         if (!messageColumns.some(c => c.name === "bot_source_json")) await result.exec("ALTER TABLE messages ADD COLUMN bot_source_json TEXT");
         if (!messageColumns.some(c => c.name === "discussion_json")) await result.exec("ALTER TABLE messages ADD COLUMN discussion_json TEXT");

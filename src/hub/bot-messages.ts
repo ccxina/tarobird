@@ -15,7 +15,7 @@ import { hashSecret, parsePublicKey, type HubAuth } from "./auth.js";
 import { HubError, type HubStore } from "./store.js";
 import type { HubAttachments } from "./attachments.js";
 import type { PrivateNetwork } from "./private-network.js";
-import { TEAMWORK_HANDOFF_PATH, teamworkAttestSchema, teamworkHandoffSchema } from "../client-protocol/teamwork-handoff.js";
+import { TEAMWORK_HANDOFF_PATH, teamworkAttestSchema, teamworkDispatchSchema, teamworkHandoffSchema } from "../client-protocol/teamwork-handoff.js";
 import { exchangeBotMessage } from "./bot-message-transport.js";
 import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, messageHostIdSchema, type BotMessageGrantsSnapshot, type CrossHostMessageGrantsSnapshot } from "../client-protocol/bot-message-grants.js";
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
@@ -505,6 +505,25 @@ export class BotMessages {
     });
   }
 
+  private async requireTeamworkRecipient(conversationId: string, targetBot: string): Promise<void> {
+    if (!await this.store.db.get("SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_type='bot' AND member_id=?", [conversationId, targetBot])) {
+      throw new HubError("teamwork_target_changed", 409);
+    }
+  }
+
+  async admitTeamworkDispatch(userId: string, raw: unknown, guard: Guard) {
+    const intent = teamworkDispatchSchema.parse(raw);
+    if (isBotControl(intent.text)) throw new HubError("teamwork_handoff_invalid", 400);
+    return this.store.sendMessage(userId, {
+      conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
+      attachments: intent.attachments, text: intent.text, teamworkBackground: true,
+    }, async () => {
+      await guard();
+      await this.store.requireOwner(userId);
+      await this.requireTeamworkRecipient(intent.conversationId, intent.targetBot);
+    });
+  }
+
   async admitTeamworkHandoff(userId: string, raw: unknown, guard: Guard): Promise<{ messageId: string }> {
     const { intent, proofs } = teamworkHandoffSchema.parse(raw);
     if (intent.targetKey !== this.auth.publicKey || proofs.length !== intent.sources.length || isBotControl(intent.text)) {
@@ -524,14 +543,13 @@ export class BotMessages {
     const result = await this.store.sendMessage(userId, {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
       attachments: intent.attachments, text: intent.text, botSource: passports[0]!.source, previewUrl: null,
+      ...(intent.waitForBackground ? { teamworkBackground: true as const } : {}),
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);
       // Recheck every edge inside the same transaction that creates the delivery.
       for (const p of passports) await this.allowed(p, intent.targetBot);
-      if (!await this.store.db.get("SELECT 1 FROM conversation_members WHERE conversation_id=? AND member_type='bot' AND member_id=?", [intent.conversationId, intent.targetBot])) {
-        throw new HubError("teamwork_target_changed", 409);
-      }
+      await this.requireTeamworkRecipient(intent.conversationId, intent.targetBot);
     });
     return { messageId: result.message.id };
   }

@@ -1,5 +1,6 @@
 /** English Host/Gateway/Core message catalog (Chinese source key -> English text). */
 export const HOST_EN = {
+  "未确认后台任务的最终结果。请在此对话查看任务进展或随后到达的结果，再决定是否重试此步骤。": "The background task's final result could not be confirmed. Check this conversation for progress or a later result before retrying this step.",
   "暂时无法确认 Antigravity 的模型预设。本轮未执行，请重新读取模型列表后重试。": "Antigravity presets could not be verified. Reload the model list and retry this turn.",
   "Antigravity 当前模型家族不提供所选强度。本轮未执行，请选择可用档位或恢复默认后重试。": "The current Antigravity model family does not offer the selected effort. Choose an available level or restore the default, then retry.",
   "请先在当前对话发送一条消息，再使用 OMP Fast Mode。": "Send a message in this conversation before using OMP Fast Mode.",

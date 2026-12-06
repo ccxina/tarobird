@@ -2,10 +2,13 @@ import type { CodexAdapter, EngineStreamEvent } from "../src/codex/adapter.js";
 import { backgroundTaskNotice } from "../src/client-protocol/background-task.js";
 import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
 import { blocksText, type CardElement, type Message } from "../src/client-protocol/index.js";
 import { notificationPreferencesSchema } from "../src/client-protocol/push.js";
 import { attachGateway } from "../src/gateway/service.js";
@@ -24,10 +27,15 @@ import { buildCoreConversationKey, stableCoreNumericId } from "../src/core/messa
 import { Bridge, type AccessStoreLike } from "../src/runtime/bridge.js";
 import { SessionManager } from "../src/runtime/session-manager.js";
 import { SessionStore } from "../src/state/session-store.js";
-import { anyRun } from "../src/client-protocol/run.js";
+import { anyRun, nativeRun, RUN_CAPABILITY } from "../src/client-protocol/run.js";
 import { RunJournal } from "../src/hub/run-journal.js";
 import { FileWorkflowStore } from "../src/state/file-workflow-store.js";
 import * as delivery from "../src/core/delivery.js";
+import { TeamworkOrchestrator } from "../client/src/teamwork/orchestrator.js";
+import type { TeamworkOrchestratorCallbacks } from "../client/src/teamwork/orchestrator.js";
+import { workflowConfig } from "../client/src/teamwork/storage.js";
+import { bootstrapTrusted, deviceFields, loginFor, testDevice } from "./helpers/pairing-invite.js";
+import { TEAMWORK_BACKGROUND_CAPABILITY } from "../src/client-protocol/teamwork-turn.js";
 
 it.each([false, true])("updates a late Claude answer receipt in place without another prompt or terminal revival (delayed send receipt: %s)", async (delayReceipt) => {
   let origin!: Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
@@ -113,12 +121,451 @@ beforeEach(async () => {
   hub = await HubServer.start({ stateDir: path.join(root, "hub") }); secret = randomBytes(32).toString("base64url");
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','Alpha',?)", [hashSecret(secret)]);
 });
-afterEach(async () => { await gateway?.disconnect(); gateway = undefined; await hub.close(); await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  await gateway?.disconnect();
+  gateway = undefined;
+  await hub.close();
+  // A detached report can finish writing its fixture journal while shutdown drains.
+  await rm(root, { recursive: true, force: true, maxRetries: 3 });
+});
 const until = async (check: () => Promise<boolean>) => { const end = Date.now() + 10_000; while (!await check()) { if (Date.now() > end) throw new Error("workflow_timeout"); await new Promise((resolve) => setTimeout(resolve, 20)); } };
 const options = () => ({ stateDir, botId: "alpha", secret, engine: "codex" as const, url: hub.instanceUrl.replace("http", "ws") + "/instance" });
 async function send(conversationId: string, text: string, clientMsgId: string) { await hub.store.sendMessage("owner", { conversationId, clientMsgId, text, attachments: [], mentions: ["alpha"] }); await until(async () => (await hub.store.pendingForBot("alpha")).length === 0); }
 function buttons(message: Message): CardElement[] { const walk = (elements: CardElement[]): CardElement[] => elements.flatMap((item) => [item, ...walk(item.children ?? [])]); return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((element) => element.type === "button") : []); }
 async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) { return gateway!.transport.onCall!("interaction", { receiptId, conversationId: message.conversationId, messageId: message.id, userId: "owner", actionId: button.actionId!, value: button.value ?? {}, values }); }
+
+it.each(["direct", "group"] as const)("admits an App Teamwork dispatch only from the owner and to the selected member (%s)", async type => {
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','Beta',?)", [hashSecret(secret)]);
+  const conversation = await hub.store.createConversation("owner", type === "group" ? ["alpha", "beta"] : ["alpha"],
+    "Teamwork dispatch", "teamwork_dispatch", { type });
+  await hub.store.db.run("INSERT INTO users VALUES('member','Member','member')");
+  const owner = testDevice("tw_authenticated_owner");
+  const member = testDevice("tw_authenticated_member");
+  await bootstrapTrusted(hub.auth, deviceFields(owner));
+  await bootstrapTrusted(hub.auth, deviceFields(member), "member");
+  const [ownerLogin, memberLogin] = await Promise.all([loginFor(hub.auth, owner), loginFor(hub.auth, member)]);
+  const dispatch = (token: string, targetBot: string) => fetch(`${hub.url}/api/teamworks/dispatch`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ conversationId: conversation.id, clientMsgId: "tw_dispatch_once", targetBot, text: "Run this step", attachments: [] }),
+  });
+  expect((await dispatch(memberLogin.token, "alpha")).status).toBe(403);
+  expect((await dispatch(ownerLogin.token, "other_bot")).status).toBe(409);
+  const sent = await dispatch(ownerLogin.token, "alpha");
+  expect(sent.status).toBe(200);
+  const receipt = await sent.json();
+  expect(await (await dispatch(ownerLogin.token, "alpha")).json()).toEqual(receipt);
+  const messages = (await hub.store.snapshot("owner", conversation.id)).messages;
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).not.toHaveProperty("teamworkBackground");
+  expect(messages[0]).not.toHaveProperty("teamworkTurn");
+  expect(await hub.store.pendingForBot("beta")).toEqual([]);
+  if (type === "group") {
+    expect(await hub.store.db.get("SELECT 1 AS posted FROM group_room_posts WHERE message_id=?", [receipt.messageId]))
+      .toEqual({ posted: 1 });
+    await hub.store.publishBotMessage("alpha", { conversationId: conversation.id, replyTo: receipt.messageId,
+      blocks: [{ type: "text", text: "@Beta Please review this result." }], status: "complete" });
+    await hub.store.acknowledgeDelivery("alpha", receipt.messageId);
+    await hub.groupHandoffs.localTurnSettled("alpha", receipt.messageId, { outcome: "completed" });
+    expect(await hub.store.pendingForBot("beta")).toMatchObject([{ authorType: "system", mentions: ["beta"] }]);
+  }
+});
+
+it.each([
+  "App workflow on older Host fast task with task API", "App workflow on older Host fast task without task API",
+  "App workflow on older Host fast task without journal", "App workflow on older Host fast task reviewed",
+  "App workflow on older Host fast task with empty review", "App workflow on older Host foreground",
+  "App workflow on older Host fast task reviewed with stale cache", "App workflow on older Host fast task with previous turn review",
+  "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
+  "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
+  "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
+] as const)("keeps a Claude background draft out of a two-node Teamwork handoff (%s)", async scenario => {
+  const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
+  const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    kill: () => { child.emit("close", 0); },
+  });
+  const started = vi.fn();
+  child.stdin.on("data", started);
+  const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null,
+    ...(scenario === "foreground sweep" ? { taskNotificationStartGraceMs: 5 } : {}),
+  });
+  const interim = "The command is still running. I will reply when it finishes.";
+  const deliverable = "Verified deliverable from the background operation.";
+  const readInputs: string[] = [];
+  let engineAnswered = false;
+  let appRun: ReturnType<TeamworkOrchestrator["start"]> | undefined;
+  let appOrchestrator: TeamworkOrchestrator | undefined;
+  let appCallbacks: TeamworkOrchestratorCallbacks | undefined;
+  const legacy = scenario.includes("older Host");
+  const fastLegacy = scenario.includes("fast task");
+  const staleCache = scenario.includes("stale cache") || scenario.includes("previous turn review");
+  const previousTurn = scenario.includes("previous turn review");
+  const reviewed = scenario.includes("task reviewed") || previousTurn;
+  let cachedForeground: Message[] | undefined;
+  const appRead = Promise.withResolvers<void>();
+  let legacyTaskRunning = true;
+  let taskReads = 0;
+  const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
+  try {
+    await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
+    gateway = await attachGateway({ ...options(), engine: "claude", runtime: createCoreServiceRuntime(), bridge: {
+      listTasks: async ({ conversationKey }) => {
+        expect(conversationKey).toBe(buildCoreConversationKey(author.id));
+        taskReads++;
+        return { supported: true, tasks: legacyTaskRunning
+          ? [{ id: "live_task", label: "Another pending report", kind: "shell", mode: "background", status: "running", canStop: true, updatedAt: Date.now() }]
+          : [] };
+      },
+      handleAuthorizedMessage: async input => {
+        if (input.conversationKey === buildCoreConversationKey(reader.id)) {
+          readInputs.push(input.text);
+          return { text: "Reader finished." };
+        }
+        const result = await adapter.sendUserMessage(fixtureSession, {
+          text: input.text, files: [], onEngineEvent: input.onEngineEvent, abortSignal: input.abortSignal,
+        });
+        engineAnswered = true;
+        return result;
+      },
+    } });
+    const workflow = await hub.teamworks.create("owner", { config: {
+      name: "Two-node fixture", questionPolicy: "auto_resolve",
+      nodes: [author, reader].map((conversation, index) => ({
+        id: index === 0 ? "author" : "reader", kind: "conversation", hostId: "local_fixture",
+        hostPublicKey: hub.auth.publicKey, hostName: "Fixture Host", botId: "alpha", botName: "Fixture Bot",
+        conversationId: conversation.id, x: index * 100, y: 0,
+      })),
+      edges: [{ id: "handoff", fromNodeId: "author", toNodeId: "reader" }],
+    } });
+    const ordinary = scenario === "ordinary chat";
+    if (scenario.startsWith("App workflow")) {
+      const device = testDevice("teamwork_app_owner");
+      await bootstrapTrusted(hub.auth, deviceFields(device));
+      const { token } = await loginFor(hub.auth, device);
+      const request = (route: string, init?: RequestInit) =>
+        fetch(hub.url + route, { ...init, headers: { Authorization: `Bearer ${token}` } });
+      const historyView = (messages: Message[]) => messages.map(message => {
+        const report = message.blocks.some(block => block.type === "card" && backgroundTaskNotice(block));
+        const otherTurn = previousTurn && (report || message.blocks.some(block => block.type === "file"));
+        return {
+          ...message,
+          ...(otherTurn ? { replyTo: "previous_input" } : {}),
+          blocks: message.blocks.map(block => {
+            if (block.type !== "card" || !backgroundTaskNotice(block)) return block;
+            const { scopedTask: _optional, ...extra } = block.extra ?? {};
+            return { ...block, extra };
+          }),
+        };
+      });
+      const connection = {
+        state: { status: "online", engineTasksAvailable: !scenario.includes("without task API"),
+          bots: [{ id: "alpha", engine: "claude" }],
+          hostCapabilities: legacy ? [RUN_CAPABILITY] : [TEAMWORK_BACKGROUND_CAPABILITY] },
+        send: (frame: Parameters<typeof hub.store.sendMessage>[1]) => hub.store.sendMessage("owner", frame),
+        http: async (route: string, init: RequestInit) => {
+          if (scenario.includes("without journal") && /^\/api\/messages\/[^/]+\/run\?/.test(route)) {
+            throw new Error("run_not_found");
+          }
+          const response = await request(route, init);
+          if (!response.ok) throw new Error(await response.text());
+          const value = await response.json();
+          return reviewed && route.startsWith(`/api/conversations/${author.id}/messages`)
+            ? { ...value, messages: historyView(value.messages) }
+            : value;
+        },
+        beginFileTransfer: () => () => undefined,
+        file: async (id: string) => {
+          const response = await request(`/api/attachments/${id}`);
+          if (!response.ok) throw new Error(await response.text());
+          return { blob: await response.blob(), dispose: () => undefined };
+        },
+        cache: { messages: async (id: string) => {
+          if (fastLegacy && id === author.id) await appRead.promise;
+          const messages = (await hub.store.snapshot("owner", id)).messages;
+          if (id === author.id && cachedForeground) return cachedForeground;
+          if (reviewed) return historyView(messages);
+          if (!scenario.includes("without journal")) return messages;
+          return messages.map(message => ({ ...message, blocks: message.blocks.map(block =>
+            block.type === "card" ? { ...block, extra: undefined } : block) }));
+        } },
+        subscribe: () => () => undefined,
+      };
+      const hosts = [{ host: { publicKey: hub.auth.publicKey, id: "local_fixture" }, connection }] as unknown as ReturnType<TeamworkOrchestratorCallbacks["getHosts"]>;
+      appOrchestrator = new TeamworkOrchestrator();
+      appCallbacks = { getHosts: () => hosts, onRunUpdate: () => undefined, onNodeConversationBound: () => undefined };
+      appRun = appOrchestrator.start({ workflowId: workflow.id, workflow: workflowConfig(workflow), goal: "Produce and consume one artifact",
+        callbacks: appCallbacks });
+      void appRun.catch(() => undefined);
+    }
+    const run = ordinary || appRun ? undefined : await hub.teamworkRunner.start("owner", workflow.id, { goal: "Produce and consume one artifact" });
+    if (ordinary) await hub.store.sendMessage("owner", { conversationId: author.id, clientMsgId: "ordinary_input", attachments: [],
+      text: "[TAROBIRD_TEAMWORK_AUTONOMOUS] run=fixture node=author policy=auto_resolve\nPlease run the command." });
+    const snapshot = async () => (await hub.teamworks.detail("owner", workflow.id)).runs.find(entry => entry.id === run?.id)!;
+    const replies = async () => (await hub.store.snapshot("owner", author.id)).messages.filter(message => message.authorType === "bot");
+    await until(async () => started.mock.calls.length > 0);
+    const frame = (data: object) => child.stdout.write(JSON.stringify({ session_id: fixtureSession, ...data }) + "\n");
+    const startTask = (taskId = "author-task", callId = "call-author") => frame({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: callId, task_type: "local_bash" });
+    const finishTask = (status: string, taskId = "author-task", callId = "call-author") => frame({ type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: callId, status, summary: "Command exited" });
+    const launch = (callId: string) => frame({ type: "assistant", message: { content: [
+      { type: "tool_use", id: callId, name: "Bash", input: { command: "sleep 90", run_in_background: true } },
+    ] } });
+    const assistantText = (text: string) => frame({ type: "assistant", message: { content: [{ type: "text", text }] } });
+    const completedOnce = async () => {
+      await vi.waitFor(async () => expect((await snapshot()).status).toBe("completed"), { timeout: 4_500 });
+      expect((await snapshot()).nodeStates.author?.fullOutput).toBe(deliverable);
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      expect(readInputs[0]).not.toContain(interim);
+    };
+    frame({ type: "system", subtype: "init" });
+    if (scenario === "App workflow on older Host foreground") {
+      frame({ type: "assistant", message: { content: [{
+        type: "tool_use", id: "foreground-only", name: "Bash", input: { command: "echo fixture" },
+      }] } });
+      frame({ type: "user", message: { content: [{
+        type: "tool_result", tool_use_id: "foreground-only", content: "fixture",
+      }] } });
+      assistantText(deliverable);
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+      expect((await appRun!).status).toBe("completed");
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      return;
+    }
+    launch("call-author");
+    if (scenario !== "late start") startTask();
+    if (scenario === "unconfirmed with late sibling") {
+      launch("call-sibling");
+      startTask("sibling-task", "call-sibling");
+    }
+    if (scenario === "foreground" || scenario === "foreground sweep") {
+      finishTask("completed");
+      assistantText(deliverable);
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+      await until(async () => engineAnswered);
+      if (scenario === "foreground sweep") {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        await adapter.getHistoryState(fixtureSession);
+      }
+      await completedOnce();
+      finishTask("completed");
+      frame({ type: "result", subtype: "success", is_error: false, result: deliverable,
+        task_id: "author-task", origin: { kind: "task-notification" } });
+      await adapter.destroy();
+      expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+      expect(readInputs).toHaveLength(1);
+      return;
+    }
+    if (scenario === "foreground stale stream") {
+      frame({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
+      finishTask("completed");
+      // Claude repeats the pre-receipt stream in its full assistant frame.
+    }
+    if (fastLegacy) {
+      assistantText(interim);
+      if (!staleCache) finishTask("completed");
+      frame({ type: "result", subtype: "success", is_error: false, result: interim });
+      await until(async () => engineAnswered);
+      // Delay the first App snapshot until the actual Host has persisted the
+      // terminal foreground card and its journal, after the command ended.
+      let foreground: Message | undefined;
+      await until(async () => {
+        foreground = (await replies()).find(reply => reply.status === "complete"
+          && reply.blocks.some(block => block.type === "card" && nativeRun(block)?.phase === "done"));
+        return !!foreground;
+      });
+      expect(foreground!.blocks.some(block => block.type === "card"
+        && block.elements.some(element => element.id === "run_background_note"))).toBe(staleCache);
+      const journal = await new RunJournal(hub.store).read("owner", foreground!.id, 0);
+      expect(journal.entries.map(entry => entry.name)).toContain("background_task_started");
+      if (staleCache) {
+        cachedForeground = (await hub.store.snapshot("owner", author.id)).messages;
+        finishTask("completed");
+      } else {
+        expect(journal.entries.map(entry => entry.name)).toContain("background_task_finished");
+      }
+      if (reviewed || scenario.includes("empty review")) {
+        frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+          type: "text", text: "<task-notification><task-id>author-task</task-id><status>completed</status></task-notification>",
+        }] } });
+        let reviewText: string | undefined;
+        if (reviewed) {
+          const workspace = path.join(stateDir, "workspace");
+          const file = path.join(workspace, "legacy-review.txt");
+          await mkdir(workspace, { recursive: true });
+          await writeFile(file, "Old Host reviewed file");
+          reviewText = `${deliverable}\n\n[send-file:${file}]`;
+          assistantText(reviewText);
+        }
+        frame({ type: "result", subtype: "success", is_error: false, task_id: "author-task",
+          ...(reviewText ? { result: reviewText } : {}), origin: { kind: "task-notification" } });
+        await until(async () => (await replies()).some(reply => reply.status === "complete" &&
+          reply.blocks.some(block => block.type === "card" && backgroundTaskNotice(block)?.status === "done")));
+        if (reviewed) await until(async () => (await replies()).some(reply =>
+          reply.replyTo === foreground!.replyTo && reply.blocks.some(block => block.type === "file")));
+      }
+      appRead.resolve();
+      const result = await appRun!;
+      if (reviewed && !previousTurn) {
+        expect(result.status).toBe("completed");
+        expect(result.nodeStates.author?.roundsCompleted).toBe(1);
+        expect(started).toHaveBeenCalledTimes(1);
+        expect(readInputs).toHaveLength(1);
+        expect(readInputs[0]).toContain(deliverable);
+        expect(readInputs[0]).not.toContain(interim);
+        const message = (await hub.store.snapshot("owner", reader.id)).messages.find(item => item.authorType === "user");
+        const files = message?.blocks.filter(block => block.type === "file");
+        expect(files).toHaveLength(1);
+        const file = await hub.attachments.download({ userId: "owner" }, files![0]!.attachmentId!);
+        expect(await readFile(file.path, "utf8")).toBe("Old Host reviewed file");
+      } else {
+        expect(readInputs).toEqual([]);
+        expect(result.status).toBe("failed");
+        expect(result.nodeStates.author?.error).toContain("尚未交付给下游");
+        if (scenario.endsWith("fast task with task API")) {
+          await expect(appOrchestrator!.retryNode({
+            workflow: workflowConfig(workflow), run: result, nodeId: "author", callbacks: appCallbacks!,
+          })).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+        }
+      }
+      return;
+    }
+    assistantText(interim);
+    frame({ type: "result", subtype: "success", is_error: false, result: interim });
+    await until(async () => engineAnswered);
+    if (appRun) {
+      // The App polls at 1.2s. Show it the foreground boundary before releasing the review.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      expect(readInputs).toEqual([]);
+      if (scenario === "App workflow on older Host") {
+        const blocked = await appRun;
+        expect(blocked.status).toBe("failed");
+        expect(blocked.nodeStates.author?.error).toContain("未确认后台任务的最终结果");
+        const retry = () => appOrchestrator!.retryNode({ workflow: workflowConfig(workflow), run: blocked, nodeId: "author", callbacks: appCallbacks! });
+        await expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+        finishTask("completed");
+        frame({ type: "result", subtype: "success", is_error: false, result: deliverable, origin: { kind: "task-notification" } });
+        await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
+        expect(readInputs).toEqual([]);
+        await expect(retry()).rejects.toThrow("teamwork_previous_turn_unconfirmed");
+        legacyTaskRunning = false;
+        const priorInputs = started.mock.calls.length;
+        const retried = retry();
+        void retried.catch(() => undefined);
+        await Promise.race([retried, until(async () => started.mock.calls.length > priorInputs)]);
+        assistantText(deliverable);
+        frame({ type: "result", subtype: "success", is_error: false, result: deliverable });
+        await retried;
+        expect(blocked.status).toBe("completed");
+        expect(taskReads).toBe(2);
+        expect(readInputs).toHaveLength(1);
+        expect(readInputs[0]).toContain(deliverable);
+        return;
+      }
+      if (scenario === "App workflow without a confirmed review") {
+        finishTask("completed");
+        frame({ type: "result", subtype: "success", is_error: false, result: "", origin: { kind: "task-notification" } });
+        const blocked = await appRun;
+        expect(blocked.status).toBe("failed");
+        expect((await replies()).some(message => blocksText(message.blocks).includes("final result could not be confirmed"))).toBe(true);
+        expect(readInputs).toEqual([]);
+        return;
+      }
+      const workspace = path.join(stateDir, "workspace");
+      await mkdir(workspace, { recursive: true });
+      const artifact = path.join(workspace, "review.txt");
+      await writeFile(artifact, "reviewed artifact");
+      finishTask("completed");
+      const result = `${deliverable}\n\n[send-file:${artifact}]`;
+      frame({ type: "result", subtype: "success", is_error: false, result, origin: { kind: "task-notification" } });
+      const completed = await appRun;
+      expect(completed.status).toBe("completed");
+      expect(completed.nodeStates.author?.fullOutput).toContain(deliverable);
+      expect(readInputs).toHaveLength(1);
+      expect(readInputs[0]).toContain(deliverable);
+      expect(readInputs[0]).not.toContain(interim);
+      const inputs = (await hub.store.snapshot("owner", reader.id)).messages.filter(message => message.authorType === "user");
+      expect(inputs).toHaveLength(1);
+      const files = inputs[0]!.blocks.filter(block => block.type === "file");
+      expect(files).toMatchObject([{ name: "review.txt" }]);
+      const saved = await hub.attachments.download({ userId: "owner" }, files[0]!.attachmentId!);
+      expect(await readFile(saved.path, "utf8")).toBe("reviewed artifact");
+      return;
+    }
+    if (scenario === "reviewed" || scenario === "late start" || scenario === "foreground stale stream") {
+      // Give the Hub time to observe a premature ACK before releasing Claude's review.
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      expect((await snapshot()).nodeStates.author?.status).toBe("running");
+      expect(readInputs).toEqual([]);
+    }
+    if (ordinary) {
+      await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
+      expect((await replies()).some(message => blocksText(message.blocks).includes(interim))).toBe(true);
+    }
+    if (scenario === "late start") startTask();
+    if (scenario === "stopped") {
+      const inputId = (await snapshot()).nodeStates.author?.lastInputMessageId;
+      if (!inputId) throw new Error("Expected the author node's input before stopping");
+      expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, {})).toMatchObject({ status: "stopped" });
+      expect(await gateway.transport.onCall!("stop", { conversationId: author.id, messageId: inputId })).toEqual({ stopped: true });
+      await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
+    }
+    if (scenario === "restarted") {
+      const port = Number(new URL(hub.instanceUrl).port);
+      await hub.close();
+      hub = await HubServer.start({ stateDir: path.join(root, "hub"), port });
+      expect(await snapshot()).toMatchObject({ status: "failed", error: "teamwork_hub_interrupted" });
+    }
+
+    if (scenario !== "foreground stale stream") {
+      finishTask(scenario === "failed reviewed" ? "failed" : scenario === "stopped reviewed" ? "stopped" : "completed");
+    }
+    if (scenario === "reviewed") {
+      frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "collect", name: "TaskOutput", input: { task_id: "author-task" } }] } });
+      frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "collect", content: "<task_id>author-task</task_id><status>completed</status>" }] } });
+      expect((await snapshot()).nodeStates.author?.status).toBe("running");
+    }
+    const unconfirmed = scenario === "unconfirmed" || scenario === "unconfirmed with late sibling" || scenario === "review engine error";
+    if (scenario === "review engine error") {
+      const acknowledge = hub.store.acknowledgeDelivery.bind(hub.store);
+      vi.spyOn(hub.store, "acknowledgeDelivery").mockImplementation(async (...args) => {
+        if (args[2]?.outcome === "incomplete") await new Promise(resolve => setTimeout(resolve, 1800));
+        return acknowledge(...args);
+      });
+    }
+    frame({ type: "result", subtype: "success", is_error: scenario === "review engine error",
+      result: scenario === "review engine error" ? "The review could not finish." : unconfirmed ? "" : deliverable,
+      origin: { kind: "task-notification" } });
+    if (scenario === "reviewed" || scenario === "late start" || scenario === "failed reviewed" || scenario === "stopped reviewed" || scenario === "foreground stale stream") {
+      await completedOnce();
+    } else if (unconfirmed) {
+      await until(async () => (await snapshot()).status === "failed");
+      expect((await snapshot()).nodeStates.author).toMatchObject({ error: "bot_turn_incomplete" });
+      expect((await replies()).some(message => blocksText(message.blocks).includes("final result could not be confirmed"))).toBe(true);
+      if (scenario === "unconfirmed with late sibling") {
+        finishTask("completed", "sibling-task", "call-sibling");
+        frame({ type: "result", subtype: "success", is_error: false, result: deliverable,
+          task_id: "sibling-task", origin: { kind: "task-notification" } });
+        await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
+        expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+        expect((await snapshot()).status).toBe("failed");
+      }
+      expect(readInputs).toEqual([]);
+      return;
+    } else {
+      await until(async () => (await replies()).some(message => blocksText(message.blocks).includes(deliverable)));
+      if (run) expect((await snapshot()).status).toBe(scenario === "stopped" ? "stopped" : "failed");
+      expect(readInputs).toEqual([]);
+    }
+    expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+  } finally {
+    appOrchestrator?.stop();
+    appRead.resolve();
+    await appRun?.catch(() => undefined);
+    await adapter.destroy();
+  }
+}, 15_000);
 
 it.each(["confirm", "cancel", "unsupported"] as const)("honors restart decision %s and preserves queued messages", async decision => {
   const chat = await hub.store.createConversation("owner", ["alpha"], "Restart fixture", "direct");

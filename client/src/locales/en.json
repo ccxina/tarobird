@@ -7973,6 +7973,7 @@
   "上一轮 Bot 回复尚未确认结束，暂不能重试。": "The previous Bot reply could not be confirmed as finished. Retry is unavailable.",
   "运行状态已变化，请查看最新运行记录后重试。": "The run has changed. Check the latest run before retrying.",
   "工作流已更新，请重新打开后重试。": "The workflow has changed. Reopen it before retrying.",
+  "未确认后台任务的最终结果。尚未交付给下游，请在节点对话中查看结果。": "The background result could not be confirmed. Nothing was handed off. Check this node's conversation for the result.",
   "节点重试失败（{0}）": "Node retry failed ({0})",
   "从此节点开始连线": "Connect from this node",
   "选择目标节点，按 Enter 完成连线，或按 Esc 取消。": "Focus the target node and press Enter to connect, or press Esc to cancel.",

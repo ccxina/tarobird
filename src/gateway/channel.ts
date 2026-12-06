@@ -122,7 +122,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
     this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped) => {
-      const { teamworkTurn, groupSchedule, ...message } = deliveryMessage;
+      const { teamworkTurn, teamworkBackground, groupSchedule, ...message } = deliveryMessage;
       if (this.shouldDeferNewInput?.()) return;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
       // Only an explicit Host delivery can create one of these scopes. A
@@ -218,6 +218,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           const taskBinding = turnContext.groupTaskBinding;
           const incoming = this.incoming(message, conversation, taskBinding ? { workspacePath: groupSession?.workspacePath ?? taskBinding.workspacePath } : boundGroupSession ? { workspacePath: sessionWorkspace } : undefined, taskBinding);
           if (teamworkTurn) incoming.teamworkTurn = teamworkTurn;
+          if (teamworkBackground) incoming.teamworkBackground = true;
           // A discussion input is addressed to this Bot by the Hub. Its engine
           // text is the user's topic; the topic message is the reference parent
           // for attachments only, not a quoted reply context.

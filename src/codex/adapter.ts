@@ -475,6 +475,8 @@ type UnscopedEngineStreamEvent =
       type: "result";
       text: string;
       sessionId?: string;
+      /** Owned background tasks answered by this foreground result. Lifecycle notifications may still follow. */
+      foregroundTaskIds?: string[];
     }
   | {
       /** A Claude background task (run_in_background shell / subagent) was
@@ -484,6 +486,7 @@ type UnscopedEngineStreamEvent =
       type: "background_task_started";
       origin?: "bound" | "unattributed";
       taskId: string;
+      toolUseId?: string;
       sessionId?: string;
       description?: string;
     }
@@ -519,6 +522,10 @@ type UnscopedEngineStreamEvent =
       outputFile?: string;
       /** True when this notification is being promoted into the active turn's final answer. */
       settlesCurrentTurn?: boolean;
+      /** A successful native review supplied actual answer text, with no fallback summary. */
+      reviewedAnswer?: boolean;
+      /** The foreground model read the terminal task output before writing its answer. */
+      collectedByTurn?: boolean;
       /** Persist lifecycle state but do not render or deliver this internal transition to the user. */
       suppressUserDelivery?: boolean;
     };

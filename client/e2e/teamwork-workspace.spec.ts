@@ -285,6 +285,30 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     expect(errors).toEqual([]);
   });
 
+  test("stops a Claude node on an old Host whose run journal is missing and hands nothing downstream", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.addEventListener("teamwork-fixture-send", event => {
+        const sends = JSON.parse(document.documentElement.dataset.fixtureSends ?? "[]") as string[];
+        sends.push((event as CustomEvent<string>).detail);
+        document.documentElement.dataset.fixtureSends = JSON.stringify(sends);
+      });
+    });
+    // The reviewer asks for changes: with a confirmed result the return edge would hand work back to the architect.
+    await page.goto(`${baseUrl}?liveRun=1&reviewVerdict=changes&runJournal=missing`);
+    await expect(page.locator(".teamwork-node")).toHaveCount(2);
+    await page.getByLabel("Team work 总任务目标").fill("Old Host without a run journal");
+    await page.getByRole("button", { name: "开始执行" }).click();
+    await expect(page.locator(".teamwork-node.is-failed")).toHaveCount(1, { timeout: 10_000 });
+    await expect(page.locator(".teamwork-node.is-failed")).toContainText("Claude 构建审阅");
+    await expect(page.getByRole("button", { name: "开始执行" })).toBeVisible();
+    await page.getByRole("button", { name: /运行与假设/ }).click();
+    const drawer = page.getByRole("complementary", { name: "运行状态与自动假设审阅" });
+    await expect(drawer.getByText(/未确认后台任务的最终结果/).first()).toBeVisible();
+    await expect(drawer.getByText(/Windows 构建有 2 项测试失败/)).toHaveCount(0);
+    // The return edge is the Claude node's only downstream: no second turn reaches the architect.
+    expect(JSON.parse(await page.locator("html").getAttribute("data-fixture-sends") ?? "[]")).toEqual(["conv_arch", "conv_build"]);
+  });
+
   test("Watch forwards the group owner's final reply and delivers the next reply after the target is free", async ({ page }) => {
     await page.addInitScript(() => {
       window.addEventListener("teamwork-watch-handoff", event => {

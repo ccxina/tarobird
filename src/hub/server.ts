@@ -58,6 +58,7 @@ import { BOT_MESSAGE_STEER_CAPABILITY, botMessageSteeringCommandSchema } from ".
 import { HubAgentBuses } from "./agent-bus.js";
 import { HubTeamworkWorkflows } from "./teamwork.js";
 import { TEAMWORK_CAPABILITY } from "../client-protocol/teamwork.js";
+import { TEAMWORK_BACKGROUND_CAPABILITY } from "../client-protocol/teamwork-turn.js";
 import { HubTeamworkRunner } from "./teamwork-runner.js";
 import { HubGroupDiscussions } from "./group-discussions.js";
 import { HubCrossHostGroups, MAX_GROUP_MAIL_REQUEST_BYTES } from "./group-cross-host.js";
@@ -1438,7 +1439,7 @@ export class HubServer {
           if (client.capabilities.includes("management.v1")) {
             const user = await this.store.user(session.userId);
             const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
-            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY],
+            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY],
               uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations: [], avatars: [] });
             client.readySent = true; client.syncing = false;
             client.pendingPublications.length = 0; client.pendingSync.clear();
@@ -1463,7 +1464,7 @@ export class HubServer {
           const user = await this.store.user(session.userId);
           const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
           const avatars = await this.avatars.list(session.userId, session);
-          await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY], uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), avatars });
+          await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY], uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), avatars });
           while (client.pendingPublications.length) await this.sendClient(client, client.pendingPublications.shift());
           client.readySent = true;
           if (client.capabilities.includes(CONVERSATION_SYNC_CAPABILITY)) {
@@ -4641,6 +4642,13 @@ export class HubServer {
         const removed = await this.agentBuses.remove(userId, workspaceId, await this.jsonBody(req), validateInQueue);
         await this.store.audit("agent_bus.deleted", session.deviceId, { workspaceId });
         await reply(200, removed); return;
+      }
+      if (req.method === "POST" && route === "/api/teamworks/dispatch") {
+        await requireOwner();
+        const { message, titledConversation } = await this.botMessages.admitTeamworkDispatch(userId, await this.jsonBody(req), validateInQueue);
+        if (titledConversation) await this.broadcastConversation(titledConversation, client => client.conversationIds.has(titledConversation.id));
+        await reply(200, { messageId: message.id });
+        return;
       }
       if (req.method === "POST" && (route === "/api/teamworks/attest" || route === "/api/teamworks/handoff")) {
         await requireOwner();

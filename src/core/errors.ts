@@ -15,6 +15,7 @@ import { EngineRecoveryBudgetError, EngineRecoveryExhaustedError, EngineRecovery
 import { DeepSeekHarnessRunFailure } from "../codex/deepseek-harness-failure.js";
 import { DeepSeekHarnessRpcError } from "../codex/deepseek-harness-protocol.js";
 import { EngineRetryableError } from "../codex/turn-retry.js";
+import { TeamworkBackgroundAnswerError } from "./teamwork-background-answer.js";
 
 const ATTACHMENT_KIND_KEYS: Record<string, string> = {
   image: "图片",
@@ -100,6 +101,7 @@ function renderCoreErrorText(
   phase: "prepare" | "engine" | "tool",
   locale: Locale,
 ): string {
+  if (error instanceof TeamworkBackgroundAnswerError) return hostT(locale, "未确认后台任务的最终结果。请在此对话查看任务进展或随后到达的结果，再决定是否重试此步骤。");
   if (error instanceof ClaudeTurnWorkspaceUnavailableError) return hostT(locale, "为恢复 Claude 会话选用的工作区不可用。请恢复原文件夹或修复主机对已配置文件夹的访问权限，然后重试。如需使用其他文件夹，请选择有效的工作区新建对话，再用 /resume 绑定同一个 Claude 会话。");
   if (error instanceof SessionHistoryPendingError) return hostT(locale, "上一次历史操作的结果尚未确认，请先在会话历史操作中核对结果，再继续。对话和文件已保留。");
   if (error instanceof EngineHistoryBusyError) return hostT(locale, "会话历史操作仍在处理中，请等待结果确认后再发送消息。");
