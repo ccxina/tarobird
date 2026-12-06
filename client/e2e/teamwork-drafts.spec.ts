@@ -50,6 +50,76 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await server.close(); });
 
+const unsavedDraftMessage = "草稿未保存，输入内容仍在编辑器中。";
+const oldHostSuggestion = "如果主机版本较旧，请更新主机后再保存。";
+
+test("draft goal save rejection keeps the new draft open and unsaved", async ({ page }) => {
+  const deliveries = await observeDispatch(page);
+  await page.goto(`${baseUrl}?blank=1&draftSaveError=legacy`);
+  const save = page.getByRole("button", { name: "保存", exact: true });
+  const name = page.getByRole("textbox", { name: "工作流名称" });
+  await name.fill("模拟工作流");
+  await goalField(page).fill(draftGoal);
+  await expect(save).toBeEnabled();
+  await save.press("Enter");
+
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText(unsavedDraftMessage);
+  await expect(alert).toContainText(oldHostSuggestion);
+  await expect(alert).toContainText("离开前可先复制总目标留存。");
+  await expect(goalField(page)).toHaveValue(draftGoal);
+  await expect(name).toHaveValue("模拟工作流");
+  await expect(save).toBeEnabled();
+  await expect(page.getByText("Team work 草稿已保存", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Team work 工作流已保存", { exact: true })).toHaveCount(0);
+  expect(await deliveries()).toEqual([]);
+});
+
+test("draft goal save preserves a legacy goal-free save and blocks leaving after a rejected update", async ({ page }) => {
+  await page.goto(`${baseUrl}?blank=1&draftSaveError=legacy`);
+  const name = page.getByRole("textbox", { name: "工作流名称" });
+  await name.fill("模拟工作流");
+  await page.getByRole("button", { name: "保存", exact: true }).press("Enter");
+  await expect(page.getByText("Team work 工作流已保存", { exact: true })).toBeVisible();
+  await expect(goalField(page)).toHaveValue("");
+
+  await name.fill("模拟工作流修改");
+  await goalField(page).fill(draftGoal);
+  await page.getByRole("button", { name: "返回聊天" }).press("Enter");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "保存并离开" }).press("Enter");
+  await expect(dialog.getByRole("alert")).toContainText(unsavedDraftMessage);
+  await expect(page.getByTestId("closed-state")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "继续编辑" }).press("Enter");
+  await expect(name).toHaveValue("模拟工作流修改");
+  await expect(goalField(page)).toHaveValue(draftGoal);
+  await expect(page.getByRole("button", { name: "保存", exact: true })).toBeEnabled();
+});
+
+test("draft goal save still persists a goal-only draft when accepted by the Host", async ({ page }) => {
+  await page.goto(`${baseUrl}?blank=1`);
+  await goalField(page).fill(draftGoal);
+  await page.getByRole("button", { name: "保存", exact: true }).press("Enter");
+  await expect(page.getByText("Team work 草稿已保存", { exact: true })).toBeVisible();
+  await page.getByTestId("remount").press("Enter");
+  await expect(goalField(page)).toHaveValue(draftGoal);
+  await expect(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+});
+
+for (const { name, error, goal, message } of [
+  { name: "goal-free validation error", error: "invalid", goal: "", message: "invalid_request" },
+  { name: "workflow limit", error: "limit", goal: draftGoal, message: "teamwork_limit" },
+]) {
+  test(`draft goal save retains the ordinary message for a ${name}`, async ({ page }) => {
+    await page.goto(`${baseUrl}?blank=1&draftSaveError=${error}`);
+    await page.getByRole("textbox", { name: "工作流名称" }).fill("模拟工作流");
+    await goalField(page).fill(goal);
+    await page.getByRole("button", { name: "保存", exact: true }).press("Enter");
+    await expect(page.getByRole("alert")).toHaveText(message);
+    await expect(goalField(page)).toHaveValue(goal);
+  });
+}
+
 test("saves the reported cycle and goal, then runs after a bounded repair", async ({ page }, info) => {
   const deliveries = await observeDispatch(page);
   await page.goto(`${baseUrl}?blank=1&draftFixture=1`);
