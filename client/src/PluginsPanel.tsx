@@ -89,6 +89,12 @@ export function PluginGlyph({ icon, fallbackIcon, size = 18 }: { icon?: string; 
   }
 }
 
+/** An installed plugin's glyph for one of its panels or tabs: the
+ * contribution's own icon, else the plugin's, else the generic puzzle. */
+export function InstalledPluginGlyph({ plugin, contributionId, size = 18 }: { plugin?: InstalledPluginRecord; contributionId?: string; size?: number }) {
+  return <PluginGlyph icon={plugin?.manifest.contributions.find(item => item.id === contributionId)?.icon} fallbackIcon={plugin?.manifest.icon} size={size}/>;
+}
+
 function PluginArtBadge({ icon, size = "md" }: { icon: PluginIcon; size?: "sm" | "md" | "lg" }) {
   const glyphSize = size === "lg" ? 26 : size === "sm" ? 18 : 20;
   return (

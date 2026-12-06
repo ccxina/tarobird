@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef } from "react";
-import { ChevronLeft, Puzzle, X } from "lucide-react";
+import { ChevronLeft, X } from "lucide-react";
 import type { InstalledPluginRecord, PluginRegistry } from "./plugin-registry.js";
 import type { HubConnection } from "./connection.js";
 import { PluginSandboxFrame } from "./PluginSandboxFrame.js";
+import { InstalledPluginGlyph } from "./PluginsPanel.js";
 import { useBackAction } from "./back-navigation.js";
 import { t, useLocale } from "./i18n.js";
 import "./plugins.css";
@@ -11,6 +12,7 @@ import "./plugins.css";
  * Uses a native modal `<dialog>` with safe-area insets and Android Back / Escape handling. */
 export function MobilePluginSheet({
   plugin,
+  contributionId,
   title,
   registry,
   connection,
@@ -18,6 +20,8 @@ export function MobilePluginSheet({
   close,
 }: {
   plugin: InstalledPluginRecord;
+  /** Picks the panel's own icon when the plugin declares one per panel. */
+  contributionId?: string;
   title: string;
   registry: PluginRegistry;
   connection?: HubConnection;
@@ -63,7 +67,7 @@ export function MobilePluginSheet({
           <ChevronLeft size={22}/>
         </button>
         <div className="plugin-mobile-sheet-title">
-          <Puzzle size={16} aria-hidden="true"/>
+          <InstalledPluginGlyph plugin={plugin} contributionId={contributionId} size={16}/>
           <h2>{title}</h2>
         </div>
         <button type="button" className="icon-button" aria-label={t("关闭插件面板")} onClick={close}>
