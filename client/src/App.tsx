@@ -331,14 +331,14 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const [manage, setManage] = useState(false); const [operations, setOperations] = useState(false); const [resourcesOpen, setResourcesOpen] = useState(false); const resourcesDialogId = useId(); const resourcesTriggerRef = useRef<HTMLButtonElement>(null); const resourcesReturnFocus = useRef<HTMLButtonElement | null>(null); const [pins, setPins] = useState<string[]>([]); const [globalPins, setGlobalPins] = useState<string[]>([]);
   const [settings, setSettings] = useState(false); const [settingsSection, setSettingsSection] = useState<"general" | "notifications" | "connection" | "screen" | "devices" | "pairing" | "workbench">("general"); const [sidebar, setSidebar] = useState(() => matchMedia("(max-width:760px)").matches);
   const [localSidebarCollapsed, setLocalSidebarCollapsed] = useState(false);
-  const [narrowDesktop, setNarrowDesktop] = useState(() => matchMedia("(min-width:761px) and (max-width:1100px)").matches);
-  useEffect(() => {
-    const query = matchMedia("(min-width:761px) and (max-width:1100px)");
-    const sync = () => setNarrowDesktop(query.matches);
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
-  }, []);
+  const narrowDesktop = useSyncExternalStore(
+    useCallback((notify: () => void) => subscribeMediaQuery("(min-width:761px) and (max-width:1100px)", notify), []),
+    () => matchMedia("(min-width:761px) and (max-width:1100px)").matches,
+  );
+  const shortViewport = useSyncExternalStore(
+    useCallback((notify: () => void) => subscribeMediaQuery("(max-height:480px)", notify), []),
+    () => matchMedia("(max-height:480px)").matches,
+  );
   const wideSidebarCollapsed = !pane && !phone && (shell?.sidebarCollapsed ?? localSidebarCollapsed);
   const toggleWideSidebar = shell?.toggleSidebar ?? (() => setLocalSidebarCollapsed(old => !old));
   const [localMobileTab, setLocalMobileTab] = useState<MobileTab>("messages");
@@ -673,7 +673,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const historyVisible = chatVisible && !(workbenchVisible && workbenchExpanded);
   const openWorkbench = useCallback(async () => {
     pane?.expandForWorkbench();
-    setDetails(false); closeSearch(); setRightMode("workbench");
+    // A portrait launch can leave the mobile inbox selected behind the wide chat.
+    setSidebar(false); setDetails(false); closeSearch(); setRightMode("workbench");
     return workbench.ensure();
   }, [workbench.ensure, closeSearch, pane?.expandForWorkbench, setRightMode]);
   const reportWorkbenchOpenError = useCallback((cause: unknown) => {
@@ -697,6 +698,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       await waitForDesignSurface(workbenchId, opened.target.tabId!, check, signal);
       return opened;
     });
+  const closeWorkbench = () => { designOpener.revoke(); setRightMode("side"); };
   useEffect(() => {
     if (rightMode === "workbench" && workbenchEligible) void workbench.ensure().catch(reportWorkbenchOpenError);
   }, [rightMode, workbenchEligible, workbench.ensure, reportWorkbenchOpenError]);
@@ -2272,7 +2274,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     visible && chatVisible && !searchResults && !!selected && !current?.archived && !group?.archived && !connection.isReadOnly && uploadProgress === undefined && !sending && !deletion.active,
     addFiles, reason => setAttachmentDropError(reason === "directory" ? t("暂不支持拖入文件夹，请选择其中的文件。") : dropDisabledMessage),
     { windowFallback: !pane, label: current?.title, disabledMessage: dropDisabledMessage });
-  const workbenchButton = !pane && workbenchEligible && <button ref={workbenchTrigger} className="icon-button workbench-trigger" aria-label={t("工作台")} title={t("工作台")} aria-expanded={workbenchVisible} aria-controls={workbenchId} onClick={() => { if (workbenchVisible) { designOpener.revoke(); setRightMode("side"); } else void openWorkbench().catch(reportWorkbenchOpenError); }}><Monitor size={18}/></button>;
+  const workbenchButton = !pane && workbenchEligible && <button ref={workbenchTrigger} className="icon-button workbench-trigger" aria-label={t("工作台")} title={t("工作台")} aria-expanded={workbenchVisible} aria-controls={workbenchId} onClick={() => { if (workbenchVisible) closeWorkbench(); else void openWorkbench().catch(reportWorkbenchOpenError); }}><Monitor size={18}/></button>;
   const openPluginContribution = (pluginId: string, contributionId: string, kind: "workbench-item" | "side-panel", title: string) => {
     if (!pluginRuntimeAvailable) {
       setError(t("此设备暂不支持插件运行。"));
@@ -2509,14 +2511,24 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const detailsVisible = Boolean(details && current && chatVisible && !searching);
   const detailsHideSidebar = groupedActions && narrowDesktop && detailsVisible;
   const workspaceHidesSidebar = narrowDesktop && workspaceVisible;
-  const sidebarEffectivelyCollapsed = wideSidebarCollapsed || detailsHideSidebar || workspaceHidesSidebar;
+  // With three columns on a short Android window, wrapped chat controls crowd out the composer.
+  const shortAndroidLayout = narrowDesktop && shortViewport && nativePlatform() === "android";
+  const dockedPanelHidesSidebar = shortAndroidLayout && (workbenchVisible && !workbenchExpanded || filesVisible);
+  const panelHidesSidebar = workspaceHidesSidebar || dockedPanelHidesSidebar;
+  const sidebarEffectivelyCollapsed = wideSidebarCollapsed || detailsHideSidebar || panelHidesSidebar;
   const handleWideSidebarToggle = () => {
     if (workspaceHidesSidebar) {
+      const covered = workspaceCovers.current.get(rightModeScope);
       closeWorkspace();
-      // The rail's automatic collapse can coexist with the user's own collapse.
-      if (!wideSidebarCollapsed) return;
+      // Expanding the directory must not reveal a second panel that hides it again.
+      if (shortAndroidLayout && (covered === "workbench" || covered === "files")) setRightMode("side");
+    } else if (dockedPanelHidesSidebar) {
+      if (workspaceOpen) closeWorkspace();
+      if (workbenchVisible) closeWorkbench();
+      else { setFilesFocus(undefined); setRightMode("side"); }
     }
-    toggleWideSidebar();
+    // Automatic collapse and the user's own collapse are independent.
+    if (!panelHidesSidebar || wideSidebarCollapsed) toggleWideSidebar();
   };
   const sidebarToggleLabel = sidebarEffectivelyCollapsed ? t("展开侧栏") : t("收起侧栏");
   const sidebarToggleButton = groupedActions && !detailsHideSidebar ? <button type="button" className="icon-button sidebar-toggle" aria-expanded={!sidebarEffectivelyCollapsed} aria-label={sidebarToggleLabel} title={sidebarToggleLabel} onClick={handleWideSidebarToggle}>{sidebarEffectivelyCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button> : null;
@@ -2719,7 +2731,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   </main>
   {terminalEligible && <TerminalPanel connection={connection} conversationId={selected} hostName={hostName} visible={terminalVisible && sideWindowLayout !== "pending"} close={() => setRightMode("side")} onUnauthorized={() => setTerminalAccess({ connection, allowed: false })}/>}
   {screenOpened && <RemoteScreenPanel connection={connection} hostName={hostName} visible={screenVisible && (!!pane || sideWindowLayout !== "pending")} close={closeScreen} openSettings={() => { setSettingsFromMenu(false); setSettingsSection("screen"); setSettings(true); }}/> }
-  {workbench.controller ? <Suspense fallback={workbenchLoading}><Workbench id={workbenchId} compact={!!pane && paneWorkbenchCompact} controller={workbench.controller} pluginRegistry={activePluginRegistry ?? undefined} visible={workbenchVisible && (phone || sideWindowLayout !== "pending")} phone={phone} onManageFiles={() => { setSettingsFromMenu(false); setSettingsSection("workbench"); setSettings(true); }} onOpenPlugins={() => setPluginsOpen(true)} onAnnotate={annotateWorkbench} onDesignCompose={composeDesign} onCompose={dispatchWidgetCompose} onRequestInstallPlugin={(pluginId) => { setPluginInstallId(pluginId); setPluginsOpen(true); }} onClose={() => { designOpener.revoke(); setRightMode("side"); workbenchTrigger.current?.focus({preventScroll:true}); }}/></Suspense> : !phone && !pane ? workbenchLoading : null}
+  {workbench.controller ? <Suspense fallback={workbenchLoading}><Workbench id={workbenchId} compact={!!pane && paneWorkbenchCompact} controller={workbench.controller} pluginRegistry={activePluginRegistry ?? undefined} visible={workbenchVisible && (phone || sideWindowLayout !== "pending")} phone={phone} onManageFiles={() => { setSettingsFromMenu(false); setSettingsSection("workbench"); setSettings(true); }} onOpenPlugins={() => setPluginsOpen(true)} onAnnotate={annotateWorkbench} onDesignCompose={composeDesign} onCompose={dispatchWidgetCompose} onRequestInstallPlugin={(pluginId) => { setPluginInstallId(pluginId); setPluginsOpen(true); }} onClose={() => { closeWorkbench(); workbenchTrigger.current?.focus({ preventScroll: true }); }}/></Suspense> : !phone && !pane ? workbenchLoading : null}
   {filesEligible && selected && filesBotId && <WorkspaceFilesPanel id={filesId} connection={connection} conversationId={selected} botId={filesBotId} visible={filesVisible && (phone || sideWindowLayout !== "pending")} phone={phone} turnVersion={messages.length + connection.conversationRevision(selected)} onMentionFile={mentionWorkspaceFile} changesMessage={filesChangesMessage} focusChanges={focusedRunChanges ? filesFocus?.token : undefined} onChangesSeen={onFilesChangesSeen} onClose={() => { setFilesFocus(undefined); setRightMode("side"); filesTrigger.current?.focus({ preventScroll: true }); }}/>}
   {activePluginRegistry && pluginSideVisible && activePluginRecord && activePluginPanel && <aside id={pluginSidePanelId} ref={pluginSidePanelRef} className="conversation-side-panel plugin-side-panel" hidden={sideWindowLayout === "pending"} aria-label={activePluginPanel.title}><SidePanelResize panel={pluginSidePanelRef} visible={pluginSideVisible && sideWindowLayout !== "pending"} controls={pluginSidePanelId} label={t("调整插件面板宽度")}/><header className="plugin-side-panel-header"><span className="plugin-side-panel-title"><Puzzle size={16}/><strong>{activePluginPanel.title}</strong></span><button type="button" className="icon-button" aria-label={t("关闭侧边面板")} onClick={() => { setRightMode("side"); setActivePluginPanel(undefined); }}><X size={16}/></button></header><div className="plugin-side-panel-body"><PluginSandboxFrame plugin={activePluginRecord} title={activePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={selected}/></div></aside>}
   {pluginRuntimeAvailable && activePluginRegistry && phone && !pane && visible && mobilePluginPanel && mobilePluginRecord?.enabled && <MobilePluginSheet plugin={mobilePluginRecord} title={mobilePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={selected} close={() => setMobilePluginPanel(undefined)}/>}
