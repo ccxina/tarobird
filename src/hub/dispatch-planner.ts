@@ -191,6 +191,41 @@ function batchRequest(request: string, assignment: string): string {
   return text;
 }
 
+/** Remove the Host only when the saved batch identifies the generated heading. */
+export function stripLegacyBatchHost(
+  request: string, batchIndex: number, batchTotal: number, hasItemRange: boolean, title: string,
+): string {
+  // Older planners sliced the whole prompt at this limit, sometimes losing the actual heading.
+  if (request.length === dispatchSplitBatchSchema.shape.request.maxLength || (!hasItemRange && batchTotal === 1)) return request;
+
+  const matchesBatch = (match: RegExpMatchArray) => match[2] === String(batchIndex + 1) && match[3] === String(batchTotal);
+  const suffix = hasItemRange
+    ? /(\n\n\[Batch (\d+)\/(\d+)) assigned to node [^\r\n]{1,128}(?=: complete items #\d+ to #\d+ \(\d+ (of \d+ total|items on this node)\)\. (?:If the task requires output files, save them in the ticket workspace\.|Write output files into the ticket workspace and summarize what you produced\.)\]$)/u.exec(request)
+    : /(\n\n\[Subtask (\d+)\/(\d+)) assigned to node [^\r\n]{1,128}(?=\]$)/u.exec(request);
+  let heading = suffix && matchesBatch(suffix) ? suffix : null;
+
+  // Explicit items have a distinct generated title. Their free-form text can end
+  // with a quote that looks exactly like a generated count-based suffix.
+  const titleMayBeTruncated = title.length === dispatchSplitBatchSchema.shape.title.maxLength;
+  const itemTitleRange = titleMayBeTruncated ? null : / \((\d+)-(\d+)\/\d+\)$/u.exec(title);
+  if (hasItemRange && (itemTitleRange || titleMayBeTruncated)) {
+    const [items, duplicate] = [...request.matchAll(
+      /(\n\n\[Batch (\d+)\/(\d+)) — Host: [^\r\n]{1,128}?(?= — Items (\d+)\.\.(\d+)\]:\n\4\. )/gu,
+    )].filter(matchesBatch);
+    // A single per-node batch kept the caller's title, which can resemble the item title.
+    const singlePerNode = batchTotal === 1 && heading?.[4] === "items on this node";
+    if (duplicate || (itemTitleRange && !items && !singlePerNode)) return request;
+    if (items) {
+      if (heading && (!itemTitleRange || singlePerNode)) return request;
+      if (Number(items[4]) < 1 || Number(items[4]) > Number(items[5])) return request;
+      if (itemTitleRange && (itemTitleRange[1] !== items[4] || itemTitleRange[2] !== items[5])) return request;
+      heading = items;
+    }
+  }
+  if (!heading) return request;
+  return request.slice(0, heading.index) + heading[1] + request.slice(heading.index + heading[0].length);
+}
+
 /** Plans parallel batches across eligible nodes for a multi-item or multi-part task. */
 export function planSplitBatches(
   input: DispatchSplitPlanInput,
@@ -277,7 +312,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (${start}-${end}/${items.length})`.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} — Host: ${picked.node.hostName} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -309,7 +344,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (#${start}-#${end})`.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). ${fileOutputGuidance}]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length}: complete items #${start} to #${end} (${count} of ${total} total). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -334,7 +369,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (#${start}-#${end})`.slice(0, 200) : baseTitle.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). ${fileOutputGuidance}]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${count}: complete items #${start} to #${end} (${perNode} items on this node). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -356,7 +391,7 @@ export function planSplitBatches(
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (${i + 1}/${count})`.slice(0, 200) : baseTitle.slice(0, 200),
         request: count > 1
-          ? batchRequest(input.request, `[Subtask ${i + 1}/${count} assigned to node ${picked.node.hostName}]`)
+          ? batchRequest(input.request, `[Subtask ${i + 1}/${count}]`)
           : input.request,
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,

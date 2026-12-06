@@ -9,7 +9,7 @@ import {
   type DispatchEngine, type DispatchNodeTarget, type DispatchNodesResponse, type DispatchSplitPlanResponse, type DispatchTarget, type DispatchTicket, type DispatcherNodeSettings, type DispatcherSettings, type EngineHealth, type HostLoadReport, type TicketArtifact, type TicketAttempt, type TicketFailure, type TicketHostSelectionReason, type TicketList, type TicketOverviewList, type TicketStatus, type TicketTarget, type DispatchCapabilities,
 } from "../client-protocol/dispatch.js";
 import type { NetworkHost } from "../client-protocol/private-network.js";
-import { buildBatchSummaryText, evaluateNodeForEngine, planSplitBatches, selectBestNodeForEngine } from "./dispatch-planner.js";
+import { buildBatchSummaryText, evaluateNodeForEngine, planSplitBatches, selectBestNodeForEngine, stripLegacyBatchHost } from "./dispatch-planner.js";
 import { requestTicketAssistanceSchema } from "../client-protocol/dispatch-assistance.js";
 import type { BotCapabilities } from "../client-protocol/capabilities.js";
 import type { BotCatalog } from "../client-protocol/bots.js";
@@ -46,6 +46,11 @@ function parsePlannedBatchMeta(raw: string | null | undefined): PlannedBatchMeta
     const parsed = plannedBatchMetaSchema.safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data : undefined;
   } catch { return undefined; }
+}
+type BatchPlanReceipt = { totalItems?: number; perNode?: number; hostNeutralRequest?: true };
+function parseBatchPlanReceipt(raw?: string): BatchPlanReceipt | undefined {
+  if (!raw) return undefined;
+  try { return JSON.parse(raw) as BatchPlanReceipt | undefined; } catch { return undefined; }
 }
 function derivedRequestId(base: string, suffix: string): string {
   const plain = `${base}${suffix}`;
@@ -703,9 +708,7 @@ export class HubDispatch {
       if (priorRows.some(row => row.conversation_id !== origin?.id)) throw new HubError("idempotency_conflict", 409);
       const priorTickets = priorRows.map(r => this.ticket(r));
       const priorMeta = priorRows.map(r => parsePlannedBatchMeta(r.plan_json));
-      const storedSummary = priorState.receipt
-        ? (() => { try { return JSON.parse(priorState.receipt!.result_json) as { totalItems?: number; perNode?: number }; } catch { return undefined; } })()
-        : undefined;
+      const storedSummary = parseBatchPlanReceipt(priorState.receipt?.result_json);
       const priorBatches = priorTickets.map((t, idx) => {
         const meta = priorMeta[idx];
         return {
@@ -797,7 +800,7 @@ export class HubDispatch {
       }
       await this.db.run(
         "INSERT OR IGNORE INTO dispatch_requests VALUES(?,?,?,?)",
-        [dispatcherBotId, planReceiptKey, planPayloadHash, JSON.stringify({ batchId, ...(plan.totalItems ? { totalItems: plan.totalItems } : {}), ...(plan.perNode ? { perNode: plan.perNode } : {}) })],
+        [dispatcherBotId, planReceiptKey, planPayloadHash, JSON.stringify({ batchId, ...(plan.totalItems ? { totalItems: plan.totalItems } : {}), ...(plan.perNode ? { perNode: plan.perNode } : {}), hostNeutralRequest: true })],
       );
       return tickets;
     });
@@ -860,6 +863,16 @@ export class HubDispatch {
     await this.store.audit("dispatch.ticket_created", actor.kind === "owner" ? actor.userId : actor.botId, { ticketId: ticket.id, dispatcherBotId });
     this.options.changed?.(dispatcherBotId); return ticket;
   }
+  private async workerRequest(row: TicketRow): Promise<string> {
+    if (!row.batch_id || row.batch_index == null || row.batch_total == null) return row.request;
+    const receipt = await this.db.get<{ result_json: string }>(
+      "SELECT result_json FROM dispatch_requests WHERE actor_id=? AND request_id=?", [row.dispatcher_bot_id, `plan_${row.batch_id}`],
+    );
+    const plan = parseBatchPlanReceipt(receipt?.result_json);
+    if (!plan || plan.hostNeutralRequest) return row.request;
+    return stripLegacyBatchHost(row.request, row.batch_index, row.batch_total, plan.totalItems !== undefined, row.title);
+  }
+
   async dispatch(
     actor: DispatchActor,
     dispatcherBotId: string,
@@ -930,8 +943,11 @@ export class HubDispatch {
         if (current.status === "working") throw new HubError("ticket_already_working", 409);
         if (this.startInFlight.has(input.ticketId)) throw new HubError("ticket_already_working", 409);
         const expectedRemoteRequestId = derivedRequestId(input.ticketId, `_${input.requestId}`);
-        const effectiveRequest = input.text ?? current.request;
+        const preparedRequest = input.text ?? await this.workerRequest(row);
         const uncertain = await this.readUncertainRemoteStart(input.ticketId);
+        // An uncertain start may have sent the legacy text before this Host updated.
+        // Replays still send the exact request the peer may already have accepted.
+        const effectiveRequest = uncertain?.request ?? preparedRequest;
         let retryingUncertain = false;
         if (uncertain) {
           const sameRetry = !uncertain.stopRequested
@@ -940,7 +956,7 @@ export class HubDispatch {
             && uncertain.engine === input.engine
             && uncertain.model === (input.model ?? "")
             && uncertain.effort === (input.effort ?? "")
-            && uncertain.request === effectiveRequest;
+            && (uncertain.request === preparedRequest || uncertain.request === (input.text ?? current.request));
           if (!sameRetry) throw new HubError("ticket_already_working", 409);
           retryingUncertain = true;
         } else if (this.uncertainRemoteStarts.has(input.ticketId)) {
@@ -973,7 +989,7 @@ export class HubDispatch {
           at: uncertain?.at ?? Date.now(),
         });
         startReserved = true;
-        return { dispatcher, current, retryingUncertain };
+        return { dispatcher, current, request: effectiveRequest, retryingUncertain };
       });
 
       let ticket: DispatchTicket;
@@ -981,7 +997,7 @@ export class HubDispatch {
         const remoteRequest = remoteDispatchRunRequestSchema.parse({
           remoteRequestId: derivedRequestId(input.ticketId, `_${input.requestId}`),
           title: prep.current.title,
-          request: input.text ?? prep.current.request,
+          request: prep.request,
           engine: input.engine,
           model: input.model ?? "",
           effort: input.effort ?? "",
@@ -1055,7 +1071,7 @@ export class HubDispatch {
                 model: existing?.model ?? (input.model ?? ""),
                 effort: existing?.effort ?? (input.effort ?? ""),
                 title: existing?.title ?? prep.current.title,
-                request: existing?.request ?? (input.text ?? prep.current.request),
+                request: existing?.request ?? remoteRequest.request,
                 hostSelectionReason: existing?.hostSelectionReason ?? effectiveReason,
                 ...(existing?.selectionNote ?? selectionNote ? { selectionNote: existing?.selectionNote ?? selectionNote } : {}),
                 ...(inFlightStop ? { stopRequested: inFlightStop } : {}),
@@ -1309,7 +1325,7 @@ export class HubDispatch {
         const localHostMeta = targetHostId || current.hostId || current.attempts.some(a => a.hostId)
           ? { hostId: source.hostId, hostName: source.hostName, ...(effectiveLocalReason ? { hostSelectionReason: effectiveLocalReason } : {}) }
           : {};
-        const attempt = await this.openAttempt(current, { botId: target.id, engine, model, effort: effort as TicketTarget["effort"], ...localHostMeta }, { conversationId, workspace, text: input.text ?? current.request,
+        const attempt = await this.openAttempt(current, { botId: target.id, engine, model, effort: effort as TicketTarget["effort"], ...localHostMeta }, { conversationId, workspace, text: input.text ?? await this.workerRequest(scopedRow),
           from: { botId: dispatcher.id, botName: dispatcher.name, hops: 1 } }, source, created);
         // Assistance allowed until the next dispatch; the parent's continuations keep it.
         await this.db.run("INSERT INTO dispatch_assist_windows VALUES(?,?,?) ON CONFLICT(ticket_id) DO UPDATE SET attempt_id=excluded.attempt_id,remaining=excluded.remaining", [current.id, attempt.id, input.assist ?? defaultAssistAllowance(settings.mode)]);

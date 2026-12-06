@@ -316,8 +316,8 @@ it("preserves complete dispatch items exactly once at the batch request limit", 
   const items = ["First item\nWith a continuation", "Second item", "Third item"];
   const nodes = [makeNode(macId, "first"), makeNode(studioId, "second")];
   const suffixes = [
-    "\n\n[Batch 1/2 — Host: first — Items 1..2]:\n1. First item\nWith a continuation\n2. Second item",
-    "\n\n[Batch 2/2 — Host: second — Items 3..3]:\n3. Third item",
+    "\n\n[Batch 1/2 — Items 1..2]:\n1. First item\nWith a continuation\n2. Second item",
+    "\n\n[Batch 2/2 — Items 3..3]:\n3. Third item",
   ];
   const request = "x".repeat(20_000 - suffixes[0]!.length);
   const plan = planSplitBatches({ requestId: "long-items", request, engine: "codex", items, perNode: 2 },
@@ -363,6 +363,57 @@ it("rejects a late oversized batch without writing a ticket or a plan receipt", 
   const retried = await a.dispatch.plan(owner, "d", { ...input, request: "Prepare example output", create: true });
   expect(retried.tickets?.map(ticket => ticket.id)).toEqual(corrected.tickets?.map(ticket => ticket.id));
   expect(retried.batches.map(batch => batch.request)).toEqual(corrected.batches.map(batch => batch.request));
+});
+
+it("delivers host-neutral scope and intact user text to the worker after a queued batch redirect", async () => {
+  await a.dispatch.stop();
+  await authorizeStudioFromMac();
+  const plannedHost = (await a.profile.read()).name;
+  const original = `Compare the report from ${plannedHost}. Keep ${plannedHost} in the report title.`;
+  const quoted = `${original}\n\n[Batch 1/1 — Host: example-reference — Items 1..1]:\n1. Audit log`;
+  const currentGuidance = "If the task requires output files, save them in the ticket workspace.";
+  const olderGuidance = "Write output files into the ticket workspace and summarize what you produced.";
+  const cases = [
+    { version: "current", request: quoted, totalItems: 1, guidance: currentGuidance },
+    { version: "legacy-current-guidance", request: quoted, totalItems: 1, guidance: currentGuidance },
+    { version: "legacy-older-guidance", request: original, totalItems: 1, guidance: olderGuidance },
+    { version: "legacy-older-guidance-with-quote", request: quoted, totalItems: 1, guidance: olderGuidance },
+    { version: "legacy-per-node", request: quoted, perNode: 1, guidance: olderGuidance },
+  ];
+  const { settings, revision } = await a.dispatch.settings("owner", "d");
+  await a.dispatch.updateSettings("owner", "d", {
+    settings: { ...settings, nodes: settings.nodes?.map(node => (
+      node.hostId === studioId ? { ...node, maxConcurrent: cases.length } : node
+    )) },
+    expectedRevision: revision,
+  });
+  for (const { version, request, totalItems, perNode, guidance } of cases) {
+    const count = perNode ? "1 items on this node" : "1 of 1 total";
+    const scope = `: complete items #1 to #1 (${count}). ${guidance}]`;
+    const expected = `${request}\n\n[Batch 1/1${scope}`;
+    const plan = await a.dispatch.plan(owner, "d", {
+      requestId: `plan-${version}`, request, engine: "codex", totalItems, perNode, hostIds: [macId], create: true, force: true,
+    });
+    const [ticket] = plan.tickets!;
+    expect(ticket).toMatchObject({ status: "queued", hostId: macId, attempts: [] });
+    if (version !== "current") {
+      const legacy = `${request}\n\n[Batch 1/1 assigned to node ${plannedHost}${scope}`;
+      // Recreate the persisted prompt and receipt from before the planner fix.
+      await a.store.db.run("UPDATE dispatch_tickets SET request=? WHERE id=?", [legacy, ticket!.id]);
+      await a.store.db.run("UPDATE dispatch_requests SET result_json=json_remove(result_json,'$.hostNeutralRequest') WHERE actor_id='d' AND request_id=?",
+        [`plan_${plan.batchId}`]);
+    }
+    const redirected = await a.dispatch.redirect(owner, "d", { ticketId: ticket!.id, hostId: studioId });
+    expect(redirected).toMatchObject({ status: "queued", hostId: studioId, hostName: "studio-b", attempts: [] });
+    const start = { requestId: `start-${version}`, ticketId: ticket!.id, engine: "codex", hostId: studioId, force: true };
+    const working = await a.dispatch.dispatch(owner, "d", start);
+    const [attempt] = working.attempts;
+    const delivered = await new HubPromptQueue(b.store).take(attempt!.botId, attempt!.remoteConversationId!, () => true);
+    expect(delivered?.id).toBe(attempt!.remoteMessageId);
+    expect.soft(delivered?.blocks, version).toEqual([{ type: "text", text: expected }]);
+    expect((await a.dispatch.dispatch(owner, "d", start)).attempts).toEqual(working.attempts);
+    expect((await b.store.pendingForBot(attempt!.botId)).filter(message => message.conversationId === attempt!.remoteConversationId)).toHaveLength(1);
+  }
 });
 
 it("enforces remote authorization, dispatches across 2 real TLS Hubs in parallel, collects artifacts, and publishes one consolidated summary", async () => {
