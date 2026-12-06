@@ -382,6 +382,66 @@
     }
     & .conversation-header .header-actions { flex-wrap: nowrap; gap: 0; }
 
+    /* The wide group header stays in one row here. Compact the controls
+       within the title so they cannot overflow into the topic switcher. */
+    & > .conversation-main > .conversation-header:has(> .header-topic) {
+      padding-inline: max(8px, var(--app-safe-left)) max(8px, var(--app-safe-right));
+
+      /* Let the title grow into spare width after fitting the topic and actions.
+         Its minimum covers two 32px activity buttons, gaps and three em of text. */
+      & > .header-title { min-width: calc(72px + max(48px, 3rem)); }
+      & .header-heading-row { gap: 4px; }
+      & .chat-identity { padding-inline-end: 0; }
+      & .chat-identity > :is(.profile-avatar, svg),
+      & .group-activity-trigger > span { display: none; }
+      & .group-activity-trigger {
+        justify-content: center;
+        min-width: 32px;
+        min-height: min(32px, calc(var(--ime-header-height) - 1px));
+      }
+      & > .header-topic {
+        --ime-topic-affordances: 16px; /* 12px chevron and 4px gap */
+        flex: none;
+        gap: 4px;
+        min-width: calc(3em + var(--ime-topic-affordances));
+        max-width: 10em;
+        min-height: min(32px, calc(var(--ime-header-height) - 1px));
+      }
+      & > .header-topic:has(.topic-unread-dot) {
+        --ime-topic-affordances: 26px; /* Add the 6px unread dot and its gap. */
+      }
+      & > .header-topic > svg:first-child { display: none; }
+      & .header-topic .topic-unread-dot { flex: none; }
+      /* Keep the first action visible at scroll start and overflow toward the
+         scrollable end. End alignment clips the first actions outside the range. */
+      & > .header-actions {
+        flex-shrink: 1;
+        min-width: 38px; /* One 32px action and the panel slider's padding. */
+        justify-content: flex-start;
+        overflow-x: auto;
+        overscroll-behavior-inline: contain;
+        scrollbar-width: none;
+      }
+      & .header-actions :is(.header-action-group, .header-panel-slider) {
+        flex: none;
+        max-width: none;
+        flex-wrap: nowrap;
+        gap: 0;
+      }
+      & .header-topic-count {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      & :is(.sidebar-toggle, .header-group-back, .header-actions .icon-button) {
+        width: 32px;
+        min-width: 32px;
+        padding-inline: 6px;
+      }
+    }
+
     /* Padding would reserve height even after the history flexes to zero. */
     & > .conversation-main > .message-scroll { padding-block: 0; }
 
