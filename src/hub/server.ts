@@ -2,7 +2,7 @@ import { antigravityFamily, antigravityPresets } from "../client-protocol/antigr
 import { readDiscussionFile, receiveDiscussionFiles } from "./group-discussion-files.js";
 import { GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_LATE_REPLY_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileRequestSchema, groupDiscussionPeerLateReplySchema } from "../client-protocol/group-discussion-peer.js";
 import { HubGroupDiscussionPeer } from "./group-discussion-peer.js";
-import { GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY } from "../client-protocol/group-handoff.js";
+import { GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY, GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY } from "../client-protocol/group-handoff.js";
 import { recoverGroupSettlements } from "./group-handoff-recovery.js";
 import { acceptsGzip, StaticEncoding } from "./static-encoding.js";
 import { HISTORY_RELEASE_AFTER_MS, HubConversationHistory } from "./conversation-history.js";
@@ -205,7 +205,7 @@ function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(me
   const { workbench, ...rest } = metadata, { openTarget: _opener, ...context } = workbench;
   return (workbenchOpenerOnly(workbench) ? rest : { ...rest, workbench: context }) as T;
 }
-type BotConnection = { codexPicker: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
+type BotConnection = { codexPicker: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; groupRoomMemberIdentity: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
 type QueueTakeResult = { payload: { message: Message } & Record<string, unknown>; peerProjectTask?: true };
 type Rpc = { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
 export interface HubTlsListener { exposure?: ListenerExposure; host: string; port: number; tls: TlsOptions; managed?: boolean }
@@ -1699,14 +1699,21 @@ export class HubServer {
         if (!conversation) throw new HubError("conversation_not_found", 404);
         const ids = frame.botId ? [frame.botId] : conversation.botIds;
         if (ids.some((botId) => !conversation.botIds.includes(botId))) throw new HubError("bot_forbidden", 403);
-        await this.store.db.serial(async () => { await validate(); await this.store.requireMember(userId, frame.conversationId); });
-        // A person's Stop also holds the room's hand-off chains started before it.
-        const stoppedHandoffs = conversation.type === "group"
-          ? this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*")
-          : Promise.resolve();
+        const authorizeStop = async () => {
+          await validate();
+          await this.store.requireMember(userId, frame.conversationId);
+        };
+        // The remote waits and the handoff cutoff cover the same admitted
+        // posts, even when the local cancel RPC takes time.
+        if (conversation.type === "group") {
+          await this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*", async () => {
+            await authorizeStop();
+            if (!frame.botId) await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId: frame.conversationId });
+          });
+        } else await this.store.db.serial(authorizeStop);
         // One offline/unresponsive member must not delay stopping the others.
         // Stops are ephemeral controls: never queue them for reconnect replay.
-        const results = await Promise.allSettled([stoppedHandoffs, ...ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId })))]);
+        const results = await Promise.allSettled(ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId }))));
         if (results.some((result) => result.status === "rejected")) throw new HubError("stop_incomplete", 503);
         break;
       }
@@ -1862,7 +1869,7 @@ export class HubServer {
             throw error;
           }
           if (!active()) { connection.replayQueue = true; break; }
-          const localBinding = await this.crossHostGroups.localDispatchBinding(id, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages);
+          const localBinding = await this.crossHostGroups.localDispatchBinding(id, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages, connection.groupRoomMemberIdentity);
           if (localBinding.blocked) {
             await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
             continue;
@@ -2191,7 +2198,7 @@ export class HubServer {
           botId = frame.botId; if (frame.capabilities?.includes(FRAGMENT_CAPABILITY)) this.fragmentSockets.add(ws); clearTimeout(timeout); this.bots.get(botId)?.ws.close(4000, "replaced");
           const queueAdvertised = frame.capabilities?.includes(PROMPT_QUEUE_CAPABILITY) ?? false;
           const queueCapable = queueAdvertised && supportsPromptQueueEngine(frame.engine);
-          const connection: BotConnection = { codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
+          const connection: BotConnection = { codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupRoomMemberIdentity: frame.capabilities?.includes(GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
           // Reserve socket ownership before awaiting SQLite. Concurrent hellos
           // must replace this exact socket, not both replace its predecessor.
           this.bots.set(botId, connection);
@@ -2528,7 +2535,7 @@ export class HubServer {
         const message = await queue.take(botId, conversationId, active, connection.botMessages, connection.groupProjectTasks);
         if (!message) return null;
         const conversation = await this.store.conversationForBot(botId, conversationId);
-        const localBinding = await this.crossHostGroups.localDispatchBinding(botId, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages);
+        const localBinding = await this.crossHostGroups.localDispatchBinding(botId, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages, connection.groupRoomMemberIdentity);
         if (localBinding.blocked) {
           await this.crossHostGroups.cancelBlockedRoomDelivery(botId, message.id);
           continue;
@@ -3813,7 +3820,7 @@ export class HubServer {
       if (groupMembersRoute) {
         const groupId = groupMembersRoute[1]!;
         // The mutation already committed. A refresh notification must not
-        // turn a successful join or removal into a failed mutation receipt.
+        // turn a successful join into a failed mutation receipt.
         const notifyRosterChange = () => this.store.publishGroupSettingsChange(groupId)
           .catch(() => this.options.onWarning?.("group_roster_invalidation_failed"));
 
@@ -3832,7 +3839,6 @@ export class HubServer {
         if (memberKeyParam && sub === "session" && req.method === "PATCH") { await reply(200, await this.crossHostGroups.switchMemberSession(userId, groupId, memberKeyParam, await this.jsonBody(req), validateInQueue)); return; }
         if (memberKeyParam && !sub && req.method === "DELETE") {
           const result = await this.crossHostGroups.removeMember(userId, groupId, memberKeyParam, validateInQueue);
-          if (result.removed.memberKey.startsWith("remote:")) await notifyRosterChange();
           await reply(200, result); return;
         }
       }
@@ -3867,6 +3873,25 @@ export class HubServer {
       }
       const groupStopRoute = route.match(/^\/api\/groups\/([A-Za-z0-9_-]+)\/stop$/);
       if (groupStopRoute && req.method === "POST") { await reply(200, await this.crossHostGroups.stopGroup(userId, groupStopRoute[1]!, validateInQueue)); return; }
+      const remoteWaitStopRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/remote-wait\/stop$/);
+      if (remoteWaitStopRoute && req.method === "POST") {
+        const conversationId = remoteWaitStopRoute[1]!;
+        const { remoteGroupRecipientKeySchema } = await import("../client-protocol/group-recipients.js");
+        const { memberKey } = z.object({ memberKey: remoteGroupRecipientKeySchema }).strict().parse(await this.jsonBody(req));
+        let stoppedUnansweredCount = 0;
+        await this.groupHandoffs.stop([conversationId], memberKey, async () => {
+          await validateInQueue();
+          await this.store.requireMember(userId, conversationId);
+          const room = await this.store.conversationInTransaction(conversationId);
+          if (room.type !== "group" || room.hidden) throw new HubError("group_room_not_found", 404);
+          const group = room.parentId ? await this.store.conversationInTransaction(room.parentId) : room;
+          if (room.archived || group.archived) throw new HubError("conversation_archived", 409);
+          const members = await this.store.loadActiveRemoteMembersInTransaction(conversationId, group.id);
+          if (!members.some(member => member.member_key === memberKey)) throw new HubError("group_member_not_found", 404);
+          stoppedUnansweredCount = await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId, memberKey });
+        });
+        await reply(200, { stoppedUnansweredCount }); return;
+      }
       const groupHandoffsRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/handoffs$/);
       if (groupHandoffsRoute && req.method === "GET") {
         const limit = Number(url.searchParams.get("limit") ?? 50);

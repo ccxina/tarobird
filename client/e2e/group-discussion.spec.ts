@@ -328,7 +328,7 @@ for (const width of [390, 1360]) test(`parallel replies address the user concurr
     expect((await f.hub.groupDiscussions.view('owner', f.group.id)).run).toBeNull();
     await configure(page, '普通群聊');
     await revealReplyBots(page); await page.getByRole('checkbox', { name: '研究助手', exact: true }).uncheck(); await dismissReplyBots(page);
-    await expect(page.getByRole('button', { name: '让谁回复：不指定回复', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '让谁回复：仅记录（未 @ 任何成员）', exact: true })).toBeVisible();
     expect(f.errors).toEqual([]);
   } finally { both.release(); await f.close(); }
 });
@@ -1521,7 +1521,7 @@ test('Stop in another topic stops only its reply and leaves the group discussion
     await page.getByRole('dialog', { name: '群内话题', exact: true }).locator('.topic-directory-row').filter({ has: page.getByText('另一个话题', { exact: true }) }).click();
     await expect(page.getByRole('heading', { name: '另一个话题', exact: true, level: 1 })).toBeVisible();
     await expect(page.getByRole('region', { name: '当前讨论课题', exact: true })).toContainText('讨论A仍在运行');
-    await expect(page.locator('.composer-stop')).toHaveAttribute('aria-label', '停止当前轮次');
+    await expect(page.locator('.composer-stop')).toHaveAccessibleName('停止此话题的所有成员');
     await page.locator('.composer-stop').click(); await expect.poll(() => stopped).toEqual(['beta']);
     expect((await f.hub.groupDiscussions.view('owner', f.group.id)).run?.status).toBe('running');
     expect(f.errors).toEqual([]);

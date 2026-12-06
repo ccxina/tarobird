@@ -12,6 +12,8 @@ const page = z.coerce.number().int().min(0).max(100_000).default(0);
 export const groupWorkItemsQuerySchema = z.object({
   memberId: groupRecipientKeySchema.optional(),
   projectTasks: z.literal("1").optional(),
+  needsYou: z.literal("1").optional(),
+  attention: z.literal("1").optional(),
   running: page,
   planned: page,
   closed: page,
@@ -35,6 +37,9 @@ export const groupProjectItemStatusSchema = z.enum([
   "progress", "done", "failed", "delivery_failed", "delivery_uncertain", "stopped", "revision_limit",
 ]);
 export const groupWorkItemSchema = z.discriminatedUnion("kind", [
+  z.object({
+    ...common, kind: z.literal("attention"), sourceMessageId: idSchema, status: z.enum(["approval", "question"]),
+  }).strict(),
   z.object({
     ...common, kind: z.literal("ticket"), id: idSchema, dispatcherBotId: idSchema,
     status: ticketStatusSchema, paused: z.boolean(), waitingFor: z.enum(["approval", "answer"]).optional(),
@@ -60,6 +65,8 @@ export type GroupWorkItem = z.infer<typeof groupWorkItemSchema>;
 export const groupWorkItemsSchema = z.object({
   groupId: idSchema,
   memberId: groupRecipientKeySchema.optional(),
+  needsYou: z.literal("1").optional(),
+  attention: z.literal("1").optional(),
   members: z.array(z.object({ id: groupRecipientKeySchema, name: z.string().max(256), hostName: z.string().max(256).optional() }).strict()),
   sections: z.array(z.object({
     phase: z.enum(GROUP_WORK_ITEM_PHASES),

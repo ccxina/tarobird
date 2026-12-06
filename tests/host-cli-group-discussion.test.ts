@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deviceProof } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
 import { startHubControl } from "../src/hub/service.js";
+import { groupWorkItemsSchema } from "../src/client-protocol/group-work-items.js";
+import type { Block } from "../src/client-protocol/index.js";
 import { HOST_CLI_HELP, runHostCli } from "../src/host-cli/cli.js";
 import { LocalHostClient } from "../src/host-cli/client.js";
 import { runGroupsCommand } from "../src/host-cli/groups.js";
@@ -54,6 +56,65 @@ function client(token: string, capabilities: string[]) {
 }
 
 describe("groups CLI against the real Hub API", () => {
+  it("lists work needing the owner and checks remote wait support before issuing a stop", async () => {
+    hub = await HubServer.start({ stateDir: root });
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,role) VALUES('alpha','Alpha','fixture','dispatcher')");
+    const group = await hub.store.createConversation("owner", ["alpha"], "Example group", "example_work", { type: "group" });
+    const ticket = await hub.dispatch.create({ kind: "owner", userId: "owner" }, "alpha", {
+      conversationId: group.id, requestId: "example_ticket", title: "Check report", request: "Check report",
+    });
+    await hub.store.db.run("UPDATE dispatch_tickets SET status='needs_review' WHERE id=?", [ticket.id]);
+    const { token, capabilities } = await session(), cli = client(token, capabilities);
+    await expect(runGroupsCommand(cli, "items", group.id, { member: "local:alpha", "needs-you": true })).resolves.toMatchObject({
+      memberId: "local:alpha", needsYou: "1", sections: expect.arrayContaining([
+        expect.objectContaining({ phase: "running", items: [expect.objectContaining({ id: ticket.id, status: "needs_review" })] }),
+      ]),
+    });
+    const older = client(token, capabilities.filter(cap => cap !== "groups.remote-wait-stop.v1"));
+    await expect(runGroupsCommand(older, "stop-waiting", group.id, { member: "remote:example:alpha" })).rejects.toThrow("主机尚不支持按成员停止等待");
+    await expect(runGroupsCommand(cli, "stop-waiting", group.id, { member: "remote:example:alpha" })).rejects.toThrow("group_member_not_found");
+  });
+  it("accepts the advertised --needs-you flag and lists the same pending cards as the App", async () => {
+    const printed: unknown[] = [];
+    vi.spyOn(console, "log").mockImplementation(value => { printed.push(value); });
+    await runHostCli(["init", "--name", "example-host", "--state-dir", root, "--json"]);
+    hub = await HubServer.start({ stateDir: root });
+    const closeControl = await startHubControl(root,
+      { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey },
+      () => {}, { enrollController: controller => hub.enrollLocalController(controller) });
+    try {
+      await runHostCli(["enroll", "--state-dir", root, "--json"]);
+      const { store } = hub;
+      await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('asker','Asker','fixture'),('helper','Helper','fixture')");
+      const group = await store.createConversation("owner", ["asker", "helper"], "Example group", "example_items", { type: "group" });
+      const prompt = (await store.sendMessage("owner", {
+        conversationId: group.id, clientMsgId: "example_prompt", text: "Pick a version", mentions: ["asker", "helper"], attachments: [],
+      })).message;
+      const question: Block = { type: "card", title: "Question", elements: [{
+        type: "form", extra: { tarocub_questions: { version: 1, requestId: "question_id", questions: [{
+          header: "Pick", question: "Which version?", multiSelect: false, required: true, allowFreeText: false, options: [{ label: "A" }],
+        }] } },
+        children: [{ type: "button", name: "askq_submit", actionId: "answer_exact", extra: { form_action_type: "submit" } }],
+      }] };
+      const card = await store.publishBotMessage("asker", { conversationId: group.id, blocks: [question], status: "complete", replyTo: prompt.id });
+      const items = async (...flags: string[]) => {
+        await runHostCli(["groups", "items", group.id, ...flags, "--state-dir", root, "--json"]);
+        const view = groupWorkItemsSchema.parse(JSON.parse(String(printed.at(-1))));
+        return Object.fromEntries(view.sections.map(section => [section.phase,
+          section.items.map(item => [item.kind, item.kind === "room" || item.kind === "attention" ? item.sourceMessageId : item.id, "memberKey" in item ? item.memberKey : undefined])]));
+      };
+      // The asking Bot's card replaces its own delivery row; the other
+      // recipient of the same post keeps its own row.
+      expect(await items()).toEqual({
+        running: [["attention", card.id, "local:asker"]], planned: [["room", prompt.id, "local:helper"]], closed: [],
+      });
+      expect(await items("--needs-you")).toEqual({ running: [["attention", card.id, "local:asker"]], planned: [], closed: [] });
+      await store.publishBotMessage("asker", { conversationId: group.id, id: card.id, blocks: [{ type: "text", text: "Answered" }], status: "complete" });
+      expect((await items("--needs-you")).running).toEqual([]);
+    } finally {
+      await closeControl();
+    }
+  });
   it("saves parallel replies through the shared settings API without starting work and gates older hosts", async () => {
     hub = await HubServer.start({ stateDir: root });
     for (const id of ['alpha', 'beta']) await hub.store.db.run('INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)', [id, id, 'fixture']);

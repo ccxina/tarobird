@@ -72,7 +72,7 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
   const [designatedDraft, setDesignatedDraft] = useState<string>();
   const [botSetting, setBotSetting] = useState<{ kind: "model" | "effort"; bot: Bot }>();
   const botSettingTrigger = useRef<HTMLElement | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState<{ memberKey: string; name: string; botId?: string }>();
+  const [confirmRemove, setConfirmRemove] = useState<{ memberKey: string; name: string }>();
   const saving = useRef(false), alive = useRef(false), pickerInitialized = useRef(false), titleInput = useRef<HTMLInputElement>(null), members = useRef<HTMLElement>(null);
   const pendingRoom = useRef<{ key: string; id: string } | undefined>(undefined);
   const settingsRead = useRef(0), appliedSettingsRead = useRef(0);
@@ -93,10 +93,14 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
     ? (!designatedDraft || staysAfterSave(designatedDraft) ? designatedDraft : "")
     : staysAfterSave(savedDesignated) ? savedDesignated : "";
   const designatedDirty = !!memberState && policy.mode === "designated" && designated !== savedDesignated;
+  const priorDefault = designatedDraft || savedDesignated;
+  const fallsBackToMentions = policy.mode === "designated" && !designated
+    && priorDefault.startsWith("local:") && !chosen.includes(priorDefault.slice("local:".length));
+  const needsDesignated = policy.mode === "designated" && baselinePolicy.mode !== "designated" && !designated && !fallsBackToMentions;
   const dirty = settingsDirty || designatedDirty;
   const validMembers = chosen.length > 0 && chosen.length <= 32;
   // Automatic discussions count every scheduled speaker, local and cross-Host.
-  const validPolicy = !state.groupDiscussionAvailable || (policyRevision && (policy.mode !== "parallel" || state.groupParallelAvailable) && (policy.mode !== "designated" || state.crossHostGroupsAvailable) && (!automaticGroupDiscussion(policy.mode) || botOrder.length >= 2 && botOrder.length <= GROUP_DISCUSSION_MAX_MEMBERS));
+  const validPolicy = !state.groupDiscussionAvailable || (policyRevision && (policy.mode !== "parallel" || state.groupParallelAvailable) && (policy.mode !== "designated" || state.crossHostGroupsAvailable && !needsDesignated) && (!automaticGroupDiscussion(policy.mode) || botOrder.length >= 2 && botOrder.length <= GROUP_DISCUSSION_MAX_MEMBERS));
 
   const loadMemberState = useCallback(async () => {
     if (!state.crossHostGroupsAvailable) return;
@@ -313,11 +317,12 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
   const save = async () => {
     if (saving.current || loadingPolicy || !allowed || !title.trim() || !validMembers || !validPolicy) return;
     saving.current = true; setBusy(true); setError("");
+    const savedPolicy = fallsBackToMentions ? { ...policy, mode: "mentions" as const } : policy;
     try {
       if (atomicDesignated && state.groupDiscussionAvailable && policyRevision) {
         // One revision-checked write: mode, order and responder change together or not at all.
         await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({
-          title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, policy, expectedRevision: policyRevision,
+          title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, policy: savedPolicy, expectedRevision: policyRevision,
           ...(designatedDirty ? { designatedMemberKey: designated || null, expectedDesignatedMemberKey: savedDesignated || null } : {}),
         }) });
         await readAfterLocalGroupEdit(connection, group.id);
@@ -335,7 +340,7 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
         }
         if (alive.current) { setMemberState(current => current && { ...current, designatedMemberKey: designated || null }); setDesignatedDraft(undefined); }
       }
-      if (settingsDirty) await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({ title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, ...(state.groupDiscussionAvailable ? { policy, expectedRevision: policyRevision } : {}) }) });
+      if (settingsDirty) await connection.http(`/api/groups/${group.id}/settings`, { method: "PUT", signal: timeoutSignal(20_000), body: JSON.stringify({ title: title.trim(), botIds: chosen, expectedTitle: baseline.title, expectedBotIds: baseline.botIds, ...(state.groupDiscussionAvailable ? { policy: savedPolicy, expectedRevision: policyRevision } : {}) }) });
       await readAfterLocalGroupEdit(connection, group.id);
       if (alive.current) close();
     } catch (e) {
@@ -384,14 +389,6 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
   const candidates = directory.filter(bot => !baseline.botIds.includes(bot.id));
   const memberCount = chosen.length + sessionMembers.filter(member => member.kind === "remote").length;
   const setLocalMember = (id: string, inGroup: boolean) => setMemberChoices(choices => new Map(choices).set(id, inGroup));
-  const toggleLocal = (id: string, inGroup: boolean, name: string) => {
-    // Taking out the saved default responder warns first, as for other computers' members.
-    if (!inGroup && baselinePolicy.mode === "designated" && savedDesignated === `local:${id}` && baseline.botIds.includes(id)) {
-      setConfirmRemove({ memberKey: `local:${id}`, name, botId: id });
-      return;
-    }
-    setLocalMember(id, inGroup);
-  };
   const questionAttention = !!memberState?.questions.some(question => question.status === "failed" || question.status === "uncertain");
 
   return <CreationDialog mobilePage title={t("群组设置")} closeLabel={t("关闭群组设置")} className="group-settings" movable busy={busy} close={requestClose} returnFocus={returnFocus} initialFocus={membersFirst ? members : titleInput}>
@@ -402,6 +399,8 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
       {state.groupDiscussionAvailable ? <GroupDiscussionOptions value={policy} change={changePolicy} bots={bots} parallelAvailable={!!state.groupParallelAvailable} crossHostAvailable={!!state.crossHostGroupsAvailable} disabled={busy || !allowed}
         speakers={speakers} unscheduled={unscheduled}
         designated={memberState && designatedMembers.length > 0 ? { members: designatedMembers, value: designated, change: setDesignatedDraft } : undefined}>
+        {policy.mode === "designated" && memberState && !designated && !fallsBackToMentions && <p className="group-mode-footnote">{needsDesignated
+          ? t("请选择默认回复成员。") : t("当前仅 @ 时回复。可指定成员，或选择普通群聊。")}</p>}
         {policy.mode !== baselinePolicy.mode && <p className="group-mode-footnote" role="status">{policy.mode === "parallel" ? t("如有进行中的讨论，请先结束，再切换为并行回复。") : t("如有进行中的讨论，新方式在其结束后生效；如需立即切换，请先结束讨论。")}</p>}
         {automaticGroupDiscussion(policy.mode) && botOrder.length < 2 && <p role="status" className="group-mode-warning">{t("自动讨论至少需要两个 Bot。")}</p>}
       </GroupDiscussionOptions> : <p className="creation-help">{t("更新主机后，可设置轮流讨论和独立评议。")}</p>}
@@ -420,11 +419,12 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
               bot={row.botId ? bots.find(bot => bot.id === row.botId) : undefined} inGroup={inGroup}
               room={room} roomTitle={roomTitle} disabled={!allowed || memberBusy} toggleDisabled={busy || !allowed || (!inGroup && chosen.length >= 32)} navigationBlocked={dirty}
               canEdit={botSettingAllowed} openSetting={openBotSetting} close={close}
-              toggle={next => row.botId && toggleLocal(row.botId, next, name)}
+              toggle={next => row.botId && setLocalMember(row.botId, next)}
               switchSession={() => void handleSwitchNewSession(row.key)}
               remove={() => { if (!row.member) return; if (baselinePolicy.mode === "designated" && savedDesignated === row.member.memberKey) setConfirmRemove({ memberKey: row.member.memberKey, name }); else void handleRemoveSessionMember(row.member.memberKey); }}/>;
           })}
         </ul>
+        {fallsBackToMentions && <p className="group-mode-footnote" role="status">{t("保存后仅 @ 时回复。也可以在保存前选择新的默认回复成员。")}</p>}
         {!chosen.length && <p role="status" className="group-mode-warning">{t("群组至少保留一个 Bot。")}</p>}
         {memberState && memberState.formerSessionIds.length > 0 && (
           <p className="group-former-note">{t("已移出/切换的旧会话：{0} 个（历史保留，访问权限已回收）", memberState.formerSessionIds.length)}</p>
@@ -527,12 +527,12 @@ export function GroupSettings({ connection, group, room = group, rosterConversat
     {botSetting?.kind === "model" && <ConversationModelDialog connection={connection} conversation={room} bot={botSetting.bot} online={state.status === "online" && !!botSetting.bot.online && !connection.isReadOnly} returnFocus={botSettingTrigger} close={() => setBotSetting(undefined)}/>}
     {botSetting?.kind === "effort" && <ConversationEffortDialog connection={connection} conversation={room} bot={botSetting.bot} online={state.status === "online" && !!botSetting.bot.online && !connection.isReadOnly} returnFocus={botSettingTrigger} close={() => setBotSetting(undefined)}/>}
     {confirmRemove && <CreationDialog title={t("移出默认回复成员？")} closeLabel={t("关闭")} close={() => setConfirmRemove(undefined)}>
-      <p>{t("{0} 是不 @ 时的默认回复成员。移出后，不 @ 的消息只会记录，直到重新指定。", confirmRemove.name)}</p>
+      <p>{t("{0} 是默认回复成员。移出后，群聊将切换为仅 @ 时回复。", confirmRemove.name)}</p>
       <div className="rename-conversation-actions"><button onClick={() => setConfirmRemove(undefined)}>{t("取消")}</button><button className="text-danger" onClick={() => {
-        const { memberKey, botId } = confirmRemove;
+        const { memberKey } = confirmRemove;
         setConfirmRemove(undefined);
-        if (botId) setLocalMember(botId, false); else void handleRemoveSessionMember(memberKey);
-      }}>{t("移出")}</button></div>
+        void handleRemoveSessionMember(memberKey);
+      }}>{t("移出并改为普通群聊")}</button></div>
     </CreationDialog>}
     {confirmClose && <CreationDialog title={t("放弃尚未保存的群组设置？")} closeLabel={t("继续编辑")} close={() => setConfirmClose(false)}>
       <p>{t("放弃尚未保存的群组设置？")}</p><div className="rename-conversation-actions"><button onClick={() => setConfirmClose(false)}>{t("继续编辑")}</button><button onClick={close}>{t("放弃更改")}</button></div>

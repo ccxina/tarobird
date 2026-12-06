@@ -3,8 +3,11 @@ import { useBotLabels } from "./BotReferences.js";
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { Bot as BotIcon, Folder, FolderPlus, LoaderCircle, Plus } from "lucide-react";
 import type { ClientFrame, Conversation } from "../../src/client-protocol/index.js";
+import { groupMembersStateSchema, type GroupMemberSession } from "../../src/client-protocol/group-members.js";
 import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
+import { anySignal, timeoutSignal } from "./abort-signals.js";
 import type { Bot, HubConnection } from "./connection.js";
+import { groupRecipientOptions } from "./group-recipient-options.js";
 import { HubHttpError } from "./http-error.js";
 import { abandonPendingGroupRoom, createGroupRoom, pendingGroupRoom, roomRetryAvailable, type GroupRoomAttempt } from "./group-room-creation.js";
 import { CreationDialog } from "./CreationDialog.js";
@@ -14,6 +17,7 @@ import "./conversation-creation.css";
 import "./workspace-picker.css";
 
 export type ConversationCreation = { kind: "direct" | "group"; botId?: string } | { kind: "topic"; group: Conversation };
+type TopicMember = Pick<GroupMemberSession, "kind" | "memberKey" | "botId" | "hostName" | "nameSnapshot">;
 export function NewConversation({ hostName, connection, bots, request, created, close, newBot }: { hostName?: string; connection: HubConnection; bots: Bot[]; request: ConversationCreation; created: (conversation: Conversation) => void; close: () => void; newBot: () => void }) {
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
@@ -26,6 +30,44 @@ export function NewConversation({ hostName, connection, bots, request, created, 
     if (pending) { setIsolated(true); setTitle(pending.input.title ?? ""); }
   }, []);
   const topicGroup = request.kind === "topic" ? request.group : undefined;
+  const topicGroupId = topicGroup?.id;
+  const readerId = state.user?.id;
+  const supportsTopicRoster = !!state.crossHostGroupsAvailable;
+  const readTopicRoster = !!topicGroupId && supportsTopicRoster && state.status === "online" && !!readerId;
+  const [topicRoster, setTopicRoster] = useState<{
+    connection: HubConnection; groupId: string; readerId: string; members: TopicMember[] | null;
+  }>();
+  useEffect(() => {
+    if (!readTopicRoster || !topicGroupId || !readerId) return;
+    const controller = new AbortController();
+    const scope = { connection, groupId: topicGroupId, readerId };
+    setTopicRoster(undefined);
+    // Both creation modes take their participants from the root group. The
+    // current topic can have its own roster, and the avatar collage is capped.
+    void connection.http(`/api/groups/${topicGroupId}/members?directory=0`, {
+      signal: anySignal([controller.signal, timeoutSignal(8_000)]),
+    }).then(raw => {
+      const roster = groupMembersStateSchema.parse(raw);
+      if (roster.groupId !== topicGroupId) throw new Error("group_roster_scope_mismatch");
+      const members = roster.members.filter(member => member.active).map(({ kind, memberKey, botId, hostName, nameSnapshot }) =>
+        ({ kind, memberKey, botId, hostName, nameSnapshot }));
+      if (!controller.signal.aborted) setTopicRoster({ ...scope, members });
+    }).catch(() => {
+      if (!controller.signal.aborted) setTopicRoster({ ...scope, members: null });
+    });
+    return () => controller.abort();
+  }, [connection, topicGroupId, readerId, readTopicRoster]);
+  const currentRoster = readTopicRoster && topicRoster?.connection === connection
+    && topicRoster.groupId === topicGroupId && topicRoster.readerId === readerId ? topicRoster.members : undefined;
+  const localTopicMembers = currentRoster?.filter(member => member.kind === "local");
+  const topicMembers = topicGroup && groupRecipientOptions(
+    localTopicMembers?.map(member => member.botId) ?? bots.filter(bot => topicGroup.botIds.includes(bot.id)).map(bot => bot.id),
+    bots, new Map([...(localTopicMembers?.map(member => [member.botId, member.nameSnapshot] as const) ?? []), ...labels]),
+    localTopicMembers?.[0]?.hostName ?? hostName ?? t("我的主机"),
+    currentRoster?.filter(member => member.kind === "remote").map(member => ({
+      memberKey: member.memberKey, name: member.nameSnapshot, hostName: member.hostName,
+    })),
+  );
   const mayCreateIsolated = !!topicGroup && !topicGroup.archived && !!state.user
     && state.user.id === topicGroup.ownerId && !connection.isReadOnly;
   const offerIsolated = mayCreateIsolated && roomRetryAvailable(connection);
@@ -147,7 +189,10 @@ export function NewConversation({ hostName, connection, bots, request, created, 
       {savedWorkspaces.error && <p role="alert" className="error-text">{savedWorkspaces.error}</p>}
       {addingWorkspace && <WorkspaceAddForm connection={connection} disabled={busy || !!submitted.current || state.status !== "online"} onAdded={async workspace => { setAddingWorkspace(false); await savedWorkspaces.reload(); setWorkspaceOverride(workspace.path); }} onCancel={() => setAddingWorkspace(false)}/>}
     </div>}
-    {request.kind === "topic" && <div className="inherited-bots">{bots.filter((b) => chosen.includes(b.id)).map((b) => <span key={b.id}><BotIcon size={15}/>{labels.get(b.id) ?? b.name}</span>)}</div>}
+    {topicMembers && (supportsTopicRoster && !currentRoster
+      ? <p className="muted" role="status">{readTopicRoster && currentRoster === undefined ? t("正在加载…") : t("暂时无法读取群组成员。")}</p>
+      : <div className="inherited-bots" role="group" aria-label={t("群组成员")}>{topicMembers.map(member =>
+        <span key={member.id}><BotIcon size={15} aria-hidden="true"/>{member.label}</span>)}</div>)}
     {!bots.length && <div className="creation-empty"><p>{t("先创建一个 Bot，之后就能快速开对话和群组。")}</p><button type="button" onClick={newBot}>{t("新建 Bot")}</button></div>}
     {chosen.some((id) => !bots.find((b) => b.id === id)?.online) && <p className="muted">{t("离线 Bot 会在上线后处理消息。")}</p>}
     {error && <p role="alert" className="error-text">{error}</p>}

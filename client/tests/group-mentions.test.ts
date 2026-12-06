@@ -1,8 +1,16 @@
 import { expect, it } from "vitest";
 import { groupMentions } from "../src/group-mentions.js";
-import { groupRecipientOptions, insertScopedGroupMention } from "../src/group-recipient-options.js";
+import { groupMessageMemberId, groupRecipientOptions, insertScopedGroupMention } from "../src/group-recipient-options.js";
 import { formatWorkspaceFileMention } from "../src/workspace-files-meta.js";
 const members = [{ id: "alpha", names: ["研究助手", "Research Bot"] }, { id: "beta", names: ["研究助手二", "Beta"] }];
+it("uses the exact Host and Bot on a member reply, never a matching local author", () => {
+  const author = { authorType: "bot", authorId: "alpha" } as const;
+  const remote = { hostId: "example_peer", hostName: "Example", botId: "alpha", botName: "Alpha", requestId: "request", hops: 1 };
+  expect(groupMessageMemberId(author)).toBe("alpha");
+  expect(groupMessageMemberId({ ...author, botSource: remote })).toBe("remote:example_peer:alpha");
+  expect(groupMessageMemberId({ ...author, botSource: { ...remote, hostId: "another_peer" } })).toBe("remote:another_peer:alpha");
+  expect(groupMessageMemberId({ ...author, authorType: "user", botSource: remote })).toBeUndefined();
+});
 it("accepts names, IDs, spaced aliases and punctuation with longest exact matching", () => {
   expect(groupMentions("@研究助手二，请检查。 @研究助手 好的 @ALPHA! @research bot: 分析", members)).toEqual({ ids: ["beta", "alpha"], unresolved: [] });
   expect(groupMentions("＠研究助手，＠Beta；请共同检查", members)).toEqual({ ids: ["alpha", "beta"], unresolved: [] });
@@ -94,13 +102,17 @@ it("distinguishes visible choices that share the same Bot ID, Bot name, and host
   );
   expect(options.map(option => option.id)).toEqual(ids);
   expect(new Set(options.map(option => option.label)).size).toBe(3);
-  const aliases = options.map(option => ({ id: option.id, names: [option.name, option.botId] }));
+  // The App's aliases: names, Bot IDs and the picker labels.
+  const aliases = options.map(option => ({ id: option.id, names: [option.name, option.botId, ...option.aliases] }));
   expect(groupMentions("@Example Bot @shared_bot", aliases)).toEqual({
     ids: [], unresolved: ["Example Bot", "shared_bot"], ambiguous: ["Example Bot", "shared_bot"],
   });
+  // The picker writes the readable label, which still binds only that member.
   const draft = insertScopedGroupMention("Please ask @Example", options[2]!) + "review";
-  expect(draft).toBe(`Please ask @${ids[2]} review`);
+  expect(draft.replace(/\u00a0/g, " ")).toBe("Please ask @Example Bot · Example Host · example_b/shared_bot review");
   expect(groupMentions(draft, aliases)).toEqual({ ids: [ids[2]], unresolved: [] });
+  // A draft from an older picker still carries the exact key.
+  expect(groupMentions(`Please ask @${ids[2]} review`, aliases)).toEqual({ ids: [ids[2]], unresolved: [] });
 });
 
 it("keeps a scoped mention out of other rooms and does not resolve it as a local name prefix", () => {

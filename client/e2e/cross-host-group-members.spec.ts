@@ -51,12 +51,15 @@ for (const phone of [false, true]) {
             Array.from({ length: total }, () => [member.memberKey, member.sessionId, "delivered"]),
           );
         };
-        await expect(composer).toHaveValue(`@${member.memberKey} `);
+        // The picker writes the readable label; it still binds only the remote
+        // member even though a local Bot has the same name.
+        // Its words are joined by no-break spaces, so typing after it cannot extend it.
+        await expect(composer).toHaveValue("@同名助手\u00a0·\u00a0示例远端 ");
         await composer.press("End");
         await page.keyboard.insertText("Example via mention");
         await send(1);
         const first = (await hub.store.snapshot("owner", group.id)).messages[0];
-        expect(first?.blocks).toEqual([{ type: "text", text: `@${member.memberKey} Example via mention` }]);
+        expect(first?.blocks).toEqual([{ type: "text", text: "@同名助手\u00a0·\u00a0示例远端 Example via mention" }]);
         expect(first?.groupRecipientKeys).toEqual([member.memberKey]);
 
         await page.getByRole("button", { name: /^让谁回复/ }).click();
@@ -97,3 +100,67 @@ for (const phone of [false, true]) {
     });
   });
 }
+
+test("a picked member's draft reopens for that member and is held, not redirected, once a same-named Bot takes its place", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "group-member-replaced-"));
+  const hub = await HubServer.start({ stateDir: path.join(root, "group"), clientDir: path.resolve("dist") });
+  const peer = await HubServer.start({ stateDir: path.join(root, "peer") });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('writer','写作助手','fixture')");
+    await peer.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('original','同名助手','fixture',1),('replacement','同名助手','fixture',1)");
+    const profile = await peer.profile.read();
+    await peer.profile.update({ name: "示例远端", revision: profile.revision });
+    hub.crossHostGroups.registerPeer({ hostId: "example_peer", hostName: "示例远端", publicKey: peer.auth.publicKey, url: peer.url });
+    peer.crossHostGroups.registerPeer({ hostId: "example_owner", hostName: "示例主机", publicKey: hub.auth.publicKey, url: hub.url });
+    for (const botId of ["original", "replacement"]) await peer.crossHostGroups.grantPeerBot(hub.auth.publicKey, botId);
+    const group = await hub.store.createConversation("owner", ["writer"], "成员替换示例群", "example_replaced_group", { type: "group" });
+    const original = await hub.crossHostGroups.addMember("owner", group.id, { hostId: "example_peer", botId: "original" });
+
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await showDisconnectedBots(page);
+    await selectConversation(page, group.title);
+    const composer = page.getByRole("textbox", { name: "消息", exact: true });
+    const pickAndReopen = async (text: string) => {
+      await composer.fill("@同名");
+      await page.getByRole("group", { name: "选择 Bot", exact: true }).getByRole("button", { name: "同名助手 · 示例远端", exact: true }).click();
+      await composer.press("End");
+      await page.keyboard.insertText(text);
+      await expect(page.getByLabel("草稿状态", { exact: true })).toHaveText("草稿已保存");
+    };
+    const reopen = async () => { await page.reload(); await selectConversation(page, group.title); };
+    const sent = async (text: string) => (await hub.store.snapshot("owner", group.id)).messages.find(message => message.blocks.some(block => block.type === "text" && block.text.endsWith(text)));
+
+    // Picked, reopened, sent: the picked member gets it.
+    await pickAndReopen("第一条");
+    await reopen();
+    await expect(composer).toHaveValue("@同名助手\u00a0·\u00a0示例远端 第一条");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect.poll(async () => (await sent("第一条"))?.groupRecipientKeys).toEqual([original.memberKey]);
+
+    // Picked, then that member leaves and a same-named Bot on the same host
+    // joins under the same label. The reopened draft is held for a new choice.
+    await pickAndReopen("第二条");
+    await hub.crossHostGroups.removeMember("owner", group.id, original.memberKey);
+    const replacement = await hub.crossHostGroups.addMember("owner", group.id, { hostId: "example_peer", botId: "replacement" });
+    await reopen();
+    await expect(composer).toHaveValue("@同名助手\u00a0·\u00a0示例远端 第二条");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "所选 Bot 不再可用或提及不明确，请重新选择回复的 Bot。" })).toBeVisible();
+    await expect(composer).toHaveValue("@同名助手\u00a0·\u00a0示例远端 第二条");
+    expect(await sent("第二条")).toBeUndefined();
+
+    // Picking the newcomer sends to it.
+    await pickAndReopen("第二条");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await expect.poll(async () => (await sent("第二条"))?.groupRecipientKeys).toEqual([replacement.memberKey]);
+  } finally {
+    await page.close();
+    await hub.close();
+    await peer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

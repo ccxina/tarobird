@@ -2,6 +2,7 @@ import { GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT, GROUP_DISCUSSION_PEER_FILE_R
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { GROUP_MAIL_ASSIGN_ROUTE, groupMailAssignResultSchema, type GroupMailAssign, type GroupMailAssignResult } from "../client-protocol/group-assign.js";
+import { groupProjectAssignInstructions, groupRoomMemberIdentity } from "../client-protocol/group-turn-guidance.js";
 import type { MemberAssignSource } from "./group-assign.js";
 import { createHash, randomBytes, randomUUID, verify } from "node:crypto";
 import { lookup } from "node:dns";
@@ -1874,13 +1875,9 @@ export class HubCrossHostGroups {
           [row.conversation_id, groupId, row.session_id, memberKey, existing.botId, existing.hostId, now],
         );
       }
-      await this.store.db.run(
-        "DELETE FROM group_designated_member WHERE group_id=? AND member_key=?",
-        [groupId, memberKey],
-      );
+      await this.store.retireGroupDefaultInTransaction(groupId, memberKey, userId);
 
       const updatedConvs: Conversation[] = [];
-      let settingsEvent: HubEvent | undefined;
       if (existing.kind === "local") {
         const convRows = await this.store.db.all<{ id: string }>("SELECT id FROM conversations WHERE id=? OR parent_id=?", [groupId, groupId]);
         for (const row of convRows) {
@@ -1890,7 +1887,6 @@ export class HubCrossHostGroups {
           );
           updatedConvs.push(await this.store.conversationInTransaction(row.id));
         }
-        settingsEvent = await this.store.groupSettingsEventInTransaction(groupId);
       } else {
         updatedConvs.push(await this.store.conversationInTransaction(groupId));
       }
@@ -1904,12 +1900,12 @@ export class HubCrossHostGroups {
           revokedAt: now,
         },
         updatedConvs,
-        settingsEvent,
+        settingsEvent: await this.store.groupSettingsEventInTransaction(groupId),
       };
     });
 
     if (committed.updatedConvs.length) this.onConversationsChanged?.(userId, committed.updatedConvs);
-    if (committed.settingsEvent) this.store.emitCommitted([committed.settingsEvent]);
+    this.store.emitCommitted([committed.settingsEvent]);
     return { removed: committed.removed };
   }
 
@@ -1933,21 +1929,37 @@ export class HubCrossHostGroups {
     rosterCapable = false,
     projectTasksCapable = false,
     botMessagesCapable = true,
+    identityCapable = false,
   ): Promise<{ blocked: true } | { blocked: false; peerProjectTask?: true; groupSession?: GroupLocalSessionDispatch; historyIncluded?: { scopeConversationId: string; memberKey: string; sessionId: string } }> {
     if (conversation.type === "direct" && message.botSource && message.clientMsgId?.startsWith("gmail_")) {
+      const hostName = identityCapable ? await this.localHostNameProvider() : undefined;
+      const requestId = message.botSource.requestId;
       return this.store.db.serial(async () => {
         const task = await this.peerProjectTaskInTransaction(botId, message);
-        if (!task) return { blocked: false };
-        if (!botMessagesCapable || !await this.peerProjectTaskAllowedInTransaction(botId, conversation.id, task.peerKey)) return { blocked: true };
-        return { blocked: false, peerProjectTask: true, ...(projectTasksCapable ? { groupSession: {
-          taskId: task.taskId, peerTask: true, sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: message.botSource!.botName,
-        } } : {}) };
+        if (task && (!botMessagesCapable || !await this.peerProjectTaskAllowedInTransaction(botId, conversation.id, task.peerKey))) return { blocked: true };
+        // The input's authenticated inbox receipt, not the author's name or
+        // the prose of a private message, proves this is a received group turn.
+        const recipient = hostName === undefined ? undefined : await this.store.db.get<{ name: string }>(
+          `SELECT b.name FROM group_mail_inbox i JOIN bots b ON b.id=i.bot_id AND b.deleted_at IS NULL
+           WHERE i.delivered_message_id=? AND i.session_id=? AND i.bot_id=? AND i.request_id=?`,
+          [message.id, conversation.id, botId, requestId],
+        );
+        const roomMember = recipient && hostName !== undefined ? { name: recipient.name.slice(0, 256), hostName: hostName.slice(0, 256), botId } : undefined;
+        const taskScope = task && projectTasksCapable ? { taskId: task.taskId, peerTask: true as const } : undefined;
+        return {
+          blocked: false, ...(task ? { peerProjectTask: true } : {}),
+          ...(roomMember || taskScope ? { groupSession: {
+            ...taskScope, ...(roomMember ? { roomMember } : {}),
+            sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: message.botSource!.botName,
+          } } : {}),
+        };
       });
     }
     if (conversation.type !== "group" || message.groupDiscussion || message.botSource) {
       return { blocked: false };
     }
     await this.init();
+    const hostName = identityCapable ? await this.localHostNameProvider() : undefined;
     return this.store.db.serial(async () => {
       const memberKey = makeGroupMemberKey("local", "local", botId);
       const scopeConvId = await this.store.groupMemberScopeInTransaction(conversation.id, conversation.parentId ?? conversation.id);
@@ -1963,6 +1975,12 @@ export class HubCrossHostGroups {
       if (task && !botMessagesCapable) return { blocked: true };
       const taskScope = projectTasksCapable && task ? { taskId: task.taskId } : undefined;
       const roomMembers = rosterCapable ? await this.handoffs?.roomMemberNames(conversation.id, conversation.parentId ?? conversation.id, message.id) : undefined;
+      const recipient = hostName === undefined || !(roomMembers || message.authorType === "user") || message.forwardedFrom ? undefined
+        : await this.store.db.get<{ name: string }>(`SELECT b.name FROM conversation_members cm JOIN bots b ON b.id=cm.member_id AND b.deleted_at IS NULL
+          WHERE cm.conversation_id=? AND cm.member_type='bot' AND cm.member_id=?`, [conversation.id, botId]);
+      const roomMember = recipient && hostName !== undefined ? { name: recipient.name.slice(0, 256), hostName: hostName.slice(0, 256), memberKey } : undefined;
+      const roomGuidance = { ...taskScope, ...(roomMember ? { roomMember } : {}), ...(roomMembers ? { roomMembers } : {}),
+        ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}) };
       if (!row) {
         // A former binding revokes that direct session. A later ordinary
         // membership uses the room itself and starts at its own join boundary.
@@ -1983,7 +2001,10 @@ export class HubCrossHostGroups {
         return contextMessages.length || roomMembers || taskScope ? { blocked: false, groupSession: {
           ...groupRoomSession(conversation), groupTitle: conversation.title,
           ...taskScope, ...(roomMembers ? { roomMembers } : {}), ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}), ...(contextMessages.length ? { contextMessages } : {}),
-        } } : { blocked: false };
+          ...(roomMember ? { roomMember } : {}),
+        } } : { blocked: false, ...(roomMember ? { groupSession: {
+          sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: conversation.title, roomMember,
+        } } : {}) };
       }
       const member = this.mapMemberRow(row);
       const sessionConv = await this.store.db.get<{ workspace_path: string | null }>(
@@ -1999,7 +2020,7 @@ export class HubCrossHostGroups {
           sessionId: member.sessionId,
           sessionTitle: member.sessionTitle,
           groupTitle: conversation.title,
-          ...taskScope, ...(roomMembers ? { roomMembers } : {}), ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}),
+          ...roomGuidance,
           ...(sessionWorkspacePath ? { workspacePath: sessionWorkspacePath } : {}),
           ...(contextMessages.length ? { contextMessages } : {}),
         },
@@ -2237,11 +2258,15 @@ export class HubCrossHostGroups {
     const names = await this.handoffs?.roomMemberNames(question.conversationId, question.groupId, question.sourceMessageId);
     const body = handoff ?? text;
     if (!names?.length) return body;
-    const remoteAssign = "If asked to delegate project work, use tarobot groups assign --to NAME --text \"assignment\" --context-message CURRENT_MESSAGE --request-id UNIQUE_ID. Replace CURRENT_MESSAGE with your local message ID from this turn's Cross-Bot CLI context. For an explicitly unsupported command use the [task] text form. If delivery is uncertain, retry the command with the same request ID; do not issue another assignment.";
-    const preamble = `Group member display names: ${JSON.stringify(names)}.\n${handoff ? "" : [GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES, remoteAssign].join("\n") + "\n"}\n`;
-    // Older peers expect the original text field. Preserve the entire human
-    // task even if an unusually large message leaves no room for guidance.
-    return Buffer.byteLength(preamble + body) <= MAX_TEXT_BYTES ? preamble + body : body;
+    const identity = groupRoomMemberIdentity({ name: question.botNameSnapshot, hostName: question.hostName, memberKey: question.memberKey });
+    const preamble = [identity, `Group member display names: ${JSON.stringify(names)}.`,
+      ...(handoff ? [] : [GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES, groupProjectAssignInstructions()])].join("\n");
+    const full = `${preamble}\n\n${body}`;
+    if (Buffer.byteLength(full) <= MAX_TEXT_BYTES) return full;
+    // Keep the selected member ahead of optional guidance when space is tight.
+    // Updated receiving workers also get their own identity out of band.
+    const minimal = `${identity}\n\n${body}`;
+    return Buffer.byteLength(minimal) <= MAX_TEXT_BYTES ? minimal : body;
   }
 
   /** Reviews and revisions continue their own task session. An unrelated
@@ -2797,30 +2822,35 @@ export class HubCrossHostGroups {
     }, backfillScope, { manual: true, validate: validateQuestion });
   }
 
-  /** Stops the whole group: cancels active discussions, halts active local work, and marks ONLY currently unanswered remote questions (`stoppedUnanswered: true`), while still letting late remote answers land. */
+  /** Caller holds the authorized stop transaction. Accepted peers may still
+   * send an answer; this ends waiting and automatic delivery at the source. */
+  async stopRemoteQuestionWaitsInTransaction(scope: { groupId: string } | { conversationId: string; memberKey?: string }): Promise<number> {
+    const group = "groupId" in scope;
+    const member = group ? null : scope.memberKey ?? null;
+    const result = await this.store.db.run(
+      `UPDATE group_remote_questions SET stopped_unanswered=1, updated_at=?
+       WHERE ${group ? "group_id" : "conversation_id"}=? AND stopped_unanswered=0 AND answer_message_id IS NULL
+         AND (? IS NULL OR member_key=?)`,
+      [Date.now(), group ? scope.groupId : scope.conversationId, member, member],
+    );
+    return result.changes;
+  }
+
+  /** Stop waiting for the group's current remote questions before waiting for
+   * local cancellation. New posts remain eligible as soon as Stop is admitted. */
   async stopGroup(
     userId: string,
     groupId: string,
     validate?: TransactionGuard,
   ): Promise<{ stoppedUnansweredCount: number; questions: RemoteGroupQuestion[] }> {
     await this.init();
-    await this.store.db.serial(async () => {
+    const stopped = await this.store.db.transaction(async () => {
       await validate?.();
       await this.store.requireMember(userId, groupId);
       const group = await this.store.conversationInTransaction(groupId);
       if (group.type !== "group" || group.parentId) throw new HubError("group_required", 400);
       if (group.archived) throw new HubError("conversation_archived", 409);
-    });
-
-    if (this.onGroupStopLocal) await this.onGroupStopLocal(groupId, userId);
-
-    return this.store.db.transaction(async () => {
-      await validate?.();
-      const now = Date.now();
-      await this.store.db.run(
-        "UPDATE group_remote_questions SET stopped_unanswered=1, updated_at=? WHERE group_id=? AND answer_message_id IS NULL",
-        [now, groupId],
-      );
+      await this.stopRemoteQuestionWaitsInTransaction({ groupId });
       const rows = await this.store.db.all<Record<string, unknown>>(
         "SELECT * FROM group_remote_questions WHERE group_id=? AND stopped_unanswered=1 AND answer_message_id IS NULL ORDER BY created_at DESC",
         [groupId],
@@ -2830,5 +2860,7 @@ export class HubCrossHostGroups {
         questions: rows.map((r) => this.mapQuestionRow(r)),
       };
     });
+    await this.onGroupStopLocal?.(groupId, userId);
+    return stopped;
   }
 }

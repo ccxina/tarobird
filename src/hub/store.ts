@@ -392,7 +392,12 @@ export class HubStore {
           );
         }
       }
-      await this.db.run("DELETE FROM group_designated_member WHERE member_key=?", [`local:${botId}`]);
+      const memberKey = `local:${botId}`;
+      const defaultGroups = await this.db.all<{ group_id: string }>("SELECT group_id FROM group_designated_member WHERE member_key=?", [memberKey]);
+      for (const { group_id } of defaultGroups) {
+        await this.retireGroupDefaultInTransaction(group_id, memberKey, userId);
+        events.push(await this.groupSettingsEventInTransaction(group_id));
+      }
       await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), userId, "bot.deleted", JSON.stringify({ botId, retainedHistory: true, retainedFiles: true })]);
       return { conversations: await Promise.all(chats.map(c => this.conversationRow(c.id))), events };
     });
@@ -850,6 +855,12 @@ export class HubStore {
         }
         change.policy = { ...change.policy, botOrder: [...restored, ...local] };
       }
+      // The expected key also describes the default that an already committed
+      // edit removed, so a caller retrying after a lost receipt sees a no-op.
+      const priorDefault = settings.designatedMemberKey ?? change.expectedDesignatedMemberKey;
+      const losesDefault = !change.designatedMemberKey && priorDefault?.startsWith("local:")
+        && !change.botIds.includes(priorDefault.slice("local:".length));
+      if (losesDefault && change.policy?.mode === "designated") change.policy = { ...change.policy, mode: "mentions" };
       const samePolicy = !change.policy || JSON.stringify(change.policy) === JSON.stringify(settings.policy);
       // A repeated request after a lost response is a read, not a second edit.
       const sameDesignated = change.designatedMemberKey === undefined || change.designatedMemberKey === settings.designatedMemberKey;
@@ -916,7 +927,6 @@ export class HubStore {
               );
             }
           }
-          await this.db.run("DELETE FROM group_designated_member WHERE group_id=? AND member_key=?", [id, memberKey]);
         }
       }
       if (change.policy) {
@@ -924,7 +934,9 @@ export class HubStore {
           [id, change.policy.mode, JSON.stringify(change.policy.botOrder), change.policy.maxRounds, userId, Date.now()]);
         await this.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), userId, "group.discussion_policy", JSON.stringify({ groupId: id, mode: change.policy.mode, members: change.policy.botOrder.length, maxRounds: change.policy.maxRounds })]);
       }
-      if (!sameDesignated) {
+      if (losesDefault && settings.designatedMemberKey) {
+        await this.retireGroupDefaultInTransaction(id, settings.designatedMemberKey, userId);
+      } else if (!sameDesignated) {
         if (change.designatedMemberKey) await this.db.run("INSERT INTO group_designated_member(group_id, member_key) VALUES(?,?) ON CONFLICT(group_id) DO UPDATE SET member_key=excluded.member_key", [id, change.designatedMemberKey]);
         else await this.db.run("DELETE FROM group_designated_member WHERE group_id=?", [id]);
       }
@@ -2115,6 +2127,14 @@ export class HubStore {
     });
     await this.saveMessage(message);
     return { message, event: await this.append(input.conversationId, "message.created", message), duplicate: false };
+  }
+  /** Caller holds the membership transaction. Only the departing default can change the mode. */
+  async retireGroupDefaultInTransaction(groupId: string, memberKey: string, userId: string): Promise<void> {
+    const removed = await this.db.run("DELETE FROM group_designated_member WHERE group_id=? AND member_key=?", [groupId, memberKey]);
+    if (removed.changes) await this.db.run(
+      "UPDATE group_discussion_settings SET mode='mentions', updated_by=?, updated_at=? WHERE group_id=? AND mode='designated'",
+      [userId, Date.now(), groupId],
+    );
   }
   /** Caller holds db.transaction. Durable notice to clients that group settings/members changed. */
   async groupSettingsEventInTransaction(groupId: string): Promise<HubEvent> {

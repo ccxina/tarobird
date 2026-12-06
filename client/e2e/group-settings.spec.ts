@@ -194,12 +194,13 @@ test("designated reply mode saves cleanly, displays responder accurately, and Ad
     await expect(dialog(page)).toContainText("已按会话添加成员");
     await expect(titleField).toHaveValue("未保存的新群名");
 
-    // 3. Switch to '指定 Bot 回复', verify explicit unset option first, select '研究助手', then Save!
+    // Choosing designated mode needs an actual member before Save.
     const designatedRadio = dialog(page).getByRole("radio", { name: /^指定 Bot 回复/ });
     await expect(designatedRadio).toBeEnabled();
     await designatedRadio.check();
     const designatedPicker = dialog(page).getByRole("group", { name: "指定默认回复成员", exact: true });
-    await expect(designatedPicker.getByRole("radio", { name: /^未指定/ })).toBeChecked();
+    await expect(dialog(page).getByText("请选择默认回复成员。", { exact: true })).toBeVisible();
+    await expect(dialog(page).getByRole("button", { name: "保存", exact: true })).toBeDisabled();
     const alpha = designatedPicker.getByRole("radio", { name: "研究助手 · 测试主机", exact: true });
     await alpha.check();
     await expect(alpha).toBeChecked();
@@ -215,6 +216,25 @@ test("designated reply mode saves cleanly, displays responder accurately, and Ad
     await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("指定 Bot 回复");
     await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("默认 研究助手 回复");
     await expect(workspace(page).getByRole("button", { name: /让谁回复：默认：研究助手/ })).toBeVisible();
+
+    await open(page);
+    await expect(dialog(page).getByRole("radio", { name: /^指定 Bot 回复/ })).toBeChecked();
+    await dialog(page).getByRole("checkbox", { name: "研究助手", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "移出默认回复成员？", exact: true })).toHaveCount(0);
+    await expect(dialog(page)).toContainText("保存后仅 @ 时回复");
+    await dialog(page).getByRole("button", { name: "保存", exact: true }).click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(workspace(page).getByRole("region", { name: "群聊方式与讨论状态" })).toContainText("普通群聊");
+    expect((await hub.store.groupSettings("owner", "same_group"))).toMatchObject({ policy: { mode: "mentions" }, designatedMemberKey: null });
+    const composer = workspace(page).getByRole("textbox", { name: "消息", exact: true });
+    await expect(workspace(page).getByRole("button", { name: /让谁回复：仅记录/ })).toBeVisible();
+    await composer.fill("请 @写作助手 核对");
+    await expect(workspace(page).getByRole("button", { name: "让谁回复：写作助手", exact: true })).toBeVisible();
+    await composer.fill("请 @不存在的成员 核对");
+    await expect(workspace(page).getByRole("button", { name: "让谁回复：@ 有误，请修正", exact: true })).toBeVisible();
+    await composer.fill("");
+    await open(page);
+    await expect(dialog(page).getByRole("radio", { name: /^普通群聊/ })).toBeChecked();
   } finally {
     releaseSettings.resolve();
     await page.close(); await hub.close(); await rm(root, { recursive: true, force: true });

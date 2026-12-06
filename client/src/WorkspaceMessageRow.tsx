@@ -1,5 +1,5 @@
 import { memo, type ReactNode } from "react";
-import { Check, Copy, Forward, LoaderCircle, MessageSquare, RotateCcw } from "lucide-react";
+import { Check, CircleStop, Copy, Forward, LoaderCircle, MessageSquare, Reply, RotateCcw } from "lucide-react";
 import type { Message } from "../../src/client-protocol/index.js";
 import type { RemoteGroupAvatarMember } from "../../src/client-protocol/group-members.js";
 import type { HubConnection } from "./connection.js";
@@ -74,6 +74,13 @@ export type WorkspaceMessageRowProps = {
   runSteers?: readonly Message[];
   userReplies?: UserReply[];
   remoteReceipts?: readonly GroupRemoteReceipt[];
+  replyMemberLabel?: string;
+  replyMemberDisabledReason?: string;
+  stopMemberLabel?: string;
+  onReplyMember?: (message: Message) => void;
+  onStopMember?: (message: Message) => void;
+  stopRemoteWait?: (conversationId: string, memberKey: string) => Promise<void>;
+  retryRemoteReceipt?: (conversationId: string, questionId: string) => Promise<void>;
   labels: ReadonlyMap<string, string>;
   widgetOwner: string;
   widgetActive: boolean;
@@ -132,6 +139,13 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   runSteers,
   userReplies,
   remoteReceipts,
+  replyMemberLabel,
+  replyMemberDisabledReason,
+  stopMemberLabel,
+  onReplyMember,
+  onStopMember,
+  stopRemoteWait,
+  retryRemoteReceipt,
   labels,
   widgetOwner,
   widgetActive,
@@ -276,6 +290,13 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
                   <MessageSquare size={13} />
                   <span>{t("引用")}</span>
                 </button>
+                {replyMemberLabel && <button type="button" aria-label={replyMemberLabel} title={replyMemberDisabledReason ?? replyMemberLabel}
+                  aria-disabled={!!replyMemberDisabledReason} onClick={() => { if (!replyMemberDisabledReason) onReplyMember?.(message); }}>
+                  <Reply size={13}/>
+                </button>}
+                {stopMemberLabel && <button type="button" aria-label={stopMemberLabel} title={stopMemberLabel} onClick={() => onStopMember?.(message)}>
+                  <CircleStop size={13}/>
+                </button>}
                 <button
                   aria-label={t("转发消息")}
                   title={message.status === "streaming" ? t("生成完成后可转发") : t("转发消息")}
@@ -329,7 +350,9 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
               </RunSteersContext.Provider>
             )}
           </WidgetComposeProvider>
-          {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}/>}
+          {!!remoteReceipts?.length && <GroupRemoteReceipts receipts={remoteReceipts} openAnswer={id => onLocate(message.conversationId, id)}
+            stopWaiting={stopRemoteWait && (memberKey => stopRemoteWait(message.conversationId, memberKey))}
+            retry={retryRemoteReceipt && (questionId => retryRemoteReceipt(message.conversationId, questionId))}/>}
         </div>
       </div>
     </article>

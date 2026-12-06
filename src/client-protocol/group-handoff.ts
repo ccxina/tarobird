@@ -5,6 +5,7 @@
 /** The Hub records hand-offs and serves them read-only (`groups handoffs`). */
 export const GROUP_PROJECT_TASKS_CAPABILITY = "groups.project-tasks.v1" as const;
 export const GROUP_HANDOFFS_CAPABILITY = "groups.handoffs.v1" as const;
+export const GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY = "groups.room-member-identity.v1" as const;
 /** Woken turns (hand-offs plus result returns) one person's post may start. */
 export const GROUP_HANDOFF_MAX_PER_REQUEST = 12;
 /** Woken turns between the same two members, in one direction, per post. */

@@ -7,7 +7,9 @@ import { CHUNK_BYTES, conversationSchema, idSchema } from "../client-protocol/in
 import { attachmentMime } from "../client-protocol/attachment-mime.js";
 import { groupSettingsSchema } from "../client-protocol/groups.js";
 import { GROUP_HANDOFFS_CAPABILITY } from "../client-protocol/group-handoff.js";
-import { CROSS_HOST_GROUPS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility } from "../client-protocol/group-members.js";
+import { CROSS_HOST_GROUPS_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility } from "../client-protocol/group-members.js";
+import { groupRecipientKeySchema, remoteGroupRecipientKeySchema } from "../client-protocol/group-recipients.js";
+import { groupWorkItemsSchema } from "../client-protocol/group-work-items.js";
 import {
   GROUP_DISCUSSION_CAPABILITY, GROUP_DISCUSSION_COMPOSER_CAPABILITY, GROUP_DISCUSSION_RECOVERY_CAPABILITY, GROUP_PARALLEL_CAPABILITY, GROUP_DISCUSSION_TEXT_LIMIT, groupDiscussionActionSchema, groupDiscussionControlSchema, groupDiscussionStartSchema, groupDiscussionNoteSchema,
   groupDiscussionViewSchema, groupSettingsSnapshotSchema,
@@ -32,6 +34,7 @@ export interface GroupsCommandOptions {
   member?: string;
   history?: string;
   "new-session"?: boolean;
+  "needs-you"?: boolean;
   title?: string;
 }
 type Client = Pick<LocalHostClient, "request" | "putChunk"> & { ready: Pick<LocalHostClient["ready"], "serverCapabilities"> };
@@ -44,12 +47,32 @@ export async function runGroupsCommand(client: Client, command: string | undefin
   const allowed: Record<string, string[]> = {
     show: [], update: ["from"], status: [], start: ["text-file", "file", "revision", "request-id", "reply-to", "participants", "supersedes"], note: ["run", "text-file", "file", "request-id", "reply-to", "then", "revision", "if-running"],
     pause: ["run", "revision", "request-id"], resume: ["run", "revision", "request-id"], end: ["run", "revision", "request-id"], retry: ["run", "revision", "request-id"],
-    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title", "request-id"], stop: [], handoffs: [],
+    members: [], "add-member": ["host", "bot", "session", "history"], "remove-member": ["member"], "switch-session": ["member", "session", "new-session"], room: ["title", "request-id"], stop: [], "stop-waiting": ["member"], handoffs: [],
+    items: ["member", "needs-you"],
   };
-  if (!command || !Object.hasOwn(allowed, command)) throw new Error("用法：tarobot groups show|update|members|add-member|remove-member|switch-session|room|stop|handoffs|status|start|note|pause|resume|end|retry；请执行 tarobot --help。");
+  if (!command || !Object.hasOwn(allowed, command)) throw new Error("用法：tarobot groups show|update|members|add-member|remove-member|switch-session|room|stop|stop-waiting|items|handoffs|status|start|note|pause|resume|end|retry；请执行 tarobot --help。");
   for (const [key, value] of Object.entries(options)) if (value !== undefined && !allowed[command]!.includes(key)) throw new Error(`groups ${command} 不支持 --${key}。`);
+  if (command === "items") {
+    const capabilities = client.ready.serverCapabilities;
+    if (!capabilities.includes(GROUP_WORK_ITEMS_CAPABILITY)) throw new Error("主机尚不支持群组事项，请先更新主机。");
+    if (options["needs-you"] && !capabilities.includes(GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY)) throw new Error("主机尚不支持筛选待处理事项，请先更新主机。");
+    const groupId = idSchema.parse(required(id, "缺少群 ID。"));
+    const query = new URLSearchParams();
+    if (options.member) query.set("memberId", groupRecipientKeySchema.parse(options.member));
+    if (options["needs-you"]) query.set("needsYou", "1");
+    if (capabilities.includes(GROUP_PROJECT_ITEMS_CAPABILITY)) query.set("projectTasks", "1");
+    // Same view as the App: a Bot's pending approval or question replaces its
+    // delivery row and counts as running. Older Hosts keep their own view.
+    if (capabilities.includes(GROUP_WORK_ITEMS_ATTENTION_CAPABILITY)) query.set("attention", "1");
+    return groupWorkItemsSchema.parse(await client.request(`/api/groups/${groupId}/work-items?${query}`));
+  }
   const crossHostCommands = ["members", "add-member", "remove-member", "switch-session", "room", "stop"];
-  if (command === "handoffs") {
+  if (command === "stop-waiting") {
+    if (!client.ready.serverCapabilities.includes(GROUP_REMOTE_WAIT_STOP_CAPABILITY)) throw new Error("主机尚不支持按成员停止等待，请先更新主机。");
+    const room = idSchema.parse(required(id, "缺少群或话题对话 ID。"));
+    const memberKey = remoteGroupRecipientKeySchema.parse(required(options.member, "缺少 --member 远端成员键。"));
+    return client.request(`/api/conversations/${room}/remote-wait/stop`, "POST", { memberKey });
+  } else if (command === "handoffs") {
     if (!client.ready.serverCapabilities.includes(GROUP_HANDOFFS_CAPABILITY)) throw new Error("主机尚不支持群内 Bot 交接记录，请先更新主机。");
   } else if (crossHostCommands.includes(command)) {
     if (!client.ready.serverCapabilities.includes(CROSS_HOST_GROUPS_CAPABILITY)) throw new Error("主机尚不支持跨主机与按会话群成员管理，请先更新主机。");

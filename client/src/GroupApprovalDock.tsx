@@ -3,7 +3,7 @@ import { ArrowUpRight, Bell } from "lucide-react";
 import type { Conversation, Message } from "../../src/client-protocol/index.js";
 import { GROUP_ATTENTION_CAPABILITY } from "../../src/client-protocol/group-members.js";
 import {
-  groupAttentionDetailSchema, groupAttentionPageSchema,
+  groupAttentionPageSchema,
   type GroupAttentionCursor, type GroupAttentionEntry, type GroupAttentionPage,
 } from "../../src/client-protocol/group-attention.js";
 import { anySignal, timeoutSignal } from "./abort-signals.js";
@@ -11,6 +11,7 @@ import { messageAttention, type MessageAttention } from "./attention.js";
 import type { HubConnection } from "./connection.js";
 import { MessageContent } from "./Content.js";
 import { CreationDialog } from "./CreationDialog.js";
+import { readGroupAttentionSource } from "./group-attention-source.js";
 import { HubHttpError } from "./http-error.js";
 import { localeBcp47, t, useLocale } from "./i18n.js";
 
@@ -96,16 +97,8 @@ export function GroupApprovalDock({ connection, groupId, conversationId, topicTi
   useEffect(() => {
     if (!modern || !open || !sourceId || !sourceRoom) return;
     const controller = new AbortController();
-    void connection.http(`/api/groups/${groupId}/attention/${sourceId}`, {
-      signal: anySignal([controller.signal, timeoutSignal(8_000)]),
-    }).then(raw => {
-      const card = groupAttentionDetailSchema.parse(raw);
-      if (card.groupId !== groupId || card.entry.messageId !== sourceId || card.entry.conversationId !== sourceRoom
-        || card.message.id !== sourceId || card.message.conversationId !== sourceRoom || card.entry.version !== card.message.version
-        || !messageAttention(card.message)) {
-        throw new Error("group_attention_scope_mismatch");
-      }
-      if (!controller.signal.aborted) setDetail({ id: sourceId, message: card.message });
+    void readGroupAttentionSource(connection, groupId, sourceRoom, sourceId, controller.signal).then(message => {
+      if (!controller.signal.aborted) setDetail({ id: sourceId, message });
     }).catch(() => { if (!controller.signal.aborted) setDetail({ id: sourceId, error: true }); });
     return () => controller.abort();
   }, [connection, groupId, userId, modern, open, sourceId, sourceRoom, sourceVersion, reloadCard]);

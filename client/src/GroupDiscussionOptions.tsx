@@ -68,12 +68,6 @@ export function GroupDiscussionOptions({ value, change, bots, disabled, parallel
       {value.mode === "designated" && designated && <fieldset className="group-designated-picker" disabled={disabled}>
         <legend>{t("指定默认回复成员")}</legend>
         <div className="group-pick-list">
-          <label className={`group-pick-row${designated.value ? "" : " is-selected"}`}>
-            <input type="radio" name="group-designated-member" value="" checked={!designated.value} onChange={() => designated.change("")}/>
-            <span className="group-pick-none" aria-hidden="true"><AtSign size={15}/></span>
-            <span className="group-pick-copy"><strong>{t("未指定")}</strong><small>{t("不 @ 时只记录，与普通群聊相同")}</small></span>
-            <Check size={15} className="group-pick-check" aria-hidden="true"/>
-          </label>
           {designated.members.map(member => <label key={member.memberKey} className={`group-pick-row${designated.value === member.memberKey ? " is-selected" : ""}`} data-member={member.memberKey}>
             <input type="radio" name="group-designated-member" value={member.memberKey} checked={designated.value === member.memberKey} aria-label={`${member.nameSnapshot} · ${member.hostName}`} onChange={() => designated.change(member.memberKey)}/>
             <GroupMemberFace memberKey={member.memberKey} name={member.nameSnapshot} member={member} size={28}/>

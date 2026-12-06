@@ -8,7 +8,10 @@ export const CROSS_HOST_GROUPS_CAPABILITY = "groups.cross-host.v1" as const;
 export const GROUP_ATTENTION_CAPABILITY = "groups.attention.v1" as const;
 export const GROUP_PROJECT_ITEMS_CAPABILITY = "groups.project-items.v1" as const;
 export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
+export const GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY = "groups.work-items.needs-you.v1" as const;
+export const GROUP_WORK_ITEMS_ATTENTION_CAPABILITY = "groups.work-items.attention.v1" as const;
 export const GROUP_ROOM_ACTIVITY_CAPABILITY = "groups.room-activity.v1" as const;
+export const GROUP_REMOTE_WAIT_STOP_CAPABILITY = "groups.remote-wait-stop.v1" as const;
 export const GROUP_ROOM_IDEMPOTENCY_CAPABILITY = "groups.rooms.idempotency.v1" as const;
 export const GROUP_MAX_TOTAL_MEMBERS = 32;
 export const GROUP_MAX_REMOTE_MEMBERS = 31;
@@ -190,6 +193,7 @@ export type GroupMailReply = z.infer<typeof groupMailReplySchema>;
 export const groupLocalSessionDispatchSchema = z.object({
   projectAssignments: z.literal(true).optional(),
   roomMembers: z.array(z.string().max(256)).max(GROUP_MAX_TOTAL_MEMBERS).optional(),
+  roomMember: z.object({ name: z.string().max(256), hostName: z.string().max(256), memberKey: memberKey.optional(), botId: id.optional() }).strict().optional(),
   sessionId: id,
   taskId: z.string().regex(/^gho_[a-f0-9]{32}$/).optional(),
   peerTask: z.literal(true).optional(),

@@ -8,6 +8,29 @@ type Draft = ConversationDraft;
 type Entry = { draft: Draft; revision?: string; ready: boolean; loading?: Promise<void>; tail: Promise<void>; pending: number; error?: string; edits: ((draft: Draft) => Draft)[]; replayBase?: Draft };
 const empty = (): Draft => ({ files: [], previewStyle: "card" });
 
+/** After a send receipt, clear only what the sent message used and is still
+ * unchanged: edits made while the upload/send was in flight are kept. A
+ * one-off reply target is used by this send; one picked meanwhile stays. */
+export function settleSentDraft(current: Draft, sent: Draft, clearPreview: boolean): Draft {
+  const files = current.files === sent.files && current.files.length ? [] : current.files;
+  const reply = current.reply === sent.reply ? undefined : current.reply;
+  const resetPreview = clearPreview && current.previewChoice === sent.previewChoice && current.previewStyle === sent.previewStyle;
+  const previewChoice = resetPreview ? undefined : current.previewChoice;
+  const previewStyle = resetPreview ? "card" as const : current.previewStyle;
+  const workbench = current.workbench === sent.workbench && current.files === sent.files ? undefined : current.workbench;
+  const replyRecipient = current.replyRecipient?.nonce === sent.replyRecipient?.nonce ? undefined : current.replyRecipient;
+  const mentionTargets = current.mentionTargets === sent.mentionTargets ? undefined : current.mentionTargets;
+  if (files === current.files && reply === current.reply && previewChoice === current.previewChoice && previewStyle === current.previewStyle && workbench === current.workbench && replyRecipient === current.replyRecipient && mentionTargets === current.mentionTargets) return current;
+  return { ...current, files, reply, previewChoice, previewStyle, workbench, replyRecipient, mentionTargets };
+}
+
+/** The @ picker's records for labels still written in the draft text. Once a
+ * picked mention is deleted, the same name typed by hand is read as typed. */
+export function keptMentionTargets(targets: Draft["mentionTargets"], text: string): Draft["mentionTargets"] {
+  const kept = targets?.filter(target => text.includes(`@${target.label}`) || text.includes(`＠${target.label}`));
+  return kept?.length === targets?.length ? targets : kept?.length ? kept : undefined;
+}
+
 /** The cache belongs to one pairing. Delayed setters keep their conversation;
  * IDB compares revisions, so another window's edits cannot be silently erased. */
 export function useConversationDrafts(conversationId: string, cache: ClientCache, identity: Identity) {
@@ -88,21 +111,12 @@ export function useConversationDrafts(conversationId: string, cache: ClientCache
     ...snapshot, ready: !conversationId || value.ready, saving: !!value.pending, error: value.error,
     pendingAny: [...entries.current.values()].some(item => !!item.pending || !!item.edits.length && !item.error),
     failedAny: [...entries.current.values()].some(item => !!item.error),
-    hasContent: !!(snapshot.files.length || snapshot.reply || snapshot.previewChoice !== undefined || snapshot.recipients?.length),
+    hasContent: !!(snapshot.files.length || snapshot.reply || snapshot.previewChoice !== undefined || snapshot.recipients?.length || snapshot.replyRecipient),
     retry: () => { if (value.pending) return; if (value.ready) persist(conversationId, value); else load(conversationId, value); },
     flush: async () => { await value.tail; if (value.error) throw new Error(value.error); return value.revision; },
     // Called using the render's snapshot. A receipt may only clear unchanged
     // fields, preserving an edit made while the upload/send was in flight.
-    clearSent: (clearPreview: boolean) => updateDraft(current => {
-      const files = current.files === snapshot.files && current.files.length ? [] : current.files;
-      const reply = current.reply === snapshot.reply ? undefined : current.reply;
-      const resetPreview = clearPreview && current.previewChoice === snapshot.previewChoice && current.previewStyle === snapshot.previewStyle;
-      const previewChoice = resetPreview ? undefined : current.previewChoice;
-      const previewStyle = resetPreview ? "card" as const : current.previewStyle;
-      const workbench = current.workbench === snapshot.workbench && current.files === snapshot.files ? undefined : current.workbench;
-      if (files === current.files && reply === current.reply && previewChoice === current.previewChoice && previewStyle === current.previewStyle && workbench === current.workbench) return current;
-      return { ...current, files, reply, previewChoice, previewStyle, workbench };
-    }),
+    clearSent: (clearPreview: boolean) => updateDraft(current => settleSentDraft(current, snapshot, clearPreview)),
     // Read the current Entry, not a render snapshot: two editor callbacks may
     // run before React paints the first change. Never open a stale chat's draft.
     getWorkbenchDraft: () => {
@@ -119,6 +133,13 @@ export function useConversationDrafts(conversationId: string, cache: ClientCache
     setReply: (action: SetStateAction<Message | undefined>) => update("reply", action),
     setPreviewChoice: (action: SetStateAction<string | null | undefined>) => update("previewChoice", action),
     setPreviewStyle: (action: SetStateAction<LinkPreviewStyle>) => update("previewStyle", action),
-    setRecipients: (action: string[]) => update("recipients", action),
+    // An explicit choice (recipient menu, member list) stays for later messages
+    // and replaces a one-off reply target.
+    setRecipients: (action: string[]) => updateDraft(draft => action === draft.recipients && !draft.replyRecipient ? draft : { ...draft, recipients: action, replyRecipient: undefined }),
+    setReplyRecipient: (id: string) => update("replyRecipient", { id, nonce: crypto.randomUUID() }),
+    keepMentionTargets: (text: string) => update("mentionTargets", targets => keptMentionTargets(targets, text)),
+    // The @ picker records the member each written label was picked for.
+    setMentionTarget: (label: string, id: string) => updateDraft(draft => draft.mentionTargets?.some(target => target.label === label && target.id === id) ? draft
+      : { ...draft, mentionTargets: [...(draft.mentionTargets ?? []).filter(target => target.label !== label), { label, id }].slice(-32) }),
   };
 }

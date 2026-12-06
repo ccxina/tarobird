@@ -121,7 +121,7 @@ test("phone stop reaches an online group Bot within one second, preserves its qu
     const phoneDraft = phone.getByRole("textbox", { name: "消息", exact: true });
     await phoneDraft.fill("停止后保留的草稿");
     const start = performance.now();
-    await clickAppAction(phone, "停止当前轮次", phone.getByRole("button", { name: "停止当前轮次", exact: true }));
+    await clickAppAction(phone, "停止此话题的所有成员");
     await expect.poll(() => aborted.has("group"), { timeout: 1000, intervals: [10, 20, 50] }).toBe(true);
     const abortMs = aborted.get("group")! - start; expect(abortMs).toBeLessThan(1000);
     await expect(phoneDraft).toHaveValue("停止后保留的草稿");
@@ -136,7 +136,7 @@ test("phone stop reaches an online group Bot within one second, preserves its qu
     // A stop in the topic has its own scope and is visible on the other device.
     for (const page of [desktop, phone]) await select(page, topic.title, group.title);
     await expect(desktop.getByText("独立话题仍在处理", { exact: true })).toBeVisible();
-    await clickAppAction(desktop, "停止当前轮次", desktop.getByRole("button", { name: "停止当前轮次", exact: true }));
+    await clickAppAction(desktop, "停止此话题的所有成员");
     await expect.poll(() => aborted.has("topic")).toBe(true);
     await expect(phone.locator(".native-run-status").getByText("已停止", { exact: true }).first()).toBeVisible();
     for (const page of [desktop, phone]) await select(page, group.title);
@@ -145,7 +145,7 @@ test("phone stop reaches an online group Bot within one second, preserves its qu
     await send(desktop, "图片与文字一起发送，随后取消");
     await expect.poll(() => runtime.pendingBatches.has(buildCoreConversationKey(group.id)), { intervals: [10, 20] }).toBe(true);
     // The image batch has not started a model turn yet; idle actions live in More.
-    await mobileChatAction(phone, "停止当前轮次");
+    await mobileChatAction(phone, "停止此话题的所有成员");
     for (const [page, device] of [[desktop, "desktop"], [phone, "phone"]] as const) {
       await expect(page.locator(".message-body").getByText("已同时取消 1 条尚未合并成任务的待发送消息。", { exact: false })).toBeVisible();
       await page.screenshot({ path: info.outputPath(`stop-${device}.png`) });

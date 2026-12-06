@@ -15,6 +15,7 @@ export type GroupReplyMode = {
   conversationId: string; mode: GroupDiscussionView["settings"]["policy"]["mode"]; revision: string;
   botOrder?: string[];
   designatedName?: string;
+  designatedMemberKey?: string | null;
   remoteMembers?: RemoteGroupRoster;
   activeRun?: Pick<NonNullable<GroupDiscussionView["run"]>, "id" | "conversationId"> & Partial<Pick<NonNullable<GroupDiscussionView["run"]>, "revision" | "status" | "topic" | "pauseReason" | "actions" | "participants">>;
   delivery?: "guarded" | "legacy" | "unguarded";
@@ -22,6 +23,7 @@ export type GroupReplyMode = {
 export const automaticComposer = (value?: GroupReplyMode): boolean => !!value && (automaticGroupDiscussion(value.mode) || !!value.activeRun);
 export const groupReplyModeFromView = (conversationId: string, view: GroupDiscussionView): GroupReplyMode => ({
   conversationId, mode: view.settings.policy.mode, revision: view.settings.revision, botOrder: view.settings.policy.botOrder, remoteMembers: view.remoteMembers,
+  designatedMemberKey: view.settings.designatedMemberKey,
   ...(view.run && ["running", "pausing", "paused", "ending"].includes(view.run.status) ? { activeRun: { id: view.run.id, conversationId: view.run.conversationId, revision: view.run.revision, status: view.run.status, topic: view.run.topic.slice(0, 500), pauseReason: view.run.pauseReason, actions: view.run.actions, participants: view.run.participants } } : {}),
 });
 type MessageSend = Extract<ClientFrame, { type: "message.send" }>;

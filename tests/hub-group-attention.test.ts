@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { expect, test, vi } from "vitest";
 import { GROUP_ATTENTION_PAGE_SIZE, groupAttentionDetailSchema, groupAttentionPageSchema } from "../src/client-protocol/group-attention.js";
+import { groupWorkItemsSchema, type GroupWorkItem } from "../src/client-protocol/group-work-items.js";
 import type { Block } from "../src/client-protocol/index.js";
 import { readGroupAttention, readGroupAttentionCard } from "../src/hub/group-attention.js";
 import { HubStore } from "../src/hub/store.js";
 import { HubServer } from "../src/hub/server.js";
+import { readGroupWorkItems } from "../src/hub/group-work-items.js";
 import { bootstrapTrusted, deviceFields, loginFor, testDevice } from "./helpers/pairing-invite.js";
 
 const approval = (disabled = false): Block => ({ type: "card", title: "Approval", elements: [{
@@ -20,6 +22,7 @@ const question: Block = { type: "card", title: "Question", elements: [{
   }] } },
   children: [{ type: "button", name: "askq_submit", actionId: "answer_exact", extra: { form_action_type: "submit" } }],
 }] };
+const pendingRows = (items: readonly GroupWorkItem[]) => items.filter(item => item.kind === "attention");
 
 test("finds old unresolved cards across authorized topics, with exact source and action IDs", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-group-attention-"));
@@ -38,11 +41,14 @@ test("finds old unresolved cards across authorized topics, with exact source and
       await store.db.run("INSERT INTO conversation_members VALUES(?,'user','viewer',0)", [room.id]);
     }
     await store.db.run("UPDATE conversations SET archived=1 WHERE id=?", [archive.id]);
-    const publish = (roomId: string, block: Block, status: "complete" | "error" = "complete") =>
-      store.publishBotMessage("writer", { conversationId: roomId, blocks: [block], status });
+    const publish = (roomId: string, block: Block, status: "complete" | "error" = "complete", replyTo?: string) =>
+      store.publishBotMessage("writer", { conversationId: roomId, blocks: [block], status, replyTo });
     const early = await publish(group.id, approval());
     const topic = await publish(visible.id, question);
-    const hidden = await publish(visible.id, approval());
+    const visiblePrompt = (await store.sendMessage("owner", {
+      conversationId: visible.id, clientMsgId: "visible_prompt", text: "Check the plan", mentions: ["writer"], attachments: [],
+    })).message;
+    const hidden = await publish(visible.id, approval(), "complete", visiblePrompt.id);
     const sealed = await publish(secret.id, question);
     const retired = await publish(archive.id, question);
     const privateCard = await publish(direct.id, question);
@@ -51,6 +57,8 @@ test("finds old unresolved cards across authorized topics, with exact source and
     const failed = await publish(group.id, approval(), "error");
     const excluded = await publish(group.id, approval());
     await store.db.run("UPDATE messages SET history_json=? WHERE id=?", [JSON.stringify({ excludedBy: "fixture" }), excluded.id]);
+    const mirrored = await publish(group.id, approval());
+    await store.db.run("UPDATE messages SET bot_source_json=? WHERE id=?", [JSON.stringify({ hostId: "peer", botId: "writer", botName: "Writer" }), mirrored.id]);
     await store.db.run("INSERT INTO message_deletions VALUES('viewer',?,1)", [hidden.id]);
     for (let n = 0; n < 55; n++) await publish(group.id, { type: "text", text: `Recent reply ${n}` });
 
@@ -69,14 +77,41 @@ test("finds old unresolved cards across authorized topics, with exact source and
     expect(source.status).toBe(200);
     const detail = groupAttentionDetailSchema.parse(await source.json());
     expect(detail.message).toMatchObject({ id: topic.id, conversationId: visible.id, blocks: [question] });
-    for (const card of [hidden, sealed, retired, privateCard, unrelatedCard, invalid, failed, excluded]) {
+    for (const card of [hidden, sealed, retired, privateCard, unrelatedCard, invalid, failed, excluded, mirrored]) {
       expect((await get(`${route}/${card.id}`)).status).toBe(404);
     }
+    const workRoute = `${hub.url}/api/groups/${group.id}/work-items?needsYou=1&attention=1`;
+    const items = async (url = workRoute) => {
+      const response = await get(url);
+      expect(response.status).toBe(200);
+      return groupWorkItemsSchema.parse(await response.json());
+    };
+    const needsYou = await items();
+    expect(needsYou.attention).toBe("1");
+    expect(needsYou.members).toEqual([{ id: "local:writer", name: "Writer" }]);
+    expect(pendingRows(needsYou.sections.flatMap(section => section.items)).map(row => [row.sourceMessageId, row.status, row.title]).sort()).toEqual([
+      [early.id, "approval", "Approval"], [topic.id, "question", "Question"],
+    ].sort());
+    const allRoute = `${hub.url}/api/groups/${group.id}/work-items?attention=1`;
+    const all = await items(allRoute);
+    expect(all.attention).toBe("1");
+    expect(all.sections.find(section => section.phase === "running")).toEqual(needsYou.sections.find(section => section.phase === "running"));
+    // A card this reader hid cannot replace the still-visible original delivery.
+    const planned = [{ kind: "room", sourceMessageId: visiblePrompt.id, memberKey: "local:writer" }];
+    expect(all.sections.find(section => section.phase === "planned")?.items).toMatchObject(planned);
+    const legacy = await items(allRoute.split("?")[0]!);
+    expect(legacy.sections.flatMap(section => section.items)).toMatchObject(planned);
+    const remoteFilter = await items(`${workRoute}&memberId=remote:peer:writer`);
+    expect(remoteFilter.sections.every(section => section.total === 0)).toBe(true);
+    expect((await fetch(workRoute)).status).toBe(401);
+    await expect(readGroupWorkItems(store, "outsider", group.id, { needsYou: "1", attention: "1" })).rejects.toMatchObject({ status: 403 });
     await expect(readGroupAttention(store, "outsider", group.id, {})).rejects.toMatchObject({ status: 403 });
     expect((await readGroupAttention(store, "owner", group.id, {})).items.map(item => item.messageId))
       .toEqual([early.id, topic.id, hidden.id, sealed.id]);
     await store.publishBotMessage("writer", { conversationId: visible.id, id: topic.id, blocks: [{ type: "text", text: "Answered" }], status: "complete" });
     expect((await readGroupAttention(store, "viewer", group.id, {})).items.map(item => item.messageId)).toEqual([early.id]);
+    expect(pendingRows((await items()).sections.flatMap(section => section.items)).map(row => row.sourceMessageId)).toEqual([early.id]);
+    expect(pendingRows((await items(allRoute)).sections.flatMap(section => section.items)).map(row => row.sourceMessageId)).toEqual([early.id]);
     await expect(readGroupAttentionCard(store, "viewer", group.id, topic.id)).rejects.toMatchObject({ status: 404 });
     await expect(readGroupAttention(store, "viewer", group.id, {}, async () => { throw new Error("revoked"); })).rejects.toThrow("revoked");
   } finally {
@@ -101,6 +136,20 @@ test("pages active group requests by their exact source without repeating or ski
     const second = await readGroupAttention(store, "owner", group.id, first.next);
     expect(second.items.map(item => item.messageId)).toEqual(ids.slice(GROUP_ATTENTION_PAGE_SIZE));
     expect(second.next).toBeUndefined();
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('reviewer','Reviewer','fixture')");
+    await store.db.run("INSERT INTO conversation_members VALUES(?,'bot','reviewer',0)", [group.id]);
+    const review = await store.publishBotMessage("reviewer", { conversationId: group.id, blocks: [approval()], status: "complete" });
+    const needsYou = { needsYou: "1", attention: "1" };
+    const byWriter = async (running: string) => (await readGroupWorkItems(store, "owner", group.id, { ...needsYou, memberId: "local:writer", running })).sections[0]!;
+    const newest = await byWriter("0"), next = await byWriter("1");
+    expect(newest.total).toBe(ids.length);
+    expect(next.total).toBe(ids.length);
+    expect(new Set(pendingRows([...newest.items, ...next.items]).map(row => row.sourceMessageId)).size).toBe(40);
+    const onlyReviewer = (await readGroupWorkItems(store, "owner", group.id, { ...needsYou, memberId: "local:reviewer" })).sections[0]!;
+    expect(onlyReviewer.total).toBe(1);
+    expect(pendingRows(onlyReviewer.items).map(row => row.sourceMessageId)).toEqual([review.id]);
+    const legacy = await readGroupWorkItems(store, "owner", group.id, { needsYou: "1" });
+    expect(legacy.sections.every(section => section.total === 0)).toBe(true);
   } finally {
     await store.db.close();
     await rm(root, { recursive: true, force: true });
