@@ -512,4 +512,65 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(page.getByRole("complementary", { name: "运行状态与自动假设审阅" })
       .getByText("teamwork_cross_host_grant_required").first()).toBeVisible();
   });
+
+  test("uses current authorized conversation titles without allocating or renaming chats", async ({ page }) => {
+    await page.addInitScript(() => {
+      const dispatches: string[] = [];
+      const chatMutations: string[] = [];
+      Object.assign(window, { titleFixture: { dispatches, chatMutations } });
+      window.addEventListener("teamwork-title-dispatch", event => dispatches.push((event as CustomEvent<string>).detail));
+      window.addEventListener("teamwork-title-allocation", () => chatMutations.push("allocate"));
+      window.addEventListener("teamwork-title-rename", () => chatMutations.push("rename"));
+    });
+    await page.goto(`${baseUrl}?seeded=1&boundTitles=1`);
+    const local = page.locator('[data-node-id="node_mac_arch"]');
+    const remote = page.locator('[data-node-id="node_win_build"]');
+    const title = (node: typeof local) => node.locator(".teamwork-node-copy strong");
+    const run = async () => {
+      await page.getByLabel("Team work 总任务目标").fill("Check existing chats");
+      await page.getByRole("button", { name: "开始执行" }).click();
+      await expect(page.locator(".teamwork-node.is-completed")).toHaveCount(2);
+    };
+    const directoryUpdate = (hostId: string, conversationId: string, title: string, options = {}) =>
+      page.evaluate(detail => window.dispatchEvent(new CustomEvent("teamwork-bound-title-fixture", { detail })),
+        { hostId, conversationId, title, ...options });
+
+    await expect(title(local)).toHaveText("架构方案评审");
+    await expect(title(remote)).toHaveText("Windows 编译测试");
+    await run();
+    await local.getByRole("button", { name: "对话", exact: true }).click();
+    await expect(page.getByTestId("opened-conv")).toHaveText("host_mac:conv_arch");
+
+    await directoryUpdate("host_mac", "conv_arch", "Owner's renamed chat");
+    await page.getByTestId("return-to-teamwork").click();
+    await expect(title(local)).toHaveText("Owner's renamed chat");
+    await expect(local).toHaveAttribute("aria-label", "Owner's renamed chat");
+
+    await directoryUpdate("host_win", "conv_build", "Remote title outside scope", { blocked: true });
+    await expect(title(remote)).toHaveText("Windows 编译测试");
+    await directoryUpdate("host_win", "conv_build", "Hidden remote title", { hidden: true });
+    await expect(title(remote)).toHaveText("Windows 编译测试");
+    await directoryUpdate("host_win", "conv_build", "Shared remote title", { offline: true });
+    await expect(title(remote)).toHaveText("Shared remote title");
+    await directoryUpdate("host_win", "conv_build", "Shared remote title", { offline: true, missingDirectory: true });
+    await expect(title(remote)).toHaveText("Windows 编译测试");
+    await directoryUpdate("host_win", "conv_build", "Shared remote title");
+
+    await page.getByTestId("remount").click();
+    await expect(title(local)).toHaveText("Owner's renamed chat");
+    await expect(title(remote)).toHaveText("Shared remote title");
+    await page.getByRole("textbox", { name: "工作流名称" }).fill("Updated fixture workflow");
+    await run();
+    await expect(title(local)).toHaveText("Owner's renamed chat");
+
+    const readDispatches = () => page.evaluate(() => {
+      const { dispatches, chatMutations } = (window as unknown as {
+        titleFixture: { dispatches: string[]; chatMutations: string[] };
+      }).titleFixture;
+      return { dispatches: [...dispatches].sort(), chatMutations };
+    });
+    await expect.poll(readDispatches).toEqual({
+      dispatches: ["conv_arch", "conv_arch", "conv_build", "conv_build"], chatMutations: [],
+    });
+  });
 });

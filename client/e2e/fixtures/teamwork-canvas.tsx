@@ -20,6 +20,7 @@ import "../../src/motion.css";
 import "../../src/porcelain-details.css";
 
 const query = new URLSearchParams(location.search);
+const boundTitles = query.get("boundTitles") === "1";
 const watchRun = query.get("watchRun") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
 const nodeChats = query.get("nodeChats");
@@ -46,7 +47,8 @@ const makeBot = (id: string, name: string, engine: string): Bot =>
   ({ id, name, engine, model: "demo", effort: "high", online: 1, managed: 1 }) as unknown as Bot;
 
 const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_kimi", "Kimi 总结员", "kimi")];
-const winBots = [makeBot("bot_claude", "Claude 构建审阅", "claude")];
+// The title scenario's text-only worker does not emit a Claude run journal.
+const winBots = [makeBot("bot_claude", "Claude 构建审阅", boundTitles ? "codex" : "claude")];
 const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
 
 type FixtureMessage = Record<string, unknown>;
@@ -362,6 +364,13 @@ if (watchRun) {
     botId: "bot_kimi", botName: "Kimi 总结员", conversationId: "conv_sum", conversationTitle: "发布说明汇总",
   };
 }
+if (boundTitles) {
+  // A saved automatic binding and a manually linked chat, ready for a fresh run.
+  const workflow = seededWorkflows[0]!;
+  workflow.nodes = [{ ...workflow.nodes[0]!, kind: "bot" }, { ...workflow.nodes[1]!, kind: "conversation" }];
+  workflow.edges = [];
+  workflow.latestRun = undefined;
+}
 let workflowStore = [...seededWorkflows];
 let holdWinGrant: Promise<void> | undefined;
 window.addEventListener("teamwork-hold-grant", () => {
@@ -443,6 +452,9 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       if (nodeChats && findChat(convId)?.archived) throw new Error("conversation_archived");
       const list = messageMap.get(convId) ?? [];
       messageMap.set(convId, list);
+      if (boundTitles && frame.type === "conversation.rename") {
+        window.dispatchEvent(new Event("teamwork-title-rename"));
+      }
       if (frame.type === "message.send") {
         window.dispatchEvent(new CustomEvent("teamwork-fixture-send", { detail: convId }));
         const userMsgId = `msg_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -457,6 +469,16 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           createdAt: Date.now(),
           blocks: [{ type: "text", text: String(frame.text ?? "") }],
         });
+        if (boundTitles) {
+          list.push({
+            id: `reply_${userMsgId}`, conversationId: convId, authorType: "bot", authorId: String((frame.mentions as string[])[0]),
+            replyTo: userMsgId, status: "complete", version: 1, createdAt: Date.now(),
+            blocks: [{ type: "text", text: "Fixture output" }],
+          });
+          window.dispatchEvent(new CustomEvent("teamwork-title-dispatch", { detail: convId }));
+          notify();
+          return;
+        }
         notify();
         if (nodeChats && (convId === "conv_sum" || convId.startsWith("conv_new_"))) {
           const botId = [...createdChats.values()].find(chat => chat.id === convId)?.botIds[0] ?? "bot_kimi";
@@ -770,6 +792,16 @@ const hosts: AdhdHost[] = [
   },
 ] as unknown as AdhdHost[];
 
+if (boundTitles) {
+  for (const { connection } of hosts) {
+    if (!connection) continue;
+    const create = connection.createConversation.bind(connection);
+    connection.createConversation = (...args) => {
+      window.dispatchEvent(new Event("teamwork-title-allocation"));
+      return create(...args);
+    };
+  }
+}
 teamworkRuntime.setHostsProvider(() => hosts);
 const fixtureTarget = teamworkStorageTarget(hosts[0]?.connection);
 if (legacyStorage && fixtureTarget.key) {
@@ -822,16 +854,42 @@ function AppFixture() {
         return { ...host };
       }));
     };
+    const updateTitle = (event: Event) => {
+      const { hostId, conversationId, title, offline, hidden, blocked, missingDirectory } = (event as CustomEvent<{
+        hostId: string; conversationId: string; title: string;
+        offline?: boolean; hidden?: true; blocked?: boolean; missingDirectory?: boolean;
+      }>).detail;
+      setCanvasHosts(previous => previous.map(host => {
+        if (host.host.id !== hostId) return host;
+        const directory = host.directory ?? hosts.find(entry => entry.host.id === hostId)!.directory!;
+        host.connection!.state.status = offline ? "offline" : "online";
+        return {
+          ...host, blocked: !!blocked, directory: missingDirectory ? undefined : {
+            ...directory, conversations: directory.conversations.map(chat => chat.id === conversationId ? { ...chat, title, hidden } : chat),
+          },
+        };
+      }));
+    };
     window.addEventListener("teamwork-refresh-fixture", update);
-    return () => window.removeEventListener("teamwork-refresh-fixture", update);
+    if (boundTitles) window.addEventListener("teamwork-bound-title-fixture", updateTitle);
+    return () => {
+      window.removeEventListener("teamwork-refresh-fixture", update);
+      window.removeEventListener("teamwork-bound-title-fixture", updateTitle);
+    };
   }, []);
   if (query.get("shortcuts") === "1") return <KeyboardShortcutsSettings active />;
   if (closed) return <div data-testid="closed-state">closed</div>;
+  if (boundTitles && opened) return (
+    <div>
+      <span data-testid="opened-conv">{opened}</span>
+      <button data-testid="return-to-teamwork" onClick={() => setOpened("")}>Return to Teamwork</button>
+    </div>
+  );
   return (
     <>
       {opened && <div data-testid="opened-conv" style={{ position: "fixed", top: 4, left: 4, zIndex: 99 }}>{opened}</div>}
       {query.get("keyboard") === "1" && <button data-testid="outside-canvas" style={{ position: "fixed", zIndex: 99 }}>Outside canvas</button>}
-      {blankDraft && <button data-testid="remount" style={{ position: "fixed", left: 4, bottom: 4, zIndex: 99 }} onClick={() => setMount(n => n + 1)}>remount</button>}
+      {(blankDraft || boundTitles) && <button data-testid="remount" style={{ position: "fixed", left: 4, bottom: 4, zIndex: 99 }} onClick={() => setMount(n => n + 1)}>remount</button>}
       <TeamworkErrorBoundary close={() => setClosed(true)}>
       <CrashOnEvent />
       {query.get("importFailure") === "1" && <Suspense fallback={null}><FailedImport /></Suspense>}
