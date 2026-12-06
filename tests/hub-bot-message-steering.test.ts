@@ -877,6 +877,29 @@ describe("loop limits", () => {
 });
 
 describe("receiving-host capability", () => {
+  it.each([false, true])("refuses a follow-up to another chat, sender or unknown task without delivering it (legacy: %s)", async legacy => {
+    const chat = await resolve();
+    const other = await call(input("resolve", { newConversation: "Another assignment" }));
+    const task = await send(chat.conversationId, "Original work");
+    await b.botMessages.grant({ sourceHost: "Mac", sourceBot: "target", targetBot: "target" }, guard);
+    const foreign = await source.local(input("send", { text: "Foreign assignment", attachments: [] }, other.conversationId), "target", guard, true) as { messageId: string };
+    // Even with no active run, the fallback must verify the reference before queueing.
+    if (legacy) vi.spyOn(source, "exchange").mockImplementation(async (_host, signed, body) => {
+      if (signed.passport.path.endsWith("/capabilities")) return { hostId: chat.hostId, deliveries: ["queue", "steer"] };
+      return b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+    });
+    const before = (await b.store.snapshot("owner", other.conversationId)).messages.map(m => m.id);
+    for (const followUpTo of [task.messageId, "missing-task", foreign.messageId]) {
+      await expect(send(other.conversationId, "Correction", { delivery: "steer", followUpTo })).rejects.toThrow("bot_message_invalid_follow_up");
+    }
+    expect((await b.store.snapshot("owner", other.conversationId)).messages.map(m => m.id)).toEqual(before);
+    expect(fake.steer).not.toHaveBeenCalled();
+    const valid = { delivery: "steer", followUpTo: task.messageId };
+    const first = await send(chat.conversationId, "Correction", valid);
+    await b.store.db.run("DELETE FROM deliveries WHERE message_id=?", [task.messageId]);
+    await expect(send(chat.conversationId, "Correction", valid, first.requestId)).resolves.toMatchObject({ messageId: first.messageId, duplicate: true });
+    await expect(send(chat.conversationId, "New correction", valid)).rejects.toThrow("bot_message_invalid_follow_up");
+  });
   it("queues a task-bound correction once when a peer supports only unbound steering", async () => {
     const chat = await resolve();
     const { sourceMessageId } = await liveTurn(chat.conversationId);

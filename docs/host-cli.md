@@ -608,7 +608,7 @@ App Bot 发送时使用本轮附加提示提供的 `--context-message CURRENT_IN
 
 普通 `messages send` 默认排队，适用于新任务、审阅结果，或无法确定原始派单消息的情况。
 
-**补充同一项任务。** 发送 Bot 在能确定原始派单的 `messageId` 时，发送纯文字更正、补充或澄清默认使用 `messages send --follow-up-to ORIGINAL_MESSAGE_ID`。把原始派单回执中的完整目的地 ID 原样传给 `--to`。
+**补充同一项任务。** 发送 Bot 在能确定原始派单的 `messageId` 时，发送纯文字更正、补充或澄清默认使用 `messages send --follow-up-to ORIGINAL_MESSAGE_ID`。把原始派单回执中的完整目的地 ID 原样传给 `--to`。之后每次补充都使用同一个原始派单 `messageId`，也可从已并入的补充回执中读取 `delivery.turn.messageId`。查询补充消息的投递结果或回复时，用该条补充消息自身的 `messageId`。如果派单 ID 无效、属于其他发送 Bot，或目的地填错，主机会拒绝本次投递。
 
 ```bash
 tarobot messages send --to HOST_ID/BOT_ID/CONVERSATION_ID \

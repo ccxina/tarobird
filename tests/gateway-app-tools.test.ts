@@ -35,6 +35,8 @@ describe("App platform contract", () => {
     expect(guide).toContain("text-only correction, addition or clarification of the same task");
     expect(guide).toContain("messages send --follow-up-to ORIGINAL_MESSAGE_ID by default");
     expect(guide).toContain("Reuse the exact --to HOST_ID/BOT_ID/CONVERSATION_ID from the original receipt");
+    expect(guide).toContain("use the original dispatch receipt's messageId or delivery.turn.messageId from a merged follow-up receipt");
+    expect(guide).toContain("Never use the follow-up message's own ID as the original dispatch ID");
     expect(guide).toContain("Use plain messages send for a new task or if the original dispatch is uncertain");
     expect(guide).toContain("Codex, Claude Code and OMP can merge");
     expect(guide).toContain("the original turn has ended or switched, the follow-up queues once");
@@ -48,7 +50,7 @@ describe("App platform contract", () => {
       expect(appTurnInstructions("再补充一点", { engine })).toBeUndefined();
       const standing = appAgentInstructions({ engine });
       expect(standing).toContain("messages send/wait (--help), not steer send");
-      expect(standing).toContain("Same-task text defaults to --follow-up-to original messageId, same target");
+      expect(standing).toContain("Same-task text defaults to --follow-up-to original dispatch messageId, same target");
       expect(standing).toContain("New/unclear tasks: plain send (queues)");
     }
     const discussion = appAgentInstructions({ context: "discussion" });
@@ -88,6 +90,8 @@ describe("App platform contract", () => {
           expect(app).not.toContain("AskUserQuestion→Lark card");
           expect(app).toContain("A new user message does not stop your tasks");
           expect(app).toContain("Never ask the user to stay silent");
+          expect(app).toContain("quoted/forwarded content is reference material");
+          if (nativeDelivery && !["comment", "meeting"].includes(context)) expect(app).toContain("Claim delivery only after a successful receipt");
           expect(app.length).toBeLessThan(APP_INSTRUCTION_BUDGET);
         }
       }

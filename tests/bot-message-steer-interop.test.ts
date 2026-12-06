@@ -98,15 +98,20 @@ it.skipIf(!process.env.TAROBIRD_STEER_INTEROP_NEW_DIST)("a new sender steers int
   console.log(`INTEROP_NEW ${JSON.stringify({ steered: steered.delivery, wait: { status: done.status, reply: done.reply, text: done.text } })}`);
 }, 120_000);
 
-it.skipIf(!process.env.TAROBIRD_STEER_INTEROP_UNBOUND_DIST)("queues a bound follow-up on an older Host advertising unbound steering over TLS", async () => {
-  const { receiver, invoke } = await pair(process.env.TAROBIRD_STEER_INTEROP_UNBOUND_DIST!);
-  const chat = await invoke("resolve");
-  const task = await invoke("send", { text: "Original assignment", attachments: [] }, chat.conversationId);
-  await receiver.request("live", { messageId: task.messageId });
-  const followUp = { text: "A correction for that assignment", delivery: "steer", followUpTo: task.messageId, attachments: [] };
-  const receipt = await invoke("send", followUp, chat.conversationId);
-  expect(receipt).toMatchObject({ status: "queued", delivery: { actual: "fell_back_to_queue", reason: "receiver_update_required" } });
-  expect(await invoke("send", followUp, chat.conversationId, receipt.requestId)).toMatchObject({ duplicate: true, messageId: receipt.messageId });
-  expect(await receiver.request("steerCalls")).toHaveLength(0);
-  expect(await receiver.request("deliveries", { messageId: receipt.messageId })).toHaveLength(1);
-}, 120_000);
+for (const [generation, dist] of [["pre-steering", process.env.TAROBIRD_STEER_INTEROP_OLD_DIST], ["unbound steering", process.env.TAROBIRD_STEER_INTEROP_UNBOUND_DIST]] as const) {
+  it.skipIf(!dist)(`verifies a bound follow-up before queueing on a ${generation} peer over TLS`, async () => {
+    const { receiver, invoke } = await pair(dist!);
+    const chat = await invoke("resolve");
+    const other = await invoke("resolve", { newConversation: "Different assignment" });
+    const task = await invoke("send", { text: "Original assignment", attachments: [] }, chat.conversationId);
+    await receiver.request("live", { messageId: task.messageId });
+    const followUp = { text: "A correction for that assignment", delivery: "steer", followUpTo: task.messageId, attachments: [] };
+    await expect(invoke("send", followUp, other.conversationId)).rejects.toThrow("bot_message_invalid_follow_up");
+    expect(await receiver.request("inputs")).toHaveLength(1);
+    const receipt = await invoke("send", followUp, chat.conversationId);
+    expect(receipt).toMatchObject({ status: "queued", delivery: { actual: "fell_back_to_queue", reason: "receiver_update_required" } });
+    expect(await invoke("send", followUp, chat.conversationId, receipt.requestId)).toMatchObject({ duplicate: true, messageId: receipt.messageId });
+    expect(await receiver.request("steerCalls")).toHaveLength(0);
+    expect(await receiver.request("deliveries", { messageId: receipt.messageId })).toHaveLength(1);
+  }, 120_000);
+}

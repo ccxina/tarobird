@@ -85,6 +85,7 @@ it("marks a follow-up by its original send receipt and only updates that live ta
   await expect(runBotMessagesCommand(root, "send", { ...follow, delivery: "queue" })).rejects.toThrow("follow_up_conflicts_with_queue");
   const received: any = await runBotMessagesCommand(root, "send", follow);
   expect(received.delivery).toMatchObject({ actual: "steered", turn: { messageId: task.messageId } });
+  await expect(runBotMessagesCommand(root, "send", { ...follow, "follow-up-to": received.messageId })).rejects.toThrow("bot_message_invalid_follow_up");
   const unrelated: any = await runBotMessagesCommand(root, "send", { ...options(), to });
   expect(unrelated.status).toBe("queued");
   await hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=?", [unrelated.messageId]);

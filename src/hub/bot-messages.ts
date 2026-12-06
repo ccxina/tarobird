@@ -151,6 +151,7 @@ type ReplyState = {
   truncated: boolean;
 };
 type WaitResult = BotMessageTarget & { messageId: string } & ReplyState & { delivery?: BotMessageDeliveryReceipt; reply?: { kind: "merged_turn"; turnMessageId: string } };
+type OutgoingSendMemo = { content: string; state: "unconfirmed"; at: number; legacyScopeVerified?: true };
 /** Everything receive() resolved for one send; the delivery paths share it. */
 type DeliveryContext = { p: BotPassport; bot: { id: string; name: string }; target: BotMessageTarget; input: { text: string; attachments: string[] }; delivery: BotMessageDelivery; followUpTo?: string;
   key: string; content: string; clientMsgId: string; scope: (admitting?: boolean) => Promise<void>; attachmentGuard: (id: string) => Promise<void>; guard: Guard; validate: Guard };
@@ -725,17 +726,28 @@ export class BotMessages {
         method: input.operation === "chunk" ? "PUT" : "POST", path: routes[input.operation], digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
       // A lost reply is uncertain. Only an explicit caller rerun can transmit
       // again; the same request number cannot change target or content.
-      if (input.operation === "send") await this.store.db.transaction(async () => {
-        await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+      if (input.operation === "send") {
         const key = memoKey("outgoing", sourceBot, input.requestId);
-        // Delivery is a preference, not content: a retry may name another one.
-        // Bind the request to the original assignment even if an older peer only receives plain text.
+        // Bind the retry to the intended task even if an older peer needs a plain queued message.
         const { delivery: _delivery, ...sent } = input.data;
         const content = hashSecret(networkCanonical({ target: host.publicKey, bot: targetBotValue, conversation: input.conversation, data: sent }));
-        const old = await this.memo<{ content: string }>(key);
-        if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
-        await this.put(key, { content, state: "unconfirmed", at: Date.now() });
-      });
+        const memo = await this.store.db.transaction(async () => {
+          await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+          const old = await this.memo<OutgoingSendMemo>(key);
+          if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
+          const next: OutgoingSendMemo = { ...old, content, state: "unconfirmed", at: Date.now() };
+          await this.put(key, next);
+          return next;
+        });
+        if (downgraded && typeof input.data.followUpTo === "string" && !memo.legacyScopeVerified) {
+          await this.verifyLegacyAssignment(host as NetworkHost, passport, input.data.followUpTo);
+          // Keep the scope proof with this exact request so a lost receipt can still be replayed.
+          await this.store.db.transaction(async () => {
+            await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+            await this.put(key, { ...memo, legacyScopeVerified: true } satisfies OutgoingSendMemo);
+          });
+        }
+      }
       const signed = { passport, signature: this.auth.signBotPassport(passport) };
       await this.store.db.serial(admit);
       // Local delivery can recheck the source in the same target transaction.
@@ -1224,6 +1236,12 @@ export class BotMessages {
   }
   /** New input admission shared by queued and steered deliveries (the legacy path keeps its own copy). */
   private async admitNewInTransaction(c: DeliveryContext): Promise<void> {
+    if (c.followUpTo) {
+      const original = await this.store.db.get<{ bot_source_json: string | null; client_msg_id: string | null }>(
+        "SELECT m.bot_source_json,m.client_msg_id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=? AND m.status!='deleted'",
+        [c.followUpTo, c.target.conversationId, c.bot.id]);
+      if (!original || !await this.sendersOwnInput(c.p, original)) throw new HubError("bot_message_invalid_follow_up", 400);
+    }
     if (this.workerCapable(c.bot.id) === false) throw new HubError("bot_message_worker_update_required", 409);
     const rateKey = memoKey("rate", c.p.sourceKey, c.p.source.botId);
     const times = (await this.memo<number[]>(rateKey) ?? []).filter(t => t > Date.now() - 60_000);
@@ -1523,6 +1541,22 @@ export class BotMessages {
         }
         await this.store.db.transaction(() => this.store.db.run("DELETE FROM meta WHERE key=?", [key]));
       } catch (error) { await this.store.audit("bot-message.steer", botId, { messageId, outcome: "reconcile_failed", reason: error instanceof HubError ? error.code : "internal_error" }).catch(() => undefined); }
+    }
+  }
+  /** Older peers accept only plain queue input. Their signed wait checks the original
+   * sender, Bot and chat before we disclose the correction text to that destination. */
+  private async verifyLegacyAssignment(host: NetworkHost, send: BotPassport, messageId: string): Promise<void> {
+    const body = Buffer.from(JSON.stringify({ messageId, waitMs: 0 }));
+    const passport: BotPassport = { ...send, path: "/api/bot-messages/wait", digest: digest(body), nonce: randomUUID() };
+    try {
+      const raw = await this.exchange(host, { passport, signature: this.auth.signBotPassport(passport) }, body);
+      const reply = z.object({ hostId: idSchema, botId: idSchema, conversationId: idSchema, messageId: idSchema,
+        delivery: z.object({ actual: z.enum(["queued", "fell_back_to_queue"]) }).optional() }).safeParse(raw);
+      if (!reply.success || reply.data.hostId !== messageHostId(host.publicKey) || reply.data.botId !== send.targetBot
+        || reply.data.conversationId !== send.conversation || reply.data.messageId !== messageId) throw new HubError("bot_message_invalid_follow_up", 400);
+    } catch (error) {
+      if (error instanceof HubError && error.code === "bot_message_reply_forbidden") throw new HubError("bot_message_invalid_follow_up", 400);
+      throw error;
     }
   }
   /** Signed probe of a remote receiving Host. Only an explicit refusal of the
