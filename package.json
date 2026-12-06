@@ -140,6 +140,12 @@
     "scripts/verify-host-launcher.mjs",
     "docs/integrations.md",
     "docs/search-mcp.md",
+    "README.zh-CN.md",
+    "docs/client/web-client.md",
+    "docs/client/web-client.zh-CN.md",
+    "docs/client/host-deployment.md",
+    "docs/client/vps-relay-manual.md",
+    "docs/client/vps-relay-manual.zh-CN.md",
     "LICENSING.md",
     "deepseek-harness-plugin/LICENSE",
     "scripts/install-skills.sh"
