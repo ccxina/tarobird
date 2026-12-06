@@ -137,7 +137,7 @@ Team work workflows can use conversations on every connected host in your privat
 - **Arrange tasks right on the connecting lines.** Click any edge to set its handoff prompt, relationship (`handoff`, parallel `broadcast`, `merge` with all/any join, or bounded `review_loop`), and run either on-demand (`manual`) or as a persistent listener (`watch`).
 - **Layouts and live connections.** Drag cards freely with snap guides, or switch to the Horizontal, Vertical, Ring or Tidy layout. Lines animate while a step runs and show running, completed, missing permission, failed and disconnected states.
 - **Cross-host permissions in place.** A missing Bot/Host direction is flagged on its connection and can be allowed with a checkbox inside Team work; the permission bar turns green once every direction is allowed.
-- **Autonomous `AskUserQuestion` resolution.** The default workflow policy answers supported question cards and records assumptions for review. Choose the pause policy when a human should answer. The earlier single-host Agent Bus is still available inside Team work. [Team work design](docs/teamwork-design.md) · [Agent Bus design](docs/client/agent-bus-workspace-2026-10-18.md)
+- **Autonomous `AskUserQuestion` resolution.** The default workflow policy answers supported question cards and records assumptions for review. Choose the pause policy when a human should answer. [Team work design](docs/teamwork-design.md)
 
 <p align="center"><sub>Actual UI with demonstration data · <a href="assets/product/README.md">Screenshot provenance</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD design and verification</a></sub></p>
 
@@ -498,7 +498,7 @@ Bots, conversations and files are stored on your own hosts. Prompts and files an
 <details>
 <summary><b>What are groups, Team work, Overview and ADHD mode?</b></summary>
 
-Groups put several Bots in one conversation, with topics and discussion modes, on desktop and phone; from 1.7.0 their members can come from other hosts. Team work is a visual desktop workflow whose steps can be conversations on any of your hosts; the earlier single-host Agent Bus is still available inside it. Overview lists every conversation by host and state, and ADHD mode is a desktop board (macOS / Windows) with up to 12 conversations side by side.
+Groups put several Bots in one conversation, with topics and discussion modes, on desktop and phone; from 1.7.0 their members can come from other hosts. Team work is a visual desktop workflow whose steps can be conversations on any of your hosts. Overview lists every conversation by host and state, and ADHD mode is a desktop board (macOS / Windows) with up to 12 conversations side by side.
 
 </details>
 
