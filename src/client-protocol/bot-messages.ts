@@ -78,6 +78,7 @@ export type BotMessageTurnOutcome = z.infer<typeof botMessageTurnOutcomeSchema>;
 export const deliveryTurnOutcomeSchema = z.object({
   outcome: z.enum(["completed", "runtime_limit", "inactivity_timeout", "cancelled", "failed", "incomplete"]),
   limitMinutes: z.number().int().positive().max(10080).optional(),
+  cancellationUnconfirmed: z.literal(true).optional(),
 }).strict();
 export type DeliveryTurnOutcome = z.infer<typeof deliveryTurnOutcomeSchema>;
 export function parseStoredDeliveryTurnOutcome(raw: string | null | undefined): DeliveryTurnOutcome | undefined {

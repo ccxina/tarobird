@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_CAPABILITY, type TeamworkWorkBinding } from "../../../src/client-protocol/teamwork-stop.js";
 import { MESSAGE_ATTACHMENT_LIMIT, blocksText, type Block, type CardElement, type Message } from "../../../src/client-protocol/index.js";
 import { backgroundTaskNotice, backgroundTaskStatus } from "../../../src/client-protocol/background-task.js";
 import { engineTaskSnapshotSchema } from "../../../src/client-protocol/engine-tasks.js";
@@ -378,6 +379,7 @@ export interface TeamworkOrchestratorCallbacks {
   getHosts: () => AdhdHost[];
   onNodeConversationBound: (nodeId: string, conversationId: string, title: string) => void;
   onRunUpdate: (run: TeamworkRun) => void;
+  bindWork?: (run: TeamworkRun, targetKey: string, signal: AbortSignal) => Promise<TeamworkWorkBinding | undefined>;
 }
 
 /** Cross-host multi-session orchestrator supporting on-demand DAG/review-loop runs,
@@ -462,6 +464,7 @@ export class TeamworkOrchestrator {
     upstreamNode: TeamworkNode;
     downstreamNode: TeamworkNode;
     workflow: TeamworkWorkflowConfig;
+    run: TeamworkRun;
     goal: string;
     questions: QuestionData["questions"];
     signal: AbortSignal;
@@ -501,7 +504,8 @@ export class TeamworkOrchestrator {
 
     try {
       await this.sendNodeInput(input.upstreamNode, [input.downstreamNode], input.callbacks.getHosts(),
-        { clientMsgId, conversationId: convId, text: askText, attachments: [] }, input.signal);
+        { clientMsgId, conversationId: convId, text: askText, attachments: [] }, input.signal, false,
+        await input.callbacks.bindWork?.(input.run, input.upstreamNode.hostPublicKey, input.signal));
     } catch {
       return undefined;
     }
@@ -597,18 +601,19 @@ export class TeamworkOrchestrator {
 
   private async sendNodeInput(target: TeamworkNode, sources: readonly TeamworkNode[], hosts: AdhdHost[],
     intent: Pick<TeamworkHandoffIntent, "conversationId" | "clientMsgId" | "text" | "attachments">, signal: AbortSignal,
-    workflowTurn = false): Promise<boolean> {
+    workflowTurn = false, work?: TeamworkWorkBinding): Promise<boolean> {
     const targetHost = this.findHost(hosts, target);
     const conn = targetHost?.connection;
     if (!conn || targetHost.blocked || conn.state.status !== "online") throw new Error("teamwork_target_offline");
     const remote = sources.filter((n, i) => n.hostPublicKey !== target.hostPublicKey
       && sources.findIndex(other => other.hostPublicKey === n.hostPublicKey && other.botId === n.botId) === i);
     const waitForBackground = workflowTurn && conn.state.hostCapabilities?.includes(TEAMWORK_BACKGROUND_CAPABILITY) === true;
+    const teamworkWork = conn.state.hostCapabilities?.includes(TEAMWORK_STOP_CAPABILITY) ? work : undefined;
     signal.throwIfAborted();
     if (!remote.length) {
-      if (waitForBackground) {
+      if (waitForBackground || teamworkWork) {
         await conn.http("/api/teamworks/dispatch", { method: "POST", signal,
-          body: JSON.stringify({ ...intent, targetBot: target.botId }) });
+          body: JSON.stringify({ ...intent, targetBot: target.botId, teamworkWork }) });
       } else {
         await conn.send({ v: 1, type: "message.send", ...intent, mentions: [target.botId] });
       }
@@ -616,6 +621,7 @@ export class TeamworkOrchestrator {
     }
     const handoff: TeamworkHandoffIntent = { ...intent, targetKey: target.hostPublicKey, targetBot: target.botId,
       ...(waitForBackground ? { waitForBackground: true } : {}),
+      ...(teamworkWork ? { teamworkWork } : {}),
       sources: remote.map(n => ({ hostPublicKey: n.hostPublicKey, botId: n.botId })) };
     const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(networkCanonical(handoff)));
     const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
@@ -676,7 +682,8 @@ export class TeamworkOrchestrator {
     input.run.nodeStates[input.node.id] = { ...input.run.nodeStates[input.node.id]!, lastInputClientMsgId: clientMsgId, lastInputMessageId: undefined };
     input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
     const hostWaitsForBackground = await this.sendNodeInput(input.node, (input.upstreamInputs ?? []).map(item => item.fromNode), input.callbacks.getHosts(),
-      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal, true);
+      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal, true,
+      await input.callbacks.bindWork?.(input.run, input.node.hostPublicKey, input.signal));
     input.signal.throwIfAborted();
 
     const answeredQuestionMessageIds = new Set<string>();
@@ -767,6 +774,7 @@ export class TeamworkOrchestrator {
                 upstreamNode: input.upstreamNode,
                 downstreamNode: input.node,
                 workflow: input.workflow,
+                run: input.run,
                 goal: input.run.goal,
                 questions: pendingQ.data.questions,
                 signal: input.signal,

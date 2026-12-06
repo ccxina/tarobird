@@ -608,9 +608,11 @@ it.each([
     if (scenario === "stopped") {
       const inputId = (await snapshot()).nodeStates.author?.lastInputMessageId;
       if (!inputId) throw new Error("Expected the author node's input before stopping");
-      expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, {})).toMatchObject({ status: "stopped" });
-      expect(await gateway.transport.onCall!("stop", { conversationId: author.id, messageId: inputId })).toEqual({ stopped: true });
-      await until(async () => (await hub.store.pendingForBot("alpha")).length === 0);
+      // This fixture never advertised the Claude interrupt receipt contract.
+      // A scoped stop fences the handoff but cannot kill the whole worker.
+      expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, { cancellationReceipt: true }))
+        .toMatchObject({ status: "stopped", cancellation: { unsupported: 1, unattributed: 1 } });
+      expect((await hub.store.pendingForBot("alpha")).map(message => message.id)).toContain(inputId);
     }
     if (scenario === "restarted") {
       const port = Number(new URL(hub.instanceUrl).port);

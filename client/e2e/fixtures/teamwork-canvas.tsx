@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_CAPABILITY } from "../../../src/client-protocol/teamwork-stop.js";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
@@ -23,6 +24,7 @@ const query = new URLSearchParams(location.search);
 const boundTitles = query.get("boundTitles") === "1";
 const draftFixture = query.get("draftFixture") === "1";
 const watchRun = query.get("watchRun") === "1";
+const stopReceipt = query.get("stopReceipt") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
 const nodeChats = query.get("nodeChats");
 if (query.get("lang") === "en") setLocale("en");
@@ -446,6 +448,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
     teamworkAvailable: !legacyStorage,
     isReadOnly: false,
     state: {
+      ...(stopReceipt ? { hostCapabilities: [TEAMWORK_STOP_CAPABILITY] } : {}),
       status: online ? "online" : "offline",
       user: { id: query.get("fixtureOwner") ?? "owner", name: "Owner", role: "owner" },
       bots,
@@ -626,6 +629,10 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       return chat;
     },
     http: async (route: string, init?: { method?: string; body?: string }) => {
+      if (stopReceipt && route === "/api/teamworks/dispatch") {
+        document.documentElement.dataset.scopedDispatch = JSON.parse(init?.body ?? "{}").teamworkWork.scopeId;
+        return { messageId: "fixture_held_input" };
+      }
       if (route === "/api/teamworks/attest") {
         const body = JSON.parse(init?.body ?? "{}");
         return { fixtureSourceHost: kind, botId: body.sourceBot, digest: body.digest };
@@ -657,6 +664,13 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       }
       if (route.startsWith("/api/teamworks/")) {
         const id = route.split("/")[3]!;
+        if (stopReceipt && route.endsWith("/stop")) {
+          const run = workflowStore.find(w => w.id === id)?.latestRun;
+          if (!run || route.split("/")[5] !== run.id || !JSON.parse(init?.body ?? "{}").cancellationReceipt) {
+            throw new Error("fixture_stop_scope_mismatch");
+          }
+          return { ...run, status: "stopped", cancellation: { cancelled: 2, pending: 1, unsupported: 1, unattributed: 1, settled: 0 } };
+        }
         if (route.endsWith("/runs")) {
           const body = JSON.parse(init?.body ?? "{}");
           workflowStore = workflowStore.map(w => w.id === id ? { ...w, latestRun: body.run } : w);

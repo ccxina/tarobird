@@ -1,3 +1,8 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { attachGateway } from "../src/gateway/service.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { TEAMWORK_PEER_STOP_PATH } from "../src/client-protocol/teamwork-stop.js";
+import { deferred } from "./helpers/deferred.js";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { request as httpRequest } from "node:http";
@@ -563,6 +568,92 @@ it("supports two Bots on one standalone host using the same queue and passport v
   const receipt: any = await a.botMessages.local({ ...input("send", { text: "Local", attachments: [] }, chat.conversationId), host: "Mac" }, "source", guard, true);
   expect(receipt.hostId).toBe(messageHostId(a.auth.publicKey)); expect(await a.store.pendingForBot("target")).toHaveLength(1);
 });
+
+it.each(["local", "cross-host"])("cancels attributed %s delegation and rejects late sends from the stopped source input", async mode => {
+  const remote = mode === "cross-host";
+  const destination = remote ? b : a;
+  let peerReachable = true;
+  const deliveredAfterStop = deferred<void>();
+  const resumeNetwork = deferred<void>();
+  if (remote) vi.spyOn(a.botMessages, "exchange").mockImplementation(async (_host, signed, body) => {
+    if (signed.passport.path === TEAMWORK_PEER_STOP_PATH && !peerReachable) throw new Error("fixture_peer_offline");
+    if (signed.passport.source.requestId === "racing_send") {
+      deliveredAfterStop.resolve();
+      await resumeNetwork.promise;
+    }
+    return b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+  });
+  if (!remote) await a.botMessages.grant({ sourceHost: "Mac", sourceBot: "source", targetBot: "target" }, guard);
+  const workflow = await a.teamworks.create("owner", { config: { name: "Delegation stop fixture", nodes: [{ id: "source_node", kind: "bot", hostId: "fixture_host", hostPublicKey: a.auth.publicKey, hostName: "Fixture", botId: "source", botName: "Source", x: 0, y: 0 }], edges: [] } });
+  const { run } = await a.teamworks.admitRun("owner", workflow.id, { requestId: "fixture_run" });
+  const sourceChat = await a.store.createConversation("owner", ["source"], "Source", "fixture_source");
+  const targetChat = await destination.store.createConversation("owner", ["target"], "Shared target", "fixture_shared");
+  const origin = await a.store.sendMessage("owner", { conversationId: sourceChat.id, clientMsgId: "fixture_input",
+    text: "Source fixture", attachments: [], mentions: ["source"], teamworkWork: { scopeId: run.id, sourceKey: a.auth.publicKey } });
+  await a.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=?", [origin.message.id]);
+
+  const stateDir = path.join(root, "target-worker");
+  await mkdir(stateDir);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "en" }));
+  const active = deferred<AbortSignal>();
+  const worker = await attachGateway({ botId: "target", secret: "test-".repeat(10), stateDir, engine: "codex",
+    url: destination.instanceUrl.replace("http", "ws") + "/instance", runtime: createCoreServiceRuntime(),
+    bridge: {
+      listTasks: async () => ({ supported: true, tasks: [] }),
+      handleAuthorizedMessage: async ({ abortSignal, text }) => {
+        if (!text.includes("Delegated fixture")) return { text: "Independent result" };
+        const signal = abortSignal!;
+        active.resolve(signal);
+        await new Promise<void>(resolve => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        signal.throwIfAborted();
+        throw new Error("expected abort");
+      },
+    },
+  });
+  try {
+    const delegate = (requestId: string) => a.botMessages.local({
+      operation: "send", host: remote ? "Windows" : "Mac", bot: "target", requestId,
+      conversation: targetChat.id, contextMessage: origin.message.id, data: { text: "Delegated fixture" },
+    }, "source", guard) as Promise<{ messageId: string }>;
+    const accepted = await delegate("before_stop");
+    const signal = await active.promise;
+    const independent = await destination.store.sendMessage("owner", {
+      conversationId: targetChat.id, clientMsgId: "independent_target_input", text: "Independent input", attachments: [],
+    });
+    const stop = () => a.teamworkRunner.stop("owner", workflow.id, run.id, { cancellationReceipt: true });
+
+    const racing = remote ? delegate("racing_send") : undefined;
+    void racing?.catch(() => undefined);
+    if (racing) await deliveredAfterStop.promise;
+    if (remote) {
+      peerReachable = false;
+      await expect(stop()).resolves.toMatchObject({ status: "stopped", cancellation: { pending: 3 } });
+      expect(signal.aborted).toBe(false);
+      peerReachable = true;
+    }
+    await expect(stop()).resolves.toMatchObject({ status: "stopped", cancellation: { cancelled: 1 } });
+    await expect(delegate("after_stop")).rejects.toThrow("teamwork_stopped");
+    if (racing) {
+      resumeNetwork.resolve();
+      await expect(racing).rejects.toThrow("teamwork_stopped");
+    }
+    expect(signal.aborted).toBe(true);
+    expect(await destination.store.db.get("SELECT outcome_json FROM deliveries WHERE message_id=?", [accepted.messageId]))
+      .toMatchObject({ outcome_json: JSON.stringify({ outcome: "cancelled" }) });
+    await vi.waitFor(async () => {
+      const view = await destination.store.snapshot("owner", targetChat.id);
+      expect(view.messages.filter(message => message.authorType === "user").map(message => message.id))
+        .toEqual([accepted.messageId, independent.message.id]);
+      expect(view.messages.some(message => message.replyTo === independent.message.id && message.status === "complete")).toBe(true);
+    }, { timeout: 5_000 });
+  } finally {
+    resumeNetwork.resolve();
+    await worker.disconnect();
+  }
+}, 20_000);
 
 it("announces a conversation created by an incoming Bot message to App sockets already connected", async () => {
   const existing = await b.store.createConversation("owner", ["target"], "Existing", "existing");

@@ -277,7 +277,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   teamwork update ID --from FILE --revision REV
     create / update 可保存草稿。运行前需修复无次数上限的循环。
   teamwork run ID [--text-file FILE] [--revision REV] [--request-id ID]
-  teamwork stop ID --run RUN_ID [--request-id ID]
+  teamwork stop ID --run RUN_ID [--attempt ATTEMPT_ID] [--request-id ID]
   teamwork delete ID --revision REV --yes
   bus list | show ID
   bus create --from FILE [--request-id ID]
@@ -386,7 +386,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     token: { type: "string" }, session: { type: "string" }, thinking: { type: "string" }, target: { type: "string" }, task: { type: "string" }, bot: { type: "string" }, message: { type: "string" }, before: { type: "string" }, through: { type: "string" }, last: { type: "boolean" },
     refresh: { type: "boolean" }, path: { type: "string" }, operation: { type: "string" }, preview: { type: "boolean" },
     host: { type: "string" }, to: { type: "string" }, "source-bot": { type: "string" }, delivery: { type: "string" }, "follow-up-to": { type: "string" }, "cross-host": { type: "boolean" }, "context-message": { type: "string" }, file: { type: "string", multiple: true }, "new-conversation": { type: "string" }, timeout: { type: "string" },
-    "reply-to": { type: "string" }, ids: { type: "string" }, conversation: { type: "string" }, sort: { type: "string" }, text: { type: "string" }, "text-file": { type: "string" }, run: { type: "string" },
+    "reply-to": { type: "string" }, ids: { type: "string" }, conversation: { type: "string" }, sort: { type: "string" }, text: { type: "string" }, "text-file": { type: "string" }, run: { type: "string" }, attempt: { type: "string" },
     coordinator: { type: "string" }, members: { type: "string" },
     participants: { type: "string" }, supersedes: { type: "string" }, then: { type: "string" }, "if-running": { type: "boolean" }, recover: { type: "boolean" },
     member: { type: "string" }, history: { type: "string" }, "new-session": { type: "boolean" }, "needs-you": { type: "boolean" },
@@ -1030,7 +1030,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     if (command === "changes") { await output(await runChangesCommand(management.client, sub, argument, { bot: v.bot, path: v.path, preview: v.preview, message: v.message, operation: v.operation })); return; }
     if (command === "teamwork") {
       await output(await runTeamworkCommand(management.client, sub, argument, {
-        from: v.from, revision: v.revision, "text-file": v["text-file"], "request-id": v["request-id"], run: v.run, yes: v.yes,
+        from: v.from, revision: v.revision, "text-file": v["text-file"], "request-id": v["request-id"], run: v.run, attempt: v.attempt, yes: v.yes,
       }, id => console.error(`Team work 请求编号：${id}。断线或超时不会自动重发；请保留此编号核对结果。`)));
       return;
     }

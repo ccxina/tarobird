@@ -1,3 +1,4 @@
+import { bindTaskEventSink } from "./task-input.js";
 import { EngineHistoryBusyError } from "../codex/adapter.js";
 import { piSessionCommands } from "../client-protocol/pi-commands.js";
 import type { NativeInputAction, NativeInputCapability, NativeInputControlResult, NativeInputObserver } from "../client-protocol/native-input.js";
@@ -132,6 +133,7 @@ export interface BridgeAuthorizedMessageInput {
   authoredText?: string;
   /** Only the first, unbatched direct owner input may acquire a native anchor. */
   historyInputMessageId?: string;
+  taskInputMessageId?: string;
   onHistoryAnchor?: (evidence: Omit<HistoryAnchorEvidence, "conversationId">) => Promise<void>;
   replyContext?: {
     messageId: number | string;
@@ -740,7 +742,7 @@ export class Bridge {
             teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
-            onEngineEvent: event => {
+            onEngineEvent: bindTaskEventSink(event => {
               if (
                 event.type !== "engine_retry"
                 && event.type !== "session"
@@ -751,7 +753,7 @@ export class Bridge {
                 input.onEngineInputCommitted?.();
               }
               return handleEngineEvent(event, anchorAttempt);
-            },
+            }, input.taskInputMessageId),
             onNativeGoal: input.onNativeGoal,
             requestOutputDir: input.requestOutputDir,
             workspaceOverride: input.workspaceOverride,
@@ -1172,7 +1174,7 @@ export class Bridge {
     return current?.sessionId === session.sessionId ? snapshot : { supported: true, tasks: [] };
   }
 
-  async stopTask(input: { chatId: number; conversationKey: string; taskId: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult> {
+  async stopTask(input: { chatId: number; conversationKey: string; taskId: string; sourceInputId?: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult> {
     if (!this.adapter.stopTask || !this.sessionManager.getExistingSession) return { outcome: "rejected", reason: "unsupported" };
     const session = await this.sessionManager.getExistingSession(this.conversationScope(input));
     if (!session || input.isCurrentSession && !await input.isCurrentSession()) return { outcome: "rejected", reason: "stale" };
@@ -1180,7 +1182,7 @@ export class Bridge {
     // adapter additionally rejects handles from an old worker or another task.
     const current = await this.sessionManager.getExistingSession(this.conversationScope(input));
     if (current?.sessionId !== session.sessionId) return { outcome: "rejected", reason: "stale" };
-    return this.adapter.stopTask(session.sessionId, { taskId: input.taskId });
+    return this.adapter.stopTask(session.sessionId, { taskId: input.taskId, sourceInputId: input.sourceInputId });
   }
 
   sideCapability(input?: { workspaceOverride?: string; tools?: "inherited" }): import("../codex/adapter.js").SideCapability {

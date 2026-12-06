@@ -1,3 +1,5 @@
+import { emptyTeamworkCancellation, TEAMWORK_PEER_STOP_PATH, TEAMWORK_PEER_STOP_TARGET, teamworkCancellationSchema, teamworkWorkBindingSchema, type TeamworkWorkBinding, type TeamworkCancellation } from "../client-protocol/teamwork-stop.js";
+import { forwardedTeamworkScope, registerTeamworkParticipant, requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
 import { createHash, randomUUID, verify } from "node:crypto";
 import { open } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -201,6 +203,7 @@ export class BotMessages {
     readonly folders: ConversationFolders = new ConversationFolders(store.db),
     readonly foldersUpdated: (userId: string, folders: ConversationFoldersState) => void = () => undefined) {}
   /** Cross-host Superagent dispatch handler (issue #86); HubServer wires it. */
+  public stopTeamwork?: (work: TeamworkWorkBinding, validate: Guard) => Promise<TeamworkCancellation>;
   public remoteDispatch?: (passport: BotPassport, routePath: string, data: Record<string, unknown>, localAdmission?: Guard) => Promise<unknown>;
   /** Host resource sampler for Bot-to-Bot auto-host engine delegation (#88). */
   public readBalanceResources: () => Promise<HostBalanceResources> = () => readHostBalanceResources(this.store);
@@ -512,12 +515,32 @@ export class BotMessages {
     }
   }
 
+  async stopTeamworkPeer(targetKey: string, scopeId: string): Promise<TeamworkCancellation> {
+    const target = (await this.hosts()).find(host => host.publicKey === targetKey);
+    if (!target) throw new HubError("teamwork_peer_unavailable", 503);
+    const body = Buffer.from(JSON.stringify({ scopeId }));
+    const passport: BotPassport = {
+      v: 1, sourceKey: this.auth.publicKey, targetKey, targetBot: TEAMWORK_PEER_STOP_TARGET,
+      source: { hostId: messageHostId(this.auth.publicKey), hostName: "Host", botId: TEAMWORK_PEER_STOP_TARGET,
+        botName: "Teamwork", requestId: scopeId, hops: 1 },
+      method: "POST", path: TEAMWORK_PEER_STOP_PATH, digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID(),
+    };
+    try {
+      return teamworkCancellationSchema.parse(await this.exchange(target as NetworkHost, { passport, signature: this.auth.signBotPassport(passport) }, body));
+    } catch (error) {
+      if (error instanceof HubError && error.code === "bot_message_operation_forbidden") {
+        return { ...emptyTeamworkCancellation(), unsupported: 1 };
+      }
+      throw error;
+    }
+  }
+
   async admitTeamworkDispatch(userId: string, raw: unknown, guard: Guard) {
     const intent = teamworkDispatchSchema.parse(raw);
     if (isBotControl(intent.text)) throw new HubError("teamwork_handoff_invalid", 400);
     return this.store.sendMessage(userId, {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
-      attachments: intent.attachments, text: intent.text, teamworkBackground: true,
+      attachments: intent.attachments, text: intent.text, teamworkBackground: true, teamworkWork: intent.teamworkWork,
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);
@@ -545,6 +568,7 @@ export class BotMessages {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
       attachments: intent.attachments, text: intent.text, botSource: passports[0]!.source, previewUrl: null,
       ...(intent.waitForBackground ? { teamworkBackground: true as const } : {}),
+      teamworkWork: intent.teamworkWork,
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);
@@ -556,7 +580,7 @@ export class BotMessages {
   }
 
   /** Only local instance auth or the enrolled owner controller may invoke this. */
-  async local(raw: unknown, sourceBot: string, guard: Guard, operator = false): Promise<unknown> {
+  async local(raw: unknown, sourceBot: string, guard: Guard, operator = false, runnerWork?: TeamworkWorkBinding): Promise<unknown> {
     let requestId = "invalid";
     try {
       const input = botLocalRequestSchema.parse(raw); requestId = input.requestId;
@@ -564,6 +588,8 @@ export class BotMessages {
       const context = async () => {
         const row = await this.store.db.get<{ conversation_id: string; bot_source_json: string | null }>("SELECT m.conversation_id, m.bot_source_json FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND d.bot_id=? AND d.status='pending' AND d.dispatched=1", [input.contextMessage!, sourceBot]);
         if (!row) throw new HubError("bot_message_context_not_active", 403);
+        const work = await teamworkInputBinding(this.store.db, sourceBot, input.contextMessage!);
+        if (work) await requireTeamworkWorkOpen(this.store.db, work);
         if (await this.store.db.get("SELECT 1 FROM group_discussion_turns WHERE input_message_id=? UNION ALL SELECT 1 FROM group_discussion_peer_inbox WHERE message_id=? LIMIT 1", [input.contextMessage!, input.contextMessage!])) throw new HubError("group_discussion_bot_messages_blocked", 403);
         return row;
       };
@@ -705,7 +731,20 @@ export class BotMessages {
           return { hostId: own.id, hostName: own.name, botId: sourceBot, botName: bot.name, requestId: input.requestId, hops: Math.min(hops, 3) };
         });
       }
+      const work = input.operation === "send" ? runnerWork ?? (input.contextMessage
+        ? await this.store.db.serial(() => teamworkInputBinding(this.store.db, sourceBot, input.contextMessage!)) : undefined) : undefined;
       let data = input.data, downgraded = false, queueRequested = false;
+      let remoteScope: string | undefined;
+      if (work) {
+        // A merged turn belongs to its original input. Joining it would give
+        // this workflow no safe handle for stopping the added work.
+        if (data.delivery === "steer" || data.followUpTo) throw new HubError("teamwork_scoped_steering_unsupported", 409);
+        if (host.publicKey !== this.auth.publicKey) {
+          remoteScope = forwardedTeamworkScope(work);
+          data = { ...data, teamworkScope: remoteScope };
+        }
+      }
+
       const boundFollowUp = input.operation === "send" && data.followUpTo !== undefined;
       if (boundFollowUp && (data.delivery !== "steer" || !idSchema.safeParse(data.followUpTo).success || !input.conversation)) throw new HubError("bot_message_invalid_follow_up", 400);
       // Queue is the default: never put it on the wire (an older receiving Host refuses the field).
@@ -733,6 +772,7 @@ export class BotMessages {
         const content = hashSecret(networkCanonical({ target: host.publicKey, bot: targetBotValue, conversation: input.conversation, data: sent }));
         const memo = await this.store.db.transaction(async () => {
           await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+          if (work && remoteScope) await registerTeamworkParticipant(this.store.db, work, host.publicKey, remoteScope);
           const old = await this.memo<OutgoingSendMemo>(key);
           if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
           const next: OutgoingSendMemo = { ...old, content, state: "unconfirmed", at: Date.now() };
@@ -753,7 +793,7 @@ export class BotMessages {
       // Local delivery can recheck the source in the same target transaction.
       // Remote delivery checks before exchange; a sent request is uncertain,
       // not automatically cancelled or retransmitted when its source ends.
-      let result = host.publicKey === this.auth.publicKey ? await this.receive(signed, passport.method, passport.path, body, admit) : await this.exchange(host as NetworkHost, signed, body);
+      let result = host.publicKey === this.auth.publicKey ? await this.receive(signed, passport.method, passport.path, body, admit, work) : await this.exchange(host as NetworkHost, signed, body);
       if (input.operation === "resolve") {
         const parsed = botMessageTargetSchema.safeParse(result);
         if (!parsed.success) throw new HubError("bot_message_reply_invalid", 502);
@@ -787,6 +827,15 @@ export class BotMessages {
       } catch { throw new HubError("bot_message_signature_invalid", 403); }
       const passport = signed.passport;
       const isRemoteDispatch = method === "POST" && /^\/api\/bot-messages\/dispatch\/(probe|run|status|stop|download)$/.test(path) && !!this.remoteDispatch;
+      const isTeamworkStop = method === "POST" && path === TEAMWORK_PEER_STOP_PATH && !!this.stopTeamwork;
+      if (isTeamworkStop) {
+        if (passport.targetBot !== TEAMWORK_PEER_STOP_TARGET || passport.source.botId !== TEAMWORK_PEER_STOP_TARGET || passport.conversation
+          || passport.expiresAt <= Date.now() - BOT_PASSPORT_CLOCK_SKEW_MS || passport.expiresAt > Date.now() + BOT_PASSPORT_TTL_MS + BOT_PASSPORT_CLOCK_SKEW_MS) {
+          throw new HubError("bot_message_operation_forbidden", 403);
+        }
+        await this.store.db.serial(() => this.network.requireMessagePeerInTransaction(passport.sourceKey));
+        return { signed, bot: { id: TEAMWORK_PEER_STOP_TARGET, name: "Teamwork" } };
+      }
       const isAutoEngineProbe = method === "POST" && path === "/api/bot-messages/engine-probe";
       const allowedRoute = isRemoteDispatch || isAutoEngineProbe || (method === "POST" && path === TEAMWORK_HANDOFF_PATH) || method === "POST" && (/^\/api\/bot-messages\/(conversations|resolve|send|wait|download|capabilities)$/.test(path) || path === "/api/uploads" || /^\/api\/uploads\/[\w-]+\/complete$/.test(path))
         || method === "PUT" && /^\/api\/uploads\/[\w-]+\/\d+$/.test(path);
@@ -816,7 +865,7 @@ export class BotMessages {
       await this.store.db.serial(() => this.allowed(passport, bot.id));
       return { signed, bot };
   }
-  async receive(raw: unknown, method: string, path: string, body: Buffer, localAdmission?: Guard): Promise<unknown> {
+  async receive(raw: unknown, method: string, path: string, body: Buffer, localAdmission?: Guard, localWork?: TeamworkWorkBinding): Promise<unknown> {
     let p: BotPassport | undefined;
     try {
       const { signed, bot } = await this.authorizePassport(raw, method, path);
@@ -824,6 +873,10 @@ export class BotMessages {
       if (p.digest !== digest(body)) throw new HubError("bot_message_signature_invalid", 403);
       const passport = p;
       const data = method === "PUT" ? {} : z.record(z.string(), z.unknown()).parse(JSON.parse(body.toString("utf8")));
+      if (method === "POST" && path === TEAMWORK_PEER_STOP_PATH && this.stopTeamwork) {
+        const { scopeId } = z.object({ scopeId: idSchema }).strict().parse(data);
+        return this.stopTeamwork({ scopeId, sourceKey: passport.sourceKey }, () => this.network.requireMessagePeerInTransaction(passport.sourceKey).then(() => undefined));
+      }
       if (method === "POST" && /^\/api\/bot-messages\/dispatch\/(probe|run|status|stop|download)$/.test(path) && passport.targetBot === REMOTE_DISPATCH_TARGET_BOT && this.remoteDispatch) {
         return await this.remoteDispatch(passport, path, data, localAdmission);
       }
@@ -938,19 +991,21 @@ export class BotMessages {
         if (method === "PUT" && upload[2] !== "complete") { await this.attachments.putChunk("owner", upload[1]!, Number(upload[2]), body, check); await receipt(); return { ok: true }; }
       }
       if (path === "/api/bot-messages/send" && method === "POST") {
-        const { delivery, followUpTo, ...input } = botMessageSendSchema.parse(data);
+        const { delivery, followUpTo, teamworkScope, ...input } = botMessageSendSchema.parse(data);
+        const teamworkWork = localWork ?? (teamworkScope ? teamworkWorkBindingSchema.parse({ sourceKey: p.sourceKey, scopeId: teamworkScope }) : undefined);
+        if (teamworkWork && (delivery === "steer" || followUpTo)) throw new HubError("teamwork_scoped_steering_unsupported", 409);
         if (followUpTo && !p.conversation) throw new HubError("bot_message_invalid_follow_up", 400);
         if (isBotControl(input.text)) throw new HubError("bot_message_control_forbidden", 400);
         const key = memoKey("incoming", p.sourceKey, p.source.botId, p.source.requestId);
-        const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input }));
+        const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input, ...(teamworkWork ? { teamworkWork } : {}) }));
         // Without `delivery` this stays the legacy path below, unless this
         // request ID already asked to steer: its replay reports that outcome.
         const clientMsgId = botMessageInputClientId(p.sourceKey, p.source.botId, p.source.requestId);
         const context: DeliveryContext = { p, bot, target, input, followUpTo, delivery: delivery ?? "queue", key, content, clientMsgId, scope, attachmentGuard: id => attachmentGuard(id), guard, validate };
         // A failed lookup keeps the legacy path; it only adds replay of a steer request.
-        if (delivery || await this.priorSteerRequest(key).catch(() => false)) return await this.deliver(context);
+        if (!teamworkWork && (delivery || await this.priorSteerRequest(key).catch(() => false))) return await this.deliver(context);
         try {
-        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId, mentions: [bot.id], botSource: p.source, previewUrl: null }, async () => {
+        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId, mentions: [bot.id], botSource: p.source, previewUrl: null, teamworkWork }, async () => {
           await scope();
           const old = await this.memo<{ content: string }>(key);
           if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);

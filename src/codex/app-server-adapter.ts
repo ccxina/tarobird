@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_REASON } from "../runtime/turn-cancellation.js";
 import { raceAbort } from "../runtime/abort-race.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebSource, type CodexWebSources } from "../runtime/codex-web-citations.js";
 import { currentTurnConfigContext } from "../runtime/turn-config-context.js";
@@ -39,7 +40,7 @@ import type {
   SideCapability,
 } from "./adapter.js";
 import { normalizeCodexServiceTier } from "../client-protocol/speed.js";
-import { CodexModelUnavailableError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineSteeringRejectedError, withFailedTurnUsage } from "./adapter.js";
+import { CodexModelUnavailableError, EngineCancellationUnconfirmedError, EngineContextCompactionPendingError, EngineIncompleteResponseError, EngineSteeringRejectedError, EngineStopTooLateError, EngineTurnCancelledError, withFailedTurnUsage } from "./adapter.js";
 import { appendUniqueSendImageTag, extractGeneratedImagePath, sendImageTag } from "./generated-files.js";
 import { killProcessTree } from "./process-tree.js";
 import { normalizeCodexUserInput } from "./codex-user-input.js";
@@ -316,6 +317,7 @@ type PendingTurn = {
   childWork?: CodexChildWorkLedger;
   /** Exact native command items observed on this foreground turn. */
   unfinishedCommandIds?: Set<string>;
+  scopedStopRequested?: true;
   errorMessage?: string;
   turnId?: string;
   /**
@@ -2680,6 +2682,14 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (this.pendingTurns.get(threadId) === pending) {
         this.pendingTurns.delete(threadId);
       }
+      if (pending.scopedStopRequested) {
+        const status = (completedTurn as { status?: unknown } | undefined)?.status;
+        pending.reject(status === "interrupted" || status === "cancelled"
+          ? new EngineTurnCancelledError("Task was stopped by user")
+          : new EngineStopTooLateError());
+        this.notifyIdleWaitersIfIdle();
+        return;
+      }
       const turnErrorMessage = this.readTurnErrorMessage(parsed.params?.turn);
       this.completingTurns += 1;
       if (turnErrorMessage) {
@@ -3340,6 +3350,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     pending.turnId = turnId;
     this.pendingTurnsByTurnId.set(turnId, pending);
     this.flushUnidentifiedTurnLines(pending);
+    if (pending.scopedStopRequested && !this.settledTurnIds.has(`${pending.threadId}:${turnId}`)) this.interruptTurn(pending.threadId, turnId);
   }
 
   private forgetTurnId(pending: PendingTurn): void {
@@ -4381,11 +4392,20 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
       if (abortSignal) {
         const onAbort = () => {
+          if (abortSignal.reason === TEAMWORK_STOP_REASON && !pendingTurn.scopedStopRequested) {
+            pendingTurn.scopedStopRequested = true;
+            pendingTurn.interactionAbortController.abort();
+            if (pendingTurn.timeout) clearTimeout(pendingTurn.timeout);
+            if (pendingTurn.inactivityTimeout) clearTimeout(pendingTurn.inactivityTimeout);
+            pendingTurn.timeout = setTimeout(() => abortTurn(new EngineCancellationUnconfirmedError()), 6_000);
+            this.interruptTurn(threadId, pendingTurn.turnId);
+            return;
+          }
           abortTurn(new Error(`${turnErrorPrefix} aborted`));
         };
         pendingTurn.abortCleanup = () => abortSignal.removeEventListener("abort", onAbort);
         if (abortSignal.aborted) {
-          onAbort();
+          abortTurn(new EngineTurnCancelledError("Task was stopped before engine admission"));
           return;
         }
         abortSignal.addEventListener("abort", onAbort, { once: true });
@@ -4509,7 +4529,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         // A request-level RPC error does not provide a native terminal receipt
         // or a documented admission guarantee. Never infer safe input replay
         // from its message or the absence of a turn id.
-        pendingTurn.reject(turnStartError);
+        pendingTurn.reject(pendingTurn.scopedStopRequested ? new EngineCancellationUnconfirmedError({ cause: turnStartError }) : turnStartError);
       });
     });
 

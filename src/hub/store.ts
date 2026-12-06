@@ -1,3 +1,5 @@
+import { requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
+import type { TeamworkWorkBinding } from "../client-protocol/teamwork-stop.js";
 import { antigravityFamily } from "../client-protocol/antigravity-presets.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { cleanAntigravityGoalResult, isAntigravityGoalClear } from "./antigravity-goal-result.js";
@@ -102,7 +104,7 @@ type ActiveRemoteGroupMember = {
   member_key: string; host_id: string; host_name: string; host_public_key: string | null;
   bot_id: string; session_id: string; name_snapshot: string;
 };
-export type SendMessageInput = { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
+export type SendMessageInput = { teamworkWork?: TeamworkWorkBinding; teamworkTurn?: TeamworkTurn; teamworkBackground?: true; workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
 export type RemoteGroupDispatch = { userId: string; groupId: string; conversationId: string; message: Message; questionIds: string[] };
 /** Downgraded settings revision returned to pre-1.7 (1.6.0) clients that do not
  * understand `mode: "designated"` and parse discussion modes with a closed enum. */
@@ -1106,6 +1108,8 @@ export class HubStore {
   /** Caller holds db.transaction and passes the returned event to emitCommitted after commit. */
   async sendMessageInTransaction(userId: string, input: SendMessageInput, options: { titleFromFirstPrompt?: true } = {}): Promise<{ message: Message; duplicate: boolean; event?: HubEvent; remoteDispatch?: RemoteGroupDispatch; workbenchContextOmitted?: "history_limit"; titledConversation?: Conversation }> {
     await this.requireMember(userId, input.conversationId);
+    const work = input.teamworkWork;
+    if (work) await requireTeamworkWorkOpen(this.db, work);
     const context = input.workbench ? workbenchContextSchema.parse(input.workbench) : undefined;
     if (context && (input.botSource || input.groupDiscussion)) throw new HubError("workbench_context_forbidden", 403);
     const old = await this.db.get<MessageRow>("SELECT * FROM messages WHERE author_id=? AND client_msg_id=?", [userId, input.clientMsgId]);
@@ -1116,6 +1120,9 @@ export class HubStore {
       if ((receipt?.digest ?? (previous ? workbenchContextDigest(previous.value) : undefined)) !== digest) throw new HubError("idempotency_conflict", 409);
       if ((old.teamwork_context_json ?? null) !== (input.teamworkTurn ? JSON.stringify(input.teamworkTurn) : null)) throw new HubError("idempotency_conflict", 409);
       if ((old.teamwork_background === 1) !== (input.teamworkBackground === true)) throw new HubError("idempotency_conflict", 409);
+      const workBot = input.mentions?.[0];
+      const oldWork = workBot ? await teamworkInputBinding(this.db, workBot, old.id) : undefined;
+      if (oldWork?.scopeId !== work?.scopeId || oldWork?.sourceKey !== work?.sourceKey) throw new HubError("idempotency_conflict", 409);
       const origin = old.bot_source_json ? JSON.parse(old.bot_source_json) as Message["botSource"] : undefined;
       if (!!origin !== !!input.botSource || origin && input.botSource && (origin.hostId !== input.botSource.hostId || origin.botId !== input.botSource.botId || origin.requestId !== input.botSource.requestId)) throw new HubError("idempotency_conflict", 409);
       if (old.conversation_id !== input.conversationId || old.forwarded_json || this.decodeMessage(old).blocks.some((b) => b.type === "steering")) throw new HubError("idempotency_conflict", 409);
@@ -1252,6 +1259,11 @@ export class HubStore {
     }
     for (const id of input.attachments) await this.db.run("INSERT OR IGNORE INTO message_attachments VALUES(?,?)", [message.id, id]);
     for (const bot of targets) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, bot, bot]);
+    if (work) {
+      const [botId] = targets;
+      if (!botId || targets.length !== 1 || remoteTargets.length || botId !== input.mentions?.[0]) throw new HubError("teamwork_target_changed", 409);
+      await this.db.run("INSERT INTO teamwork_inputs(message_id,bot_id,source_key,scope_id) VALUES(?,?,?,?)", [message.id, botId, work.sourceKey, work.scopeId]);
+    }
     const questionIds: string[] = [];
     if (remoteTargets.length && rootGroup) {
       const now = Date.now();
@@ -2187,7 +2199,7 @@ export class HubStore {
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
   // Workflow authority belongs only to the selected Bot's claimed delivery.
-  workerDeliveryMessage(botId: string, message: Message): Promise<Message & { teamworkTurn?: TeamworkTurn; teamworkBackground?: true }> {
+  workerDeliveryMessage(botId: string, message: Message): Promise<Message & { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; teamworkScoped?: true }> {
     return this.db.serial(async () => {
       const row = await this.db.get<{ teamwork_context_json: string | null; teamwork_background: number | null }>(
         `SELECT m.teamwork_context_json, m.teamwork_background FROM messages m JOIN deliveries d ON d.message_id=m.id
@@ -2195,11 +2207,13 @@ export class HubStore {
           AND d.bot_id=? AND d.status='pending' AND d.dispatched=1`,
         [message.id, botId],
       );
-      if (!row) return message;
+      const work = await teamworkInputBinding(this.db, botId, message.id);
+      if (!row && !work) return message;
       return {
         ...message,
-        ...(row.teamwork_context_json ? { teamworkTurn: teamworkTurnSchema.parse(JSON.parse(row.teamwork_context_json)) } : {}),
-        ...(row.teamwork_background === 1 ? { teamworkBackground: true } : {}),
+        ...(work ? { teamworkScoped: true as const } : {}),
+        ...(row?.teamwork_context_json ? { teamworkTurn: teamworkTurnSchema.parse(JSON.parse(row.teamwork_context_json)) } : {}),
+        ...(row?.teamwork_background === 1 ? { teamworkBackground: true } : {}),
       };
     });
   }

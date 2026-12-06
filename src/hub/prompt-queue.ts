@@ -39,6 +39,8 @@ export class HubPromptQueue {
       EXISTS(SELECT 1 FROM group_project_inbox t WHERE t.message_id=d.message_id) AS peer_task,
       EXISTS(SELECT 1 FROM group_discussion_peer_inbox t WHERE t.message_id=d.message_id) AS peer_discussion
       FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.bot_id=? AND d.status='pending' AND m.status!='deleted'
+      AND (d.dispatched=1 OR NOT EXISTS(SELECT 1 FROM teamwork_inputs i JOIN teamwork_stops s USING(source_key,scope_id)
+        WHERE i.message_id=d.message_id AND i.bot_id=d.bot_id))
       ${conversationId ? "AND m.conversation_id=?" : ""} ORDER BY d.queue_position,m.created_at,m.rowid`, conversationId ? [botId, conversationId] : [botId]);
   }
   private async scope(userId: string, botId: string, conversationId: string): Promise<string | undefined> {

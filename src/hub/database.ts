@@ -709,6 +709,21 @@ CREATE TABLE IF NOT EXISTS teamwork_workflows (id TEXT PRIMARY KEY, owner_id TEX
 CREATE INDEX IF NOT EXISTS teamwork_workflows_owner ON teamwork_workflows(owner_id,updated_at DESC);
 CREATE TABLE IF NOT EXISTS teamwork_runs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL, run_json TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, headless INTEGER, retry_claim_id TEXT);
 CREATE INDEX IF NOT EXISTS teamwork_runs_workflow ON teamwork_runs(workflow_id,started_at DESC);
+CREATE TABLE IF NOT EXISTS teamwork_inputs (
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL, source_key TEXT NOT NULL, scope_id TEXT NOT NULL, admitted INTEGER NOT NULL DEFAULT 0,
+  background_stop_json TEXT,
+  PRIMARY KEY(message_id,bot_id)
+);
+CREATE INDEX IF NOT EXISTS teamwork_inputs_scope ON teamwork_inputs(source_key,scope_id);
+CREATE TABLE IF NOT EXISTS teamwork_stops (
+  source_key TEXT NOT NULL, scope_id TEXT NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_key,scope_id)
+);
+CREATE TABLE IF NOT EXISTS teamwork_participants (
+  source_key TEXT NOT NULL, scope_id TEXT NOT NULL, target_key TEXT NOT NULL, target_scope TEXT NOT NULL,
+  PRIMARY KEY(source_key,scope_id,target_key,target_scope)
+);
 ${MESSAGE_ACTIVITY_SCHEMA}
 ${EVENT_HISTORY_SCHEMA}
 `;

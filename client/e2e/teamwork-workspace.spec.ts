@@ -428,6 +428,21 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     expect(errors).toEqual([]);
   });
 
+  test("shows the scoped Host cancellation receipt after Stop", async ({ page }) => {
+    await page.goto(`${baseUrl}?liveRun=1&stopReceipt=1`);
+    await expect(page.locator(".teamwork-node")).toHaveCount(2);
+    await page.getByLabel("Team work 总任务目标").fill("Held foreground fixture");
+    await page.getByLabel("Team work 总任务目标").press("Enter");
+    const stop = page.getByRole("button", { name: "停止", exact: true });
+    await expect(page.locator("html")).toHaveAttribute("data-scoped-dispatch", /^twr_/);
+    await stop.press("Enter");
+    await expect(page.getByRole("status").filter({ hasText: "已取消 2" })).toHaveText(
+      /已取消 2 · 等待确认 1 · 不支持 1 · 无法归属 1 · 已结束 0/,
+    );
+    await expect(page.getByRole("button", { name: "检查任务取消结果" })).toBeVisible();
+    await expect(stop).toHaveCount(0);
+  });
+
   test("stops a Claude node on an old Host whose run journal is missing and hands nothing downstream", async ({ page }) => {
     await page.addInitScript(() => {
       window.addEventListener("teamwork-fixture-send", event => {

@@ -1,3 +1,4 @@
+import { teamworkCancellationSchema } from "./teamwork-stop.js";
 import { topologyRelation } from "./teamwork-relations.js";
 import { z } from "zod";
 import { idSchema } from "./index.js";
@@ -256,6 +257,8 @@ const teamworkRunSnapshotSchema = z.object({
   questionPolicy: teamworkQuestionPolicySchema,
   status: teamworkRunStatusSchema,
   snapshotSequence: z.number().int().min(1).optional(),
+  cancellationAttempt: idSchema.optional(),
+  cancellation: teamworkCancellationSchema.optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
   error: z.string().max(1_000).optional(),
@@ -337,6 +340,8 @@ export const teamworkStartRunSchema = z.object({
 
 export const teamworkStopRunSchema = z.object({
   requestId: idSchema.optional(),
+  attempt: idSchema.optional(),
+  cancellationReceipt: z.literal(true).optional(),
 }).strict();
 
 const REVIEW_REJECT_PATTERN = /(不通过|未通过|不能通过|(?<![无不])需要修改|(?<![无不])需修改|请修改|建议修改|打回|退回|存在问题|尚有问题|not\s+approved|changes\s+requested|needs?\s+(?:changes|revision|work|fixes)|reject(?:ed)?|disapprove[d]?)/i;

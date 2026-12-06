@@ -169,6 +169,7 @@ export interface CoreBridgeLike {
     /** The owner's own typed text for this turn; see `CodexUserMessageInput.authoredText`. */
     authoredText?: string;
     historyInputMessageId?: string;
+    taskInputMessageId?: string;
     onHistoryAnchor?: (evidence: Omit<import("../client-protocol/conversation-history.js").HistoryAnchorEvidence, "conversationId">) => Promise<void>;
     replyContext?: {
       messageId: string;
@@ -262,7 +263,7 @@ export interface CoreBridgeLike {
   stopBackgroundWork?(input: { chatId: number; conversationKey: string; locale?: "en" | "zh"; scope?: "swarm" | "all" }): Promise<{ stopped: boolean; summary?: string }>;
   getPiSession?(input: { chatId: number; conversationKey: string; isCurrentSession?: () => Promise<boolean> }): Promise<PiSessionSnapshot>;
   changePiSession?(input: { chatId: number; conversationKey: string; isCurrentSession?: () => Promise<boolean> } & Pick<PiSessionChange, "expectedSession" | "action" | "value">): Promise<PiSessionResult>;
-  stopTask?(input: { chatId: number; conversationKey: string; taskId: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult>;
+  stopTask?(input: { chatId: number; conversationKey: string; taskId: string; sourceInputId?: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult>;
   recoverSession?(input: { chatId: number; conversationKey: string; token: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult>;
   steerActiveTurn?(input: {
     chatId: number;

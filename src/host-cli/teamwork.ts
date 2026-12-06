@@ -22,6 +22,7 @@ export interface TeamworkCommandOptions {
   "text-file"?: string;
   "request-id"?: string;
   run?: string;
+  attempt?: string;
   yes?: boolean;
 }
 
@@ -40,7 +41,7 @@ export async function runTeamworkCommand(
     update: ["from", "revision"],
     delete: ["revision", "yes"],
     run: ["text-file", "revision", "request-id"],
-    stop: ["run", "request-id"],
+    stop: ["run", "request-id", "attempt"],
   };
   if (!command || !Object.hasOwn(allowed, command)) {
     throw new Error("用法：tarobot teamwork list|show|create|update|run|stop|delete；请执行 tarobot --help。");
@@ -92,7 +93,7 @@ export async function runTeamworkCommand(
   }
   if (command === "stop") {
     const runId = idSchema.parse(required(options.run, "缺少 --run 运行 ID；请先 teamwork show ID。"));
-    const input = teamworkStopRunSchema.parse({ requestId });
+    const input = teamworkStopRunSchema.parse({ requestId, attempt: options.attempt, cancellationReceipt: true });
     receipt(requestId);
     return teamworkRunSchema.parse(await client.request(`${route}/runs/${runId}/stop`, "POST", input));
   }
