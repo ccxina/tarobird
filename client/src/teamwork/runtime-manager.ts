@@ -225,7 +225,10 @@ class TeamworkRuntimeManager {
     }, 2_500);
   }
 
-  async start(target: TeamworkStorageTarget, workflowId: string, workflow: TeamworkWorkflowConfig, goal: string): Promise<TeamworkRun> {
+  async start(
+    target: TeamworkStorageTarget, workflowId: string, workflow: TeamworkWorkflowConfig, goal: string,
+    onAdmitted?: () => void,
+  ): Promise<TeamworkRun> {
     const key = runKey(target, workflowId);
     const { session, callbacks, isCurrent, acknowledgeStart } = this.beginSession(target, workflowId, workflow);
     try {
@@ -241,6 +244,7 @@ class TeamworkRuntimeManager {
             return;
           }
           acknowledgeStart(snapshot);
+          onAdmitted?.();
           if (isRemoteTeamwork(target)) this.monitorHub(session, snapshot);
         },
         callbacks,

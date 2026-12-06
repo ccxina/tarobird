@@ -1252,9 +1252,12 @@ export function TeamworkWorkspace({
       // A run's input is transient unless the owner explicitly saves it as a draft.
       const saved = graphDirty || !currentWorkflow ? await handleSave({ saveGoal: false }) : currentWorkflow;
       if (!saved || workflowEpochRef.current !== epoch) return;
-      const run = await teamworkRuntime.start(target, saved.id, workflowConfig(saved), runGoal);
+      const run = await teamworkRuntime.start(target, saved.id, workflowConfig(saved), runGoal, () => {
+        // Once admitted, the submitted goal is already in the run history.
+        // Keep later typing dirty while a long-running node continues to work.
+        if (workflowEpochRef.current === epoch && startingRunRef.current === launch) setCleanGoal(enteredGoal);
+      });
       if (workflowEpochRef.current !== epoch || startingRunRef.current !== launch) return;
-      setCleanGoal(enteredGoal);
       setActiveRun(run);
       setRunHistory(prev => [run, ...prev.filter(item => item.id !== run.id)].slice(0, 20));
     } catch (err) {
