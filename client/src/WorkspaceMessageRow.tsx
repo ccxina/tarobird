@@ -1,8 +1,10 @@
 import { memo, type ReactNode } from "react";
 import { Check, Copy, Forward, LoaderCircle, MessageSquare, RotateCcw } from "lucide-react";
 import type { Message } from "../../src/client-protocol/index.js";
+import type { RemoteGroupAvatarMember } from "../../src/client-protocol/group-members.js";
 import type { HubConnection } from "./connection.js";
-import { Avatar } from "./Avatar.js";
+import { Avatar, RemoteGroupPortrait } from "./Avatar.js";
+import { groupReplyPortrait } from "./group-member-portrait.js";
 import { BackgroundTaskGroup } from "./BackgroundTaskGroup.js";
 import type { BackgroundTaskGroup as BackgroundTaskGroupModel } from "./background-task-groups.js";
 import { ConversationMessageContent } from "./ConversationMessageContent.js";
@@ -47,6 +49,7 @@ export type WorkspaceMessageRowProps = {
   compactTime: boolean;
   live: boolean;
   isGroup: boolean;
+  remoteAvatarMembers?: readonly RemoteGroupAvatarMember[];
   archived: boolean;
   groupSending: boolean;
   retryBlocked: boolean;
@@ -105,6 +108,7 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   compactTime,
   live,
   isGroup,
+  remoteAvatarMembers,
   archived,
   groupSending,
   retryBlocked,
@@ -161,6 +165,8 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
   }
 
   const scheduled = message.groupDiscussion?.role === "input";
+  const peerPortrait = isGroup && message.authorType === "bot" && message.botSource
+    ? groupReplyPortrait(message.botSource, remoteAvatarMembers) : undefined;
   const openActionTarget = (element: HTMLElement) => {
     const target = messageActionTarget(element);
     const item = target?.id === message.id ? message : runSteers?.find(steer => steer.id === target?.id);
@@ -229,7 +235,8 @@ export const WorkspaceMessageRow = memo(function WorkspaceMessageRow({
       {selecting && renderDeletionCheck?.(message.id)}
       <div className="message-selection-content" inert={selecting || undefined}>
         <div className={`message-avatar ${message.authorType}${live ? presence(message) : ""}`}>
-          <Avatar kind={message.authorType === "bot" ? "bot" : "user"} id={message.authorId} name={authorLabel} size={32} />
+          {peerPortrait ? <RemoteGroupPortrait member={peerPortrait} size={32}/> :
+            <Avatar kind={message.authorType === "bot" ? "bot" : "user"} id={message.authorId} name={authorLabel} size={32}/>}
         </div>
         <div className="message-body">
           <div className="message-meta">

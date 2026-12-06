@@ -2648,6 +2648,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     compactTime={compactTime}
     live={live}
     isGroup={!!group}
+    remoteAvatarMembers={current?.remoteAvatarMembers ?? group?.remoteAvatarMembers}
     archived={!!current?.archived || !!group?.archived}
     groupSending={groupSending}
     retryBlocked={retryBlocked}
