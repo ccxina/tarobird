@@ -660,3 +660,55 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("desktop filter counts stay solid badges while the phone inbox keeps its soft pills", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-filter-badges-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+    const unread = await hub.store.createConversation("owner", ["alpha"], "Unread news", "unread");
+    await hub.store.publishBotMessage("alpha", { conversationId: unread.id, status: "complete", blocks: [{ type: "text", text: "Draft ready" }] });
+    const pending = await hub.store.createConversation("owner", ["alpha"], "Deploy approval", "pending");
+    await hub.store.publishBotMessage("alpha", { conversationId: pending.id, status: "complete", blocks: [{ type: "card", title: "Deploy", elements: [
+      { type: "button", text: "Allow once", actionId: "approve", value: { cctb_lark: "approval", requestId: "deploy", decision: "allow_once" } },
+    ] }] });
+    const working = await hub.store.createConversation("owner", ["alpha"], "Weekly report", "working");
+    await hub.store.publishBotMessage("alpha", { conversationId: working.id, status: "streaming", blocks: [{ type: "text", text: "Working…" }] });
+    await page.setViewportSize({ width: 1360, height: 820 });
+    await pair(page, hub, "Mac mini");
+    const paint = (node: ReturnType<Page["locator"]>) => node.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, color: style.color, weight: style.fontWeight };
+    });
+    // Resolve a theme colour the way the badge would, so the amber check follows the palette.
+    const resolve = (background: string, color: string) => page.evaluate(([background, color]) => {
+      const probe = document.body.appendChild(document.createElement("span"));
+      probe.style.background = background!; probe.style.color = color!;
+      const style = getComputedStyle(probe), value = { background: style.backgroundColor, color: style.color };
+      probe.remove();
+      return value;
+    }, [background, color]);
+    const desktop = sidebar(page).getByRole("group", { name: "筛选会话", exact: true });
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+      await expect(desktop.locator(".sidebar-working-total")).toBeVisible();
+      expect(await paint(desktop.locator(".sidebar-unread-total"))).toEqual({ background: "rgb(209, 62, 66)", color: "rgb(255, 255, 255)", weight: "700" });
+      expect(await paint(desktop.locator(".sidebar-pending-total"))).toEqual({ ...await resolve("var(--orange)", "var(--bg)"), weight: "700" });
+      expect(await paint(desktop.locator(".sidebar-working-total"))).toEqual({ background: "rgb(43, 108, 229)", color: "rgb(255, 255, 255)", weight: "700" });
+    }
+    await page.setViewportSize({ width: 412, height: 844 });
+    await openMobileHome(page);
+    const phone = workspace(page).locator(".mobile-home").getByRole("group", { name: "筛选会话", exact: true });
+    const soft = {
+      light: { unread: ["rgb(252, 235, 235)", "rgb(184, 45, 51)"], pending: ["rgb(253, 242, 223)", "rgb(140, 79, 0)"], working: ["rgb(234, 241, 254)", "rgb(31, 83, 181)"] },
+      dark: { unread: ["rgb(59, 32, 36)", "rgb(248, 150, 155)"], pending: ["rgb(56, 42, 22)", "rgb(240, 188, 106)"], working: ["rgb(27, 44, 70)", "rgb(140, 185, 255)"] },
+    };
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+      await expect(phone.locator(".mh-chip .sidebar-working-total")).toBeVisible();
+      for (const [kind, [background, color]] of Object.entries(soft[theme])) {
+        expect(await paint(phone.locator(`.mh-chip .sidebar-${kind}-total`))).toEqual({ background, color, weight: "600" });
+      }
+    }
+  } finally { await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
