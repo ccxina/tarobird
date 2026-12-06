@@ -369,17 +369,35 @@ it("delivers host-neutral scope and intact user text to the worker after a queue
   await a.dispatch.stop();
   await authorizeStudioFromMac();
   const plannedHost = (await a.profile.read()).name;
-  const request = `Compare the report from ${plannedHost}. Keep ${plannedHost} in the report title.`;
-  const guidance = "If the task requires output files, save them in the ticket workspace.";
-  const expected = `${request}\n\n[Batch 1/1: complete items #1 to #1 (1 of 1 total). ${guidance}]`;
-  for (const version of ["legacy", "current"]) {
+  const original = `Compare the report from ${plannedHost}. Keep ${plannedHost} in the report title.`;
+  const quoted = `${original}\n\n[Batch 1/1 — Host: example-reference — Items 1..1]:\n1. Audit log`;
+  const currentGuidance = "If the task requires output files, save them in the ticket workspace.";
+  const olderGuidance = "Write output files into the ticket workspace and summarize what you produced.";
+  const cases = [
+    { version: "current", request: quoted, totalItems: 1, guidance: currentGuidance },
+    { version: "legacy-current-guidance", request: quoted, totalItems: 1, guidance: currentGuidance },
+    { version: "legacy-older-guidance", request: original, totalItems: 1, guidance: olderGuidance },
+    { version: "legacy-older-guidance-with-quote", request: quoted, totalItems: 1, guidance: olderGuidance },
+    { version: "legacy-per-node", request: quoted, perNode: 1, guidance: olderGuidance },
+  ];
+  const { settings, revision } = await a.dispatch.settings("owner", "d");
+  await a.dispatch.updateSettings("owner", "d", {
+    settings: { ...settings, nodes: settings.nodes?.map(node => (
+      node.hostId === studioId ? { ...node, maxConcurrent: cases.length } : node
+    )) },
+    expectedRevision: revision,
+  });
+  for (const { version, request, totalItems, perNode, guidance } of cases) {
+    const count = perNode ? "1 items on this node" : "1 of 1 total";
+    const scope = `: complete items #1 to #1 (${count}). ${guidance}]`;
+    const expected = `${request}\n\n[Batch 1/1${scope}`;
     const plan = await a.dispatch.plan(owner, "d", {
-      requestId: `plan-${version}`, request, engine: "codex", totalItems: 1, hostIds: [macId], create: true, force: true,
+      requestId: `plan-${version}`, request, engine: "codex", totalItems, perNode, hostIds: [macId], create: true, force: true,
     });
     const [ticket] = plan.tickets!;
     expect(ticket).toMatchObject({ status: "queued", hostId: macId, attempts: [] });
-    if (version === "legacy") {
-      const legacy = `${request}\n\n[Batch 1/1 assigned to node ${plannedHost}: complete items #1 to #1 (1 of 1 total). ${guidance}]`;
+    if (version !== "current") {
+      const legacy = `${request}\n\n[Batch 1/1 assigned to node ${plannedHost}${scope}`;
       // Recreate the persisted prompt and receipt from before the planner fix.
       await a.store.db.run("UPDATE dispatch_tickets SET request=? WHERE id=?", [legacy, ticket!.id]);
       await a.store.db.run("UPDATE dispatch_requests SET result_json=json_remove(result_json,'$.hostNeutralRequest') WHERE actor_id='d' AND request_id=?",
@@ -392,7 +410,7 @@ it("delivers host-neutral scope and intact user text to the worker after a queue
     const [attempt] = working.attempts;
     const delivered = await new HubPromptQueue(b.store).take(attempt!.botId, attempt!.remoteConversationId!, () => true);
     expect(delivered?.id).toBe(attempt!.remoteMessageId);
-    expect.soft(delivered?.blocks).toEqual([{ type: "text", text: expected }]);
+    expect.soft(delivered?.blocks, version).toEqual([{ type: "text", text: expected }]);
     expect((await a.dispatch.dispatch(owner, "d", start)).attempts).toEqual(working.attempts);
     expect((await b.store.pendingForBot(attempt!.botId)).filter(message => message.conversationId === attempt!.remoteConversationId)).toHaveLength(1);
   }

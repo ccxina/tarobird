@@ -870,7 +870,7 @@ export class HubDispatch {
     );
     const plan = parseBatchPlanReceipt(receipt?.result_json);
     if (!plan || plan.hostNeutralRequest) return row.request;
-    return stripLegacyBatchHost(row.request, row.batch_index, row.batch_total, plan.totalItems !== undefined);
+    return stripLegacyBatchHost(row.request, row.batch_index, row.batch_total, plan.totalItems !== undefined, row.title);
   }
 
   async dispatch(
