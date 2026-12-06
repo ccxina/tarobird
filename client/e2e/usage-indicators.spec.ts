@@ -150,6 +150,29 @@ test("desktop: ring and battery sit left of the model controls, each only when r
   } finally { await f.dispose(); }
 });
 
+test("desktop: in the narrowest chat column the composer toolbar keeps two rows, settings on top and Send beside the tools", async ({ page }, info) => {
+  const f = await fixture(page);
+  try {
+    const ws = workspace(page);
+    await selectConversation(page, "有读数");
+    await expect(ws.locator(".usage-indicators [data-usage=quota]")).toHaveText("80%");
+    // A wide side panel can leave the chat column this narrow while the window stays wide.
+    await page.addStyleTag({ content: ".host-workspace:not([hidden]) .app-shell>.conversation-main{flex:0 0 330px;max-width:330px;min-width:0}" });
+    const rows = await ws.locator(".composer-toolbar").evaluate(node => {
+      const middle = (selector: string) => { const box = node.querySelector(selector)!.getBoundingClientRect(); return Math.round(box.top + box.height / 2); };
+      return { composer: Math.round(node.closest(".composer")!.getBoundingClientRect().width), model: middle(".composer-model-controls"), tools: middle(".composer-attachment-menu"), usage: middle(".usage-indicators"), send: middle(".send-button"),
+        overflow: node.scrollWidth - node.clientWidth, clipped: [...node.querySelectorAll(".composer-model-controls>button>span, .usage-indicators")].map(item => item.scrollWidth - item.clientWidth) };
+    });
+    expect(rows.composer, JSON.stringify(rows)).toBeLessThanOrEqual(340);
+    expect(rows.model, JSON.stringify(rows)).toBeLessThan(rows.tools - 10);
+    expect(Math.abs(rows.usage - rows.tools), JSON.stringify(rows)).toBeLessThan(3);
+    expect(Math.abs(rows.send - rows.tools), JSON.stringify(rows)).toBeLessThan(3);
+    expect(rows.overflow).toBeLessThanOrEqual(1);
+    expect(rows.clipped.every(value => value <= 0), JSON.stringify(rows)).toBe(true);
+    await ws.locator(".composer").screenshot({ path: info.outputPath("desktop-narrow-column.png"), animations: "disabled" });
+  } finally { await f.dispose(); }
+});
+
 test("an open conversation takes one more reading shortly before the shown one ends", async ({ page }) => {
   test.setTimeout(120_000);
   const f = await fixture(page);
