@@ -95,6 +95,11 @@ export const MAX_GROUP_MAIL_REQUEST_BYTES = 2 * MAX_FRAME_BYTES;
 const MAX_GROUP_MAIL_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_NONCE_ROWS = 16_384;
 
+/** Local members without a separate binding use the room as their session. */
+function groupRoomSession(room: Pick<Conversation, "id" | "title">): Pick<GroupLocalSessionDispatch, "sessionId" | "sessionTitle"> {
+  return { sessionId: room.id, sessionTitle: room.title };
+}
+
 function groupRoomRosterHash(members: GroupMemberSession[]): string {
   return hashSecret(JSON.stringify(members.map(member =>
     JSON.stringify([member.memberKey, member.hostPublicKey ?? null]),
@@ -1277,7 +1282,8 @@ export class HubCrossHostGroups {
     const members = memberRows.map((r) => this.mapMemberRow(r));
     const presentLocalBots = new Set(members.filter((m) => m.kind === "local").map((m) => m.botId));
 
-    // Synthesize read-only views for legacy local Bots that have not yet bound an explicit direct session.
+    // Synthesize the same room context used for dispatch by unbound local Bots.
+    const session = groupRoomSession(group);
     for (const botId of group.botIds) {
       if (presentLocalBots.has(botId)) continue;
       const bot = await this.store.db.get<{ id: string; name: string; engine: string }>(
@@ -1285,8 +1291,6 @@ export class HubCrossHostGroups {
         [botId],
       );
       if (!bot) continue;
-      const existingSessions = await this.listLocalBotSessionsInTransaction(group.ownerId, botId);
-      const latest = existingSessions[0];
       const avatar = await this.resolveBotAvatarInTransaction(botId);
       members.push({
         memberKey: makeGroupMemberKey("local", "local", botId),
@@ -1295,8 +1299,8 @@ export class HubCrossHostGroups {
         hostName: localHostName,
         hostPublicKey: this.auth.publicKey,
         botId: bot.id,
-        sessionId: latest?.sessionId ?? group.id,
-        sessionTitle: latest?.title ?? groupAutoSessionTitle(group.title, bot.name),
+        ...session,
+        sessionTitle: session.sessionTitle.trim() || groupAutoSessionTitle(group.title, bot.name),
         nameSnapshot: bot.name,
         ...(avatar ? { avatarSnapshot: avatar } : {}),
         engineSnapshot: bot.engine || "codex",
@@ -1765,11 +1769,11 @@ export class HubCrossHostGroups {
 
       const now = Date.now();
       const seq = await this.currentGroupMaxSeqInTransaction(groupId);
-      await this.store.db.run(
+      const retired = await this.store.db.run(
         "UPDATE group_session_members SET active=0, removed_at=? WHERE conversation_id=? AND member_key=? AND active=1",
         [now, groupId, memberKey],
       );
-      if (current.sessionId !== nextSession.sessionId) {
+      if (retired.changes && current.sessionId !== nextSession.sessionId) {
         await this.store.db.run(
           "INSERT OR REPLACE INTO group_former_sessions(conversation_id, group_id, session_id, member_key, bot_id, host_id, revoked_at) VALUES(?,?,?,?,?,?,?)",
           [groupId, groupId, current.sessionId, memberKey, current.botId, current.hostId, now],
@@ -1855,17 +1859,10 @@ export class HubCrossHostGroups {
         "UPDATE group_session_members SET active=0, removed_at=? WHERE group_id=? AND member_key=? AND active=1",
         [now, groupId, memberKey],
       );
-      if (activeRows.length) {
-        for (const row of activeRows) {
-          await this.store.db.run(
-            "INSERT OR REPLACE INTO group_former_sessions(conversation_id, group_id, session_id, member_key, bot_id, host_id, revoked_at) VALUES(?,?,?,?,?,?,?)",
-            [row.conversation_id, groupId, row.session_id, memberKey, existing.botId, existing.hostId, now],
-          );
-        }
-      } else {
+      for (const row of activeRows) {
         await this.store.db.run(
           "INSERT OR REPLACE INTO group_former_sessions(conversation_id, group_id, session_id, member_key, bot_id, host_id, revoked_at) VALUES(?,?,?,?,?,?,?)",
-          [groupId, groupId, existing.sessionId, memberKey, existing.botId, existing.hostId, now],
+          [row.conversation_id, groupId, row.session_id, memberKey, existing.botId, existing.hostId, now],
         );
       }
       await this.store.db.run(
@@ -1975,7 +1972,7 @@ export class HubCrossHostGroups {
         const contextMessages = includeRoomHistory && reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
           { kind: "local", botId, memberKey, sessionId: conversation.id }, member.joined)) : [];
         return contextMessages.length || roomMembers || taskScope ? { blocked: false, groupSession: {
-          sessionId: conversation.id, sessionTitle: conversation.title, groupTitle: conversation.title,
+          ...groupRoomSession(conversation), groupTitle: conversation.title,
           ...taskScope, ...(roomMembers ? { roomMembers } : {}), ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}), ...(contextMessages.length ? { contextMessages } : {}),
         } } : { blocked: false };
       }

@@ -413,6 +413,62 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
       .toEqual(["A public observation", "First attempt"]);
   });
 
+  it("reports local group contexts instead of unrelated private conversations in the member list", async () => {
+    const { a, group, post, addRemote } = await deliveryFixture();
+    const { store, crossHostGroups: groups } = a.hub;
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot_bound','Bound','fixture')");
+    const chosen = await store.createConversation("owner", ["bot_bound"], "Selected session", "selected_session");
+    await groups.addMember("owner", group.id, { botId: "bot_bound", sessionId: chosen.id });
+    const remote = await addRemote();
+    const { token, ws } = await openOwnerSession(a.hub, "group-session-label-owner");
+    sockets.push(ws);
+    const readMembers = async () => {
+      const response = await fetch(`${a.hub.url}/api/groups/${group.id}/members?directory=0`, { headers: { Authorization: `Bearer ${token}` } });
+      expect(response.status).toBe(200);
+      return groupMembersStateSchema.parse(await response.json());
+    };
+    const before = await readMembers();
+    await store.createConversation("owner", ["bot_local"], "Unrelated private chat", "unrelated_private");
+    await store.createConversation("owner", ["bot_bound"], "Unselected session", "unselected_session");
+    const after = await readMembers();
+    expect(after).toEqual(before);
+    expect(after.members).toEqual(expect.arrayContaining([
+      expect.objectContaining({ botId: "bot_local", sessionId: group.id, sessionTitle: group.title }),
+      expect.objectContaining({ botId: "bot_bound", sessionId: chosen.id, sessionTitle: chosen.title }),
+      expect.objectContaining({ memberKey: remote.memberKey, sessionId: remote.sessionId, sessionTitle: remote.sessionTitle }),
+    ]));
+    expect(after.directory).toBeUndefined();
+    expect(await store.db.get("SELECT 1 FROM group_session_members WHERE conversation_id=? AND member_key='local:bot_local'", [group.id])).toBeUndefined();
+    expect(await groups.canSessionAccessGroup(group.id, group.id)).toBe(false);
+
+    await store.db.run("INSERT INTO users(id,name,role) VALUES('guest','Guest','member')");
+    await expect(groups.getState("guest", group.id, false)).rejects.toThrow();
+    await store.db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES(?,'user','guest')", [group.id]);
+    expect((await groups.getState("guest", group.id, false)).members).toEqual(after.members);
+
+    const { message } = await post("room_context_probe", "Review the public note.");
+    const current = await store.conversationForBot("bot_local", group.id);
+    const resolve = (bot: string) => groups.localDispatchBinding(bot, message, current);
+    expect(await resolve("bot_local")).toEqual({ blocked: false });
+    expect(await resolve("bot_bound")).toMatchObject({ blocked: false, groupSession: { sessionId: chosen.id, sessionTitle: chosen.title } });
+  });
+
+  it("retires only persisted session bindings when switching or removing a local member", async () => {
+    const { a, group } = await deliveryFixture();
+    const { store, crossHostGroups: groups } = a.hub;
+    await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot_stays','Stays','fixture'),('bot_leaves','Leaves','fixture')");
+    await store.updateGroup("owner", group.id, { title: group.title, expectedTitle: group.title,
+      botIds: ["bot_local", "bot_stays", "bot_leaves"], expectedBotIds: group.botIds });
+    await store.createConversation("owner", ["bot_leaves"], "Independent conversation", "independent_conversation");
+    const chosen = await store.createConversation("owner", ["bot_local"], "Selected session", "selected_session");
+    const next = await store.createConversation("owner", ["bot_local"], "Replacement session", "replacement_session");
+    await groups.removeMember("owner", group.id, "local:bot_leaves");
+    await groups.switchMemberSession("owner", group.id, "local:bot_local", { sessionId: chosen.id });
+    expect((await groups.getState("owner", group.id, false)).formerSessionIds).toEqual([]);
+    await groups.switchMemberSession("owner", group.id, "local:bot_local", { sessionId: next.id });
+    expect((await groups.getState("owner", group.id, false)).formerSessionIds).toEqual([chosen.id]);
+  });
+
   it("limits activity links to accessible, current session bindings and questions to their own room", async () => {
     const { a, b, group, post, addRemote } = await deliveryFixture();
     const groups = a.hub.crossHostGroups;
