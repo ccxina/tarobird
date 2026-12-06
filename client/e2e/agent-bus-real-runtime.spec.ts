@@ -21,7 +21,12 @@ async function openLegacyAgentBus(page: Page) {
   if (await legacyBtn.isVisible()) {
     await legacyBtn.click();
   } else {
-    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    // ADHD has no Team work entry: leave the board, then Team work's 旧版 Agent Bus reopens it with the panel.
+    const exit = page.locator(".adhd-toolbar").getByRole("button", { name: "返回聊天", exact: true });
+    const entry = page.getByRole("button", { name: "打开 Team work", exact: true });
+    await expect(entry.or(exit)).toBeVisible();
+    if (await exit.isVisible()) await exit.click();
+    await entry.click();
     await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
   }
 }

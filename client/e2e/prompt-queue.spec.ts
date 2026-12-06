@@ -325,6 +325,8 @@ test("long queues scroll inside their drawer without overflowing ADHD or ordinar
           if (await legacyBtn.isVisible()) {
             await legacyBtn.click();
           } else {
+            // ADHD has no Team work entry: leave the board, then Team work's 旧版 Agent Bus reopens it with the panel.
+            await page.locator(".adhd-toolbar").getByRole("button", { name: "返回聊天", exact: true }).click();
             await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
             await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
           }
