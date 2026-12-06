@@ -11,7 +11,12 @@ export function connectedHostName(entry: ConnectedHost): string {
 export function networkHostBlocked(entry: ConnectedHost, localHostKey = ""): boolean {
   return entry.host.publicKey !== localHostKey && (!!entry.host.networkBlocked || !!entry.connection?.isNetworkBlocked);
 }
-export type HostConnectionsState = { hosts: ConnectedHost[]; loading: boolean; error?: string };
+export function browserPeerRouteUnavailable(publicKey: string, entry?: ConnectedHost, discovered?: ReadonlySet<string>): boolean {
+  const connection = entry?.connection;
+  return !entry?.host.networkBlocked && !connection?.isReadOnly && connection?.state.status !== "online"
+    && (connection?.state.routeDiagnosis?.code === "browser-peer-route-unavailable" || discovered?.has(publicKey) === true);
+}
+export type HostConnectionsState = { hosts: ConnectedHost[]; loading: boolean; error?: string; browserUnavailablePeers?: ReadonlySet<string> };
 type LiveHost = { handle: RuntimeHostHandle; connection: HubConnection; unsubscribe: () => void };
 
 /** The application owns this pool. Selecting/filtering a conversation does not
@@ -119,12 +124,16 @@ export class HostConnections {
     }
   }
   connection(id: string): HubConnection | undefined { return this.live.get(id)?.connection; }
+  setBrowserUnavailablePeers(peers: ReadonlySet<string>): void {
+    const previous = this.state.browserUnavailablePeers;
+    if ((previous?.size ?? 0) !== peers.size || [...peers].some(key => !previous?.has(key))) this.publish({ browserUnavailablePeers: peers });
+  }
   resume(): void { for (const { connection } of this.live.values()) connection.resume(); if (this.failed.size) void this.refresh(); }
   refreshNetwork(): Promise<void> { return this.network?.refresh() ?? Promise.resolve(); }
   close(): void {
     this.running = false; ++this.lifetime; ++this.revision; this.unsubscribe?.(); this.unsubscribe = undefined; this.startup = undefined;
     this.network?.close(); this.network = undefined;
     for (const { connection, unsubscribe, handle } of this.live.values()) { unsubscribe(); connection.close(); handle.cache.close(); }
-    this.live.clear(); this.failed.clear(); this.publish({ hosts: [], loading: false });
+    this.live.clear(); this.failed.clear(); this.publish({ hosts: [], loading: false, browserUnavailablePeers: undefined });
   }
 }

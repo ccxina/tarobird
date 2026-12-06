@@ -14,7 +14,8 @@ import { ArrowRight, Check, ChevronRight, Globe, Link, Monitor, MonitorSmartphon
 import type { NetworkHost, NetworkManifest, NetworkView } from "../../src/client-protocol/private-network.js";
 import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, sharedRoutesSchema, unreadyRecoveryHosts } from "../../src/client-protocol/private-network.js";
 import { hostNameSchema, hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
-import { connectedHostName, type ConnectedHost } from "./host-connections.js";
+import { browserPeerRouteUnavailable, connectedHostName, type ConnectedHost } from "./host-connections.js";
+import { browserPeerRouteGuidance, browserPeerRouteLabel } from "./browser-peer-routes.js";
 import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { isOnlyReinstatementChange, joinNetworkHosts, reviewedNetworkHash, type NetworkJoinAttempt } from "./network-join.js";
@@ -90,8 +91,9 @@ const errorText = (error: unknown) => {
   return error instanceof Error && !/^[a-z_]+$/.test(error.message) ? error.message : t("操作未完成，请重试。");
 };
 
-export function NetworkManager({ entries, close, addHost, manageConnections, confirmDevice, joined, onChanged, initialJoin, initialHostKey, initialHostDetails = false, localHostKey = "", localHostStart }: {
+export function NetworkManager({ entries, browserUnavailablePeers, close, addHost, manageConnections, confirmDevice, joined, onChanged, initialJoin, initialHostKey, initialHostDetails = false, localHostKey = "", localHostStart }: {
   entries: ConnectedHost[];
+  browserUnavailablePeers?: ReadonlySet<string>;
   close: () => void;
   /** This device pairs with another host (the existing pairing screen). */
   addHost: () => void;
@@ -170,7 +172,8 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
   const network = networks.find(value => `${value.authorityKey}:${value.id}` === selectedNetwork) ?? preferredNetwork ?? networks[0];
   const authority = entries.find(entry => entry.host.publicKey === network?.authorityKey);
   const authorityName = authority ? hostName(authority) : network?.hosts.find(host => host.publicKey === network.authorityKey)?.name ?? t("协调主机");
-  const authorityNotice = network ? managementNotice(authority, authorityName) : "";
+  const authorityBrowserUnavailable = !!network && browserPeerRouteUnavailable(network.authorityKey, authority, browserUnavailablePeers);
+  const authorityNotice = authorityBrowserUnavailable ? browserPeerRouteGuidance() : network ? managementNotice(authority, authorityName) : "";
   const standalone = entries.filter(entry => !entry.host.networkBlocked && !currentNetwork(entry));
   const canLeaveCurrentFor = (entry: ConnectedHost, destination: NetworkManifest) => {
     const current = currentNetwork(entry);
@@ -193,6 +196,7 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
   const joinAuthority = joining && entries.find(entry => entry.host.publicKey === joining.authorityKey);
   const joiningNetwork = networks.find(value => value.id === joining?.networkId && value.authorityKey === joining.authorityKey);
   const detailEntry = entries.find(entry => entry.host.publicKey === details);
+  const detailBrowserUnavailable = !!details && browserPeerRouteUnavailable(details, detailEntry, browserUnavailablePeers);
   const detailHost = network?.hosts.find(host => host.publicKey === details && !host.revoked);
   const detailRevokedHost = !detailHost ? network?.hosts.find(host => host.publicKey === details && host.revoked) : undefined;
   const authorityHasPeers = !!network?.hosts.some(host => host.publicKey !== network.authorityKey && !host.revoked && (host.state === "active" || (host.expiresAt ?? 0) > Date.now()));
@@ -443,7 +447,7 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
   const activeCount = visibleHosts.filter(host => host.state === "active").length;
   const onlineCount = visibleHosts.filter(host => isOnline(host, entryOf(host.publicKey))).length;
   const pendingCount = visibleHosts.filter(host => host.state === "pending").length;
-  const state = networkState(authority);
+  const state = authorityBrowserUnavailable ? { label: browserPeerRouteLabel(), tone: "warn" } : networkState(authority);
   // Spaces keep tags separate in accessible names; flex layout drops them visually.
   const tags = (publicKey: string) => <>
     {network?.authorityKey === publicKey && <>{" "}<span className="network-tag" data-kind="authority">{t("协调")}</span></>}
@@ -461,7 +465,8 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
     const online = isOnline(host, entry);
     const blocked = !!entry?.host.networkBlocked;
     const localStopped = !!localHostStart && !!localHostKey && host.publicKey === localHostKey && !online;
-    const status = host.state === "pending" ? t("待完成加入") : blocked ? t("授权已失效") : online ? t("已连接") : localStopped ? t("已停止") : entry?.connection?.state.status === "connecting" ? t("连接中…") : entry?.connection ? t("离线") : t("未连接");
+    const browserUnavailable = browserPeerRouteUnavailable(host.publicKey, entry, browserUnavailablePeers);
+    const status = host.state === "pending" ? t("待完成加入") : blocked ? t("授权已失效") : online ? t("已连接") : localStopped ? t("已停止") : browserUnavailable ? browserPeerRouteLabel() : entry?.connection?.state.status === "connecting" ? t("连接中…") : entry?.connection ? t("离线") : t("未连接");
     const tone: Tone = host.state === "pending" ? "warn" : blocked ? "bad" : online ? "ok" : "muted";
     if (localStopped) note = t("本机主机已停用，App 不会自动重新启用。");
     const member = <button type="button" className="network-member" key={host.publicKey} disabled={busy} onClick={() => openDetails(host.publicKey)}>
@@ -741,7 +746,8 @@ export function NetworkManager({ entries, close, addHost, manageConnections, con
         <div><span className="network-member-title">{tags(details)}{detailHost ? <span className="network-detail-state">{detailHost.state === "pending" ? t("待完成加入") : t("网络成员")}</span> : detailRevokedHost ? <span className="network-detail-state">{detailRevokedHost.reinstated === hostGen(detailRevokedHost) + 1 ? t("已允许恢复加入") : t("已退出或移出")}</span> : <span className="network-detail-state">{t("未加入网络")}</span>}</span><p className="network-fingerprint">{t("主机身份")} · {fingerprint(details)}</p></div>
       </div>
       {network && details === network.authorityKey && <p className="network-note">{t("协调主机：负责确认新主机和新设备，日常对话无需通过它转发。")}</p>}
-      {!canManage(detailEntry) && <p className="network-note" role="status">{!detailEntry?.connection ? t("此设备尚未连接这台主机。") : detailEntry.host.networkBlocked ? t("此设备保留着这台主机之前的已停用连接（含历史和草稿）。如需重新从此设备连接，请先在「此设备的连接」移除旧连接。") : detailEntry.connection.state.status !== "online" ? t("连接这台主机后，才能修改名称或共享线路。如果只是暂时连不上，请先在下方「连接状态与线路」检查主机是否运行与线路可达性，无需退出网络。") : !detailEntry.connection.state.user ? t("正在读取网络管理权限…") : detailEntry.connection.state.user.role !== "owner" ? t("此设备没有这台主机的管理权限，无法修改名称或共享线路。") : detailEntry.connection.state.networkAvailable === false ? t("这台主机需要更新后，才能在此修改名称或共享线路。") : t("正在读取网络管理能力…")}</p>}
+      {detailBrowserUnavailable && <p className="network-note" role="status">{browserPeerRouteGuidance()}</p>}
+      {!detailBrowserUnavailable && !canManage(detailEntry) && <p className="network-note" role="status">{!detailEntry?.connection ? t("此设备尚未连接这台主机。") : detailEntry.host.networkBlocked ? t("此设备保留着这台主机之前的已停用连接（含历史和草稿）。如需重新从此设备连接，请先在「此设备的连接」移除旧连接。") : detailEntry.connection.state.status !== "online" ? t("连接这台主机后，才能修改名称或共享线路。如果只是暂时连不上，请先在下方「连接状态与线路」检查主机是否运行与线路可达性，无需退出网络。") : !detailEntry.connection.state.user ? t("正在读取网络管理权限…") : detailEntry.connection.state.user.role !== "owner" ? t("此设备没有这台主机的管理权限，无法修改名称或共享线路。") : detailEntry.connection.state.networkAvailable === false ? t("这台主机需要更新后，才能在此修改名称或共享线路。") : t("正在读取网络管理能力…")}</p>}
       {detailRevokedHost && <div className="network-recovery-panel">
         <p className="network-note">{detailRevokedHost.reinstated === hostGen(detailRevokedHost) + 1
           ? t("协调主机已允许这台主机重新加入「{0}」。Bot、对话和文件保留在原主机上；此前撤销的旧设备授权不会恢复。", network?.name ?? t("我的网络"))
