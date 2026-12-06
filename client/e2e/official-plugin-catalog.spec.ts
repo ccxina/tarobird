@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -12,7 +12,7 @@ import {
 import { pluginManifestSchema } from "../../src/client-protocol/plugins.js";
 import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
-import { openWorkspacePage } from "./fixtures/mobile.js";
+import { mobileHome, openWorkspacePage } from "./fixtures/mobile.js";
 
 function createTestMinisignKeypair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -604,5 +604,129 @@ test("a signed file opens before publication and rechecks its proof after reload
   } finally {
     await page.close();
     await hub.close();
+  }
+});
+
+test("an installed plugin shows its own icon in the side panel, Workbench and phone sheet", async ({ browser }, info) => {
+  test.setTimeout(120_000);
+  const root = await mkdtemp(path.join(os.tmpdir(), "plugin-icons-e2e-"));
+  const keypair = createTestMinisignKeypair();
+  const pages = {
+    "/weather-1.0.0.html": "<!doctype html><html><body><main id=\"plugin-root\">Weather panel</main></body></html>",
+    "/sketch-1.0.0.html": "<!doctype html><html><body><main id=\"plugin-root\">Sketch board</main></body></html>",
+  } as Record<string, string>;
+  let catalogBytes = Buffer.alloc(0), signatureText = "";
+  const fixtureServer = http.createServer((req, res) => {
+    if (req.url === "/official-catalog.v1.json") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(catalogBytes); return; }
+    if (req.url === "/official-catalog.v1.json.sig") { res.writeHead(200, { "Content-Type": "text/plain" }); res.end(signatureText); return; }
+    const html = pages[req.url ?? ""];
+    if (html) { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(html); return; }
+    res.writeHead(404); res.end("not found");
+  });
+  await new Promise<void>((resolve) => fixtureServer.listen(0, "127.0.0.1", () => resolve()));
+  const origin = `http://127.0.0.1:${(fixtureServer.address() as { port: number }).port}`;
+  const compatibility = { minClientVersion: "1.7.0", minHostVersion: "1.7.0", runtimes: ["electron", "web-chromium"] } satisfies OfficialPluginCatalogEntry["compatibility"];
+  // The side panel declares no icon of its own, so the plugin's icon is used.
+  const weatherEntry = buildPluginEntry({ id: "tarobird.icon-weather", name: "Weather", nameZh: "天气", version: "1.0.0", html: pages["/weather-1.0.0.html"]!, downloadUrl: `${origin}/weather-1.0.0.html`, compatibility });
+  const weather = { ...weatherEntry, manifest: { ...weatherEntry.manifest, icon: "weather", contributions: [{ kind: "side-panel", id: "main", title: "Weather", titleZh: "天气" }] } } as OfficialPluginCatalogEntry;
+  // The Workbench item's own icon wins over the plugin's.
+  const sketchEntry = buildPluginEntry({ id: "tarobird.icon-sketch", name: "Sketch", nameZh: "速写板", version: "1.0.0", html: pages["/sketch-1.0.0.html"]!, downloadUrl: `${origin}/sketch-1.0.0.html`, compatibility: { ...compatibility, platforms: ["desktop"] } });
+  const sketch = { ...sketchEntry, manifest: { ...sketchEntry.manifest, icon: "image", platforms: ["desktop"], contributions: [{ kind: "workbench-item", id: "board", title: "Sketch", titleZh: "速写板", icon: "drawing" }] } } as OfficialPluginCatalogEntry;
+  for (const entry of [weather, sketch]) pluginManifestSchema.parse(entry.manifest);
+  const payload: OfficialPluginCatalog = { schemaVersion: 1, catalogVersion: 1, publishedAt: "2026-12-06T12:00:00Z", repository: "cloveric/tarobird-plugins", entries: [weather, sketch] };
+  catalogBytes = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+  signatureText = signMinisign(catalogBytes, keypair, 1);
+
+  const hub = await HubServer.start({
+    stateDir: path.join(root, "hub"), clientDir: path.resolve("dist"), pluginArtifactsDir: path.resolve("../dist/plugins"),
+    officialPluginCatalog: { publicKey: keypair.encodedPublicKey, catalogUrl: `${origin}/official-catalog.v1.json`, signatureUrl: `${origin}/official-catalog.v1.json.sig`, allowedOrigins: [origin], hostVersion: "1.7.0" },
+  });
+  const desktopContext = await browser.newContext({ viewport: { width: 1280, height: 820 }, serviceWorkers: "block", reducedMotion: "reduce" });
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block", reducedMotion: "reduce" });
+  const glyph = (scope: Locator) => scope.locator("svg").first();
+  const install = async (page: Page, id: string, name: string) => {
+    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    const card = modal.locator(`[data-plugin-id="${id}"]`).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.getByRole("button", { name: "下载并安装" }).click();
+    const consent = modal.locator(".plugin-consent-box");
+    await expect(consent).toContainText(`确认安装「${name}」`);
+    await consent.getByRole("button", { name: "确认并安装" }).click();
+    await expect(card.getByRole("button", { name: "打开" })).toBeVisible({ timeout: 15_000 });
+  };
+  const pair = async (page: Page) => {
+    await page.goto(hub.url); await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+  };
+  try {
+    await hub.profile.update({ name: "图标主机", revision: 0 });
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+    await hub.store.createConversation("owner", ["alpha"], "插件图标", "icons_chat");
+
+    const desktop = await desktopContext.newPage();
+    await pair(desktop);
+    await expect(desktop.getByRole("heading", { name: "插件图标", level: 1 })).toBeVisible();
+    // Let the catalog arrive, then check the uninstalled Workbench entries.
+    await openWorkspacePage(desktop, "插件市场");
+    await expect(desktop.locator('dialog.plugins-modal-dialog[open] [data-plugin-id="tarobird.icon-sketch"]').first()).toBeVisible({ timeout: 15_000 });
+    await desktop.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await desktop.getByRole("button", { name: "工作台", exact: true }).click();
+    const wb = desktop.getByRole("complementary", { name: "工作台", exact: true }), start = wb.locator(".workbench-start");
+    await expect(glyph(start.locator('.workbench-start-row:has([data-workbench-plugin-download="tarobird.icon-sketch"]) .workbench-kind-icon'))).toHaveClass(/lucide-palette/);
+    await wb.getByRole("button", { name: "新建内容", exact: true }).click();
+    const addMenu = desktop.locator(".workbench-new-menu");
+    await expect(glyph(addMenu.locator('[data-workbench-plugin-download="tarobird.icon-sketch"]'))).toHaveClass(/lucide-palette/);
+    await expect(glyph(addMenu.getByRole("button", { name: "浏览插件市场…", exact: true }))).toHaveClass(/lucide-puzzle/);
+    await desktop.keyboard.press("Escape");
+
+    await openWorkspacePage(desktop, "插件市场");
+    await install(desktop, "tarobird.icon-weather", "天气");
+    await install(desktop, "tarobird.icon-sketch", "速写板");
+    await desktop.getByRole("button", { name: "关闭插件页", exact: true }).click();
+
+    // Workbench: the start row, the 新建内容 menu and the opened tab use the item's own icon.
+    const installedRow = start.locator('[data-workbench-plugin="tarobird.icon-sketch"]');
+    await expect(glyph(installedRow)).toHaveClass(/lucide-palette/);
+    await wb.getByRole("button", { name: "新建内容", exact: true }).click();
+    await expect(glyph(addMenu.locator('[data-workbench-plugin="tarobird.icon-sketch"]'))).toHaveClass(/lucide-palette/);
+    await desktop.keyboard.press("Escape");
+    await installedRow.click();
+    const tab = wb.getByRole("tab", { name: /速写板/ });
+    await expect(tab).toBeVisible();
+    await expect(glyph(tab)).toHaveClass(/lucide-palette/);
+    await desktop.screenshot({ path: info.outputPath("workbench-tab.png") });
+    await desktop.getByRole("button", { name: "工作台", exact: true }).click();
+
+    // Side panel header: the plugin's icon, since its panel declares none.
+    const header = desktop.locator(".conversation-header");
+    await header.getByRole("button", { name: "天气", exact: true }).click();
+    const sidePanel = desktop.locator("aside.conversation-side-panel.plugin-side-panel");
+    await expect(sidePanel.locator(".plugin-side-panel-title")).toContainText("天气");
+    await expect(glyph(sidePanel.locator(".plugin-side-panel-title"))).toHaveClass(/lucide-cloud-sun/);
+    await sidePanel.screenshot({ path: info.outputPath("side-panel.png") });
+
+    // Phone: the chat action list and the full-screen sheet.
+    const phone = await phoneContext.newPage();
+    await pair(phone);
+    await mobileHome(phone).getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "我的", exact: true }).click();
+    await mobileHome(phone).getByRole("button", { name: /插件市场/ }).click();
+    await install(phone, "tarobird.icon-weather", "天气");
+    await phone.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await mobileHome(phone).getByRole("navigation", { name: "主导航" }).getByRole("button", { name: /^消息/ }).click();
+    await mobileHome(phone).getByRole("button", { name: /插件图标/ }).first().click();
+    await phone.getByRole("button", { name: "更多聊天操作", exact: true }).click();
+    const action = phone.locator(".mobile-chat-action-list").getByRole("button", { name: "天气", exact: true });
+    await expect(glyph(action)).toHaveClass(/lucide-cloud-sun/);
+    await action.click();
+    const sheet = phone.locator("dialog.plugin-mobile-sheet[open]");
+    await expect(sheet).toBeVisible();
+    await expect(glyph(sheet.locator(".plugin-mobile-sheet-title"))).toHaveClass(/lucide-cloud-sun/);
+    await phone.screenshot({ path: info.outputPath("phone-sheet.png") });
+  } finally {
+    await desktopContext.close(); await phoneContext.close(); await hub.close();
+    await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
   }
 });
