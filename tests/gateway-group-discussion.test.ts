@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { blocksText, type Message } from "../src/client-protocol/index.js";
-import { groupDiscussionActive, type GroupDiscussionDispatch, type GroupDiscussionRun } from "../src/client-protocol/group-discussion.js";
+import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY, groupDiscussionActive, type GroupDiscussionDispatch, type GroupDiscussionRun } from "../src/client-protocol/group-discussion.js";
 import { attachGateway } from "../src/gateway/service.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
 import { groupDiscussionReference, parseGroupStance } from "../src/gateway/group-discussion.js";
@@ -14,6 +15,9 @@ import { HubServer } from "../src/hub/server.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { stopCoreRunForMessage } from "../src/core/card-actions.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
+import { ClaudeStreamAdapter } from "../src/codex/claude-stream-adapter.js";
+import type { EngineStreamEvent } from "../src/codex/adapter.js";
+import { Bridge, type AccessStoreLike, type SessionManagerLike } from "../src/runtime/bridge.js";
 
 type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
 type Engine = (input: Turn) => Promise<{ text: string }>;
@@ -114,6 +118,316 @@ describe("group discussions through the real Hub and Gateways", () => {
     await until(async () => channels.every(channel => !channel.isBusy()));
     return (await hub.groupDiscussions.view("owner", conversationId)).run!;
   }
+
+  it.each([
+    "completion", "inline completion", "inline injection", "inline output read", "other output read", "failed output read", "unowned read request",
+    "inline system notification", "one foreground follow-up tool", "multiple foreground follow-up tools",
+    "notification during generation with a new request", "notification during generation with a foreign request",
+    "notification during generation with a foreign result", "end with an unconsumed notification",
+    "interleaved background task", "end with interleaved background task", "foreign request after receipt", "foreign result after receipt",
+    "unowned notification request", "unrelated foreground tool result",
+    "system-only receipt", "foreground notification grace", "deferred injected receipt",
+    "failed command", "stopped command", "sibling output", "unrelated output", "follow-up work", "end", "late reply", "late follow-up work", "end after timeout",
+  ])("keeps a Claude Bash completion with its exact discussion input through %s", async outcome => {
+    const stdin = vi.fn((_text: string, callback?: (error?: Error) => void) => { callback?.(); return true; });
+    const native = Object.assign(new EventEmitter(), { stdin: { write: stdin }, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const chained = outcome === "follow-up work" || outcome === "late follow-up work";
+    const interleaved = outcome === "interleaved background task" || outcome === "end with interleaved background task";
+    const end = outcome === "end" || outcome === "end with interleaved background task" || outcome === "end with an unconsumed notification";
+    const expires = outcome === "late reply" || outcome === "late follow-up work" || outcome === "end after timeout";
+    const deferred = outcome === "deferred injected receipt";
+    const graceDuringForeground = outcome === "foreground notification grace";
+    const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native,
+      ...(expires ? { turnInactivityTimeoutMs: 1_000 } : {}), ...(deferred || graceDuringForeground ? { taskNotificationStartGraceMs: 1 } : {}) });
+    const nativeEvents: EngineStreamEvent[] = [];
+    const sendUserMessage = adapter.sendUserMessage.bind(adapter);
+    vi.spyOn(adapter, "sendUserMessage").mockImplementation((id, input) => sendUserMessage(id, {
+      ...input, onEngineEvent: event => { nativeEvents.push(event); return input.onEngineEvent?.(event); },
+    }));
+    const sessions: SessionManagerLike = { getOrCreateSession: async () => ({ sessionId: "native-example" }), bindSession: vi.fn() };
+    const bridge = new Bridge({} as AccessStoreLike, sessions, adapter).createAuthenticatedSurface();
+    const { chat, revision } = await setup("independent", 1);
+    const publications: object[] = [];
+    const enqueue = channels[0]!.transport.enqueue.bind(channels[0]!.transport);
+    vi.spyOn(channels[0]!.transport, "enqueue").mockImplementation((method, payload) => {
+      if (["publish", "run.write", "groupDiscussion.report", "groupDiscussion.lateReply"].includes(method)) publications.push({ method, payload });
+      return enqueue(method, payload);
+    });
+    const reports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.report");
+    const lateReports = () => publications.filter(item => "method" in item && item.method === "groupDiscussion.lateReply");
+    const send = (frame: object) => native.stdout.emit("data", JSON.stringify(frame) + "\n");
+    const notify = (taskId: string, receipt: string) => {
+      send({ type: "user", origin: { kind: "task-notification" }, message: { content: `<task-notification><task-id>${taskId}</task-id>${receipt}</task-notification>` } });
+    };
+    const reviewResult = (taskId: string, text: string) => {
+      send({ type: "assistant", message: { content: [{ type: "text", text }] } });
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: taskId, result: text });
+    };
+    const review = (receipt: string, text: string, taskId = "slow-bash") => {
+      notify(taskId, receipt);
+      reviewResult(taskId, text);
+    };
+    const taskStarted = (toolId: string, taskId: string) => send({ type: "system", subtype: "task_started", tool_use_id: toolId, task_id: taskId });
+    const launchBash = (toolId: string) => {
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: toolId, name: "Bash", input: { command: "sleep 40", run_in_background: true } }] } });
+      send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: toolId, content: "Running in background" }] } });
+    };
+    const collect = (taskId: string, returnedId = taskId) => {
+      send({ type: "assistant", message: { content: [{ type: "tool_use", id: "collect-output", name: "TaskOutput", input: { task_id: taskId, block: true } }] } });
+      send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "collect-output", content: `<task_id>${returnedId}</task_id><status>completed</status><output>done</output>` }] } });
+    };
+    let waiting = false, cancelSeen = false;
+    // Replay Claude's native turn frames without opening an App MCP subprocess.
+    engines.set("alpha", input => bridge.handleAuthorizedMessage({ ...input, appPlatformTools: undefined, onEngineEvent: event => {
+      if (event.type === "background_review_wait" && event.status === "started") waiting = true;
+      if (event.type === "background_review_wait" && event.status === "cancelled") cancelSeen = true;
+      return input.onEngineEvent?.(event);
+    } }));
+    for (const id of ["beta", "gamma"]) engines.set(id, async () => ({ text: `${id} answered.` }));
+    try {
+      await hub.groupDiscussions.start("owner", chat.id, { requestId: "slow-discussion", revision, text: "Wait before replying" });
+      await vi.waitFor(() => expect(stdin).toHaveBeenCalledTimes(1), { timeout: 20_000 });
+      const interim = "Still waiting on a background tool.";
+      const answer = outcome === "failed command" ? "The command failed and the log explains why."
+        : outcome === "stopped command" ? "The command stopped before producing data." : "The wait finished.";
+      const finalAnswer = `${answer}${stance({ stance: "abstain", summary: "Finished" })}`;
+      const readsOutput = ["inline output read", "other output read", "failed output read", "unowned read request"].includes(outcome);
+      const followUpTools = ["one foreground follow-up tool", "multiple foreground follow-up tools"].includes(outcome);
+      const generating = outcome.startsWith("notification during generation");
+      const generationInline = outcome === "notification during generation with a new request";
+      const foreignRequest = outcome === "foreign request after receipt";
+      const foreignResult = outcome === "foreign result after receipt";
+      const systemNotification = followUpTools || interleaved || foreignRequest || foreignResult
+        || ["inline system notification", "unowned notification request", "unrelated foreground tool result"].includes(outcome);
+      const inline = generationInline || followUpTools || ["inline completion", "inline injection", "inline output read", "inline system notification"].includes(outcome);
+      const command = JSON.parse(stdin.mock.calls[0]![0]).uuid;
+      const request = { type: "system", subtype: "status", status: "requesting", user_message_uuids: [command] };
+      const wrongRequest = { ...request, user_message_uuids: ["another-command"] };
+      const stream = (text: string) => send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text } } });
+      const inFinalStream = outcome === "completion" || outcome === "end with an unconsumed notification";
+      if (outcome === "inline injection" || inFinalStream || readsOutput || systemNotification || generating) {
+        send({ type: "command_lifecycle", command_uuid: command, state: "started" });
+        send(request);
+      }
+      if (generating) {
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 3", run_in_background: true } }] } });
+        send({ type: "system", subtype: "task_started", task_id: "slow-bash", tool_use_id: "slow-tool", is_backgrounded: true, task_type: "local_bash" });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      } else {
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "slow-tool", name: "Bash", input: { command: "sleep 40" } }] } });
+        send({ type: "user", tool_use_result: { backgroundedToDeliverMessage: true, backgroundTaskId: "slow-bash" },
+          message: { content: [{ type: "tool_result", tool_use_id: "slow-tool", content: "Running in background" }] } });
+      }
+      const terminal = { type: "system", subtype: "task_notification", task_id: "slow-bash", tool_use_id: "slow-tool", status: "completed" };
+      if (generating) {
+        // Real Sonnet N2: the launch already returned and the model is
+        // generating when the task finishes. Its next request follows date.
+        send(request);
+        stream("Checking the clock first.");
+        send({ ...terminal, output_file: "/fixture/tasks/slow-bash.output" });
+        send({ type: "assistant", message: { content: [{ type: "text", text: "Checking the clock first." }] } });
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "clock-tool", name: "Bash", input: { command: "date" } }] } });
+        send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "clock-tool", content: "The current date." }] } });
+        if (outcome === "notification during generation with a foreign request") send(wrongRequest);
+        send(request);
+      }
+      if (outcome === "sibling output" || outcome === "unrelated output") {
+        launchBash("sibling-tool");
+        taskStarted("sibling-tool", "sibling-bash");
+      }
+      if (readsOutput || systemNotification) {
+        // Sonnet has a foreground Bash open when the detached task finishes.
+        // The next request carries the notification. The model may use more
+        // tools within the same command before it writes an answer.
+        const output = "/fixture/tasks/slow-bash.output";
+        send(request);
+        send({ type: "assistant", message: { content: [{ type: "tool_use", id: "foreground-bash", name: "Bash", input: { command: "sleep 20" } }] } });
+        send({ type: "system", subtype: "task_started", task_id: "foreground-task", tool_use_id: "foreground-bash" });
+        // A terminal receipt without a tool id gives the registered task its
+        // output file but leaves the exact Read as the only inline evidence.
+        if (!readsOutput) send({ ...terminal, output_file: output });
+        send({ ...terminal, task_id: "foreground-task", tool_use_id: "foreground-bash" });
+        send({ type: "user", message: { content: [{ type: "tool_result",
+          tool_use_id: outcome === "unrelated foreground tool result" ? "unknown-tool" : "foreground-bash", content: "" }] } });
+        if (readsOutput) send({ ...terminal, tool_use_id: undefined, output_file: output });
+        send(outcome === "unowned notification request" ? wrongRequest : request);
+        if (readsOutput) {
+          send({ type: "assistant", message: { content: [{ type: "tool_use", id: "read-output", name: "Read",
+            input: { file_path: outcome === "other output read" ? "/fixture/tasks/other.output" : output } }] } });
+          send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-output",
+            content: "Native output read", ...(outcome === "failed output read" ? { is_error: true } : {}) }] } });
+          send(outcome === "unowned read request" ? wrongRequest : request);
+        }
+        if (followUpTools || interleaved) {
+          const tools = outcome === "multiple foreground follow-up tools" ? ["Bash", "Grep", "Glob"] : ["Bash"];
+          for (const [index, name] of tools.entries()) {
+            const id = `foreground-tool-${index}`;
+            send({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: { command: "inspect fixture" } }] } });
+            send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "Verified." }] } });
+            send(request);
+          }
+        }
+        if (interleaved) {
+          launchBash("second-tool");
+          taskStarted("second-tool", "second-bash");
+          send(request);
+        }
+        if (foreignRequest || foreignResult) {
+          send({ type: "assistant", message: { content: [{ type: "text", text: "I saw that task finish." }] } });
+          if (foreignRequest) {
+            send(wrongRequest);
+            send(request);
+          }
+        }
+      }
+      if (outcome === "inline completion" || outcome === "system-only receipt" || deferred || graceDuringForeground) send(terminal);
+      if (graceDuringForeground) {
+        await new Promise(resolve => setTimeout(resolve, 12));
+        send({ type: "system", subtype: "init" });
+      }
+      if (outcome === "inline completion") collect("slow-bash");
+      if (outcome === "inline injection") {
+        send({ type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification><task-id>slow-bash</task-id><status>completed</status></task-notification>" } });
+      } else {
+        // A full assistant frame can replay a draft streamed before the task
+        // completed. It is not a fresh answer based on the terminal receipt.
+        if (inFinalStream) {
+          send(request);
+          stream(interim);
+          send(terminal);
+        }
+        send({ type: "assistant", message: { content: [{ type: "text", text: inline || generating ? finalAnswer : interim }] } });
+      }
+      const otherCommand = foreignResult || outcome === "notification during generation with a foreign result";
+      send({ type: "result", user_message_uuid: otherCommand ? "another-command" : command, result: inline || generating ? finalAnswer : interim });
+      await until(async () => waiting || reports().length > 0);
+      const active = (await hub.groupDiscussions.view("owner", chat.id)).run!;
+      const own = active.steps.find(step => step.botId === "alpha")!;
+      if (interleaved) {
+        expect(waiting).toBe(true);
+        expect(nativeEvents).toContainEqual(expect.objectContaining({
+          type: "task_notification", taskId: "slow-bash", suppressUserDelivery: true,
+          text: expect.stringContaining("result collected in the active turn"),
+        }));
+      }
+      if (deferred) send({ type: "system", subtype: "init" });
+      if (chained) {
+        expect(reports()).toHaveLength(0);
+        notify("slow-bash", "<status>completed</status>");
+        launchBash("follow-up-tool");
+        reviewResult("slow-bash", "The first command finished; the follow-up is still running.");
+        // Native registration can follow the review's own terminal frame.
+        taskStarted("follow-up-tool", "follow-up-task");
+      }
+      if (expires) {
+        const read = () => hub.groupDiscussions.view("owner", chat.id);
+        await until(async () => (await read()).run?.status === "paused");
+        const timeout = (await read()).run!;
+        const timedOutStep = timeout.steps.find(step => step.id === own.id)!;
+        expect(timedOutStep).toMatchObject({ status: "failed", result: "no_reply" });
+        if (outcome === "end after timeout") {
+          await hub.groupDiscussions.control("owner", chat.id, timeout.id, { requestId: "end-late", revision: timeout.revision, action: "end" });
+          await finished(chat.id);
+        }
+        const task = chained ? "follow-up-task" : "slow-bash";
+        review("<status>completed</status>", finalAnswer, task);
+        review("<status>completed</status>", finalAnswer, task);
+        expect(channels[0]!.transport.capabilities).toContain(GROUP_DISCUSSION_LATE_REPLY_CAPABILITY);
+        expect(nativeEvents.filter(event => event.type === "task_notification" && event.lateDiscussionReply)).toHaveLength(1);
+        await vi.waitFor(() => expect(lateReports()).toHaveLength(1), { timeout: 3_000 });
+        await until(async () => channels.every(channel => !channel.isBusy()));
+        const actual = (await read()).run!;
+        const step = actual.steps.find(step => step.id === own.id)!;
+        if (outcome !== "end after timeout") {
+          expect(step).toEqual({ ...timedOutStep, lateReply: { text: answer } });
+          expect({ ...actual, revision: timeout.revision, steps: timeout.steps }).toEqual(timeout);
+          const duplicate = { messageId: own.inputMessageId, turnId: own.id, text: "Second copy must not replace the answer." };
+          await expect(hub.groupDiscussions.lateReply("beta", duplicate)).rejects.toMatchObject({ code: "group_discussion_turn_forbidden" });
+          await hub.groupDiscussions.lateReply("alpha", duplicate);
+          expect((await read()).run).toEqual(actual);
+          expect(await hub.groupDiscussions.step("owner", chat.id, actual.id, own.id)).toEqual(step);
+        } else {
+          expect(actual).toMatchObject({ status: "ended", outcome: "stopped" });
+          expect(step.lateReply).toBeUndefined();
+        }
+        expect(reports()).toEqual([]);
+        expect(JSON.stringify(publications)).not.toContain("group_stance");
+        expect((await messages(chat.id)).map(message => blocksText(message.blocks)).join("\n")).not.toContain(answer);
+        expect(calls.get("alpha")).toHaveLength(1);
+        return;
+      }
+      if (inline) {
+        expect(waiting).toBe(false);
+      } else {
+        await until(async () => ["beta", "gamma"].every(id => calls.get(id)?.length === 1) && channels.slice(1).every(channel => !channel.isBusy()));
+        const current = (await hub.groupDiscussions.view("owner", chat.id)).run!;
+        expect(current.status).toBe("running");
+        expect(current.steps.find(step => step.id === own.id)?.result).toBeUndefined();
+        expect(reports()).toHaveLength(0);
+        if (!chained) review("<event>Monitor progress</event>", `Monitor update.${stance({ stance: "abstain", summary: "Progress only" })}`);
+        if (end) {
+          await hub.groupDiscussions.control("owner", chat.id, current.id, { requestId: "end-slow", revision: current.revision, action: "end" });
+          await vi.waitFor(() => expect(cancelSeen).toBe(true), { timeout: 15_000 });
+          await finished(chat.id);
+        }
+      }
+      if (outcome === "sibling output" || outcome === "unrelated output") {
+        notify("slow-bash", "<status>completed</status>");
+        collect("sibling-bash", outcome === "unrelated output" ? "different-task" : "sibling-bash");
+        reviewResult("slow-bash", outcome === "unrelated output" ? interim : finalAnswer);
+        if (outcome === "unrelated output") {
+          expect(reports()).toHaveLength(0);
+          review("<status>completed</status>", finalAnswer, "sibling-bash");
+        }
+      } else if (chained) {
+        expect(reports()).toHaveLength(0);
+        review("<status>completed</status>", finalAnswer, "follow-up-task");
+      } else if (interleaved) {
+        // A repeat for the first task must neither settle the second nor
+        // replace the answer the second task's own review will produce.
+        review("<status>completed</status>", "Already collected from the first task.");
+        expect(reports()).toHaveLength(0);
+        if (end) {
+          review("<status>completed</status>", finalAnswer, "second-bash");
+        } else {
+          notify("second-bash", "<status>completed</status>");
+          launchBash("third-tool");
+          taskStarted("third-tool", "third-bash");
+          reviewResult("second-bash", "The second task finished; the new review is still running.");
+          expect(reports()).toHaveLength(0);
+          review("<status>completed</status>", finalAnswer, "third-bash");
+        }
+      } else if (!inline) {
+        const status = outcome === "failed command" ? "failed" : outcome === "stopped command" ? "stopped" : "completed";
+        review(`<status>${status}</status>`, finalAnswer);
+      }
+      if (!end) await vi.waitFor(() => expect(reports()).toHaveLength(1), { timeout: 3_000 });
+      const run = await finished(chat.id);
+      review("<event>Monitor expired</event>", `Duplicate status.${stance({ stance: "abstain", summary: "Already delivered" })}`);
+      send(terminal);
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: "slow-bash", result: "Duplicate terminal answer." });
+      if (outcome === "sibling output") review("<status>completed</status>", "Already collected duplicate.", "sibling-bash");
+      await finished(chat.id);
+      const replies = (await messages(chat.id)).filter(message => message.authorId === "alpha");
+      const bodies = replies.map(message => blocksText(message.blocks));
+      const final = run.steps.find(step => step.id === own.id)!;
+      expect(lateReports()).toHaveLength(0);
+      if (!end) {
+        expect(final).toMatchObject({ result: "answered", text: answer, stance: { kind: "abstain", summary: "Finished" } });
+        expect(reports()).toEqual([{ method: "groupDiscussion.report", payload: expect.objectContaining({ messageId: own.inputMessageId, turnId: own.id, text: answer }) }]);
+        expect(replies.filter((_, index) => bodies[index]!.includes(answer)).map(reply => reply.replyTo)).toEqual([own.inputMessageId]);
+      } else {
+        expect(run).toMatchObject({ status: "ended", outcome: "stopped" });
+        expect(final).toMatchObject({ result: "stopped" });
+        expect(reports()).toHaveLength(0);
+        expect(bodies.join("\n")).not.toContain(answer);
+      }
+      expect(JSON.stringify(publications)).not.toMatch(/group_stance|Monitor update|Duplicate status|Duplicate terminal answer/);
+      expect(calls.get("alpha")).toHaveLength(1);
+    } finally {
+      await adapter.destroy();
+    }
+  }, 60_000);
 
   it("parallel replies reach every independent Bot before any answer finishes; @ narrows recipients and peers never trigger another turn", async () => {
     let release!: () => void;

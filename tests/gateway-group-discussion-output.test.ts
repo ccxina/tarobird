@@ -96,6 +96,19 @@ describe("discussion internal positions stay separate from visible answers", () 
     expect(filter(retry)).toEqual([retry]);
     expect(streamedText(filter({ type: "assistant_text", text: "Retry prose", delta: true }))).toBe("Retry prose");
   });
+  it("keeps detached Claude review text on the owning discussion answer only", () => {
+    const filter = createGroupDiscussionEventFilter();
+    const scope = { id: "review", kind: "background" as const };
+    const answer = `Completed wait.\n\n${block(agreement)}`;
+    const scoped = { type: "scoped" as const, scope, origin: "bound" as const, detached: true, taskId: "wait" };
+    expect(filter({ ...scoped, event: { type: "assistant_text", text: answer, delta: true } })).toEqual([]);
+    expect(filter({ ...scoped, event: { type: "result", text: answer } })).toEqual([]);
+    const done = { ...scoped, event: { type: "scope_status" as const, status: "done" as const } };
+    expect(filter(done)).toEqual([]);
+    expect(filter({ type: "task_notification", origin: "bound", scopeId: scope.id, text: answer, taskId: "wait", status: "completed" }))
+      .toEqual([expect.objectContaining({ type: "task_notification", text: "Completed wait.", suppressUserDelivery: true })]);
+    expect(filter({ type: "result", text: answer })).toEqual([{ type: "result", text: "Completed wait." }]);
+  });
   it("does not retain a growing JSON body or delay long normal prose", () => {
     const filter = createGroupDiscussionEventFilter();
     const text = "正常回答".repeat(25_000);

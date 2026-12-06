@@ -63,6 +63,11 @@ export type GroupStance = z.infer<typeof groupStanceSchema>;
 
 export const groupDiscussionStepResultSchema = z.enum(["answered", "partial", "failed", "stopped", "interrupted", "no_reply", "unavailable", "cancelled", "worker_update_required", "remote_host_update_required", "remote_unreachable", "remote_timeout", "remote_attachment_failed"]);
 export type GroupDiscussionStepResult = z.infer<typeof groupDiscussionStepResultSchema>;
+export const GROUP_DISCUSSION_LATE_REPLY_CAPABILITY = "groups.discussion.late-reply.v1";
+export const groupDiscussionLateTextSchema = z.object({
+  text: z.string().trim().min(1).max(GROUP_DISCUSSION_TEXT_LIMIT), truncated: z.boolean().optional(),
+}).strict();
+export const groupDiscussionLateReplySchema = groupDiscussionLateTextSchema.extend({ messageId: idSchema, turnId: idSchema });
 export const groupDiscussionStepSchema = z.object({
   id: idSchema, botId: groupDiscussionSpeakerSchema, round: z.number().int().positive(),
   phase: z.enum(["opinion", "vote"]),
@@ -70,6 +75,8 @@ export const groupDiscussionStepSchema = z.object({
   text: z.string().max(GROUP_DISCUSSION_TEXT_LIMIT).optional(),
   /** `text` is a preview of a longer completed output (brief reads). */
   textTruncated: z.boolean().optional(),
+  /** Display-only answer received after the original turn timed out. */
+  lateReply: groupDiscussionLateTextSchema.optional(),
   vote: z.enum(["agree", "disagree", "unconfirmed"]).optional(),
   error: z.string().max(256).optional(),
   // Additive fields; older readers ignore them.

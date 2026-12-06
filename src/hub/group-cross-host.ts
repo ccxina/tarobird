@@ -1,4 +1,4 @@
-import { GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileResponseSchema, groupDiscussionPeerReceiptSchema, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
+import { GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_LATE_REPLY_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileResponseSchema, groupDiscussionPeerReceiptSchema, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerLateReply, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
 import { GROUP_MAIL_ASSIGN_ROUTE, groupMailAssignResultSchema, type GroupMailAssign, type GroupMailAssignResult } from "../client-protocol/group-assign.js";
@@ -602,6 +602,15 @@ export class HubCrossHostGroups {
     if (response.status !== 200) throw new HubError("group_discussion_remote_attachment_failed", response.status);
     const { bytes } = groupDiscussionPeerFileResponseSchema.parse(response.json);
     return Buffer.from(bytes, "base64");
+  }
+
+  async sendDiscussionPeerLateReply(peerKey: string, input: GroupDiscussionPeerLateReply): Promise<void> {
+    const peer = await this.findPeerByPublicKey(peerKey);
+    if (!peer) throw new HubError("group_discussion_remote_unreachable", 503);
+    const result = await this.callPeer(peer, "POST", GROUP_DISCUSSION_PEER_LATE_REPLY_ROUTE, input, AbortSignal.timeout(DISCUSSION_PEER_TIMEOUT_MS));
+    // A denied or unsupported peer will not accept this callback on retry.
+    if (result.status === 200 || [400, 403, 404, 409].includes(result.status)) return;
+    throw new HubError("group_discussion_remote_unreachable", 503);
   }
 
   /** Call in the admission transaction after the signed request is verified. */

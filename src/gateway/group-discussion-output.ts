@@ -91,7 +91,27 @@ class DiscussionTextStream {
  * semantics; control JSON never enters Core's streamed-answer fallback. */
 export function createGroupDiscussionEventFilter(): (event: EngineStreamEvent) => EngineStreamEvent[] {
   let stream = new DiscussionTextStream();
+  const scopedFilters = new Map<string, ReturnType<typeof createGroupDiscussionEventFilter>>();
   return event => {
+    if (event.type === "task_notification") {
+      return [{ ...event, text: splitGroupDiscussionOutput(event.text).text, suppressUserDelivery: true }];
+    }
+    if (event.type === "scoped") {
+      const child = event.event;
+      // Native review lifecycle is already recorded on the discussion turn.
+      // A separate live review card could keep that turn open after Stop.
+      if ((event.rootScope ?? event.scope).kind === "background") return [];
+      if (child.type === "scope_status") {
+        if (child.status !== "running") scopedFilters.delete(event.scope.id);
+        return [event];
+      }
+      let filter = scopedFilters.get(event.scope.id);
+      if (!filter) {
+        filter = createGroupDiscussionEventFilter();
+        scopedFilters.set(event.scope.id, filter);
+      }
+      return filter(child).map(visible => ({ ...event, event: visible as typeof child }));
+    }
     if (event.type === "assistant_text") {
       const prefix = event.delta === true ? "" : stream.finish();
       if (event.delta !== true) stream = new DiscussionTextStream();

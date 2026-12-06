@@ -385,6 +385,8 @@ describe("sequential discussion", () => {
     const card = await hub.store.publishBotMessage("beta", { conversationId: chat.id, replyTo: live.inputMessageId!, blocks: [runCard("working")], status: "streaming" });
     run = (await service.control("owner", chat.id, run.id, { requestId: "end", revision: run.revision, action: "end" })).run!;
     expect(run.status).toBe("ending");
+    await service.report("beta", { messageId: live.inputMessageId, turnId: live.id, text: "Late completion" });
+    expect(await hub.store.db.get("SELECT report_text FROM group_discussion_turns WHERE id=?", [live.id])).toEqual({ report_text: null });
     // Exactly this input's run, never whatever else runs in the conversation.
     expect(stop).toHaveBeenCalledExactlyOnceWith("beta", chat.id, live.inputMessageId);
     // A Stop lost with the worker's socket is re-sent on reattachment, only

@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { GROUP_DISCUSSION_PEER_LEASE_MS, groupDiscussionPeerFilesSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFile, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
+import { GROUP_DISCUSSION_PEER_LEASE_MS, groupDiscussionPeerFilesSchema, type GroupDiscussionPeerBinding, type GroupDiscussionPeerFile, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerLateReply, type GroupDiscussionPeerReceipt, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
 import { type Block, type HubEvent, type Message } from "../client-protocol/index.js";
 import {
   GROUP_DISCUSSION_MAX_MEMBERS, GROUP_DISCUSSION_MAX_STEPS, GROUP_DISCUSSION_MIN_MEMBERS, GROUP_DISCUSSION_PROPOSAL_LIMIT, GROUP_DISCUSSION_SUMMARY_LIMIT, GROUP_DISCUSSION_TEXT_LIMIT, GROUP_DISCUSSION_UNSEEN_NOTE_IDS,
-  groupDiscussionControlSchema, groupDiscussionDispatchSchema, groupDiscussionReportSchema, groupDiscussionStartSchema, groupDiscussionNoteSchema, groupStanceSchema, hasVisibleGroupText,
+  groupDiscussionControlSchema, groupDiscussionDispatchSchema, groupDiscussionLateReplySchema, groupDiscussionLateTextSchema, groupDiscussionReportSchema, groupDiscussionStartSchema, groupDiscussionNoteSchema, groupStanceSchema, hasVisibleGroupText,
   type GroupDiscussionAction, type GroupDiscussionDispatch, type GroupDiscussionRun, type GroupDiscussionStep, type GroupDiscussionStepResult, type GroupDiscussionView, type GroupStance,
 } from "../client-protocol/group-discussion.js";
 import { remoteGroupRosterSchema } from "../client-protocol/group-recipients.js";
@@ -15,10 +15,12 @@ import { compatGroupSettings, HubError, type HubStore, type TransactionGuard } f
 import { discussionFileDescriptors } from "./group-discussion-files.js";
 import { roomTranscriptText } from "./group-room-context.js";
 import { messageAttachmentIds } from "../client-protocol/forwarding.js";
+import { splitGroupDiscussionOutput } from "../gateway/group-discussion-output.js";
 
 const ACTIVE_SQL = "('running','pausing','paused','ending')";
 const TERMINAL = new Set(["completed", "ended", "failed"]);
 const SUCCESS = new Set<GroupDiscussionStepResult>(["answered", "partial"]);
+const LATE_REPLY_RESULTS = new Set<GroupDiscussionStepResult>(["no_reply", "failed", "remote_timeout"]);
 const REFERENCE_CHARS = 8000;
 const REFERENCE_TOTAL_CHARS = 40_000;
 const NOTE_CHARS = 2000;
@@ -51,6 +53,7 @@ type TurnRow = {
   id: string; discussion_id: string; seq: number; round: number; position: number; attempt: number; bot_id: string; blind: number; input_message_id: string;
   context_json: string; state: "active" | "settled"; result: GroupDiscussionStepResult | null; acknowledged: number; report_text: string | null; report_truncated: number;
   stance_json: string | null; stop_requested: number; stop_sent: number; attention: string | null; started: number; created_at: number; settled_at: number | null;
+  late_reply_json: string | null;
 };
 /** `noteIds`: every user note this Bot has been given through this turn
  * (absent in contexts frozen before note tracking). Neither field is dispatched. */
@@ -353,7 +356,7 @@ export class HubGroupDiscussions {
     await this.db.transaction(async () => {
       const turn = await this.db.get<TurnRow>("SELECT * FROM group_discussion_turns WHERE id=? AND input_message_id=? AND bot_id=?", [input.turnId, input.messageId, botId]);
       if (!turn) throw new HubError("group_discussion_turn_forbidden", 403);
-      if (turn.state !== "active") return;
+      if (turn.state !== "active" || turn.stop_requested) return;
       const delivery = await this.db.get<{ status: string; dispatched: number }>("SELECT status,dispatched FROM deliveries WHERE message_id=? AND bot_id=?", [turn.input_message_id, botId]);
       if (!delivery?.dispatched || !["pending", "accepted"].includes(delivery.status)) return;
       // One report per turn: the speaker's primary answer and position. A later
@@ -361,6 +364,49 @@ export class HubGroupDiscussions {
       await this.db.run("UPDATE group_discussion_turns SET report_text=?,report_truncated=?,stance_json=? WHERE id=? AND state='active' AND report_text IS NULL",
         [input.text, Number(!!input.truncated), input.stance ? JSON.stringify(input.stance) : null, turn.id]);
     });
+  }
+  async lateReply(botId: string, raw: unknown): Promise<void> {
+    const input = groupDiscussionLateReplySchema.parse(raw);
+    const work = await this.db.transaction(async () => {
+      const turn = await this.db.get<TurnRow>("SELECT * FROM group_discussion_turns WHERE id=? AND input_message_id=? AND bot_id=?", [input.turnId, input.messageId, botId]);
+      if (!turn) throw new HubError("group_discussion_turn_forbidden", 403);
+      const work: Work = { events: [], stops: [] };
+      const dispatched = await this.db.get("SELECT 1 FROM deliveries WHERE message_id=? AND bot_id=? AND dispatched=1 AND status IN ('pending','accepted')", [input.messageId, botId]);
+      if (dispatched) await this.storeLateReply(turn, input, work);
+      return work;
+    });
+    this.after(work);
+  }
+
+  async receivePeerLateReply(peerKey: string, input: GroupDiscussionPeerLateReply): Promise<void> {
+    const work = await this.db.transaction(async () => {
+      const { binding } = input;
+      const turn = await this.db.get<TurnRow>("SELECT * FROM group_discussion_turns WHERE id=? AND discussion_id=?", [binding.turnId, binding.runId]);
+      const run = turn && await this.db.get<RunRow>("SELECT * FROM group_discussions WHERE id=? AND group_id=? AND conversation_id=?", [binding.runId, binding.groupId, binding.conversationId]);
+      if (!run || !turn) throw new HubError("group_discussion_peer_scope_mismatch", 403);
+      const participant = participantsSchema.parse(JSON.parse(run.participants_json))[turn.position];
+      const remote = participant?.remote;
+      if (turn.bot_id !== participant?.botId || remote?.publicKey !== peerKey
+        || remote.botId !== binding.botId || remote.sessionId !== binding.sessionId) throw new HubError("group_discussion_peer_scope_mismatch", 403);
+      const dispatched = await this.db.get("SELECT 1 FROM group_discussion_peer_outbox WHERE turn_id=? AND claimed_at IS NOT NULL", [turn.id]);
+      const work: Work = { events: [], stops: [] };
+      if (dispatched) await this.storeLateReply(turn, input, work);
+      return work;
+    });
+    this.after(work);
+  }
+
+  private async storeLateReply(turn: TurnRow, input: z.infer<typeof groupDiscussionLateTextSchema>, work: Work): Promise<void> {
+    if (turn.stop_requested || turn.report_text !== null || turn.late_reply_json || (turn.result && !LATE_REPLY_RESULTS.has(turn.result))) return;
+    const run = await this.db.get<RunRow>("SELECT * FROM group_discussions WHERE id=?", [turn.discussion_id]);
+    if (!run || run.status === "ending" || run.outcome === "stopped" || !await this.participantAvailable(run, turn.bot_id)) return;
+    const text = splitGroupDiscussionOutput(input.text).text.trim();
+    if (!hasVisibleGroupText(text)) return;
+    const late = { text, ...(input.truncated ? { truncated: true } : {}) };
+    await this.db.run("UPDATE group_discussion_turns SET late_reply_json=? WHERE id=?", [JSON.stringify(late), turn.id]);
+    // Visibility changes only. The receipt can race settlement but is shown
+    // only once the original turn has a durable unsuccessful outcome.
+    if (turn.state === "settled") await this.bump(run, work);
   }
   /** After an acknowledgement, failure receipt or reply publication for an input. */
   async settleInput(botId: string, messageId: string, failure?: "interrupted" | "failed"): Promise<void> {
@@ -1185,8 +1231,12 @@ export class HubGroupDiscussions {
       const status: GroupDiscussionStep["status"] = turn.state === "active" ? turn.started ? "running" : "queued"
         : SUCCESS.has(result!) ? "completed" : result === "interrupted" ? "interrupted" : result === "stopped" || result === "cancelled" ? "cancelled" : "failed";
       const shown = turn.state === "settled" && SUCCESS.has(result!) && turn.report_text ? clip(turn.report_text, brief ? BRIEF_STEP_CHARS : GROUP_DISCUSSION_TEXT_LIMIT) : undefined;
+      const late = result && LATE_REPLY_RESULTS.has(result) && !turn.stop_requested && turn.late_reply_json
+        ? groupDiscussionLateTextSchema.parse(JSON.parse(turn.late_reply_json)) : undefined;
+      const latePreview = late && clip(late.text, brief ? BRIEF_STEP_CHARS : GROUP_DISCUSSION_TEXT_LIMIT);
       steps.push({ id: turn.id, botId: turn.bot_id, round: turn.round, phase: "opinion", status,
         ...(shown !== undefined ? { text: shown.text, ...(brief && shown.truncated ? { textTruncated: true } : {}) } : {}),
+        ...(late && latePreview ? { lateReply: { text: latePreview.text, ...(late.truncated || latePreview.truncated ? { truncated: true } : {}) } } : {}),
         ...(turn.state === "settled" && SUCCESS.has(result!) ? { vote: stance?.stance === "agree" && stance.proposalId === seenProposal(turn) ? "agree" as const : stance?.stance === "disagree" ? "disagree" as const : "unconfirmed" as const } : {}),
         ...(result && !SUCCESS.has(result) ? { error: result } : {}),
         inputMessageId: turn.input_message_id, position: turn.position, attempt: turn.attempt, blind: !!turn.blind,

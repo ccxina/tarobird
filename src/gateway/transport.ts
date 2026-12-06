@@ -17,6 +17,7 @@ import { WIDGET_POLICY_CAPABILITY } from "../client-protocol/widget-settings.js"
 import { VOICE_POLICY_CAPABILITY } from "../client-protocol/voice-settings.js";
 import { PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, PROMPT_QUEUE_ENGINES } from "../client-protocol/prompt-queue.js";
 import { RUN_SCOPES_CAPABILITY } from "../client-protocol/run.js";
+import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY } from "../client-protocol/group-discussion.js";
 import { randomBytes } from "node:crypto";
 import { FRAGMENT_CAPABILITY } from "../client-protocol/fragments.js";
 import { nodeFrameReader, writeFrame } from "../client-protocol/fragments-node.js";
@@ -278,14 +279,17 @@ export class GatewayTransport {
         // A superseding socket can continue with other committed requests
         // while the old replay's unsupported entry is being retired.
         if (this.retiringUnsupported.has(request.id)) continue;
-        // A Hub rollback may leave optional scope batches in the durable
+        // A Hub rollback may leave capability-gated requests in the durable
         // outbox. Old strict method schemas would close the whole connection;
         // retire only this unsupported evidence, preserving replies/root logs.
-        if (request.method === "input.progress" && !this.capabilities.includes(NATIVE_INPUT_CAPABILITY) || request.method === "run.scope.write" && !this.capabilities.includes(RUN_SCOPES_CAPABILITY) || request.method === "steer.outcome" && !this.capabilities.includes(STEERING_OUTCOME_CAPABILITY)) {
+        const lateReplyUnsupported = request.method === "groupDiscussion.lateReply" && !this.capabilities.includes(GROUP_DISCUSSION_LATE_REPLY_CAPABILITY);
+        if (request.method === "input.progress" && !this.capabilities.includes(NATIVE_INPUT_CAPABILITY) || request.method === "run.scope.write" && !this.capabilities.includes(RUN_SCOPES_CAPABILITY) || request.method === "steer.outcome" && !this.capabilities.includes(STEERING_OUTCOME_CAPABILITY) || lateReplyUnsupported) {
           this.retiringUnsupported.add(request.id);
           try { await this.persist(entries => entries.filter(value => value.id !== request.id)); }
           finally { this.retiringUnsupported.delete(request.id); }
-          this.pending.get(request.id)?.reject(new Error(request.method === "input.progress" ? "native_input_unsupported" : request.method === "steer.outcome" ? "steering_outcome_unsupported" : "run_scopes_unsupported")); this.pending.delete(request.id);
+          const reason = lateReplyUnsupported ? "group_discussion_late_reply_unsupported"
+            : request.method === "input.progress" ? "native_input_unsupported" : request.method === "steer.outcome" ? "steering_outcome_unsupported" : "run_scopes_unsupported";
+          this.pending.get(request.id)?.reject(new Error(reason)); this.pending.delete(request.id);
           continue;
         }
         if (!this.fragments && Buffer.byteLength(JSON.stringify(request)) > MAX_FRAME_BYTES) { this.pending.get(request.id)?.reject(new Error("hub_update_required")); this.pending.delete(request.id); this.options.onWarning?.("hub_update_required"); continue; }

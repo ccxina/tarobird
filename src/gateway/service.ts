@@ -66,6 +66,8 @@ import { mergeTurnInstructions } from "../core/agent-instructions.js";
 import { stripAlreadyDeliveredAppArtifacts, type AppDeliveryReceipt } from "./app-delivery.js";
 import { boundedReportText, groupDiscussionInstructions, groupDiscussionReference, isGroupDiscussionPrompt, parseGroupStance } from "./group-discussion.js";
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
+import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY } from "../client-protocol/group-discussion.js";
+import { stripDeliveryTags } from "../core/shared/delivery-tags.js";
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
 
@@ -323,7 +325,20 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       };
       try {
         if (taskKey) input.abortSignal?.throwIfAborted();
-        const onEngineEvent = input.onEngineEvent && (discussionTurn ? createGroupDiscussionEventHandler(input.onEngineEvent) : input.onEngineEvent);
+        const discussionInputId = discussionTurn && isGroupDiscussionPrompt(input.text) ? channel.currentMessageId() : undefined;
+        const onEngineEvent = discussionTurn ? createGroupDiscussionEventHandler(event => {
+          if (event.type === "task_notification" && event.lateDiscussionReply && event.origin === "bound" && discussionInputId
+            && !input.abortSignal?.aborted && channel.transport.capabilities.includes(GROUP_DISCUSSION_LATE_REPLY_CAPABILITY)) {
+            const text = stripDeliveryTags(event.text).trim();
+            if (!text) return;
+            const report = channel.transport.enqueue("groupDiscussion.lateReply", {
+              messageId: discussionInputId, turnId: discussionTurn.turnId, ...boundedReportText(text),
+            });
+            void report.response.catch(() => options.onWarning?.("group_discussion_late_reply_rejected"));
+            return report.persisted;
+          }
+          return input.onEngineEvent?.(event);
+        }) : input.onEngineEvent;
         // Only primary Hub message turns with rollbackable receipts opt into
         // pre-engine deferral; already-claimed cron jobs, card actions, and
         // post-attempt repair turns never defer via ReceiptDeferredError.
@@ -356,6 +371,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         let response = await runWithTurnConfigContext(
           { committedConfig, onTurnConfigCaptured: markTurnConfigReady },
           () => target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+          ...(discussionTurn ? { awaitBackgroundAnswer: true } : {}),
           ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
           ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
           ...(assertBeforeInputCommit ? { assertBeforeInputCommit } : {}),
@@ -379,6 +395,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         );
         markTurnConfigReady();
         if (discussionTurn) {
+          input.abortSignal?.throwIfAborted();
           const parsed = parseGroupStance(response.text);
           // A reply that is only a position block still shows that position.
           const position = parsed.stance;

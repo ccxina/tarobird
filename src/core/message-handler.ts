@@ -2318,6 +2318,7 @@ async function runNormalizedCoreMessage(
         chatId: normalized.chatId,
         conversationKey: normalized.conversationKey,
         bridgeChatType: normalized.bridgeChatType,
+        groupDiscussion: Boolean(normalized.groupDiscussion),
         replyTo: normalized.messageId,
         replyInThread: Boolean(normalized.threadId),
         locale,
@@ -3456,6 +3457,7 @@ export async function createCoreRunCardController(input: {
   chatId: string;
   conversationKey: string;
   bridgeChatType: "private" | "group";
+  groupDiscussion?: boolean;
   /** Optional: a scheduled (cron) run card has no originating message to reply to → send fresh. */
   replyTo?: string;
   replyInThread?: boolean;
@@ -3476,7 +3478,7 @@ export async function createCoreRunCardController(input: {
     return undefined;
   }
   const nativeApp = input.channel.profile === "gateway";
-  let state: CoreRunState = initialCoreRunState(input.conversationKey, input.bridgeChatType);
+  let state: CoreRunState = initialCoreRunState(input.conversationKey, input.bridgeChatType, input.groupDiscussion);
   if (nativeApp) state.nativeRun = createRunRecord();
   let answerAttemptStartBlock = 0;
   if (input.goalObjective && input.goalObjective.trim()) {
@@ -4502,7 +4504,7 @@ export async function createCoreRunCardController(input: {
       settled: false,
     };
     allSegments.push(nextSegment);
-    const nextState = initialCoreRunState(input.conversationKey, input.bridgeChatType);
+    const nextState = initialCoreRunState(input.conversationKey, input.bridgeChatType, input.groupDiscussion);
     if (oldState.goalObjective) nextState.goalObjective = oldState.goalObjective;
     if (oldState.webSources) nextState.webSources = { ...oldState.webSources };
     nextState.nativeRun = createRunRecord(oldState.nativeRun?.model, oldState.nativeRun?.effort);

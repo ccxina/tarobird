@@ -149,6 +149,8 @@ export interface BridgeAuthorizedMessageInput {
   workspaceOverride?: string;
   instructions?: string;
   turnInstructions?: string;
+  /** An authenticated discussion keeps its reply open for owned Claude background work. */
+  awaitBackgroundAnswer?: boolean;
   reviewAdmission?: "native";
   nativeInput?: NativeInputObserver;
   appPlatformTools?: AppPlatformTools;
@@ -722,6 +724,7 @@ export class Bridge {
           const anchorAttempt = ++historyAttempt; historyObserverOpen = true;
           const adapterResponse = await this.adapter.sendUserMessage(nativeSessionId, {
             inputOwnerKey: scopeLockId,
+            ...(input.awaitBackgroundAnswer ? { awaitBackgroundAnswer: true } : {}),
             ...(input.reviewAdmission && !receipt && !continuation ? { reviewAdmission: input.reviewAdmission, nativeInput: input.nativeInput } : {}),
             text,
             // A recovery continuation is the Host's own prompt, not something the owner typed.

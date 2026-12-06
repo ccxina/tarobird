@@ -15,6 +15,7 @@ import {
 import { buildCoreConversationKey } from "../src/core/message-normalizer.js";
 import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import type { CoreBridgeLike } from "../src/core/types.js";
+import { EngineIncompleteResponseError, type EngineStreamEvent } from "../src/codex/adapter.js";
 import { attachGateway } from "../src/gateway/service.js";
 import { hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
@@ -124,6 +125,34 @@ it("admits the full signed file manifest and bounds even heavily escaped schedul
 });
 
 describe("scheduled discussions across two Hubs", () => {
+  it("routes one late reply from the bound remote member to the original discussion step", async () => {
+    let emit: ((event: EngineStreamEvent) => void | Promise<void>) | undefined;
+    const env = await groupFixture(async () => ({ text: "Local position." }), async input => {
+      emit = input.onEngineEvent;
+      throw new EngineIncompleteResponseError("Background review timed out", "interrupted");
+    });
+    const revision = await env.configure("sequential", 2, true);
+    await env.a.hub.groupDiscussions.start("owner", env.room.id, { requestId: "start_late", revision, text: "Remote member checks the result" });
+    await expect.poll(env.view, { timeout: 15_000 }).toMatchObject({ status: "paused" });
+    const timeout = (await env.view())!;
+    const original = timeout.steps[0]!;
+    expect(original).toMatchObject({ botId: env.member.memberKey, status: "failed" });
+    const event = { type: "task_notification", origin: "bound", taskId: "reviewed-task", status: "completed",
+      lateDiscussionReply: true, suppressUserDelivery: true, ...position("Remote late result.", proposal) } as const;
+    await emit!(event);
+    await expect.poll(env.view, { timeout: 15_000 }).toMatchObject({ status: "paused", steps: [{ ...original, lateReply: { text: "Remote late result." } }] });
+    const withLate = await env.view();
+    const remote = (await env.b.hub.store.db.get<{ binding_json: string }>("SELECT binding_json FROM group_discussion_peer_inbox WHERE turn_id=?", [original.id]))!;
+    const binding = JSON.parse(remote.binding_json);
+    const replay = { binding, text: "Duplicate late answer." };
+    await expect(env.a.hub.groupDiscussions.receivePeerLateReply(env.a.hub.auth.publicKey, replay)).rejects.toMatchObject({ status: 403 });
+    await env.b.hub.crossHostGroups.sendDiscussionPeerLateReply(env.a.hub.auth.publicKey, replay);
+    expect(await env.view()).toEqual(withLate);
+    expect(withLate?.positions?.every(item => item.stance === "none")).toBe(true);
+    const bodies = await env.a.hub.store.db.all<{ blocks_json: string }>("SELECT blocks_json FROM messages WHERE conversation_id=?", [env.room.id]);
+    expect(JSON.stringify(bodies)).not.toContain("Remote late result.");
+  }, 45_000);
+
   it("delivers them in order through actual Gateways, attributes identical IDs to distinct speakers and reaches consensus", async () => {
     const seen: Array<{ name: string; prompt: string; key?: string }> = [];
     const env = await groupFixture(

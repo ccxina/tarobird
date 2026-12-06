@@ -2,15 +2,18 @@ import { preparePairing } from "./fixtures/pairing-invite.js";
 import { test, expect, type Page } from "@playwright/test";
 import { microphone } from "./fixtures/microphone.js";
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HOST_PROFILE_KEY } from "../../src/hub/host-profile.js";
 import { HubServer } from "../../src/hub/server.js";
+import { ClaudeStreamAdapter } from "../../src/codex/claude-stream-adapter.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import type { CoreBridgeLike } from "../../src/core/types.js";
+import { Bridge, type AccessStoreLike, type SessionManagerLike } from "../../src/runtime/bridge.js";
 import { selectConversation, waitForClientOnline, mobileHome, openMobileHome } from "./fixtures/mobile.js";
 import { revealReplyBots, dismissReplyBots } from "./fixtures/desktop-actions.js";
 
@@ -73,6 +76,70 @@ async function start(page: Page, text: string) {
   await page.getByRole("button", { name: "开始讨论", exact: true }).click();
   await expect(progress(page)).toBeVisible();
 }
+
+test("a late Claude answer appears once inside the original member's timed-out discussion step", async ({ page }, info) => {
+  const f = await setup(page);
+  const started = gate();
+  const native = Object.assign(new EventEmitter(), {
+    stdin: { write: (_data: string, callback?: (error?: Error) => void) => { callback?.(); started.release(); return true; } },
+    stdout: new EventEmitter(), stderr: new EventEmitter(),
+  });
+  const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => native, turnInactivityTimeoutMs: 1_000 });
+  const sessions: SessionManagerLike = { getOrCreateSession: async () => ({ sessionId: "late-review" }), bindSession: async () => undefined };
+  const bridge = new Bridge({} as AccessStoreLike, sessions, adapter).createAuthenticatedSurface();
+  const send = (frame: object) => native.stdout.emit("data", JSON.stringify(frame) + "\n");
+  const answer = "后台核对已完成，三项数据一致。";
+  const waitEvents: string[] = [];
+  try {
+    await configure(page, "独立评议", "1");
+    f.respond(async (id, turn) => id === "alpha" ? bridge.handleAuthorizedMessage({
+      ...turn, appPlatformTools: undefined, onEngineEvent: event => {
+        if (event.type === "background_review_wait") waitEvents.push(event.status);
+        return turn.onEngineEvent?.(event);
+      },
+    }) : { text: "我已完成独立评议。" });
+    await start(page, "核对三项数据");
+    await started.promise;
+    send({ type: "assistant", message: { content: [{ type: "tool_use", id: "check", name: "Bash", input: { command: "check", run_in_background: true } }] } });
+    send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "check", content: "Running in background" }] } });
+    send({ type: "system", subtype: "task_started", tool_use_id: "check", task_id: "check-task" });
+    send({ type: "result", result: "正在等后台核对。" });
+    const original = progress(page).locator(".discussion-turn").filter({ has: page.getByText("研究助手", { exact: true }) });
+    const other = progress(page).locator(".discussion-turn").filter({ has: page.getByText("复核助手", { exact: true }) });
+    await expect(progress(page)).toContainText("发言未完成，等待处理");
+    await expect(original.locator("summary")).toContainText("未完成");
+    await original.locator("summary").click();
+    const before = (await f.hub.groupDiscussions.view("owner", f.group.id)).run!;
+    const step = before.steps.find(value => value.botId === "alpha")!;
+    expect(waitEvents).toEqual(["started", "cancelled"]);
+    expect(step.status).toBe("failed");
+    expect(["no_reply", "failed"]).toContain(step.result);
+    expect(step.text).toBeUndefined();
+    await page.screenshot({ path: info.outputPath("discussion-timeout.png") });
+
+    for (const text of [answer, "重复回执不得替换原文。"]) {
+      send({ type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification><task-id>check-task</task-id><status>completed</status></task-notification>" } });
+      send({ type: "result", origin: { kind: "task-notification" }, task_id: "check-task",
+        result: stance(text, { stance: "abstain", summary: "内部标记" }) });
+    }
+    await expect(original.locator("summary")).toContainText("迟到回复");
+    await expect(original.getByText("原发言已超时", { exact: true })).toBeVisible();
+    await expect(original.getByText(answer, { exact: true })).toBeVisible();
+    await expect(progress(page).getByText(answer, { exact: true })).toHaveCount(1);
+    await expect(other).not.toContainText("迟到回复");
+    await expect(progress(page)).not.toContainText(/重复回执|group_stance|内部标记/);
+    await expect(page.locator(".message.bot").filter({ hasText: answer })).toHaveCount(0);
+    const after = (await f.hub.groupDiscussions.view("owner", f.group.id)).run!;
+    expect(after.steps.find(value => value.id === step.id)).toEqual({ ...step, lateReply: { text: answer } });
+    expect({ ...after, revision: before.revision, steps: before.steps }).toEqual(before);
+    expect(f.calls.map(call => call.id).sort()).toEqual(["alpha", "beta"]);
+    expect(f.errors).toEqual([]);
+    await page.screenshot({ path: info.outputPath("discussion-late-reply.png") });
+  } finally {
+    await adapter.destroy();
+    await f.close();
+  }
+});
 
 for (const width of [390, 1360]) for (const header of ['group_stance', 'json group_stance', 'group-stance']) test(`internal group positions never appear in streamed or completed replies at ${width}px (${header})`, async ({ page }, info) => {
   await page.setViewportSize({ width, height: 900 });

@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, uploadFieldsSchema } from "./index.js";
-import { groupDiscussionDispatchSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema } from "./group-discussion.js";
+import { groupDiscussionDispatchSchema, groupDiscussionLateTextSchema, groupDiscussionReportSchema, groupDiscussionStepResultSchema } from "./group-discussion.js";
 
 export const GROUP_DISCUSSION_PEER_ROUTE = "/api/group-mail/discussion";
 export const GROUP_DISCUSSION_PEER_FILE_ROUTE = "/api/group-mail/discussion-file";
+export const GROUP_DISCUSSION_PEER_LATE_REPLY_ROUTE = "/api/group-mail/discussion-late-reply";
 export const GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT = Math.ceil(CHUNK_BYTES / 3) * 4 + 2048;
 export const GROUP_DISCUSSION_PEER_PROTOCOL = "groups.discussion.peer.v1";
 export const GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY = "groups.discussion.peer-admission.v1";
@@ -18,6 +19,8 @@ export const groupDiscussionPeerBindingSchema = z.object({
   sessionId: idSchema,
 }).strict();
 export type GroupDiscussionPeerBinding = z.infer<typeof groupDiscussionPeerBindingSchema>;
+export const groupDiscussionPeerLateReplySchema = groupDiscussionLateTextSchema.extend({ binding: groupDiscussionPeerBindingSchema });
+export type GroupDiscussionPeerLateReply = z.infer<typeof groupDiscussionPeerLateReplySchema>;
 export const groupDiscussionPeerFileSchema = uploadFieldsSchema.omit({ conversationId: true }).extend({ id: idSchema });
 // A turn can bring 16 topic files, the 64 files of a quoted App message,
 // and 16 resources from the supplemental notes.

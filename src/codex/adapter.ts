@@ -506,6 +506,8 @@ type UnscopedEngineStreamEvent =
       type: "task_notification";
       /** Host-created review scope, never a CLI session or another conversation. */
       scopeId?: string;
+      /** The owned discussion review answered after the adapter's natural wait deadline. */
+      lateDiscussionReply?: true;
       contentKind?: "command_output";
       text: string;
       /** Whether this callback belongs to the task's original request. */
@@ -584,6 +586,8 @@ export interface CodexUserMessageInput {
   instructions?: string;
   /** Private guidance for this request only. Must never participate in worker settings. */
   turnInstructions?: string;
+  /** An authenticated discussion keeps its reply open for owned Claude background work. */
+  awaitBackgroundAnswer?: boolean;
   appPlatformTools?: AppPlatformTools;
   onProgress?: (partialText: string) => void;
   onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;

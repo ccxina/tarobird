@@ -4173,6 +4173,8 @@
   "不指定回复": "No Bot selected",
   "已请求取消排队发言。Bot 需先处理完前面的任务，才能确认取消；期间不能发起新的讨论。": "Cancellation of the queued turn has been requested. The Bot must finish earlier work before confirming it; a new discussion cannot start until then.",
   "本次发言没有可展示的结果。": "No result is available for this response.",
+  "迟到回复": "Late reply",
+  "原发言已超时": "Original turn timed out",
   "讨论进展": "Discussion progress",
   "所有仍参与讨论的成员均已明确确认此提案。": "Every remaining participant has explicitly confirmed this proposal.",
   "未 @ 的发言会作为补充说明供后续轮次参考；独立首轮不接收这些补充。": "Unmentioned messages become reference notes for later turns. The independent first round does not receive these notes.",
