@@ -8005,6 +8005,7 @@
   "已断开": "Disconnected",
   "待机": "Idle",
   "Team work 草稿已保存": "Team work draft saved",
+  "草稿未保存，输入内容仍在编辑器中。请检查工作流设置后重试。如果主机版本较旧，请更新主机后再保存。离开前可先复制总目标留存。": "Draft not saved. Your edits are still in the editor. Check the workflow settings and try again. If your Host is on an older version, update it before saving. You can copy the overall goal before leaving.",
   "工作流无法保存，请检查节点和连线设置后重试。": "The workflow could not be saved. Check the nodes and connection settings and try again.",
   "保存期间又有修改，请再次保存。": "More changes were made during the save. Save again to keep them.",
   "任务没有启动。主机上的工作流包含无次数上限的循环，请重新打开并检查连线。": "The task did not start. The workflow on the host contains an unlimited loop. Reopen it and check its connections.",

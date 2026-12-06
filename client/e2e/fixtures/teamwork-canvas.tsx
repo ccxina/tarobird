@@ -3,10 +3,11 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossHostMessageGrantsCommand } from "../../../src/client-protocol/bot-message-grants.js";
 import type { Conversation } from "../../../src/client-protocol/index.js";
-import type { TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
+import type { TeamworkWorkflow, TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../../src/AdhdBoard.js";
 import { botMessageHostId } from "../../src/bot-message-hosts.js";
 import type { Bot, HubConnection } from "../../src/connection.js";
+import { HubHttpError } from "../../src/http-error.js";
 import { setLocale } from "../../src/i18n.js";
 import { KeyboardShortcutsSettings } from "../../src/KeyboardShortcutsSettings.js";
 import { teamworkRuntime } from "../../src/teamwork/runtime-manager.js";
@@ -27,11 +28,19 @@ const crowdedPicker = query.has("crowdedPicker");
 const watchRun = query.get("watchRun") === "1";
 const stopReceipt = query.get("stopReceipt") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
+const draftSaveError = query.get("draftSaveError");
 const nodeChats = query.get("nodeChats");
 if (query.get("lang") === "en") setLocale("en");
 document.documentElement.dataset.theme = query.get("theme") ?? "light";
 document.documentElement.dataset.palette = query.get("palette") ?? "mono";
 document.documentElement.dataset.monoAccent = query.get("accent") ?? "warm-gray";
+
+function checkDraftSave(config: TeamworkWorkflowConfig) {
+  if (draftSaveError === "invalid" || (draftSaveError === "legacy" && Object.hasOwn(config, "draftGoal"))) {
+    throw new HubHttpError(400, "invalid_request");
+  }
+  if (draftSaveError === "limit") throw new HubHttpError(409, "teamwork_limit");
+}
 
 const pkMac = btoa("mac-studio-public-key-fixture-01".padEnd(32, "."));
 const pkWin = btoa("win-build-public-key-fixture-02".padEnd(32, "."));
@@ -673,6 +682,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       if (route === "/api/teamworks") {
         if (init?.method === "POST") {
           const body = JSON.parse(init.body ?? "{}");
+          checkDraftSave(body.config);
           const created: TeamworkWorkflow = {
             ...body.config,
             id: `tw_${Date.now().toString(36)}`,
@@ -702,6 +712,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
         }
         if (init?.method === "PUT") {
           const body = JSON.parse(init.body ?? "{}");
+          checkDraftSave(body.config);
           const existing = workflowStore.find(w => w.id === id);
           const updated: TeamworkWorkflow = {
             ...body.config,

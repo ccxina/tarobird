@@ -871,7 +871,14 @@ export function TeamworkWorkspace({
       }
       return saved;
     } catch (err) {
-      if (workflowEpochRef.current === epoch) setErrorBanner(workflowError(err, t("保存工作流失败")));
+      if (workflowEpochRef.current === epoch) {
+        // Older Hosts use the same error for unknown fields and other validation failures.
+        const rejectedDraftGoal = saveGoal && parsed.data.draftGoal !== undefined
+          && err instanceof HubHttpError && err.status === 400 && err.code === "invalid_request";
+        setErrorBanner(rejectedDraftGoal
+          ? t("草稿未保存，输入内容仍在编辑器中。请检查工作流设置后重试。如果主机版本较旧，请更新主机后再保存。离开前可先复制总目标留存。")
+          : workflowError(err, t("保存工作流失败")));
+      }
       return undefined;
     } finally {
       savingRef.current = false;
