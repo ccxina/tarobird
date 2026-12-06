@@ -203,6 +203,65 @@ test("the desktop Team work entry saves to the paired Hub and reopens from the s
   } finally { await f.close(); }
 });
 
+test("the Team work top bar shows the full workflow name and keeps 新建, 重命名 and 删除 in the name menu", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    const bar = canvas.locator(".teamwork-topbar");
+    const title = canvas.getByRole("textbox", { name: "工作流名称" });
+    const trigger = canvas.getByRole("button", { name: "工作流菜单", exact: true });
+    const menu = page.getByRole("group", { name: "工作流菜单", exact: true });
+    const longName = "Mac mini 委托 MBP 生成视频";
+    for (const [index, workflowName] of [longName, "发布检查"].entries()) {
+      if (index) {
+        await trigger.click();
+        await menu.getByRole("button", { name: "新建工作流", exact: true }).click();
+      }
+      await title.fill(workflowName);
+      const stored = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/teamworks" && response.request().method() === "POST",
+      );
+      await canvas.getByRole("button", { name: "保存", exact: true }).click();
+      expect((await stored).ok()).toBe(true);
+    }
+
+    // The bar keeps only the name and its menu: no Team work badge, no loose ＋ or delete buttons.
+    await expect(bar.getByText("Team work", { exact: true })).toHaveCount(0);
+    await expect(bar.getByRole("button", { name: "新建工作流" })).toHaveCount(0);
+    await expect(bar.getByRole("button", { name: "删除工作流" })).toHaveCount(0);
+
+    // The same menu switches workflows; the long name then shows in full.
+    await trigger.click();
+    await expect(menu.getByText("切换工作流", { exact: true })).toBeVisible();
+    await expect(menu.getByRole("button", { name: "发布检查", exact: true })).toHaveAttribute("aria-current", "true");
+    await menu.getByRole("button", { name: longName, exact: true }).click();
+    await expect(title).toHaveValue(longName);
+    expect(await title.evaluate(input => input.scrollWidth <= input.clientWidth)).toBe(true);
+
+    await trigger.click();
+    await expect(menu.getByRole("button", { name: longName, exact: true })).toHaveAttribute("aria-current", "true");
+    await expect(menu.getByRole("button", { name: "新建工作流", exact: true })).toBeVisible();
+    await menu.getByRole("button", { name: "重命名", exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(title).toBeFocused();
+    expect(await title.evaluate(input => input.selectionStart === 0 && input.selectionEnd === input.value.length)).toBe(true);
+
+    await trigger.click();
+    const removed = page.waitForResponse(response =>
+      new URL(response.url()).pathname.startsWith("/api/teamworks/") && response.request().method() === "DELETE",
+    );
+    await menu.getByRole("button", { name: "删除工作流", exact: true }).click();
+    expect((await removed).ok()).toBe(true);
+    await expect(title).toHaveValue("发布检查");
+    await trigger.click();
+    await expect(menu.getByRole("button", { name: "新建工作流", exact: true })).toBeVisible();
+    await expect(menu.getByRole("button", { name: longName, exact: true })).toHaveCount(0);
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("the sidebar Team work list has right-click actions, and 新建 opens a blank draft", async ({ page }) => {
   const f = await setup(page);
   try {
@@ -211,7 +270,10 @@ test("the sidebar Team work list has right-click actions, and 新建 opens a bla
       .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
     const title = canvas.getByRole("textbox", { name: "工作流名称" });
     for (const [index, workflowName] of ["发布检查", "回归测试"].entries()) {
-      if (index) await canvas.getByRole("button", { name: "新建工作流" }).click();
+      if (index) {
+        await canvas.getByRole("button", { name: "工作流菜单", exact: true }).click();
+        await page.getByRole("button", { name: "新建工作流", exact: true }).click();
+      }
       await title.fill(workflowName);
       await canvas.getByRole("button", { name: "保存", exact: true }).click();
       await expect(canvas.getByText("Team work 工作流已保存")).toBeVisible();

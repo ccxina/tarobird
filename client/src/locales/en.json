@@ -8044,6 +8044,7 @@
   "请先在底部输入本次 Team work 的总任务目标。": "Enter an overall goal for this Team work run at the bottom first.",
   "存在未授权的跨主机连线，请先在上方勾选开启对应 Bot/Host 方向的跨主机通信。": "Some cross-host connections are not authorized yet. Check the boxes above to allow those Bot/Host directions.",
   "切换工作流": "Switch workflow",
+  "工作流菜单": "Workflow menu",
   "未保存工作流": "Unsaved workflow",
   "工作流名称": "Workflow name",
   "输入工作流名称": "Enter workflow name",

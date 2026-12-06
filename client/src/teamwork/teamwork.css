@@ -38,31 +38,30 @@
   margin: 0 auto;
 }
 
-.teamwork-brand-badge {
-  display: inline-flex;
+/* The workflow name reads as the bar's title and grows with it; the chevron
+   beside it opens the workflow menu. */
+.teamwork-name {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent, #2563eb) 11%, transparent);
-  color: var(--accent, #2563eb);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
+  gap: 2px;
+  min-width: 0;
 }
-
 .teamwork-title-input {
-  width: 128px;
-  max-width: 156px;
+  width: 220px;
+  min-width: 96px;
+  max-width: 320px;
   height: 30px;
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
+  text-overflow: ellipsis;
+}
+@supports (field-sizing: content) {
+  .teamwork-title-input { width: auto; field-sizing: content; }
 }
 .teamwork-title-input:hover,
 .teamwork-title-input:focus {
@@ -130,17 +129,16 @@
 }
 
 .teamwork-switcher-trigger {
-  max-width: 128px;
-  min-width: 0;
+  width: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
 }
-
-.teamwork-switcher-trigger > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.teamwork-switcher-trigger > svg {
-  flex: none;
+.teamwork-switcher-trigger[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--bg);
+  color: var(--text);
 }
 
 @media (max-width: 760px) {
