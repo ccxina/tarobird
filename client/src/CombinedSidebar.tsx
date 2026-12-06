@@ -70,7 +70,9 @@ export function CombinedSidebar({ hosts, layout, showDisconnectedBots = false, f
       {!allRows.length && (filterActive || !visibleFolders.length || hiddenItems) && <p className="empty-sidebar">{emptyText}</p>}
     </nav>;
   }
-  const bots = buildBotRows(listed).filter(bot => !filterActive || matchByHost.get(bot.hostId)!.botIds.has(bot.id));
+  // A searched list keeps only the Bots that still have a matching chat.
+  const bots = buildBotRows(listed).filter(bot => filterActive ? matchByHost.get(bot.hostId)!.botIds.has(bot.id)
+    : !filtered || rows.some(row => row.hostId === bot.hostId && row.conversation.type === "direct" && row.conversation.botIds[0] === bot.id && !isTicketConversation(row.conversation)));
   const unassigned = rows.filter(row => row.conversation.type === "direct" && (!row.conversation.botIds.length || isTicketConversation(row.conversation)));
   const groups = rows.filter(row => row.conversation.type === "group");
   return <nav className="conversation-list combined-sidebar">

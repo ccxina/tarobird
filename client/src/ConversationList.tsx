@@ -253,7 +253,8 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     const expanded = effectiveFiltered || !!selection?.topics.expanded(c.id);
     return <div className="adhd-group-topics" key={c.id}>{row(c, false, item)}<button className="adhd-topic-toggle" disabled={effectiveFiltered} aria-expanded={expanded} aria-controls={`${prefix}_topics_${c.id}`} onClick={() => selection?.topics.setExpanded(c.id, !expanded)}>{expanded ? <ChevronDown size={12} aria-hidden="true"/> : <ChevronRight size={12} aria-hidden="true"/>}<span>{t("{0} 个话题", children.length)}</span></button><div id={`${prefix}_topics_${c.id}`} hidden={!expanded}>{children.map(child => row(child, true))}</div></div>;
   };
-  const botIds = useMemo(() => buildBotRows([{ id: "local", ...listed, activity }]).map(bot => bot.id).filter(id => !unreadMatch || unreadMatch.botIds.has(id)), [listed, activity, showTickets, unreadMatch]);
+  // A searched list keeps only the Bots that still have a matching chat.
+  const botIds = useMemo(() => buildBotRows([{ id: "local", ...listed, activity }]).map(bot => bot.id).filter(id => unreadMatch ? unreadMatch.botIds.has(id) : !filtered || directByBot.has(id)), [listed, activity, showTickets, unreadMatch, filtered, directByBot]);
   // Cached or historical conversations may have no remaining Bot member. Keep
   // them readable without inventing an undefined Bot or enabling its actions.
   const unassigned = ordinary.filter((c) => c.type === "direct" && (!c.botIds.length || isTicketConversation(c)) && (!unreadMatch || unreadMatch.matchingIds.has(c.id)));
@@ -303,7 +304,7 @@ export const ConversationList = memo(function ConversationList({ connection, hos
     {!!unassigned.length && <section><SidebarListHeading>{t("对话")}</SidebarListHeading>{unassigned.map((c) => row(c))}</section>}
     {!!groups.length && <section><SidebarListHeading>{t("群组")}</SidebarListHeading>{groups.map((c) => groupRow(c))}</section>}
     </>}
-    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter ? emptyInboxFilterMessage(inboxFilter, hasHiddenMatches) : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
+    {!(inbox ? inbox.length : unreadMatch ? botIds.length || unassigned.length || groups.length || globalRows.length : active.length || botIds.length) && <p className="empty-sidebar">{inboxFilter ? emptyInboxFilterMessage(inboxFilter, hasHiddenMatches) : filtered ? t("没有找到对话，换个关键词试试。") : (inbox ? hiddenConversations : hiddenBots) ? t("未连接的 Bot 已隐藏，勾选「显示未连接 Bot」即可查看。") : t("选择 Bot 开始新对话，或点击新建群组。")}</p>}
     </>}
     {actionError && <p className="error-text" role="alert">{actionError}</p>}
     {visible && menu && menuTarget && <DesktopMenu id={`${prefix}_actions`} label={isGroup(menuTarget) ? t("群组操作") : t("对话操作")} open point={menu.point} placement="down-start" trigger={trigger} close={() => setMenu(undefined)}>

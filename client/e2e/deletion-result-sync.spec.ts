@@ -53,7 +53,7 @@ for (const view of ["search", "files"] as const) for (const mode of ["duplicate"
       });
       const rows = view === "search" ? peer.locator(".search-results > button") : peer.locator(".conversation-file-row");
       if (view === "search") {
-        const input = peer.getByRole("textbox", { name: "搜索历史消息", exact: true });
+        const input = peer.getByRole("textbox", { name: "查找会话或搜索消息", exact: true });
         await input.fill("SHARED_DELETION_WITNESS"); await input.press("Enter");
       } else {
         await peer.getByRole("button", { name: "更多聊天操作", exact: true }).click();

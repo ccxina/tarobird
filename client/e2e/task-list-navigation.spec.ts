@@ -46,7 +46,7 @@ for (const phone of [false, true]) test(`${phone ? "phone" : "desktop"}: task-li
     await expect(dialog).toBeVisible(); await dialog.getByRole("button", { name: "关闭任务列表", exact: true }).click();
     await select(b.title); await select(a.title); await expect(dialog).toHaveCount(0);
     if (!phone) {
-      const search = page.getByRole("textbox", { name: "搜索历史消息", exact: true });
+      const search = page.getByRole("textbox", { name: "查找会话或搜索消息", exact: true });
       await search.fill("尚无历史的查找"); await search.press("Enter");
       await expect(page.locator(".search-results")).toBeVisible();
       await page.getByRole("button", { name: "关闭搜索", exact: true }).click();
