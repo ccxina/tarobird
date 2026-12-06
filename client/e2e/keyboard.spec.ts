@@ -706,3 +706,136 @@ for (const groupTitle of landscapeGroups) {
       .toContainEqual({ type: 'text', text: draft });
   });
 }
+
+androidLandscapeTest('short Android landscape keeps group input reachable through reconnect and history sync', async ({ page, androidIme: { hub, openChat, showKeyboard } }) => {
+  const landscape = { width: 850, height: 314 };
+  await page.setViewportSize({ width: 850, height: 560 });
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','示例助手','fixture',1),('beta','同步助手','fixture',1)");
+  const members = ['alpha', 'beta'];
+  const group = await hub.store.createConversation('owner', members, '横屏群聊同步验收', 'ime-notices-group', { type: 'group' });
+  const topic = await hub.store.createConversation('owner', members, '短屏同步话题', 'ime-notices-topic', { type: 'group', parentId: group.id });
+  const history = await hub.store.createConversation('owner', ['alpha'], '另一段待同步历史', 'ime-notices-history');
+  const old = await hub.store.publishBotMessage('alpha', { conversationId: history.id, blocks: [{ type: 'text', text: '初始历史' }] });
+  let release = () => {};
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await openChat(group.title);
+    await page.locator('.header-topic').tap();
+    await page.getByRole('dialog', { name: '群内话题', exact: true }).locator('.topic-directory-row').filter({ hasText: topic.title }).tap();
+    await expect(page.getByRole('heading', { name: topic.title, exact: true })).toBeVisible();
+    const shell = page.locator('.host-workspace:not([hidden]) .app-shell');
+    const input = shell.getByRole('textbox', { name: '消息', exact: true });
+    const send = shell.getByRole('button', { name: '发送消息', exact: true });
+    const historyStatus = shell.locator('.history-sync-status');
+    const offlineBanner = shell.locator('.offline-banner');
+    const noticeError = shell.locator('.conversation-notices .error-banner');
+    const draft = 'Draft before drop';
+    const edited = draft + ' offline';
+    const sent = () => hub.store.snapshot('owner', topic.id).then(snapshot => snapshot.messages.filter(message => message.authorType === 'user'));
+    const checkComposer = async (band: number, text: string) => {
+      await expect(input).toHaveValue(text);
+      await expect(input).toBeFocused();
+      await expect.poll(() => input.evaluate((element: HTMLTextAreaElement) => {
+        const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+        const x = rect.left + parseFloat(style.paddingLeft);
+        const lineY = rect.top + parseFloat(style.paddingTop) + parseFloat(style.lineHeight) / 2 - element.scrollTop;
+        const context = document.createElement('canvas').getContext('2d')!;
+        context.font = style.font;
+        const caretX = x + context.measureText(element.value.slice(0, element.selectionEnd)).width;
+        return document.elementFromPoint(rect.left + 12, rect.top + 5) === element
+          && document.elementFromPoint(x + 1, lineY) === element
+          && document.elementFromPoint(caretX, lineY) === element;
+      })).toBe(true);
+      await expect.poll(() => send.evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.width >= 44 && rect.height >= 44
+          && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      })).toBe(true);
+      await within(page, '.composer textarea,.composer-toolbar [aria-label="发送消息"]', 0, band);
+    };
+    const notice = shell.locator('.ime-notices-trigger');
+    const dialog = page.getByRole('dialog', { name: '会话提示', exact: true });
+    const closeNotice = async () => {
+      await dialog.getByRole('button', { name: '关闭会话提示', exact: true }).tap();
+      await expect(dialog).toHaveCount(0);
+      await input.tap();
+    };
+    await expect(shell.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
+    await expect(historyStatus).toHaveCount(0);
+    await input.tap();
+    await page.keyboard.insertText(draft);
+    await page.setViewportSize(landscape);
+    await showKeyboard(196);
+    await expect(shell).toHaveCSS('height', '118px');
+
+    await page.context().setOffline(true);
+    for (const peer of (hub as unknown as { clients: Set<{ ws: { terminate(): void } }> }).clients) peer.ws.terminate();
+    await expect(offlineBanner).toBeAttached();
+    await expect(noticeError).toBeAttached();
+    await expect(notice).toHaveAccessibleName(/会话提示 · (连接中|离线)/);
+    await expect(notice).toBeInViewport({ ratio: 1 });
+    await expect(offlineBanner).toBeHidden();
+    await expect(noticeError).toBeHidden();
+    await checkComposer(118, draft);
+    await notice.tap();
+    await expect(dialog.getByText(/已缓存的消息仍可阅读/)).toBeVisible();
+    await expect(dialog.getByRole('alert')).toBeVisible();
+    await closeNotice();
+    const editor = (await input.boundingBox())!;
+    await input.tap({ position: { x: editor.width - 12, y: 16 } });
+    await page.keyboard.insertText(' offline');
+    await checkComposer(118, edited);
+    expect(await sent()).toHaveLength(0);
+    for (let version = 2; version <= 90; version++) {
+      await hub.store.publishBotMessage('alpha', { id: old.id, conversationId: history.id, version, blocks: [{ type: 'text', text: `历史更新 ${version}` }] });
+    }
+    const original = hub.store.snapshotFrames.bind(hub.store);
+    hub.store.snapshotFrames = async function* (...args) {
+      for await (const frame of original(...args)) {
+        yield frame;
+        if (args[1] === history.id && frame.type === 'snapshot.message') await pause;
+      }
+    };
+
+    await page.context().setOffline(false);
+    await expect(historyStatus).toBeAttached({ timeout: 18000 });
+    await expect(notice).toHaveAccessibleName(/会话提示 · .*同步历史/);
+    await expect(historyStatus).toBeHidden();
+    await checkComposer(118, edited);
+
+    await showKeyboard(232);
+    await expect(shell).toHaveCSS('height', '82px');
+    await checkComposer(82, edited);
+    await notice.tap();
+    await expect(dialog.getByRole('progressbar')).toBeVisible();
+    await closeNotice();
+    await checkComposer(82, edited);
+
+    await showKeyboard(0);
+    await expect(shell).toHaveCSS('height', '314px');
+    await expect(notice).toBeHidden();
+    await expect(historyStatus).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await showKeyboard(274);
+    await expect(shell).toHaveCSS('height', '570px');
+    await expect(notice).toBeHidden();
+    await expect(historyStatus).toBeVisible();
+    await expect(input).toHaveValue(edited);
+
+    await page.setViewportSize(landscape);
+    await showKeyboard(196);
+    await expect(shell).toHaveCSS('height', '118px');
+    await input.tap();
+    await checkComposer(118, edited);
+    release();
+    await expect(historyStatus).toHaveCount(0);
+    await expect(notice).toHaveCount(0);
+    expect(await sent()).toHaveLength(0);
+    await send.tap();
+    await expect.poll(async () => (await sent()).flatMap(message => message.blocks)).toEqual([{ type: 'text', text: edited }]);
+    await expect(input).toHaveValue('');
+  } finally {
+    release();
+    await page.context().setOffline(false);
+  }
+});
