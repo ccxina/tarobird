@@ -2,6 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { GroupDiscussionView } from "../../src/client-protocol/group-discussion.js";
 import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots } from "./fixtures/mobile.js";
@@ -127,6 +128,97 @@ for (const phone of [false, true]) {
 
 test.describe("desktop", () => {
   test.use({ serviceWorkers: "block" });
+  for (const withSnapshot of [true, false]) {
+    test(`keeps member keys in the speaking order while details load (${withSnapshot ? "known labels" : "unknown label"})`, async ({ page }) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "group-order-labels-"));
+      const { hub, peer, group, member } = await fixture(root);
+      const secondPeer = await HubServer.start({ stateDir: path.join(root, "second-peer") });
+      const release = Promise.withResolvers<void>();
+      let closing = false;
+      try {
+        const secondHostName = "第二台远端";
+        const profile = await secondPeer.profile.read();
+        await secondPeer.profile.update({ name: secondHostName, revision: profile.revision });
+        await secondPeer.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('shared','远端助手','fixture',1)");
+        hub.crossHostGroups.registerPeer({ hostId: "second_peer", hostName: secondHostName, publicKey: secondPeer.auth.publicKey, url: secondPeer.url });
+        secondPeer.crossHostGroups.registerPeer({ hostId: "example_owner", hostName: "示例主机", publicKey: hub.auth.publicKey, url: hub.url });
+        await secondPeer.crossHostGroups.grantPeerBot(hub.auth.publicKey, "shared");
+        const other = await hub.crossHostGroups.addMember("owner", group.id, { hostId: "second_peer", botId: "shared" });
+        const keys = ["alpha", "beta", member.memberKey, other.memberKey];
+        const before = await hub.store.groupSettings("owner", group.id);
+        await hub.store.updateGroup("owner", group.id, {
+          title: group.title, botIds: group.botIds,
+          expectedTitle: before.group.title, expectedBotIds: before.group.botIds, expectedRevision: before.revision,
+          policy: { ...before.policy, mode: "sequential", botOrder: keys },
+        });
+        if (!withSnapshot) {
+          await page.route(url => url.pathname === `/api/conversations/${group.id}/discussion`, async route => {
+            if (route.request().method() !== "GET") return route.continue();
+            const response = await route.fetch();
+            const view: GroupDiscussionView | { unchanged: true } = await response.json();
+            if ("unchanged" in view || !view.remoteMembers) return route.fulfill({ response });
+            await route.fulfill({ response, json: { ...view, remoteMembers: view.remoteMembers.filter(row => row.memberKey !== other.memberKey) } });
+          });
+        }
+        const snapshot = await hub.crossHostGroups.getState("owner", group.id, false);
+        const members = withSnapshot
+          ? snapshot.members.map(row => row.memberKey === other.memberKey ? { ...row, nameSnapshot: "已核对的助手" } : row)
+          : snapshot.members.filter(row => row.memberKey !== other.memberKey);
+        let memberRequestStarted = false;
+        await page.route(url => url.pathname === `/api/groups/${group.id}/members`, async route => {
+          if (route.request().method() !== "GET") return route.continue();
+          memberRequestStarted = true;
+          await release.promise;
+          if (!closing) await route.fulfill({ json: { ...snapshot, members } });
+        });
+        await pairAndOpenGroup(page, hub, group.title);
+        await expect(page.getByRole("button", { name: "群聊方式与讨论状态" })).toContainText("轮流讨论");
+        const openSettings = () => page.getByRole("button", { name: "设置群聊方式", exact: true }).click();
+        await openSettings();
+        await expect.poll(() => memberRequestStarted).toBe(true);
+        const settings = page.getByRole("dialog", { name: "群组设置", exact: true });
+        const rows = settings.locator(".group-discussion-order > li");
+        const firstRemote = rows.filter({ has: page.getByText("示例远端", { exact: true }) });
+        const secondRemote = settings.locator(`.group-discussion-order > li[data-member="${other.memberKey}"]`);
+        const currentKeys = () => rows.evaluateAll(items => items.map(item => item.getAttribute("data-member")));
+        await expect(rows).toHaveCount(4);
+        if (withSnapshot) {
+          await expect(secondRemote).toContainText("远端助手");
+          await expect(secondRemote).toContainText(secondHostName);
+        } else {
+          await expect(secondRemote).toContainText("第 4 位成员 · 名称待确认");
+        }
+        await expect(firstRemote).toContainText("远端助手");
+        await expect(settings.locator(".group-discussion-order")).not.toContainText("shared");
+        const moveLabel = withSnapshot ? `上移 远端助手 · ${secondHostName}` : "上移 第 4 位成员 · 名称待确认";
+        await secondRemote.getByRole("button", { name: moveLabel, exact: true }).click();
+        const reordered = ["local:alpha", "local:beta", other.memberKey, member.memberKey];
+        await expect.poll(currentKeys).toEqual(reordered);
+        if (withSnapshot) {
+          release.resolve();
+          await expect(secondRemote).toContainText("已核对的助手");
+          await expect.poll(currentKeys).toEqual(reordered);
+        }
+        await settings.getByRole("button", { name: "保存", exact: true }).click();
+        await expect(settings).toHaveCount(0);
+        expect((await hub.store.groupSettings("owner", group.id)).policy.botOrder).toEqual(["alpha", "beta", other.memberKey, member.memberKey]);
+        if (!withSnapshot) {
+          release.resolve();
+          await openSettings();
+          await expect(settings.locator(".group-session-row")).toHaveCount(3);
+          await expect(secondRemote).toContainText("第 3 位成员 · 名称待确认");
+          await expect.poll(currentKeys).toEqual(reordered);
+        }
+      } finally {
+        closing = true;
+        release.resolve();
+        await page.close();
+        await Promise.all([hub.close(), peer.close(), secondPeer.close()]);
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("the default responder follows draft membership through removal, cancellation and save", async ({ page }) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "group-draft-members-"));
     const { hub, peer, group } = await fixture(root);

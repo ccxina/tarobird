@@ -53,6 +53,20 @@ describe("speaking order", () => {
     expect(unscheduledRemoteMembers(["alpha"], [member({}), remote]).map(value => value.memberKey)).toEqual([remote.memberKey]);
     expect(unscheduledRemoteMembers(["alpha", remote.memberKey], [member({}), remote])).toEqual([]);
   });
+
+  it("keeps same-Bot IDs separate across Hosts and leaves a missing display name unresolved", () => {
+    const second = "remote:second_peer:shared", unknown = "remote:third_peer:shared";
+    const speakers = groupSpeakers([second, unknown, remote.memberKey], undefined, () => "Local namesake", [
+      { memberKey: remote.memberKey, name: "Shared", hostName: "First peer" },
+      { memberKey: second, name: "Shared", hostName: "Second peer" },
+      { memberKey: unknown, name: " ", hostName: " " },
+    ]);
+    expect(speakers).toEqual([
+      { id: second, memberKey: second, name: "Shared", hostName: "Second peer", remote: true },
+      { id: unknown, memberKey: unknown, remote: true },
+      { id: remote.memberKey, memberKey: remote.memberKey, name: "Shared", hostName: "First peer", remote: true },
+    ]);
+  });
 });
 
 it("shows the scheduled speaker from the correct host when two Bots share an ID", () => {
