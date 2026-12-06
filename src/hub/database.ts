@@ -471,6 +471,12 @@ CREATE TABLE IF NOT EXISTS group_project_task_steps (
   stage TEXT NOT NULL CHECK(stage IN ('work','review','revision'))
 );
 CREATE INDEX IF NOT EXISTS group_project_steps_task ON group_project_task_steps(task_id);
+-- An ordinary quoted reply can continue one existing project review.
+CREATE TABLE IF NOT EXISTS group_project_review_resumes (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  handoff_id TEXT NOT NULL REFERENCES group_project_task_steps(handoff_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS group_project_review_resumes_handoff ON group_project_review_resumes(handoff_id);
 CREATE TABLE IF NOT EXISTS group_handoff_turns (
   input_message_id TEXT NOT NULL,
   speaker_key TEXT NOT NULL,

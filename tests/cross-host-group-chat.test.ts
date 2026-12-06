@@ -205,6 +205,76 @@ describe("Cross-host group chat, session-based members & Orca-style group settin
     }
   });
 
+  it("resumes a quoted remote review in its original task session after other work finishes", async () => {
+    const { a, b, group, addRemote } = await deliveryFixture();
+    const remote = await addRemote();
+    const reviews: { text: string; key: string | undefined }[] = [];
+    await connectBot(b.hub, b.stateDir, "bot_remote", "Remote", async turn => {
+      if (turn.text.includes("Kick off both tasks") && !turn.text.includes("Review the submitted work")) return { text: "[task] @Local Draft A.\n[task] @Local Draft B." };
+      if (turn.text.includes("SUBMISSION-B1")) return { text: "[revise] Add the test results." };
+      if (turn.text.includes("SUBMISSION-B2")) return { text: "B accepted." };
+      if (turn.text.includes("SUBMISSION-A") || turn.text.includes("Please finish this review")) {
+        reviews.push({ text: turn.text, key: turn.conversationKey });
+        if (turn.text.includes("Please finish this review")) {
+          const reference = /\[answer (gho_[a-z0-9]+)\]/.exec(turn.text)?.[1];
+          return { text: reference ? `[answer ${reference}] A accepted.` : "A appears accepted in chat." };
+        }
+        return { text: "[progress] Waiting for the go-ahead." };
+      }
+      reviews.push({ text: turn.text, key: turn.conversationKey });
+      return { text: "Ordinary chat." };
+    });
+    await connectBot(a.hub, a.stateDir, "bot_local", "Local", async turn => ({
+      text: turn.text.includes("Add the test results.") ? "SUBMISSION-B2"
+        : turn.text.includes('Assignment from "Remote": "Draft A."') ? "SUBMISSION-A" : "SUBMISSION-B1",
+    }));
+    const sibling = await a.hub.store.createConversation("owner", [], "Sibling", "sibling", { parentId: group.id });
+    const direct = await a.hub.store.createConversation("owner", ["bot_local"], "Private control", "private_control");
+    const note = (conversationId: string, text: string) => a.hub.store.sendMessage("owner", {
+      conversationId, clientMsgId: text, text, mentions: [], attachments: [],
+    });
+    await note(sibling.id, "SIBLING-ONLY");
+    await note(direct.id, "PRIVATE-ONLY");
+    await note(group.id, "PUBLIC-CRITERION");
+    const owner = await openOwnerSession(a.hub);
+    sockets.push(owner.ws);
+    const send = (clientMsgId: string, text: string, replyTo?: string) => owner.ws.send(JSON.stringify({
+      v: 1, type: "message.send", conversationId: group.id, clientMsgId, text, attachments: [], mentions: [remote.memberKey], replyTo,
+    }));
+    send("kickoff", "Kick off both tasks");
+    const rows = () => a.hub.store.db.all<{ id: string; status: string; brief: string; reply: string; stage: string }>(
+      `SELECT h.id,h.status,t.brief,q.answer_message_id AS reply,s.stage FROM group_handoffs h
+       JOIN group_project_task_steps s ON s.handoff_id=h.id JOIN group_project_tasks t ON t.id=s.task_id
+       LEFT JOIN group_remote_questions q ON q.id=h.question_id ORDER BY h.rowid`);
+    const parked = await waitFor(rows, list => {
+      const bReviews = list.filter(row => row.brief === "Draft B." && row.stage === "review");
+      return list.some(row => row.brief === "Draft A." && row.status === "progress")
+        && bReviews.length === 2 && bReviews[1]?.status === "answered";
+    });
+    const review = parked.find(row => row.status === "progress")!;
+    expect(parked.filter(row => row.stage === "revision")).toHaveLength(1);
+    send("chat", "What is the weather?");
+    await waitFor(() => reviews.find(row => row.text.includes("What is the weather?")), Boolean);
+    expect(reviews.at(-1)?.text).not.toContain("SUBMISSION-A");
+    expect(reviews.at(-1)?.key).not.toBe(reviews[0]?.key);
+    send("resume", "Please finish this review", review.reply);
+    const resumed = await waitFor(() => reviews.find(row => row.text.includes("Please finish this review")), Boolean);
+    expect(resumed?.key).toBe(reviews[0]?.key);
+    expect(resumed?.text).toContain("PUBLIC-CRITERION");
+    expect(resumed?.text).toContain("SUBMISSION-A");
+    expect(resumed?.text).toContain(`[answer ${review.id}]`);
+    for (const marker of ["SUBMISSION-B1", "SUBMISSION-B2", "SIBLING-ONLY", "PRIVATE-ONLY"]) {
+      expect(resumed?.text).not.toContain(marker);
+    }
+    const done = await waitFor(rows, list => list.find(row => row.id === review.id)?.status === "answered");
+    expect(done).toHaveLength(parked.length);
+    send("resume", "Please finish this review", review.reply);
+    send("repeat", "Please finish this review again", review.reply);
+    await waitFor(() => owner.frames.find(frame => frame.type === "error" && frame.requestId === "repeat"), Boolean);
+    expect(reviews.filter(row => row.text.includes("Please finish this review"))).toHaveLength(1);
+    expect(await rows()).toEqual(done);
+  }, 12_000);
+
   it.each([false, true])("keeps signed project mail in the direct FIFO without task fields (identity capability=%s)", async identity => {
     const { a, b, group, post, addRemote } = await deliveryFixture();
     let releaseDirect!: () => void, releaseFirst!: () => void;

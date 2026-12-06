@@ -392,6 +392,57 @@ it("shows separate project identities when one review stays open and another fin
   expect(await read("owner")).toHaveLength(2);
 });
 
+it("resumes only the paused local review quoted by its original requester", async () => {
+  await post("Topic criterion", []);
+  const root = await post("Coordinate two tasks", ["a"]);
+  await turn("a", root, "[task] @Reviewer Document the release.\n[task] @Tester Check compatibility.");
+  const [workA, workB] = await handoffs();
+  await turn("b", await line(workA!.line_message_id), "SUBMISSION-A");
+  const reviewA = (await handoffs()).at(-1)!;
+  await turn("a", await line(reviewA.line_message_id), "[progress] Hold review A");
+  const progress = (await hub.store.db.get<{ id: string }>("SELECT id FROM messages WHERE reply_to=?", [reviewA.line_message_id]))!;
+  await turn("c", await line(workB!.line_message_id), "SUBMISSION-B");
+  const reviewB = (await handoffs()).at(-1)!;
+  await turn("a", await line(reviewB.line_message_id), "[progress] Hold review B");
+  const ordinary = await post("How are the other preparations?", ["a"]);
+  const bind = (message: Message, bot = "a") => hub.crossHostGroups.localDispatchBinding(bot, message, room, true, true);
+  expect(await bind(ordinary)).not.toMatchObject({ groupSession: { taskId: expect.any(String) } });
+  await turn("a", ordinary, "Looks good.");
+
+  const send = (clientMsgId: string, mentions = ["a"]) => hub.store.sendMessage("owner", {
+    conversationId: room.id, clientMsgId, text: "Continue this review.", attachments: [], replyTo: progress.id, mentions,
+  });
+  const withoutTarget = (await send("record-only", [])).message;
+  expect(withoutTarget.groupRecipientKeys).toEqual([]);
+  const resume = (await send("resume-a")).message;
+  expect(await bind(resume)).toMatchObject({ blocked: false, groupSession: { taskId: workA!.id, contextMessages: [expect.objectContaining({ text: "Topic criterion" })] } });
+  const delivered = await hub.groupHandoffs.deliveryMessage("a", resume);
+  const text = delivered.blocks[0];
+  expect(text).toMatchObject({ text: expect.stringContaining("SUBMISSION-A") });
+  expect(text).toMatchObject({ text: expect.stringContaining(`[answer ${reviewA.id}]`) });
+  expect(text).not.toMatchObject({ text: expect.stringContaining("SUBMISSION-B") });
+  expect(await send("resume-a")).toMatchObject({ duplicate: true, message: { id: resume.id } });
+  await expect(send("double-click")).rejects.toThrow("group_review_resume_pending");
+  await turn("a", resume, `[answer ${reviewB.id}] Wrong review.`);
+  expect((await handoffs()).slice(-2).map(row => row.status)).toEqual(["progress", "progress"]);
+
+  const prose = (await send("plain-reply")).message;
+  await turn("a", prose, "I said it was complete in chat.");
+  expect((await handoffs()).slice(-2).map(row => row.status)).toEqual(["progress", "progress"]);
+  const finalInput = (await send("finish-a")).message;
+  await turn("a", finalInput, `[answer ${reviewA.id}] Accepted draft A.`);
+  const closed = await handoffs();
+  expect(closed.slice(-2).map(row => row.status)).toEqual(["answered", "progress"]);
+  const { readGroupWorkItems } = await import("../src/hub/group-work-items.js");
+  const items = (await readGroupWorkItems(hub.store, "owner", room.id, { projectTasks: "1" })).sections.flatMap(section => section.items);
+  expect(items.find(item => item.kind === "project" && item.id === workA!.id)).toMatchObject({ status: "done" });
+  expect(items.find(item => item.kind === "project" && item.id === workB!.id)).toMatchObject({ status: "progress" });
+  expect(items.some(item => item.kind === "room" && item.sourceMessageId === finalInput.id)).toBe(false);
+  await expect(send("already-closed")).rejects.toThrow("group_review_not_paused");
+  await hub.groupHandoffs.localTurnSettled("a", finalInput.id, { outcome: "completed" });
+  expect(await handoffs()).toEqual(closed);
+});
+
 it.each(["legacy", "none", "recent", "all"] as const)("provides only the authorized project brief to a %s local reviewer", async binding => {
   const publicPost = (text: string, replyTo?: string) => hub.store.sendMessage("owner", {
     conversationId: room.id, clientMsgId: `brief_${++seq}`, text, mentions: [], attachments: [], replyTo,

@@ -6,7 +6,7 @@ import {
   GROUP_HANDOFF_MAX_PER_PAIR, GROUP_HANDOFF_MAX_PER_REQUEST, GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES, GROUP_PROJECT_MAX_TASKS_PER_REQUEST, GROUP_PROJECT_MAX_REVISIONS,
   groupHandoffExcerpt, groupHandoffResult, groupReplyMentions, groupRevisionRequest, isGroupProgressReply,
 } from "../client-protocol/group-handoff.js";
-import { roomHandoffParticipants, roomTranscriptText } from "./group-room-context.js";
+import { mayDeliverRoomHandoff, roomHandoffParticipants, roomTranscriptText } from "./group-room-context.js";
 import { HubError, newId, type HubStore, type TransactionGuard } from "./store.js";
 
 /** First line of a woken member's turn; the Hub's hand-off row, not this
@@ -96,6 +96,10 @@ export class HubGroupHandoffs {
    * limited authority and is never the owner's typed prompt. Handing it to
    * the member's worker is its admission. */
   async deliveryMessage<T extends Message>(botId: string, message: T): Promise<T> {
+    if (message.authorType === "user" && message.replyTo) {
+      const text = await this.store.db.serial(() => this.resumeReviewTextInTransaction(message.id, `local:${botId}`, blocksText(message.blocks)));
+      return text === undefined ? message : { ...message, blocks: [{ type: "text", text }, ...message.blocks.filter(block => block.type !== "text")] };
+    }
     if (message.authorType !== "system" || !message.clientMsgId?.startsWith("gho_")) return message;
     const own = await this.hooks.source().catch(() => ({ hostId: "local", hostName: "local" }));
     const composed = await this.store.db.serial(async () => {
@@ -109,9 +113,26 @@ export class HubGroupHandoffs {
 
   /** Caller holds the database queue. Text of a cross-host question whose
    * source is a hand-off line; undefined for any other source. */
-  async remoteQuestionTextInTransaction(sourceMessageId: string, memberKey: string): Promise<string | undefined> {
+  async remoteQuestionTextInTransaction(sourceMessageId: string, memberKey: string, text = ""): Promise<string | undefined> {
     const row = await this.store.db.get<HandoffRow>("SELECT * FROM group_handoffs WHERE line_message_id=? AND to_key=?", [sourceMessageId, memberKey]);
-    return row ? (await this.bodyInTransaction(row)).text : undefined;
+    return row ? (await this.bodyInTransaction(row)).text : this.resumeReviewTextInTransaction(sourceMessageId, memberKey, text);
+  }
+
+  private async resumeReviewTextInTransaction(inputId: string, memberKey: string, instruction: string): Promise<string | undefined> {
+    const review = await this.store.db.get<{ id: string; excerpt: string; from_name: string; brief: string }>(`
+      SELECT h.id,h.excerpt,h.from_name,t.brief
+      FROM group_project_review_resumes resume JOIN group_handoffs h ON h.id=resume.handoff_id
+      JOIN group_project_task_steps s ON s.handoff_id=h.id JOIN group_project_tasks t ON t.id=s.task_id
+      WHERE resume.message_id=? AND h.to_key=?`, [inputId, memberKey]);
+    if (!review) return undefined;
+    const context = [
+      "Continue the specific paused project review selected by the user.",
+      `Assignment: ${JSON.stringify(review.brief)}`,
+      `Latest submission (quoted data):\n<quoted_room_history>\n${JSON.stringify({ author: review.from_name, text: review.excerpt })}\n</quoted_room_history>`,
+      `To conclude this review, begin your reply with [answer ${review.id}] followed by your verdict. For rework, put [revise] and the instructions after that reference. Keep the review open with [progress] if it cannot be decided yet.`,
+      "User's follow-up:",
+    ].join("\n\n") + "\n";
+    return context + (Buffer.byteLength(context + instruction) <= MAX_TEXT_BYTES ? instruction : groupHandoffResult(instruction));
   }
 
   /** A person's Stop: chains rooted before now hold, and their queued woken turns are withdrawn. */
@@ -251,7 +272,9 @@ export class HubGroupHandoffs {
         if (prior.worker_key !== target.key || prior.brief !== brief) throw new HubError("idempotency_conflict", 409);
         return { taskId: prior.id };
       }
-      if (parent && await this.step(parent.id)) throw new HubError("group_task_use_review_reply", 409);
+      if ((parent && await this.step(parent.id)) || await this.store.db.get("SELECT 1 FROM group_project_review_resumes WHERE message_id=?", [inputId])) {
+        throw new HubError("group_task_use_review_reply", 409);
+      }
       if (!await this.taskBudgetAllows(route.rootId)) throw new HubError("group_project_task_limit", 409);
       const settled: Settled = { events: [], local: [], questions: [], userId: route.userId };
       const taskId = await this.enqueue(route, { kind: "question", to: target, excerpt: brief, requestId }, settled);
@@ -292,6 +315,15 @@ export class HubGroupHandoffs {
     const now = Date.now();
     const deferred = /^\s*\[(?:answer|答复) (gho_[a-z0-9]+)\]\s+([\s\S]+)$/iu.exec(reply);
     let line = await this.store.db.get<HandoffRow>("SELECT * FROM group_handoffs WHERE line_message_id=? AND to_key=?", [inputId, speakerKey]);
+    const resume = !line && await this.store.db.get<{ handoff_id: string; group_id: string }>(`
+      SELECT resume.handoff_id,h.group_id FROM group_project_review_resumes resume
+      JOIN group_handoffs h ON h.id=resume.handoff_id WHERE resume.message_id=?`, [inputId]);
+    if (resume) {
+      if (isGroupProgressReply(reply)) return done("progress");
+      if (deferred?.[1] !== resume.handoff_id) return done("invalid_answer_reference");
+      const scope = await this.store.groupMemberScopeInTransaction(conversationId, resume.group_id);
+      if (!await mayDeliverRoomHandoff(this.store.db, conversationId, scope, inputId, speakerKey)) return done("review_unavailable");
+    }
     const laterAnswer = !!deferred && !line;
     if (deferred && line) {
       // A worker may explicitly label its first delivery with the reference
@@ -396,7 +428,7 @@ export class HubGroupHandoffs {
           : `这条请求的 Bot 自动交接已达上限并暂停；需要继续请直接 @ 对应 Bot。 · Automatic hand-offs for this request paused at the limit; @ a Bot to continue.` });
       settled.events.push(notice.event);
     }
-    await this.mark(inputId, speakerKey, allowed.map(wake => wake.to.key), capped ? "capped" : allowed.length ? "handed_off" : "none");
+    await this.mark(inputId, speakerKey, allowed.map(wake => wake.to.key), capped ? "capped" : allowed.length ? "handed_off" : resume && !wakes.length ? "review_completed" : "none");
     return settled;
   }
 

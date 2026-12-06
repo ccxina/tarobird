@@ -29,8 +29,9 @@ export function projectItemStatus(item: ProjectItem): string {
   }
 }
 
-export function GroupProjectItemDetail({ item, openMessage, checkDelivery }: {
+export function GroupProjectItemDetail({ item, openMessage, checkDelivery, reviewResumeAvailable }: {
   item: ProjectItem;
+  reviewResumeAvailable?: boolean;
   openMessage: (conversationId: string, messageId: string) => void;
   checkDelivery?: (conversationId: string, questionId: string) => Promise<boolean>;
 }) {
@@ -42,6 +43,7 @@ export function GroupProjectItemDetail({ item, openMessage, checkDelivery }: {
     catch { setRetry("error"); }
   };
   const stage = item.stage === "review" ? t("验收") : item.stage === "revision" ? t("返工") : t("执行");
+  const pausedReview = reviewResumeAvailable && item.stage === "review" && item.status === "progress" && item.replyMessageId;
   const show = (id: string) => openMessage(item.conversationId, id);
   return <div className="group-work-detail group-project-detail">
     <p className="group-work-request">{item.brief}</p>
@@ -59,6 +61,7 @@ export function GroupProjectItemDetail({ item, openMessage, checkDelivery }: {
     </div>
     {retry === "error" && <p role="alert">{t("核对或重试提问失败，请稍后重试。")}</p>}
     {retry === "checked" && <p role="status">{t("远端提问状态已更新")}</p>}
+    {pausedReview && <p>{t("发起人可打开本阶段回复，引用进度并仅选择验收人回复，以继续这项验收。")}</p>}
   </div>;
 }
 

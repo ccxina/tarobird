@@ -1584,6 +1584,8 @@ export class HubConnection {
       : frame.code === "group_discussion_start_required" ? t("此群按顺序讨论。请在输入框发起讨论，转发时只能选择一位 Bot 回复。")
       : frame.code === "group_retry_recipients_unknown" ? t("无法确认原消息的回复对象，请重新点名后发送。")
       : frame.code === "mention_forbidden" ? t("所选 Bot 不再可用或提及不明确，请重新选择回复的 Bot。")
+      : frame.code === "group_review_not_paused" ? t("这项验收当前无法继续，请查看最新事项。")
+      : frame.code === "group_review_resume_pending" ? t("已发送继续验收的请求，请等待验收人回复。")
       : frame.code === "group_reply_mode_changed" ? changedGroupReply()
       : frame.code === "group_parallel_client_update_required" ? t("此群已开启并行回复，请更新 App 后发送，或先指定回复的 Bot。")
       : frame.code === "group_designated_client_update_required" ? t("此群已开启指定 Bot 回复，请更新 App 后发送，或先 @ 指定回复的 Bot。")

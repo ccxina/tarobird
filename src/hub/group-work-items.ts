@@ -38,6 +38,7 @@ const groupWorkSql = (includeAttention: boolean) => `
     FROM visible_messages m
     WHERE m.author_type='user' AND m.bot_source_json IS NULL AND m.discussion_json IS NULL
       AND m.teamwork_context_json IS NULL AND m.forwarded_json IS NULL AND m.group_recipient_keys_json IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM group_project_review_resumes resume WHERE resume.message_id=m.id)
       AND (EXISTS (SELECT 1 FROM group_room_posts p WHERE p.message_id=m.id)
         OR json_array_length(m.group_recipient_keys_json)>0)
     UNION ALL
@@ -128,8 +129,11 @@ const groupWorkSql = (includeAttention: boolean) => `
         WHERE revision.task_id=task.id AND revision.stage='revision') AS revision,
       (SELECT reply.id FROM messages reply
         WHERE reply.conversation_id=latest.conversation_id AND reply.author_type='bot' AND reply.status='complete'
-          AND ((latest.to_key='local:'||reply.author_id AND reply.reply_to=latest.line_message_id) OR
-            reply.id=(SELECT answer_message_id FROM group_remote_questions WHERE id=latest.question_id))
+          AND ((latest.to_key='local:'||reply.author_id AND reply.bot_source_json IS NULL
+              AND reply.reply_to=COALESCE(resume.message_id,latest.line_message_id)) OR
+            reply.id=(SELECT answer_message_id FROM group_remote_questions q WHERE
+              (resume.message_id IS NULL AND q.id=latest.question_id) OR
+              (q.source_message_id=resume.message_id AND q.member_key=latest.to_key AND q.conversation_id=latest.conversation_id)))
           AND NOT EXISTS(SELECT 1 FROM message_deletions hide WHERE hide.message_id=reply.id AND hide.user_id=a.user_id)
         ORDER BY reply.created_at DESC,reply.id DESC LIMIT 1) AS reply_message_id,
       CASE
@@ -157,6 +161,9 @@ const groupWorkSql = (includeAttention: boolean) => `
     JOIN rooms room ON room.id=latest.conversation_id
     CROSS JOIN access a JOIN conversations owner ON owner.id=a.group_id
     LEFT JOIN group_remote_questions mail ON mail.id=latest.question_id
+    LEFT JOIN group_project_review_resumes resume ON resume.handoff_id=latest.id AND EXISTS (
+      SELECT 1 FROM group_handoff_turns turn WHERE turn.input_message_id=resume.message_id
+        AND turn.speaker_key=latest.to_key AND turn.outcome='review_completed')
     WHERE a.read_projects=1
   ),
   work AS (

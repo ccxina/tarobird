@@ -74,7 +74,7 @@ type GroupRoomRequest = { payload_hash: string; roster_hash: string; title: stri
 /** Caller of `questionText` holds the database queue. */
 export type GroupHandoffLink = {
   roomMemberNames(room: string, groupId: string, inputId: string): Promise<string[] | undefined>;
-  questionText(sourceMessageId: string, memberKey: string): Promise<string | undefined>;
+  questionText(sourceMessageId: string, memberKey: string, text: string): Promise<string | undefined>;
   answered(input: { conversationId: string; memberKey: string; sourceMessageId: string; text: string }): void;
 };
 
@@ -1216,6 +1216,10 @@ export class HubCrossHostGroups {
         [now, now, published.message.id, question.id],
       );
       if (input.taskOutcome) {
+        // A failed continuation must leave the existing review available to resume.
+        if (await this.store.db.get("SELECT 1 FROM group_project_review_resumes WHERE message_id=?", [question.source_message_id])) {
+          return { messageId: published.message.id, event: published.event, answered: undefined };
+        }
         const updated = await this.store.db.run(`UPDATE group_handoffs SET status=?, settled_at=? WHERE question_id=?
           AND id IN (SELECT handoff_id FROM group_project_task_steps) AND to_key=?`, [input.taskOutcome, now, question.id, question.member_key]);
         if (!updated.changes) throw new HubError("group_task_receipt_mismatch", 409);
@@ -1931,7 +1935,7 @@ export class HubCrossHostGroups {
     projectTasksCapable = false,
     botMessagesCapable = true,
     identityCapable = false,
-  ): Promise<{ blocked: true } | { blocked: false; peerProjectTask?: true; groupSession?: GroupLocalSessionDispatch; historyIncluded?: { scopeConversationId: string; memberKey: string; sessionId: string } }> {
+  ): Promise<{ blocked: true } | { blocked: false; peerProjectTask?: true; reviewResume?: true; groupSession?: GroupLocalSessionDispatch; historyIncluded?: { scopeConversationId: string; memberKey: string; sessionId: string } }> {
     if (conversation.type === "direct" && message.botSource && message.clientMsgId?.startsWith("gmail_")) {
       const hostName = identityCapable ? await this.localHostNameProvider() : undefined;
       const requestId = message.botSource.requestId;
@@ -1968,12 +1972,13 @@ export class HubCrossHostGroups {
         "SELECT * FROM group_session_members WHERE conversation_id=? AND member_key=? AND active=1",
         [scopeConvId, memberKey],
       );
-      if (message.authorType === "system" && !await mayDeliverRoomHandoff(this.store.db, conversation.id, scopeConvId, message.id, memberKey)) {
+      const task = message.authorType === "system" || message.replyTo ? await this.roomProjectStep(conversation.id, message.id, memberKey) : undefined;
+      const resume = task?.reviewResume ? { reviewResume: true as const } : {};
+      if ((message.authorType === "system" || task?.reviewResume) && !await mayDeliverRoomHandoff(this.store.db, conversation.id, scopeConvId, message.id, memberKey)) {
         return { blocked: true };
       }
-      const task = message.authorType === "system" ? await this.roomProjectStep(conversation.id, message.id, memberKey) : undefined;
       const includeRoomHistory = !task || task.stage === "work";
-      if (task && !botMessagesCapable) return { blocked: true };
+      if (task && (!botMessagesCapable || task.reviewResume && !projectTasksCapable)) return { blocked: true };
       const taskScope = projectTasksCapable && task ? { taskId: task.taskId } : undefined;
       const roomMembers = rosterCapable ? await this.handoffs?.roomMemberNames(conversation.id, conversation.parentId ?? conversation.id, message.id) : undefined;
       const recipient = hostName === undefined || !(roomMembers || message.authorType === "user") || message.forwardedFrom ? undefined
@@ -1998,10 +2003,10 @@ export class HubCrossHostGroups {
         )) return { blocked: true };
         const reader = message.authorType === "system" ? await this.roomContextReader(conversation.id, message.id, message.authorId) : message.authorId;
         const contextMessages = task?.stage === "review"
-          ? await this.reviewRoomContext(conversation.id, message.id, task.rootId, member.joined)
+          ? await this.reviewRoomContext(conversation.id, task.reviewLineId, task.rootId, member.joined)
           : includeRoomHistory && reader ? fitRoomContext(await unreadRoomContext(this.store.db, conversation.id, reader, message.id,
           { kind: "local", botId, memberKey, sessionId: conversation.id }, member.joined)) : [];
-        return contextMessages.length || roomMembers || taskScope ? { blocked: false, groupSession: {
+        return contextMessages.length || roomMembers || taskScope ? { blocked: false, ...resume, groupSession: {
           ...groupRoomSession(conversation), groupTitle: conversation.title,
           ...taskScope, ...(roomMembers ? { roomMembers } : {}), ...(projectTasksCapable && roomMembers && !task ? { projectAssignments: true as const } : {}), ...(contextMessages.length ? { contextMessages } : {}),
           ...(roomMember ? { roomMember } : {}),
@@ -2018,7 +2023,7 @@ export class HubCrossHostGroups {
       const historyBackfilled = Boolean(row.history_backfilled);
       const contextMessages = await this.contextForRoomTurn(message.authorId, conversation.id, scopeConvId, member, message.id, historyBackfilled, task);
       return {
-        blocked: false,
+        blocked: false, ...resume,
         groupSession: {
           sessionId: member.sessionId,
           sessionTitle: member.sessionTitle,
@@ -2257,7 +2262,7 @@ export class HubCrossHostGroups {
   }
 
   private async remoteTurnText(question: RemoteGroupQuestion, text: string): Promise<string> {
-    const handoff = await this.handoffs?.questionText(question.sourceMessageId, question.memberKey);
+    const handoff = await this.handoffs?.questionText(question.sourceMessageId, question.memberKey, text);
     const names = await this.handoffs?.roomMemberNames(question.conversationId, question.groupId, question.sourceMessageId);
     const body = handoff ?? text;
     if (!names?.length) return body;
@@ -2274,16 +2279,18 @@ export class HubCrossHostGroups {
 
   /** The Hub owns the task step and its original request. */
   private roomProjectStep(room: string, sourceId: string, memberKey: string) {
-    return this.store.db.get<{ taskId: string; stage: "work" | "review" | "revision"; rootId: string }>(
-      `SELECT s.task_id AS taskId,s.stage,h.root_message_id AS rootId FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id
-       WHERE h.line_message_id=? AND h.to_key=? AND h.conversation_id=?`, [sourceId, memberKey, room]);
+    return this.store.db.get<{ taskId: string; stage: "work" | "review" | "revision"; rootId: string; reviewLineId: string; reviewResume: number }>(
+      `SELECT s.task_id AS taskId,s.stage,h.root_message_id AS rootId,h.line_message_id AS reviewLineId,(h.line_message_id!=?) AS reviewResume
+       FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id
+       WHERE h.id=COALESCE((SELECT handoff_id FROM group_project_review_resumes WHERE message_id=?),
+         (SELECT id FROM group_handoffs WHERE line_message_id=?)) AND h.to_key=? AND h.conversation_id=?`, [sourceId, sourceId, sourceId, memberKey, room]);
   }
 
   private async contextForRoomTurn(userId: string, room: string, scope: string, member: GroupMemberSession, sourceId: string, backfilled: boolean,
-    task?: { stage: "work" | "review" | "revision"; rootId: string }) {
+    task?: { stage: "work" | "review" | "revision"; rootId: string; reviewLineId: string }) {
     if (task?.stage === "revision") return [];
     if (task?.stage !== "review") return this.contextForMember(userId, room, scope, member, sourceId, backfilled);
-    return this.reviewRoomContext(room, sourceId, task.rootId, await this.roomJoinSequence(room, scope, member), member, room !== scope ? member.joinedAt : 0);
+    return this.reviewRoomContext(room, task.reviewLineId, task.rootId, await this.roomJoinSequence(room, scope, member), member, room !== scope ? member.joinedAt : 0);
   }
 
   private async reviewRoomContext(room: string, sourceId: string, rootId: string, joined: number, member?: GroupMemberSession, inheritedJoinAt = 0) {
@@ -2583,14 +2590,12 @@ export class HubCrossHostGroups {
       }
       // Start the request before releasing the DB queue so Stop cannot commit
       // between the stop check and dispatch. The network wait is outside it.
-      const step = !options?.legacy && await this.store.db.get<{ taskId: string }>(
-        `SELECT s.task_id AS taskId FROM group_project_task_steps s JOIN group_handoffs h ON h.id=s.handoff_id
-          WHERE h.line_message_id=? AND h.question_id=?`, [current.sourceMessageId, current.id]);
+      const step = options?.legacy ? undefined : await this.roomProjectStep(current.conversationId, current.sourceMessageId, current.memberKey);
       const request = this.callPeer(peer, "POST", step ? "/api/group-mail/task" : "/api/group-mail/deliver",
         step ? { taskId: step.taskId, delivery: boundedPayload } : boundedPayload).then(
         response => ({ response }), error => ({ failure: groupMailConnectionFailure(error, question.hostName) }),
       );
-      return { request, task: !!step };
+      return { request, task: !!step, reviewResume: !!step?.reviewResume };
     });
     if (delivery.current) return delivery.current;
     const result = await delivery.request;
@@ -2599,7 +2604,7 @@ export class HubCrossHostGroups {
       return this.recordQuestionOutcome(question, result.failure.status, result.failure.error, { validate });
     }
     const { response } = result;
-    if (delivery.task && response.status === 404 && (response.json as { error?: string } | null)?.error === "not_found") {
+    if (delivery.task && !delivery.reviewResume && response.status === 404 && (response.json as { error?: string } | null)?.error === "not_found") {
       // The old peer rejected the new route before admission. Recheck Stop
       // and membership and keep the original request ID on its legacy route.
       return this.postPeerQuestion(peer, question, payload, backfillScope, { ...options, legacy: true });
