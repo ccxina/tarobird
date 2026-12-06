@@ -129,10 +129,18 @@ export function speedTierLabel(tier: SpeedTierId, tiers?: readonly SpeedTierOpti
   }
 }
 
-export function speedTriggerSummary(data: SpeedSettings | undefined): { label: string; tone: "off" | "active" | "lower" | "fallback" } {
+/** Claude answers whether Fast applies only on a running turn, so a saved tier it has not confirmed is pending. */
+function isPendingClaudeTier(data: SpeedSettings): boolean {
+  return data.engine === "claude" && data.effectiveStatus === "unverified" && Boolean(data.effective) && data.effective !== "default";
+}
+
+export function speedTriggerSummary(data: SpeedSettings | undefined): { label: string; tone: "off" | "active" | "lower" | "fallback" | "pending" } {
   if (!data) return { label: t("速度"), tone: "off" };
   if (data.effectiveStatus === "fallback") {
     return { label: t("已回退"), tone: "fallback" };
+  }
+  if (isPendingClaudeTier(data)) {
+    return { label: t("{0} 待确认", speedTierLabel(data.effective, data.tiers)), tone: "pending" };
   }
   if (data.effectiveStatus === "active" || (data.effectiveStatus === "unverified" && data.effective && data.effective !== "default")) {
     const label = speedTierLabel(data.effective, data.tiers);
@@ -197,6 +205,8 @@ function localizedSpeedReason(data: SpeedSettings): string | undefined {
       return formatReasonWithNativeCode(t("加速档位正在冷却中，暂时回退到标准速度。"), data.reason);
     case "worker_deferred":
       return t("新速度设置已保存，将在当前运行或后台任务结束后生效。");
+    case "no_live_session":
+      return t("设置已保存，尚无运行中会话确认；下一轮任务开始时由引擎确认是否生效。");
     case "session_fallback":
       return formatReasonWithNativeCode(t("原生会话未激活所选加速档位，当前按标准速度运行。"), data.reason);
     default:
@@ -442,7 +452,9 @@ export function ComposerSpeedButton({
 
   useEffect(() => {
     if (saved && data) {
-      setNotice(t("速度模式已更新为 {0}", speedTierLabel(data.effective, data.tiers)));
+      setNotice(isPendingClaudeTier(data)
+        ? t("速度模式已保存为 {0}，待引擎确认是否生效", speedTierLabel(data.effective, data.tiers))
+        : t("速度模式已更新为 {0}", speedTierLabel(data.effective, data.tiers)));
     }
   }, [saved, data]);
 

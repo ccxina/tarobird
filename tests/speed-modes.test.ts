@@ -25,7 +25,7 @@ import {
   resetModelDiscoveryCacheForTest,
 } from "../src/runtime/cli-model-discovery.js";
 import { resetOmpModelDiscoveryForTest } from "../src/runtime/omp-model-discovery.js";
-import { speedSettings } from "../src/runtime/speed-settings.js";
+import { speedSettings, type SpeedSessionBridge } from "../src/runtime/speed-settings.js";
 import { withFileMutex } from "../src/state/file-mutex.js";
 import { HubServer } from "../src/hub/server.js";
 import { deviceProof, hashSecret } from "../src/hub/auth.js";
@@ -472,6 +472,173 @@ describe("Claude Code adapters native fastMode delivery", () => {
         effective: "default",
         effectiveStatus: "off",
       });
+    } finally {
+      adapter.destroy();
+    }
+  });
+
+  it("follows result-frame Fast state after system/init, keeps it when a result omits it, and keeps an opted-in refusal after the process ends", async () => {
+    const dir = await makeTempDir("claude-speed-result-");
+    const configPath = path.join(dir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "claude", model: "opus", approvalMode: "bypass", claudeFastMode: true }), "utf8");
+
+    // Per-turn native frames: [init fast state, init reason, result fast state, result reason]; undefined = field absent.
+    type Turn = { init?: string; initReason?: string; result?: string; resultReason?: string };
+    let turn: Turn = {};
+    let sessionCounter = 0;
+    const adapter = new ClaudeStreamAdapter("claude", {
+      workspacePath: dir,
+      configPath,
+      idleSweepIntervalMs: 0,
+      historyHelper: null,
+      spawnFn: ((_cmd: string, args: string[]) => {
+        const resumed = args.indexOf("-r");
+        const sessionId = resumed >= 0 ? args[resumed + 1]! : `claude_fast_${++sessionCounter}`;
+        const proc = createFakeProcess();
+        let buf = "";
+        proc.stdin.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line || (JSON.parse(line) as { type?: string }).type !== "user") continue;
+            proc.stdout.write(JSON.stringify({
+              type: "system", subtype: "init", session_id: sessionId, model: "claude-opus-5-5",
+              ...(turn.init ? { fast_mode_state: turn.init } : {}),
+              ...(turn.initReason ? { fast_mode_disabled_reason: turn.initReason } : {}),
+            }) + "\n");
+            proc.stdout.write(JSON.stringify({
+              type: "assistant", session_id: sessionId,
+              message: { id: `m${Math.random()}`, role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "OK" }] },
+            }) + "\n");
+            proc.stdout.write(JSON.stringify({
+              type: "result", subtype: "success", session_id: sessionId, result: "OK",
+              usage: { speed: turn.result === "on" ? "fast" : "standard", service_tier: "standard" },
+              ...(turn.result ? { fast_mode_state: turn.result } : {}),
+              ...(turn.resultReason ? { fast_mode_disabled_reason: turn.resultReason } : {}),
+            }) + "\n");
+          }
+        });
+        return proc;
+      }) as never,
+    });
+
+    try {
+      // Native evidence from the 2.1.337 report: init answered "on" before the account check, the result said off.
+      turn = { init: "on", result: "off", resultReason: "extra_usage_disabled" };
+      const first = await adapter.sendUserMessage("tarobot-fast-a", { text: "hi", files: [] });
+      expect(await adapter.getSpeedState(first.sessionId)).toMatchObject({
+        live: true, configured: "fast", fastModeState: "off", fastModeDisabledReason: "extra_usage_disabled", effective: "default", effectiveStatus: "fallback",
+      });
+
+      // A result without the fields does not erase the earlier answer.
+      turn = {};
+      await adapter.sendUserMessage(first.sessionId!, { text: "again", files: [] });
+      expect(await adapter.getSpeedState(first.sessionId)).toMatchObject({ fastModeState: "off", fastModeDisabledReason: "extra_usage_disabled", effectiveStatus: "fallback" });
+
+      // A conversation with no running process sees the kept refusal, not a confirmation.
+      expect(await adapter.getSpeedState("claude_conversation_without_process")).toEqual({
+        live: false, model: "claude-opus-5-5", configured: "fast", fastModeState: "off", fastModeDisabledReason: "extra_usage_disabled",
+      });
+      expect(await adapter.getSpeedState(undefined)).toMatchObject({ live: false, fastModeState: "off" });
+
+      // An unsettled init answer is not kept as the account's answer.
+      turn = { init: "off", initReason: "pending" };
+      const pending = await adapter.sendUserMessage("tarobot-fast-b", { text: "hi", files: [] });
+      expect(await adapter.getSpeedState(pending.sessionId)).toMatchObject({ fastModeState: "off", fastModeDisabledReason: "pending" });
+      expect(await adapter.getSpeedState(undefined)).toMatchObject({ fastModeDisabledReason: "extra_usage_disabled" });
+
+      // Recovery: a turn whose result reports Fast on replaces the kept refusal.
+      turn = { init: "off", initReason: "extra_usage_disabled", result: "on" };
+      await adapter.sendUserMessage(pending.sessionId!, { text: "credits on", files: [] });
+      expect(await adapter.getSpeedState(pending.sessionId)).toMatchObject({ fastModeState: "on", effective: "fast", effectiveStatus: "active" });
+      expect(await adapter.getSpeedState(undefined)).toEqual({ live: false, model: "claude-opus-5-5", configured: "fast", fastModeState: "on" });
+
+      // The kept answer expires instead of outliving a login or plan change.
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 5 * 60_000);
+      try {
+        expect(await adapter.getSpeedState(undefined)).toBeNull();
+      } finally {
+        clock.mockRestore();
+      }
+    } finally {
+      adapter.destroy();
+    }
+  });
+
+  it("leaves an active Fast reading when Claude reports cooldown, shows the cooldown fallback, and returns to active after it", async () => {
+    const dir = await makeTempDir("claude-speed-cooldown-");
+    const configPath = path.join(dir, "config.json");
+    // Full model id: with discovery off there is no catalog to resolve an alias against the observed model.
+    await writeFile(configPath, JSON.stringify({ engine: "claude", model: "claude-opus-5-5", approvalMode: "bypass", claudeFastMode: true }), "utf8");
+    let resultState: string | undefined = "on";
+    const adapter = new ClaudeStreamAdapter("claude", {
+      workspacePath: dir,
+      configPath,
+      idleSweepIntervalMs: 0,
+      historyHelper: null,
+      spawnFn: (() => {
+        const proc = createFakeProcess();
+        proc.stdin.on("data", (chunk: Buffer) => {
+          if (!chunk.toString("utf8").includes('"type":"user"')) return;
+          proc.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "claude_cool", model: "claude-opus-5-5", fast_mode_state: "on" }) + "\n");
+          proc.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "claude_cool", result: "OK", ...(resultState ? { fast_mode_state: resultState } : {}) }) + "\n");
+        });
+        return proc;
+      }) as never,
+    });
+    const live = async () => (await adapter.getSpeedState("claude_cool"))!;
+    const menu = async () => {
+      const read = await speedSettings(dir, "claude", 0, { env: { TAROBOT_MODEL_DISCOVERY: "0" }, sessionBridge: { getSpeedState: live } });
+      if (!read.ok) throw new Error(read.error);
+      return read.settings;
+    };
+    try {
+      await adapter.sendUserMessage("tarobot-cool", { text: "hi", files: [] });
+      expect(await menu()).toMatchObject({ effective: "fast", effectiveStatus: "active", liveObserved: true });
+
+      // Native on -> cooldown (rate-limit pause): the menu must leave "Fast in effect" and reuse the cooldown text.
+      resultState = "cooldown";
+      await adapter.sendUserMessage("claude_cool", { text: "again", files: [] });
+      expect(await live()).toMatchObject({ live: true, fastModeState: "off", fastModeDisabledReason: "cooldown", effective: "default", effectiveStatus: "fallback" });
+      expect(await menu()).toMatchObject({ configured: "fast", effective: "default", effectiveStatus: "fallback", reasonCode: "cooldown", reason: "cooldown" });
+      // A temporary pause is not kept as the account's answer for conversations without a process.
+      expect(await adapter.getSpeedState(undefined)).toMatchObject({ live: false, fastModeState: "on" });
+
+      // Cooldown over: the next result reports on again.
+      resultState = "on";
+      await adapter.sendUserMessage("claude_cool", { text: "later", files: [] });
+      expect(await menu()).toMatchObject({ effective: "fast", effectiveStatus: "active" });
+    } finally {
+      adapter.destroy();
+    }
+  });
+
+  it("does not keep the Fast answer of a process launched without the Fast opt-in", async () => {
+    const dir = await makeTempDir("claude-speed-no-optin-");
+    const configPath = path.join(dir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "claude", model: "opus", approvalMode: "bypass" }), "utf8");
+    const adapter = new ClaudeStreamAdapter("claude", {
+      workspacePath: dir,
+      configPath,
+      idleSweepIntervalMs: 0,
+      historyHelper: null,
+      spawnFn: (() => {
+        const proc = createFakeProcess();
+        proc.stdin.on("data", (chunk: Buffer) => {
+          if (!chunk.toString("utf8").includes('"type":"user"')) return;
+          proc.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "claude_std", model: "claude-opus-5-5", fast_mode_state: "off", fast_mode_disabled_reason: "free" }) + "\n");
+          proc.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "claude_std", result: "OK", fast_mode_state: "off", fast_mode_disabled_reason: "free" }) + "\n");
+        });
+        return proc;
+      }) as never,
+    });
+    try {
+      await adapter.sendUserMessage("tarobot-std", { text: "hi", files: [] });
+      expect(await adapter.getSpeedState("claude_std")).toMatchObject({ live: true, configured: "", fastModeState: "off" });
+      expect(await adapter.getSpeedState(undefined)).toBeNull();
     } finally {
       adapter.destroy();
     }
@@ -1153,6 +1320,74 @@ rl.on("line", (line) => {
       patch: { revision: legacyRead.settings.revision, tier: "default" },
     });
     expect(legacyTurnOff.ok).toBe(true);
+  });
+
+  it("never reports cold Claude Fast as active: available stays unverified, a native refusal disables it with a readable reason", async () => {
+    const dir = await makeTempDir("speed-claude-cold-");
+    const fakeClaude = await writeExecutableScript(dir, "fake-claude.mjs", `#!/usr/bin/env node
+import readline from "node:readline";
+const reason = process.env.FAKE_CLAUDE_REASON || "sdk_opt_in_required";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {
+      fast_mode_state: "off",
+      fast_mode_disabled_reason: reason,
+      models: [
+        { value: "default", displayName: "Default", resolvedModel: "claude-opus-5-5", supportsFastMode: true, supportedEffortLevels: ["high"] },
+        { value: "opus", displayName: "Opus 5.5", resolvedModel: "claude-opus-5-5", supportsFastMode: true, supportedEffortLevels: ["high"] },
+        { value: "sonnet", displayName: "Sonnet 5.5", resolvedModel: "claude-sonnet-5-5", supportsFastMode: true, supportedEffortLevels: ["high"] },
+      ],
+    } } }));
+  }
+});
+`);
+    const env = { ...process.env, TAROBOT_MODEL_DISCOVERY: "1", CLAUDE_EXECUTABLE: fakeClaude };
+    const config = (value: Record<string, unknown>) => writeFile(path.join(dir, "config.json"), JSON.stringify({ engine: "claude", model: "opus", ...value }), "utf8");
+    const read = async (sessionBridge?: SpeedSessionBridge, readEnv: NodeJS.ProcessEnv = env) => {
+      const result = await speedSettings(dir, "claude", 0, { env: readEnv, ...(sessionBridge ? { sessionBridge } : {}) });
+      if (!result.ok) throw new Error(result.error);
+      return result.settings;
+    };
+
+    // Available path: Fast selected, no running process -> saved but unverified, never "active"; still selectable.
+    await config({ claudeFastMode: true });
+    const cold = await read();
+    expect(cold).toMatchObject({ configured: "fast", effective: "fast", effectiveStatus: "unverified", reasonCode: "no_live_session", capabilitySource: "cli_catalog" });
+    expect(cold.liveObserved).toBeUndefined();
+    expect(cold.tiers.find(t => t.id === "fast")).toMatchObject({ eligible: true });
+    // A kept native acceptance from another conversation is not this conversation's confirmation either.
+    const keptOn = await read({ getSpeedState: async () => ({ live: false, model: "claude-opus-5-5", configured: "fast", fastModeState: "on" }) });
+    expect(keptOn).toMatchObject({ effectiveStatus: "unverified", reasonCode: "no_live_session" });
+    // Only this conversation's running process confirms it.
+    const live = await read({ getSpeedState: async () => ({ live: true, model: "claude-opus-5-5", configured: "fast", effective: "fast", effectiveStatus: "active", fastModeState: "on" }) });
+    expect(live).toMatchObject({ effectiveStatus: "active", liveObserved: true, capabilitySource: "live_session" });
+
+    // Disabled path: Claude refused Fast on a real turn (extra_usage_disabled) and that process has ended.
+    const refusal = { live: false as const, model: "claude-opus-5-5", configured: "fast" as const, fastModeState: "off" as const, fastModeDisabledReason: "extra_usage_disabled" };
+    const refused = await read({ getSpeedState: async () => refusal });
+    expect(refused).toMatchObject({ configured: "fast", effective: "default", effectiveStatus: "fallback", reasonCode: "billing_unavailable", reason: "extra_usage_disabled" });
+    expect(refused.tiers.find(t => t.id === "fast")).toMatchObject({ eligible: false, reason: "extra_usage_disabled" });
+    // Re-enabling from Standard is refused with the native reason; turning Fast off still works.
+    await config({ claudeFastMode: false });
+    const standard = await read({ getSpeedState: async () => refusal });
+    expect(standard).toMatchObject({ effectiveStatus: "off", reasonCode: "billing_unavailable" });
+    await expect(speedSettings(dir, "claude", 0, { env, sessionBridge: { getSpeedState: async () => refusal }, patch: { revision: standard.revision, tier: "fast" } }))
+      .resolves.toEqual({ ok: false, error: "speed_unsupported", detail: "extra_usage_disabled" });
+    expect(JSON.parse(await readFile(path.join(dir, "config.json"), "utf8")).claudeFastMode).toBe(false);
+    // A refusal kept for another model does not decide this one.
+    await config({ claudeFastMode: true });
+    const otherModel = await read({ getSpeedState: async () => ({ ...refusal, model: "claude-sonnet-5-5" }) });
+    expect(otherModel).toMatchObject({ effectiveStatus: "unverified", reasonCode: "no_live_session" });
+
+    // The handshake's own native account answers block Fast with their native meaning.
+    for (const [reason, reasonCode] of [["free", "billing_unavailable"], ["preference", "org_disabled"], ["model_not_allowed", "model_unsupported"]] as const) {
+      resetModelDiscoveryCacheForTest();
+      const blocked = await read(undefined, { ...env, FAKE_CLAUDE_REASON: reason });
+      expect(blocked, reason).toMatchObject({ effective: "default", effectiveStatus: "fallback", reasonCode });
+      expect(blocked.tiers.find(t => t.id === "fast")?.eligible, reason).toBe(false);
+    }
   });
 
   it("handles OMP 19.4.1 catalog cost multipliers, conversation scoping, and unsupported DeepSeek models", async () => {

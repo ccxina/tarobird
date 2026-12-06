@@ -336,7 +336,10 @@ test("desktop chat speed control enforces cost disclosure, preserves model/effor
     await speedMenu.locator('[data-tier="fast"]').click();
     await expect(speedMenu.getByRole("region", { name: "确认额外消耗", exact: true })).toContainText("prompt cache");
     await speedMenu.getByRole("button", { name: "确认启用 Fast", exact: true }).click();
-    await expect(speedBtn).toHaveAccessibleName("速度模式：Fast");
+    // No running Claude process has confirmed Fast yet: the entry and the panel both say pending, not in effect.
+    await expect(speedBtn).toHaveAccessibleName("速度模式：Fast 待确认");
+    await expect(speedBtn).toHaveClass(/is-pending/);
+    await expect(speedMenu).toContainText("已配置：Fast（待引擎确认）");
     expect(await f.config("claudebot")).toMatchObject({
       model: "opus",
       effort: "high",
@@ -446,6 +449,23 @@ test("mobile chat provides 1-tap header speed control and Chat Actions entry wit
     await expect(dialog).toContainText("当前生效：标准（默认）");
     await dialog.getByRole("button", { name: "关闭速度模式", exact: true }).click();
     await expect(mobileSpeedBtn).toHaveAccessibleName("速度模式：标准");
+
+    // 2b. Claude Fast saved with no running process: header entry and dialog say pending, never "in effect".
+    await page.getByRole("button", { name: "打开会话列表", exact: true }).click();
+    await selectConversation(page, f.claudeChat.title);
+    await expect(mobileSpeedBtn).toHaveAccessibleName("速度模式：标准");
+    await mobileSpeedBtn.click();
+    await dialog.locator('[data-tier="fast"]').click();
+    await dialog.getByRole("button", { name: "确认启用 Fast", exact: true }).click();
+    await expect(dialog).toContainText("已配置：Fast（待引擎确认）");
+    await expect(dialog).not.toContainText("当前生效：Fast");
+    await dialog.getByRole("button", { name: "关闭速度模式", exact: true }).click();
+    await expect(mobileSpeedBtn).toHaveAccessibleName("速度模式：Fast 待确认");
+    await expect(mobileSpeedBtn).toContainText("Fast 待确认");
+    await expect(mobileSpeedBtn).toHaveClass(/is-pending/);
+    await page.setViewportSize({ width: 320, height: 568 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    await page.setViewportSize({ width: 390, height: 844 });
 
     // 3. Unsupported engine (Kimi) on mobile: NO header speed trigger and NO "速度模式" action row!
     await page.getByRole("button", { name: "打开会话列表", exact: true }).click();
