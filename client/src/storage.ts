@@ -1,6 +1,5 @@
 import { workbenchHostCopyLinkSchema, type WorkbenchHostCopyLink } from "../../src/client-protocol/workbench-host-copy.js";
 import { createDesignBackup, type DesignBackupContent } from "./workbench-design-backup.js";
-import { WATCH_MAX_RECEIPTS, WATCH_RETENTION, parseWatchDelivery, watchCommandSchema, watchDeliveryKey, watchDeliveryID, watchIdentityOwner, type WatchDelivery, type WatchEnqueue } from "./apple-watch-contract.js";
 import { isRecordedVoiceFile, markRecordedVoiceFile } from "./voice-recording-marker.js";
 import { isGeneratedVoiceFilename } from "../../src/client-protocol/voice-presentation.js";
 import { clearAttachmentDiskCache } from "./attachment-disk-cache.js";
@@ -2162,41 +2161,11 @@ export class ClientCache {
     const entry = { id, order, frame };
     await outbox.put(entry); return entry;
   }
-  async enqueue(frame: ClientFrame, designComments?: { identity: Identity; userId: string; draft: WorkbenchDraft }, watch?: WatchEnqueue): Promise<void> {
+  async enqueue(frame: ClientFrame, designComments?: { identity: Identity; userId: string; draft: WorkbenchDraft }): Promise<void> {
     const id = "clientMsgId" in frame ? frame.clientMsgId : "clientActionId" in frame ? frame.clientActionId : undefined;
     if (!id) throw new Error("frame_not_queueable");
     const tx = await this.write(["outbox", "settings", ...(designComments ? ["workbenchDesign" as const] : [])]), settings = tx.objectStore("settings");
     try {
-      if (watch) {
-        if (frame.type !== "message.send" && frame.type !== "interaction.submit") throw new Error("watch_command_invalid");
-        const command = watchCommandSchema.parse(watch.command), current = await settings.get("identity") as Identity | undefined;
-        if (!current || watchIdentityOwner(current) !== watchIdentityOwner(watch.identity) || !watch.userId
-          || watchDeliveryID(frame) !== command.id || !("conversationId" in frame) || frame.conversationId !== command.conversationId
-          || !["sendMessage", "answerQuestion"].includes(command.kind) || (command.kind === "sendMessage") !== (frame.type === "message.send")) throw new Error("watch_identity_changed");
-        const key = watchDeliveryKey(id), raw = await settings.get(key), existing = parseWatchDelivery(raw);
-        if (raw !== undefined) {
-          if (!existing || existing.identityOwner !== watchIdentityOwner(current) || existing.userId !== watch.userId
-            || networkCanonical(existing.command) !== networkCanonical(command) || networkCanonical(existing.frame) !== networkCanonical(frame)) throw new Error("watch_command_immutable");
-          // A retry cannot recreate an ACKed or manually removed phone request.
-          await tx.done; return;
-        }
-        const prefix = "appleWatch:delivery:", now = Date.now();
-        const keys = await settings.getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff"));
-        const retained: { key: string; value: WatchDelivery }[] = [];
-        for (const savedKey of keys) {
-          const value = parseWatchDelivery(await settings.get(savedKey));
-          if (!value || now - value.command.createdAt >= WATCH_RETENTION) await settings.delete(savedKey);
-          else retained.push({ key: savedKey, value });
-        }
-        if (retained.length >= WATCH_MAX_RECEIPTS) {
-          const terminal = retained.filter(item => item.value.state !== "phoneAccepted").sort((a, b) => a.value.updatedAt - b.value.updatedAt);
-          const excess = retained.length - WATCH_MAX_RECEIPTS + 1;
-          if (terminal.length < excess) throw new Error("watch_receipts_full");
-          for (const item of terminal.slice(0, excess)) await settings.delete(item.key);
-        }
-        const receipt: WatchDelivery = { version: 1, command, frame, identityOwner: watchIdentityOwner(current), userId: watch.userId, state: "phoneAccepted", updatedAt: now };
-        await settings.put(JSON.stringify(receipt), key);
-      }
       const raw = await settings.get(diffReviewReceiptKey(id));
       if (raw !== undefined) {
         const receipt = diffReviewReceiptSchema.parse(JSON.parse(raw as string)), identity = await settings.get("identity") as Identity | undefined;
@@ -2282,7 +2251,7 @@ export class ClientCache {
     }
     await settings.delete(diffReviewReceiptKey(id)); return receipt.scope;
   }
-  private async removeOutbox(id: string, failedOnly = false, messageAccepted = false, acceptance?: DesignCommentAcceptance, watchAccepted = messageAccepted): Promise<AcknowledgeResult> {
+  private async removeOutbox(id: string, failedOnly = false, messageAccepted = false, acceptance?: DesignCommentAcceptance): Promise<AcknowledgeResult> {
     const messageId = messageAccepted && acceptance?.messageId ? acceptance.messageId : undefined;
     const tx = await this.write(["outbox", "workbenchDesign", "workbenchDesignMeta", ...(messageId ? ["messages" as const] : [])]), store = tx.objectStore("outbox");
     let attemptedCommentWrite = false;
@@ -2323,14 +2292,13 @@ export class ClientCache {
           await settings.delete(key);
         }
       }
-      if (watchAccepted) await this.settleWatchDelivery(tx, id, "delivered");
       await tx.done; if (scope) this.diffReviewsChanged(scope); if(changed)this.designCommentsChanged(changed.scope,[changed.id]);return { entry, alreadyDeleted };
     } catch (error) {
       try { tx.abort(); } catch { /* Already completed. */ } await tx.done.catch(() => undefined);
       // Receipt metadata is optional. If storage is full, commit acceptance
       // using deletions only and leave comments unmarked. Reset/identity/other
       // storage failures still propagate through their normal fences.
-      if (attemptedCommentWrite && error instanceof Error && error.name === "QuotaExceededError") return this.removeOutbox(id,failedOnly,messageAccepted,{...acceptance,workbenchContextOmitted:"local_metadata_limit"},watchAccepted);
+      if (attemptedCommentWrite && error instanceof Error && error.name === "QuotaExceededError") return this.removeOutbox(id,failedOnly,messageAccepted,{...acceptance,workbenchContextOmitted:"local_metadata_limit"});
       throw error;
     }
   }
@@ -2342,26 +2310,9 @@ export class ClientCache {
     if (entry && entry.error !== error) {
       await tx.objectStore("outbox").put({ ...entry, error }); scope = await this.diffReviewReceiptScope(tx, id);
     }
-    await this.settleWatchDelivery(tx, id, "rejected");
     await tx.done; if (scope) this.diffReviewsChanged(scope);
   }
-  private async settleWatchDelivery(tx: IDBPTransaction<Cache, StoreNames<Cache>[], "readwrite">, id: string, state: "delivered" | "rejected"): Promise<void> {
-    const settings = tx.objectStore("settings"), key = watchDeliveryKey(id), saved = parseWatchDelivery(await settings.get(key));
-    if (!saved || saved.state !== "phoneAccepted") return;
-    const identity = await settings.get("identity") as Identity | undefined;
-    if (!identity || saved.identityOwner !== watchIdentityOwner(identity)) return;
-    await settings.put(JSON.stringify({ ...saved, state, updatedAt: Date.now() }), key);
-  }
-  async watchDeliveries(scope: string, identity: Identity, userId: string): Promise<WatchDelivery[]> {
-    const tx = (await this.db).transaction("settings"), current = await tx.store.get("identity") as Identity | undefined;
-    if (!current || watchIdentityOwner(current) !== watchIdentityOwner(identity)) return [];
-    const prefix = "appleWatch:delivery:", keys = await tx.store.getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff"));
-    const values = await Promise.all(keys.map(key => tx.store.get(key))); await tx.done;
-    return values.map(parseWatchDelivery).filter((value): value is WatchDelivery => !!value && value.command.scope === scope
-      && value.identityOwner === watchIdentityOwner(identity) && value.userId === userId && Date.now() - value.command.createdAt < WATCH_RETENTION)
-      .sort((a, b) => a.updatedAt - b.updatedAt).slice(-WATCH_MAX_RECEIPTS);
-  }
-  async acknowledge(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance, watchAccepted = messageAccepted): Promise<OutboxEntry | undefined> { return (await this.removeOutbox(id, false, messageAccepted, acceptance, watchAccepted)).entry; }
-  async acknowledgeReceipt(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance, watchAccepted = messageAccepted): Promise<AcknowledgeResult> { return this.removeOutbox(id, false, messageAccepted, acceptance, watchAccepted); }
+  async acknowledge(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance): Promise<OutboxEntry | undefined> { return (await this.removeOutbox(id, false, messageAccepted, acceptance)).entry; }
+  async acknowledgeReceipt(id: string, messageAccepted = false, acceptance?: DesignCommentAcceptance): Promise<AcknowledgeResult> { return this.removeOutbox(id, false, messageAccepted, acceptance); }
 }
 export const cache = new ClientCache();
