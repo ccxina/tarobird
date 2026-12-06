@@ -117,8 +117,10 @@ export function unreadTargetId(parent: Conversation, topics: readonly Conversati
   let target = parent.id, newest = -Infinity;
   for (const conversation of [parent, ...topics]) {
     const item = activity[conversation.id];
-    if (!unreadFor(item)) continue;
-    const at = conversationSortAt(item);
+    if (!item) continue;
+    const unread = Object.keys(item.unread ?? {});
+    if (!unread.length) continue;
+    const at = unread.reduce((latest, id) => Math.max(latest, item.unreadMessageTimes?.[id] ?? 0), 0);
     if (at > newest) { newest = at; target = conversation.id; }
   }
   return target;

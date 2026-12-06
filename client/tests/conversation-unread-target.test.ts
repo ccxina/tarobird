@@ -4,9 +4,14 @@ import type { ConversationActivity } from "../src/storage.js";
 import { unreadTargetId } from "../src/conversation-inbox.js";
 
 const chat = (id: string, parentId?: string) => ({ id, title: id, type: "group", botIds: [], createdAt: 0, ...(parentId ? { parentId } : {}) }) as unknown as Conversation;
-const activity = (lastMessageAt: number, unread: number): ConversationActivity => ({
-  preview: "", at: lastMessageAt, lastMessageAt, lastContentSeq: unread, unread: Object.fromEntries(Array.from({ length: unread }, (_, i) => [`m${lastMessageAt}-${i}`, i + 1])),
-});
+const activity = (lastMessageAt: number, unread: number): ConversationActivity => {
+  const ids = Array.from({ length: unread }, (_, i) => `m${lastMessageAt}-${i}`);
+  return {
+    preview: "", at: lastMessageAt, lastMessageAt, lastContentSeq: unread,
+    unread: Object.fromEntries(ids.map((id, i) => [id, i + 1])),
+    unreadMessageTimes: Object.fromEntries(ids.map(id => [id, lastMessageAt])),
+  };
+};
 
 describe("unreadTargetId", () => {
   const group = chat("group"), a = chat("a", "group"), b = chat("b", "group");
