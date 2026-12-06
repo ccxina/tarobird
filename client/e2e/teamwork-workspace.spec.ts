@@ -76,6 +76,7 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     expect(saved.nodes[0]!.conversationId).toBeTruthy();
     expect(saved.nodes[2]!.conversationId).toBe(saved.nodes[0]!.conversationId);
     expect(saved.latestRun).toBeUndefined();
+    expect(saved.draftGoal).toBeUndefined();
     await expect(request).toHaveValue("");
     await expect(goal).toHaveValue("运行时才交给成员的目标");
     await request.fill("每次生成两张。");
@@ -86,7 +87,13 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(request).toHaveValue("");
     await expect(goal).toHaveValue("运行时才交给成员的目标");
     await expect(page.locator(".teamwork-node")).toHaveCount(3);
+    // Assistant changes leave an unsaved run goal for the owner to save explicitly.
+    const save = page.getByRole("button", { name: "保存", exact: true });
+    await expect(save).toBeEnabled();
+    await save.click();
+    await expect(save).toBeDisabled();
     await page.getByTestId("remount").click();
+    await expect(goal).toHaveValue("运行时才交给成员的目标");
     await expect(page.getByRole("textbox", { name: "工作流名称" })).toHaveValue("图片接力");
     await expect(page.locator(".teamwork-node")).toHaveCount(3);
     await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);

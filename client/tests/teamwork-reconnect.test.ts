@@ -90,7 +90,7 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
       await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "en" }));
       let ownedBy: string | undefined;
       let ownedTaskStatus: EngineTask["status"] = "running";
-      const background: EngineTask = { id: "owned_job", label: "Owned job", kind: "subagent", mode: "background", status: "running", canStop: true };
+      const background: EngineTask = { id: "owned_job", label: "Owned job", kind: "subagent", mode: "background", status: "running", canStop: true, updatedAt: Date.now() };
       const stopTask = vi.fn<NonNullable<CoreBridgeLike["stopTask"]>>(async ({ taskId, sourceInputId }) => {
         expect(taskId).toBe(background.id);
         expect(sourceInputId).toBe(ownedBy);
