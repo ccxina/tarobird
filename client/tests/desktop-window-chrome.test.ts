@@ -47,6 +47,13 @@ describe("Mac window chrome lifecycle", () => {
     expect(panel.querySelector(".image-preview-actions")!.getAttribute("data-tauri-drag-region")).toBe("deep");
     expect(panel.firstElementChild!.hasAttribute("data-tauri-drag-region")).toBe(false);
     expect(panel.lastElementChild!.hasAttribute("data-tauri-drag-region")).toBe(false); expect(scan).not.toHaveBeenCalled();
+    // Team work covers the window: its top bar is the title bar, its permission row and canvas are not.
+    const teamwork = document.createElement("div"); teamwork.className = "teamwork-shell";
+    teamwork.innerHTML = '<header class="teamwork-topbar"><button>返回聊天</button><input aria-label="工作流名称"></header><div class="teamwork-perm-bar"><span>跨主机通信权限</span></div><div class="teamwork-canvas"><header class="teamwork-node-header">节点</header></div>';
+    document.body.append(teamwork); mutated([{ addedNodes: [teamwork] } as unknown as MutationRecord], {} as MutationObserver);
+    expect(teamwork.querySelector(".teamwork-topbar")!.getAttribute("data-tauri-drag-region")).toBe("deep");
+    for (const element of teamwork.querySelectorAll(".teamwork-perm-bar, .teamwork-node-header, button, input")) expect(element.hasAttribute("data-tauri-drag-region")).toBe(false);
+    expect(scan).not.toHaveBeenCalled();
     cleanup(); cleanup(); cleanup = undefined;
     expect(disconnect).toHaveBeenCalledOnce(); expect(stop).toHaveBeenCalledOnce();
     expect(document.querySelector(".brand")!.hasAttribute("data-tauri-drag-region")).toBe(false);
