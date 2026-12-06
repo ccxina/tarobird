@@ -38,6 +38,7 @@ import { nativeQuestionData, type QuestionData } from "../question-draft.js";
 import { queueRequest } from "../prompt-queue-request.js";
 import { runProse } from "../run-presentation.js";
 import { checkTeamworkCrossHostPermissions } from "./permissions.js";
+import { teamworkDisplayNodes } from "./conversation-titles.js";
 
 function hasActiveRunCard(blocks: readonly Block[]): boolean {
   return blocks.some(block => {
@@ -636,7 +637,7 @@ export class TeamworkOrchestrator {
     workflow: TeamworkWorkflowConfig;
     run: TeamworkRun;
     node: TeamworkNode;
-    prompt: string;
+    prompt: () => string;
     upstreamArtifacts?: TeamworkArtifactRef[];
     upstreamInputs?: ReadonlyArray<{ fromNode: TeamworkNode; edge: TeamworkEdge }>;
     upstreamNode?: TeamworkNode;
@@ -676,7 +677,7 @@ export class TeamworkOrchestrator {
     input.run.nodeStates[input.node.id] = { ...input.run.nodeStates[input.node.id]!, lastInputClientMsgId: clientMsgId, lastInputMessageId: undefined };
     input.callbacks.onRunUpdate({ ...input.run, nodeStates: { ...input.run.nodeStates } });
     const hostWaitsForBackground = await this.sendNodeInput(input.node, (input.upstreamInputs ?? []).map(item => item.fromNode), input.callbacks.getHosts(),
-      { clientMsgId, conversationId, text: input.prompt, attachments }, input.signal, true);
+      { clientMsgId, conversationId, text: input.prompt(), attachments }, input.signal, true);
     input.signal.throwIfAborted();
 
     const answeredQuestionMessageIds = new Set<string>();
@@ -912,6 +913,7 @@ export class TeamworkOrchestrator {
     callbacks: TeamworkOrchestratorCallbacks;
   }): Promise<TeamworkRun> {
     const workflow = teamworkWorkflowConfigSchema.parse(input.workflow);
+    workflow.nodes = teamworkDisplayNodes(workflow.nodes, input.callbacks.getHosts());
     this.stop();
     const controller = new AbortController();
     this.abortController = controller;
@@ -1027,8 +1029,9 @@ export class TeamworkOrchestrator {
       const upstreamArtifacts = upstreamDeliveries.flatMap(u => u.delivery.artifacts);
 
       const primaryUpstreamNode = upstreamInputs[upstreamInputs.length - 1]?.fromNode;
-      const prompt = composeTeamworkNodePrompt({
+      const prompt = () => composeTeamworkNodePrompt({
         workflowName: workflow.name,
+        nodes: workflow.nodes,
         edges: workflow.edges,
         runId: run.id,
         goal,
@@ -1243,8 +1246,9 @@ export class TeamworkOrchestrator {
       if (handoff) run.edgeStates[handoff.edge.id] = { ...run.edgeStates[handoff.edge.id]!, status: "running", preview: handoff.output.output.slice(0, 140), error: undefined };
       emit();
       try {
-        const prompt = composeTeamworkNodePrompt({
+        const prompt = () => composeTeamworkNodePrompt({
           workflowName: workflow.name,
+          nodes: workflow.nodes,
           edges: workflow.edges,
           runId: run.id,
           goal: run.goal,
@@ -1378,9 +1382,9 @@ export class TeamworkOrchestrator {
     admit?: (prior: TeamworkRun, nodeId: string) => Promise<TeamworkRun | undefined>;
     callbacks: TeamworkOrchestratorCallbacks;
   }): Promise<void> {
-    const node = input.workflow.nodes.find(n => n.id === input.nodeId);
-    if (!node || this.running || this.retrying) return;
-    teamworkWorkflowConfigSchema.parse(input.workflow);
+    if (!input.workflow.nodes.some(n => n.id === input.nodeId) || this.running || this.retrying) return;
+    const workflow = teamworkWorkflowConfigSchema.parse(input.workflow);
+    workflow.nodes = teamworkDisplayNodes(workflow.nodes, input.callbacks.getHosts());
     this.retrying = true;
     const retryController = new AbortController();
     const parentAbort = () => retryController.abort();
@@ -1391,15 +1395,15 @@ export class TeamworkOrchestrator {
     } else {
       this.abortController = retryController;
     }
-    const { forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(input.workflow.nodes, input.workflow.edges);
-    const nodeById = new Map(input.workflow.nodes.map(n => [n.id, n]));
+    const { forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(workflow.nodes, workflow.edges);
+    const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const incomingMap = new Map<string, TeamworkEdge[]>();
     const outgoingMap = new Map<string, TeamworkEdge[]>();
-    for (const n of input.workflow.nodes) {
+    for (const n of workflow.nodes) {
       incomingMap.set(n.id, []);
       outgoingMap.set(n.id, []);
     }
-    for (const e of input.workflow.edges) {
+    for (const e of workflow.edges) {
       incomingMap.get(e.toNodeId)?.push(e);
       outgoingMap.get(e.fromNodeId)?.push(e);
     }
@@ -1475,7 +1479,7 @@ export class TeamworkOrchestrator {
           }
         }
         if (active || !terminal || backgroundUnconfirmed) {
-          if (targetNodeId === node.id) throw new Error("teamwork_previous_turn_unconfirmed");
+          if (targetNodeId === input.nodeId) throw new Error("teamwork_previous_turn_unconfirmed");
           return;
         }
       }
@@ -1509,8 +1513,8 @@ export class TeamworkOrchestrator {
         });
 
       retryController.signal.throwIfAborted();
-      if (targetNodeId === node.id) {
-        const approved = await input.admit?.(input.run, node.id);
+      if (targetNodeId === input.nodeId) {
+        const approved = await input.admit?.(input.run, input.nodeId);
         retryController.signal.throwIfAborted();
         if (approved) input.run = approved;
         input.run.status = "running";
@@ -1532,17 +1536,18 @@ export class TeamworkOrchestrator {
       }
       emit();
 
-      const prompt = composeTeamworkNodePrompt({
-        workflowName: input.workflow.name,
-        edges: input.workflow.edges,
+      const prompt = () => composeTeamworkNodePrompt({
+        workflowName: workflow.name,
+        nodes: workflow.nodes,
+        edges: workflow.edges,
         runId: input.run.id,
         goal: input.run.goal,
         node: targetNode,
-        questionPolicy: input.workflow.questionPolicy,
+        questionPolicy: workflow.questionPolicy,
         upstreamInputs,
       });
       const result = await this.executeNodeTurn({
-        workflow: input.workflow,
+        workflow,
         run: input.run,
         node: targetNode,
         prompt,
@@ -1606,7 +1611,7 @@ export class TeamworkOrchestrator {
     };
 
     try {
-      await executeFrom(node.id);
+      await executeFrom(input.nodeId);
       if (started && !retryController.signal.aborted) {
         finishTeamworkManualRun(input.run, Date.now());
         if (Object.values(input.run.nodeStates).some(state => state.status !== "completed")) input.run.status = "failed";

@@ -46,8 +46,8 @@ function acceptanceGraph(layout: "W1" | "W2" | "W3", maxReworks = 2) {
 function launchApp(config: TeamworkWorkflowConfig, turn: Turn) {
   const runner = new TeamworkOrchestrator();
   vi.spyOn(runner as unknown as {
-    executeNodeTurn(input: { node: TeamworkNode; prompt: string }): Promise<{ output: string; artifacts: [] }>;
-  }, "executeNodeTurn").mockImplementation(async ({ node, prompt }) => ({ output: await turn(node, prompt), artifacts: [] }));
+    executeNodeTurn(input: { node: TeamworkNode; prompt: () => string }): Promise<{ output: string; artifacts: [] }>;
+  }, "executeNodeTurn").mockImplementation(async ({ node, prompt }) => ({ output: await turn(node, prompt()), artifacts: [] }));
   let snapshot: TeamworkRun | undefined;
   const host = { host: { id: "host", publicKey: "pk" }, connection: { state: { status: "online" } } };
   const callbacks: TeamworkOrchestratorCallbacks = {
@@ -69,10 +69,10 @@ async function launchHost(config: TeamworkWorkflowConfig, turn: Turn) {
     trackRun: pending => { work = pending; },
   });
   vi.spyOn(runner as unknown as {
-    runLocalNodeTurn(userId: string, config: unknown, node: TeamworkNode, prompt: string):
+    runLocalNodeTurn(userId: string, config: unknown, node: TeamworkNode, prompt: () => string):
       Promise<{ output: string; localAttachmentIds: [] }>;
   }, "runLocalNodeTurn").mockImplementation(async (_owner, _workflow, node, prompt) => ({
-    output: await turn(node, prompt), localAttachmentIds: [],
+    output: await turn(node, prompt()), localAttachmentIds: [],
   }));
   const saved = await workflows.create("owner", { config });
   const run = await runner.start("owner", saved.id, { goal: "Run fixture" });

@@ -20,17 +20,23 @@ function fixture(mode: "watch" | "manual" = "watch", reverse = false) {
   if (reverse) edges.push({ id: "ba", fromNodeId: "b", toNodeId: "a" });
   const workflow = teamworkWorkflowConfigSchema.parse({ name: "Delivery", triggerMode: mode, nodes, edges });
   const messages: Record<string, Message[]> = { conv_a: [], conv_b: [] };
-  const send = vi.fn(async (payload: { clientMsgId: string; conversationId: string }) => {
+  const send = vi.fn(async (payload: { clientMsgId: string; conversationId: string; text: string }) => {
     messages[payload.conversationId]!.push(message("user_" + payload.clientMsgId, payload.conversationId, {
       authorType: "user", authorId: "owner", clientMsgId: payload.clientMsgId,
     }));
   });
   const host = {
     host: { id: "host", publicKey: "pk" },
+    directory: { conversations: [
+      { id: "conv_a", title: "Opus 样例视频" },
+      { id: "conv_b", title: "M4 科普样例" },
+      { id: "conv_unrelated", title: "Outside the canvas" },
+    ] },
     connection: {
       state: { status: "online" },
       cache: { messages: async (id: string) => [...messages[id]!] },
       send, subscribe: () => () => undefined,
+      createConversation: vi.fn(),
     },
   };
   const callbacks: TeamworkOrchestratorCallbacks = {
@@ -40,7 +46,7 @@ function fixture(mode: "watch" | "manual" = "watch", reverse = false) {
   };
   const orchestrator = new TeamworkOrchestrator();
   const start = (goal = "") => orchestrator.start({ workflowId: "workflow", workflow, goal, callbacks });
-  return { orchestrator, workflow, messages, send, callbacks, start };
+  return { orchestrator, workflow, messages, send, host, callbacks, start };
 }
 
 function message(id: string, conversationId: string, overrides: Partial<Message> = {}): Message {
@@ -76,10 +82,44 @@ it("rejects a cycle of ordinary edges even beside a valid bounded review edge", 
   expect(teamworkWorkflowConfigSchema.safeParse(cyclic).success).toBe(false);
 });
 
+it.each(["manual", "watch"] as const)("uses the %s run's canvas titles and includes a late binding at dispatch", async mode => {
+  const { orchestrator, workflow, messages, send, host, callbacks, start } = fixture(mode);
+  const target = workflow.nodes[1]!;
+  target.kind = "bot";
+  target.conversationId = undefined;
+  target.conversationTitle = "";
+  host.connection.createConversation.mockResolvedValue({ id: "conv_b", title: "M4 科普样例", archived: false });
+
+  const running = start("做完给 M4");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]![0].text).toContain('\n- "Opus 样例视频"\n');
+    expect(send.mock.calls[0]![0].text).toContain(mode === "watch" ? '\n- "M4 科普样例"\n' : '\n- "b"\n');
+
+    host.directory.conversations[0]!.title = "Changed during this run";
+    workflow.nodes[0]!.conversationTitle = "Edited canvas";
+    messages.conv_a!.push(message("synthetic_output", "conv_a", { replyTo: messages.conv_a![0]!.id }));
+    await vi.waitFor(() => {
+      expect(send.mock.calls.map(([payload]) => payload.conversationId)).toEqual(["conv_a", "conv_b"]);
+    }, { timeout: 10_000 });
+    const downstream = send.mock.calls[1]![0].text;
+    expect(downstream).toContain('\n- "Opus 样例视频"\n- "M4 科普样例"\n');
+    expect(downstream).toContain("synthetic_output");
+    for (const [payload] of send.mock.calls) {
+      expect(payload.text).not.toMatch(/Outside the canvas|Changed during this run|Edited canvas/);
+    }
+    expect(callbacks.onNodeConversationBound).toHaveBeenCalledExactlyOnceWith("b", "conv_b", "M4 科普样例");
+  } finally {
+    orchestrator.stop();
+    await running;
+  }
+});
+
 it("forwards the owning Bot's final reply, queues busy handoffs and excludes consultation replies", async () => {
   const { orchestrator, messages, start } = fixture();
   const complete: Array<() => void> = [];
-  const execute = vi.spyOn(orchestrator as unknown as { executeNodeTurn: (input: { prompt: string }) => Promise<{ output: string; artifacts: [] }> }, "executeNodeTurn")
+  const execute = vi.spyOn(orchestrator as unknown as { executeNodeTurn: (input: { prompt: () => string }) => Promise<{ output: string; artifacts: [] }> }, "executeNodeTurn")
     .mockImplementation(() => new Promise(resolve => complete.push(() => resolve({ output: "", artifacts: [] }))));
   await start();
   messages.conv_a!.push(
@@ -95,15 +135,15 @@ it("forwards the owning Bot's final reply, queues busy handoffs and excludes con
   messages.conv_a![3]!.status = "complete";
   await vi.advanceTimersByTimeAsync(2500);
   expect(execute).toHaveBeenCalledTimes(1);
-  expect(execute.mock.calls[0]![0].prompt).toContain("final_first");
-  expect(execute.mock.calls[0]![0].prompt).not.toMatch(/wrong_bot|intermediate|consultation/);
+  expect(execute.mock.calls[0]![0].prompt()).toContain("final_first");
+  expect(execute.mock.calls[0]![0].prompt()).not.toMatch(/wrong_bot|intermediate|consultation/);
   messages.conv_a!.push(input("request2", "ordinary2"), message("final_second", "conv_a", { replyTo: "request2" }));
   await vi.advanceTimersByTimeAsync(2500);
   expect(execute).toHaveBeenCalledTimes(1);
   complete.shift()!();
   await vi.advanceTimersByTimeAsync(2500);
   expect(execute).toHaveBeenCalledTimes(2);
-  expect(execute.mock.calls[1]![0].prompt).toContain("final_second");
+  expect(execute.mock.calls[1]![0].prompt()).toContain("final_second");
   orchestrator.stop();
   complete.shift()!();
 });
@@ -180,14 +220,14 @@ it("seeds a Watch goal upstream of a saved forward review edge", async () => {
   messages.conv_review = [];
   workflow.edges.push({ ...workflow.edges[0]!, id: "br", fromNodeId: "b", toNodeId: "review", relation: "review_loop" });
   const execute = vi.spyOn(orchestrator as unknown as {
-    executeNodeTurn(input: { node: { id: string }; prompt: string }): Promise<{ output: string; artifacts: [] }>;
+    executeNodeTurn(input: { node: { id: string }; prompt: () => string }): Promise<{ output: string; artifacts: [] }>;
   }, "executeNodeTurn").mockImplementation(async ({ node }) => ({ output: `Output from ${node.id}`, artifacts: [] }));
   try {
     await start("Watch goal");
     expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a"]);
     await vi.advanceTimersByTimeAsync(5000);
     expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "b", "review"]);
-    expect(execute.mock.calls[2]?.[0].prompt).toContain("Output from b");
+    expect(execute.mock.calls[2]?.[0].prompt()).toContain("Output from b");
   } finally {
     orchestrator.stop();
   }
@@ -220,7 +260,7 @@ it.each([["LGTM", "completed"], ["Needs changes", "failed"]] as const)(
   const { orchestrator, workflow, callbacks, start } = fixture("manual");
   workflow.edges[0]!.relation = "review_loop";
   const execute = vi.spyOn(orchestrator as unknown as {
-    executeNodeTurn(input: { node: { id: string }; prompt: string }): Promise<{ output: string; artifacts: [] }>;
+    executeNodeTurn(input: { node: { id: string }; prompt: () => string }): Promise<{ output: string; artifacts: [] }>;
   }, "executeNodeTurn").mockRejectedValueOnce(new Error("fixture_author_failure"))
     .mockResolvedValueOnce({ output: "Recovered author output", artifacts: [] })
     .mockResolvedValueOnce({ output: review, artifacts: [] });
@@ -229,7 +269,11 @@ it.each([["LGTM", "completed"], ["Needs changes", "failed"]] as const)(
   run.snapshotSequence = 1;
   await orchestrator.retryNode({ workflow, run, nodeId: "a", callbacks });
   expect(execute.mock.calls.map(([turn]) => turn.node.id)).toEqual(["a", "a", "b"]);
-  expect(execute.mock.calls[2]?.[0].prompt).toContain("Recovered author output");
+  for (const [turn] of execute.mock.calls.slice(1)) {
+    expect(turn.prompt()).toContain('\n- "Opus 样例视频"\n- "M4 科普样例"\n');
+    expect(turn.prompt()).not.toContain("Outside the canvas");
+  }
+  expect(execute.mock.calls[2]?.[0].prompt()).toContain("Recovered author output");
   expect(run.edgeStates.ab?.transfers).toBe(1);
   expect(run.status).toBe(status);
   expect(run.error).toBe(status === "failed" ? "teamwork_review_no_return" : undefined);
