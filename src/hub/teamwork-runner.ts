@@ -204,7 +204,7 @@ export class HubTeamworkRunner {
     userId: string,
     workflow: TeamworkWorkflow,
     node: TeamworkNode,
-    prompt: string,
+    prompt: () => string,
     runId: string,
     teamworkTurn: TeamworkTurn | undefined,
     attachmentIds: string[],
@@ -235,7 +235,7 @@ export class HubTeamworkRunner {
       clientMsgId,
       teamworkTurn,
       teamworkWork: { sourceKey: this.hooks.localPublicKey, scopeId: runId },
-      text: prompt,
+      text: prompt(),
       attachments: [...new Set(attachments)],
       mentions: [node.botId],
     }, async () => signal.throwIfAborted());
@@ -419,7 +419,7 @@ export class HubTeamworkRunner {
     node: TeamworkNode,
     sourceBot: string,
     runId: string,
-    prompt: string,
+    prompt: () => string,
     localAttachmentIds: string[],
     onInputUpdated: InputUpdated,
     onApproval: PendingApprovalUpdate,
@@ -490,7 +490,7 @@ export class HubTeamworkRunner {
         bot: node.botId,
         conversation: targetConversationId,
         data: {
-          text: prompt,
+          text: prompt(),
           ...(remoteAttachments.length > 0 ? { attachments: remoteAttachments } : {}),
         },
       },
@@ -600,6 +600,15 @@ export class HubTeamworkRunner {
     run: TeamworkRun,
     controller: AbortController,
   ): Promise<void> {
+    // Read only the explicitly bound local chats. An exact remote title comes
+    // from the saved canvas or the existing cross-host binding receipt.
+    const localTitles = new Map(await Promise.all(workflow.nodes.map(async node => {
+      const id = node.conversationId;
+      const chat = id && node.hostPublicKey === this.hooks.localPublicKey
+        ? await this.store.conversationForUser(userId, id).catch(() => undefined)
+        : undefined;
+      return [node.id, chat?.title && !chat.hidden ? { id: chat.id, title: chat.title } : undefined] as const;
+    })));
     const { entries, forwardIncoming, feedbackIds, oneWayReviewIds } = teamworkDependencies(workflow.nodes, workflow.edges);
     const nodeById = new Map(workflow.nodes.map(n => [n.id, n]));
     const incoming = new Map<string, TeamworkEdge[]>();
@@ -679,8 +688,13 @@ export class HubTeamworkRunner {
       const effectivePolicy = workflow.questionPolicy === "upstream_resolve" ? "auto_resolve" : workflow.questionPolicy;
       const teamworkTurn: TeamworkTurn | undefined = effectivePolicy === "auto_resolve"
         ? { runId: run.id, nodeId: node.id, goal: run.goal.slice(0, 1000), policy: effectivePolicy } : undefined;
-      const prompt = composeTeamworkNodePrompt({
+      const prompt = () => composeTeamworkNodePrompt({
         workflowName: workflow.name,
+        nodes: workflow.nodes.map(item => {
+          const chat = localTitles.get(item.id);
+          return chat && chat.id === item.conversationId
+            ? { ...item, conversationTitle: chat.title } : item;
+        }),
         edges: workflow.edges,
         runId: run.id,
         goal: run.goal,

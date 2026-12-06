@@ -22,6 +22,7 @@ import {
   resolveAutonomousAskUserQuestion,
 } from "../src/core/teamwork-question.js";
 import { runTeamworkCommand } from "../src/host-cli/teamwork.js";
+import { blocksText } from "../src/client-protocol/index.js";
 import { HubAttachments } from "../src/hub/attachments.js";
 import { HubStore } from "../src/hub/store.js";
 import { HubTeamworkWorkflows } from "../src/hub/teamwork.js";
@@ -147,6 +148,25 @@ describe("Team work protocol & cross-host direction checks", () => {
 });
 
 describe("Team work autonomous AskUserQuestion resolution", () => {
+  it("lists only conversation display names, with hints for distinct chats that share a title", () => {
+    const [source, target, fallback] = sampleNodes();
+    const producer = { ...source!, conversationTitle: "Opus 样例视频" };
+    const m4 = { ...target!, conversationId: "conv_m4", conversationTitle: "M4 科普样例" };
+    const duplicate = { ...producer, id: "also_m4", conversationId: m4.conversationId, conversationTitle: m4.conversationTitle };
+    const untitled = { ...fallback!, conversationId: undefined, conversationTitle: "", botName: "Vertical video" };
+    const nodes = [producer, m4, duplicate, untitled, { ...m4, id: "same_chat_again" }];
+    // Conversation IDs are host-local. Both M4 chats have the same ID.
+    const prompt = composeTeamworkNodePrompt({
+      workflowName: "Short video", runId: "fixture_run", goal: "做完给 M4", node: producer,
+      questionPolicy: "pause_branch", nodes, edges: [], upstreamInputs: [],
+    });
+    expect(prompt).toContain('\n- "Opus 样例视频"\n');
+    expect(prompt).toContain('\n- "M4 科普样例" ("Build PC")\n- "M4 科普样例" ("Studio Mac")\n');
+    expect(prompt).toContain('\n- "Vertical video"\n');
+    expect(prompt).toContain("configured connections");
+    expect(prompt).toContain("Do not look outside this workflow or send a separate Bot message");
+  });
+
   it("uses the graph relation in each Bot handoff even when only one upstream result has arrived", () => {
     const [first, second, sink] = sampleNodes();
     const edge = teamworkEdgeSchema.parse({ id: "first_to_sink", fromNodeId: first!.id, toNodeId: sink!.id });
@@ -159,7 +179,7 @@ describe("Team work autonomous AskUserQuestion resolution", () => {
       const fromNode = [first!, second!].find(item => item.id === handoff.fromNodeId)!;
       const prompt = composeTeamworkNodePrompt({
         workflowName: "Handoff", runId: "fixture_run", goal: "", node, questionPolicy: "pause_branch",
-        edges: graph, upstreamInputs: [{ fromNode, edge: handoff, output: "Done", round: 2 }],
+        nodes: [first!, second!, sink!], edges: graph, upstreamInputs: [{ fromNode, edge: handoff, output: "Done", round: 2 }],
       });
       expect.soft(prompt).toContain(`· [${label}]`);
     }
@@ -180,6 +200,7 @@ describe("Team work autonomous AskUserQuestion resolution", () => {
     });
     const prompt = composeTeamworkNodePrompt({
       workflowName: "Release Flow",
+      nodes: [nodeA!, nodeB!],
       edges: [edge],
       runId: "twr_demo1",
       goal: "Ship Teamwork v1",
@@ -198,6 +219,7 @@ describe("Team work autonomous AskUserQuestion resolution", () => {
     expect(prompt).toContain("Implement the backend tables");
     const pausedPrompt = composeTeamworkNodePrompt({
       workflowName: "Release Flow",
+      nodes: [nodeA!, nodeB!],
       edges: [],
       runId: "twr_demo2",
       goal: "Manual check",
@@ -665,7 +687,8 @@ describe("Team work headless CLI and Hub runner", () => {
       const { writeFileSync } = await import("node:fs");
       const { createHash } = await import("node:crypto");
       await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot_codex','Codex','fixture')");
-      const conv = await store.createConversation("owner", ["bot_codex"], "Local Arch", "act_tw_local", { type: "direct" });
+      const conv = await store.createConversation("owner", ["bot_codex"], "M4 科普样例", "act_tw_local", { type: "direct" });
+      const unrelated = await store.createConversation("owner", ["bot_codex"], "Unrelated fixture chat", "act_tw_unrelated", { type: "direct" });
 
       const attPayload = Buffer.from("design-artifact-v1", "utf8");
       const attPath = path.join(dir, "att_local_1.bin");
@@ -693,7 +716,7 @@ describe("Team work headless CLI and Hub runner", () => {
               botId: "bot_codex",
               botName: "Codex",
               conversationId: conv.id,
-              conversationTitle: "Local Arch",
+              conversationTitle: "Saved title before rename",
               x: 100,
               y: 120,
             },
@@ -705,6 +728,7 @@ describe("Team work headless CLI and Hub runner", () => {
               hostName: "Build PC",
               botId: "bot_claude",
               botName: "Claude",
+              conversationTitle: "M4 科普样例",
               x: 500,
               y: 120,
             },
@@ -736,7 +760,7 @@ describe("Team work headless CLI and Hub runner", () => {
         },
       });
 
-      const ops: Array<{ op: string; sourceBot: string; targetBot?: string; conversation?: string; attachments?: string[] }> = [];
+      const ops: Array<{ op: string; sourceBot: string; targetBot?: string; conversation?: string; attachments?: string[]; text?: string }> = [];
       const runner = new HubTeamworkRunner(store, workflows, {
         localPublicKey: "pk_mac",
         pollMs: 15,
@@ -764,11 +788,12 @@ describe("Team work headless CLI and Hub runner", () => {
               sourceBot,
               targetBot: input.bot,
               conversation: input.conversation,
+              text: (input.data as { text?: string } | undefined)?.text,
               attachments: Array.isArray((input.data as { attachments?: string[] } | undefined)?.attachments)
                 ? (input.data as { attachments: string[] }).attachments
                 : undefined,
             });
-            if (input.operation === "resolve") return { conversationId: "remote_conv_1", conversationName: "Cross-Host · Claude", archived: false };
+            if (input.operation === "resolve") return { conversationId: "remote_conv_1", conversationName: "M4 科普样例 · 下游", archived: false };
             if (input.operation === "upload") return { id: "remote_att_1" };
             if (input.operation === "chunk") return { ok: true };
             if (input.operation === "complete") return { id: "remote_att_1" };
@@ -824,9 +849,9 @@ describe("Team work headless CLI and Hub runner", () => {
         },
       });
 
-      const started = await runner.start("owner", created.id, { requestId: "req_hub_idemp_1", goal: "端到端跨主机验证" });
+      const started = await runner.start("owner", created.id, { requestId: "req_hub_idemp_1", goal: "做完给 M4" });
       // Idempotent replay with same requestId must return the exact same run without starting a duplicate.
-      const replayed = await runner.start("owner", created.id, { requestId: "req_hub_idemp_1", goal: "端到端跨主机验证" });
+      const replayed = await runner.start("owner", created.id, { requestId: "req_hub_idemp_1", goal: "做完给 M4" });
       expect(replayed.id).toBe(started.id);
 
       let finalRun = started;
@@ -854,6 +879,13 @@ describe("Team work headless CLI and Hub runner", () => {
       expect(ops[4]?.sourceBot).toBe("bot_codex");
       expect(ops[4]?.targetBot).toBe("bot_claude");
       expect(ops[4]?.attachments).toEqual(["remote_att_1"]);
+      const entry = (await store.snapshot("owner", conv.id)).messages.find(message => message.authorType === "user")!;
+      const entryPrompt = blocksText(entry.blocks);
+      expect(entryPrompt).toContain('\n- "M4 科普样例" ("Studio Mac")\n- "M4 科普样例" ("Build PC")');
+      expect(entryPrompt).not.toMatch(/Saved title before rename|Unrelated fixture chat/);
+      expect(ops[4]?.text).toContain('\n- "M4 科普样例"\n- "M4 科普样例 · 下游"\n');
+      expect(ops[4]?.text).not.toContain("Unrelated fixture chat");
+      expect((await store.snapshot("owner", unrelated.id)).messages).toEqual([]);
       expect((await workflows.detail("owner", created.id)).workflow.nodes[1]?.conversationId).toBe("remote_conv_1");
       runner.close();
     } finally {

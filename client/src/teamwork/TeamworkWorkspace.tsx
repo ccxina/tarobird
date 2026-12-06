@@ -100,6 +100,7 @@ import {
   type AlignmentGuide,
 } from "./layout.js";
 import { teamworkRuntime } from "./runtime-manager.js";
+import { teamworkDisplayNodes } from "./conversation-titles.js";
 import {
   checkTeamworkCrossHostPermissions,
   setTeamworkCrossHostDirectionAllowed,
@@ -1287,15 +1288,7 @@ export function TeamworkWorkspace({
 
   // Compute live node & edge runtime statuses (incorporating real-time Host online state & cross-host permissions!)
   const nodeById = useMemo(() => new Map(config.nodes.map(n => [n.id, n])), [config.nodes]);
-  const displayNodes = useMemo(() => config.nodes.map(node => {
-    const host = readyHosts.find(entry => entry.host.publicKey === node.hostPublicKey);
-    const connection = host?.connection;
-    const conversation = node.conversationId && connection && !connection.isReadOnly && !connection.isClosed
-      ? host?.directory?.conversations.find(chat => chat.id === node.conversationId && !chat.hidden)
-      : undefined;
-    // Keep the saved label as the fallback when the authorized directory has no entry.
-    return conversation?.title ? { ...node, conversationTitle: conversation.title } : node;
-  }), [config.nodes, readyHosts]);
+  const displayNodes = useMemo(() => teamworkDisplayNodes(config.nodes, readyHosts), [config.nodes, readyHosts]);
 
 
   const canvasNodeLabel = (id: string) => {
