@@ -568,6 +568,54 @@ describe("Claude Code adapters native fastMode delivery", () => {
     }
   });
 
+  it("leaves an active Fast reading when Claude reports cooldown, shows the cooldown fallback, and returns to active after it", async () => {
+    const dir = await makeTempDir("claude-speed-cooldown-");
+    const configPath = path.join(dir, "config.json");
+    // Full model id: with discovery off there is no catalog to resolve an alias against the observed model.
+    await writeFile(configPath, JSON.stringify({ engine: "claude", model: "claude-opus-5-5", approvalMode: "bypass", claudeFastMode: true }), "utf8");
+    let resultState: string | undefined = "on";
+    const adapter = new ClaudeStreamAdapter("claude", {
+      workspacePath: dir,
+      configPath,
+      idleSweepIntervalMs: 0,
+      historyHelper: null,
+      spawnFn: (() => {
+        const proc = createFakeProcess();
+        proc.stdin.on("data", (chunk: Buffer) => {
+          if (!chunk.toString("utf8").includes('"type":"user"')) return;
+          proc.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "claude_cool", model: "claude-opus-5-5", fast_mode_state: "on" }) + "\n");
+          proc.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "claude_cool", result: "OK", ...(resultState ? { fast_mode_state: resultState } : {}) }) + "\n");
+        });
+        return proc;
+      }) as never,
+    });
+    const live = async () => (await adapter.getSpeedState("claude_cool"))!;
+    const menu = async () => {
+      const read = await speedSettings(dir, "claude", 0, { env: { TAROBOT_MODEL_DISCOVERY: "0" }, sessionBridge: { getSpeedState: live } });
+      if (!read.ok) throw new Error(read.error);
+      return read.settings;
+    };
+    try {
+      await adapter.sendUserMessage("tarobot-cool", { text: "hi", files: [] });
+      expect(await menu()).toMatchObject({ effective: "fast", effectiveStatus: "active", liveObserved: true });
+
+      // Native on -> cooldown (rate-limit pause): the menu must leave "Fast in effect" and reuse the cooldown text.
+      resultState = "cooldown";
+      await adapter.sendUserMessage("claude_cool", { text: "again", files: [] });
+      expect(await live()).toMatchObject({ live: true, fastModeState: "off", fastModeDisabledReason: "cooldown", effective: "default", effectiveStatus: "fallback" });
+      expect(await menu()).toMatchObject({ configured: "fast", effective: "default", effectiveStatus: "fallback", reasonCode: "cooldown", reason: "cooldown" });
+      // A temporary pause is not kept as the account's answer for conversations without a process.
+      expect(await adapter.getSpeedState(undefined)).toMatchObject({ live: false, fastModeState: "on" });
+
+      // Cooldown over: the next result reports on again.
+      resultState = "on";
+      await adapter.sendUserMessage("claude_cool", { text: "later", files: [] });
+      expect(await menu()).toMatchObject({ effective: "fast", effectiveStatus: "active" });
+    } finally {
+      adapter.destroy();
+    }
+  });
+
   it("does not keep the Fast answer of a process launched without the Fast opt-in", async () => {
     const dir = await makeTempDir("claude-speed-no-optin-");
     const configPath = path.join(dir, "config.json");
