@@ -277,6 +277,40 @@ test("the sidebar Team work list has right-click actions, and 新建 opens a bla
   } finally { await f.close(); }
 });
 
+test("the sidebar ＋ menu lists 新建 Team work after 新建群组 and opens a blank draft", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    // Save one workflow first, so the item must open a blank draft rather than the saved one.
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    const title = canvas.getByRole("textbox", { name: "工作流名称" });
+    await title.fill("发布检查");
+    await canvas.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(canvas.getByText("Team work 工作流已保存")).toBeVisible();
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    await expect(canvas).toBeHidden();
+
+    await page.getByRole("button", { name: "新建", exact: true }).click();
+    const menu = page.getByRole("group", { name: "新建", exact: true });
+    const item = menu.getByRole("button", { name: "新建 Team work", exact: true });
+    await expect(item).toHaveAccessibleDescription("多个 Bot 按流程接力完成任务");
+    await expect(menu.getByRole("button")).toHaveText([/新建对话/, /新建 Bot/, /新建群组/, /新建 Team work/, /新建定时任务/]);
+    await item.click();
+    await expect(canvas).toBeVisible();
+    await expect(title).toHaveValue("新建 Team work");
+    await expect(canvas.locator(".teamwork-node")).toHaveCount(0);
+    // The brand-row Team work button stays as it was.
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    const leave = page.getByRole("dialog", { name: "有未保存的工作流修改" });
+    if (await leave.isVisible()) await leave.getByRole("button", { name: "放弃修改" }).click();
+    await expect(canvas).toBeHidden();
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    await expect(title).toHaveValue("发布检查");
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("notification navigation from Team work preserves an unsaved canvas until the owner chooses to leave", async ({ page }) => {
   const f = await setup(page);
   try {

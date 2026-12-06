@@ -7990,6 +7990,7 @@
   "{0} 个工作流": "{0} workflows",
   "{0} 个工作流正在运行": "{0} workflows running",
   "新建 Team work": "New Team work",
+  "多个 Bot 按流程接力完成任务": "Several Bots hand off work step by step",
   "Team work 操作": "Team work actions",
   "运行中的工作流不能修改运行模式或删除。": "Stop the workflow before changing its trigger mode or deleting it.",
   "工作流已在别处修改，已读取最新版本，请核对后再试。": "The workflow was changed elsewhere. The latest version is loaded; check it and try again.",
