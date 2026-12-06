@@ -25,6 +25,8 @@ Team work is the next-generation evolution of TaroBird's **Agent Bus**. It upgra
     - `merge` (Fan-in B, C → D with `all` or `any` join policy)
     - `review_loop` (Bidirectional review cycle A ⇄ B with bounded `maxRounds`)
   - The runners schedule `handoff`, `broadcast` and `merge` alike, so the canvas names an ordinary edge from its connections: an edge into a card with several inputs is a merge, an edge out of a card with several outputs is a broadcast, and any other edge is a handoff. The edge menu offers that name or a review loop. A new edge is saved with the name its connections give it; existing saved values are not rewritten.
+  - In manual runs, an edge saved as `review_loop` still carries a forward dependency if it leads to the next step. For cycles with both directions marked for review, ordinary edges and incoming work determine the direction. A cycle with only review edges and no incoming work starts at its leftmost card.
+  - An all-input join waits for every forward input. Feedback can reuse the inputs already delivered, so a revision can run without rerunning the upstream writers. Approval stops the feedback path. A return edge's round limit counts rework requests; the initial result and each revision receive a review. A one-way review executes once and requires approval. When a review ends without approval, the run records the reason and retains the last deliverable and review.
   - **Payload mode**: Full reply or concise summary handoff.
 - **Execution modes**:
   - **On-demand run (`manual`)** *(default)*: Enter a goal → run along the graph topology → produce final outputs.
