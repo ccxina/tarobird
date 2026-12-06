@@ -327,7 +327,7 @@
       "name": "Electron (and bundled Chromium / Node.js)",
       "category": "desktop",
       "repository": "https://github.com/electron/electron",
-      "version": "45.6.0",
+      "version": "45.6.1",
       "license": "MIT (Chromium BSD-3-Clause / Node.js MIT)",
       "licenseFile": "third-party/licenses/electron-mit.txt",
       "noticeFile": "third-party/licenses/electron-chromium-notice.txt",
