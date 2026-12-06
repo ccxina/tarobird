@@ -656,6 +656,11 @@ const CLAUDE_INTERRUPT_ACK_TIMEOUT_MS = 3_000;
 const CLAUDE_USAGE_ACK_TIMEOUT_MS = 7_000, CLAUDE_USAGE_LATE_MS = 5 * 60_000, CLAUDE_CONTEXT_ACK_TIMEOUT_MS = 4_000;
 /** A stop that Claude has not confirmed by then is reported as unconfirmed. */
 const CLAUDE_STOP_CONFIRM_TIMEOUT_MS = 10_000;
+type ClaudeFastModeFrame = { fast_mode_state?: unknown; fast_mode_disabled_reason?: unknown };
+/** How long a native Fast mode answer from an ended process still describes this Bot's account and model. */
+const CLAUDE_FAST_RECEIPT_TTL_MS = 5 * 60_000;
+/** Native `fast_mode_disabled_reason` values that describe a check still settling, not an account answer. */
+const CLAUDE_FAST_UNSETTLED_REASONS = new Set(["pending", "network_error", "unknown", "sdk_opt_in_required"]);
 const CLAUDE_STEER_ACK_TIMEOUT_MS = 5_000;
 // A review turn Claude runs first can delay a missed steer's own turn.
 const CLAUDE_STEER_CONTINUATION_START_MS = 30_000;
@@ -1297,6 +1302,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
    * with its turns, its account seldom does. It goes when a process answers again, when a process answers that
    * the login has no windows, or when the login state the Host can see has changed. */
   private keptUsage?: ClaudeQuotaRecord;
+  /** The newest native Fast mode answer of an opted-in process (system/init or result), kept after that
+   * process ends so a conversation without a running process is not shown Fast as confirmed. A refusal
+   * is kept from any frame; an acceptance only from a turn's result. Model-bound and short-lived. */
+  private fastModeReceipt?: { model?: string; state: "on" | "off"; reason?: string; at: number };
   /** How long a `get_usage` question stays out before it is given up (tests shorten it). */
   private usageLateMs = CLAUDE_USAGE_LATE_MS;
   private quotaWorkerSequence = 0;
@@ -1651,9 +1660,38 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     };
   }
 
+  /** Claude reports Fast mode on system/init and again on each result. Init can be answered before the
+   * CLI's own account check has returned, so a result may turn it off (extra_usage_disabled). A frame
+   * without the field leaves the earlier answer in place; `cooldown` is a temporary pause. */
+  private observeFastMode(worker: ClaudeWorker, frame: ClaudeFastModeFrame, turnResult: boolean): void {
+    const state = frame.fast_mode_state;
+    if (state !== "on" && state !== "off" && state !== "cooldown") return;
+    const rawReason = frame.fast_mode_disabled_reason;
+    const reason = typeof rawReason === "string" && rawReason.trim() ? rawReason.trim().slice(0, 160) : undefined;
+    worker.observedFastModeState = state === "on" ? "on" : "off";
+    worker.observedFastModeDisabledReason = state === "cooldown" ? "cooldown" : state === "on" ? undefined : reason;
+    // Only a process launched with the Fast opt-in answers for the account; without it the CLI says sdk_opt_in_required.
+    if (worker.fastMode !== true || state === "cooldown") return;
+    const model = worker.observedModel;
+    if (state === "on" && turnResult) this.fastModeReceipt = { ...(model ? { model } : {}), state: "on", at: Date.now() };
+    else if (state === "off" && reason && !CLAUDE_FAST_UNSETTLED_REASONS.has(reason)) {
+      this.fastModeReceipt = { ...(model ? { model } : {}), state: "off", reason, at: Date.now() };
+    }
+  }
+
   async getSpeedState(sessionId: string | undefined): Promise<EngineObservedSpeedState | null> {
     const worker = sessionId ? this.workers.get(sessionId) : undefined;
-    if (!worker) return null;
+    if (!worker) {
+      const receipt = this.fastModeReceipt;
+      if (!receipt || Date.now() - receipt.at >= CLAUDE_FAST_RECEIPT_TTL_MS) return null;
+      return {
+        live: false,
+        ...(receipt.model ? { model: receipt.model } : {}),
+        configured: "fast",
+        fastModeState: receipt.state,
+        ...(receipt.reason ? { fastModeDisabledReason: receipt.reason } : {}),
+      };
+    }
     const deferred = Boolean(worker.deferredSettingsKey);
     const busy = Boolean(worker.pendingTurn || worker.continuationTurn || worker.stopFence);
     const fastState = worker.observedFastModeState;
@@ -2501,20 +2539,15 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
     if (parsed.type === "result") worker.nativeTurnOpen = false;
     if (parsed.type === "system" && parsed.subtype === "init") {
-      const initFrame = parsed as { model?: unknown; fast_mode_state?: unknown; fast_mode_disabled_reason?: unknown };
+      const initFrame = parsed as { model?: unknown };
       const usage = this.quotaWorkers.get(worker);
       if (typeof initFrame.model === "string" && initFrame.model.trim()) {
         worker.observedModel = initFrame.model.trim();
         if (usage) usage.model = initFrame.model;
       }
-      if (initFrame.fast_mode_state === "on" || initFrame.fast_mode_state === "off") {
-        worker.observedFastModeState = initFrame.fast_mode_state;
-      }
-      if (typeof initFrame.fast_mode_disabled_reason === "string" && initFrame.fast_mode_disabled_reason.trim()) {
-        worker.observedFastModeDisabledReason = initFrame.fast_mode_disabled_reason.trim().slice(0, 160);
-      } else if (initFrame.fast_mode_state === "on") {
-        worker.observedFastModeDisabledReason = undefined;
-      }
+      this.observeFastMode(worker, parsed as ClaudeFastModeFrame, false);
+    } else if (parsed.type === "result") {
+      this.observeFastMode(worker, parsed as ClaudeFastModeFrame, true);
     }
     this.observeNativeReceipt(worker, parsed);
     const isTaskNotificationUserFrame = parsed.type === "user" && Boolean(toUserTaskNotificationMetadata(parsed));

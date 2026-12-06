@@ -69,10 +69,33 @@ function makeRevision(parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
+/** Claude Code's own `fast_mode_disabled_reason` values (2.1.337 schema). Account and provider answers block
+ * enabling Fast; the rest describe a check that has not settled or the SDK opt-in, which TaroBird supplies. */
+const CLAUDE_NATIVE_FAST_REASONS: Readonly<Record<string, { code: SpeedReasonCode; blocksEnable: boolean }>> = {
+  extra_usage_disabled: { code: "billing_unavailable", blocksEnable: true },
+  free: { code: "billing_unavailable", blocksEnable: true },
+  preference: { code: "org_disabled", blocksEnable: true },
+  model_not_allowed: { code: "model_unsupported", blocksEnable: true },
+  not_first_party: { code: "cli_capability_unavailable", blocksEnable: true },
+  disabled_by_env: { code: "cli_capability_unavailable", blocksEnable: true },
+  sdk_opt_in_required: { code: "sdk_opt_in_required", blocksEnable: false },
+  pending: { code: "session_fallback", blocksEnable: false },
+  network_error: { code: "session_fallback", blocksEnable: false },
+  unknown: { code: "session_fallback", blocksEnable: false },
+};
+
+/** Readable text for native answers the client shows verbatim (codes it localizes keep the native code). */
+const CLAUDE_NATIVE_FAST_REASON_TEXT: Readonly<Record<string, string>> = {
+  model_not_allowed: "The current Claude model is not in this organization's allowed models, so Fast mode is unavailable.",
+  not_first_party: "Fast mode is not available on this Claude Code provider.",
+  disabled_by_env: "Fast mode is disabled in this Claude Code environment.",
+};
+
 function classifyClaudeDisabledReason(reason: string | undefined): { code?: SpeedReasonCode; blocksEnable: boolean } {
   if (!reason) return { blocksEnable: false };
   const lower = reason.toLowerCase();
-  if (lower === "sdk_opt_in_required") return { code: "sdk_opt_in_required", blocksEnable: false };
+  const native = CLAUDE_NATIVE_FAST_REASONS[lower];
+  if (native) return native;
   if (/org|enterprise|admin|policy|disabled_by/.test(lower)) return { code: "org_disabled", blocksEnable: true };
   if (/billing|credit|extra_usage|plan|subscription|payment/.test(lower)) return { code: "billing_unavailable", blocksEnable: true };
   if (/rate_limit|throttl/.test(lower)) return { code: "rate_limited", blocksEnable: true };
@@ -293,8 +316,15 @@ function buildClaudeSnapshot(input: {
         ? discovered.defaultSupportsFastMode
         : false;
 
-  const rawDisabledReason = (observed?.live ? observed.fastModeDisabledReason : undefined) ?? discovered?.fastModeDisabledReason;
+  // An ended process's native answer (kept by the adapter) for the same model. A refusal there outranks the
+  // startup handshake, which answers before Claude Code's own account check returns.
+  const receipt = !observed?.live && observed?.fastModeState && claudeObservedMatchesConfigured(discovered, configuredModel, observed.model)
+    ? observed
+    : undefined;
+  const nativeReason = observed?.live ? observed.fastModeDisabledReason : receipt?.fastModeDisabledReason;
+  const rawDisabledReason = nativeReason ?? discovered?.fastModeDisabledReason;
   const classifiedReason = classifyClaudeDisabledReason(rawDisabledReason);
+  const readableReason = rawDisabledReason ? CLAUDE_NATIVE_FAST_REASON_TEXT[rawDisabledReason.toLowerCase()] ?? rawDisabledReason : undefined;
 
   const revision = makeRevision([
     "claude",
@@ -330,7 +360,7 @@ function buildClaudeSnapshot(input: {
 
   const fastEligible = !classifiedReason.blocksEnable && supportsFastMode !== false;
   const fastIneligibleReason = classifiedReason.blocksEnable
-    ? rawDisabledReason
+    ? readableReason
     : supportsFastMode === false
       ? `${activeModel || "Current Claude model"} does not support Fast mode.`
       : undefined;
@@ -375,7 +405,7 @@ function buildClaudeSnapshot(input: {
       effective = "default";
       effectiveStatus = "fallback";
       reasonCode = classifiedReason.blocksEnable ? classifiedReason.code : supportsFastMode === false ? "model_unsupported" : "session_fallback";
-      reason = rawDisabledReason || fastIneligibleReason || "Claude Fast mode is off for the active session.";
+      reason = readableReason || fastIneligibleReason || "Claude Fast mode is off for the active session.";
     } else if (observed.fastModeState === "on") {
       effective = "fast";
       effectiveStatus = "active";
@@ -384,7 +414,7 @@ function buildClaudeSnapshot(input: {
       effectiveStatus = "off";
       if (classifiedReason.code) {
         reasonCode = classifiedReason.code;
-        reason = rawDisabledReason;
+        reason = readableReason;
       }
     }
   } else if (configured === "fast") {
@@ -399,8 +429,12 @@ function buildClaudeSnapshot(input: {
       reasonCode = classifiedReason.blocksEnable ? classifiedReason.code : "model_unsupported";
       reason = fastIneligibleReason;
     } else {
+      // Nothing native has confirmed Fast for this conversation yet. Claude Code checks the account
+      // asynchronously, so only the next turn's system/init and result can say whether it applies.
       effective = "fast";
-      effectiveStatus = "active";
+      effectiveStatus = "unverified";
+      reasonCode = "no_live_session";
+      reason = "Fast mode is saved. Claude Code confirms whether it applies when the next task starts.";
     }
   } else {
     effective = "default";
@@ -409,7 +443,7 @@ function buildClaudeSnapshot(input: {
       reasonCode = "cli_capability_unavailable";
     } else if (classifiedReason.blocksEnable) {
       reasonCode = classifiedReason.code;
-      reason = rawDisabledReason;
+      reason = readableReason;
     } else if (supportsFastMode === false) {
       reasonCode = "model_unsupported";
       reason = fastIneligibleReason;
@@ -418,7 +452,7 @@ function buildClaudeSnapshot(input: {
       if (classifiedReason.code === "sdk_opt_in_required") {
         reason = "Non-interactive Claude Code sessions default to off until Fast mode is explicitly enabled.";
       } else {
-        reason = rawDisabledReason;
+        reason = readableReason;
       }
     }
   }

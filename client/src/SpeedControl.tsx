@@ -197,6 +197,8 @@ function localizedSpeedReason(data: SpeedSettings): string | undefined {
       return formatReasonWithNativeCode(t("加速档位正在冷却中，暂时回退到标准速度。"), data.reason);
     case "worker_deferred":
       return t("新速度设置已保存，将在当前运行或后台任务结束后生效。");
+    case "no_live_session":
+      return t("设置已保存，尚无运行中会话确认；下一轮任务开始时由引擎确认是否生效。");
     case "session_fallback":
       return formatReasonWithNativeCode(t("原生会话未激活所选加速档位，当前按标准速度运行。"), data.reason);
     default:
