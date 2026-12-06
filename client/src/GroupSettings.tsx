@@ -1,7 +1,7 @@
 import { anySignal, timeoutSignal } from "./abort-signals.js";
 import { BotName } from "./BotName.js";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { Check, ChevronDown, CircleStop, Cpu, MessagesSquare, Plus, RefreshCw, Trash2, Undo2, Zap } from "lucide-react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { Check, ChevronDown, CircleStop, ClipboardList, Cpu, MessagesSquare, Plus, RefreshCw, Trash2, Undo2, Zap } from "lucide-react";
 import { AvatarEditor } from "./Avatar.js";
 import { useBotLabels } from "./BotReferences.js";
 import { CreationDialog } from "./CreationDialog.js";
@@ -10,14 +10,14 @@ import { t, useLocale } from "./i18n.js";
 import type { Bot, HubConnection } from "./connection.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
 import { defaultGroupDiscussionPolicy, groupSettingsSnapshotSchema, GROUP_DISCUSSION_MAX_MEMBERS, automaticGroupDiscussion, type GroupDiscussionPolicy, type GroupSettingsSnapshot } from "../../src/client-protocol/group-discussion.js";
-import { GROUP_REMOTE_SPEAKERS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility, type GroupMemberSession, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
+import { GROUP_REMOTE_SPEAKERS_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, groupMembersStateSchema, type GroupHistoryVisibility, type GroupMemberSession, type GroupMembersState, type RemoteGroupQuestionStatus } from "../../src/client-protocol/group-members.js";
 import { requestGroupRoom } from "./group-room-creation.js";
 import { readAfterLocalGroupEdit } from "./group-reply-mode-cache.js";
 import { GroupDiscussionOptions } from "./GroupDiscussionOptions.js";
 import { GroupHostTag, GroupMemberFace } from "./GroupMemberAvatar.js";
 import { groupSpeakerOrder, groupSpeakers, unscheduledRemoteMembers } from "./group-member-portrait.js";
 import { ConversationEffortDialog, ConversationModelDialog, effectiveConversationEffort, effectiveConversationModel } from "./ConversationEffortDialog.js";
-import { useRemoteMemberSession } from "./group-session-navigation.js";
+import { GroupSessionNavigationContext, useRemoteMemberSession } from "./group-session-navigation.js";
 import "./group-settings.css";
 
 function historyVisibilityLabel(v: GroupHistoryVisibility): string {
@@ -43,6 +43,8 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
 }) {
   useLocale(); const labels = useBotLabels();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
+  const { openItems } = useContext(GroupSessionNavigationContext);
+  const canOpenItems = !!openItems && !!state.user && !connection.isReadOnly && state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
   const [{ group: baseline, policy: baselinePolicy, revision: policyRevision, designatedMemberKey: baselineDesignated }, setBaseline] = useState<Omit<GroupSettingsSnapshot, "revision"> & { revision?: string }>(() => ({
     group, policy: defaultGroupDiscussionPolicy(group.botIds),
   }));
@@ -56,7 +58,7 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
   const botOrder = groupSpeakerOrder(policyDraft.botOrder, baselinePolicy.botOrder, chosen);
   const policy: GroupDiscussionPolicy = { ...baselinePolicy, ...policyDraft, botOrder };
   const [loadingPolicy, setLoadingPolicy] = useState(false);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [confirmClose, setConfirmClose] = useState(false);
+  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [confirmClose, setConfirmClose] = useState<"close" | "items">();
   const [memberState, setMemberState] = useState<GroupMembersState>();
   const [memberFeedback, setMemberFeedback] = useState("");
   const [addHostId, setAddHostId] = useState("local");
@@ -309,7 +311,13 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
     }));
   };
   const directory = [...bots, ...chosen.filter(id => !bots.some(bot => bot.id === id)).map(id => ({ id, name: labels.get(id) ?? id }))];
-  const requestClose = () => { if (dirty) setConfirmClose(true); else close(); };
+  const leave = (destination: "close" | "items") => {
+    if (destination === "items" && !canOpenItems) return;
+    close();
+    if (destination === "items") openItems?.(connection, group.id);
+  };
+  const requestLeave = (destination: "close" | "items") => { if (dirty) setConfirmClose(destination); else leave(destination); };
+  const requestClose = () => requestLeave("close");
   const save = async () => {
     if (saving.current || loadingPolicy || !allowed || !title.trim() || !validMembers || !validPolicy) return;
     saving.current = true; setBusy(true); setError("");
@@ -389,6 +397,10 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
   return <CreationDialog mobilePage title={t("群组设置")} closeLabel={t("关闭群组设置")} className="group-settings" movable busy={busy} close={requestClose} returnFocus={returnFocus} initialFocus={membersFirst ? members : titleInput}>
     <AvatarEditor kind="group" id={group.id} name={group.title} ownerId={group.ownerId} label={t("群头像")}/>
     <form onSubmit={event => { event.preventDefault(); void save(); }}>
+      {canOpenItems && <div className="group-quick-controls"><button type="button" className="secondary" aria-haspopup="dialog"
+        aria-label={t("打开全群事项")} disabled={busy || memberBusy} onClick={() => requestLeave("items")}>
+        <ClipboardList size={14} aria-hidden="true"/>{t("全群事项")}
+      </button></div>}
       <label className="group-name-field">{t("群组名称")}<input ref={titleInput} value={title} maxLength={256} required disabled={busy || !allowed} onChange={event => setTitleDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault(); }}/></label>
 
       {state.groupDiscussionAvailable ? <GroupDiscussionOptions value={policy} change={changePolicy} bots={bots} parallelAvailable={!!state.groupParallelAvailable} crossHostAvailable={!!state.crossHostGroupsAvailable} disabled={busy || !allowed}
@@ -529,8 +541,8 @@ export function GroupSettings({ connection, group, room = group, bots, close, re
         void handleRemoveSessionMember(memberKey);
       }}>{t("移出并改为普通群聊")}</button></div>
     </CreationDialog>}
-    {confirmClose && <CreationDialog title={t("放弃尚未保存的群组设置？")} closeLabel={t("继续编辑")} close={() => setConfirmClose(false)}>
-      <p>{t("放弃尚未保存的群组设置？")}</p><div className="rename-conversation-actions"><button onClick={() => setConfirmClose(false)}>{t("继续编辑")}</button><button onClick={close}>{t("放弃更改")}</button></div>
+    {confirmClose && <CreationDialog title={t("放弃尚未保存的群组设置？")} closeLabel={t("继续编辑")} close={() => setConfirmClose(undefined)}>
+      <p>{t("放弃尚未保存的群组设置？")}</p><div className="rename-conversation-actions"><button onClick={() => setConfirmClose(undefined)}>{t("继续编辑")}</button><button onClick={() => leave(confirmClose)}>{t("放弃更改")}</button></div>
     </CreationDialog>}
   </CreationDialog>;
 }

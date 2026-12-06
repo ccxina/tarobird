@@ -24,7 +24,7 @@ type RoomActivity = z.infer<typeof groupRoomActivitySchema>;
 const NO_BINDINGS: RoomActivity["bindings"] = [];
 const NO_QUESTIONS: GroupMembersState["questions"] = [];
 
-export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue, openWorkMessage, projectKickoff, chooseRecipient, stopMember, stopRemoteWait, sharedRoomActivity }: {
+export function GroupMemberActivity({ connection, group, conversation, members, rosterLoaded, bots, labels, hostName, messages, discussion, live, locate, localConversations, openLocalSession, openRemoteSession, openWorkQueue, openWorkMessage, projectKickoff, chooseRecipient, stopMember, stopRemoteWait, sharedRoomActivity, itemsRequested, consumeItemsRequest }: {
   connection: HubConnection;
   group: Conversation;
   conversation: Conversation;
@@ -41,6 +41,8 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
   openLocalSession: (conversationId: string) => void;
   openWorkMessage: (conversationId: string, messageId: string) => void;
   openWorkQueue: (conversationId: string, botId: string) => void;
+  itemsRequested?: boolean;
+  consumeItemsRequest?: () => void;
   projectKickoff?: GroupProjectKickoff;
   chooseRecipient?: (memberId: string) => void;
   stopMember?: (botId: string) => void;
@@ -70,6 +72,11 @@ export function GroupMemberActivity({ connection, group, conversation, members, 
     && connection.state.user?.id === group.ownerId && !connection.isReadOnly && !!connection.state.crossHostGroupsAvailable;
   const workItemsAllowed = !!connection.state.user && !connection.isReadOnly;
   const showItemsTrigger = workItemsAllowed && connection.state.hostCapabilities?.includes(GROUP_WORK_ITEMS_CAPABILITY);
+  useEffect(() => {
+    if (!itemsRequested) return;
+    consumeItemsRequest?.();
+    if (showItemsTrigger) { setView("items"); setOpenedFrom("items"); setOpen(true); }
+  }, [itemsRequested, showItemsTrigger, consumeItemsRequest]);
   const membersView = view === "members" || !workItemsAllowed;
   const roomActivityAvailable = !!connection.state.hostCapabilities?.includes(GROUP_ROOM_ACTIVITY_CAPABILITY);
   const canReadRemote = live && (roomActivityAvailable || !!connection.state.crossHostGroupsAvailable);
