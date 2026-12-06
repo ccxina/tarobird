@@ -549,6 +549,31 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     expect(errors).toEqual([]);
   });
 
+  test("the cross-host permission bar is green once every direction is allowed and amber while one is missing", async ({ page }) => {
+    await page.goto(`${baseUrl}?seeded=1&liveRun=1`);
+    const permBar = page.getByRole("region", { name: "跨主机通信权限检查" });
+    const tone = () => permBar.evaluate(bar => {
+      const greener = (color: string) => { const [r, g] = color.match(/[\d.]+/g)!.map(Number); return g! > r!; };
+      return {
+        background: greener(getComputedStyle(bar).backgroundColor) ? "green" : "amber",
+        title: greener(getComputedStyle(bar.querySelector(".teamwork-perm-title")!).color) ? "green" : "amber",
+      };
+    });
+    await expect(permBar).toContainText("跨主机通信权限已全部就绪");
+    expect(await tone()).toEqual({ background: "green", title: "green" });
+
+    const direction = permBar.getByRole("checkbox", { name: "Studio Mac · Codex 架构师 → Build PC · Claude 构建审阅" });
+    await direction.uncheck();
+    await expect(permBar).toContainText("尚未开启通信");
+    expect(await tone()).toEqual({ background: "amber", title: "amber" });
+
+    await direction.check();
+    await expect(permBar).toContainText("跨主机通信权限已全部就绪");
+    expect(await tone()).toEqual({ background: "green", title: "green" });
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    expect(await tone()).toEqual({ background: "green", title: "green" });
+  });
+
   test("executes a live cross-host run end-to-end: auto-resolves AskUserQuestion, logs assumption, hands off downstream, and exits review_loop early on LGTM", async ({ page }) => {
     const errors: string[] = [];
     page.on("pageerror", err => errors.push(err.message));
