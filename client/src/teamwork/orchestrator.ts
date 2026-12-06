@@ -15,11 +15,14 @@ import {
   type TeamworkPendingApproval,
   type TeamworkRun,
   type TeamworkWorkflowConfig,
+  settleStoppedTeamworkRun,
 } from "../../../src/client-protocol/teamwork.js";
 import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/client-protocol/teamwork-progress.js";
 import { resolveAutonomousAskUserQuestion } from "../../../src/client-protocol/teamwork-question.js";
 import { teamworkFinalReply, teamworkReplyFailed, teamworkReplyText } from "../../../src/client-protocol/teamwork-reply.js";
 import type { AdhdHost } from "../AdhdBoard.js";
+import { anySignal, timeoutSignal } from "../abort-signals.js";
+import type { HubConnection } from "../connection.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
 import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
@@ -73,6 +76,67 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
     for (const block of msg.blocks) visitBlock(block, msg.conversationId);
   }
   return out;
+}
+
+/** Recover an exact completed turn's files, including on devices without its local history. */
+async function readRetryArtifacts(
+  connection: HubConnection,
+  conversationId: string,
+  botId: string,
+  hostPublicKey: string,
+  replyId: string,
+  signal: AbortSignal,
+): Promise<TeamworkArtifactRef[]> {
+  const belongsToBot = (message: Message) => message.conversationId === conversationId &&
+    message.authorType === "bot" && message.authorId === botId && message.status === "complete" && !isQuestionFormMessage(message);
+  const cached = await connection.cache.messages(conversationId).catch(() => []);
+  const cachedReply = cached.find(message => message.id === replyId && belongsToBot(message));
+  if (cachedReply && (!cachedReply.replyTo || cached.some(message => message.id === cachedReply.replyTo))) {
+    const replies = cachedReply.replyTo
+      ? cached.filter(message => message.replyTo === cachedReply.replyTo && belongsToBot(message))
+      : [cachedReply];
+    return extractMessageArtifacts(replies, hostPublicKey);
+  }
+
+  const requestSignal = anySignal([signal, timeoutSignal(20_000)]);
+  const filesByInput = new Map<string, TeamworkArtifactRef[][]>();
+  const inputs = new Set<string>();
+  const cursors = new Set<string>();
+  let anchor: { replyTo?: string; files: TeamworkArtifactRef[] } | undefined;
+  let before: string | undefined;
+  try {
+    do {
+      requestSignal.throwIfAborted();
+      const query = before ? `?${new URLSearchParams({ before })}` : "";
+      const page = await connection.http<{ messages: Message[]; nextBefore?: string }>(
+        `/api/conversations/${conversationId}/messages${query}`, { signal: requestSignal },
+      );
+      if (!Array.isArray(page.messages)) break;
+      for (const message of page.messages) {
+        if (message.conversationId !== conversationId) continue;
+        if (message.authorType === "user") inputs.add(message.id);
+        if (!belongsToBot(message)) continue;
+        const files = extractMessageArtifacts([message], hostPublicKey);
+        if (message.id === replyId) anchor = { replyTo: message.replyTo, files };
+        if (message.replyTo && files.length) {
+          const batches = filesByInput.get(message.replyTo) ?? [];
+          batches.push(files);
+          filesByInput.set(message.replyTo, batches);
+        }
+      }
+      if (anchor && !anchor.replyTo) return anchor.files;
+      if (anchor?.replyTo && (inputs.has(anchor.replyTo) || !page.nextBefore)) {
+        // Host history is newest-first. Restore the reply order seen on a live turn.
+        return filesByInput.get(anchor.replyTo)?.reverse().flat() ?? [];
+      }
+      before = page.nextBefore;
+      if (before && cursors.has(before)) break;
+      if (before) cursors.add(before);
+    } while (before);
+  } catch {
+    signal.throwIfAborted();
+  }
+  throw new Error("teamwork_retry_source_reply_unavailable");
 }
 
 const UPSTREAM_QA_TIMEOUT_MS = 90_000;
@@ -185,11 +249,7 @@ export class TeamworkOrchestrator {
     this.watchCleanup?.();
     this.watchCleanup = undefined;
     if (this.activeRun && (this.activeRun.status === "running" || this.activeRun.status === "watching")) {
-      this.activeRun = {
-        ...this.activeRun,
-        status: "stopped",
-        finishedAt: Date.now(),
-      };
+      Object.assign(this.activeRun, settleStoppedTeamworkRun(this.activeRun, Date.now()));
     }
   }
 
@@ -566,6 +626,7 @@ export class TeamworkOrchestrator {
               values: resolved.formValues,
               clientActionId: `twans_${pendingQ.messageId}`.slice(0, 128),
             });
+            if (settled || input.signal.aborted) return;
             answeredQuestionMessageIds.add(pendingQ.messageId);
             input.run.resolvedQuestions = [...input.run.resolvedQuestions, ...resolved.records];
             input.callbacks.onRunUpdate({ ...input.run, resolvedQuestions: [...input.run.resolvedQuestions] });
@@ -654,7 +715,7 @@ export class TeamworkOrchestrator {
     };
     if (input.admit) {
       await input.admit(run);
-      if (controller.signal.aborted) return run;
+      if (controller.signal.aborted) return settleStoppedTeamworkRun(run, Date.now());
     }
     this.activeRun = run;
     const emit = () => callbacks.onRunUpdate({
@@ -754,6 +815,7 @@ export class TeamworkOrchestrator {
           signal: controller.signal,
           callbacks,
         });
+        controller.signal.throwIfAborted();
         const finishedAt = Date.now();
         const nextRound = (executedCounts.get(nodeId) ?? 0) + 1;
         executedCounts.set(nodeId, nextRound);
@@ -781,6 +843,7 @@ export class TeamworkOrchestrator {
         const approved = isReviewLoopApproved(result.output);
         recordTeamworkOneWayReview(run, triggerEdgeIds, oneWayReviewIds, approved);
         emit();
+        controller.signal.throwIfAborted();
 
         // Check if this review node explicitly approved so review_loop edges can finish early!
         const out = outgoingEdges.get(nodeId) ?? [];
@@ -855,8 +918,7 @@ export class TeamworkOrchestrator {
     await Promise.all(entries.map(node => runNode(node.id, [])));
 
     if (controller.signal.aborted) {
-      run.status = "stopped";
-      run.finishedAt = run.finishedAt ?? Date.now();
+      Object.assign(run, settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now()));
     } else {
       finishTeamworkManualRun(run, Date.now());
       emit();
@@ -902,16 +964,12 @@ export class TeamworkOrchestrator {
         const { host, conversationId } = await this.ensureNodeConversation(node, workflow.name, callbacks);
         seed(node, await host.connection!.cache.messages(conversationId));
       } catch {
+        if (signal.aborted) break;
         run.nodeStates[node.id] = { ...run.nodeStates[node.id]!, status: "disconnected" };
       }
     }
+    if (signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
     emit();
-    if (signal.aborted) {
-      run.status = "stopped";
-      run.finishedAt = Date.now();
-      emit();
-      return run;
-    }
 
     const publishOutput = (node: TeamworkNode, output: Output, rounds: Map<string, number>) => {
       run.nodeStates[node.id] = {
@@ -935,6 +993,7 @@ export class TeamworkOrchestrator {
     };
 
     const execute = async (target: TeamworkNode, handoff?: Handoff) => {
+      if (signal.aborted) return;
       const startedAt = Date.now();
       const upstreamInputs = handoff
         ? [{
@@ -1070,6 +1129,7 @@ export class TeamworkOrchestrator {
       }
     };
 
+    if (signal.aborted) return settleStoppedTeamworkRun(run, run.finishedAt ?? Date.now());
     const interval = setInterval(() => { void poll(); }, 2500);
     this.watchCleanup = () => clearInterval(interval);
     return run;
@@ -1116,19 +1176,21 @@ export class TeamworkOrchestrator {
         resolvedQuestions: [...input.run.resolvedQuestions],
       });
 
+    const retryArtifacts = new Map<string, TeamworkArtifactRef[]>();
     const collectArtifactsFor = async (fromNode: TeamworkNode): Promise<TeamworkArtifactRef[]> => {
+      const retried = retryArtifacts.get(fromNode.id);
+      if (retried) return retried;
       const msgId = input.run.nodeStates[fromNode.id]?.lastMessageId;
-      if (!msgId || !fromNode.conversationId) return [];
+      if (!msgId) return [];
       const host = this.findHost(input.callbacks.getHosts(), fromNode);
-      if (!host?.connection) return [];
-      const msgs = await host.connection.cache.messages(fromNode.conversationId).catch(() => [] as Message[]);
-      const found = msgs.find(m => m.id === msgId);
-      return found ? extractMessageArtifacts([found], fromNode.hostPublicKey) : [];
+      const connection = host?.connection;
+      if (!connection || !fromNode.conversationId) throw new Error("teamwork_retry_source_reply_unavailable");
+      return readRetryArtifacts(connection, fromNode.conversationId, fromNode.botId, fromNode.hostPublicKey, msgId, retryController.signal);
     };
 
     const visitedInRetry = new Set<string>();
     let started = false;
-    const executeFrom = async (targetNodeId: string, overrideArtifacts?: TeamworkArtifactRef[]): Promise<void> => {
+    const executeFrom = async (targetNodeId: string): Promise<void> => {
       if (retryController.signal.aborted || visitedInRetry.has(targetNodeId)) return;
       const targetNode = nodeById.get(targetNodeId);
       if (!targetNode) return;
@@ -1164,19 +1226,37 @@ export class TeamworkOrchestrator {
       const upstreamInputs = incoming
         .map(edge => {
           const fromNode = nodeById.get(edge.fromNodeId);
+          const prior = input.run.nodeStates[edge.fromNodeId];
+          if (fromNode && prior?.lastMessageId && !prior.fullOutput) {
+            return { fromNode, edge, output: "", round: 1 };
+          }
           const output = input.run.nodeStates[edge.fromNodeId]?.fullOutput ?? "";
           return fromNode && output ? { fromNode, edge, output, round: 1, feedback: feedbackIds.has(edge.id) } : undefined;
         })
         .filter((x): x is NonNullable<typeof x> => !!x);
 
-      const upstreamArtifacts = overrideArtifacts
-        ?? (await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))).flat();
+      const upstreamArtifacts = await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))
+        .then(inputs => inputs.flat(), cause => {
+          if (started && !retryController.signal.aborted) {
+            // This join never sent a turn. Give it its own retry entry without
+            // asking the successfully retried worker to produce its result again.
+            input.run.nodeStates[targetNodeId] = {
+              ...input.run.nodeStates[targetNodeId]!,
+              status: "failed",
+              finishedAt: Date.now(),
+              error: cause instanceof Error ? cause.message : "teamwork_retry_failed",
+            };
+          }
+          throw cause;
+        });
 
       retryController.signal.throwIfAborted();
       if (targetNodeId === node.id) {
         const approved = await input.admit?.(input.run, node.id);
         retryController.signal.throwIfAborted();
         if (approved) input.run = approved;
+        input.run.status = "running";
+        input.run.finishedAt = undefined;
         started = true;
       }
       const startedAt = Date.now();
@@ -1215,6 +1295,8 @@ export class TeamworkOrchestrator {
         signal: retryController.signal,
         callbacks: input.callbacks,
       });
+      retryController.signal.throwIfAborted();
+      retryArtifacts.set(targetNode.id, result.artifacts);
       const finishedAt = Date.now();
       input.run.nodeStates[targetNode.id] = {
         status: "completed",
@@ -1259,7 +1341,7 @@ export class TeamworkOrchestrator {
         }
       }
       if (nextTargets.length > 0 && !retryController.signal.aborted) {
-        const downstream = await Promise.allSettled(nextTargets.map(id => executeFrom(id, result.artifacts)));
+        const downstream = await Promise.allSettled(nextTargets.map(id => executeFrom(id)));
         const failure = downstream.find(result => result.status === "rejected");
         if (failure) throw failure.reason;
       }

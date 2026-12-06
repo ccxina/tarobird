@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
+import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
 import type { HubConnection } from "../src/connection.js";
 import { deferred } from "../../tests/helpers/deferred.js";
 import { HubHttpError } from "../src/http-error.js";
@@ -386,6 +387,97 @@ describe("Teamwork runtime storage target", () => {
       });
     });
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists the App's completed branch when it stops ahead of a pending Hub progress write", async () => {
+    const host = makeConnection("app_stop_host", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const connection = Object.assign(host.connection, { cache: { messages: vi.fn(async () => []) } });
+    teamworkRuntime.setHostsProvider(() => [teamworkHost("app_stop_host", connection)]);
+    const config = {
+      ...workflowConfig(),
+      nodes: ["done", "pending"].map(id => ({
+        id, kind: "conversation" as const, hostId: "host_a", hostPublicKey: "app_stop_host", hostName: "Host A",
+        botId: `bot_${id}`, botName: id, conversationId: `conv_${id}`, conversationTitle: id, role: "", x: 0, y: 0,
+      })),
+    };
+    const pendingProgress = deferred<void>();
+    const lateResult = deferred<{ output: string; artifacts: [] }>();
+    let hubRun: TeamworkRun | undefined;
+    let progressHeld = false;
+    const execute = vi.spyOn(TeamworkOrchestrator.prototype as unknown as {
+      executeNodeTurn(input: { node: { id: string } }): Promise<{ output: string; artifacts: [] }>;
+    }, "executeNodeTurn").mockImplementation(({ node }) => node.id === "pending"
+      ? lateResult.promise
+      : Promise.resolve({ output: "Completed in App", artifacts: [] }));
+    host.http.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/runs")) {
+        const snapshot = JSON.parse(String(init?.body)).run as TeamworkRun;
+        if (snapshot.status === "running" && (snapshot.snapshotSequence ?? 0) > 1 && !progressHeld) {
+          progressHeld = true;
+          await pendingProgress.promise;
+        }
+        hubRun = snapshot;
+        return hubRun;
+      }
+      if (path.endsWith("/stop")) return hubRun?.status === "stopped" ? hubRun : { ...hubRun, status: "stopped", finishedAt: Date.now() };
+      return { workflow, runs: hubRun ? [hubRun] : [] };
+    });
+    const started = teamworkRuntime.start(target, workflow.id, config, "Fixture");
+    try {
+      await vi.waitFor(() => {
+        expect(progressHeld).toBe(true);
+        expect(teamworkRuntime.getRun(target, workflow.id)?.nodeStates.done?.fullOutput).toBe("Completed in App");
+      });
+      const active = teamworkRuntime.getRun(target, workflow.id)!;
+      const stopping = teamworkRuntime.stop(target, workflow.id, active);
+      expect((await readTeamworkDetail(workflow.id, target))?.runs[0]).toMatchObject({
+        status: "stopped", nodeStates: { done: { status: "completed", fullOutput: "Completed in App" } },
+      });
+      pendingProgress.resolve();
+      const stopped = await stopping;
+      expect(stopped).toMatchObject({
+        status: "stopped",
+        nodeStates: {
+          done: { status: "completed", fullOutput: "Completed in App" },
+          pending: { status: "idle", error: "teamwork_stopped" },
+        },
+      });
+      expect(hubRun).toEqual(stopped);
+      expect(host.http.mock.calls.at(-1)?.[0]).toBe(`/api/teamworks/${workflow.id}/runs/${active.id}/stop`);
+    } finally {
+      lateResult.resolve({ output: "Late result", artifacts: [] });
+      pendingProgress.resolve();
+      await started;
+      execute.mockRestore();
+    }
+  });
+
+  it("keeps a newer completed run selected when the older stop receipt arrives", async () => {
+    const host = makeConnection("delayed_stop_host", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const receipt = deferred<TeamworkRun>();
+    const older: TeamworkRun = { ...run, status: "running", finishedAt: undefined };
+    host.http.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/stop")) return receipt.promise;
+      if (path.endsWith("/runs")) return JSON.parse(String(init?.body)).run;
+      if (path === "/api/teamworks") return { items: [workflow] };
+      return { workflow, runs: [] };
+    });
+    await listTeamworkWorkflows(target);
+
+    const stopping = teamworkRuntime.stop(target, workflow.id, older);
+    const next = await teamworkRuntime.start(target, workflow.id, workflowConfig(), "New run");
+    expect(next.status).toBe("completed");
+    receipt.resolve({ ...older, status: "stopped", finishedAt: next.finishedAt });
+    expect((await stopping).status).toBe("stopped");
+    expect(teamworkRuntime.getRun(target, workflow.id)?.id).toBe(next.id);
+    host.state.status = "offline";
+    await saveTeamworkRun(workflow.id, older, target, false);
+    expect((await readTeamworkDetail(workflow.id, target))?.runs.map(item => [item.id, item.status]))
+      .toEqual([[next.id, "completed"], [older.id, "stopped"]]);
   });
 
   it("sends stop and deletion to the owning Hub for a run created elsewhere", async () => {

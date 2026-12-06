@@ -3,6 +3,7 @@ import { z } from "zod";
 import { idSchema } from "./index.js";
 
 export const TEAMWORK_CAPABILITY = "teamwork.workflows.v1";
+export const TEAMWORK_STOPPED = "teamwork_stopped";
 export const TEAMWORK_AUTONOMOUS_MARKER = "[TAROBIRD_TEAMWORK_AUTONOMOUS]";
 export const TEAMWORK_NAME_MAX = 80;
 export const TEAMWORK_GOAL_MAX = 48_000;
@@ -197,7 +198,7 @@ export type TeamworkEdgeRunState = z.infer<typeof teamworkEdgeRunStateSchema>;
 export const teamworkRunStatusSchema = z.enum(["idle", "running", "watching", "completed", "failed", "stopped"]);
 export type TeamworkRunStatus = z.infer<typeof teamworkRunStatusSchema>;
 
-export const teamworkRunSchema = z.object({
+const teamworkRunSnapshotSchema = z.object({
   id: idSchema,
   workflowId: idSchema,
   goal: z.string().max(TEAMWORK_GOAL_MAX),
@@ -212,7 +213,30 @@ export const teamworkRunSchema = z.object({
   edgeStates: z.record(z.string(), teamworkEdgeRunStateSchema),
   resolvedQuestions: z.array(teamworkResolvedQuestionSchema).max(200),
 }).strict();
-export type TeamworkRun = z.infer<typeof teamworkRunSchema>;
+export type TeamworkRun = z.infer<typeof teamworkRunSnapshotSchema>;
+
+/** Stop orchestration while retaining accepted input receipts and earlier outputs. */
+export function settleStoppedTeamworkRun(run: TeamworkRun, finishedAt = run.finishedAt ?? run.startedAt): TeamworkRun {
+  const nodeStates = { ...run.nodeStates };
+  for (const [id, node] of Object.entries(run.nodeStates)) {
+    if (node.status === "running" || node.status === "queued" || node.status === "blocked") {
+      // Keep Team work v1 readable by older clients. The reason distinguishes
+      // an interrupted handoff from idle nodes which were never started.
+      nodeStates[id] = { ...node, status: "idle", finishedAt, error: TEAMWORK_STOPPED, pendingApproval: undefined };
+    } else if (node.pendingApproval) {
+      nodeStates[id] = { ...node, pendingApproval: undefined };
+    }
+  }
+  const edgeStates = { ...run.edgeStates };
+  for (const [id, edge] of Object.entries(run.edgeStates)) {
+    if (edge.status === "running") edgeStates[id] = { ...edge, status: "idle", error: TEAMWORK_STOPPED };
+  }
+  return { ...run, status: "stopped", finishedAt, nodeStates, edgeStates };
+}
+
+export const teamworkRunSchema = teamworkRunSnapshotSchema.transform(
+  run => run.status === "stopped" ? settleStoppedTeamworkRun(run) : run,
+);
 
 export const teamworkWorkflowSchema = teamworkWorkflowConfigSchema.extend({
   id: idSchema,

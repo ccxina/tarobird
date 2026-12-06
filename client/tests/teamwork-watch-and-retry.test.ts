@@ -336,3 +336,43 @@ it("does not resend the timed-out turn while it is active and admits one retry a
   orchestrator.stop();
   await Promise.all([first, second]);
 });
+
+
+it("settles parallel App nodes on stop and discards a late result after a new run starts", async () => {
+  const { orchestrator, workflow, callbacks, start } = fixture("manual");
+  const [a, b] = workflow.nodes;
+  workflow.nodes.push({ ...b!, id: "c", conversationId: "conv_c" }, { ...b!, id: "join", conversationId: "conv_join" });
+  for (const [fromNodeId, toNodeId] of [["a", "c"], ["b", "join"], ["c", "join"]]) {
+    workflow.edges.push({ ...workflow.edges[0]!, id: `${fromNodeId}${toNodeId}`, fromNodeId: fromNodeId!, toNodeId: toNodeId! });
+  }
+  const late = deferred<{ output: string; artifacts: [] }>();
+  const execute = vi.spyOn(orchestrator as unknown as {
+    executeNodeTurn(input: { node: { id: string }; run: TeamworkRun }): Promise<{ output: string; artifacts: [] }>;
+  }, "executeNodeTurn").mockImplementation(async ({ node, run }) => {
+    if (run.goal === "First" && node.id === "b") return late.promise;
+    return { output: `${run.goal}: Output from ${node.id}`, artifacts: [] };
+  });
+
+  const first = start("First");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(orchestrator.currentRun?.nodeStates.c?.status).toBe("completed");
+  expect(orchestrator.currentRun?.nodeStates.b?.status).toBe("running");
+  orchestrator.stop();
+  const stopped = structuredClone(orchestrator.currentRun);
+  const second = await start("Second");
+  expect(second.status).toBe("completed");
+  late.resolve({ output: "Obsolete result", artifacts: [] });
+  expect(await first).toEqual(stopped);
+  expect(stopped).toMatchObject({
+    status: "stopped",
+    nodeStates: {
+      a: { status: "completed" }, b: { status: "idle", error: "teamwork_stopped" },
+      c: { status: "completed", fullOutput: "First: Output from c" }, join: { status: "idle" },
+    },
+    edgeStates: { ab: { status: "idle", error: "teamwork_stopped" }, ac: { status: "completed" } },
+  });
+  expect(second.id).not.toBe(stopped?.id);
+  expect(orchestrator.currentRun).toEqual(second);
+  expect(execute.mock.calls.filter(([input]) => input.run.goal === "First").map(([input]) => input.node.id)).toEqual([a!.id, "b", "c"]);
+  expect(vi.mocked(callbacks.onRunUpdate).mock.calls.at(-1)?.[0].id).toBe(second.id);
+});

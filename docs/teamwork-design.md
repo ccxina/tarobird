@@ -100,13 +100,23 @@ The Hub attaches the automatic-question policy to the exact input of a local hea
   a retained request ID returns a conflict.
 - `tarobot teamwork stop` stops scheduling future handoffs. It returns the
   existing outcome for a finished run. Work already accepted by a Bot can
-  continue in its conversation.
+  continue in its conversation. Stopped snapshots retain completed nodes,
+  outputs, and delivery receipts. Interrupted nodes and edges use the existing
+  idle wire status with the `teamwork_stopped` reason for older clients.
+  The canvas distinguishes them from nodes that never started, and history
+  shows the run outcome. Older stopped snapshots are normalized when read.
 - Start persistent Watch from the App. It keeps running when you leave the
   canvas while the App session stays active. Hub-side manual runs continue
   independently of the App process while the Hub stays up.
 
 ## Execution boundaries
 
+- In the App, retrying a failed node can resume a waiting downstream join.
+  The join reuses completed siblings' text and attachments, including replies
+  that contain only files. It reads the source Host's conversation history
+  if the App has yet to sync that reply. If the reply remains unavailable,
+  the downstream node reports the failure and can be retried once the reply
+  is accessible.
 - After a Hub restart, interrupted headless runs are recorded as failed. Operators can inspect the original Bot conversation before deciding whether to run work again. Automatic resumption requires a durable execution checkpoint.
 - A headless cross-host handoff needs a single local source Bot on the incoming edges. The receiving Host checks that Bot's grant. The App can coordinate handoffs across connected Hosts using signed approvals for each remote origin.
 - App-coordinated cross-host handoffs require the signing and receiving Hosts to support Team work. The receiving Host checks the grants again inside the transaction that queues the input.

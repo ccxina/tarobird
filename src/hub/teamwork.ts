@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  settleStoppedTeamworkRun,
   teamworkClaimRetrySchema,
   teamworkCreateSchema,
   teamworkDeleteSchema,
@@ -241,10 +242,12 @@ export class HubTeamworkWorkflows {
       const run = await this.findRun(userId, workflowId, runId);
       if (!run) throw new HubError("teamwork_run_not_found", 404);
       if (run.status !== "running" && run.status !== "watching") return run;
-      run.status = "stopped";
-      run.finishedAt = Date.now();
-      await this.writeRun(userId, run);
-      return run;
+      const stopped = {
+        ...settleStoppedTeamworkRun(run, Date.now()),
+        snapshotSequence: (run.snapshotSequence ?? 0) + 1,
+      };
+      await this.writeRun(userId, stopped);
+      return stopped;
     });
   }
 

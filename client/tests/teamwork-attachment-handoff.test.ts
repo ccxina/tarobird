@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { Block, Message } from "../../src/client-protocol/index.js";
-import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
+import { teamworkWorkflowConfigSchema, type TeamworkRun } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import type { HubConnection } from "../src/connection.js";
 import { uploadFile } from "../src/files.js";
-import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
+import { TeamworkOrchestrator, type TeamworkOrchestratorCallbacks } from "../src/teamwork/orchestrator.js";
 
 vi.mock("../src/files.js", () => ({ uploadFile: vi.fn() }));
 vi.mock("../src/teamwork/permissions.js", () => ({
@@ -12,6 +12,7 @@ vi.mock("../src/teamwork/permissions.js", () => ({
 }));
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.mocked(uploadFile).mockReset();
@@ -34,7 +35,7 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
     });
     const state = { status: "online" };
     const file = vi.fn();
-    const http = vi.fn(async () => ({}));
+    const http = vi.fn(async (_route: string): Promise<unknown> => ({}));
     const connection = { state, send: calls, file, http, subscribe: () => () => undefined,
       cache: { messages: async (id: string) => [...messages[id]!] },
     } as unknown as HubConnection;
@@ -57,13 +58,14 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
     edges: [{ id: "handoff", fromNodeId: "a", toNodeId: "b" }],
   });
   const orchestrator = new TeamworkOrchestrator();
-  const start = () => orchestrator.start({ workflowId: "workflow", workflow, goal: "Use the files", callbacks: {
+  const callbacks: TeamworkOrchestratorCallbacks = {
     getHosts: () => options.remote ? [source.host, target.host] : [source.host],
     onNodeConversationBound: vi.fn(),
     onRunUpdate: run => {
       if (options.disconnectSource && run.nodeStates.a?.status === "completed") source.state.status = "offline";
     },
-  } });
+  };
+  const start = () => orchestrator.start({ workflowId: "workflow", workflow, goal: "Use the files", callbacks });
   function reply(conversationId: string, bot: "bot_a" | "bot_b", blocks: Block[]) {
     const conversation = messages[conversationId]!;
     const input = [...conversation].reverse().find(message => message.authorType === "user")!;
@@ -72,7 +74,7 @@ function fixture(options: { sameConversation?: boolean; remote?: boolean; discon
       status: "complete", version: 1, blocks, createdAt: Date.now(),
     });
   }
-  return { start, reply, source, target, targetConversation };
+  return { start, reply, source, target, targetConversation, orchestrator, workflow, messages, callbacks };
 }
 
 it.each([
@@ -137,3 +139,87 @@ it("reuses an existing zero-length attachment in its own conversation", async ()
   await vi.advanceTimersByTimeAsync(1200);
   await expect(run).resolves.toMatchObject({ status: "completed" });
 });
+
+
+it.each(["available", "Host history only", "Host history on legacy WebKit", "unavailable"] as const)(
+  "retries an all-input join when the completed sibling's attachment reply is %s",
+  async siblingState => {
+    const legacyWebKit = siblingState === "Host history on legacy WebKit";
+    const usesHostHistory = siblingState === "Host history only" || legacyWebKit;
+    if (legacyWebKit) {
+      vi.stubGlobal("AbortSignal", new Proxy(AbortSignal, {
+        get(target, property, receiver) {
+          if (property === "any" || property === "timeout") return undefined;
+          return Reflect.get(target, property, receiver);
+        },
+      }));
+    }
+    const f = fixture();
+    f.workflow.nodes.push({ ...f.workflow.nodes[0]!, id: "sibling", botId: "bot_sibling", conversationId: "sibling" });
+    f.workflow.edges.push({ ...f.workflow.edges[0]!, id: "sibling_join", fromNodeId: "sibling" });
+    const siblingReply = {
+      authorId: "bot_sibling", authorType: "bot" as const, conversationId: "sibling", replyTo: "previous_input",
+      status: "complete" as const, version: 1, createdAt: Date.now(),
+    };
+    const siblingInput: Message = {
+      ...siblingReply, id: "previous_input", authorType: "user", authorId: "owner", replyTo: undefined, blocks: [],
+    };
+    const firstReply = { ...siblingReply, id: "sibling_first", blocks: [fileBlock(1)] };
+    const finalReply = { ...siblingReply, id: "sibling_final", blocks: [fileBlock(2)] };
+    const unrelated = { ...siblingReply, id: "unrelated_reply", replyTo: "unrelated_input", blocks: [fileBlock(3)] };
+    f.messages.sibling = siblingState === "available" ? [siblingInput, firstReply, finalReply, unrelated] : [];
+    if (usesHostHistory) {
+      f.source.http.mockImplementation(async (route: string) => route.endsWith("?before=sibling_final")
+        ? { messages: [firstReply, siblingInput] }
+        : { messages: [unrelated, finalReply], nextBefore: "sibling_final" });
+    }
+    const run: TeamworkRun = {
+      id: "retry_run", workflowId: "workflow", goal: "Join all three files", triggerMode: "manual",
+      questionPolicy: "auto_resolve", status: "failed", startedAt: 1, finishedAt: 2, snapshotSequence: 7,
+      nodeStates: {
+        a: { status: "failed", roundsCompleted: 0 },
+        b: { status: "idle", roundsCompleted: 0 },
+        sibling: { status: "completed", roundsCompleted: 1, lastMessageId: "sibling_final", fullOutput: "" },
+      },
+      edgeStates: {
+        handoff: { status: "idle", transfers: 0 },
+        sibling_join: { status: "idle", transfers: 0 },
+      },
+      resolvedQuestions: [],
+    };
+    f.source.file.mockResolvedValue({ blob: new Blob(["x"]), dispose: async () => {} });
+    vi.mocked(uploadFile).mockImplementation(async (_connection, _target, file) => file.name.replace(".txt", ""));
+    const retry = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "a", callbacks: f.callbacks });
+    // The fake timers may settle the retry before the downstream assertions.
+    void retry.catch(() => undefined);
+    const rejected = siblingState === "unavailable"
+      ? expect(retry).rejects.toThrow("teamwork_retry_source_reply_unavailable") : undefined;
+    await vi.advanceTimersByTimeAsync(0);
+    f.reply("source", "bot_a", [fileBlock(0)]);
+    await vi.advanceTimersByTimeAsync(1200);
+    let completion = retry;
+    if (rejected) {
+      await rejected;
+      expect(f.target.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_b"))).toEqual([]);
+      expect(run.status).toBe("failed");
+      expect(run.nodeStates.b).toMatchObject({ status: "failed", error: "teamwork_retry_source_reply_unavailable" });
+      f.messages.sibling!.push(siblingInput, firstReply, finalReply, unrelated);
+      completion = f.orchestrator.retryNode({ workflow: f.workflow, run, nodeId: "b", callbacks: f.callbacks });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    if (usesHostHistory) {
+      expect(f.source.http.mock.calls.map(([route]) => route)).toEqual([
+        "/api/conversations/sibling/messages", "/api/conversations/sibling/messages?before=sibling_final",
+      ]);
+    }
+    const joinInput = f.target.calls.mock.lastCall?.[0];
+    expect(joinInput?.mentions).toEqual(["bot_b"]);
+    expect(joinInput?.attachments).toEqual(["file-0", "file-1", "file-2"]);
+    f.reply(f.targetConversation, "bot_b", [{ type: "text", text: "All files received" }]);
+    await vi.advanceTimersByTimeAsync(1200);
+    await completion;
+    expect(run.status).toBe("completed");
+    expect(f.source.calls.mock.calls.filter(([frame]) => frame.mentions.includes("bot_a"))).toHaveLength(1);
+    expect(run.nodeStates.sibling?.lastMessageId).toBe("sibling_final");
+  },
+);
