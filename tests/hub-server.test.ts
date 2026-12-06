@@ -725,15 +725,32 @@ describe("Hub real transport", () => {
     expect(beta.frames.some((f) => f.type === "instance.call")).toBe(false);
     peer.send({ type: "turn.stop", conversationId: conversation.id, botId: "beta" });
     const targeted = await beta.next("instance.call"); beta.send({ type: "instance.result", id: targeted.id, result: { stopped: false } });
-    const hold = vi.spyOn(hub.groupHandoffs, "stop").mockRejectedValueOnce(new Error("storage unavailable"));
+    // A real write failure rolls back the queued-work cutoff, but an
+    // authorized Stop must still reach the online worker.
+    await hub.store.db.exec(`CREATE TRIGGER reject_stop BEFORE INSERT ON group_handoff_stops
+      BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
     peer.send({ type: "turn.stop", conversationId: conversation.id, botId: "beta" });
     const stillStopped = await beta.next("instance.call");
     expect(stillStopped.method).toBe("stop");
     beta.send({ type: "instance.result", id: stillStopped.id, result: { stopped: true } });
     expect((await peer.next("error")).code).toBe("stop_incomplete");
-    hold.mockRestore();
     peer.send({ type: "ping" }); await peer.next("pong");
     expect(peer.frames.some((f) => f.type === "error")).toBe(false);
+  });
+  it.each(["user", "bot"] as const)("rechecks %s membership before sending Stop after a failed group hold", async (removed) => {
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','Beta',?)", [hashSecret(secret)]);
+    const room = await hub.store.createConversation("owner", ["beta"], "Group", "race_stop", { type: "group" });
+    const bot = await Peer.connect(hub.instanceUrl.replace("http", "ws") + "/instance"); sockets.push(bot.ws);
+    bot.send({ type: "instance.hello", botId: "beta", secret, engine: "fake", model: "", effort: "" }); await bot.next("instance.ready");
+    await paired(); const { peer } = await connect();
+    vi.spyOn(hub.groupHandoffs, "stop").mockImplementationOnce(async () => {
+      await hub.store.db.run("DELETE FROM conversation_members WHERE conversation_id=? AND member_type=?", [room.id, removed]);
+      throw new Error("storage unavailable");
+    });
+    peer.send({ type: "turn.stop", conversationId: room.id, botId: "beta" });
+    expect((await peer.next("error")).code).toBe(removed === "user" ? "conversation_forbidden" : "bot_forbidden");
+    expect(bot.frames.some(f => f.type === "instance.call")).toBe(false);
   });
   it("does not queue stop behind an unrelated stalled command RPC and still enforces authorization", async () => {
     const secret = randomBytes(32).toString("base64url");
@@ -910,7 +927,7 @@ describe("Hub real transport", () => {
     expect((await peer.next("error")).code).toBe("untrusted_device");
     expect((await fetch(`${hub.url}/api/devices`)).status).toBe(401);
     expect((await fetch(`${hub.url}/health`, { headers: { origin: "https://attacker.invalid" } })).status).toBe(403);
-    for (const host of ["0.0.0.0", "::", "192.168.1.1", "1.2.3.4", "localhost"]) expect(() => assertSafeBind(host, true)).toThrow();
+    for (const host of ["0.0.0.0", "::", "192.168.1.1", "203.0.113.1", "localhost"]) expect(() => assertSafeBind(host, true)).toThrow();
     expect(() => assertSafeBind("100.64.0.1", false)).toThrow(); expect(() => assertSafeBind("100.64.0.1", true)).not.toThrow();
   });
   it("pairs another device over HTTP only with an owner-issued invite and still requires the owner's signed approval", async () => {

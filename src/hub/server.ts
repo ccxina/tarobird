@@ -1718,7 +1718,7 @@ export class HubServer {
       case "turn.stop": {
         const conversation = await this.store.conversationForUser(userId, frame.conversationId);
         if (!conversation) throw new HubError("conversation_not_found", 404);
-        const ids = frame.botId ? [frame.botId] : conversation.botIds;
+        let ids = frame.botId ? [frame.botId] : conversation.botIds;
         if (ids.some((botId) => !conversation.botIds.includes(botId))) throw new HubError("bot_forbidden", 403);
         const authorizeStop = async () => {
           await validate();
@@ -1726,16 +1726,30 @@ export class HubServer {
         };
         // The remote waits and the handoff cutoff cover the same admitted
         // posts, even when the local cancel RPC takes time.
+        let handoffStopFailed = false;
         if (conversation.type === "group") {
-          await this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*", async () => {
-            await authorizeStop();
-            if (!frame.botId) await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId: frame.conversationId });
-          });
+          try {
+            await this.groupHandoffs.stop([frame.conversationId], frame.botId ? `local:${frame.botId}` : "*", async () => {
+              await authorizeStop();
+              if (!frame.botId) await this.crossHostGroups.stopRemoteQuestionWaitsInTransaction({ conversationId: frame.conversationId });
+            });
+          } catch (error) {
+            if (error instanceof HubError) throw error;
+            // A failed hold can leave queued work pending. Stop the running
+            // turns only if a fresh read still authorizes these recipients.
+            ids = await this.store.db.serial(async () => {
+              await authorizeStop();
+              const current = await this.store.conversationInTransaction(frame.conversationId);
+              if (frame.botId && !current.botIds.includes(frame.botId)) throw new HubError("bot_forbidden", 403);
+              return ids.filter(id => current.botIds.includes(id));
+            });
+            handoffStopFailed = true;
+          }
         } else await this.store.db.serial(authorizeStop);
         // One offline/unresponsive member must not delay stopping the others.
         // Stops are ephemeral controls: never queue them for reconnect replay.
         const results = await Promise.allSettled(ids.map(async (botId) => z.object({ stopped: z.boolean() }).parse(await this.callBot(botId, "stop", { conversationId: frame.conversationId, userId }))));
-        if (results.some((result) => result.status === "rejected")) throw new HubError("stop_incomplete", 503);
+        if (handoffStopFailed || results.some((result) => result.status === "rejected")) throw new HubError("stop_incomplete", 503);
         break;
       }
       case "command.complete": {
