@@ -1569,6 +1569,19 @@ read. Pending writes, local edits and failed saves are never overwritten by this
 refresh. Identity replacement includes a changed device public key, even when
 the device ID and Hub public key remain the same.
 
+## Teamwork drafts and run admission
+
+The selected Host stores Teamwork workflows by owner and revision. A saved
+configuration may contain unfinished topology and an optional `draftGoal`.
+The browser cache uses the selected Host public key and owner ID. Hubs without
+Teamwork storage use that same scope for local persistence.
+
+Saving an ordinary cycle creates no run. The App and Host validate runnable
+topology before admitting a new manual run or watch session. A bounded review
+edge breaks the ordinary cycle. Editing a saved configuration does not replace
+the snapshot of an already admitted run. Starting a run uses its input goal.
+An explicit editor save keeps the goal for the next time the canvas opens.
+
 ## Hub schema 13: bounded public run details
 
 `run_journal` belongs to the Hub database, keyed by message/run/step with revision, Bot and conversation ownership. Runtime schemas live in `client-protocol/run.ts`. Details are separate from canonical messages, bounded to 2,000 records / 8 MiB per run, and become unreadable after 30 days; write-time and daily maintenance purge expired rows. Recall deletes rows, while conversation deletion cascades. Full and SQLite backups include this table and retain their existing independent policies. Upgrade is additive; older Hub versions must restore a pre-upgrade backup to downgrade. See [native run contract](client/native-run-presentation-2026-10-13.md).

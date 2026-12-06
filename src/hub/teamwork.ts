@@ -9,7 +9,8 @@ import {
   teamworkSaveRunSchema,
   teamworkStartRunSchema,
   teamworkUpdateSchema,
-  teamworkWorkflowConfigSchema,
+  teamworkDraftConfigSchema,
+  teamworkUnboundedCycles,
   type TeamworkDetail,
   type TeamworkNode,
   type TeamworkRun,
@@ -142,14 +143,14 @@ export class HubTeamworkWorkflows {
     return this.db.transaction(async () => {
       await this.store.requireOwner(userId);
       const row = await this.findRow(userId, workflowId);
-      const config = teamworkWorkflowConfigSchema.parse(JSON.parse(row.config_json));
+      const config = teamworkDraftConfigSchema.parse(JSON.parse(row.config_json));
       const node = config.nodes.find(candidate => candidate.id === original.id);
       // The admitted run may still use its own conversation after an editor
       // changes the target or explicitly binds a different conversation.
       if (!node || node.hostPublicKey !== original.hostPublicKey || node.botId !== original.botId
         || node.conversationId !== original.conversationId || node.conversationTitle !== original.conversationTitle) return;
       Object.assign(node, binding);
-      const updated = teamworkWorkflowConfigSchema.parse(config);
+      const updated = teamworkDraftConfigSchema.parse(config);
       await this.db.run(
         "UPDATE teamwork_workflows SET revision=?,config_json=?,updated_at=? WHERE id=? AND owner_id=?",
         [newId("rev"), JSON.stringify(updated), Date.now(), workflowId, userId],
@@ -188,6 +189,7 @@ export class HubTeamworkWorkflows {
       }
       if (input.revision && row.revision !== input.revision) throw new HubError("teamwork_conflict", 409);
       const workflow = this.workflowFromRow(row);
+      if (teamworkUnboundedCycles(workflow).length) throw new HubError("teamwork_unbounded_cycle", 400);
       if (workflow.nodes.length === 0) throw new HubError("teamwork_empty_workflow", 400);
       if (workflow.triggerMode === "watch") throw new HubError("teamwork_watch_requires_app", 409);
       await this.requireNoActiveRun(userId, workflowId, runId);
@@ -219,6 +221,7 @@ export class HubTeamworkWorkflows {
       if (!run) throw new HubError("teamwork_run_not_found", 404);
       const node = run.nodeStates[input.nodeId];
       const workflow = this.workflowFromRow(row);
+      if (teamworkUnboundedCycles(workflow).length) throw new HubError("teamwork_unbounded_cycle", 400);
       if (run.status !== "failed" || run.snapshotSequence !== input.expectedSequence || node?.status !== "failed" ||
         !workflow.nodes.some(value => value.id === input.nodeId)) throw new HubError("teamwork_retry_conflict", 409);
       await this.requireNoActiveRun(userId, workflowId);
@@ -257,7 +260,7 @@ export class HubTeamworkWorkflows {
     return this.db.transaction(async () => {
       await validate?.();
       await this.store.requireOwner(userId);
-      await this.findRow(userId, workflowId);
+      const row = await this.findRow(userId, workflowId);
       const existing = await this.db.get<RunRow>(
         "SELECT * FROM teamwork_runs WHERE id=?",
         [run.id],
@@ -281,7 +284,12 @@ export class HubTeamworkWorkflows {
       }
       if (!existing && retryClaimId) throw new HubError("teamwork_retry_conflict", 409);
       const active = run.status === "running" || run.status === "watching";
-      if (active) await this.requireNoActiveRun(userId, workflowId, run.id);
+      if (active) {
+        if (!existing && teamworkUnboundedCycles(this.workflowFromRow(row)).length) {
+          throw new HubError("teamwork_unbounded_cycle", 400);
+        }
+        await this.requireNoActiveRun(userId, workflowId, run.id);
+      }
       await this.writeRun(userId, run, false, active ? retryClaimId : undefined);
       return run;
     });
@@ -366,7 +374,7 @@ export class HubTeamworkWorkflows {
   }
 
   private workflowFromRow(row: WorkflowRow): TeamworkWorkflow {
-    const config = teamworkWorkflowConfigSchema.parse(JSON.parse(row.config_json));
+    const config = teamworkDraftConfigSchema.parse(JSON.parse(row.config_json));
     return { ...config, id: row.id, revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 

@@ -8,6 +8,7 @@ import {
   TEAMWORK_AUTONOMOUS_MARKER,
   composeTeamworkNodePrompt,
   teamworkEdgeSchema,
+  teamworkUnboundedCycles,
   isReviewLoopApproved,
   teamworkCrossHostDirections,
   teamworkEntryNodes,
@@ -1089,6 +1090,64 @@ describe("HubTeamworkWorkflows SQLite persistence", () => {
       expect((await service.detail("owner", workflow.id)).runs).toEqual([]);
     } finally {
       await upgraded.db.close();
+    }
+  });
+
+  it("keeps drafts out of manual and watch admission while preserving their owner and host scope", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "tarobird-teamwork-drafts-"));
+    tempDirs.push(root);
+    const store = await HubStore.open(path.join(root, "primary"));
+    const otherHost = await HubStore.open(path.join(root, "other"));
+    try {
+      const service = new HubTeamworkWorkflows(store);
+      const [a, b, c] = sampleNodes();
+      const nodes = [a!, b!, c!, { ...a!, id: "node_d" }];
+      const edge = (from: string, to: string) => teamworkEdgeSchema.parse({
+        id: `${from}_${to}`, fromNodeId: `node_${from}`, toNodeId: `node_${to}`,
+      });
+      const edges = [edge("a", "b"), edge("b", "a"), edge("b", "c"), edge("c", "b"), edge("c", "d")];
+      const draftGoal = "  Fixture goal\nVerify the report.\n";
+      const config = { name: "Two loops", nodes, edges, draftGoal };
+      const created = await service.create("owner", { config });
+      expect(await service.detail("owner", created.id)).toEqual({ workflow: created, runs: [] });
+      expect(await service.list("owner")).toEqual([created]);
+      expect(created.draftGoal).toBe(draftGoal);
+      expect(teamworkUnboundedCycles(created).map(({ edge }) => edge.id)).toEqual(["a_b", "b_a", "b_c", "c_b"]);
+      await expect(service.detail("other_owner", created.id)).rejects.toMatchObject({ status: 403 });
+      const other = new HubTeamworkWorkflows(otherHost);
+      expect(await other.list("owner")).toEqual([]);
+      await expect(other.detail("owner", created.id)).rejects.toMatchObject({ status: 404 });
+      await expect(service.admitRun("owner", created.id, { goal: draftGoal })).rejects.toMatchObject({
+        code: "teamwork_unbounded_cycle",
+      });
+
+      const repaired = (edgeIds: readonly string[]) => edges.map(item =>
+        edgeIds.includes(item.id) ? { ...item, relation: "review_loop" as const, maxRounds: 1 } : item,
+      );
+      const partial = await service.update("owner", created.id, {
+        revision: created.revision, config: { ...config, edges: repaired(["b_a"]), triggerMode: "watch" },
+      });
+      expect(teamworkUnboundedCycles(partial)).toEqual([
+        { edge: edges[2], nodeIds: ["node_c", "node_b", "node_c"] },
+        { edge: edges[3], nodeIds: ["node_b", "node_c", "node_b"] },
+      ]);
+      const run = {
+        id: "watch_draft", workflowId: created.id, goal: draftGoal, status: "watching",
+        triggerMode: "watch", questionPolicy: "auto_resolve", startedAt: Date.now(),
+        nodeStates: {}, edgeStates: {}, resolvedQuestions: [],
+      };
+      await expect(service.saveRun("owner", created.id, { run })).rejects.toMatchObject({ code: "teamwork_unbounded_cycle" });
+      expect((await service.detail("owner", created.id)).runs).toEqual([]);
+
+      const fixed = await service.update("owner", created.id, {
+        revision: partial.revision, config: { ...config, edges: repaired(["b_a", "c_b"]) },
+      });
+      expect(teamworkUnboundedCycles(fixed)).toEqual([]);
+      await expect(service.admitRun("owner", created.id, { goal: draftGoal, revision: fixed.revision }))
+        .resolves.toMatchObject({ run: { status: "running", workflowId: created.id } });
+    } finally {
+      await otherHost.db.close();
+      await store.db.close();
     }
   });
 
