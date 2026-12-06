@@ -5,17 +5,19 @@ import https from "node:https";
 import { promisify } from "node:util";
 import { quotaSnapshotSchema, type QuotaPool, type QuotaSnapshot, type QuotaWindow } from "../client-protocol/engine-quota.js";
 import { QUOTA_TTL_MS, QuotaReadError } from "./account-quota.js";
+import { listOwnedWindowsAgyListeners } from "./antigravity-windows-listeners.js";
 
 const execFileAsync = promisify(execFile);
 
 const SUMMARY_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 const STATUS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
 const LOCAL_TIMEOUT_MS = 2_500;
+const WINDOWS_LOOKUP_TIMEOUT_MS = 4_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 
 export type LocalExecFn = (file: string, args: string[], signal?: AbortSignal) => Promise<{ stdout: string }>;
 type LoopbackHost = "127.0.0.1" | "::1";
-type ListeningEndpoint = { host: LoopbackHost; port: number };
+export type ListeningEndpoint = { host: LoopbackHost; port: number };
 export type LocalConnectRequestFn = (
   port: number,
   tls: boolean,
@@ -43,7 +45,6 @@ const LANGUAGE_SERVER_BASENAME_RE = /^language[_-]server(?:[_-][a-z0-9]+)*(?:\.e
 const IDE_MARKER_RE = /antigravity[-_]ide/i;
 const AGY_BASENAME_RE = /^(?:agy|antigravity[-_]cli)(?:\.(?:exe|cmd|bat))?$/i;
 const APP_MARKER_RE = /--app_data_dir(?:=|\s+)"?antigravity(?![\w-])|[\\/]antigravity(?:\.app)?[\\/]/i;
-const NON_LISTENING_NETSTAT_STATE_RE = /^(?:ESTABLISHED|CLOSE_WAIT|TIME_WAIT|FIN_WAIT_1|FIN_WAIT_2|SYN_SENT|SYN_RECEIVED|LAST_ACK|CLOSING|BOUND)$/i;
 
 function extractExecutablePath(command: string): string {
   const trimmed = command.trimStart();
@@ -119,25 +120,6 @@ function parseEndpoint(endpoint: string): { host: string; port: number } | null 
   const port = Number(portText);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
   return { host, port };
-}
-
-export function parseNetstatListeningEndpoints(stdout: string, pid: string): ListeningEndpoint[] {
-  const endpoints = new Map<string, ListeningEndpoint>();
-  for (const line of stdout.split(/\r?\n/)) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 5 || !/^TCP$/i.test(parts[0]!) || parts[parts.length - 1] !== pid) continue;
-    const local = parts[1]!;
-    const foreign = parts[2]!;
-    const state = parts[3]!;
-    if (NON_LISTENING_NETSTAT_STATE_RE.test(state)) continue;
-    const isListening = /^LISTENING$/i.test(state) || foreign === "0.0.0.0:0" || foreign === "[::]:0";
-    if (!isListening) continue;
-    const endpoint = parseEndpoint(local);
-    if (!endpoint || !isLoopbackOrWildcardHost(endpoint.host)) continue;
-    const host = endpoint.host.startsWith("[") ? "::1" : "127.0.0.1";
-    endpoints.set(`${host}:${endpoint.port}`, { host, port: endpoint.port });
-  }
-  return [...endpoints.values()];
 }
 
 export function parseLsofListeningPorts(stdout: string): number[] {
@@ -428,12 +410,7 @@ async function listListeningEndpoints(deps: AntigravityLocalProbeDeps, pid: stri
   if (signal?.aborted) return [];
   try {
     if (deps.platform === "win32") {
-      // Windows splits TCP by address family. Omit UDP and keep the working
-      // family if the other query fails or exceeds the bounded output buffer.
-      const outputs = await Promise.all(["TCP", "TCPv6"].map(protocol =>
-        deps.execFile("netstat.exe", ["-ano", "-p", protocol], signal).then(result => result.stdout, () => ""),
-      ));
-      return parseNetstatListeningEndpoints(outputs.join("\n"), pid);
+      return await listOwnedWindowsAgyListeners(Number(pid), deps.execFile, signal);
     }
     const { stdout } = await deps.execFile("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], signal);
     return parseLsofListeningPorts(stdout).map(port => ({ host: "127.0.0.1", port }));
@@ -447,6 +424,7 @@ async function listListeningEndpoints(deps: AntigravityLocalProbeDeps, pid: stri
  * verified Bot-owned local server answers so the caller falls back to `agy -p /usage`. */
 export async function probeAntigravityLocalServerQuota(options: {
   preferredPids?: readonly number[];
+  isPreferredPidLive?: (pid: number) => boolean;
   signal?: AbortSignal;
   now?: () => number;
   deps?: Partial<AntigravityLocalProbeDeps>;
@@ -466,10 +444,12 @@ export async function probeAntigravityLocalServerQuota(options: {
   if (pids.length === 0) return null;
 
   const now = options.now ?? Date.now;
+  const platform = options.deps?.platform ?? process.platform;
   const deps: AntigravityLocalProbeDeps = {
     execFile: options.deps?.execFile ?? (async (file, args, execSignal) => {
       const res = await execFileAsync(file, args, {
-        timeout: LOCAL_TIMEOUT_MS,
+        timeout: platform === "win32" ? WINDOWS_LOOKUP_TIMEOUT_MS : LOCAL_TIMEOUT_MS,
+        windowsHide: true,
         maxBuffer: 512 * 1024,
         encoding: "utf8",
         ...(execSignal ?? options.signal ? { signal: execSignal ?? options.signal } : {}),
@@ -477,28 +457,27 @@ export async function probeAntigravityLocalServerQuota(options: {
       return { stdout: String(res.stdout ?? "") };
     }),
     request: options.deps?.request ?? postLoopbackConnect,
-    platform: options.deps?.platform ?? process.platform,
+    platform,
   };
 
-  for (const pid of pids) {
+  workers: for (const pid of pids) {
     if (options.signal?.aborted) return null;
+    const current = () => !options.signal?.aborted && (options.isPreferredPidLive?.(Number(pid)) ?? true);
+    if (!current()) continue;
     const endpoints = await listListeningEndpoints(deps, pid, options.signal);
-    if (options.signal?.aborted) return null;
     for (const { host, port } of endpoints) {
-      if (options.signal?.aborted) return null;
       for (const tls of [false, true]) {
-        if (options.signal?.aborted) return null;
+        if (!current()) continue workers;
         const summaryRes = await deps.request(port, tls, SUMMARY_PATH, "{}", undefined, options.signal, host);
-        if (options.signal?.aborted) return null;
+        if (!current()) continue workers;
         if (summaryRes?.status === 200) {
           try {
             const snapshot = decodeAntigravityLocalSummary(JSON.parse(summaryRes.text), now());
             if (snapshot) return snapshot;
           } catch { /* try next */ }
         }
-        if (options.signal?.aborted) return null;
         const statusRes = await deps.request(port, tls, STATUS_PATH, "{}", undefined, options.signal, host);
-        if (options.signal?.aborted) return null;
+        if (!current()) continue workers;
         if (statusRes?.status === 200) {
           try {
             const snapshot = decodeAntigravityLocalStatus(JSON.parse(statusRes.text), now());
