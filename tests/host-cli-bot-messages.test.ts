@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HubServer } from "../src/hub/server.js";
 import { startHubControl } from "../src/hub/service.js";
@@ -47,6 +49,55 @@ it("runs list/send/wait against the existing authenticated Hub, uploads a full c
   const replay: any = await runBotMessagesCommand(root, "send", { ...options(), file: [file], "request-id": "stable_request" });
   expect(replay).toMatchObject({ messageId: receipt.messageId, duplicate: true });
 }, 30_000);
+
+it("accepts both automatic engine spellings through the executable with the same filtered delivery", async () => {
+  const model = "example/review-model";
+  await hub.store.db.run("UPDATE bots SET online=1,model=? WHERE id='receiver'", [model]);
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('ungranted','Other reviewer','fixture','codex','ungranted-model',1)");
+  hub.botMessages.readQuotaDirectory = async () => undefined;
+  hub.botMessages.readBalanceResources = async () => ({
+    cpuPercent: 10, cpuCores: 8, loadAvg1m: 0.8, memoryUsedPercent: 25,
+    memoryFreeBytes: 3072, memoryTotalBytes: 4096, activeTurns: 0, activeTickets: 0, capturedAt: Date.now(),
+  });
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, [
+    path.resolve("bin/tarobot.mjs"), "messages", "send", ...args, "--state-dir", root,
+  ], { timeout: 15_000 });
+  const send = (...args: string[]) => cli(...args, "--source-bot", "sender", "--text-file", path.join(root, "task.txt"), "--json");
+  const plain = JSON.parse((await send("--host", "auto", "--engine", "codex")).stdout);
+  expect(plain).toMatchObject({ botId: "receiver", messageId: expect.any(String) });
+  const split = JSON.parse((await send("--host", "auto", "--engine", "codex", "--model", model, "--request-id", "filtered_send")).stdout);
+  const joined = JSON.parse((await send("--to", `auto/engine:codex@${encodeURIComponent(model)}`, "--request-id", "filtered_send")).stdout);
+  expect(split).toMatchObject({ botId: "receiver", duplicate: false });
+  expect(joined).toMatchObject({ hostId: split.hostId, botId: split.botId, conversationId: split.conversationId, messageId: split.messageId, duplicate: true });
+  await expect(send("--host", "auto", "--engine", "codex", "--model", "ungranted-model")).rejects.toMatchObject({
+    code: 1, stderr: expect.stringContaining("bot_message_no_eligible_host"),
+  });
+  expect(await hub.store.pendingForBot("receiver")).toHaveLength(2);
+  const { stdout } = await cli("--help");
+  expect(stdout).toContain("--to auto/engine:<engine>[@<model>]");
+  expect(stdout).toContain("--host auto --engine <engine> [--model <model>]");
+}, 15_000);
+
+it.each([
+  [["send", "--to", "Local/receiver", "--host", "auto", "--engine", "codex"], "auto_engine_flags_conflict_with_to"],
+  [["send", "--to", "auto/engine:codex", "--model", "model"], "auto_engine_flags_conflict_with_to"],
+  [["send", "--host", "Local", "--engine", "codex"], "auto_engine_requires_host_auto_and_engine"],
+  [["send", "--host", "auto"], "auto_engine_requires_host_auto_and_engine"],
+  [["send", "--engine", "codex"], "auto_engine_requires_host_auto_and_engine"],
+  [["send", "--model", "model"], "auto_engine_requires_host_auto_and_engine"],
+  [["send", "--host", "auto", "--engine", "codex@model"], "auto_engine_invalid_target"],
+  [["send", "--host", "auto", "--engine", "codex", "--model", ""], "auto_engine_invalid_target"],
+  [["send", "--host", "auto", "--engine", "codex", "--bot", "receiver"], "unsupported_option_bot"],
+  [["send", "--host", "auto", "--engine", "codex", "--follow-up-to", "msg_original"], "follow_up_requires_original_destination"],
+  [["send", "--host", "auto", "--engine", "codex", "--engine", "claude"], "不能重复 --engine"],
+  [["wait", "--host", "auto"], "不支持 --host"],
+  [["grants", "--engine", "codex"], "不支持 --engine"],
+  [["list", "fixture_chat", "--model", "model"], "不支持 --model"],
+] as const)("rejects invalid automatic engine arguments before opening the Hub (%j)", async (args, error) => {
+  const connect = vi.spyOn(LocalHostClient, "connect");
+  await expect(runHostCli(["messages", ...args, "--state-dir", root])).rejects.toThrow(error);
+  expect(connect).not.toHaveBeenCalled();
+});
 
 it("uses a Bot's private gateway credential and active-turn context without enrolling a controller", async () => {
   const state = path.join(root, "bots", "sender"); await mkdir(path.join(state, "workspace"), { recursive: true });
