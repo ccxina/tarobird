@@ -8177,5 +8177,13 @@
   "画布已发生变化，请根据最新画布重新提交要求。": "The canvas changed. Submit the request again against the current canvas.",
   "画布修改已保存。": "Canvas changes saved.",
   "助手未能修改画布。": "The assistant could not edit the canvas.",
-  "已找回上次保存的工作流，请核对画布后重试。": "Recovered the previously saved workflow. Check the canvas and try again."
+  "已找回上次保存的工作流，请核对画布后重试。": "Recovered the previously saved workflow. Check the canvas and try again.",
+  "Bot · 专属会话": "Bot · dedicated chat",
+  "会话 · {0}": "Chat · {0}",
+  "搜索会话、Bot 或主机": "Search chats, Bots or hosts",
+  "选择交给哪个 Bot 或会话": "Choose the Bot or chat to assign",
+  "没有匹配的 Bot 或会话": "No matching Bot or chat",
+  "可按会话标题、Bot 名或主机名搜索，多个关键词用空格分开。": "Search by chat title, Bot name or host name. Separate words with spaces to narrow it down.",
+  "已显示 {0} / {1} 项": "Showing {0} of {1}",
+  "↑↓ 选择 · Enter 确认 · Esc 关闭": "↑↓ to move · Enter to choose · Esc to close"
 }

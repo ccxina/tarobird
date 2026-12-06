@@ -71,7 +71,7 @@ import {
 } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { AgentBusPanel } from "../AgentBusPanel.js";
-import { Avatar, AvatarProvider } from "../Avatar.js";
+import { Avatar, AvatarProvider, ConversationAvatar } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
@@ -1373,6 +1373,9 @@ export function TeamworkWorkspace({
   }, [hosts, queryLower]);
 
   const editors = useMemo(() => assistantTargets(hosts), [hosts]);
+  const avatarHosts = useMemo(() => new Map(hosts.map(host => [host.host.publicKey, {
+    host, chats: new Map(host.directory?.conversations.map(chat => [chat.id, chat])),
+  }])), [hosts]);
   const runningRef = useRef(running);
   runningRef.current = running;
   const editWithAssistant = async (request: string): Promise<boolean> => {
@@ -1832,6 +1835,16 @@ export function TeamworkWorkspace({
           onPointerUp={handleStagePointerUp}
         >
           <TeamworkAssistantPanel key={assistantScope + String(assistantCollapsed)} options={editors} selectedKey={assistantKey}
+            renderAvatar={(option, size) => {
+              const entry = avatarHosts.get(option.hostPublicKey);
+              if (!entry?.host.connection) return <BotIcon size={size} />;
+              const chat = option.conversationId ? entry.chats.get(option.conversationId) : undefined;
+              return <AvatarProvider connection={entry.host.connection} conversations={entry.host.directory?.conversations ?? []}
+                directory={entry.host.directory?.bots}>
+                {chat ? <ConversationAvatar conversation={chat} size={size} />
+                  : <Avatar kind="bot" id={option.botId} name={option.botName} size={size} />}
+              </AvatarProvider>;
+            }}
             onSelect={setAssistantKey} onSubmit={editWithAssistant} defaultCollapsed={assistantCollapsed} disabled={saving || running}
             busy={assistantBusy} status={assistantStatus} error={assistantError} />
           {keyboardConnectFrom && (

@@ -21,6 +21,7 @@ import "../../src/porcelain-details.css";
 
 const query = new URLSearchParams(location.search);
 const boundTitles = query.get("boundTitles") === "1";
+const crowdedPicker = query.has("crowdedPicker");
 const watchRun = query.get("watchRun") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
 const nodeChats = query.get("nodeChats");
@@ -50,6 +51,10 @@ const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_
 // The title scenario's text-only worker does not emit a Claude run journal.
 const winBots = [makeBot("bot_claude", "Claude 构建审阅", boundTitles ? "codex" : "claude")];
 const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
+
+if (crowdedPicker) {
+  for (const bots of [macBots, winBots]) bots.push(makeBot("bot_artist", "创作助手", "codex"));
+}
 
 type FixtureMessage = Record<string, unknown>;
 
@@ -437,8 +442,14 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       user: { id: "owner", name: "Owner", role: "owner" },
       bots,
       deletedBots: [],
-      avatars: [],
-      conversationAvatarsAvailable: false,
+      avatars: crowdedPicker && kind === "win"
+        ? [{ kind: "group", id: "conv_art", revision: 1, hasImage: true }]
+        : [],
+      conversationAvatarsAvailable: crowdedPicker,
+    },
+    avatarBlob: async () => {
+      const image = await fetch(new URL("../../src/assets/bot-avatars/whale.webp", import.meta.url));
+      return image.blob();
     },
     subscribe: (fn: () => void) => {
       listeners.add(fn);
@@ -470,7 +481,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           blocks: [{ type: "text", text: String(frame.text ?? "") }],
         });
         if (query.has("assistant") && String(frame.clientMsgId).startsWith("twedit_")) {
-          window.dispatchEvent(new CustomEvent("teamwork-assistant-input", { detail: { text: frame.text, conversationId: convId } }));
+          window.dispatchEvent(new CustomEvent("teamwork-assistant-input", { detail: { text: frame.text, conversationId: convId, host: kind } }));
           window.addEventListener("teamwork-assistant-answer", event => {
             const { text, authorId } = (event as CustomEvent<{ text: string; authorId: string }>).detail;
             list.push({ id: "reply_" + userMsgId, conversationId: convId, authorId,
@@ -805,6 +816,18 @@ const hosts: AdhdHost[] = [
     local: false,
   },
 ] as unknown as AdhdHost[];
+
+if (crowdedPicker) {
+  for (const host of hosts.slice(0, 2)) {
+    const directory = host.directory!;
+    const chats = directory.conversations;
+    directory.activity.conv_notes_1 = { at: 200, lastMessageAt: 200, unread: {}, preview: "", lastContentSeq: 1 };
+    for (let n = 1; n <= 160; n++) {
+      chats.push({ id: `conv_notes_${n}`, type: "direct", title: `设计笔记 ${n}`, botIds: ["bot_artist"], ownerId: "owner", archived: false, createdAt: n });
+    }
+    chats.push({ id: "conv_art", type: "direct", title: "夏季海报", botIds: ["bot_artist"], ownerId: "owner", archived: false, createdAt: 100 });
+  }
+}
 
 if (boundTitles) {
   for (const { connection } of hosts) {

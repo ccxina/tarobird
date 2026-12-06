@@ -1,3 +1,4 @@
+import type { Conversation } from "../../../src/client-protocol/index.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { t } from "../i18n.js";
 import { hasPendingCardAction } from "../../../src/client-protocol/message-clear.js";
@@ -6,19 +7,29 @@ import { TeamworkReplyInactivity, teamworkReplyContent } from "../../../src/clie
 import { allocateTeamworkConversation, teamworkConversationRequest, type TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import { hasActiveRunCard, legacyForegroundReply, repliesToInput } from "./orchestrator.js";
 import { applyAssistantReply, buildAssistantRequest, type AssistantTarget } from "./assistant-plan.js";
+import { conversationSortAt } from "../conversation-inbox.js";
 import { isDispatcher } from "../dispatcher.js";
 
 export function assistantTargets(hosts: readonly AdhdHost[]): AssistantTarget[] {
   const result: AssistantTarget[] = [];
   for (const { host, connection, directory, blocked } of hosts) {
     if (blocked || host.state !== "ready" || !connection || connection.isReadOnly || connection.state.status !== "online") continue;
+    const chatsByBot = new Map<string, Conversation[]>();
+    const chatsByRecency = (directory?.conversations ?? []).filter(chat => !chat.archived && !chat.hidden)
+      .sort((a, b) => conversationSortAt(directory?.activity[b.id], b.createdAt) - conversationSortAt(directory?.activity[a.id], a.createdAt));
+    for (const chat of chatsByRecency) {
+      for (const botId of new Set(chat.botIds)) {
+        const chats = chatsByBot.get(botId);
+        if (chats) chats.push(chat);
+        else chatsByBot.set(botId, [chat]);
+      }
+    }
     for (const bot of directory?.bots ?? connection.state.bots ?? []) {
       if (!bot.managed || bot.deletedAt || isDispatcher(bot)) continue;
       const base = { hostId: host.id, hostPublicKey: host.publicKey, hostName: host.name, botId: bot.id, botName: bot.name };
       const key = JSON.stringify([host.publicKey, bot.id]);
       result.push({ ...base, key });
-      for (const chat of directory?.conversations ?? []) {
-        if (chat.archived || chat.hidden || !chat.botIds.includes(bot.id)) continue;
+      for (const chat of chatsByBot.get(bot.id) ?? []) {
         result.push({ ...base, key: JSON.stringify([host.publicKey, bot.id, chat.id]), conversationId: chat.id, conversationTitle: chat.title });
       }
     }

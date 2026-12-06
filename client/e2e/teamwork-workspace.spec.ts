@@ -49,8 +49,8 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     });
     await page.goto(baseUrl + "?blank=1&assistant=1");
     const panel = page.getByRole("region", { name: "工作流编辑助手" });
-    const choose = panel.getByRole("combobox");
-    await choose.selectOption({ label: "Codex 架构师 · 架构方案评审" });
+    await panel.getByRole("button", { name: "交给", exact: true }).click();
+    await page.getByRole("listbox", { name: "交给", exact: true }).getByRole("option").filter({ hasText: "架构方案评审" }).click();
     const goal = page.getByRole("textbox", { name: "Team work 总任务目标" });
     await goal.fill("运行时才交给成员的目标");
     const request = panel.getByRole("textbox");
@@ -92,10 +92,77 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
   });
 
+  test("finds identically named conversations across hosts and uses the selected host's avatar and delivery route", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.addEventListener("teamwork-assistant-input", e => Object.assign(window, { editorDelivery: (e as CustomEvent).detail }));
+    });
+    await page.goto(baseUrl + "?blank=1&assistant=1&crowdedPicker=1");
+    const panel = page.getByRole("region", { name: "工作流编辑助手" });
+    const trigger = panel.getByRole("button", { name: "交给", exact: true });
+    const draft = panel.locator("textarea");
+    await draft.fill("为海报安排一次审阅");
+    await trigger.click();
+    const search = page.getByRole("combobox", { name: "搜索会话、Bot 或主机" });
+    const matches = page.getByRole("listbox", { name: "交给", exact: true }).getByRole("option");
+    const more = page.getByRole("button", { name: "显示更多" });
+    await expect(more).toBeVisible();
+    const initialRows = await matches.count();
+    expect(initialRows).toBeLessThan(332);
+    for (let shown = initialRows; shown < 332; ) {
+      await more.click();
+      await expect.poll(() => matches.count()).toBeGreaterThan(shown);
+      shown = await matches.count();
+    }
+    await expect(more).toHaveCount(0);
+    await search.fill("Build 设计笔记");
+    await expect(matches.first().locator("strong")).toHaveText("设计笔记 1");
+    await search.fill("海报");
+    await expect(matches).toHaveCount(2);
+    await expect(matches.locator('[data-avatar="bot:bot_artist"]')).toHaveCount(1);
+    await expect(matches.locator('[data-avatar="group:conv_art"] img[src^="blob:"]')).toHaveCount(1);
+    await search.fill("没有这个会话");
+    await expect(matches).toHaveCount(0);
+    await search.press("Escape");
+    await expect(trigger).toBeFocused();
+    await expect(draft).toHaveValue("为海报安排一次审阅");
+    await trigger.click();
+    await search.fill("海报 Build 创作");
+    await expect(matches).toHaveCount(1);
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await expect(trigger).toContainText("夏季海报");
+    await expect(trigger.locator('[data-avatar="group:conv_art"] img[src^="blob:"]')).toBeVisible();
+    await panel.getByRole("button", { name: "交给 Bot 修改" }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { editorDelivery?: unknown }).editorDelivery))
+      .toMatchObject({ host: "win", conversationId: "conv_art" });
+  });
+
+  test("the recipient search and matching row stay in reach in a phone viewport", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(baseUrl + "?blank=1&assistant=1&crowdedPicker=1");
+    const panel = page.getByRole("region", { name: "工作流编辑助手" });
+    const trigger = panel.getByRole("button", { name: "交给", exact: true });
+    await trigger.click();
+    const search = page.getByRole("combobox", { name: "搜索会话、Bot 或主机" });
+    await search.fill("Studio 海报");
+    const match = page.getByRole("listbox", { name: "交给", exact: true }).getByRole("option");
+    await expect(match).toHaveCount(1);
+    for (const control of [search, match]) {
+      await expect(control).toBeInViewport({ ratio: 0.95 });
+      const bounds = await control.boundingBox();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+    }
+    await match.click();
+    await expect(trigger).toContainText("夏季海报");
+    await expect(trigger.locator('[data-avatar="bot:bot_artist"]')).toBeVisible();
+  });
+
   test("an assistant reply cannot overwrite manual edits made while waiting", async ({ page }) => {
     await page.goto(baseUrl + "?blank=1&assistant=1");
     const panel = page.getByRole("region", { name: "工作流编辑助手" });
-    await panel.getByRole("combobox").selectOption({ label: "Codex 架构师 · 架构方案评审" });
+    await panel.getByRole("button", { name: "交给", exact: true }).click();
+    await page.getByRole("listbox", { name: "交给", exact: true }).getByRole("option").filter({ hasText: "架构方案评审" }).click();
     await panel.getByRole("textbox").fill("帮我起个名字");
     await panel.getByRole("button", { name: "交给 Bot 修改" }).click();
     const name = page.getByRole("textbox", { name: "工作流名称" });

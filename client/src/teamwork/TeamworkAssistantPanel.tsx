@@ -1,7 +1,6 @@
 import {
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -10,19 +9,17 @@ import {
 } from "react";
 import { ChevronUp, CircleAlert, CircleCheck, LoaderCircle, SendHorizontal, WandSparkles } from "lucide-react";
 import { t, useLocale } from "../i18n.js";
+import { TeamworkAssistantPicker, type RenderAssistantAvatar, type TeamworkAssistantOption } from "./TeamworkAssistantPicker.js";
 import "./teamwork-assistant.css";
 
-export interface TeamworkAssistantOption {
-  key: string;
-  hostName: string;
-  botName: string;
-  conversationTitle?: string;
-}
+export type { RenderAssistantAvatar, TeamworkAssistantOption };
 
 export interface TeamworkAssistantPanelProps {
   options: readonly TeamworkAssistantOption[];
   selectedKey: string;
   onSelect: (key: string) => void;
+  /** Draws the original avatar of a Bot or conversation, bound to its own host. */
+  renderAvatar: RenderAssistantAvatar;
   /** Resolves true when the request was accepted; the draft is cleared only then. */
   onSubmit: (request: string) => Promise<boolean>;
   /** The workflow cannot be edited right now (running, saving…). */
@@ -38,10 +35,6 @@ export interface TeamworkAssistantPanelProps {
 
 const TEXTAREA_MAX_HEIGHT = 168;
 
-function optionLabel(option: TeamworkAssistantOption): string {
-  return option.conversationTitle ? `${option.botName} · ${option.conversationTitle}` : option.botName;
-}
-
 /**
  * Lets a Bot build or adjust the workflow on the canvas. It only edits the
  * workflow: it never starts a run and never writes the overall goal, which
@@ -51,6 +44,7 @@ export function TeamworkAssistantPanel({
   options,
   selectedKey,
   onSelect,
+  renderAvatar,
   onSubmit,
   disabled,
   busy,
@@ -62,6 +56,7 @@ export function TeamworkAssistantPanel({
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [picking, setPicking] = useState(false);
   const sendingRef = useRef(false);
   const mountedRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -75,16 +70,6 @@ export function TeamworkAssistantPanel({
       mountedRef.current = false;
     };
   }, []);
-
-  const hostGroups = useMemo(() => {
-    const groups = new Map<string, TeamworkAssistantOption[]>();
-    for (const option of options) {
-      const group = groups.get(option.hostName);
-      if (group) group.push(option);
-      else groups.set(option.hostName, [option]);
-    }
-    return [...groups.entries()];
-  }, [options]);
 
   const selected = options.find(option => option.key === selectedKey);
   const request = draft.trim();
@@ -180,7 +165,7 @@ export function TeamworkAssistantPanel({
   return (
     <section
       ref={rootRef}
-      className="teamwork-assistant"
+      className={`teamwork-assistant ${picking && !collapsed ? "is-picking" : ""}`}
       aria-label={t("工作流编辑助手")}
       data-tone={tone}
       onPointerDown={keepPointerInside}
@@ -237,42 +222,19 @@ export function TeamworkAssistantPanel({
             </button>
           </header>
 
-          <label className="teamwork-assistant-field">
-            <span className="teamwork-assistant-label-row">
+          <div className="teamwork-assistant-field">
+            <span className="teamwork-assistant-label-row" aria-hidden="true">
               <span className="teamwork-assistant-label">{t("交给")}</span>
-              {selected && (
-                <span className="teamwork-assistant-host" title={selected.hostName}>
-                  {selected.hostName}
-                </span>
-              )}
             </span>
-            <select
-              className="teamwork-assistant-select"
-              value={selected ? selected.key : ""}
-              disabled={working || options.length === 0}
-              title={selected ? `${selected.hostName} · ${optionLabel(selected)}` : undefined}
-              onChange={event => onSelect(event.target.value)}
-            >
-              {options.length === 0 ? (
-                <option value="">{t("暂无可用的 Bot")}</option>
-              ) : (
-                !selected && (
-                  <option value="" disabled>
-                    {t("选择 Bot 或会话")}
-                  </option>
-                )
-              )}
-              {hostGroups.map(([hostName, group]) => (
-                <optgroup key={hostName} label={hostName}>
-                  {group.map(option => (
-                    <option key={option.key} value={option.key}>
-                      {optionLabel(option)}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </label>
+            <TeamworkAssistantPicker
+              options={options}
+              selectedKey={selectedKey}
+              onSelect={onSelect}
+              renderAvatar={renderAvatar}
+              disabled={working}
+              onOpenChange={setPicking}
+            />
+          </div>
 
           <label className="teamwork-assistant-field">
             <span className="teamwork-assistant-label-row">
