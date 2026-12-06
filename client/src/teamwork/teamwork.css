@@ -263,6 +263,26 @@
   opacity: 0.72;
   cursor: not-allowed;
 }
+/* Every direction is allowed: a quiet success bar, not the amber warning. */
+.teamwork-perm-bar.is-ready {
+  background: color-mix(in srgb, var(--green) 8%, var(--bg));
+  border-bottom-color: color-mix(in srgb, var(--green) 26%, var(--border));
+}
+.teamwork-perm-bar.is-ready .teamwork-perm-title {
+  color: color-mix(in srgb, var(--green) 80%, var(--text));
+}
+:root[data-theme="dark"] .teamwork-perm-bar.is-ready .teamwork-perm-title {
+  color: color-mix(in srgb, var(--green) 70%, #fff);
+}
+.teamwork-perm-bar.is-ready .teamwork-perm-chip {
+  border-color: color-mix(in srgb, var(--green) 34%, var(--border));
+}
+.teamwork-perm-bar.is-ready .teamwork-perm-chip input[type="checkbox"] {
+  accent-color: var(--green);
+}
+:root[data-theme="dark"] .teamwork-perm-bar.is-ready .teamwork-perm-chip.is-allowed {
+  color: color-mix(in srgb, var(--green) 55%, #fff);
+}
 
 .teamwork-body {
   position: relative;

@@ -1742,7 +1742,11 @@ export function TeamworkWorkspace({
 
       {/* Inline Cross-Host Exact-Direction Permission Bar */}
       {permissionChecks.length > 0 && (
-        <div className="teamwork-perm-bar" role="region" aria-label={t("跨主机通信权限检查")}>
+        <div
+          className={`teamwork-perm-bar${missingPermissions.length > 0 ? "" : " is-ready"}`}
+          role="region"
+          aria-label={t("跨主机通信权限检查")}
+        >
           <span className="teamwork-perm-title">
             {missingPermissions.length > 0 ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
             {missingPermissions.length > 0
