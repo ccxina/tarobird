@@ -305,8 +305,15 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
     c2 = { x: end.x + ((q.x - end.x) * 2) / 3, y: end.y + ((q.y - end.y) * 2) / 3 };
   } else {
     const tension = Math.min(180, Math.max(40, dist * 0.42));
-    c1 = { x: start.x + ns.x * tension + px * bend, y: start.y + ns.y * tension + py * bend };
-    c2 = { x: end.x + ne.x * tension + px * bend, y: end.y + ne.y * tension + py * bend };
+    // A sideways bend may push the curve further out, never back towards a
+    // port: a shorter lead turns the line into its port in a tight hook, and
+    // the arrowhead, which follows the last direction, no longer lies along it.
+    const lead = (c: Point, port: Point, n: Point): Point => {
+      const short = tension - ((c.x - port.x) * n.x + (c.y - port.y) * n.y);
+      return short > 0 ? { x: c.x + n.x * short, y: c.y + n.y * short } : c;
+    };
+    c1 = lead({ x: start.x + ns.x * tension + px * bend, y: start.y + ns.y * tension + py * bend }, start, ns);
+    c2 = lead({ x: end.x + ne.x * tension + px * bend, y: end.y + ne.y * tension + py * bend }, end, ne);
   }
   const samples = curveSamples(start, c1, c2, end);
   return {
@@ -391,9 +398,10 @@ function baseCost(route: Route, preset: TeamworkLayoutPreset, partner?: Partner)
   if (preset === "vertical" && (route.fromSide !== "bottom" || route.toSide !== "top")) cost += 40;
   if (partner) {
     // The second direction takes other ports when it can do so without
-    // crossing a card. Where it has to share them, its middle is pushed away
-    // from the first one (see closeness).
-    if (route.fromSide === partner.route.toSide && route.toSide === partner.route.fromSide) cost += 600;
+    // crossing a card, at either end. Where it has to share them, its middle
+    // is pushed away from the first one (see closeness).
+    if (route.fromSide === partner.route.toSide) cost += 300;
+    if (route.toSide === partner.route.fromSide) cost += 300;
   }
   return cost;
 }
