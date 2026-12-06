@@ -223,6 +223,11 @@ Team work workflows span every connected host in your private network with exact
 </p>
 <p align="center"><sub>Actual UI with demonstration data · Nothing installed in this capture</sub></p>
 
+<p align="center">
+  <img src="assets/product/plugins-demo-en.gif" width="100%" alt="Three official plugins in the conversation side panel: Weather looks up a city and shows its forecast, Calculator works out an expression, and Drawing Board paints water, hills and a sun">
+</p>
+<p align="center"><sub>Desktop · Actual UI · Installed from the official catalog · Live weather data from Open-Meteo</sub></p>
+
 - **Official plugins.** Infinite Canvas, a full canvas workbench by basketikun that works with the conversation's Bot (desktop), and Quick Scratchpad, a side-panel notepad (desktop and phone).
 - **Checked and sandboxed.** Every install is checked against its SHA-256, official plugins are signed, and each plugin runs isolated with only the capabilities and network domains it declares; you confirm them before installing.
 - **Third-party off by default.** Community plugins stay off until you allow them, and developers can load a plugin from a local folder on desktop.

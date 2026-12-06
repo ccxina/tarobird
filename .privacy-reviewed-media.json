@@ -3892,6 +3892,27 @@
       "reviewer": "claude",
       "method": "visual-review",
       "note": "Reviewed synthetic product UI for the 1.8.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars; no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-zh.gif",
+      "sha256": "21b96fd44d52c39f5cdd4f5a791f324655552296283b2913403314348c5877a6",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed the 1.8.0 plugin demo animations (zh/en/ja): visual review of contact sheets of sampled frames, Vision OCR of every fourth frame with searches for user names, home paths, machine names, network addresses, emails and tokens, and GIF metadata. One disposable loopback Hub; Weather, Calculator and Drawing Board from the official catalog; public Open-Meteo weather for London, Shanghai and Tokyo; no personal account, device, chat, path, address, location or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-en.gif",
+      "sha256": "07d59517789c9a9e22651c9641af4ffe09df19a887ff8df3facee6b54b4397da",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed the 1.8.0 plugin demo animations (zh/en/ja): visual review of contact sheets of sampled frames, Vision OCR of every fourth frame with searches for user names, home paths, machine names, network addresses, emails and tokens, and GIF metadata. One disposable loopback Hub; Weather, Calculator and Drawing Board from the official catalog; public Open-Meteo weather for London, Shanghai and Tokyo; no personal account, device, chat, path, address, location or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-ja.gif",
+      "sha256": "8e0ad52de1c1a3468c0624eab91461a5952f0bc92f3896e3c619a829344110c3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed the 1.8.0 plugin demo animations (zh/en/ja): visual review of contact sheets of sampled frames, Vision OCR of every fourth frame with searches for user names, home paths, machine names, network addresses, emails and tokens, and GIF metadata. One disposable loopback Hub; Weather, Calculator and Drawing Board from the official catalog; public Open-Meteo weather for London, Shanghai and Tokyo; no personal account, device, chat, path, address, location or credential data."
     }
   ]
 }
