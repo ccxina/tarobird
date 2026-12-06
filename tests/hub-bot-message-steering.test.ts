@@ -877,6 +877,30 @@ describe("loop limits", () => {
 });
 
 describe("receiving-host capability", () => {
+  it("queues a task-bound correction once when a peer supports only unbound steering", async () => {
+    const chat = await resolve();
+    const { sourceMessageId } = await liveTurn(chat.conversationId);
+    const data = { delivery: "steer", followUpTo: sourceMessageId };
+    const oldPeer = vi.spyOn(source, "exchange").mockImplementation(async (_host, signed, body) => {
+      const result = await b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+      if (signed.passport.path === "/api/bot-messages/capabilities") {
+        expect(JSON.parse(body.toString())).toEqual({ followUpTo: true });
+        return { hostId: chat.hostId, deliveries: ["queue", "steer"] };
+      }
+      if (signed.passport.path === "/api/bot-messages/send") expect(JSON.parse(body.toString())).toEqual({ text: "Correction", attachments: [] });
+      return result;
+    });
+    const receipt = await send(chat.conversationId, "Correction", data, "retry-bound");
+    expect(receipt).toMatchObject({ status: "queued", delivery: { actual: "fell_back_to_queue", reason: "receiver_update_required" } });
+    oldPeer.mockRestore();
+    // A retry after upgrading the receiving Host must not merge the queued correction again.
+    const retry = await send(chat.conversationId, "Correction", data, "retry-bound");
+    expect(retry).toMatchObject({ status: "queued", duplicate: true, messageId: receipt.messageId });
+    expect(await deliveries(receipt.messageId)).toHaveLength(1);
+    expect(fake.steer).not.toHaveBeenCalled();
+    const fresh = await send(chat.conversationId, "Fresh correction", data);
+    expect(fresh.delivery).toMatchObject({ actual: "steered", turn: { messageId: sourceMessageId } });
+  });
   it("advertises steer support and lets a new sender downgrade against an older receiver", async () => {
     const chat = await resolve(); await liveTurn(chat.conversationId);
     const probes: string[] = [];

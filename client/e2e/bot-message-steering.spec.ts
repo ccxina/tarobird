@@ -35,10 +35,11 @@ for (const locale of ["zh", "en"] as const) for (const width of [1360, 390]) {
     const page = await context.newPage(), errors: string[] = [];
     page.on("pageerror", error => errors.push(error.message));
     try {
-      for (const [id, name, engine] of [["alpha", "Codex 助手", "codex"], ["beta", "Pi 助手", "pi"]] as const) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES(?,?,?,?)", [id, name, hashSecret(randomBytes(16).toString("hex")), engine]);
+      for (const [id, name, engine] of [["alpha", "Codex 助手", "codex"], ["beta", "Pi 助手", "pi"], ["gamma", "OMP 助手", "omp"]] as const) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES(?,?,?,?)", [id, name, hashSecret(randomBytes(16).toString("hex")), engine]);
       await hub.profile.update({ name: "引导验收主机", revision: 0 });
       const codexChat = await hub.store.createConversation("owner", ["alpha"], "引导验收", "codex-chat");
       await hub.store.createConversation("owner", ["beta"], "Pi 验收", "pi-chat");
+      await hub.store.createConversation("owner", ["gamma"], "OMP 验收", "omp-chat");
       // A steered Bot message and one that fell back to the queue.
       const steered = await hub.store.beginBotSteer("owner", { conversationId: codexChat.id, botId: "alpha", clientMsgId: "bm_fixture_steered", text: "Use the staging database", botSource: source, targetId: "run_fixture" }, async () => undefined);
       await hub.store.settleBotSteer(steered.message.id, "alpha", { outcome: "accepted" });
@@ -82,10 +83,13 @@ for (const locale of ["zh", "en"] as const) for (const width of [1360, 390]) {
       await expect(page.getByText(L("未能并入正在进行的回复（{0}），已改为排队。").replace("{0}", L("对方这个对话里没有进行中的回复")), { exact: true })).toBeVisible();
       await page.screenshot({ path: info.outputPath(`receipts-${locale}-${width}.png`) });
       await openBotSettings();
-      const label = L("允许其他 Bot 引导这个 Bot");
+      const label = L("允许已授权的 Bot 补充当前任务");
       const toggle = page.getByRole("switch", { name: label, exact: true });
       await expect(toggle).toBeVisible(); await expect(toggle).toBeChecked(); await expect(toggle).toBeEnabled();
-      await expect(page.getByText(L("其他 Bot 发来的补充可以并入正在进行的回复；关闭后一律排队。"), { exact: true })).toBeVisible();
+      const description = L("关闭后，已授权的 Bot 仍可发消息，消息会排到下一轮。在「Bot 消息授权」中管理哪些 Bot 可以发消息。");
+      await expect(page.getByText(description, { exact: true })).toBeVisible();
+      await expect(toggle).toHaveAccessibleDescription(description);
+      await expect(page.getByRole("button", { name: L("Bot 消息授权"), exact: true })).toBeVisible();
       // The row stays inside the dialog at this width.
       const row = await page.locator(".bot-steering-toggle").boundingBox(), dialog = await page.locator(".bot-settings-panel").boundingBox();
       expect(row && dialog && row.x >= dialog.x - 1 && row.x + row.width <= dialog.x + dialog.width + 1).toBe(true);
@@ -100,7 +104,10 @@ for (const locale of ["zh", "en"] as const) for (const width of [1360, 390]) {
       await expect(toggle).toBeChecked();
       await expect.poll(async () => (await hub.botMessages.readSteering("owner", "alpha", async () => undefined)).allowed).toBe(true);
       await closeBotSettings();
-      // Engines that never steer show no such option.
+      await open("OMP 验收"); await openBotSettings();
+      await expect(page.getByRole("switch", { name: label, exact: true })).toBeEnabled();
+      await closeBotSettings();
+      // Engines that cannot merge a follow-up still provide message permissions.
       await open("Pi 验收"); await openBotSettings();
       await expect(page.getByRole("button", { name: L("Bot 消息授权") })).toBeVisible();
       await expect(page.getByRole("switch", { name: label })).toHaveCount(0);

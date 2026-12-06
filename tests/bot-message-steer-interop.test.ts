@@ -97,3 +97,16 @@ it.skipIf(!process.env.TAROBIRD_STEER_INTEROP_NEW_DIST)("a new sender steers int
   expect(done).toMatchObject({ status: "completed", text: "Interop final reply", reply: { kind: "merged_turn", turnMessageId: task.messageId }, delivery: { actual: "steered" } });
   console.log(`INTEROP_NEW ${JSON.stringify({ steered: steered.delivery, wait: { status: done.status, reply: done.reply, text: done.text } })}`);
 }, 120_000);
+
+it.skipIf(!process.env.TAROBIRD_STEER_INTEROP_UNBOUND_DIST)("queues a bound follow-up on an older Host advertising unbound steering over TLS", async () => {
+  const { receiver, invoke } = await pair(process.env.TAROBIRD_STEER_INTEROP_UNBOUND_DIST!);
+  const chat = await invoke("resolve");
+  const task = await invoke("send", { text: "Original assignment", attachments: [] }, chat.conversationId);
+  await receiver.request("live", { messageId: task.messageId });
+  const followUp = { text: "A correction for that assignment", delivery: "steer", followUpTo: task.messageId, attachments: [] };
+  const receipt = await invoke("send", followUp, chat.conversationId);
+  expect(receipt).toMatchObject({ status: "queued", delivery: { actual: "fell_back_to_queue", reason: "receiver_update_required" } });
+  expect(await invoke("send", followUp, chat.conversationId, receipt.requestId)).toMatchObject({ duplicate: true, messageId: receipt.messageId });
+  expect(await receiver.request("steerCalls")).toHaveLength(0);
+  expect(await receiver.request("deliveries", { messageId: receipt.messageId })).toHaveLength(1);
+}, 120_000);

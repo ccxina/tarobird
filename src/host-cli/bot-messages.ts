@@ -17,7 +17,7 @@ import { loadInstanceConfig, resolveInstanceWorkspacePath } from "../state/insta
 
 export type BotMessageOptions = { host?: string; bot?: string; engine?: string; model?: string; to?: string; "source-bot"?: string; "text-file"?: string; file?: string[];
   "new-conversation"?: string; message?: string; timeout?: string; out?: string; "request-id"?: string; "context-message"?: string; from?: string; "cross-host"?: boolean;
-  delivery?: string; enabled?: string };
+  delivery?: string; "follow-up-to"?: string; enabled?: string };
 type Call = (body: BotLocalRequest) => Promise<any>;
 const replyFileSchema = uploadFieldsSchema.omit({ conversationId: true }).extend({ id: idSchema, size: uploadFieldsSchema.shape.size.max(MAX_FILE_BYTES) });
 
@@ -133,7 +133,7 @@ function replyFilename(id: string, value: string): string {
 
 export async function runBotMessagesCommand(directory: string, command: string, options: BotMessageOptions, signal: AbortSignal = new AbortController().signal) {
   const allow: Record<string, string[]> = {
-    list: ["host", "bot", "source-bot"], send: ["to", "host", "engine", "model", "source-bot", "text-file", "file", "new-conversation", "request-id", "context-message", "delivery"],
+    list: ["host", "bot", "source-bot"], send: ["to", "host", "engine", "model", "source-bot", "text-file", "file", "new-conversation", "request-id", "context-message", "delivery", "follow-up-to"],
     wait: ["to", "source-bot", "message", "timeout", "out"], allow: ["from", "bot"], revoke: ["from", "bot"], grants: ["cross-host"], steering: ["bot", "enabled"],
   };
   if (!allow[command]) throw new Error("unknown_bot_message_command");
@@ -174,6 +174,12 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     if (!parsed.success) throw new Error("delivery_must_be_queue_or_steer");
     delivery = parsed.data;
   }
+  const followUpTo = idSchema.optional().parse(options["follow-up-to"]);
+  if (followUpTo) {
+    if (delivery === "queue") throw new Error("follow_up_conflicts_with_queue");
+    if (!options.to || !parseBotDestination(options.to).conversation || options["new-conversation"]) throw new Error("follow_up_requires_original_destination");
+    delivery = "steer";
+  }
   const sourceBot = options["source-bot"];
   if (!process.env.TAROBOT_INSTANCE && !process.env.TAROBOT_ACTIVE_INSTANCE && !sourceBot && !["allow", "revoke"].includes(command)) throw new Error("operator_requires_source_bot");
   const client = await connect(directory);
@@ -197,6 +203,9 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     if (options["new-conversation"] && destination.conversation) throw new Error("new_conversation_requires_host_bot_only");
     if (command === "wait" && !destination.conversation) throw new Error("wait_requires_resolved_conversation_id");
     const target = botMessageTargetSchema.parse(await invoke("resolve", options["new-conversation"] ? { newConversation: options["new-conversation"] } : {}));
+    if (followUpTo && (destination.host !== target.hostId || destination.bot !== target.botId || destination.conversation !== target.conversationId)) {
+      throw new Error("follow_up_requires_original_destination");
+    }
     const ids = { host: target.hostId, bot: target.botId, conversation: target.conversationId };
     const call = (operation: BotLocalRequest["operation"], data: Record<string, unknown>) => invoke(operation, data, ids);
     if (command === "send") {
@@ -231,7 +240,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
         } finally { await source.handle.close(); }
       }
       // Queue is the default and keeps the legacy request bytes on the wire.
-      const receipt = await call("send", { text, attachments, ...(delivery === "steer" ? { delivery } : {}) });
+      const receipt = await call("send", { text, attachments, ...(delivery === "steer" ? { delivery } : {}), ...(followUpTo ? { followUpTo } : {}) });
       // Final outcomes that delivered nothing for certain fail the command, like `steer send`; the receipt is still printed.
       const actual = receipt && typeof receipt === "object" ? (receipt as { delivery?: { actual?: unknown } }).delivery?.actual : undefined;
       if (actual === "not_delivered" || actual === "steer_uncertain") {

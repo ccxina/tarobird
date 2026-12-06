@@ -76,3 +76,25 @@ it("documents delivery, its engines and its worst-case wait in the CLI help, and
   await expect(runHostCli(["messages", "list", "x", "--delivery", "steer"])).rejects.toThrow("--delivery 仅支持 messages send");
   await expect(runHostCli(["messages", "grants", "--enabled", "on"])).rejects.toThrow("--enabled");
 });
+
+it("marks a follow-up by its original send receipt and only updates that live task", async () => {
+  const task = await liveTurn();
+  const to = [task.hostId, task.botId, task.conversationId].join("/");
+  const follow = { ...options(), to, "follow-up-to": task.messageId };
+  await expect(runBotMessagesCommand(root, "send", { ...follow, to: options().to })).rejects.toThrow("follow_up_requires_original_destination");
+  await expect(runBotMessagesCommand(root, "send", { ...follow, delivery: "queue" })).rejects.toThrow("follow_up_conflicts_with_queue");
+  const received: any = await runBotMessagesCommand(root, "send", follow);
+  expect(received.delivery).toMatchObject({ actual: "steered", turn: { messageId: task.messageId } });
+  const unrelated: any = await runBotMessagesCommand(root, "send", { ...options(), to });
+  expect(unrelated.status).toBe("queued");
+  await hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=?", [unrelated.messageId]);
+  hub.botMessages.steering.status = async () => ({
+    supported: true, targetId: "run_new_task", sourceMessageId: unrelated.messageId, receiptEpoch: "rs_fixture_store",
+  });
+  const again = { ...follow, "request-id": "follow-after-switch" };
+  const queued: any = await runBotMessagesCommand(root, "send", again);
+  expect(queued.delivery).toMatchObject({ actual: "fell_back_to_queue", reason: "different_task" });
+  await expect(runBotMessagesCommand(root, "send", again)).resolves.toMatchObject({ duplicate: true, messageId: queued.messageId });
+  await expect(runBotMessagesCommand(root, "send", { ...again, "follow-up-to": unrelated.messageId })).rejects.toThrow("bot_message_request_conflict");
+  expect(steered).toHaveLength(1);
+});
