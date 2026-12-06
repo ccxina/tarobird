@@ -17,7 +17,7 @@ async function search(page: Page, query: string) {
   const menu = page.getByRole("button", { name: "打开会话列表", exact: true });
   if (await menu.isVisible()) await menu.click();
   if ((page.viewportSize()?.width ?? 1360) <=760) { await openMobileSearch(page); await mobileHome(page).getByLabel("查找会话或 Bot", {exact:true}).fill(query); await mobileHome(page).getByRole("button",{name:"搜索历史消息",exact:true}).click(); return; }
-  const input = page.getByRole("textbox", { name: "搜索历史消息", exact: true }); await input.fill(query); await input.press("Enter");
+  const input = page.getByRole("textbox", { name: "查找会话或搜索消息", exact: true }); await input.fill(query); await input.press("Enter");
 }
 function holdSearch(page: Page, keyword: string, cursor?: boolean) {
   let release!: () => void, entered!: () => void, complete!: () => void;
@@ -61,7 +61,7 @@ for (const scenario of [
       await mobileHome(page).getByLabel("Find chats or bots", { exact: true }).fill("Archive");
       await mobileHome(page).getByRole("button", { name: "Search message history", exact: true }).click();
     } else {
-      const field = page.getByRole("textbox", { name: "Search message history", exact: true });
+      const field = page.getByRole("textbox", { name: "Find conversations or search messages", exact: true });
       await field.fill("Archive"); await field.press("Enter");
     }
     // Browser layout coverage only: platform skin and safe-area tokens do not
@@ -388,4 +388,91 @@ test("conversation search refuses unsupported host filters instead of showing ot
       await page.keyboard.press("Escape"); await page.unroute("**/api/search/page?*");
     }
   } finally { await context.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("the desktop sidebar box finds conversations as you type and Enter still searches messages", async ({ browser }, info) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-find-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  await hub.profile.update({ name: "查找测试主机", revision: (await hub.profile.read()).revision });
+  const context = await browser.newContext({ viewport: { width: 1360, height: 900 }, serviceWorkers: "block", reducedMotion: "reduce" });
+  const page = await context.newPage(), errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','写作助手','fixture'),('beta','运维助手','fixture')");
+    await hub.store.createConversation("owner", ["alpha"], "周报整理", "weekly");
+    const ops = await hub.store.createConversation("owner", ["beta"], "服务器巡检", "ops");
+    const group = await hub.store.createConversation("owner", ["alpha"], "项目讨论", "group", { type: "group" });
+    await hub.store.createConversation("owner", [], "发布周报", "topic", { parentId: group.id });
+    await hub.store.publishBotMessage("beta", { conversationId: ops.id, blocks: [{ type: "text", text: "周报里要写巡检结果。" }] });
+    await pair(page, hub); await showDisconnectedBots(page);
+    const sidebar = page.locator(".sidebar").filter({ visible: true }).first();
+    const row = (title: string) => sidebar.locator(".conversation-row").filter({ hasText: title });
+    const box = page.getByRole("textbox", { name: "查找会话或搜索消息", exact: true });
+    const history = sidebar.getByRole("button", { name: "搜索历史消息", exact: true });
+    const everything = async () => { for (const title of ["周报整理", "服务器巡检", "项目讨论"]) await expect(row(title)).toBeVisible(); await expect(history).toHaveCount(0); };
+    const onlyWeekly = async (topicRows: boolean) => {
+      await expect(row("周报整理")).toBeVisible();
+      // A matching topic brings its group along (unfolded where topics have rows).
+      await expect(row("项目讨论")).toBeVisible();
+      if (topicRows) await expect(row("发布周报")).toBeVisible();
+      await expect(row("服务器巡检")).toHaveCount(0);
+      await expect(history).toBeVisible(); await expect(history).toContainText("仅当前主机：查找测试主机");
+    };
+    await everything();
+    await expect(box).toHaveAttribute("placeholder", "查找会话或搜索消息…");
+
+    // An IME's half-typed letters do not narrow the list; the committed word does.
+    await box.focus();
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Input.imeSetComposition", { text: "zhou", selectionStart: 4, selectionEnd: 4 });
+    await expect(box).toHaveValue("zhou");
+    for (const title of ["周报整理", "服务器巡检", "项目讨论"]) await expect(row(title)).toBeVisible();
+    await cdp.send("Input.insertText", { text: "周报" });
+    await expect(box).toHaveValue("周报");
+    await onlyWeekly(true);
+    // 按 Bot hides the Bot with no matching chat.
+    await expect(sidebar.locator('.bot-tree[data-bot-id="beta"]')).toHaveCount(0);
+    await expect(sidebar.locator('.bot-tree[data-bot-id="alpha"]')).toBeVisible();
+    await sidebar.screenshot({ path: info.outputPath("find-bots.png"), animations: "disabled" });
+
+    await page.getByRole("button", { name: "按对话", exact: true }).filter({ visible: true }).click();
+    await onlyWeekly(false);
+    await sidebar.screenshot({ path: info.outputPath("find-conversations.png"), animations: "disabled" });
+
+    // Opening a match keeps the filter, so the next match is one click away.
+    await row("周报整理").click();
+    await expect(page.locator(".conversation-header")).toContainText("周报整理");
+    await expect(box).toHaveValue("周报"); await expect(row("服务器巡检")).toHaveCount(0);
+
+    // Enter searches message text, which the title filter cannot find.
+    await box.press("Enter");
+    const results = page.locator(".search-results");
+    await expect(results.getByRole("heading", { name: "搜索结果 · 1", exact: true })).toBeVisible();
+    await expect(results.locator(":scope > button").first()).toContainText("周报里要写巡检结果");
+    await expect(page.getByRole("textbox", { name: "搜索关键词", exact: true })).toHaveValue("周报");
+    await page.getByRole("button", { name: "关闭搜索", exact: true }).click();
+    // The row does the same as Enter.
+    await box.fill("巡检");
+    await expect(row("服务器巡检")).toBeVisible(); await expect(row("周报整理")).toHaveCount(0);
+    await history.click();
+    await expect(results.getByRole("heading", { name: "搜索结果 · 1", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "关闭搜索", exact: true }).click();
+
+    await box.fill("没有这个会话");
+    await expect(sidebar.getByText("没有找到对话，换个关键词试试。", { exact: true })).toBeVisible();
+    await expect(history).toBeVisible();
+    await sidebar.screenshot({ path: info.outputPath("find-empty.png"), animations: "disabled" });
+    await sidebar.getByRole("button", { name: "清除查找", exact: true }).click();
+    await expect(box).toHaveValue(""); await expect(box).toBeFocused();
+    await everything();
+
+    await box.fill("运维");
+    await expect(row("服务器巡检")).toBeVisible(); await expect(row("周报整理")).toHaveCount(0);
+    await box.press("Escape");
+    await expect(box).toHaveValue("");
+    await everything();
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
 });

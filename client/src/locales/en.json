@@ -8166,5 +8166,8 @@
   "未连接到远端主机。请检查连接后重试。": "Could not reach the remote host. Check the connection and retry.",
   "远端主机未及时确认发言结果。请先核对群内记录。": "The remote host has not confirmed the result in time. Check the group history first.",
   "远端附件传输未完成。请检查主机连接并重试。": "The attachment transfer did not finish. Check the host connection and retry.",
-  "请更新此设备上的 App 后管理含远端成员的讨论。": "Update the app on this device to manage discussions with remote members."
+  "请更新此设备上的 App 后管理含远端成员的讨论。": "Update the app on this device to manage discussions with remote members.",
+  "查找会话或搜索消息": "Find conversations or search messages",
+  "查找会话或搜索消息…": "Find conversations or search messages…",
+  "清除查找": "Clear search"
 }

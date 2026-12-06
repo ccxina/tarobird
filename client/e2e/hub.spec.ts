@@ -68,7 +68,7 @@ test("pair, render a real streamed reply, use offline outbox, search and revoke"
     networkOnline = true; await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible({ timeout: 20_000 }); await expect(page.getByText("等待发送", { exact: true })).toHaveCount(0, { timeout: 20_000 });
     const conversation = (await hub.store.conversations("owner"))[0]!; const messages = (await hub.store.snapshot("owner", conversation.id)).messages.filter((m) => m.authorType === "user");
     expect(messages).toHaveLength(4); expect(messages.slice(1).map((m) => m.blocks[0]?.type === "text" ? m.blocks[0].text : "")).toEqual(["离线消息一", "离线消息二", "离线消息三"]);
-    await page.getByRole("textbox", { name: "搜索历史消息" }).fill("离线消息二"); await page.getByRole("textbox", { name: "搜索历史消息" }).press("Enter"); await expect(page.getByRole("heading", { name: "搜索结果 · 1" })).toBeVisible();
+    await page.getByRole("textbox", { name: "查找会话或搜索消息" }).fill("离线消息二"); await page.getByRole("textbox", { name: "查找会话或搜索消息" }).press("Enter"); await expect(page.getByRole("heading", { name: "搜索结果 · 1" })).toBeVisible();
     await page.getByRole("button", { name: "关闭搜索" }).click();
     await openSettings(page, "general"); await page.getByLabel("主题", { exact: true }).selectOption("dark"); await page.getByRole("button", { name: "关闭设置" }).click();
     await page.screenshot({ path: info.outputPath("desktop-dark.png"), fullPage: true });

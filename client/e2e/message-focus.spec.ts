@@ -50,7 +50,7 @@ test("a located history message is positioned once, without pulling the reader b
       const viewport = node.closest(".message-scroll")!.getBoundingClientRect(), row = node.getBoundingClientRect();
       return (row.top + row.bottom) / 2 - (viewport.top + viewport.bottom) / 2;
     });
-    const search = page.getByRole("textbox", { name: "搜索历史消息", exact: true });
+    const search = page.getByRole("textbox", { name: "查找会话或搜索消息", exact: true });
     await search.fill("ZETA-MARK"); await search.press("Enter");
     await page.locator(".search-results > button").first().click();
     await expect(target).toHaveClass(/focused-message/); await expect(target).toBeInViewport();
