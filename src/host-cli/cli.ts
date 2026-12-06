@@ -147,6 +147,8 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     查看本机 Bot 的直接消息授权，与 App 的「Bot 消息授权」使用同一份记录
     --cross-host 改为查看其他主机 Bot → 本机 Bot 的单向授权（含已离网来源的残留授权），与 App「跨主机」标签同一份快照
   messages send --to HOST/BOT[/CONVERSATION] --text-file FILE [--file FILE]... [--new-conversation NAME] [--request-id ID] [--context-message ID] [--source-bot LOCAL_BOT_ID] [--delivery queue|steer] [--follow-up-to MESSAGE_ID]
+    自动选择已授权的 Bot：用 --to auto/engine:<engine>[@<model>]，或用 --host auto --engine <engine> [--model <model>]。
+    两种写法任选其一。--follow-up-to 仍需原回执的完整 --to。
     新任务或无法确定原任务时，普通发送默认排队。同一任务的补充应沿用原回执的完整 --to，传 --follow-up-to 原始派单的 messageId。
     接收 Bot 使用 Codex、Claude Code 或 OMP 且允许补充时，只有原任务仍在进行才会并入。旧用法 --delivery steer 仍可用于当前由自己发起的任务；
     否则自动排队一次，回执 delivery.actual 写明 steered / fell_back_to_queue（含原因）/ pending（steer_in_flight、steer_unconfirmed：继续 wait，不要重发）/
@@ -418,7 +420,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     folders: ["enabled", "revision", "unfiled"],
     conversations: ["host", "bot", "source-bot", "ids", "yes", "folder", "new-folder", "unfiled", "revision", "request-id", "model", "thinking", "session", "enabled", "global", "engine", "title", "workspace"],
     widgets: ["html-file", "report-file", "title", "summary", "request-id", "enabled", "revision"],
-    messages: ["ids", "before", "through", "yes", "to", "source-bot", "text-file", "file", "new-conversation", "message", "timeout", "out", "request-id", "from", "bot", "context-message", "cross-host", "delivery", "follow-up-to", "enabled"],
+    messages: ["ids", "before", "through", "yes", "to", "source-bot", "text-file", "file", "new-conversation", "message", "timeout", "out", "request-id", "from", "bot", "context-message", "cross-host", "delivery", "follow-up-to", "enabled", ...(sub === "send" ? ["host", "engine", "model"] : [])],
     queue: ["bot", "message", "before", "last", "text", "text-file", "revision", "request-id"],
     tasks: ["bot", "task", "token", "yes", "request-id"],
     attachments: ["conversation", "ids", "sort", "offset", "yes"],

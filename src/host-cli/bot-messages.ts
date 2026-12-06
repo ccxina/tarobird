@@ -6,7 +6,7 @@ import { request } from "node:http";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CHUNK_BYTES, MAX_FILE_BYTES, MAX_TEXT_BYTES, idSchema, uploadFieldsSchema, uploadSchema } from "../client-protocol/index.js";
-import { BOT_LOCAL_REQUEST_TIMEOUT_MS, botMessageTargetSchema, parseBotDestination, type BotLocalRequest } from "../client-protocol/bot-messages.js";
+import { AUTO_ENGINE_TARGET_BOT_PREFIX, BOT_LOCAL_REQUEST_TIMEOUT_MS, botMessageTargetSchema, parseAutoEngineTarget, parseBotDestination, type BotLocalRequest } from "../client-protocol/bot-messages.js";
 import { botMessageDeliverySchema, botMessageSteeringProofPayload, botMessageSteeringSnapshotSchema, type BotMessageDelivery } from "../client-protocol/bot-message-delivery.js";
 import { LocalHostClient, HostCliError } from "./client.js";
 import { inspectHubService } from "../hub/service.js";
@@ -116,6 +116,20 @@ async function fileHandle(file: string, maximum: number) {
 }
 const required = (value: string | undefined, name: string) => { if (!value) throw new Error(`missing_${name}`); return value; };
 
+function autoEngineDestination({ to, host, engine: engineFlag, model: modelFlag }: BotMessageOptions): ReturnType<typeof parseBotDestination> | undefined {
+  if (host === undefined && engineFlag === undefined && modelFlag === undefined) return undefined;
+  if (to !== undefined) throw new Error("auto_engine_flags_conflict_with_to: --host/--engine/--model 不能与 --to 混用。");
+  const engine = engineFlag?.trim();
+  if (host !== "auto" || !engine) throw new Error("auto_engine_requires_host_auto_and_engine: 请同时传入 --host auto 和 --engine。");
+  const model = modelFlag?.trim();
+  const bot = `${AUTO_ENGINE_TARGET_BOT_PREFIX}${engine}${model ? `@${model}` : ""}`;
+  // Match the shared selector grammar without letting an @ in --engine supply a model.
+  if ((modelFlag !== undefined && !model) || parseAutoEngineTarget(host, bot)?.engine !== engine.toLowerCase()) {
+    throw new Error("auto_engine_invalid_target: 请分别在 --engine 和 --model 指定有效值。");
+  }
+  return { host, bot };
+}
+
 function replyFilename(id: string, value: string): string {
   idSchema.parse(id);
   const name = path.basename(value).replace(/[^\p{L}\p{N}._-]/gu, "_").replace(/[. ]+$/g, "");
@@ -180,6 +194,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     if (!options.to || !parseBotDestination(options.to).conversation || options["new-conversation"]) throw new Error("follow_up_requires_original_destination");
     delivery = "steer";
   }
+  const autoDestination = command === "send" ? autoEngineDestination(options) : undefined;
   const sourceBot = options["source-bot"];
   if (!process.env.TAROBOT_INSTANCE && !process.env.TAROBOT_ACTIVE_INSTANCE && !sourceBot && !["allow", "revoke"].includes(command)) throw new Error("operator_requires_source_bot");
   const client = await connect(directory);
@@ -191,9 +206,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     }
     const destination = command === "list"
       ? { host: required(options.host, "host"), bot: required(options.bot, "bot") }
-      : command === "send" && !options.to && options.host === "auto" && options.engine
-        ? { host: "auto", bot: `engine:${options.engine.trim()}${options.model?.trim() ? `@${options.model.trim()}` : ""}` }
-        : parseBotDestination(required(options.to, "to"));
+      : autoDestination ?? parseBotDestination(required(options.to, "to"));
     const requestId = options["request-id"] ?? randomUUID();
     if (command === "send") console.error(`请求编号：${requestId}。连接断开或超时不会重发；保留编号核对，勿换新编号重复发送。`);
     const invoke = (operation: BotLocalRequest["operation"], data: Record<string, unknown> = {}, target = destination): Promise<any> => {
