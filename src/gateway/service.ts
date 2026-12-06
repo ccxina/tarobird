@@ -1,3 +1,4 @@
+import { gatewayTeamworkStop } from "./teamwork-stop.js";
 import { buildEngineEnvironment } from "../core/engine-factory.js";
 import { gatewayConversationHistory } from "./conversation-history.js";
 import { CONVERSATION_HISTORY_CAPABILITY, historyAnchorEvidenceSchema } from "../client-protocol/conversation-history.js";
@@ -372,9 +373,10 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         // Persistent CLI workers can invoke these callbacks from an older
         // async context, even after this request returns. Bind App formatting
         // explicitly so late reports never fall back to Feishu card limits.
+        if (sessionConversationKey) channel.recordTeamworkEngineEntry(sessionConversationKey);
         let response = await runWithTurnConfigContext(
           { committedConfig, onTurnConfigCaptured: markTurnConfigReady },
-          () => target.handleAuthorizedMessage({ ...input, conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
+          () => target.handleAuthorizedMessage({ ...input, taskInputMessageId: channel.currentMessageId(), conversationKey: sessionConversationKey, chatId: sessionChatId, workspaceOverride: effectiveWorkspace, text: engineText, appPlatformTools,
           ...(discussionTurn ? { awaitBackgroundAnswer: true } : {}),
           ...(assertBeforeEngineStart ? { assertBeforeEngineStart } : {}),
           ...(assertBeforeChildSpawn ? { assertBeforeChildSpawn } : {}),
@@ -487,6 +489,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
   channel.on("error", () => options.onWarning?.("gateway_dispatch_failed"));
   const steering = gatewaySteering(bridge, runtime, channel, options.stateDir, options.engine);
   const engineTasks = gatewayEngineTasks(bridge, channel, options.stateDir);
+  const stopTeamwork = gatewayTeamworkStop(bridge, channel, runtime, options.stateDir, options.engine);
   const contextUsage = gatewayContextUsage(bridge, channel);
   const piSession = gatewayPiSession(bridge, channel, options.stateDir, options.botId);
   const history = gatewayConversationHistory(bridge, channel, runtime, options.stateDir, options.botId, (conversationId) => sideSessions?.hasOpenSession(conversationId) ?? false);
@@ -498,6 +501,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method.startsWith("history.")) return history(method, raw);
     if (method === "quota.get") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(await quotas(raw)); }
     if (method === "quota.accountProof") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(quotas.accountProof(raw)); }
+    if (method === "teamwork.stopInput") return z.json().parse(await stopTeamwork(raw));
     if (method === "tasks.list" || method === "tasks.stop" || method === "tasks.recover") return z.json().parse(await engineTasks(method, raw));
     if (method === "context.usage") return z.json().parse(await contextUsage(raw));
     if (method === "pi.session.get" || method === "pi.session.set") return z.json().parse(await piSession(method, raw));

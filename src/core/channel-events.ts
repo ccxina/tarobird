@@ -5,6 +5,8 @@ export interface NormalizedMessage {
     reviewAdmission?: "native";
     nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
     teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
+    /** Internal exact-input controller, only for a Hub-scoped Teamwork input. */
+    teamworkController?: AbortController;
     /** Hub-owned App node delivery, used for background settlement only. */
     teamworkBackground?: true;
     botSource?: import("../client-protocol/bot-messages.js").BotSource;

@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_REASON } from "../runtime/turn-cancellation.js";
 import { handleCoreRestart } from "./restart-command.js";
 import { registerTeamworkAutonomousTurn } from "./teamwork-question.js";
 import { awaitTeamworkBackgroundAnswer, TeamworkBackgroundAnswerError } from "./teamwork-background-answer.js";
@@ -1752,7 +1753,7 @@ async function runNormalizedCoreMessage(
   },
   normalized: CoreNormalizedBridgeMessage,
 ): Promise<boolean> {
-  const taskController = normalized.groupTask?.controller;
+  const taskController = normalized.groupTask?.controller ?? normalized.teamworkController;
   const cancelBeforeRun = () => {
     if (!taskController?.signal.aborted) return false;
     input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
@@ -2811,6 +2812,7 @@ async function runNormalizedCoreMessage(
             const response = (autonomousDirective || normalized.teamworkBackground) && cfg.engine === "claude" && channelProfile() === "gateway"
               ? await awaitTeamworkBackgroundAnswer(engineInput, args => input.bridge.handleAuthorizedMessage(args), () => runCard?.beginAnswerAttempt())
               : await input.bridge.handleAuthorizedMessage(engineInput);
+            normalized.teamworkController?.signal.throwIfAborted();
             if (cfg.engine === "claude") {
               nativeGoalObserved ||= response.nativeGoal !== undefined;
               // A repair is another native turn. An earlier active receipt is
@@ -3344,7 +3346,11 @@ async function runNormalizedCoreMessage(
         input.channel.recordTurnOutcome?.({ outcome: "inactivity_timeout", limitMinutes: terminal.minutes });
         await runCard?.idleTimeout(terminal.minutes);
       } else {
-        input.channel.recordTurnOutcome?.({ outcome: error instanceof TeamworkBackgroundAnswerError ? "incomplete" : "failed" });
+        input.channel.recordTurnOutcome?.({
+          outcome: error instanceof TeamworkBackgroundAnswerError ? "incomplete" : "failed",
+          ...(runController.signal.reason === TEAMWORK_STOP_REASON && error instanceof EngineCancellationUnconfirmedError
+            ? { cancellationUnconfirmed: true as const } : {}),
+        });
         engineFailureOutcome = await runCard?.fail(renderCoreUserFacingError(error, "engine", locale)) ?? "error";
       }
       // The run card (or active transcription card) already surfaces the terminal state;

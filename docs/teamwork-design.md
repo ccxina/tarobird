@@ -98,13 +98,18 @@ The Hub attaches the automatic-question policy to the exact input of a local hea
   is outside the 20-run detail view. Active records are retained and the
   most recent 50 finished records are kept per workflow. A changed goal with
   a retained request ID returns a conflict.
-- `tarobot teamwork stop` stops scheduling future handoffs. It returns the
-  existing outcome for a finished run. Work already accepted by a Bot can
-  continue in its conversation. Stopped snapshots retain completed nodes,
-  outputs, and delivery receipts. Interrupted nodes and edges use the existing
-  idle wire status with the `teamwork_stopped` reason for older clients.
-  The canvas distinguishes them from nodes that never started, and history
-  shows the run outcome. Older stopped snapshots are normalized when read.
+- The canvas and `tarobot teamwork stop` freeze handoffs and Bot delegation
+  for the selected run attempt. The Hub withdraws queued inputs and requests
+  exact-input cancellation from participating workers. Background cancellation
+  requires a task handle with proven input ownership. The cancellation receipt
+  distinguishes cancelled work, pending confirmation, unsupported controls,
+  unknown ownership, and work that already ended.
+- Participating peer Hosts receive signed requests scoped to work attributed
+  to the sender. Pending stops retry after disconnects. A retried node has a
+  fresh attempt ID, which `teamwork show` exposes as `cancellationAttempt`.
+  Pass that value to `teamwork stop --attempt` when stopping that retry.
+  Stopped snapshots retain prior outputs and use the existing
+  `teamwork_stopped` reason for interrupted nodes and edges.
 - Start persistent Watch from the App. It keeps running when you leave the
   canvas while the App session stays active. Hub-side manual runs continue
   independently of the App process while the Hub stays up.

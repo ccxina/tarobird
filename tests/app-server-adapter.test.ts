@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_REASON } from "../src/runtime/turn-cancellation.js";
 import { answerFakeCodexModelList } from "./helpers/codex-fake-catalog.js";
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard } from "../src/core/card-renderer.js";
 import { withChannelProfile } from "../src/core/channel-profile.js";
@@ -3543,6 +3544,34 @@ describe("CodexAppServerAdapter", () => {
     controller.abort();
 
     await expect(promise).rejects.toThrow("Codex app-server turn aborted");
+    expect(child.killCalls).toBe(0);
+  });
+
+  it.each(["interrupted", "completed"])("waits for the exact Codex terminal receipt after Teamwork Stop (%s)", async status => {
+    const { child, spawnFn } = createSpawnHarness();
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
+    const controller = new AbortController();
+    const result = adapter.sendUserMessage("telegram-12345", { text: "Held fixture", files: [], abortSignal: controller.signal });
+    const settled = vi.fn();
+    void result.then(settled, settled);
+    const emit = (frame: object) => child.stdout.emitData(JSON.stringify(frame) + "\n");
+    await waitFor(() => child.stdin.lines.length >= 1);
+    emit({ id: 1, result: { platformOs: "windows" } });
+    await waitFor(() => child.stdin.lines.length >= 2);
+    emit({ id: 2, result: { thread: { id: "thread-123" } } });
+    await waitFor(() => child.stdin.lines.length >= 3);
+    const start = JSON.parse(child.stdin.lines[2]!);
+    controller.abort(TEAMWORK_STOP_REASON);
+    expect(settled).not.toHaveBeenCalled();
+    emit({ id: start.id, result: { turn: { id: "owned-turn" } } });
+    await waitFor(() => child.stdin.lines.some(line => JSON.parse(line).method === "turn/interrupt"));
+    const stop = child.stdin.lines.map(line => JSON.parse(line)).find(frame => frame.method === "turn/interrupt");
+    expect(stop.params).toEqual({ threadId: "thread-123", turnId: "owned-turn" });
+    emit({ id: stop.id, result: {} });
+    emit({ method: "turn/completed", params: { threadId: "thread-123", turn: { id: "different-turn", status: "interrupted" } } });
+    expect(settled).not.toHaveBeenCalled();
+    emit({ method: "turn/completed", params: { threadId: "thread-123", turn: { id: "owned-turn", status } } });
+    await expect(result).rejects.toMatchObject({ name: status === "interrupted" ? "EngineTurnCancelledError" : "EngineStopTooLateError" });
     expect(child.killCalls).toBe(0);
   });
 

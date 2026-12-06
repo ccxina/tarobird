@@ -1183,9 +1183,9 @@ export function TeamworkWorkspace({
     }
   };
 
-  const handleStopRun = async () => {
-    const run = runningRun ?? activeRun;
-    if (!run || !running) return;
+  const handleStopRun = async (requested?: TeamworkRun) => {
+    const run = requested ?? runningRun ?? activeRun;
+    if (!run || !running && run.status !== "stopped") return;
     const epoch = workflowEpochRef.current;
     const launch = startingRunRef.current;
     try {
@@ -2460,7 +2460,7 @@ export function TeamworkWorkspace({
                 }
               />
               {running ? (
-                <button type="button" className="teamwork-btn is-danger" onClick={handleStopRun}>
+                <button type="button" className="teamwork-btn is-danger" onClick={() => void handleStopRun()}>
                   <Square size={13} />
                   {t("停止")}
                 </button>
@@ -2476,6 +2476,19 @@ export function TeamworkWorkspace({
                 </button>
               )}
             </div>
+
+            {activeRun?.status === "stopped" && (
+              <div className="teamwork-stop-note" role="status">
+                {activeRun.cancellation
+                  ? t("已取消 {0} · 等待确认 {1} · 不支持 {2} · 无法归属 {3} · 已结束 {4}",
+                    activeRun.cancellation.cancelled, activeRun.cancellation.pending, activeRun.cancellation.unsupported,
+                    activeRun.cancellation.unattributed, activeRun.cancellation.settled)
+                  : t("工作流已停止，任务取消情况未确认。")}
+                {(!activeRun.cancellation || activeRun.cancellation.pending > 0) && (
+                  <button type="button" className="teamwork-btn" onClick={() => void handleStopRun(activeRun)}>{t("检查任务取消结果")}</button>
+                )}
+              </div>
+            )}
 
             <div className="teamwork-command-meta">
               <div className="teamwork-command-controls">
@@ -2526,9 +2539,6 @@ export function TeamworkWorkspace({
               </button>
             </header>
             <div className="teamwork-drawer-body">
-              {activeRun?.status === "stopped" && (
-                <p className="teamwork-stop-note">{t("工作流已停止。已接收的任务仍可在原会话中继续。")}</p>
-              )}
               <strong style={{ fontSize: 12 }}>
                 {t("AskUserQuestion 自动代答与假设记录（{0}）", resolvedQuestionCount)}
               </strong>

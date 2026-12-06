@@ -1,3 +1,4 @@
+import { bindEngineTask, taskEventInput } from "../runtime/task-input.js";
 import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { raceAbort } from "../runtime/abort-race.js";
 import type { EngineObservedSpeedState } from "./adapter.js";
@@ -24,7 +25,7 @@ import { ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS } from "./engine-timeouts.js";
 // that ignores SIGTERM is still force-killed — matching the other adapters.
 import { killProcessTree } from "./process-tree.js";
 import { EngineSessionRestarts, observeEngineProcessExit } from "./engine-session-restart.js";
-import { APP_STOP_PROCESS_GRACE_MS, APP_USER_STOP_REASON, appStopKillOptions } from "../runtime/turn-cancellation.js";
+import { APP_STOP_PROCESS_GRACE_MS, APP_USER_STOP_REASON, TEAMWORK_STOP_REASON, appStopKillOptions } from "../runtime/turn-cancellation.js";
 import { sideAttachmentPrompt } from "./side-attachments.js";
 import { prependPrivateTurnInstructions, renderPrivateTurnInstructions } from "./turn-instructions.js";
 import {
@@ -4166,6 +4167,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           // review input is also withdrawn on any abort: the process still
           // belongs to the unrelated review, not to this queued input.
           if (this.stopTurnSoftly(worker, pendingTurn, input.abortSignal)) return;
+          // Keep the native turn tracked until it settles. Scoped Stop cannot
+          // retire the shared worker if the exact-stop contract disappeared.
+          if (input.abortSignal?.reason === TEAMWORK_STOP_REASON) return;
           // Between two native segments the first one already answered.
           if (worker.continuationTurn === pendingTurn) this.dropHeldContinuation(worker, pendingTurn, "stopped", false);
           for (const uuid of pendingTurn.steers ?? []) this.reportSteer(worker, uuid, { status: "dropped", reason: "stopped" });
@@ -4494,6 +4498,13 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     return Boolean(worker && !worker.retired && worker.control.has(CLAUDE_MESSAGE_LIFECYCLE));
   }
 
+  private taskSourceInput(worker: ClaudeWorker, task: ClaudeNativeTask | ClaudeEndedTask, depth = 0): string | undefined {
+    const tracked = worker.backgroundTasks.get(task.taskId);
+    if (tracked?.turnId !== undefined) return taskEventInput(tracked.onEngineEvent);
+    const parent = task.parentTaskId && worker.control.task(task.parentTaskId);
+    return parent && depth < 8 ? this.taskSourceInput(worker, parent, depth + 1) : undefined;
+  }
+
   /** Live and recently ended native tasks of this session's worker. */
   async listTasks(sessionId: string): Promise<ClaudeEngineTaskSnapshot> {
     const worker = this.workers.get(sessionId);
@@ -4522,7 +4533,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const view = (task: ClaudeNativeTask | ClaudeEndedTask): ClaudeEngineTask => {
       const running = liveIds.has(task.taskId);
       const parent = task.parentTaskId && all.has(task.parentTaskId) ? this.taskToken(worker, task.parentTaskId) : undefined;
-      return {
+      return bindEngineTask<ClaudeEngineTask>({
         id: this.taskToken(worker, task.taskId),
         label: task.description || task.subagentType || task.kind,
         kind: task.kind === "agent" ? "subagent" : task.kind === "bash" ? "shell" : "unknown",
@@ -4534,7 +4545,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         ...(task.progress ? { progress: task.progress } : {}),
         ...(parent ? { parentId: parent } : {}),
         owner: ownerOf(task),
-      };
+      }, this.taskSourceInput(worker, task));
     };
     // What an App stop of the running turn also ends: the native interrupt ends
     // background subagents; the bounded process stop (no capability) ends all.
@@ -4568,11 +4579,14 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
   /** Native `stop_task` for one task token of this session's current worker.
    * Its completion notification keeps the existing owner-bound delivery path. */
-  async stopTask(sessionId: string, input: { taskId: string }): Promise<ClaudeEngineTaskControlResult> {
+  async stopTask(sessionId: string, input: { taskId: string; sourceInputId?: string }): Promise<ClaudeEngineTaskControlResult> {
     const worker = this.workers.get(sessionId);
     const taskId = worker && !worker.retired ? worker.taskTokens.get(input.taskId) : undefined;
     // Unknown, foreign, rebuilt-worker or already-ended tokens never reach Claude.
-    if (!worker || !taskId || !worker.control.task(taskId)) return { outcome: "rejected", reason: "stale" };
+    const task = taskId ? worker?.control.task(taskId) : undefined;
+    if (!worker || !taskId || !task || input.sourceInputId && this.taskSourceInput(worker, task) !== input.sourceInputId) {
+      return { outcome: "rejected", reason: "stale" };
+    }
     try {
       await worker.control.request("stop_task", { task_id: taskId }, CLAUDE_TASK_STOP_ACK_TIMEOUT_MS);
       return { outcome: "accepted" };
@@ -4646,7 +4660,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   private stopTurnSoftly(worker: ClaudeWorker, pending: PendingTurn, signal: AbortSignal | undefined): boolean {
     const held = worker.continuationTurn === pending;
     const queuedReviewInput = pending.nativeAdmission === true && !pending.nativeStarted;
-    if ((signal?.reason !== APP_USER_STOP_REASON && !queuedReviewInput) || worker.retired || worker.stopFence
+    const scoped = signal?.reason === TEAMWORK_STOP_REASON;
+    if ((signal?.reason !== APP_USER_STOP_REASON && !scoped && !queuedReviewInput) || worker.retired || worker.stopFence
       || (worker.pendingTurn !== pending && !held)
       || !this.softStopReady(worker)) return false;
     if (held) {
@@ -4658,6 +4673,11 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     // Interrupt only while this turn's own native turn runs; otherwise it
     // would stop whatever Claude runs at that moment (e.g. a background review).
     const live = control.commandState(pending.nativeCommand) === "started" || pending.nativeAdmission === true && pending.nativeStarted === true && worker.nativeTurnOpen;
+    if (scoped && live) {
+      const sourceInput = taskEventInput(pending.onEngineEvent);
+      if (!sourceInput || control.listTasks().some(task => (task.background || worker.backgroundTasks.has(task.taskId)) && task.kind === "agent"
+        && this.taskSourceInput(worker, task) !== sourceInput)) return false;
+    }
     const commands = [pending.commandUuid, ...pending.steers ?? []].filter((uuid) => {
       const state = control.commandState(uuid);
       return live && uuid === pending.nativeCommand || state !== undefined && !isTerminalCommandState(state);

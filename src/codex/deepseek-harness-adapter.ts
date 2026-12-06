@@ -1,3 +1,4 @@
+import { bindEngineTask, taskEventInput } from "../runtime/task-input.js";
 import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { decodeDeepSeekModel, encodeDeepSeekModel } from "./deepseek-models.js";
 import { wholeFilePatch } from "../core/recorded-diff.js";
@@ -888,7 +889,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       const parentId = sub.parentSubagentId && visibleSubIds.has(sub.parentSubagentId)
         ? this.taskToken(sessionId, sub.parentSubagentId)
         : undefined;
-      return {
+      return bindEngineTask<EngineTask>({
         id: this.taskToken(sessionId, sub.childId),
         label: (sub.label || sub.name || "Subagent").slice(0, 500),
         kind: "subagent",
@@ -900,10 +901,10 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
         ...(sub.progress ? { progress: sub.progress.slice(0, 2000) } : {}),
         ...(parentId ? { parentId } : {}),
         owner: sub.ownerBound ? "bound" : "unattributed",
-      };
+      }, taskEventInput(sub.owner?.onEngineEvent));
     };
 
-    const toJobTask = (job: Job): EngineTask => ({
+    const toJobTask = (job: Job): EngineTask => bindEngineTask<EngineTask>({
       id: this.taskToken(sessionId, `job:${job.id}`),
       label: (job.label || job.kind || "Background job").slice(0, 500),
       kind: job.kind === "shell" || job.kind === "bash" ? "shell" : "unknown",
@@ -920,7 +921,7 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       updatedAt: job.finishedAt ?? job.startedAt,
       ...(job.detail ? { progress: job.detail.slice(0, 2000) } : {}),
       owner: jobOwners?.has(job.id) ? "bound" : "unattributed",
-    });
+    }, taskEventInput(jobOwners?.get(job.id)?.onEngineEvent));
 
     return {
       supported: true,
@@ -934,14 +935,14 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
     };
   }
 
-  async stopTask(sessionId: string, input: { taskId: string }): Promise<EngineTaskControlResult> {
+  async stopTask(sessionId: string, input: { taskId: string; sourceInputId?: string }): Promise<EngineTaskControlResult> {
     if (this.destroyed) return { outcome: "rejected", reason: "not_ready" };
     const nativeId = this.taskTokensBySession.get(sessionId)?.get(input.taskId);
     if (!nativeId || nativeId.startsWith("job:")) {
       return { outcome: "rejected", reason: "stale" };
     }
     const sub = this.subagentsByRoot.get(sessionId)?.get(nativeId);
-    if (!sub || sub.status !== "running") {
+    if (!sub || sub.status !== "running" || input.sourceInputId && taskEventInput(sub.owner?.onEngineEvent) !== input.sourceInputId) {
       return { outcome: "rejected", reason: "stale" };
     }
     try {

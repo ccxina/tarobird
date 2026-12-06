@@ -19,7 +19,7 @@ export type BotMessageDelivery = z.infer<typeof botMessageDeliverySchema>;
 export const BOT_MESSAGE_ATTACHMENT_LIMIT = 50;
 /** Body of `/api/bot-messages/send`. `delivery` is a preference, not content:
  * it never enters the request-ID content digest on either Hub. */
-export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional(), followUpTo: idSchema.optional() }).strict()
+export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional(), followUpTo: idSchema.optional(), teamworkScope: idSchema.optional() }).strict()
   .refine(input => !input.followUpTo || input.delivery === "steer", "follow_up_requires_steer");
 
 /** Why a steer request was queued instead (fell_back_to_queue). */

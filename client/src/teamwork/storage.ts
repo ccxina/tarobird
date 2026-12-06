@@ -1,3 +1,4 @@
+import { TEAMWORK_STOP_CAPABILITY } from "../../../src/client-protocol/teamwork-stop.js";
 import {
   teamworkDetailSchema,
   teamworkRunSchema,
@@ -213,12 +214,16 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
       const raw = await connection.http(`/api/teamworks/${workflowId}`);
       if (!scopeIsCurrent(target)) return undefined;
       const detail = teamworkDetailSchema.parse(raw);
-      if (!detail.runs.some(run => run.status === "running" || run.status === "watching")) return detail;
-      // A detail poll may return while the local stop is still being written.
+      if (!detail.runs.some(run => run.status === "running" || run.status === "watching" || run.status === "stopped")) return detail;
+      // The stop receipt and snapshot are read separately. Keep the latest
+      // local receipt for this exact attempt while polling the canvas state.
       const local = new Map(readLocalRuns(readLocalRunMap(scope), workflowId).map(run => [run.id, run]));
       const runs = detail.runs.map(run => {
         const cached = local.get(run.id);
-        return cached?.status === "stopped" && (run.status === "running" || run.status === "watching") ? cached : run;
+        if (cached?.status !== "stopped" || cached.cancellationAttempt !== run.cancellationAttempt) return run;
+        if (run.status === "running" || run.status === "watching") return cached;
+        return run.status === "stopped" && !run.cancellation && cached.cancellation
+          ? { ...run, cancellation: cached.cancellation } : run;
       });
       return { workflow: withLatestLocalRun(detail.workflow, runs[0]), runs };
     } catch (error) {
@@ -432,13 +437,13 @@ export async function claimTeamworkRetry(
   return confirmed;
 }
 
-export async function stopRemoteTeamworkRun(workflowId: string, runId: string, target: TeamworkStorageTarget): Promise<TeamworkRun> {
+export async function stopRemoteTeamworkRun(workflowId: string, runId: string, target: TeamworkStorageTarget, attempt?: string): Promise<TeamworkRun> {
   requireScope(target);
   const connection = writableHub(target);
   if (!connection) throw new HubHttpError(0, "teamwork_host_offline");
   const result = await connection.http<unknown>(`/api/teamworks/${workflowId}/runs/${runId}/stop`, {
     method: "POST",
-    body: JSON.stringify({}),
+    body: JSON.stringify(connection.state.hostCapabilities?.includes(TEAMWORK_STOP_CAPABILITY) ? { attempt, cancellationReceipt: true } : {}),
     signal: AbortSignal.timeout(20_000),
   });
   const run = teamworkRunSchema.parse(result);
@@ -559,7 +564,8 @@ export async function saveTeamworkRun(
     return;
   }
   const key = JSON.stringify([scope, workflowId, run.id]);
-  const body = JSON.stringify({ run, retryClaimId });
+  const { cancellation: _receipt, ...snapshot } = run;
+  const body = JSON.stringify({ run: snapshot, retryClaimId });
   const entry: PendingTeamworkRunWrite | undefined = terminal
     ? { key, token: newLocalId("twwrite"), scope, workflowId, runId: run.id, sequence: run.snapshotSequence ?? 0, status, body }
     : undefined;

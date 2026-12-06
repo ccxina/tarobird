@@ -1,3 +1,4 @@
+import { bindTaskEventSink, engineTaskInput } from "../src/runtime/task-input.js";
 import { EventEmitter } from "node:events";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,10 +58,10 @@ const ack = (child: FakeChild, request: Written, response: Record<string, unknow
 const controlRequests = (child: FakeChild, subtype: string) => written(child).filter((line) => line.type === "control_request" && line.request?.subtype === subtype);
 
 /** Starts a turn, publishes capabilities and returns its prompt uuid once Claude reports it started. */
-async function startTurn(adapter: ClaudeStreamAdapter, children: FakeChild[], input: { text: string; abortSignal?: AbortSignal; events?: EngineStreamEvent[]; onApprovalRequest?: () => Promise<{ behavior: "deny" }>; capabilities?: string[]; start?: boolean }) {
+async function startTurn(adapter: ClaudeStreamAdapter, children: FakeChild[], input: { text: string; abortSignal?: AbortSignal; events?: EngineStreamEvent[]; sourceInputId?: string; onApprovalRequest?: () => Promise<{ behavior: "deny" }>; capabilities?: string[]; start?: boolean }) {
   const before = children[0]?.stdin.lines.length ?? 0;
   const turn = adapter.sendUserMessage(SESSION, { text: input.text, files: [], abortSignal: input.abortSignal, onApprovalRequest: input.onApprovalRequest,
-    onEngineEvent: input.events ? (event) => { input.events!.push(event); } : undefined });
+    onEngineEvent: input.events ? bindTaskEventSink(event => { input.events!.push(event); }, input.sourceInputId) : undefined });
   await waitFor(() => (children[0]?.stdin.lines.length ?? 0) > before && written(children[0]).some((line, index) => index >= before && line.type === "user"));
   const child = children[0];
   const prompt = written(child).filter((line) => line.type === "user").at(-1)!;
@@ -805,7 +806,7 @@ describe("Claude native task control", () => {
     const { adapter, children } = setup();
     try {
       const events: EngineStreamEvent[] = [];
-      const { turn, child } = await startTurn(adapter, children, { text: "work", events });
+      const { turn, child } = await startTurn(adapter, children, { text: "work", events, sourceInputId: "own_input" });
       emit(child, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_agent", name: "Agent", input: { prompt: "p", subagent_type: "general-purpose", run_in_background: true } }] } });
       emit(child, { type: "system", subtype: "task_started", task_id: "a1", tool_use_id: "toolu_agent", task_type: "local_agent", subagent_type: "general-purpose", description: "Research", is_backgrounded: true });
       emit(child, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "a1", task_type: "local_agent", subagent_type: "general-purpose", description: "Research" }] });
@@ -820,12 +821,15 @@ describe("Claude native task control", () => {
         expect.objectContaining({ label: "Long test run", kind: "shell", mode: "foreground", owner: "bound" }),
       ]);
       expect(tasks.map((task) => task.id)).not.toContain("a1");
+      expect(engineTaskInput(tasks[0]!)).toBe("own_input");
+      await expect(adapter.stopTask(SESSION, { taskId: tasks[0]!.id, sourceInputId: "other_input" }))
+        .resolves.toEqual({ outcome: "rejected", reason: "stale" });
       emit(child, { type: "system", subtype: "task_notification", task_id: "a1-child", status: "completed" });
       // Native ids and unknown tokens never reach Claude.
       await expect(adapter.stopTask(SESSION, { taskId: "a1" })).resolves.toEqual({ outcome: "rejected", reason: "stale" });
       await expect(adapter.stopTask("other-session", { taskId: tasks[0]!.id })).resolves.toEqual({ outcome: "rejected", reason: "stale" });
       expect(controlRequests(child, "stop_task")).toHaveLength(0);
-      const stopping = adapter.stopTask(SESSION, { taskId: tasks[0]!.id });
+      const stopping = adapter.stopTask(SESSION, { taskId: tasks[0]!.id, sourceInputId: "own_input" });
       await waitFor(() => controlRequests(child, "stop_task").length === 1);
       const request = controlRequests(child, "stop_task")[0]!;
       expect(request.request).toEqual({ subtype: "stop_task", task_id: "a1" });

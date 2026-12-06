@@ -1,3 +1,4 @@
+import { requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { blocksText, idSchema, type Block, type Conversation, type HubEvent, type Message } from "../client-protocol/index.js";
@@ -317,6 +318,8 @@ export class HubDispatch {
         )
       : undefined;
     if (!turn) throw new HubError("dispatch_context_not_active", 403);
+    const work = await teamworkInputBinding(this.db, dispatcherBotId, actor.contextMessage!);
+    if (work) await requireTeamworkWorkOpen(this.db, work);
     if (await this.db.get("SELECT 1 FROM group_discussion_turns WHERE input_message_id=?", [actor.contextMessage!])) {
       throw new HubError("group_discussion_dispatch_blocked", 403);
     }

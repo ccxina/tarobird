@@ -1,3 +1,4 @@
+import { emptyTeamworkCancellation, TEAMWORK_STOP_CAPABILITY } from "../../../src/client-protocol/teamwork-stop.js";
 import { settleStoppedTeamworkRun, type TeamworkRun, type TeamworkWorkflow, type TeamworkWorkflowConfig } from "../../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../AdhdBoard.js";
 import { HubHttpError } from "../http-error.js";
@@ -154,6 +155,17 @@ class TeamworkRuntimeManager {
       isCurrent,
       acknowledgeStart: (snapshot: TeamworkRun) => { initialSnapshot = snapshot; },
       callbacks: {
+        bindWork: async (run: TeamworkRun, targetKey: string, signal: AbortSignal) => {
+          const connection = target.connection;
+          const sourceKey = connection?.identity.hubPublicKey;
+          if (!isRemoteTeamwork(target) || !sourceKey || !connection?.state.hostCapabilities?.includes(TEAMWORK_STOP_CAPABILITY)) return;
+          if (targetKey !== sourceKey) {
+            await connection.http("/api/teamworks/participants", {
+              method: "POST", signal, body: JSON.stringify({ workflowId, runId: run.id, attempt: run.cancellationAttempt, targetKey }),
+            });
+          }
+          return { sourceKey, scopeId: run.cancellationAttempt ?? run.id };
+        },
         getHosts: () => this.hostsProvider(),
         onNodeConversationBound: (nodeId: string, conversationId: string, title: string) => {
           if (!isCurrent()) return;
@@ -250,6 +262,9 @@ class TeamworkRuntimeManager {
     const key = runKey(target, workflowId);
     const session = this.sessions.get(key);
     const current = this.runs.get(key);
+    if (current?.id === run.id && current.cancellationAttempt !== run.cancellationAttempt) {
+      throw new HubHttpError(409, "teamwork_stop_stale");
+    }
     const ownsRun = session && current?.id === run.id;
     const origin = ownsRun ? session.target : target;
     const remote = isRemoteTeamwork(origin);
@@ -258,7 +273,9 @@ class TeamworkRuntimeManager {
       if (current.status === "running" || current.status === "watching") {
         // Publish the App's last observed completions before asking the Hub
         // to stop. The normal terminal outbox covers an offline Host.
-        const { snapshot, saved } = this.publishRun(origin, settleStoppedTeamworkRun(current, Date.now()), remote, session.retryClaimId);
+        const stopped = settleStoppedTeamworkRun(current, Date.now());
+        stopped.cancellation = { ...emptyTeamworkCancellation(), ...(remote ? { pending: 1 } : { unattributed: 1 }) };
+        const { snapshot, saved } = this.publishRun(origin, stopped, remote, session.retryClaimId);
         if (!remote) return snapshot;
         await saved;
       } else {
@@ -266,11 +283,11 @@ class TeamworkRuntimeManager {
       }
     }
     if (remote) {
-      const stopped = await stopRemoteTeamworkRun(workflowId, run.id, origin);
+      const stopped = await stopRemoteTeamworkRun(workflowId, run.id, origin, run.cancellationAttempt);
       const latest = this.runs.get(key);
       // A delayed receipt describes only this run, including after a newer
       // run has already settled and released its session.
-      if (!this.sessions.has(key) && (!latest || latest.id === run.id || latest.startedAt < stopped.startedAt)) {
+      if (!this.sessions.has(key) && (!latest || latest.id === run.id && latest.cancellationAttempt === stopped.cancellationAttempt || latest.startedAt < stopped.startedAt)) {
         this.storeRun(origin, stopped, false);
       } else {
         await saveTeamworkRun(workflowId, stopped, origin, false);
@@ -306,7 +323,7 @@ class TeamworkRuntimeManager {
           const claimId = `twretry_${crypto.randomUUID().replaceAll("-", "")}`;
           const claimed = await claimTeamworkRetry(workflow, prior, retryNodeId, claimId, target);
           if (!isCurrent()) {
-            await stopRemoteTeamworkRun(workflowId, claimed.id, target);
+            await stopRemoteTeamworkRun(workflowId, claimed.id, target, claimed.cancellationAttempt);
             return;
           }
           session.retryClaimId = claimId;

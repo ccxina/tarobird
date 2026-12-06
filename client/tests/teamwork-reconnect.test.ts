@@ -1,3 +1,5 @@
+import { bindEngineTask } from "../../src/runtime/task-input.js";
+import type { EngineTask } from "../../src/client-protocol/engine-tasks.js";
 import "fake-indexeddb/auto";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -62,11 +64,11 @@ async function clientRoute(hubUrl: string) {
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(["uninterrupted", "short reconnect", "explicit stop", "sustained outage"] as const)(
+it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "offline stop reconnect", "sustained outage"] as const)(
   "settles an already accepted Teamwork turn correctly after %s",
   async scenario => {
     browserStorage();
-    const [{ HubConnection }, { teamworkRuntime }, { createTeamworkWorkflow, teamworkStorageTarget, workflowConfig }] = await Promise.all([
+    const [{ HubConnection }, { teamworkRuntime }, { createTeamworkWorkflow, teamworkStorageTarget, workflowConfig, flushTeamworkRunWrites }] = await Promise.all([
       import("../src/connection.js"),
       import("../src/teamwork/runtime-manager.js"),
       import("../src/teamwork/storage.js"),
@@ -86,16 +88,36 @@ it.each(["uninterrupted", "short reconnect", "explicit stop", "sustained outage"
       const stateDir = path.join(state, "worker");
       await mkdir(stateDir);
       await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "en" }));
-      const work = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async ({ conversationKey }) => {
+      let ownedBy: string | undefined;
+      let ownedTaskStatus: EngineTask["status"] = "running";
+      const background: EngineTask = { id: "owned_job", label: "Owned job", kind: "subagent", mode: "background", status: "running", canStop: true };
+      const stopTask = vi.fn<NonNullable<CoreBridgeLike["stopTask"]>>(async ({ taskId, sourceInputId }) => {
+        expect(taskId).toBe(background.id);
+        expect(sourceInputId).toBe(ownedBy);
+        ownedTaskStatus = "stopped";
+        return { outcome: "accepted" };
+      });
+      const work = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async ({ conversationKey, abortSignal, text }) => {
+        if (text.includes("Unrelated user input")) return { text: "Independent result" };
         if (conversationKey === buildCoreConversationKey(author.id)) {
           await finishAuthor.promise;
+          abortSignal?.throwIfAborted();
           return { text: "Original author result" };
         }
         return { text: "Reader result" };
       });
       gateway = await attachGateway({ botId, secret, stateDir, engine: "codex",
         url: hub.instanceUrl.replace("http", "ws") + "/instance",
-        runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: work },
+        runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: work,
+          ...(scenario === "online stop" ? {
+            listTasks: async () => ({ supported: true, tasks: [
+              bindEngineTask({ ...background, status: ownedTaskStatus }, ownedBy),
+              bindEngineTask({ ...background, id: "other_job" }, "independent_input"),
+              { ...background, id: "unknown_job" },
+            ] }),
+            stopTask,
+          } : {}),
+        },
       });
       const identity = await createIdentity("Isolated controller", [{ name: "Direct", url: route.url }]);
       identity.hubPublicKey = hub.auth.publicKey;
@@ -128,8 +150,10 @@ it.each(["uninterrupted", "short reconnect", "explicit stop", "sustained outage"
       expect(accepted?.clientMsgId).toBeTruthy();
       expect(teamworkRuntime.getRun(target, workflow.id)?.nodeStates.author?.lastInputClientMsgId).toBe(accepted!.clientMsgId);
 
-      const disconnected = scenario !== "uninterrupted";
-      const stopping = scenario === "explicit stop";
+      const onlineStop = scenario === "online stop";
+      const disconnected = scenario !== "uninterrupted" && !onlineStop;
+      const replayStop = scenario === "offline stop reconnect";
+      const stopping = scenario === "explicit stop" || replayStop;
       const longOutage = scenario === "sustained outage";
       const beforeReconnect = Date.now();
       let outageTerminalMs: number | undefined;
@@ -142,6 +166,49 @@ it.each(["uninterrupted", "short reconnect", "explicit stop", "sustained outage"
         const active = teamworkRuntime.getRun(target, workflow.id)!;
         await expect(teamworkRuntime.stop(target, workflow.id, active)).rejects.toThrow("teamwork_host_offline");
         await expect(execution).resolves.toMatchObject({ status: "stopped" });
+      }
+      if (replayStop) {
+        expect(work.mock.calls[0]![0].abortSignal?.aborted).toBe(false);
+        route.restore();
+        await vi.waitFor(() => expect(conn.state.status).toBe("online"), { timeout: 10_000 });
+        await flushTeamworkRunWrites(target, workflow.id);
+        await vi.waitFor(() => expect(work.mock.calls[0]![0].abortSignal?.aborted).toBe(true), { timeout: 5_000 });
+        finishAuthor.resolve();
+        await vi.waitFor(async () => expect(await hub.store.db.get("SELECT outcome_json FROM deliveries WHERE message_id=?", [accepted!.id]))
+          .toEqual({ outcome_json: JSON.stringify({ outcome: "cancelled" }) }), { timeout: 5_000 });
+        expect((await hub.store.snapshot("owner", reader.id)).messages).toEqual([]);
+        return;
+      }
+      if (onlineStop) {
+        const active = teamworkRuntime.getRun(target, workflow.id)!;
+        ownedBy = accepted!.id;
+        const queued = await hub.store.sendMessage("owner", {
+          conversationId: author.id, clientMsgId: "queued_workflow_input", text: "Queued workflow input", attachments: [],
+          mentions: [botId], teamworkWork: { sourceKey: hub.auth.publicKey, scopeId: active.id },
+        });
+        const unrelated = await hub.store.sendMessage("owner", {
+          conversationId: author.id, clientMsgId: "ordinary_input", text: "Unrelated user input", attachments: [],
+        });
+        await expect(teamworkRuntime.stop(target, workflow.id, active)).resolves.toMatchObject({
+          status: "stopped", cancellation: { cancelled: 2, pending: 1, unattributed: 1 },
+        });
+        expect(work.mock.calls[0]![0].abortSignal?.aborted).toBe(true);
+        expect(stopTask).toHaveBeenCalledTimes(1);
+        finishAuthor.resolve();
+        await expect(execution).resolves.toMatchObject({ status: "stopped" });
+        await vi.waitFor(async () => {
+          const messages = await authorMessages();
+          expect(messages.some(message => message.replyTo === unrelated.message.id && message.status === "complete")).toBe(true);
+          expect(messages.some(message => message.replyTo === accepted!.id && blocksText(message.blocks).includes("Original author result"))).toBe(false);
+        }, { timeout: 5_000 });
+        await expect(teamworkRuntime.stop(target, workflow.id, active)).resolves.toMatchObject({
+          cancellation: { cancelled: 3, pending: 0, unattributed: 1 },
+        });
+        expect(await hub.store.db.get("SELECT status FROM deliveries WHERE message_id=?", [queued.message.id])).toEqual({ status: "cancelled" });
+        expect(stopTask).toHaveBeenCalledTimes(1);
+        expect(work).toHaveBeenCalledTimes(2);
+        expect((await hub.store.snapshot("owner", reader.id)).messages).toEqual([]);
+        return;
       }
       if (longOutage) {
         await vi.waitFor(() => expect(teamworkRuntime.getRun(target, workflow.id)).toMatchObject({

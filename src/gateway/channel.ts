@@ -115,6 +115,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   /** True when the worker is retiring/draining and must defer unstarted inputs for replay. */
   shouldDeferNewInput?: () => boolean;
   /** A successful durable receipt can outlive its final run-card publication. */
+  private readonly teamworkTurns = new Map<string, { conversationId: string; controller: AbortController; engineEntered: boolean }>();
+  private readonly teamworkSessions = new Map<string, string>();
   onRecoveredDelivery?: () => Promise<void>;
   isBusy(): boolean { return this.processing.size > 0 || this.tasks.size > 0 || this.updates.size > 0 || this.runWriter.isBusy() || this.scopedRunWriter.isBusy() || this.transport.isBusy(); }
   constructor(readonly transport: GatewayTransport) {
@@ -122,7 +124,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
     this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped) => {
-      const { teamworkTurn, teamworkBackground, groupSchedule, ...message } = deliveryMessage;
+      const { teamworkTurn, teamworkBackground, teamworkScoped, groupSchedule, ...message } = deliveryMessage;
       if (this.shouldDeferNewInput?.()) return;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
       // Only an explicit Host delivery can create one of these scopes. A
@@ -134,6 +136,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         if (groupTaskStopped) groupTask.controller.abort(APP_USER_STOP_REASON);
         this.groupTaskTurns.set(message.id, { conversationId: conversation.id, controller: groupTask.controller });
       }
+      const teamworkController = teamworkScoped && !groupTask ? new AbortController() : undefined;
+      if (teamworkController) this.teamworkTurns.set(message.id, { conversationId: conversation.id, controller: teamworkController, engineEntered: false });
       this.processing.add(message.id); this.processingConversations.set(message.id, conversation.id); if (agentBus) this.processingAgentBus.set(message.id, agentBus.runId); this.rememberMessage(message); this.conversations.set(conversation.id, conversation);
       const admissionKey = groupTask ? buildCoreGroupTaskKey(conversation.id, groupTask.memberConversationId, groupTask.id) : conversation.id;
       const previous = this.admissions.get(admissionKey);
@@ -219,6 +223,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           const incoming = this.incoming(message, conversation, taskBinding ? { workspacePath: groupSession?.workspacePath ?? taskBinding.workspacePath } : boundGroupSession ? { workspacePath: sessionWorkspace } : undefined, taskBinding);
           if (teamworkTurn) incoming.teamworkTurn = teamworkTurn;
           if (teamworkBackground) incoming.teamworkBackground = true;
+          if (teamworkController) incoming.teamworkController = teamworkController;
           // A discussion input is addressed to this Bot by the Hub. Its engine
           // text is the user's topic; the topic message is the reference parent
           // for attachments only, not a quoted reply context.
@@ -257,6 +262,20 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
             if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
             if (admitted !== true) return cancelled;
           }
+          if (teamworkController) {
+            let admitted: unknown;
+            try {
+              admitted = await transport.requestLive("teamwork.admitInput", {
+                conversationId: conversation.id, messageId: message.id,
+              }, AbortSignal.timeout(4_000));
+            } catch {
+              transport.reconnectAfterDeliveryFailure();
+              throw new ReceiptDeferredError();
+            }
+            if (this.shouldDeferNewInput?.()) throw new ReceiptDeferredError();
+            if (teamworkController.signal.aborted || admitted === "cancelled") return cancelled;
+            if (admitted !== "open") return { turnOutcome: { outcome: "failed", cancellationUnconfirmed: true } };
+          }
           for (const listener of this.events.listeners("message")) await (listener as (value: NormalizedMessage) => Promise<void>)(normalized);
           return turnContext.turnOutcome ? { turnOutcome: turnContext.turnOutcome } : null;
           }, 0, assertAdmitted);
@@ -286,6 +305,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           // unwinding. Later revisions must continue to wait for that turn.
           if (groupTask && previous) void previous.then(admit); else admit();
           this.groupTaskTurns.delete(message.id);
+          this.teamworkTurns.delete(message.id);
           turnConfigReady(); this.processing.delete(message.id); this.processingConversations.delete(message.id); this.processingAgentBus.delete(message.id); await transport.refreshStatus();
         }
       }));
@@ -408,6 +428,23 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   currentGroupDiscussion(): GroupDiscussionDispatch | undefined { return context.getStore()?.groupDiscussion; }
   currentGroupSession(): GroupLocalSessionDispatch | undefined { return context.getStore()?.groupSession; }
   currentGroupTaskBinding(): Conversation | undefined { return context.getStore()?.groupTaskBinding; }
+  teamworkTurn(conversationId: string, messageId: string) {
+    const turn = this.teamworkTurns.get(messageId);
+    return turn?.conversationId === conversationId ? turn : undefined;
+  }
+
+  teamworkEngineSession(messageId: string): string | undefined { return this.teamworkSessions.get(messageId); }
+
+  recordTeamworkEngineEntry(conversationKey: string): void {
+    const id = this.currentMessageId();
+    const turn = id && this.teamworkTurns.get(id);
+    if (!id || !turn) return;
+    turn.controller.signal.throwIfAborted();
+    turn.engineEntered = true;
+    this.teamworkSessions.set(id, conversationKey);
+    if (this.teamworkSessions.size > 1024) this.teamworkSessions.delete(this.teamworkSessions.keys().next().value!);
+  }
+
   stopGroupTaskTurns(conversationId: string, messageId?: string): boolean {
     let stopped = this.transport.stopPendingGroupTaskHandoffs(conversationId, messageId);
     for (const [id, turn] of this.groupTaskTurns) {

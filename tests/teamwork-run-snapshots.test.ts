@@ -350,13 +350,16 @@ it("atomically reserves a failed node retry for one device and excludes ordinary
     const settled: TeamworkRun = { ...previous, snapshotSequence: 6, finishedAt: 102 };
     await expect(workflows.saveRun("owner", workflow.id, { run: settled })).resolves.toEqual(claimant);
     await expect(workflows.saveRun("owner", workflow.id, { run: settled, retryClaimId: "device_b_claim" })).resolves.toEqual(claimant);
-    await expect(workflows.saveRun("owner", workflow.id, { run: settled, retryClaimId: "device_a_claim" })).resolves.toEqual(settled);
+    await expect(workflows.saveRun("owner", workflow.id, { run: settled, retryClaimId: "device_a_claim" })).resolves.toEqual({ ...settled, cancellationAttempt: "device_a_claim" });
     await expect(workflows.claimRetry("owner", workflow.id, previous.id, { ...input, claimId: "stale_claim" }))
       .rejects.toThrow("teamwork_retry_conflict");
 
     const second = await workflows.claimRetry("owner", workflow.id, previous.id, { ...input, expectedSequence: 6, claimId: "fresh_claim" });
     expect(second.snapshotSequence).toBe(7);
-    const stopped = await workflows.stopRun("owner", workflow.id, previous.id);
+    await expect(workflows.stopRun("owner", workflow.id, previous.id)).rejects.toThrow("teamwork_stop_stale");
+    await expect(workflows.stopRun("owner", workflow.id, previous.id, undefined, "device_a_claim")).rejects.toThrow("teamwork_stop_stale");
+    expect((await workflows.detail("owner", workflow.id)).runs[0]).toEqual(second);
+    const stopped = await workflows.stopRun("owner", workflow.id, previous.id, undefined, "fresh_claim");
     expect(stopped.status).toBe("stopped");
     await expect(workflows.saveRun("owner", workflow.id, { run: { ...settled, status: "completed", snapshotSequence: 8 }, retryClaimId: "fresh_claim" }))
       .resolves.toEqual(stopped);

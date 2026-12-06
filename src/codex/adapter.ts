@@ -689,7 +689,7 @@ export interface CodexAdapter {
   stopBackgroundWork?(sessionId: string, input?: { locale?: "en" | "zh"; scope?: "swarm" | "all" }): Promise<{ stopped: boolean; summary?: string }>;
   /** Native live tasks; absent means unsupported. Handles must be worker-scoped. */
   listTasks?(sessionId: string): Promise<EngineTaskSnapshot>;
-  stopTask?(sessionId: string, input: { taskId: string }): Promise<EngineTaskControlResult>;
+  stopTask?(sessionId: string, input: { taskId: string; sourceInputId?: string }): Promise<EngineTaskControlResult>;
   /** Explicit recovery of one unconfirmed stop; token must bind the exact live fence. */
   recoverSession?(sessionId: string, input: { token: string }): Promise<EngineTaskControlResult>;
   validateExternalSession?(

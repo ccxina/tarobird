@@ -27,6 +27,7 @@ export interface CoreIncomingMessage {
   nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
   teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
   teamworkBackground?: true;
+  teamworkController?: AbortController;
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
@@ -82,6 +83,7 @@ export interface CoreNormalizedBridgeMessage {
   nativeInput?: import("../client-protocol/native-input.js").NativeInputObserver;
   teamworkTurn?: import("../client-protocol/teamwork-turn.js").TeamworkTurn;
   teamworkBackground?: true;
+  teamworkController?: AbortController;
   botSource?: import("../client-protocol/bot-messages.js").BotSource;
   agentBus?: import("../client-protocol/agent-bus.js").AgentBusDispatch;
   groupDiscussion?: import("../client-protocol/group-discussion.js").GroupDiscussionDispatch;
@@ -155,6 +157,7 @@ export function normalizeCoreMessage(
   return {
     ...(message.teamworkTurn ? { teamworkTurn: message.teamworkTurn } : {}), ...(message.botSource ? { botSource: message.botSource } : {}),
     ...(message.teamworkBackground ? { teamworkBackground: true as const } : {}),
+    ...(channelProfile() === "gateway" && message.teamworkController ? { teamworkController: message.teamworkController } : {}),
     ...(message.agentBus ? { agentBus: message.agentBus } : {}),
     ...(message.groupDiscussion ? { groupDiscussion: message.groupDiscussion } : {}),
     ...(message.groupSchedule && !message.groupDiscussion ? { groupSchedule: message.groupSchedule } : {}),

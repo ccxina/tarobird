@@ -1,3 +1,4 @@
+import { registerTeamworkParticipant } from "./teamwork-stop.js";
 import { createHash } from "node:crypto";
 import {
   settleStoppedTeamworkRun,
@@ -46,7 +47,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 
 /** Owner-scoped durable persistence for Team work visual cross-host workflows and run audit records. */
 export class HubTeamworkWorkflows {
-  constructor(private readonly store: HubStore) {}
+  constructor(private readonly store: HubStore, private readonly localKey?: string) {}
   private get db() { return this.store.db; }
 
   list(userId: string, validate?: TransactionGuard): Promise<TeamworkWorkflow[]> {
@@ -225,6 +226,7 @@ export class HubTeamworkWorkflows {
       const claimed: TeamworkRun = {
         ...run,
         status: "running",
+        cancellationAttempt: input.claimId,
         finishedAt: undefined,
         error: undefined,
         snapshotSequence: (run.snapshotSequence ?? 0) + 1,
@@ -234,13 +236,14 @@ export class HubTeamworkWorkflows {
     });
   }
 
-  stopRun(userId: string, workflowId: string, runId: string, validate?: TransactionGuard): Promise<TeamworkRun> {
+  stopRun(userId: string, workflowId: string, runId: string, validate?: TransactionGuard, attempt?: string): Promise<TeamworkRun> {
     return this.db.transaction(async () => {
       await validate?.();
       await this.store.requireOwner(userId);
       await this.findRow(userId, workflowId);
       const run = await this.findRun(userId, workflowId, runId);
       if (!run) throw new HubError("teamwork_run_not_found", 404);
+      if (attempt !== run.cancellationAttempt) throw new HubError("teamwork_stop_stale", 409);
       if (run.status !== "running" && run.status !== "watching") return run;
       const stopped = {
         ...settleStoppedTeamworkRun(run, Date.now()),
@@ -248,6 +251,19 @@ export class HubTeamworkWorkflows {
       };
       await this.writeRun(userId, stopped);
       return stopped;
+    });
+  }
+
+  registerParticipant(userId: string, workflowId: string, runId: string, attempt: string | undefined, targetKey: string, validate: TransactionGuard) {
+    return this.db.transaction(async () => {
+      await validate();
+      await this.store.requireOwner(userId);
+      const run = await this.findRun(userId, workflowId, runId);
+      if (!this.localKey || !run || run.cancellationAttempt !== attempt || !["running", "watching"].includes(run.status)) {
+        throw new HubError("teamwork_stopped", 409);
+      }
+      const scopeId = attempt ?? runId;
+      if (targetKey !== this.localKey) await registerTeamworkParticipant(this.db, { sourceKey: this.localKey, scopeId }, targetKey, scopeId);
     });
   }
 
@@ -268,6 +284,9 @@ export class HubTeamworkWorkflows {
       if (existing) {
         const previous = teamworkRunSchema.parse(JSON.parse(existing.run_json));
         if ((existing.retry_claim_id ?? undefined) !== retryClaimId) return previous;
+        // The claim record owns the attempt identity, including old clients
+        // whose snapshots do not carry it.
+        run.cancellationAttempt = previous.cancellationAttempt;
         // A failed run may be repaired in-place by retrying an App node.
         const regressesStatus = previous.status === "stopped"
           || (previous.status === "completed" && run.status !== "completed")
@@ -327,6 +346,9 @@ export class HubTeamworkWorkflows {
   }
 
   private async writeRun(userId: string, run: TeamworkRun, headless = false, retryClaimId?: string): Promise<void> {
+    if (run.status === "stopped" && this.localKey) {
+      await this.db.run("INSERT OR IGNORE INTO teamwork_stops(source_key,scope_id) VALUES(?,?)", [this.localKey, run.cancellationAttempt ?? run.id]);
+    }
     await this.db.run(
       `INSERT INTO teamwork_runs(id,workflow_id,owner_id,status,run_json,started_at,finished_at,headless,retry_claim_id)
        VALUES(?,?,?,?,?,?,?,?,?)
