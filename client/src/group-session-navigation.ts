@@ -3,8 +3,11 @@ import type { GroupMemberSession } from "../../src/client-protocol/group-members
 import { BotMessageHostsContext, botMessageHostId } from "./bot-message-hosts.js";
 import type { HubConnection } from "./connection.js";
 
-/** Opens a conversation on another paired Host (the App shell's host switch). */
-export const GroupSessionNavigationContext = createContext<{ openRemote?: (hostId: string, conversationId: string) => void }>({});
+/** Opens group destinations in the workspace on their owning Host. */
+export const GroupSessionNavigationContext = createContext<{
+  openRemote?: (hostId: string, conversationId: string) => void;
+  openItems?: (connection: HubConnection, groupId: string) => void;
+}>({});
 
 /** A cross-Host member's bound session, opened on its own Host through this
  * device's existing pairing there. Offered only when that Host is online and

@@ -78,7 +78,7 @@ const CombinedSidebar = lazy(() => import("./CombinedSidebar.js").then(module =>
 const ConversationList = lazy(() => import("./ConversationList.js").then(module => ({ default: module.ConversationList })));
 const LocalReset = lazy(() => import("./LocalReset.js").then(module => ({ default: module.LocalReset })));
 
-export type HostCommand = { serial: number; kind: "archive-selection" | "connection-settings" | "bot-capabilities" | "bot-operations" | "bot-settings" | "select" | "bot" | "group" | "direct" | "schedule" | "home"; conversationId?: string; conversationIds?: string[]; messageId?: string; botId?: string };
+export type HostCommand = { serial: number; kind: "archive-selection" | "connection-settings" | "bot-capabilities" | "bot-operations" | "bot-settings" | "select" | "bot" | "group" | "direct" | "schedule" | "home"; conversationId?: string; conversationIds?: string[]; messageId?: string; botId?: string; showGroupItems?: boolean };
 export type HostDirectory = { conversations: Conversation[]; activity: Record<string, ConversationActivity>; pins: string[]; globalPins?: string[]; bots: Bot[] };
 export type ManagedWorkspace = {
   host: RuntimeHost; active: boolean; command?: HostCommand;

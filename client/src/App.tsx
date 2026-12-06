@@ -291,6 +291,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const { selected, owner: widgetOwner } = useWidgetStateSelection(requestedSelected, `${connection.identity.hubPublicKey}:${connection.identity.deviceId}:${state.user?.id ?? ""}`, widgetAllowed);
   const [groupReplyMode, setGroupReplyMode] = useGroupReplyMode(connection, selected);
   const [groupActivityRun, setGroupActivityRun] = useState<GroupDiscussionRun>();
+  const [groupItemsRequest, setGroupItemsRequest] = useState<string>();
+  const consumeGroupItemsRequest = useCallback(() => setGroupItemsRequest(undefined), []);
   const groupReplyModeRef = useRef(groupReplyMode); groupReplyModeRef.current = groupReplyMode;
   const setSelected = (value: string | ((old: string) => string)) => {
     if (!pane) { setNormalSelected(value); return; }
@@ -1065,6 +1067,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => { if (selected && !pane) shell?.selection(selected); }, [selected]);
   useLayoutEffect(() => {
     const action = shell?.command; if (!action) return;
+    if (action.showGroupItems && action.kind === "select") setDetails(false);
+    setGroupItemsRequest(action.showGroupItems && action.kind === "select" ? action.conversationId : undefined);
     if (action.kind === "select" && action.conversationId !== undefined) { setFocusTarget(action.messageId ? { conversationId: action.conversationId, messageId: action.messageId } : undefined); if (!action.messageId) { followLatest.current = true; setShowLatest(false); } setSelected(action.conversationId); if (!pane) shell?.selection(action.conversationId); closeSearch(); setSidebar(false); }
     else if (action.kind === "archive-selection") { const next = selectionAfterArchive(selected, action.conversationIds ?? [], conversations, navigationItems({ connection, bots: state.bots, conversations }, preferences.showDisconnectedBots).conversations, activity); if (next !== undefined) { setSelected(next); if (!pane) shell?.selection(next); setFocusTarget(undefined); closeSearch(); } }
     else if (action.kind === "connection-settings") { setSettingsSection("connection"); setSettings(true); }
@@ -1076,7 +1080,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     else if (action.kind === "bot") setNewBot(true);
     else if (action.kind === "direct" || action.kind === "group") setNewChat({ kind: action.kind, ...(action.botId ? { botId: action.botId } : {}) });
     shell?.consumed(action.serial);
-    if (action.kind === "select" && !phone) pendingComposerFocus.current = action.conversationId;
+    if (action.kind === "select" && !phone && !action.showGroupItems) pendingComposerFocus.current = action.conversationId;
   }, [shell?.command?.serial]);
   // Resolve explicit desktop focus after the new conversation has committed.
   // A frame scheduled in an async creation callback can precede React's commit
@@ -2077,8 +2081,21 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const searchScope = searchConversation ? t("搜索范围：{0} · {1}", hostName, conversations.find(c => c.id === searchConversation.id)?.title ?? searchConversation.title) : t("搜索范围：{0} · 全部对话", hostName);
   useEffect(() => { setDetailBot(undefined); }, [selected]);
   const openGroupRemoteSession = useCallback((hostId: string, conversationId: string) => shell?.mobileSelect(hostId, { kind: "select", conversationId }), [shell?.mobileSelect]);
-  const groupSessionNavigation = useMemo(() => shell ? { openRemote: openGroupRemoteSession } : {}, [shell, openGroupRemoteSession]);
-  const selectChat = (id: string) => { setFocusTarget(undefined); setSelected(id); closeSearch(); setSidebar(false); };
+  const selectChat = (id: string) => { setGroupItemsRequest(undefined); setFocusTarget(undefined); setSelected(id); closeSearch(); setSidebar(false); };
+  const groupSessionNavigation = {
+    openRemote: shell ? openGroupRemoteSession : undefined,
+    openItems: (target: HubConnection, groupId: string) => {
+      if (target !== connection) {
+        const host = shell?.hostSwitch?.hosts.find(entry => entry.connection === target);
+        if (host) shell?.mobileSelect(host.id, { kind: "select", conversationId: groupId, showGroupItems: true });
+        return;
+      }
+      const conversationId = current && (current.id === groupId || current.parentId === groupId) ? current.id : groupId;
+      setDetails(false);
+      selectChat(conversationId);
+      setGroupItemsRequest(conversationId);
+    },
+  };
   // Desktop group composer: one selector naming who will reply (zero stays explicit).
   const recipientNames = composerRecipients.map(id => recipientOptions.find(option => option.id === id)?.label ?? labels.get(id) ?? id);
   const defaultAllReplies = replyMode?.mode === "parallel";
@@ -2665,6 +2682,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const groupActivity = visible && chatVisible && current && group && groupMembers ? <GroupMemberActivity
     key={`${connection.identity.hubPublicKey}:${state.user?.id}:${current.id}`} connection={connection} group={group} conversation={current}
     members={groupMembers} rosterLoaded={groupRoster !== undefined} projectKickoff={projectKickoff} sharedRoomActivity={sharedRoomActivity}
+    itemsRequested={groupItemsRequest === current.id} consumeItemsRequest={consumeGroupItemsRequest}
     chooseRecipient={!discussionComposer && !current.archived && !group.archived && !connection.isReadOnly && !groupSending && !draftMentions.ids.length && !draftMentions.unresolved.length ? memberId => {
       setRecipients([memberId]);
       if (!phone) requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
