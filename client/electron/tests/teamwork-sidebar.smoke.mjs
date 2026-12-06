@@ -144,6 +144,11 @@ for (const scenario of scenarios.length ? scenarios : cases) {
     const runningRow = rows.filter({ has: page.locator('.agent-bus-state-dot.is-running') });
     await expect(runningRow).toHaveText(new RegExp(workflowName));
     if (b) {
+      const findChat = visible(page).getByRole('textbox', { name: '查找会话或搜索消息' });
+      await findChat.fill('Ordinary chat');
+      await expect(rows).toHaveCount(0);
+      await findChat.press('Escape');
+      await expect(rows).toHaveCount(scenario === 'same-name' ? 2 : 1);
       await expect(runningRow).toContainText(a.label);
       await chatRow(page, a).click();
       await expect(runningRow).toContainText(a.label);
