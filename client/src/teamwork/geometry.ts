@@ -38,7 +38,15 @@ export interface AdaptiveEdgeGeometry {
   length: number;
   fromSide: PortSide;
   toSide: PortSide;
+  /** Which end of a curve between facing ports meets its port at an angle. */
+  arcEnd: ArcEnd;
 }
+
+/** A curve between facing ports leaves one port straight out and bows out
+ * to the other in one arc. The angled end is the target, unless the source
+ * fans out to several cards and the target takes only this edge: then the
+ * branches spread from the source and each enters its card straight. */
+export type ArcEnd = "start" | "end";
 
 const SIDES: readonly PortSide[] = ["top", "right", "bottom", "left"];
 const NORMALS: Record<PortSide, Point> = {
@@ -49,6 +57,9 @@ const NORMALS: Record<PortSide, Point> = {
 };
 /** Clearance kept between an edge and any card it passes. */
 const CLEARANCE = 12;
+/** How far an arc runs straight out of its port before it bends, as a share
+ * of the distance between the two ports along that port's direction. */
+const ARC_REACH = 0.8;
 const LABEL_HEIGHT = 24;
 const HIT = 1500;
 
@@ -226,11 +237,12 @@ interface Route {
   end: Point;
   fromSide: PortSide;
   toSide: PortSide;
+  arcEnd: ArcEnd;
 }
 
 /** Builds one path between two ports. `bend` pushes the curve sideways to
  * clear a card that sits between the two ends. */
-function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: PortSide, style: TeamworkCurveStyle, bend: number): Route {
+function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: PortSide, style: TeamworkCurveStyle, bend: number, arcEnd: ArcEnd = "end"): Route {
   const ns = NORMALS[fromSide];
   const ne = NORMALS[toSide];
   const ps = portCenter(from, fromSide);
@@ -244,7 +256,7 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
   const dist = Math.hypot(dx, dy) || 1;
 
   if (style === "straight") {
-    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide };
+    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide, arcEnd };
   }
 
   if (style === "step") {
@@ -266,21 +278,36 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
       middle = [{ x: a.x, y: b.y }];
     }
     const corners = simplify([start, a, ...middle, b, end]);
-    return { draw: () => roundedPath(corners, 12), samples: corners, length: polylineLength(corners), kind: "step", start, end, fromSide, toSide };
+    return { draw: () => roundedPath(corners, 12), samples: corners, length: polylineLength(corners), kind: "step", start, end, fromSide, toSide, arcEnd };
   }
 
   // Ports that face each other on one line give a straight segment in auto mode.
   const facing = ns.x * dx + ns.y * dy > 0 && ne.x * -dx + ne.y * -dy > 0;
   const aligned = (ns.y === 0 && Math.abs(dy) < 1.5) || (ns.x === 0 && Math.abs(dx) < 1.5);
   if (style === "auto" && bend === 0 && facing && aligned && ns.x === -ne.x && ns.y === -ne.y) {
-    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide };
+    return { draw: () => `M ${f(start.x)} ${f(start.y)} L ${f(end.x)} ${f(end.y)}`, samples: [start, end], length: dist, kind: "straight", start, end, fromSide, toSide, arcEnd };
   }
 
-  const tension = Math.min(180, Math.max(40, dist * 0.42));
   const px = -dy / dist;
   const py = dx / dist;
-  const c1 = { x: start.x + ns.x * tension + px * bend, y: start.y + ns.y * tension + py * bend };
-  const c2 = { x: end.x + ne.x * tension + px * bend, y: end.y + ne.y * tension + py * bend };
+  let c1: Point;
+  let c2: Point;
+  const forward = ns.x * dx + ns.y * dy;
+  if (ns.x === -ne.x && ns.y === -ne.y && forward > 0) {
+    // Facing ports: one arc with no reverse bend (see ArcEnd). It is the
+    // quadratic through `q`, written as a cubic; a sideways bend moves its
+    // middle by 0.75 × bend, as for the curve below.
+    const pivot = arcEnd === "start" ? end : start;
+    const out = arcEnd === "start" ? ne : ns;
+    const reach = forward * ARC_REACH;
+    const q = { x: pivot.x + out.x * reach + px * bend * 1.5, y: pivot.y + out.y * reach + py * bend * 1.5 };
+    c1 = { x: start.x + ((q.x - start.x) * 2) / 3, y: start.y + ((q.y - start.y) * 2) / 3 };
+    c2 = { x: end.x + ((q.x - end.x) * 2) / 3, y: end.y + ((q.y - end.y) * 2) / 3 };
+  } else {
+    const tension = Math.min(180, Math.max(40, dist * 0.42));
+    c1 = { x: start.x + ns.x * tension + px * bend, y: start.y + ns.y * tension + py * bend };
+    c2 = { x: end.x + ne.x * tension + px * bend, y: end.y + ne.y * tension + py * bend };
+  }
   const samples = curveSamples(start, c1, c2, end);
   return {
     draw: () => `M ${f(start.x)} ${f(start.y)} C ${f(c1.x)} ${f(c1.y)}, ${f(c2.x)} ${f(c2.y)}, ${f(end.x)} ${f(end.y)}`,
@@ -291,6 +318,7 @@ function buildRoute(from: NodeBox, to: NodeBox, fromSide: PortSide, toSide: Port
     end,
     fromSide,
     toSide,
+    arcEnd,
   };
 }
 
@@ -635,6 +663,7 @@ function searchDetour(
     end: best.target.tip,
     fromSide: source.side,
     toSide: best.target.side,
+    arcEnd: "end",
   };
 }
 
@@ -645,6 +674,7 @@ function bestRoute(
   style: TeamworkCurveStyle,
   preset: TeamworkLayoutPreset,
   partner?: Partner,
+  arcEnd: ArcEnd = "end",
 ): Route {
   let best: { route: Route; cost: number; hits: number } | undefined;
   const keep = (route: Route, extra = 0) => {
@@ -661,7 +691,7 @@ function bestRoute(
     if (!best || cost < best.cost) best = { route, cost, hits };
   };
   const consider = (bend: number) => {
-    for (const fromSide of SIDES) for (const toSide of SIDES) keep(buildRoute(from, to, fromSide, toSide, style, bend));
+    for (const fromSide of SIDES) for (const toSide of SIDES) keep(buildRoute(from, to, fromSide, toSide, style, bend, arcEnd));
   };
   // A second direction also tries small sideways shifts, to part from the first.
   for (const bend of partner && style !== "straight" ? [0, 40, -40, 80, -80] : [0]) consider(bend);
@@ -695,6 +725,7 @@ function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
     length: route.length,
     fromSide: route.fromSide,
     toSide: route.toSide,
+    arcEnd: route.arcEnd,
   };
 }
 
@@ -702,10 +733,10 @@ function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
 export function computeEdgeDragPreview(
   from: NodeBox,
   to: NodeBox,
-  ports: Pick<AdaptiveEdgeGeometry, "fromSide" | "toSide">,
+  ports: Pick<AdaptiveEdgeGeometry, "fromSide" | "toSide" | "arcEnd">,
   style: TeamworkCurveStyle = "auto",
 ): AdaptiveEdgeGeometry {
-  const route = buildRoute(from, to, ports.fromSide, ports.toSide, style, 0);
+  const route = buildRoute(from, to, ports.fromSide, ports.toSide, style, 0, ports.arcEnd);
   return edgeGeometry(route, along(route.samples, 0.5));
 }
 
@@ -745,9 +776,10 @@ export function computeEdgeLayout(
     const reverse = reverseOf(edge);
     const reverseRoute = reverse && isReturn(edge) ? routes.get(reverse.id) : undefined;
     const obstacles = boxes.filter(box => box.id !== from.id && box.id !== to.id);
+    const arcEnd: ArcEnd = (outCount.get(from.id) ?? 0) > 1 && (inCount.get(to.id) ?? 0) <= 1 ? "start" : "end";
     routes.set(
       edge.id,
-      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && partnerOf(reverseRoute)),
+      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && partnerOf(reverseRoute), arcEnd),
     );
   }
 
