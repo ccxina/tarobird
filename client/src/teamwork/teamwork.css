@@ -129,6 +129,46 @@
   color: var(--muted, #666);
 }
 
+.teamwork-switcher-trigger {
+  max-width: 128px;
+  min-width: 0;
+}
+
+.teamwork-switcher-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamwork-switcher-trigger > svg {
+  flex: none;
+}
+
+@media (max-width: 760px) {
+  .teamwork-workflow-menu {
+    display: grid;
+    min-width: 160px;
+    overflow-y: auto;
+    padding: 5px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xl);
+    background: var(--raised, var(--bg));
+    box-shadow: var(--elev-2);
+  }
+
+  .teamwork-workflow-menu > button {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+  }
+}
+
 .teamwork-layout-group {
   display: inline-flex;
   align-items: center;

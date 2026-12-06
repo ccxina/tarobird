@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useLayoutEffect,
   useImperativeHandle,
@@ -17,6 +18,7 @@ import {
   Bot as BotIcon,
   Check,
   CheckCircle2,
+  ChevronDown,
   CircleDot,
   ExternalLink,
   GitBranch,
@@ -75,6 +77,7 @@ import type { AdhdHost } from "../AdhdBoard.js";
 import { AgentBusPanel } from "../AgentBusPanel.js";
 import { Avatar, AvatarProvider, ConversationAvatar } from "../Avatar.js";
 import { CreationDialog } from "../CreationDialog.js";
+import { DesktopMenu, DesktopMenuPortalContext } from "../DesktopMenu.js";
 import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
 import { browserPeerRouteUnavailable } from "../host-connections.js";
@@ -275,6 +278,11 @@ export function TeamworkWorkspace({
   hostsRef.current = hosts;
 
   const [workflows, setWorkflows] = useState<TeamworkWorkflow[]>([]);
+  const workflowChoicesRequest = useRef<{ epoch: number } | undefined>(undefined);
+  const workflowSwitcherId = useId();
+  const workflowSwitcherTrigger = useRef<HTMLButtonElement>(null);
+  const [workflowSwitcherTarget, setWorkflowSwitcherTarget] = useState<TeamworkStorageTarget>();
+  const workflowSwitcherOpen = workflowSwitcherTarget === target;
   const [currentWorkflow, setCurrentWorkflow] = useState<TeamworkWorkflow | undefined>(undefined);
   const [config, setConfig] = useState<TeamworkWorkflowConfig>(() => emptyWorkflowConfig());
   const [graphDirty, setDirty] = useState(false);
@@ -383,6 +391,7 @@ export function TeamworkWorkspace({
   const running = !!runningRun || !!workflowIsExecuting;
 
   useLayoutEffect(() => () => { workflowEpochRef.current += 1; assistantRequest.current?.abort(); }, []);
+  useLayoutEffect(() => () => { workflowChoicesRequest.current = undefined; }, [target]);
 
   useEffect(() => {
     const wfId = currentWorkflow?.id;
@@ -467,6 +476,28 @@ export function TeamworkWorkspace({
     const y = (rect.height - bh * zoom) / 2 - minY * zoom;
     setViewport({ x: Math.round(x), y: Math.round(y), zoom: Number(zoom.toFixed(2)) });
   }, []);
+
+  const refreshWorkflowChoices = async () => {
+    const epoch = workflowEpochRef.current;
+    if (workflowChoicesRequest.current?.epoch === epoch || savingRef.current) return;
+    const request = { epoch };
+    workflowChoicesRequest.current = request;
+    try {
+      const list = await listTeamworkWorkflows(target);
+      if (workflowChoicesRequest.current !== request || workflowEpochRef.current !== epoch) return;
+      // A load, save or binding update may have replaced the list during this read.
+      setWorkflows(previous => previous === workflows ? list : previous);
+    } catch {
+      // Keep the choices usable if a refresh fails.
+    } finally {
+      if (workflowChoicesRequest.current === request) workflowChoicesRequest.current = undefined;
+    }
+  };
+
+  const openWorkflowSwitcher = () => {
+    setWorkflowSwitcherTarget(target);
+    void refreshWorkflowChoices();
+  };
 
   // Load saved workflows
   const loadWorkflows = useCallback(async (selectId?: string) => {
@@ -1490,6 +1521,11 @@ export function TeamworkWorkspace({
   const selectedNode = selectedNodeId ? config.nodes.find(n => n.id === selectedNodeId) : undefined;
   const legacyHost = readyHosts.find(h => h.host.id === legacyBusHostId) ?? primaryHost;
   const resolvedQuestionCount = activeRun?.resolvedQuestions.length ?? 0;
+  const listedCurrentWorkflow = workflows.find(item => item.id === currentWorkflow?.id);
+  const showWorkflowSwitcher = (isRemoteTeamwork(target) && !!target.key) ||
+    workflows.length > (listedCurrentWorkflow ? 1 : 0);
+  const workflowSwitcherLabel = t("切换工作流");
+  const currentWorkflowLabel = listedCurrentWorkflow?.name ?? currentWorkflow?.name ?? t("未保存工作流");
 
   // Start a draft line a little outside the pressed port circle.
   const startConnecting = (nodeId: string, port: PortSide) => {
@@ -1547,20 +1583,56 @@ export function TeamworkWorkspace({
             <Workflow size={14} />
             Team work
           </span>
-          {(workflows.length > 1 || (workflows.length === 1 && !currentWorkflow)) && (
-            <select
-              className="teamwork-select"
-              aria-label={t("切换工作流")}
-              value={currentWorkflow?.id ?? ""}
-              onChange={e => { const nextId = e.target.value; if (nextId) guardUnsaved(() => { void loadWorkflows(nextId); }); }}
-            >
-              {!currentWorkflow && <option value="">{t("未保存工作流")}</option>}
-              {workflows.map(item => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
+          {showWorkflowSwitcher && (
+            <DesktopMenuPortalContext.Provider value>
+              <button
+                ref={workflowSwitcherTrigger}
+                type="button"
+                className="teamwork-btn teamwork-switcher-trigger"
+                aria-label={workflowSwitcherLabel}
+                aria-description={currentWorkflowLabel}
+                aria-expanded={workflowSwitcherOpen}
+                aria-controls={workflowSwitcherOpen ? workflowSwitcherId : undefined}
+                onClick={() => workflowSwitcherOpen ? setWorkflowSwitcherTarget(undefined) : openWorkflowSwitcher()}
+                onKeyDown={event => {
+                  if (workflowSwitcherOpen || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+                  event.preventDefault();
+                  openWorkflowSwitcher();
+                }}
+              >
+                <span>{currentWorkflowLabel}</span>
+                <ChevronDown size={13} aria-hidden="true" />
+              </button>
+              <DesktopMenu
+                id={workflowSwitcherId}
+                label={workflowSwitcherLabel}
+                open={workflowSwitcherOpen}
+                close={() => setWorkflowSwitcherTarget(undefined)}
+                trigger={workflowSwitcherTrigger}
+                placement="down-start"
+                className="teamwork-workflow-menu"
+              >
+                {!listedCurrentWorkflow && (
+                  <button type="button" aria-current="true">
+                    <span className="desktop-menu-label">{currentWorkflowLabel}</span>
+                    <Check size={14} aria-hidden="true" />
+                  </button>
+                )}
+                {workflows.map(item => (
+                  <button
+                    type="button"
+                    key={item.id}
+                    aria-current={item.id === currentWorkflow?.id || undefined}
+                    onClick={() => {
+                      if (item.id !== currentWorkflow?.id) guardUnsaved(() => { void loadWorkflows(item.id); });
+                    }}
+                  >
+                    <span className="desktop-menu-label">{item.name}</span>
+                    {item.id === currentWorkflow?.id && <Check size={14} aria-hidden="true" />}
+                  </button>
+                ))}
+              </DesktopMenu>
+            </DesktopMenuPortalContext.Provider>
           )}
           <input
             className="teamwork-title-input"
