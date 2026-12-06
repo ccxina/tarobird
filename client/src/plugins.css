@@ -510,8 +510,15 @@ dialog.plugins-modal-dialog::backdrop {
 
 .plugin-featured-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+}
+
+/* When the buttons (with 卸载) leave the name less than this, they move to
+   their own line instead of cutting the name short. */
+.plugin-featured-head > .plugin-card-title {
+  flex: 1 1 9em;
 }
 
 /* Multi-column Marketplace Grid */
@@ -721,6 +728,16 @@ dialog.plugins-modal-dialog::backdrop {
 .plugin-card-action-slot button.secondary {
   border-color: var(--border);
   background: var(--bg);
+}
+
+.plugin-card-action-slot button.text-danger {
+  border-color: var(--border);
+  background: var(--bg);
+  color: var(--red);
+}
+
+.plugin-card-action-slot button.text-danger:hover:not(:disabled) {
+  background: var(--red-soft);
 }
 
 .plugin-card-action-slot button.primary:disabled,
