@@ -1,12 +1,12 @@
 {
-  "sourceRevision": "7bd0ee3aef58a8eb93941a153a26b8ce0e2ef6d5",
+  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-CtIkm6k5.js",
-    "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-    "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+    "file": "assets/index-BLj2BQIV.js",
+    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
   },
-  "captured": "2026-11-29T14:20:22.045Z",
+  "captured": "2026-12-06T23:15:06.507Z",
   "source": "Real built App, disposable loopback Hubs, fictional projects and ticket states; no model execution",
   "images": [
     {
@@ -28,49 +28,13 @@
       "sha256": "b83c19274197204cc44bfaad767e18b5dc1083efc4fd5a0269d76a1dcb065883"
     },
     {
-      "file": "workbench-whiteboard-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1440,
-        "height": 900
-      },
-      "sha256": "3e7a48b339b4692ca0560abf3113459f293370513732da585d867fdab2835e65"
-    },
-    {
-      "file": "workbench-notes-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1440,
-        "height": 900
-      },
-      "sha256": "c325f81881fe34a40dbd6075a164243a2d1a0ada6d96574c45f8d8d2adc4e337"
-    },
-    {
-      "file": "workbench-side-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1440,
-        "height": 900
-      },
-      "sha256": "099d224b08c4e7028a98a0e256ac0fa722342142559a537b519bb4143f3bba53"
-    },
-    {
-      "file": "chancellor-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1440,
-        "height": 760
-      },
-      "sha256": "72afe5754c8bdcd153506636ff6e0b1b22000299921653638ca44ec52a370a17"
-    },
-    {
       "file": "workbench-whiteboard-en.png",
       "locale": "en",
       "viewport": {
         "width": 1440,
         "height": 900
       },
-      "sha256": "51caafe4215ff0ad788b8c447d742ed924504b092623400f568faa9aeaddfded"
+      "sha256": "06e234ead42a59025b59ab8fc821f88427f27cb3abc2aee9910bb46103e2fb08"
     },
     {
       "file": "workbench-notes-en.png",
@@ -79,7 +43,7 @@
         "width": 1440,
         "height": 900
       },
-      "sha256": "57db67611be0e133ccc864f87906f8b1ab003204bbb050b6ad81ef1b31700029"
+      "sha256": "5c7415092f25a0728ff2ac0f952c0a0c8785b907bd2235a0d83b60ca2b0a6309"
     },
     {
       "file": "workbench-side-en.png",
@@ -88,7 +52,7 @@
         "width": 1440,
         "height": 900
       },
-      "sha256": "82175a8ba5a7aee95100b00c6021ec1d04cd6b5c1f02b7831965e558e2bf80b8"
+      "sha256": "c8ff341132f8e47ed30bf41eb96dc3fa955ce28b44d90090be31649a40bda6d2"
     },
     {
       "file": "chancellor-en.png",
@@ -97,7 +61,43 @@
         "width": 1440,
         "height": 760
       },
-      "sha256": "9fe165795bb6d0619b43ac7f601d25ee69a065ea8bca0f0398426815417956ac"
+      "sha256": "948fdf4eff56e5dd0da4ecb8be6202a8a58549bda36ea6889df7f48d446fd576"
+    },
+    {
+      "file": "workbench-whiteboard-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "sha256": "d315ec99d1833a95cc1bdbc2c6e0ef46894a9b833dee6f49fe6e92b1d2e5ea6c"
+    },
+    {
+      "file": "workbench-notes-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "sha256": "900dcb23cdbefa0df0a2dedc5834495d6b9c115ff63bbc9ad611bfdfd608b9e4"
+    },
+    {
+      "file": "workbench-side-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "sha256": "6d40ac6dc017acb3c56a4fe543ebeb2fca11c1af3a6855cbf2e5b90cbbcc6705"
+    },
+    {
+      "file": "chancellor-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1440,
+        "height": 760
+      },
+      "sha256": "8ab0962987eb352e31961c90dd6ce83f6e14fa13e553de9bf1ea541fb3db00ad"
     },
     {
       "file": "workbench-whiteboard-ja.png",
@@ -106,7 +106,7 @@
         "width": 1440,
         "height": 900
       },
-      "sha256": "6c033ee5d64f323b6100def6f5d728d2ef57c325082f2c0448a269969c465e41"
+      "sha256": "f47b83e51835aabdb48dd787d5f96e1f443db806fbbc169ea6b0e61953a1d569"
     },
     {
       "file": "workbench-notes-ja.png",
@@ -115,7 +115,7 @@
         "width": 1440,
         "height": 900
       },
-      "sha256": "22d8f4654a07f07005ecd4f42cbd6c3952e1402b71bd824f2db0100cffc08f2c"
+      "sha256": "8b5453273d2d84d9b4d4e30631b2a18092ec8e194c6837405d744ed4bc95cc3c"
     },
     {
       "file": "workbench-side-ja.png",
@@ -124,7 +124,7 @@
         "width": 1440,
         "height": 900
       },
-      "sha256": "215dcd844032250aab550b942e6ab763ca280268859e442cb8bbf3f1ebef7780"
+      "sha256": "abb93914c84f0bb2c35683cd826e9fd8bc8decab0ef205a7f17b72368790f429"
     },
     {
       "file": "chancellor-ja.png",
@@ -133,7 +133,7 @@
         "width": 1440,
         "height": 760
       },
-      "sha256": "4c0052f0e317e70560bb4cd7f5cf5f5892287f59a2142cb59b39e41fc8544d2c"
+      "sha256": "c92014f7f2ce331eec98b33ef9a56b8e4b1c10a42cf0aac5737ddbdf6fad7ff9"
     }
   ],
   "animations": [
@@ -164,42 +164,11 @@
       ]
     },
     {
-      "file": "workbench-tools-demo-zh.gif",
-      "frames": 32,
-      "duration": 6.421,
-      "bytes": 193798,
-      "sha256": "3caec0656a11cf758fae55dc11c4bfb824d4282060ce0336dcb88411cfb51302",
-      "locale": "zh",
-      "actions": [
-        "Side panel",
-        "Expand workbench",
-        "Whiteboard",
-        "Markdown note"
-      ]
-    },
-    {
-      "file": "chancellor-demo-zh.gif",
-      "frames": 20,
-      "duration": 4.02,
-      "bytes": 136648,
-      "sha256": "5645831d037d1e3bc718dbfe10aa2f07355657bfc6f2ac66a072ddb16f0e9728",
-      "locale": "zh",
-      "viewport": {
-        "width": 1440,
-        "height": 760
-      },
-      "actions": [
-        "Ticket summary",
-        "Expand ticket list"
-      ],
-      "simulatedTicketState": true
-    },
-    {
       "file": "workbench-tools-demo-en.gif",
       "frames": 33,
-      "duration": 6.595,
-      "bytes": 220274,
-      "sha256": "f7ebe4e8335e41914353013d8aa50eba418d55958c62286229f6b3285de76ba7",
+      "duration": 6.497,
+      "bytes": 229807,
+      "sha256": "31311564f61859aa3f955c9dfaabdfc24e7dc48dc1ca2b5e8204568f1df55a27",
       "locale": "en",
       "actions": [
         "Side panel",
@@ -211,10 +180,41 @@
     {
       "file": "chancellor-demo-en.gif",
       "frames": 20,
-      "duration": 3.994,
-      "bytes": 142968,
-      "sha256": "ef13f020a9d59d1287303397cd3082b7497a2f8e1a0cc7a5a1224953f5b5adc1",
+      "duration": 3.897,
+      "bytes": 145439,
+      "sha256": "4ae98374e2b6a3a3a979d6247c6fedd343465096a4f7802f10b01863c29c5228",
       "locale": "en",
+      "viewport": {
+        "width": 1440,
+        "height": 760
+      },
+      "actions": [
+        "Ticket summary",
+        "Expand ticket list"
+      ],
+      "simulatedTicketState": true
+    },
+    {
+      "file": "workbench-tools-demo-zh.gif",
+      "frames": 34,
+      "duration": 6.574,
+      "bytes": 219325,
+      "sha256": "15482d97a410dcb23ce7a1f7032f98105b4dea84bb30acc509b8c7e5557b807a",
+      "locale": "zh",
+      "actions": [
+        "Side panel",
+        "Expand workbench",
+        "Whiteboard",
+        "Markdown note"
+      ]
+    },
+    {
+      "file": "chancellor-demo-zh.gif",
+      "frames": 20,
+      "duration": 3.913,
+      "bytes": 141698,
+      "sha256": "bb1788b3cfd555e1ad0481cbc1fff64746733d5c01bee0c669dc4ff86489a61f",
+      "locale": "zh",
       "viewport": {
         "width": 1440,
         "height": 760
@@ -227,10 +227,10 @@
     },
     {
       "file": "workbench-tools-demo-ja.gif",
-      "frames": 32,
-      "duration": 6.403,
-      "bytes": 218632,
-      "sha256": "8a6a465c93a1ed3e36635c25d3a7f6396ad658ebda04cf18b3d79894e41c73e6",
+      "frames": 33,
+      "duration": 6.542,
+      "bytes": 233650,
+      "sha256": "ffac0b9f4438b3d19eebe005d2c9fc3624f3c60386b5c925793f6acdd5d50cbb",
       "locale": "ja",
       "actions": [
         "Side panel",
@@ -241,10 +241,10 @@
     },
     {
       "file": "chancellor-demo-ja.gif",
-      "frames": 19,
-      "duration": 3.858,
-      "bytes": 156453,
-      "sha256": "5ed36c56f06b0dafeac08da95514280f4494a1196e0b2e85c74c7a5326a44a33",
+      "frames": 20,
+      "duration": 3.943,
+      "bytes": 159769,
+      "sha256": "c08f034f2172db728a9930a9d32e09935fbb3b465bbf7d439f3cd7ad5fc7fe5f",
       "locale": "ja",
       "viewport": {
         "width": 1440,

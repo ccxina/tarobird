@@ -62,7 +62,19 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "2120b6c1991b492e24205429cb8d25b8c7ea2a6ad3db2324226a5d44ac652410"
+      "sha256": "964bac4213fe7d0092eec2eec35b7d3e95308794e0e32f1a757a8acb7008ba9f",
+      "capture": {
+        "clientVersion": "1.8.0",
+        "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+        "sourceDirty": true,
+        "clientEntry": {
+          "file": "assets/index-BLj2BQIV.js",
+          "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+          "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+        },
+        "captured": "2026-12-06T23:26:16.806Z",
+        "note": "1.8.0 re-capture of the desktop hero only; the other images keep the top-level 1.7.0 capture."
+      }
     },
     {
       "file": "folders-zh.png",
@@ -382,7 +394,19 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "f420a9f7f8c14a99e34ba4dc637209a675cfbf84a5516fa900ec5b373c49da45"
+      "sha256": "81b84b3858c9ceb6b9f96b942f14dbf43adf6610ad3b194857f7e11ee096bede",
+      "capture": {
+        "clientVersion": "1.8.0",
+        "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+        "sourceDirty": true,
+        "clientEntry": {
+          "file": "assets/index-BLj2BQIV.js",
+          "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+          "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+        },
+        "captured": "2026-12-06T23:26:16.806Z",
+        "note": "1.8.0 re-capture of the desktop hero only; the other images keep the top-level 1.7.0 capture."
+      }
     },
     {
       "file": "folders-en.png",
@@ -702,7 +726,19 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "813a5ad6a68665900292e541eded4bc2d37690bdd8c42086c9e26d1ce97eb24d"
+      "sha256": "7f570e00ee999b3d4bc82d8a25983d3f296591cf266db8db45e82f9d771aadfb",
+      "capture": {
+        "clientVersion": "1.8.0",
+        "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+        "sourceDirty": true,
+        "clientEntry": {
+          "file": "assets/index-BLj2BQIV.js",
+          "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+          "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+        },
+        "captured": "2026-12-06T23:26:16.806Z",
+        "note": "1.8.0 re-capture of the desktop hero only; the other images keep the top-level 1.7.0 capture."
+      }
     },
     {
       "file": "folders-ja.png",

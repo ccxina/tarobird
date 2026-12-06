@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { captureProvenance } from './readme-provenance.mjs';
 import { recordReadmeMotion } from './readme-motion.mjs';
 import { pairReadmeDevice, prepareReadmePairing } from './readme-pairing.mjs';
-import { anyReadmeLabel, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars } from './readme-appearance.mjs';
+import { anyReadmeLabel, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars, readmeFixtureProbe } from './readme-appearance.mjs';
 import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -102,11 +102,8 @@ try {
       page.on('console', message => {
         if (message.type() !== 'error') return;
         const at = new URL(message.location().url || hub.url).pathname, text = message.text();
-        // Fixture Bots have no connected runtime and the disposable Hub has no
-        // Bot manager, so task/steer probes answer 409/503 and the coordinator's
-        // collaboration-settings read answers 403. The runtime-less fixture Bot's
-        // engine-quota read answers 404. Count them; any other error fails.
-        const probe = (/^Failed to load resource: .* (409|503) /.test(text) && /^\/api\/conversations\/[^/]+\/(tasks|steer)$/.test(at)) || (/^Failed to load resource: .* 403 /.test(text) && /^\/api\/bots\/[^/]+\/collaboration$/.test(at)) || (/^Failed to load resource: .* 404 /.test(text) && /^\/api\/engine-quotas\/[^/]+$/.test(at)) ? `${text.match(/(403|404|409|503)/)[1]} ${at.startsWith('/api/engine-quotas/') ? 'engine-quotas' : at.split('/').at(-1)}` : '';
+        // Runtime-less fixture Bots answer the client's capability probes; count them, never hide others.
+        const probe = readmeFixtureProbe(text, at);
         if (probe) fixtureProbes[probe] = (fixtureProbes[probe] ?? 0) + 1; else errors.push(`${text} @ ${at}`);
       });
       // Only the displayed run is synthetic. Saved definitions, pairing and chats

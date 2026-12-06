@@ -128,9 +128,9 @@ Team work 画布已全面支持网络内跨主机多会话协作，并在界面�
 <p align="center">把网络内任意主机的已有会话或 Bot 拖进大画布，用自适应动态连线串联起协作工作流。<br>原 Agent Bus 位置升级为 Team work，并在界面内保留旧版 Agent Bus 过渡入口。</p>
 
 <p align="center">
-  <a href="assets/product/agent-bus-zh.png"><img src="assets/product/agent-bus-demo-zh.gif" width="100%" alt="Agent Bus 演示：已保存的产品简报流程与三个成员面板；切到「配置」查看每个环节的 Bot 与任务，再回到「运行」查看 Codex 协调、Kimi 已完成、Claude 正在写简报"></a>
+  <a href="assets/product/teamwork-zh.png"><img src="assets/product/teamwork-demo-zh.gif" width="100%" alt="Team work 演示：从侧栏的 Flow · TW 进入 Team work；已保存的「产品简报」工作流用交接连线和审阅回环连起两台主机上的四个对话；填写总目标后开始执行，卡片依次从运行中变为已完成"></a>
 </p>
-<p align="center"><sub>桌面端 · macOS / Windows · 上图为旧版 Agent Bus 演示；新版 Team work 完整规范见 <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
+<p align="center"><sub>桌面端 · macOS / Windows · 真实界面与演示数据；Bot 回复为预设脚本，未运行模型 · <a href="assets/product/teamwork-zh.png">查看原图</a> · <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
 
 - **自由拖入会话或 Bot（跨网络全主机）。** 拖入已有会话直接复用上下文，拖入 Bot 自动在对应主机新建专属对话；支持网络内所有可见主机的会话与 Bot。
 - **点击连线在线上安排任务。** 支持顶部总任务输入 + 点击任意连线编辑交接指令与关系（串联交接、并行分发、多路汇聚、有界审查回路），支持按次触发任务流（默认）与常驻监听流。

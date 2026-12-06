@@ -127,9 +127,9 @@ Agent Bus のワークフローは引き続き 1 台のホスト内で実行さ�
 <p align="center">各ステップにタスクを割り当て、Bot 間で作業がどう受け渡されるかを確認できます。<br>サイドバーから保存済みの Bus を開くと、メンバーの会話をワークフローと並べて表示できます。</p>
 
 <p align="center">
-  <a href="assets/product/agent-bus-ja.png"><img src="assets/product/agent-bus-demo-ja.gif" width="100%" alt="Agent Bus のデモ：保存済みの「プロダクト概要」ワークフローと 3 つのメンバーペイン。「設定」タブに各ステップの Bot とタスクが表示され、続いて「実行」タブで、Codex が調整し、Kimi のステップが完了し、Claude が概要を書いている様子が表示される"></a>
+  <a href="assets/product/teamwork-ja.png"><img src="assets/product/teamwork-demo-ja.gif" width="100%" alt="Team work のデモ：サイドバーの Flow · TW から Team work を開く。保存済みの「プロダクトブリーフ」ワークフローが、2 台のホストにある 4 つの会話を受け渡しの線とレビューループでつなぐ。全体目標を入力して実行すると、各カードが実行中から完了へ進む"></a>
 </p>
-<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面、デモデータ、模擬的な実行状態 · <a href="assets/product/agent-bus-ja.png">ワークフローの原寸画像</a> · <a href="assets/product/agent-bus-setup-ja.png">メンバー設定</a></sub></p>
+<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面とデモデータ。Bot の返信は台本で、モデルは実行していません · <a href="assets/product/teamwork-ja.png">原寸画像</a> · <a href="docs/teamwork-design.md">Team work 仕様</a></sub></p>
 
 - **ワークフローを編成。** 「単一委譲」「並列クエリ」「直列ステップ」「回答後に検証」「リサーチチーム」から方式を選び、各ステップを Bot と結果を記録する会話に結び付けて、それぞれに専用のタスクを設定します。
 - **進捗がひと目でわかる。** フロー図に各ステップの状態が、ペインにその出力が表示されます。保存した Bus は再利用でき、パネルを閉じても実行中の共同作業は止まりません。

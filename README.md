@@ -128,9 +128,9 @@ Team work workflows span every connected host in your private network with exact
 <p align="center">Drag existing conversations or Bots from any connected host onto one expressive canvas, connect them with adaptive animated lines, and orchestrate work end to end.<br>Replaces the Agent Bus entry position while keeping a built-in transition entry to legacy Agent Bus.</p>
 
 <p align="center">
-  <a href="assets/product/agent-bus-en.png"><img src="assets/product/agent-bus-demo-en.gif" width="100%" alt="Agent Bus demo: a saved Product brief workflow with three member panes; the Configuration tab shows each step's Bot and task, then the Run tab shows Codex coordinating, Kimi's step complete and Claude writing the brief"></a>
+  <a href="assets/product/teamwork-en.png"><img src="assets/product/teamwork-demo-en.gif" width="100%" alt="Team work demo: open Team work from the Flow · TW pill in the sidebar; the saved Product brief workflow links four conversations on two hosts with handoff edges and a review loop; the overall goal is entered, the run starts, and each card goes from running to completed"></a>
 </p>
-<p align="center"><sub>Desktop · macOS / Windows · Legacy Agent Bus preview shown while Team work canvas evolves · <a href="docs/teamwork-design.md">Team work specification</a></sub></p>
+<p align="center"><sub>Desktop · macOS / Windows · Actual UI with demonstration data; Bot replies are scripted and no model ran · <a href="assets/product/teamwork-en.png">Full-size view</a> · <a href="docs/teamwork-design.md">Team work specification</a></sub></p>
 
 - **Drag conversations or Bots across your network.** Dropping an existing conversation reuses its context; dropping a Bot automatically creates a dedicated conversation on its host. Works across all hosts in your private network.
 - **Arrange tasks right on the connecting lines.** Click any edge to set its handoff prompt, relationship (`handoff`, parallel `broadcast`, `merge` with all/any join, or bounded `review_loop`), and run either on-demand (`manual`) or as a persistent listener (`watch`).
