@@ -606,11 +606,29 @@ App Bot 发送时使用本轮附加提示提供的 `--context-message CURRENT_IN
 
 目标主机所有者可在普通终端执行 `messages allow --from SOURCE_HOST/SOURCE_BOT_ID --bot TARGET_BOT` 授权，撤销使用 `messages revoke`。来源主机已离网/被移出网络，或接收 Bot 已删除时，`messages revoke` 仍可撤销残留授权，请使用准确的 `hub_…` 主机 ID 与 Bot ID（名称只匹配当前成员表中仍列出的主机和未删除的 Bot）；没有现存授权时不新建记录。从 1.2.0 起，也可以在 App 的该主机「设置 → Bot 消息授权 → 跨主机」中按方向允许或撤销，包括已离网来源或已删除目标的残留授权；1.2.0 CLI 还新增 `messages grants --cross-host --json`，与 App 查看同一份记录。原 `messages grants` 继续只查看本机授权。Bot 不能自行授权。`wait` 超时后，用返回的 messageId 和主机/Bot/对话 ID 再次等待；`send` 断线且没有回执时，只能用相同 requestId、目标和内容核对恢复，不自动重发或换新编号。完整例子、队列语义与验收边界见[跨主机消息 MVP](client/cross-host-bot-messages-2026-10-17.md)。
 
-Bot 间的新任务、审阅结果和后续补充都使用 `messages send`，收件方正在执行时也如此；这些消息进入持久队列。不要为了跟进正在运行的 Bot 而改用 `steer send`。后者只针对指定当前轮次，轮次结束就拒绝，且不进入下一轮。
+普通 `messages send` 默认排队，适用于新任务、审阅结果，或无法确定原始派单消息的情况。
 
-**逐条选择引导（issue #62）。** `messages send` 默认 `--delivery queue`，与以前完全相同（线上请求不带新字段）。`--delivery steer` 只用于纠正方向、补充关键信息或回答对方刚问的问题：接收主机在下列条件全部满足时，把文字并入收件 Bot 正在进行的回复，否则自动排队一次——收件 Bot 是 Codex 或 Claude Code；目标是直连单 Bot 对话；同一对话里有进行中的回复，且该回复由**同一个发送方 Bot** 之前的消息发起；没有待处理的审批或提问；接收方主人没有关闭开关；每次回复最多被引导 3 次、每条发送方 → 收件方方向 10 分钟最多 6 次；只有文字（带附件时排队）。回执的 `delivery.actual` 如实写明结果：`steered`（`delivery.turn.messageId` 为被并入回复的输入；`messages wait` 返回那次回复，`reply.kind` 为 `merged_turn`）、`fell_back_to_queue`（`delivery.reason` 说明原因，消息只排队一次）、`pending`（`delivery.reason` 为 `steer_in_flight` 调用进行中，或 `steer_unconfirmed` 本主机暂未拿到答复：继续 `messages wait`，不要重发；对方 Bot 进程重新接入、或发送方 wait/同号重发时，主机会向对方 Gateway 查询已落盘的结局）或 `steer_uncertain`（终态：对方 Gateway 自己也无法确认是否并入，**绝不会**再排队；`messages wait` 返回 `status: uncertain`，不附带回复，先用 `messages wait --message <delivery.turn.messageId>` 看那次回复再决定是否重发），或 `not_delivered`（终态：既未并入也未排队，`delivery.reason` 说明原因，例如对方 Bot 进程重新接入时发现发送方授权已撤销）。这两个终态下 CLI 仍输出回执 JSON，并在 stderr 说明原因、以退出码 1 结束；`steered`、`queued`、`fell_back_to_queue` 和 `pending` 退出 0。引擎事后报告已采纳（App 显示「已进入模型上下文」）的消息，回执、wait 与同号重发都报告 `steered`。对方 Bot 进程重新接入但不再支持引导（换了引擎或旧版 Gateway）时，未决的引导记为 `steer_uncertain`。旧主机不认识 steer 时，发送方主机自动排队并注明 `receiver_update_required`；旧主机会为每次能力探测在自己的审计日志里记一条 `bot-message.rejected`（`bot_message_operation_forbidden`），此外不写入任何内容。显式 `--delivery queue` 从不上线，与旧主机完全兼容。steer 比排队最多多等约 13 秒，跨主机最坏约 30 秒。Bot 消息无论哪种方式都不能执行斜杠命令、`/stop`、审批或卡片回答。
+**补充同一项任务。** 发送 Bot 在能确定原始派单的 `messageId` 时，发送纯文字更正、补充或澄清默认使用 `messages send --follow-up-to ORIGINAL_MESSAGE_ID`。把原始派单回执中的完整目的地 ID 原样传给 `--to`。之后每次补充都使用同一个原始派单 `messageId`，也可从已并入的补充回执中读取 `delivery.turn.messageId`。查询补充消息的投递结果或回复时，用该条补充消息自身的 `messageId`。如果派单 ID 无效、属于其他发送 Bot，或目的地填错，主机会拒绝本次投递。
 
-接收方主人可在普通终端用 `messages steering --bot BOT [--enabled on|off]` 查看或修改「允许其他 Bot 引导这个 Bot」（默认开启），或在 App 的 Bot 设置里修改；Bot 自己不能改。
+```bash
+tarobot messages send --to HOST_ID/BOT_ID/CONVERSATION_ID \
+  --follow-up-to ORIGINAL_MESSAGE_ID --context-message CURRENT_INPUT_ID \
+  --text-file /absolute/follow-up.txt --json
+```
+
+Codex、Claude Code 和 OMP 可把文字并入同一项任务正在进行的回复。目标须为直连单 Bot 对话，当前回复须由同一发送 Bot 的原始派单发起，且无待处理审批或提问。每次回复最多补充 3 次，每条发送方到接收方的方向 10 分钟最多补充 6 次。开关关闭、原轮已结束或接收方正在处理另一项任务时，补充消息按原目标排队一次。`--delivery steer` 保留兼容旧调用。`--delivery queue` 与默认发送使用原有传输格式，兼容旧主机。
+
+按 `delivery.actual` 判断投递结果。
+
+- `steered` 表示已并入。用补充消息的 ID 执行 `messages wait` 可读取原轮回复，`reply.kind` 为 `merged_turn`。
+- `fell_back_to_queue` 表示已排队一次，`delivery.reason` 给出原因。旧接收主机缺少所需投递能力时，也会排队一次，原因是 `receiver_update_required`。
+- `pending` 表示还在投递（`steer_in_flight`）或暂未收到对方确认（`steer_unconfirmed`）。继续 `messages wait`，不要重发。对方 Bot 重新接入或发送方等待时，主机会核对已保存的投递结果。
+- `steer_uncertain` 表示无法确认是否并入，主机不会追加排队。`messages wait` 返回 `status: uncertain`。可按 `delivery.turn.messageId` 核对原轮回复，结果不明时不要重发。
+- `not_delivered` 表示既未并入也未排队，`delivery.reason` 给出原因，例如授权已撤销。
+
+`steer_uncertain` 和 `not_delivered` 仍输出回执 JSON，并在 stderr 说明原因，退出码为 1。`steered`、`queued`、`fell_back_to_queue` 和 `pending` 退出码为 0。引擎事后报告已采纳时，App 显示「已进入模型上下文」，回执和 `wait` 均报告 `steered`。Bot 消息无论用哪种投递方式，都不能执行斜杠命令、`/stop`、审批或卡片回答。
+
+接收方主人可在 App 的 Bot 设置中调整「允许已授权的 Bot 补充当前任务」（默认开启），或在普通终端用 `messages steering --bot BOT [--enabled on|off]` 查看或修改。关闭后，已授权的 Bot 仍可发消息，消息会排到下一轮。可在同页的「Bot 消息授权」中管理谁能发消息。Bot 自己不能修改开关或授权。
 
 `steer send` 仍可用于有意限定某一轮的补充。`steer send` / `send-now` / `cancel` 返回的 JSON 格式不变；已知拒绝、未采纳、撤回或结果待确认时，CLI 在 stderr 解释原因并以退出码 1 结束。`status` 查询成功仍退出 0；`steer send` 退出 0 仅表示当前回执证明接收，不代表任务完成。之后核对原请求时，若已有“未进入模型”或“不确定”的原生回执，会以较新的证据为准。即使 HTTP 为 200，也必须检查回执；旧 CLI 的退出码不能证明投递成功。
 

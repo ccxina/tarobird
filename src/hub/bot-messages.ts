@@ -151,8 +151,9 @@ type ReplyState = {
   truncated: boolean;
 };
 type WaitResult = BotMessageTarget & { messageId: string } & ReplyState & { delivery?: BotMessageDeliveryReceipt; reply?: { kind: "merged_turn"; turnMessageId: string } };
+type OutgoingSendMemo = { content: string; state: "unconfirmed"; at: number; legacyScopeVerified?: true };
 /** Everything receive() resolved for one send; the delivery paths share it. */
-type DeliveryContext = { p: BotPassport; bot: { id: string; name: string }; target: BotMessageTarget; input: { text: string; attachments: string[] }; delivery: BotMessageDelivery;
+type DeliveryContext = { p: BotPassport; bot: { id: string; name: string }; target: BotMessageTarget; input: { text: string; attachments: string[] }; delivery: BotMessageDelivery; followUpTo?: string;
   key: string; content: string; clientMsgId: string; scope: (admitting?: boolean) => Promise<void>; attachmentGuard: (id: string) => Promise<void>; guard: Guard; validate: Guard };
 
 export const HOST_BALANCE_PREFERENCES_META_KEY = "host-balance:preferences" as const;
@@ -705,12 +706,14 @@ export class BotMessages {
         });
       }
       let data = input.data, downgraded = false, queueRequested = false;
+      const boundFollowUp = input.operation === "send" && data.followUpTo !== undefined;
+      if (boundFollowUp && (data.delivery !== "steer" || !idSchema.safeParse(data.followUpTo).success || !input.conversation)) throw new HubError("bot_message_invalid_follow_up", 400);
       // Queue is the default: never put it on the wire (an older receiving Host refuses the field).
       if (input.operation === "send" && data.delivery === "queue") { const { delivery: _delivery, ...plain } = data; data = plain; queueRequested = true; }
       // An older receiving Host refuses `delivery` (strict body). Ask it first;
       // a Host that does not know the probe route queues the plain message.
-      if (input.operation === "send" && data.delivery === "steer" && host.publicKey !== this.auth.publicKey && !await this.peerSteers(host as NetworkHost, source, input.bot, admit)) {
-        const { delivery: _delivery, ...plain } = data; data = plain; downgraded = true;
+      if (input.operation === "send" && data.delivery === "steer" && host.publicKey !== this.auth.publicKey && !await this.peerSteers(host as NetworkHost, source, targetBotValue, admit, boundFollowUp)) {
+        const { delivery: _delivery, followUpTo: _followUpTo, ...plain } = data; data = plain; downgraded = true;
       }
       const routes = {
         list: "/api/bot-messages/conversations", resolve: "/api/bot-messages/resolve", send: "/api/bot-messages/send", wait: "/api/bot-messages/wait",
@@ -723,16 +726,28 @@ export class BotMessages {
         method: input.operation === "chunk" ? "PUT" : "POST", path: routes[input.operation], digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
       // A lost reply is uncertain. Only an explicit caller rerun can transmit
       // again; the same request number cannot change target or content.
-      if (input.operation === "send") await this.store.db.transaction(async () => {
-        await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+      if (input.operation === "send") {
         const key = memoKey("outgoing", sourceBot, input.requestId);
-        // Delivery is a preference, not content: a retry may name another one.
-        const { delivery: _delivery, ...sent } = data;
+        // Bind the retry to the intended task even if an older peer needs a plain queued message.
+        const { delivery: _delivery, ...sent } = input.data;
         const content = hashSecret(networkCanonical({ target: host.publicKey, bot: targetBotValue, conversation: input.conversation, data: sent }));
-        const old = await this.memo<{ content: string }>(key);
-        if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
-        await this.put(key, { content, state: "unconfirmed", at: Date.now() });
-      });
+        const memo = await this.store.db.transaction(async () => {
+          await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+          const old = await this.memo<OutgoingSendMemo>(key);
+          if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
+          const next: OutgoingSendMemo = { ...old, content, state: "unconfirmed", at: Date.now() };
+          await this.put(key, next);
+          return next;
+        });
+        if (downgraded && typeof input.data.followUpTo === "string" && !memo.legacyScopeVerified) {
+          await this.verifyLegacyAssignment(host as NetworkHost, passport, input.data.followUpTo);
+          // Keep the scope proof with this exact request so a lost receipt can still be replayed.
+          await this.store.db.transaction(async () => {
+            await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
+            await this.put(key, { ...memo, legacyScopeVerified: true } satisfies OutgoingSendMemo);
+          });
+        }
+      }
       const signed = { passport, signature: this.auth.signBotPassport(passport) };
       await this.store.db.serial(admit);
       // Local delivery can recheck the source in the same target transaction.
@@ -747,7 +762,7 @@ export class BotMessages {
       }
       await this.store.db.serial(async () => { await guard(); await this.network.requireMessagePeerInTransaction(host.publicKey); });
       if (input.operation === "send" || input.operation === "wait") await this.store.audit(`bot-message.outgoing-${input.operation}`, sourceBot, { requestId: input.requestId, hostId: host.id, ...(downgraded ? { delivery: "receiver_update_required" } : {}) });
-      if (downgraded && result && typeof result === "object") result = { ...result, delivery: { requested: "steer", actual: "fell_back_to_queue", reason: "receiver_update_required" } satisfies BotMessageDeliveryReceipt };
+      if (downgraded && result && typeof result === "object" && !("delivery" in result)) result = { ...result, delivery: { requested: "steer", actual: "fell_back_to_queue", reason: "receiver_update_required" } satisfies BotMessageDeliveryReceipt };
       if (queueRequested && result && typeof result === "object" && !("delivery" in result)) result = { ...result, delivery: { requested: "queue", actual: "queued" } satisfies BotMessageDeliveryReceipt };
       if (input.operation === "send" && sourceConversationId && result && typeof result === "object") {
         await this.recordOutgoingTrace(sourceConversationId, input.contextMessage, source, host, host.publicKey !== this.auth.publicKey, typeof data.text === "string" ? data.text : undefined, result as Record<string, unknown>).catch(() => undefined);
@@ -834,7 +849,11 @@ export class BotMessages {
       const profile = await this.network.view(guard);
       const base = { hostId: messageHostId(this.auth.publicKey), hostName: profile.host.name, botId: bot.id, botName: bot.name };
       if (path === "/api/bot-messages/conversations" && method === "POST") { const result = { ...base, conversations: await conversations() }; await validate(); return result; }
-      if (path === "/api/bot-messages/capabilities" && method === "POST") { const result = botMessageCapabilitiesSchema.parse({ hostId: base.hostId, deliveries: ["queue", "steer"] }); await validate(); return result; }
+      if (path === "/api/bot-messages/capabilities" && method === "POST") {
+        // Older senders have a strict response schema. Only advertise an extension they asked about.
+        const result = botMessageCapabilitiesSchema.parse({ hostId: base.hostId, deliveries: ["queue", "steer"], ...(data.followUpTo === true ? { followUpTo: true } : {}) });
+        await validate(); return result;
+      }
       let conversation;
       let archived = false;
       if (p.conversation) {
@@ -919,14 +938,15 @@ export class BotMessages {
         if (method === "PUT" && upload[2] !== "complete") { await this.attachments.putChunk("owner", upload[1]!, Number(upload[2]), body, check); await receipt(); return { ok: true }; }
       }
       if (path === "/api/bot-messages/send" && method === "POST") {
-        const { delivery, ...input } = botMessageSendSchema.parse(data);
+        const { delivery, followUpTo, ...input } = botMessageSendSchema.parse(data);
+        if (followUpTo && !p.conversation) throw new HubError("bot_message_invalid_follow_up", 400);
         if (isBotControl(input.text)) throw new HubError("bot_message_control_forbidden", 400);
         const key = memoKey("incoming", p.sourceKey, p.source.botId, p.source.requestId);
         const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input }));
         // Without `delivery` this stays the legacy path below, unless this
         // request ID already asked to steer: its replay reports that outcome.
         const clientMsgId = botMessageInputClientId(p.sourceKey, p.source.botId, p.source.requestId);
-        const context: DeliveryContext = { p, bot, target, input, delivery: delivery ?? "queue", key, content, clientMsgId, scope, attachmentGuard: id => attachmentGuard(id), guard, validate };
+        const context: DeliveryContext = { p, bot, target, input, followUpTo, delivery: delivery ?? "queue", key, content, clientMsgId, scope, attachmentGuard: id => attachmentGuard(id), guard, validate };
         // A failed lookup keeps the legacy path; it only adds replay of a steer request.
         if (delivery || await this.priorSteerRequest(key).catch(() => false)) return await this.deliver(context);
         try {
@@ -1216,6 +1236,12 @@ export class BotMessages {
   }
   /** New input admission shared by queued and steered deliveries (the legacy path keeps its own copy). */
   private async admitNewInTransaction(c: DeliveryContext): Promise<void> {
+    if (c.followUpTo) {
+      const original = await this.store.db.get<{ bot_source_json: string | null; client_msg_id: string | null }>(
+        "SELECT m.bot_source_json,m.client_msg_id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=? AND m.status!='deleted'",
+        [c.followUpTo, c.target.conversationId, c.bot.id]);
+      if (!original || !await this.sendersOwnInput(c.p, original)) throw new HubError("bot_message_invalid_follow_up", 400);
+    }
     if (this.workerCapable(c.bot.id) === false) throw new HubError("bot_message_worker_update_required", 409);
     const rateKey = memoKey("rate", c.p.sourceKey, c.p.source.botId);
     const times = (await this.memo<number[]>(rateKey) ?? []).filter(t => t > Date.now() - 60_000);
@@ -1306,6 +1332,7 @@ export class BotMessages {
     if (status.reason === "background_review") return { reason: "background_review" };
     if (!status.targetId || !status.sourceMessageId || !status.receiptEpoch) return { reason: "no_active_turn" };
     const { targetId, sourceMessageId: turn, receiptEpoch: epoch } = status;
+    if (c.followUpTo && turn !== c.followUpTo) return { reason: "different_task" };
     const turnReason = await this.store.db.serial(async (): Promise<BotSteerFallbackReason | undefined> => {
       await c.guard();
       const row = await this.store.db.get<{ bot_source_json: string | null; client_msg_id: string | null; status: string; dispatched: number }>("SELECT m.bot_source_json,m.client_msg_id,d.status,d.dispatched FROM messages m JOIN deliveries d ON d.message_id=m.id AND d.bot_id=? WHERE m.id=? AND m.conversation_id=?", [c.bot.id, turn, conversationId]);
@@ -1516,16 +1543,32 @@ export class BotMessages {
       } catch (error) { await this.store.audit("bot-message.steer", botId, { messageId, outcome: "reconcile_failed", reason: error instanceof HubError ? error.code : "internal_error" }).catch(() => undefined); }
     }
   }
+  /** Older peers accept only plain queue input. Their signed wait checks the original
+   * sender, Bot and chat before we disclose the correction text to that destination. */
+  private async verifyLegacyAssignment(host: NetworkHost, send: BotPassport, messageId: string): Promise<void> {
+    const body = Buffer.from(JSON.stringify({ messageId, waitMs: 0 }));
+    const passport: BotPassport = { ...send, path: "/api/bot-messages/wait", digest: digest(body), nonce: randomUUID() };
+    try {
+      const raw = await this.exchange(host, { passport, signature: this.auth.signBotPassport(passport) }, body);
+      const reply = z.object({ hostId: idSchema, botId: idSchema, conversationId: idSchema, messageId: idSchema,
+        delivery: z.object({ actual: z.enum(["queued", "fell_back_to_queue"]) }).optional() }).safeParse(raw);
+      if (!reply.success || reply.data.hostId !== messageHostId(host.publicKey) || reply.data.botId !== send.targetBot
+        || reply.data.conversationId !== send.conversation || reply.data.messageId !== messageId) throw new HubError("bot_message_invalid_follow_up", 400);
+    } catch (error) {
+      if (error instanceof HubError && error.code === "bot_message_reply_forbidden") throw new HubError("bot_message_invalid_follow_up", 400);
+      throw error;
+    }
+  }
   /** Signed probe of a remote receiving Host. Only an explicit refusal of the
    * unknown route (an older Host) means queue; other failures stop the send. */
-  private async peerSteers(host: NetworkHost, source: BotSource, targetBot: string, admit: Guard): Promise<boolean> {
-    const body = Buffer.from("{}");
+  private async peerSteers(host: NetworkHost, source: BotSource, targetBot: string, admit: Guard, boundFollowUp: boolean): Promise<boolean> {
+    const body = Buffer.from(JSON.stringify(boundFollowUp ? { followUpTo: true } : {}));
     const passport: BotPassport = { v: 1, sourceKey: this.auth.publicKey, targetKey: host.publicKey, source, targetBot, method: "POST", path: "/api/bot-messages/capabilities", digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
     await this.store.db.serial(admit);
     try {
       const reply = botMessageCapabilitiesSchema.parse(await this.exchange(host, { passport, signature: this.auth.signBotPassport(passport) }, body));
       if (reply.hostId !== messageHostId(host.publicKey)) throw new HubError("bot_message_reply_target_mismatch", 502);
-      return reply.deliveries.includes("steer");
+      return reply.deliveries.includes("steer") && (!boundFollowUp || reply.followUpTo === true);
     } catch (error) {
       if (error instanceof HubError && error.code === "bot_message_operation_forbidden") return false;
       throw error;

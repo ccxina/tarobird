@@ -877,6 +877,53 @@ describe("loop limits", () => {
 });
 
 describe("receiving-host capability", () => {
+  it.each([false, true])("refuses a follow-up to another chat, sender or unknown task without delivering it (legacy: %s)", async legacy => {
+    const chat = await resolve();
+    const other = await call(input("resolve", { newConversation: "Another assignment" }));
+    const task = await send(chat.conversationId, "Original work");
+    await b.botMessages.grant({ sourceHost: "Mac", sourceBot: "target", targetBot: "target" }, guard);
+    const foreign = await source.local(input("send", { text: "Foreign assignment", attachments: [] }, other.conversationId), "target", guard, true) as { messageId: string };
+    // Even with no active run, the fallback must verify the reference before queueing.
+    if (legacy) vi.spyOn(source, "exchange").mockImplementation(async (_host, signed, body) => {
+      if (signed.passport.path.endsWith("/capabilities")) return { hostId: chat.hostId, deliveries: ["queue", "steer"] };
+      return b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+    });
+    const before = (await b.store.snapshot("owner", other.conversationId)).messages.map(m => m.id);
+    for (const followUpTo of [task.messageId, "missing-task", foreign.messageId]) {
+      await expect(send(other.conversationId, "Correction", { delivery: "steer", followUpTo })).rejects.toThrow("bot_message_invalid_follow_up");
+    }
+    expect((await b.store.snapshot("owner", other.conversationId)).messages.map(m => m.id)).toEqual(before);
+    expect(fake.steer).not.toHaveBeenCalled();
+    const valid = { delivery: "steer", followUpTo: task.messageId };
+    const first = await send(chat.conversationId, "Correction", valid);
+    await b.store.db.run("DELETE FROM deliveries WHERE message_id=?", [task.messageId]);
+    await expect(send(chat.conversationId, "Correction", valid, first.requestId)).resolves.toMatchObject({ messageId: first.messageId, duplicate: true });
+    await expect(send(chat.conversationId, "New correction", valid)).rejects.toThrow("bot_message_invalid_follow_up");
+  });
+  it("queues a task-bound correction once when a peer supports only unbound steering", async () => {
+    const chat = await resolve();
+    const { sourceMessageId } = await liveTurn(chat.conversationId);
+    const data = { delivery: "steer", followUpTo: sourceMessageId };
+    const oldPeer = vi.spyOn(source, "exchange").mockImplementation(async (_host, signed, body) => {
+      const result = await b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+      if (signed.passport.path === "/api/bot-messages/capabilities") {
+        expect(JSON.parse(body.toString())).toEqual({ followUpTo: true });
+        return { hostId: chat.hostId, deliveries: ["queue", "steer"] };
+      }
+      if (signed.passport.path === "/api/bot-messages/send") expect(JSON.parse(body.toString())).toEqual({ text: "Correction", attachments: [] });
+      return result;
+    });
+    const receipt = await send(chat.conversationId, "Correction", data, "retry-bound");
+    expect(receipt).toMatchObject({ status: "queued", delivery: { actual: "fell_back_to_queue", reason: "receiver_update_required" } });
+    oldPeer.mockRestore();
+    // A retry after upgrading the receiving Host must not merge the queued correction again.
+    const retry = await send(chat.conversationId, "Correction", data, "retry-bound");
+    expect(retry).toMatchObject({ status: "queued", duplicate: true, messageId: receipt.messageId });
+    expect(await deliveries(receipt.messageId)).toHaveLength(1);
+    expect(fake.steer).not.toHaveBeenCalled();
+    const fresh = await send(chat.conversationId, "Fresh correction", data);
+    expect(fresh.delivery).toMatchObject({ actual: "steered", turn: { messageId: sourceMessageId } });
+  });
   it("advertises steer support and lets a new sender downgrade against an older receiver", async () => {
     const chat = await resolve(); await liveTurn(chat.conversationId);
     const probes: string[] = [];

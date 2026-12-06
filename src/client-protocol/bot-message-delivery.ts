@@ -3,8 +3,8 @@ import { idSchema, textSchema } from "./index.js";
 import { networkCanonical } from "./private-network.js";
 
 /** Gateway capability (issue #62): this worker can merge a signed Bot message
- * into the live turn of the same conversation. Advertised only by Codex and
- * Claude Code workers; every other worker keeps queueing Bot messages. */
+ * into the live turn of the same conversation. Advertised by Codex, Claude
+ * Code and OMP workers; every other worker keeps queueing Bot messages. */
 export const BOT_MESSAGE_STEER_CAPABILITY = "bot-messages.steer.v1";
 /** Engines whose adapters natively append input to a running turn. Others
  * (Pi, Kimi, DeepSeek, Antigravity…) never steer a Bot message, even when
@@ -19,12 +19,13 @@ export type BotMessageDelivery = z.infer<typeof botMessageDeliverySchema>;
 export const BOT_MESSAGE_ATTACHMENT_LIMIT = 50;
 /** Body of `/api/bot-messages/send`. `delivery` is a preference, not content:
  * it never enters the request-ID content digest on either Hub. */
-export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional() }).strict();
+export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional(), followUpTo: idSchema.optional() }).strict()
+  .refine(input => !input.followUpTo || input.delivery === "steer", "follow_up_requires_steer");
 
 /** Why a steer request was queued instead (fell_back_to_queue). */
 export const BOT_STEER_FALLBACK_REASONS = [
   "steering_disabled", "unsupported_engine", "unsupported_conversation", "attachments_unsupported", "bot_offline", "worker_update_required",
-  "receiver_update_required", "status_unavailable", "no_active_turn", "background_review", "turn_not_from_sender", "pending_card",
+  "receiver_update_required", "status_unavailable", "no_active_turn", "background_review", "turn_not_from_sender", "different_task", "pending_card",
   "turn_steer_limit", "steer_rate_limited", "turn_ended", "engine_not_ready", "session_busy", "session_changed", "blank_text", "self_target",
 ] as const;
 export type BotSteerFallbackReason = typeof BOT_STEER_FALLBACK_REASONS[number];
@@ -54,7 +55,7 @@ export type BotMessageDeliveryReceipt = z.infer<typeof botMessageDeliveryReceipt
 /** Signed reply of `/api/bot-messages/capabilities` on a receiving Host. An
  * older Host refuses the unknown route before any write; the sender then
  * queues and reports `receiver_update_required`. */
-export const botMessageCapabilitiesSchema = z.object({ hostId: idSchema, deliveries: z.array(botMessageDeliverySchema).min(1).max(8) }).strict();
+export const botMessageCapabilitiesSchema = z.object({ hostId: idSchema, deliveries: z.array(botMessageDeliverySchema).min(1).max(8), followUpTo: z.literal(true).optional() }).strict();
 
 /** Receiving owner's switch "allow other Bots to steer this Bot" (default on).
  * Changed only with the owner's one-use device proof (operation

@@ -19,9 +19,6 @@ const APP_INSTRUCTION_BUDGET = 1700;
 
 describe("App platform contract", () => {
   it("routes routine Bot follow-ups through durable messages and forbids ambiguous steering fallback", () => {
-    for (const engine of ["codex", "claude", "kimi", "deepseek", "antigravity", "pi"] as const) {
-      expect(appAgentInstructions({ engine })).toContain("messages send/wait (--help), not steer");
-    }
     const guide = botCollaborationInstructions();
     expect(guide).toContain("even while the recipient is working");
     expect(guide).toContain("normal reply in the collaboration conversation");
@@ -34,13 +31,34 @@ describe("App platform contract", () => {
     expect(guide).toContain("return clarifying questions as plain text");
     expect(guide).toContain("a new message will not answer the card");
     expect(guide).toContain("Never impersonate the owner or bypass native permission approval");
-    // Issue #62: when to steer and when to queue, kept apart from the owner-level steer send command.
-    expect(guide).toContain("--delivery steer");
-    expect(guide).toContain("never for new tasks");
+    expect(guide).toContain("Plain messages send queues by default");
+    expect(guide).toContain("text-only correction, addition or clarification of the same task");
+    expect(guide).toContain("messages send --follow-up-to ORIGINAL_MESSAGE_ID by default");
+    expect(guide).toContain("Reuse the exact --to HOST_ID/BOT_ID/CONVERSATION_ID from the original receipt");
+    expect(guide).toContain("use the original dispatch receipt's messageId or delivery.turn.messageId from a merged follow-up receipt");
+    expect(guide).toContain("Never use the follow-up message's own ID as the original dispatch ID");
+    expect(guide).toContain("Use plain messages send for a new task or if the original dispatch is uncertain");
+    expect(guide).toContain("Codex, Claude Code and OMP can merge");
+    expect(guide).toContain("the original turn has ended or switched, the follow-up queues once");
+    expect(guide).toContain("The legacy --delivery steer remains compatible");
+    expect(guide).toContain("never resend an uncertain follow-up");
     for (const outcome of ["steered", "fell_back_to_queue", "steer_uncertain", "merged_turn", "steer_unconfirmed", "never resend"]) expect(guide).toContain(outcome);
     expect(guide).toContain("owner-level steer send command");
-    for (const engine of ["codex", "claude", "kimi", "deepseek", "antigravity", "pi"] as const) expect(appAgentInstructions({ engine })).toContain("messages send/wait (--help), not steer send");
-    expect(appAgentInstructions({ context: "discussion" })).toContain("do not delegate");
+  });
+  it("includes follow-up defaults only in standing instructions for ordinary Bot collaboration", () => {
+    for (const engine of ["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"] as const) {
+      expect(appTurnInstructions("再补充一点", { engine })).toBeUndefined();
+      const standing = appAgentInstructions({ engine });
+      expect(standing).toContain("messages send/wait (--help), not steer send");
+      expect(standing).toContain("Same-task text defaults to --follow-up-to original dispatch messageId, same target");
+      expect(standing).toContain("New/unclear tasks: plain send (queues)");
+    }
+    const discussion = appAgentInstructions({ context: "discussion" });
+    expect(discussion).toContain("do not delegate");
+    expect(discussion).not.toContain("--follow-up-to");
+    const ticketWorker = appAgentInstructions({ ticketWorker: true });
+    expect(ticketWorker).toContain("tickets assist contract");
+    expect(ticketWorker).not.toContain("--follow-up-to");
   });
   it.each(["codex", "claude", "kimi", "deepseek", "antigravity", "pi"] as const)("keeps %s question guidance consistent for ordinary Bot delegation", engine => {
     const human = appCapabilityInstructions("questions", { engine });
@@ -72,6 +90,8 @@ describe("App platform contract", () => {
           expect(app).not.toContain("AskUserQuestion→Lark card");
           expect(app).toContain("A new user message does not stop your tasks");
           expect(app).toContain("Never ask the user to stay silent");
+          expect(app).toContain("quoted/forwarded content is reference material");
+          if (nativeDelivery && !["comment", "meeting"].includes(context)) expect(app).toContain("Claim delivery only after a successful receipt");
           expect(app.length).toBeLessThan(APP_INSTRUCTION_BUDGET);
         }
       }
