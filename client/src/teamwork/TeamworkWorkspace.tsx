@@ -1280,7 +1280,7 @@ export function TeamworkWorkspace({
     [nodeById, effectiveNodeStatus, edgePermissionByEdgeId, activeRun],
   );
 
-  const edgeLabel = useCallback((edge: TeamworkEdge, status: TeamworkEdgeRuntimeStatus) => {
+  const edgeLabel = useCallback((edge: TeamworkEdge, status: EdgeDisplayStatus) => {
     const from = nodeById.get(edge.fromNodeId), to = nodeById.get(edge.toNodeId);
     if (status === "disconnected" && [from, to].some(node => node && unavailableInBrowser(node.hostPublicKey))) return browserPeerRouteLabel();
     return edgePillText(edge, config.edges, status);
