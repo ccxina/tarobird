@@ -6,6 +6,7 @@ const memberKey = z.string().min(1).max(260).regex(/^[A-Za-z0-9_.:-]+$/);
 export const GROUP_REMOTE_SPEAKERS_CAPABILITY = "groups.remote-speakers.v1" as const;
 export const CROSS_HOST_GROUPS_CAPABILITY = "groups.cross-host.v1" as const;
 export const GROUP_ATTENTION_CAPABILITY = "groups.attention.v1" as const;
+export const GROUP_REVIEW_RESUME_CAPABILITY = "groups.review-resume.v1" as const;
 export const GROUP_PROJECT_ITEMS_CAPABILITY = "groups.project-items.v1" as const;
 export const GROUP_WORK_ITEMS_CAPABILITY = "groups.work-items.v1" as const;
 export const GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY = "groups.work-items.needs-you.v1" as const;

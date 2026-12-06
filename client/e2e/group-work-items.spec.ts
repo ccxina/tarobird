@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
+import { messageAction } from "./fixtures/message-actions.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
 
@@ -115,8 +116,8 @@ for (const phone of [false, true]) {
           await hub.store.acknowledgeDelivery(botId, replyTo, { outcome: "completed" });
           await hub.groupHandoffs.localTurnSettled(botId, replyTo, { outcome: "completed" });
         };
-        const latest = async (taskId: string) => (await hub.store.db.get<{ line_message_id: string }>(
-          `SELECT handoff.line_message_id FROM group_project_task_steps step JOIN group_handoffs handoff ON handoff.id=step.handoff_id
+        const latest = async (taskId: string) => (await hub.store.db.get<{ id: string; line_message_id: string }>(
+          `SELECT handoff.id,handoff.line_message_id FROM group_project_task_steps step JOIN group_handoffs handoff ON handoff.id=step.handoff_id
            WHERE step.task_id=? ORDER BY handoff.rowid DESC LIMIT 1`, [taskId]))!;
         await reply("lead", request, "[task] @文案 起草发布说明\n[task] @测试 检查登录");
         const tasks = await hub.store.db.all<{ id: string; worker_key: string }>(
@@ -124,20 +125,24 @@ for (const phone of [false, true]) {
         expect(tasks.map(task => task.worker_key)).toEqual(["local:tester", "local:writer"]);
         const [b, a] = tasks;
         await reply("writer", (await latest(a!.id)).line_message_id, "发布说明初稿。");
-        // The lead starts reviewing A and leaves that turn open while B enters and completes a separate review.
-        await hub.groupHandoffs.deliveryMessage("lead", await hub.store.messageForUser("owner", (await latest(a!.id)).line_message_id));
+        // The lead starts reviewing A and parks it while B goes through rework.
+        const reviewA = await latest(a!.id);
+        await hub.groupHandoffs.deliveryMessage("lead", await hub.store.messageForUser("owner", reviewA.line_message_id));
         await reply("tester", (await latest(b!.id)).line_message_id, "登录正常。");
         const aRow = work.getByRole("button", { name: /起草发布说明.*验收中/ });
         const bRow = work.getByRole("button", { name: /检查登录.*待负责人验收/ });
         await expect(aRow).toBeVisible({ timeout: 12_000 });
         await expect(bRow).toBeVisible();
+        await reply("lead", reviewA.line_message_id, "[progress] 暂挂文案验收。");
+        const parked = work.getByRole("button", { name: /起草发布说明.*已报告进度/ });
+        await expect(parked).toBeVisible();
         await reply("lead", (await latest(b!.id)).line_message_id, "[revise] 增加错误密码的测试。");
         await expect(work.getByRole("button", { name: /检查登录.*待返工/ })).toBeVisible({ timeout: 12_000 });
         await reply("tester", (await latest(b!.id)).line_message_id, "错误密码会按预期显示提醒。");
         await reply("lead", (await latest(b!.id)).line_message_id, "验收通过。");
         const finished = work.getByRole("region", { name: "已关闭", exact: true }).getByRole("button", { name: /检查登录.*验收完成/ });
         await expect(finished).toBeVisible({ timeout: 12_000 });
-        await expect(aRow).toBeVisible();
+        await expect(parked).toBeVisible();
         await finished.click();
         await expect(work.getByText("返工轮次", { exact: true }).locator("..")).toContainText("1");
         await expect(work.getByRole("button", { name: "查看本阶段回复", exact: true })).toBeVisible();
@@ -145,6 +150,32 @@ for (const phone of [false, true]) {
         await work.getByRole("button", { name: "查看本阶段回复", exact: true }).click();
         await expect(dialog).toBeHidden();
         await expect(page.getByRole("main").getByText("验收通过。", { exact: true })).toBeVisible();
+
+        await page.getByRole("button", { name: "打开全群事项", exact: true }).click();
+        await parked.click();
+        await expect(work.getByText("发起人可打开本阶段回复，引用进度并仅选择验收人回复，以继续这项验收。")).toBeVisible();
+        await work.getByRole("button", { name: "查看本阶段回复", exact: true }).click();
+        await expect(dialog).toBeHidden();
+        const progress = page.locator(".message").filter({ hasText: "暂挂文案验收。" });
+        await messageAction(page, progress, "引用回复");
+        await messageAction(page, progress, "回复 统筹");
+        const replyId = await progress.getAttribute("data-message-id");
+        await expect(page.locator(".reply-preview")).toContainText("暂挂文案验收。");
+        await page.getByRole("textbox", { name: "消息", exact: true }).fill("现在请继续验收。");
+        await page.getByRole("button", { name: "发送消息", exact: true }).click();
+        const sent = async () => (await hub.store.snapshot("owner", group.id)).messages.find(message =>
+          message.authorType === "user" && message.blocks.some(block => block.type === "text" && block.text === "现在请继续验收。"));
+        await expect.poll(sent).toMatchObject({ replyTo: replyId, groupRecipientKeys: ["local:lead"] });
+        const followUp = (await sent())!;
+        const resumed = await hub.groupHandoffs.deliveryMessage("lead", followUp);
+        expect(resumed.blocks[0]).toMatchObject({ text: expect.stringContaining("发布说明初稿。") });
+        await reply("lead", followUp.id, `[answer ${reviewA.id}] 文案验收通过。`);
+        await page.getByRole("button", { name: "打开全群事项", exact: true }).click();
+        const closedA = work.getByRole("region", { name: "已关闭", exact: true }).getByRole("button", { name: /起草发布说明.*验收完成/ });
+        await expect(closedA).toBeVisible();
+        await closedA.click();
+        await work.getByRole("button", { name: "查看本阶段回复", exact: true }).click();
+        await expect(page.locator(".message.bot").getByText("文案验收通过。", { exact: false })).toBeVisible();
 
         const approval = await hub.store.publishBotMessage("lead", { conversationId: group.id, replyTo: request, status: "complete",
           blocks: [{ type: "card", title: "确认查看登录日志", elements: [{ type: "button", text: "允许此次", actionId: "allow", value: { cctb_lark: "approval", decision: "allow_once", requestId: "approval" } }] }] });

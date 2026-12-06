@@ -1,3 +1,4 @@
+import { mayDeliverRoomHandoff, pendingProjectReviewResume, quotedProjectReview } from "./group-room-context.js";
 import { requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
 import type { TeamworkWorkBinding } from "../client-protocol/teamwork-stop.js";
 import { antigravityFamily } from "../client-protocol/antigravity-presets.js";
@@ -1247,6 +1248,18 @@ export class HubStore {
     await this.saveMessage(message, { teamworkTurn: input.teamworkTurn, teamworkBackground: input.teamworkBackground });
     if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
       await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
+      if (input.replyTo && groupRecipientKeys?.length === 1 && requestedMentions?.length === 1) {
+        const review = await quotedProjectReview(this.db, conv.id, userId, input.replyTo, groupRecipientKeys[0]!);
+        if (review) {
+          if (review.status !== "progress") throw new HubError("group_review_not_paused", 409);
+          if (await pendingProjectReviewResume(this.db, review.id)) throw new HubError("group_review_resume_pending", 409);
+          await this.db.run("INSERT INTO group_project_review_resumes VALUES(?,?)", [message.id, review.id]);
+          const scope = await this.groupMemberScopeInTransaction(conv.id, rootGroup!.id);
+          if (!await mayDeliverRoomHandoff(this.db, conv.id, scope, message.id, groupRecipientKeys[0]!)) {
+            throw new HubError("group_review_not_paused", 409);
+          }
+        }
+      }
     } else if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "parallel" || policy && automaticGroupDiscussion(policy.mode) && requestedMentions?.length === 1)) {
       await this.db.run("INSERT INTO group_context_only_posts(message_id) VALUES(?)", [message.id]);
     }

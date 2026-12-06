@@ -444,6 +444,15 @@ without membership rows uses the root group's roster and sessions. The Hub
 validates scoped recipients in the send transaction and delivers through the
 signed remote-question route. The outbox retains scoped sends when the Host
 cannot validate recipient keys.
+To continue a paused project review, the requester quotes that review's progress
+reply and selects only the reviewer. The ordinary message send binds the exact
+review in the Host transaction. Local dispatch and signed project mail reuse
+its task session and original scoped brief, and the existing answer receipt
+settles the review. Plain mentions keep the room path. The App points to the
+progress reply in Work items. CLI work items and handoff receipts already show
+the resulting state. Regressions cover local and cross-host delivery in
+`hub-group-handoff` and `cross-host-group-chat`, and the App path in
+`group-work-items`.
 A group resend can reference its original input. The Hub recovers exact
 recipients from its saved member keys or original delivery rows, then checks
 current membership in the same transaction. Older clients retain local-first

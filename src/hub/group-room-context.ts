@@ -174,12 +174,56 @@ export async function roomHandoffParticipants(db: HubDatabase, room: string, sco
   return new Set(rows.map(row => row.key));
 }
 
+/** A progress reply's actual delivery identifies the review, even when the same lead has several. */
+export function quotedProjectReview(db: HubDatabase, room: string, userId: string, quoteId: string, memberKey: string) {
+  return db.get<{ id: string; status: string }>(`
+    SELECT h.id,h.status FROM messages quote
+    JOIN group_handoffs h ON h.line_message_id=quote.reply_to AND h.conversation_id=quote.conversation_id AND h.to_key=?
+    JOIN group_project_task_steps s ON s.handoff_id=h.id AND s.stage='review'
+    JOIN messages root ON root.id=h.root_message_id AND root.author_id=?
+    WHERE quote.id=? AND quote.conversation_id=? AND quote.author_type='bot' AND quote.status='complete'
+      AND h.progress_text IS NOT NULL AND (
+        (h.to_key='local:'||quote.author_id AND quote.bot_source_json IS NULL)
+        OR EXISTS (SELECT 1 FROM group_remote_questions q WHERE q.id=h.question_id AND q.answer_message_id=quote.id)
+      )`, [memberKey, userId, quoteId, room]);
+}
+
+export async function pendingProjectReviewResume(db: HubDatabase, handoffId: string) {
+  return db.get(`SELECT 1 FROM group_project_review_resumes resume
+    WHERE resume.handoff_id=? AND (
+      EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=resume.message_id AND d.status='pending')
+      OR EXISTS (SELECT 1 FROM group_remote_questions q WHERE q.source_message_id=resume.message_id
+        AND q.stopped_unanswered=0 AND q.answer_message_id IS NULL AND q.status IN ('sending','delivered','uncertain'))
+      OR EXISTS (SELECT 1 FROM group_handoff_pending p WHERE p.input_id=resume.message_id)
+    )`, [handoffId]);
+}
+
 export async function mayDeliverRoomHandoff(db: HubDatabase, room: string, scope: string, sourceId: string, memberKey: string): Promise<boolean> {
-  const line = await db.get<{root_message_id: string; status: string}>(
-    "SELECT root_message_id,status FROM group_handoffs WHERE line_message_id=? AND to_key=?", [sourceId, memberKey]);
-  if (!line) return true;
-  return (line.status === "queued" || line.status === "admitted") &&
-    (await roomHandoffParticipants(db, room, scope, line.root_message_id)).has(memberKey) &&
+  const line = await db.get<{ root_message_id: string; status: string; resumed: number; id: string }>(`
+    SELECT h.root_message_id,h.status,h.id, (h.line_message_id!=?) AS resumed
+    FROM group_handoffs h
+    WHERE h.id=COALESCE((SELECT handoff_id FROM group_project_review_resumes WHERE message_id=?),
+      (SELECT id FROM group_handoffs WHERE line_message_id=?)) AND h.to_key=? AND h.conversation_id=?`,
+    [sourceId, sourceId, sourceId, memberKey, room]);
+  if (!line) return !await db.get("SELECT 1 FROM group_project_review_resumes WHERE message_id=?", [sourceId]);
+  if (line.resumed) {
+    if (line.status !== "progress" || !await db.get(`
+      SELECT 1 FROM group_handoffs h JOIN messages input ON input.id=?
+      JOIN messages root ON root.id=h.root_message_id AND root.author_id=input.author_id AND root.conversation_id=h.conversation_id
+      JOIN conversations room ON room.id=h.conversation_id AND room.id=input.conversation_id AND room.archived=0 AND room.hidden=0
+      JOIN conversations parent ON parent.id=h.group_id AND parent.archived=0 AND parent.hidden=0
+      JOIN conversation_members cm ON cm.conversation_id=room.id AND cm.member_type='user' AND cm.member_id=input.author_id
+      WHERE h.id=? AND NOT EXISTS (SELECT 1 FROM group_discussions g WHERE g.group_id=h.group_id
+        AND g.status IN ('running','pausing','paused','ending'))
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE
+        (m.id IN (input.id,input.reply_to,root.id,h.line_message_id,h.source_input_id)
+          OR (m.conversation_id=h.conversation_id AND m.author_type='bot' AND m.reply_to=h.source_input_id AND (
+              (h.from_key='local:'||m.author_id AND m.bot_source_json IS NULL)
+              OR EXISTS (SELECT 1 FROM group_remote_questions q WHERE q.member_key=h.from_key AND q.answer_message_id=m.id))))
+        AND (m.status='deleted' OR EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=m.id AND d.user_id=input.author_id)))`,
+      [sourceId, line.id])) return false;
+  } else if (line.status !== "queued" && line.status !== "admitted") return false;
+  return (await roomHandoffParticipants(db, room, scope, line.root_message_id)).has(memberKey) &&
     !await db.get(`SELECT 1 FROM group_handoff_stops s JOIN messages root ON root.id=?
       WHERE s.conversation_id=? AND s.member_key IN ('*',?) AND s.through_at>=root.created_at`, [line.root_message_id, room, memberKey]);
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY } from "../../src/client-protocol/group-members.js";
+import { GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY } from "../../src/client-protocol/group-members.js";
 import { GROUP_WORK_ITEM_PAGE_SIZE, groupWorkItemsSchema, type GroupWorkItem, type GroupWorkItemPhase, type GroupWorkItems as WorkItems } from "../../src/client-protocol/group-work-items.js";
 import { dispatchTicketSchema, type DispatchTicket } from "../../src/client-protocol/dispatch.js";
 import type { Conversation } from "../../src/client-protocol/index.js";
@@ -218,7 +218,8 @@ export function GroupWorkItems({ connection, group, conversations, openSource, o
                 <span><strong>{title || (item.kind === "attention" ? t("卡片消息") : t("附件消息"))}</strong><small>{details.join(" · ")}</small></span>
                 <small>{itemStatus(item)}</small>
               </button>
-              {item.kind === "project" && expanded && <GroupProjectItemDetail key={item.latestMessageId} item={item} openMessage={openMessage} checkDelivery={checkDelivery}/>}
+              {item.kind === "project" && expanded && <GroupProjectItemDetail key={item.latestMessageId} item={item} openMessage={openMessage} checkDelivery={checkDelivery}
+                reviewResumeAvailable={!source?.archived && !group.archived && !!connection.state.hostCapabilities?.includes(GROUP_REVIEW_RESUME_CAPABILITY)}/>}
               {item.kind === "ticket" && expanded && <div className="group-work-detail">
                 {detail.error ? <p role="status">{t("无法读取工单原文")}</p> : full ? <>
                   <p className="group-work-request">{full.request}</p>
