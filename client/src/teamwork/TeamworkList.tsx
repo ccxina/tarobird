@@ -360,7 +360,7 @@ function TeamworkListContent({
               />
             </label>
             {error && <p className="error-text" role="alert">{error}</p>}
-            <footer>
+            <footer className="teamwork-dialog-actions">
               <button type="button" disabled={busy} onClick={() => setRenaming(undefined)}>{t("取消")}</button>
               <button type="submit" className="primary" disabled={busy || !name.trim() || missing === renaming.rowKey}>{t("保存")}</button>
             </footer>
@@ -369,9 +369,10 @@ function TeamworkListContent({
       )}
       {deleting && sourceIsCurrent(deleting) && (
         <CreationDialog title={t("删除 Team work")} close={() => { if (!busy) setDeleting(undefined); }} busy={busy} returnFocus={trigger} showHost={false} className="folder-dialog teamwork-list-dialog">
-          <p>{t("删除「{0}」？运行记录会一起删除，原对话不受影响。", deleting.name)}</p>
+          <p className="teamwork-dialog-lead">{t("删除「{0}」？", deleting.name)}</p>
+          <p className="teamwork-dialog-note">{t("运行记录会一起删除，原对话不受影响。")}</p>
           {error && <p className="error-text" role="alert">{error}</p>}
-          <footer>
+          <footer className="teamwork-dialog-actions">
             <button type="button" disabled={busy} onClick={() => setDeleting(undefined)}>{t("取消")}</button>
             <button
               type="button"
