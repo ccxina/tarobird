@@ -277,6 +277,60 @@ test("the sidebar Team work list has right-click actions, and 新建 opens a bla
   } finally { await f.close(); }
 });
 
+test("the Team work rename and delete dialogs keep their actions bottom-right, with a soft red 删除", async ({ page }) => {
+  const f = await setup(page);
+  try {
+    await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+    const canvas = page.getByRole("region", { name: "Team work", exact: true })
+      .filter({ has: page.getByRole("textbox", { name: "工作流名称" }) });
+    await canvas.getByRole("textbox", { name: "工作流名称" }).fill("发布检查");
+    await canvas.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(canvas.getByText("Team work 工作流已保存")).toBeVisible();
+    await canvas.getByRole("button", { name: "返回聊天" }).click();
+    const entry = page.getByRole("button", { name: "打开 Team work：发布检查", exact: true });
+    const menu = page.getByRole("menu", { name: "Team work 操作", exact: true });
+    const right = (box: { x: number; width: number }) => box.x + box.width;
+
+    // Rename: the actions sit below the name field, right-aligned with it.
+    await entry.click({ button: "right" });
+    await menu.getByRole("button", { name: "重命名" }).click();
+    const rename = page.getByRole("dialog", { name: "重命名 Team work" });
+    const nameBox = (await rename.getByRole("textbox", { name: "工作流名称" }).boundingBox())!;
+    const cancelBox = (await rename.getByRole("button", { name: "取消" }).boundingBox())!;
+    const saveBox = (await rename.getByRole("button", { name: "保存" }).boundingBox())!;
+    expect(saveBox.y).toBeGreaterThan(nameBox.y + nameBox.height);
+    expect(Math.abs(right(saveBox) - right(nameBox))).toBeLessThanOrEqual(1);
+    expect(right(cancelBox)).toBeLessThan(saveBox.x);
+    await rename.getByRole("button", { name: "取消" }).click();
+    await expect(rename).toHaveCount(0);
+
+    // Delete: the name leads, the note follows, and 删除 is a soft red button bottom-right.
+    await entry.click({ button: "right" });
+    await menu.getByRole("button", { name: "删除" }).click();
+    const confirm = page.getByRole("dialog", { name: "删除 Team work" });
+    await expect(confirm.getByText("删除「发布检查」？", { exact: true })).toHaveCSS("font-weight", "600");
+    const note = confirm.getByText("运行记录会一起删除，原对话不受影响。", { exact: true });
+    const remove = confirm.getByRole("button", { name: "删除" });
+    const noteBox = (await note.boundingBox())!, removeBox = (await remove.boundingBox())!;
+    expect(removeBox.y).toBeGreaterThan(noteBox.y + noteBox.height);
+    expect(Math.abs(right(removeBox) - right(noteBox))).toBeLessThanOrEqual(1);
+    const paint = await remove.evaluate(node => {
+      const probe = document.body.appendChild(document.createElement("span"));
+      probe.style.color = "var(--red)";
+      const red = getComputedStyle(probe).color; probe.remove();
+      const style = getComputedStyle(node);
+      return { red, color: style.color, background: style.backgroundColor };
+    });
+    expect(paint.color).toBe(paint.red);
+    expect(paint.background).not.toBe("rgba(0, 0, 0, 0)");
+    expect(paint.background).not.toBe(paint.red);
+    await remove.click();
+    await expect(confirm).toHaveCount(0);
+    await expect(entry).toHaveCount(0);
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("notification navigation from Team work preserves an unsaved canvas until the owner chooses to leave", async ({ page }) => {
   const f = await setup(page);
   try {

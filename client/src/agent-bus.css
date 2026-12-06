@@ -171,3 +171,15 @@
 .agent-bus-missing-member{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .agent-bus-missing-member>span{flex:1;min-width:180px}
 .agent-bus-missing-member>button{color:var(--accent);white-space:nowrap;font:inherit;text-decoration:underline;text-underline-offset:3px}
+/* Team work rename/delete dialogs: the actions sit bottom-right like the App's other confirmations;
+   删除 is a soft red button rather than a solid fill. */
+.teamwork-list-dialog .folder-name-form{display:block}
+.teamwork-dialog-lead{margin:0 0 6px;font-weight:600;line-height:1.55;overflow-wrap:anywhere}
+.teamwork-dialog-note{margin:0;color:var(--muted);line-height:1.6}
+.teamwork-dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+.teamwork-dialog-actions>button{min-height:36px;padding:8px 16px;border-radius:8px}
+.teamwork-dialog-actions>button:not(.primary,.danger){border-color:var(--border);font-weight:500}
+.teamwork-dialog-actions>button:not(.primary,.danger):hover:not(:disabled){background:var(--hover)}
+.teamwork-dialog-actions>button.danger{background:color-mix(in srgb,var(--red) 9%,var(--bg));color:var(--red);font-weight:500}
+.teamwork-dialog-actions>button.danger:hover:not(:disabled){background:color-mix(in srgb,var(--red) 14%,var(--bg))}
+@media(pointer:coarse){.teamwork-dialog-actions>button{min-height:44px}}
