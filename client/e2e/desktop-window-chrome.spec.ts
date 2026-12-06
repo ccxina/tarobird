@@ -176,6 +176,14 @@ test("the macOS overlay title bar keeps the traffic lights clear in every deskto
     await expect(back).toBeVisible();
     expect(await underControls(page)).toEqual([null, null, null, null, null]);
     expect(await back.evaluate(node => node.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
+    // In Electron the strip beside the lights moves the window like the bar; a modal suspends it.
+    const strip = () => page.locator(".teamwork-shell").evaluate(node => getComputedStyle(node, "::before").getPropertyValue("app-region"));
+    expect(await strip()).toBe("none");
+    await page.evaluate(() => { document.documentElement.dataset.desktopEngine = "electron"; });
+    expect(await strip()).toBe("drag");
+    await page.evaluate(() => { const dialog = document.createElement("dialog"); dialog.id = "strip-modal"; document.body.append(dialog); dialog.showModal(); });
+    expect(await strip()).toBe("none");
+    await page.evaluate(() => { const dialog = document.getElementById("strip-modal") as HTMLDialogElement; dialog.close(); dialog.remove(); delete document.documentElement.dataset.desktopEngine; });
     // A narrow window scrolls the bar sideways; nothing scrolls under the lights.
     await page.setViewportSize({ width: 900, height: 760 });
     const bar = page.locator(".teamwork-topbar");

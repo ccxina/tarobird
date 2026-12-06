@@ -25,6 +25,9 @@
    buttons); the shell paints that strip like the bar. */
 :root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]) .teamwork-shell>.teamwork-topbar{margin-left:var(--window-controls-width)}
 :root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]) .teamwork-shell::before{content:"";position:absolute;z-index:12;top:0;left:0;width:var(--window-controls-width);height:52px;background:var(--surface,#fff);border-bottom:1px solid var(--border,rgba(0,0,0,.08))}
+/* That strip beside the lights is part of the Team work title bar, so it moves
+   the window like the bar does. A modal suspends it like every other handle. */
+:root[data-desktop-engine="electron"][data-window-chrome=mac-overlay]:not([data-window-fullscreen]):not(:has(dialog:modal)) .teamwork-shell::before{-webkit-app-region:drag;app-region:drag}
 /* The phone layout keeps the traffic lights (21-34px) in a strip above its headers via the shared top inset. */
 @media(max-width:760px){
   :root[data-window-chrome=mac-overlay]:not([data-window-fullscreen]){--app-safe-top:40px}
