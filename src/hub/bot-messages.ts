@@ -836,11 +836,13 @@ export class BotMessages {
       if (path === "/api/bot-messages/conversations" && method === "POST") { const result = { ...base, conversations: await conversations() }; await validate(); return result; }
       if (path === "/api/bot-messages/capabilities" && method === "POST") { const result = botMessageCapabilitiesSchema.parse({ hostId: base.hostId, deliveries: ["queue", "steer"] }); await validate(); return result; }
       let conversation;
+      let archived = false;
       if (p.conversation) {
         const requested = p.conversation;
         // IDs precede names, even when an active chat is named after an archived
         // ID. Exact-ID polling also avoids enumerating/aggregating every chat.
         const row = await exactConversation(requested);
+        archived = !!row?.archived;
         if (row?.archived && path.startsWith("/api/uploads")) throw new HubError("conversation_archived", 409);
         conversation = row ?? resolveBotTarget(requested, await conversations(), "conversation");
       } else if (path === "/api/bot-messages/resolve" && method === "POST") {
@@ -875,6 +877,7 @@ export class BotMessages {
         if (updatedFolders) this.foldersUpdated("owner", updatedFolders);
         if (!c.archived) this.conversationCreated("owner", c);
         conversation = { id: c.id, name: c.title };
+        archived = c.archived;
       } else throw new HubError("bot_message_conversation_required", 400);
       const target: BotMessageTarget = { ...base, conversationId: conversation.id, conversationName: conversation.name };
       const scope = async (admitting = true) => {
@@ -882,7 +885,10 @@ export class BotMessages {
         // The owner may archive between resolution and upload admission.
         if (admitting && path.startsWith("/api/uploads") && await this.store.db.get("SELECT 1 FROM conversations WHERE id=? AND archived=1", [target.conversationId])) throw new HubError("conversation_archived", 409);
       };
-      if (path === "/api/bot-messages/resolve" && method === "POST") { await validate(); return target; }
+      if (path === "/api/bot-messages/resolve" && method === "POST") {
+        await validate();
+        return data.includeArchiveState === true ? { ...target, archived } : target;
+      }
       const attachmentGuard = async (id: string, admitting = true) => {
         await scope(admitting);
         if (!await this.memo(memoKey("upload", p!.sourceKey, p!.source.botId, bot.id, target.conversationId, id))) throw new HubError("bot_message_upload_forbidden", 403);

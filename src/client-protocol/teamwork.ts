@@ -51,6 +51,34 @@ export const teamworkNodeSchema = z.object({
 }).strict();
 export type TeamworkNode = z.infer<typeof teamworkNodeSchema>;
 
+export async function teamworkConversationRequest(
+  workflow: { id: string; name: string },
+  node: Pick<TeamworkNode, "id" | "hostPublicKey" | "botId" | "botName">,
+  previousConversationId?: string,
+) {
+  // Keep the request stable if a Host saved the chat but the reply or binding was lost.
+  const scope = JSON.stringify([workflow.id, node.id, node.hostPublicKey, node.botId, previousConversationId ?? null]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scope));
+  const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  return { requestId: `twconv_${key}`, title: `${workflow.name} · ${node.botName}`.slice(0, 120) };
+}
+
+/** Follow archived allocations without writing a binding until an active chat is found.
+ * The archived ID is the same predecessor on every retry, even after a lost reply. */
+export async function allocateTeamworkConversation<T extends { id: string; archived: boolean }>(
+  allocate: (previousConversationId?: string) => Promise<T>,
+  previousConversationId?: string,
+): Promise<T> {
+  const seen = new Set(previousConversationId ? [previousConversationId] : []);
+  for (;;) {
+    const chat = await allocate(previousConversationId);
+    if (!chat.archived) return chat;
+    if (seen.has(chat.id)) throw new Error("conversation_archived");
+    seen.add(chat.id);
+    previousConversationId = chat.id;
+  }
+}
+
 export const teamworkEdgeSchema = z.object({
   id: idSchema,
   fromNodeId: idSchema,

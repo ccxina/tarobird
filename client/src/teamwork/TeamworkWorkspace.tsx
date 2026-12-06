@@ -858,45 +858,14 @@ export function TeamworkWorkspace({
     }
   };
 
-  // Add node from drag or click (existing conversation OR Bot that spawns a dedicated new conversation)
+  // Store a Bot node without allocating its dedicated chat until the saved workflow runs.
   const addNodeToCanvas = useCallback(
-    async (payload: DragPayload, canvasPoint?: { x: number; y: number }) => {
+    (payload: DragPayload, canvasPoint?: { x: number; y: number }) => {
       if (configRef.current.nodes.length >= TEAMWORK_MAX_NODES) {
         setErrorBanner(t("画布最多支持 {0} 个节点。", TEAMWORK_MAX_NODES));
         return;
       }
-      const epoch = workflowEpochRef.current;
       const pos = canvasPoint ?? findOpenPositionForNewNode(configRef.current.nodes);
-      let conversationId = payload.conversationId;
-      let conversationTitle = payload.conversationTitle ?? "";
-
-      // Dragging a Bot creates a dedicated conversation for that Bot on its Host right away when online.
-      if (payload.kind === "bot" && !conversationId) {
-        const host = hostsRef.current.find(h => h.host.publicKey === payload.hostPublicKey)
-          ?? hostsRef.current.find(h => h.host.id === payload.hostId);
-        if (host?.connection && !host.blocked && host.connection.state.status === "online" && !host.connection.isReadOnly) {
-          try {
-            const title = `${configRef.current.name || "Team work"} · ${payload.botName}`.slice(0, 120);
-            const created = await host.connection.createConversation({
-              v: 1,
-              type: "conversation.create",
-              clientActionId: makeId("twconv"),
-              botIds: [payload.botId],
-              title,
-              conversationType: "direct",
-            });
-            if (workflowEpochRef.current !== epoch) return;
-            conversationId = created.id;
-            conversationTitle = created.title;
-          } catch {
-            conversationTitle = t("专用对话 · 运行时创建");
-          }
-        } else {
-          conversationTitle = t("专用对话 · 运行时创建");
-        }
-      }
-      if (workflowEpochRef.current !== epoch) return;
-
       const nodeId = makeId("twn");
       const newNode: TeamworkNode = {
         id: nodeId,
@@ -906,8 +875,8 @@ export function TeamworkWorkspace({
         hostName: payload.hostName,
         botId: payload.botId,
         botName: payload.botName,
-        ...(conversationId ? { conversationId } : {}),
-        conversationTitle: conversationTitle || payload.botName,
+        ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+        conversationTitle: payload.conversationTitle ?? "",
         role: "",
         x: Math.round(pos.x),
         y: Math.round(pos.y),
@@ -922,7 +891,7 @@ export function TeamworkWorkspace({
       setSelectedEdgeId(undefined);
       setTimeout(() => setAnimatingLayout(false), 380);
     },
-    [config.name, config.nodes, updateConfig],
+    [updateConfig],
   );
 
   // Canvas drag-over & drop from left palette
@@ -954,7 +923,7 @@ export function TeamworkWorkspace({
     try {
       const payload = JSON.parse(raw) as DragPayload;
       const point = screenToCanvas(event.clientX, event.clientY);
-      void addNodeToCanvas(payload, point);
+      addNodeToCanvas(payload, point);
     } catch {
       /* Ignore malformed drops */
     }
@@ -1647,7 +1616,7 @@ export function TeamworkWorkspace({
           <p className="teamwork-palette-hint">
             {paletteTab === "conversations"
               ? t("拖动已有会话到右侧画布直接使用原上下文；支持跨主机拖入。")
-              : t("拖动 Bot 到右侧画布，自动在该主机创建专属对话节点。")}
+              : t("拖动 Bot 到右侧画布，运行时在所属主机创建专属对话。")}
           </p>
 
           <div className="teamwork-palette-list">
@@ -1697,7 +1666,7 @@ export function TeamworkWorkspace({
                                 type="button"
                                 className="teamwork-palette-add"
                                 title={t("添加到画布")}
-                                onClick={() => { void addNodeToCanvas(payload); }}
+                                onClick={() => addNodeToCanvas(payload)}
                               >
                                 <Plus size={14} />
                               </button>
@@ -1726,13 +1695,13 @@ export function TeamworkWorkspace({
                               <Avatar kind="bot" id={bot.id} name={bot.name} size={28} />
                               <div className="teamwork-palette-item-copy">
                                 <strong>{bot.name}</strong>
-                                <small>{bot.engine || "Bot"} · {t("拖入新建对话")}</small>
+                                <small>{bot.engine || "Bot"} · {t("专用对话 · 运行时创建")}</small>
                               </div>
                               <button
                                 type="button"
                                 className="teamwork-palette-add"
-                                title={t("添加到画布并新建对话")}
-                                onClick={() => { void addNodeToCanvas(payload); }}
+                                title={t("添加到画布")}
+                                onClick={() => addNodeToCanvas(payload)}
                               >
                                 <Plus size={14} />
                               </button>
