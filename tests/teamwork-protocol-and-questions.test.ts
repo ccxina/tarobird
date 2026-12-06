@@ -112,6 +112,14 @@ describe("Team work protocol & cross-host direction checks", () => {
     ).toThrow(/teamwork_dangling_edge/);
   });
 
+  it("keeps the card sides chosen for an edge and leaves them out when the canvas chooses", () => {
+    const pinned = teamworkEdgeSchema.parse({ id: "loop", fromNodeId: "node_b", toNodeId: "node_a", fromPort: "left", toPort: "left" });
+    expect(pinned).toMatchObject({ fromPort: "left", toPort: "left" });
+    const routed = teamworkEdgeSchema.parse({ id: "plain", fromNodeId: "node_a", toNodeId: "node_b" });
+    expect("fromPort" in routed || "toPort" in routed).toBe(false);
+    expect(() => teamworkEdgeSchema.parse({ id: "bad", fromNodeId: "node_a", toNodeId: "node_b", toPort: "middle" })).toThrow();
+  });
+
   it("extracts exact Bot/Host cross-host directions and ignores same-host edges", () => {
     const nodes = sampleNodes();
     const directions = teamworkCrossHostDirections(nodes, [

@@ -144,6 +144,35 @@ describe("Team work adaptive edge geometry", () => {
     expect(Math.hypot(forward.labelX - reverse.labelX, forward.labelY - reverse.labelY)).toBeGreaterThan(30);
   });
 
+  it("uses the sides chosen for an edge's ends in every line style", () => {
+    // Two inputs join B, B hands off to C below it, and C loops back to B.
+    const boxes = [
+      { id: "a", x: 0, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "d", x: 440, y: 0, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "b", x: 0, y: 260, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+      { id: "c", x: 0, y: 520, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
+    ];
+    for (const curveStyle of ["auto", "straight", "bezier", "step"] as const) {
+      const loop = { ...makeEdge("cb", "c", "b"), relation: "review_loop" as const, curveStyle };
+      const others = [makeEdge("ab", "a", "b"), makeEdge("db", "d", "b"), makeEdge("bc", "b", "c")];
+      for (const [fromPort, toPort] of [["left", "left"], ["right", "right"], ["left", undefined], [undefined, "right"]] as const) {
+        const edge = { ...loop, ...(fromPort ? { fromPort } : {}), ...(toPort ? { toPort } : {}) };
+        const geom = computeEdgeLayout(boxes, [...others, edge]).get("cb")!;
+        if (fromPort) expect(geom.fromSide, `${curveStyle} ${fromPort}→${toPort}`).toBe(fromPort);
+        if (toPort) expect(geom.toSide, `${curveStyle} ${fromPort}→${toPort}`).toBe(toPort);
+        const start = portCenter(boxes[3]!, geom.fromSide);
+        const end = portCenter(boxes[2]!, geom.toSide);
+        expect(Math.hypot(geom.startX - start.x, geom.startY - start.y)).toBeCloseTo(PORT_RADIUS, 5);
+        expect(Math.hypot(geom.endX - end.x, geom.endY - end.y)).toBeCloseTo(PORT_RADIUS + 1, 5);
+      }
+    }
+    // A chosen side still goes round a card in the way.
+    const blocked = [...boxes, { id: "mid", x: -300, y: 300, w: NODE_WIDTH, h: 300 }];
+    const around = computeEdgeLayout(blocked, [{ ...makeEdge("cb", "c", "b"), fromPort: "left", toPort: "left" }]).get("cb")!;
+    expect([around.fromSide, around.toSide]).toEqual(["left", "left"]);
+    for (const p of samplePath(around.d)) expect(insideBox(p, blocked[4]!)).toBe(false);
+  });
+
   it("parts the two directions between the same cards whatever order they are stored in", () => {
     // Both directions must go round the left side: a card sits between the two
     // and another one next to B's right port.

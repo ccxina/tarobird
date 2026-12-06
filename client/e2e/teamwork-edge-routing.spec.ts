@@ -86,7 +86,59 @@ test.describe("Team work edges", () => {
     });
   }
 
-  for (const layout of ["row", "stack", "fan", "ring"]) {
+  test("an edge's ends can be moved to the sides the owner picks, and back to auto", async ({ page }, info) => {
+    await page.goto(`${baseUrl}?layout=review`);
+    const loop = page.locator('.teamwork-edge-group[data-from="c"][data-to="b"] .teamwork-edge-path');
+    await expect(loop).toHaveAttribute("d", /[CLQ]/);
+    await page.waitForTimeout(300);
+    await page.mouse.move(2, 2);
+    // Which port circle each end of the review loop touches.
+    const ends = () => loop.evaluate(path => {
+      const element = path as SVGPathElement;
+      const matrix = element.getScreenCTM()!;
+      const total = element.getTotalLength();
+      const at = (length: number) => {
+        const p = element.getPointAtLength(length);
+        return { x: matrix.a * p.x + matrix.c * p.y + matrix.e, y: matrix.b * p.x + matrix.d * p.y + matrix.f };
+      };
+      const nearest = (nodeId: string, p: { x: number; y: number }) => {
+        const ports = [...document.querySelectorAll<HTMLElement>(`.teamwork-node[data-node-id="${nodeId}"] .teamwork-port`)].map(port => {
+          const r = port.getBoundingClientRect();
+          return { side: port.className.match(/teamwork-port-(top|right|bottom|left)/)![1]!, gap: Math.hypot((r.left + r.right) / 2 - p.x, (r.top + r.bottom) / 2 - p.y) - r.width / 2 };
+        });
+        return ports.sort((a, b) => a.gap - b.gap)[0]!;
+      };
+      return { from: nearest("c", at(0)), to: nearest("b", at(total)) };
+    });
+    const autoPath = await loop.getAttribute("d");
+    await page.screenshot({ path: info.outputPath("review-auto.png") });
+
+    await page.locator(".teamwork-edge-pill").filter({ hasText: "审查回路" }).click();
+    const inspector = page.getByRole("region", { name: "连线任务安排" });
+    const start = inspector.getByRole("combobox", { name: "起点位置" });
+    const end = inspector.getByRole("combobox", { name: "终点位置" });
+    await expect(start).toHaveValue("auto");
+    await expect(end).toHaveValue("auto");
+    await expect(start.locator("option")).toHaveText(["自动", "上方", "右侧", "下方", "左侧"]);
+    // Both horizontal sides, so at least one differs from the router's choice.
+    for (const side of ["right", "left"] as const) {
+      await start.selectOption(side);
+      await end.selectOption(side);
+      await expect.poll(async () => {
+        const now = await ends();
+        return [now.from.side, now.to.side, Math.abs(now.from.gap) < 2, Math.abs(now.to.gap) < 3];
+      }).toEqual([side, side, true, true]);
+      await page.mouse.move(2, 2);
+      await page.screenshot({ path: info.outputPath(`review-${side}.png`) });
+    }
+
+    // Back to auto, the router chooses both sides again.
+    await start.selectOption("auto");
+    await end.selectOption("auto");
+    await expect.poll(() => loop.getAttribute("d")).toBe(autoPath);
+  });
+
+  for (const layout of ["row", "stack", "fan", "ring", "review"]) {
     test(`${layout}: every edge joins two port circles, passes no other card, and its label covers nothing`, async ({ page }, info) => {
       await page.goto(`${baseUrl}?layout=${layout}`);
       await expect(page.locator(".teamwork-node").first()).toBeVisible();
