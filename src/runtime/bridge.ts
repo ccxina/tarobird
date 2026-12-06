@@ -144,6 +144,7 @@ export interface BridgeAuthorizedMessageInput {
   onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   onNativeGoal?: (update: ClaudeNativeGoalUpdate) => void;
+  teamworkBackgroundArtifactSignal?: AbortSignal;
   requestOutputDir?: string;
   workspaceOverride?: string;
   instructions?: string;
@@ -733,6 +734,7 @@ export class Bridge {
               .join("\n\n") || undefined,
             turnInstructions: [botGuidance, input.turnInstructions].filter(Boolean).join("\n\n") || undefined,
             ...(input.appPlatformTools ? { appPlatformTools: botGuidance ? withBotFileGuidance(input.appPlatformTools, botGuidance) : input.appPlatformTools } : {}),
+            teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
             onProgress: input.onProgress,
             onApprovalRequest: input.onApprovalRequest,
             onEngineEvent: event => {

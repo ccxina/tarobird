@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { z } from "zod";
 import type { AppPlatformTools } from "./adapter.js";
 
@@ -13,11 +14,24 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_key, item)
   item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() });
-type Binding = { tools: AppPlatformTools; sessionId: string; name: string; arguments: string; signal: AbortSignal; execution?: ReturnType<AppPlatformTools["call"]> };
+type ToolResult = Awaited<ReturnType<AppPlatformTools["call"]>>;
+type Binding = {
+  name: string;
+  arguments: string;
+  signal: AbortSignal;
+  isCurrent?: () => boolean;
+  run: (signal: AbortSignal) => ToolResult | Promise<ToolResult>;
+  execution?: Promise<ToolResult>;
+};
+const reviewFile = z.object({
+  path: z.string().min(1).max(4096).refine(path.isAbsolute),
+  kind: z.enum(["file", "image", "audio", "video"]),
+  caption: z.string().max(12_000).optional(),
+}).strict();
 
 /** SDK MCP over Claude's existing private stdio control channel. No listener,
- * global MCP edits or model-controlled recipient. Execution additionally needs
- * a matching foreground tool_use observed on this exact worker and turn. */
+ * global MCP edits or model-controlled recipient. Native actions require a
+ * matching foreground tool_use. Teamwork review bindings only queue file intents. */
 export class ClaudeAppMcp {
   readonly ready: Promise<void>;
   private resolveReady!: () => void;
@@ -50,10 +64,34 @@ export class ClaudeAppMcp {
   }
 
   observe(id: string, name: string, args: unknown, tools: AppPlatformTools, sessionId: string, signal: AbortSignal): void {
-    if (this.closed || signal.aborted || !name.startsWith(prefix) || this.bindings.has(id)) return;
+    if (!this.matches(tools) || !this.owns(name)) return;
     const shortName = name.slice(prefix.length);
-    if (!this.matches(tools) || !this.definitions.some((tool) => tool.name === shortName)) return;
-    const binding: Binding = { tools, sessionId, name: shortName, arguments: canonical(args ?? {}), signal };
+    const toolArgs = args ?? {};
+    this.bind(id, { name: shortName, arguments: canonical(toolArgs), signal,
+      run: callSignal => tools.call({ name: shortName, arguments: toolArgs, callId: id, sessionId, abortSignal: callSignal,
+        onActivity: () => { if (!this.closed && !callSignal.aborted) this.onActivity?.(); } }),
+    });
+  }
+
+  /** The owned Teamwork review can queue a file, without any App recipient or upload capability. */
+  observeReviewFile(id: string, name: string | undefined, args: unknown, signal: AbortSignal,
+    isCurrent: () => boolean, enqueue: (path: string, directive: string) => void): void {
+    if (name !== `${prefix}app_send_file` || !this.owns(name)) return;
+    this.bind(id, { name: "app_send_file", arguments: canonical(args ?? {}), signal, isCurrent, run: callSignal => {
+      const parsed = reviewFile.safeParse(args);
+      if (!parsed.success || callSignal.aborted || !isCurrent()) {
+        return { text: "File was not queued. Provide an absolute local path and a supported artifact kind during the active review.", isError: true };
+      }
+      const { path, kind, caption } = parsed.data;
+      const directive = `[tool:${JSON.stringify({ name: `send.${kind}`, payload: { path, caption } })}]`;
+      enqueue(path, directive);
+      return { text: "Queued for this Teamwork result after the review finishes. Continue your review without resending the file. The file has not been delivered yet." };
+    } });
+  }
+
+  private bind(id: string, binding: Binding): void {
+    const { signal } = binding;
+    if (this.closed || signal.aborted || this.bindings.has(id)) return;
     this.bindings.set(id, binding);
     if (!this.turnSignals.has(signal)) {
       this.turnSignals.add(signal);
@@ -65,7 +103,8 @@ export class ClaudeAppMcp {
 
   permits(id: string | undefined, name: string, args: unknown): boolean {
     const binding = id ? this.bindings.get(id) : undefined;
-    return !this.closed && !!binding && !binding.signal.aborted && `${prefix}${binding.name}` === name && binding.arguments === canonical(args ?? {});
+    return !this.closed && !!binding && !binding.signal.aborted && (binding.isCurrent?.() ?? true)
+      && `${prefix}${binding.name}` === name && binding.arguments === canonical(args ?? {});
   }
 
   handle(frame: Record<string, unknown>): boolean {
@@ -139,9 +178,7 @@ export class ClaudeAppMcp {
     }
     const binding = this.bindings.get(toolUseId!)!;
     if (!binding.execution) {
-      binding.execution = Promise.resolve().then(() => binding.tools.call({ name, arguments: args, callId: toolUseId!, sessionId: binding.sessionId, abortSignal: AbortSignal.any([signal, binding.signal]), onActivity: () => {
-        if (!this.closed && !signal.aborted && !binding.signal.aborted) this.onActivity?.();
-      } }));
+      binding.execution = Promise.resolve().then(() => binding.run(AbortSignal.any([signal, binding.signal])));
     }
     const result = await binding.execution;
     return response({ content: [{ type: "text", text: name === "app_capability" ? claudeAppInstructions(result.text) : result.text }], ...(result.isError ? { isError: true } : {}) });

@@ -179,6 +179,7 @@ export interface CoreBridgeLike {
     onApprovalRequest?: (request: EngineApprovalRequest) => Promise<EngineApprovalDecision>;
     onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
     onNativeGoal?: (update: ClaudeNativeGoalUpdate) => void;
+    teamworkBackgroundArtifactSignal?: AbortSignal;
     requestOutputDir?: string;
     workspaceOverride?: string;
     instructions?: string;

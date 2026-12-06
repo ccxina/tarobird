@@ -241,6 +241,7 @@ type PendingTurn = {
   compactionBoundaries?: Set<string>;
   locale?: Locale;
   appPlatformTools?: AppPlatformTools;
+  teamworkBackgroundArtifactSignal?: AbortSignal;
   promptWritten: boolean;
   turnId: number;
   assistantText: string;
@@ -439,6 +440,8 @@ const CLAUDE_TERMINAL_BACKGROUND_STATUS = /^(completed|done|success|succeeded|fa
 
 type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   inputOwnerKey?: string;
+  teamworkBackgroundArtifactSignal?: AbortSignal;
+  teamworkArtifactDirectives?: Map<string, string>;
   reviewInputToken?: string;
   reviewScope?: ClaudeScope;
   parentToolUseId?: string;
@@ -2708,6 +2711,15 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         if (item.type === "thinking") reportAnswerProgress(worker.pendingTaskNotification, { phase: "thinking" });
         if (item.type === "tool_use" && typeof item.id === "string" && item.id) {
           reportAnswerProgress(worker.pendingTaskNotification, { phase: "working", toolName: item.name });
+          const review = worker.pendingTaskNotification;
+          const artifactSignal = review?.teamworkBackgroundArtifactSignal;
+          const artifactDirectives = review?.teamworkArtifactDirectives;
+          if (review?.taskId && artifactSignal && artifactDirectives) {
+            const isCurrent = () => worker.taskNotificationTurnActive && !worker.stopFence
+              && worker.pendingTaskNotification === review;
+            worker.appMcp?.observeReviewFile(item.id, item.name, item.input, artifactSignal, isCurrent,
+              (filePath, directive) => artifactDirectives.set(filePath, directive));
+          }
           if (isExplicitBackgroundToolInput(item.input)) {
             const owner = worker.pendingTaskNotification;
             if (owner) this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: owner.inputOwnerKey, turnId: owner.turnId, onEngineEvent: owner.onEngineEvent, onApprovalRequest: owner.onApprovalRequest, reviewIdentity: owner.reviewIdentity, lastSeenAt: Date.now() });
@@ -3155,6 +3167,11 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       ? mergeIntermediateDeliveryText(parsed.result, ownsReviewSlot ? worker.taskNotificationDeliveryText : "")
       : ownsReviewSlot ? worker.taskNotificationAssistantText : "";
     const resultText = sanitizeClaudeUserVisibleText(rawResultText);
+    const confirmedReview = !adopted && !parsed.is_error && !metadata.isMonitorEvent
+      && CLAUDE_TERMINAL_BACKGROUND_STATUS.test(metadata.status ?? "");
+    const hasReviewText = !!resultText.trim() && !isClaudeNoResponsePlaceholder(resultText);
+    const artifactDirectives = confirmedReview && ownsReviewSlot && activeReview?.teamworkBackgroundArtifactSignal
+      && !activeReview.teamworkBackgroundArtifactSignal.aborted ? [...(activeReview.teamworkArtifactDirectives?.values() ?? [])] : [];
     // Capture the text before advancing the queue: installing a queued review
     // resets its buffers and must not erase this task's streamed-only result.
     if (reviewScope) {
@@ -3164,15 +3181,16 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     clearOwnedReview(Boolean(resultText.trim()));
     const text = adopted && !resultText.trim() ? "" : renderBackgroundTaskTurnResult(metadata, resultText);
     if (text) {
+      const notificationText = artifactDirectives.length && !hasReviewText ? "" : text;
       const settlesCurrentTurn = !adopted && !metadata.isMonitorEvent && metadata.turnId !== undefined && worker.pendingTurn?.turnId === metadata.turnId && !worker.pendingTurn.assistantError;
       const deliver = () => this.emitEngineEvent(worker, {
         type: "task_notification",
         ...(reviewScope ? { scopeId: reviewScope.scope.id } : {}),
-        text,
-        ...(!adopted && !parsed.is_error && !metadata.isMonitorEvent && CLAUDE_TERMINAL_BACKGROUND_STATUS.test(metadata.status ?? "")
-          && resultText.trim() && !isClaudeNoResponsePlaceholder(resultText) ? { reviewedAnswer: true } : {}),
+        text: notificationText,
+        ...(confirmedReview && (artifactDirectives.length || hasReviewText) ? { reviewedAnswer: true } : {}),
+        ...(artifactDirectives.length ? { teamworkArtifactDirectives: artifactDirectives } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
-        ...(!resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
+        ...(!artifactDirectives.length && !resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
         sessionId: worker.currentSessionId ?? undefined,
         taskId,
         status: parsed.is_error ? "failed" : metadata.isMonitorEvent ? "update" : metadata.status,
@@ -3598,6 +3616,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
     // Keep the first binding and its acknowledgement marker on a replay.
     if (previous || worker.backgroundToolOwners.size >= 1024) return;
+    const turn = this.activePendingTurn(worker);
+    if (!owner.parentToolUseId && !worker.taskNotificationTurnActive && turn?.appPlatformTools && owner.turnId === turn.turnId) {
+      owner.teamworkBackgroundArtifactSignal = turn.teamworkBackgroundArtifactSignal;
+    }
     worker.backgroundToolOwners.set(key, owner); worker.explicitBackgroundToolUseIds.add(key);
   }
 
@@ -3647,6 +3669,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       onEngineEvent: owner?.onEngineEvent ?? (!metadata.toolUseId ? worker.onEngineEvent : undefined),
       onApprovalRequest: owner?.onApprovalRequest, ...(childOwner ? { parentToolUseId: childOwner.parentToolUseId } : {}), lastSeenAt: Date.now() };
     worker.backgroundTasks.set(metadata.taskId, task);
+    if (captured?.teamworkBackgroundArtifactSignal && !childOwner) {
+      task.teamworkBackgroundArtifactSignal = captured.teamworkBackgroundArtifactSignal;
+      task.teamworkArtifactDirectives = new Map();
+    }
     void this.emitEngineEvent(worker, { type: "background_task_started", origin: task.turnId !== undefined && task.onEngineEvent ? "bound" : "unattributed", taskId: metadata.taskId,
       sessionId: worker.currentSessionId ?? undefined, ...(metadata.toolUseId ? { toolUseId: metadata.toolUseId } : {}),
       ...(metadata.summary ? { description: metadata.summary } : {}),
@@ -3978,6 +4004,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         commandUuid,
         nativeCommand: commandUuid,
         appPlatformTools: input.appPlatformTools,
+        teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
         locale: input.locale,
         promptWritten: false,
         turnId: ++nextPendingTurnId,

@@ -1063,7 +1063,7 @@ function finalAnswerText(state: CoreRunState): string {
     }
     return state.resultText;
   }
-  const lastText = [...state.blocks].reverse().find(
+  const lastText = state.blocks.slice(state.finalAnswerBlockStart ?? 0).reverse().find(
     (block): block is Extract<CoreRunBlock, { kind: "text" }> => block.kind === "text" && block.content.trim().length > 0,
   );
   return lastText?.content ?? "";
