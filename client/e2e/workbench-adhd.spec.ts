@@ -13,6 +13,13 @@ import { openSettings, closeSettings } from './fixtures/settings.js';
 test.use({ serviceWorkers: 'block' });
 const card = (page: Page, id: string) => page.locator(`.adhd-card[data-pane-conversation="${id}"]`);
 const workbench = (page: Page) => page.getByRole('complementary', { name: '工作台', exact: true });
+// ADHD has no Team work entry: leave the board, then Team work's 旧版 Agent Bus reopens it with the panel.
+async function openLegacyAgentBus(page: Page) {
+  await page.locator('.adhd-toolbar').getByRole('button',{name:'返回聊天',exact:true}).click();
+  await page.getByRole('button',{name:'打开 Team work',exact:true}).click();
+  await page.getByRole('button',{name:'旧版 Agent Bus',exact:true}).click();
+}
+
 async function fixture(page: Page, adhd = true) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'workbench-adhd-'));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
@@ -361,8 +368,7 @@ test('narrow ADHD browser keeps composer reachable and recovers after mode chang
     await page.screenshot({path:info.outputPath('adhd-browser-narrow-menu.png')});
     await page.keyboard.press('Escape');
     await page.screenshot({path:info.outputPath('adhd-browser-narrow.png')});
-    await page.getByRole('button',{name:'打开 Team work',exact:true}).click();
-    await page.getByRole('button',{name:'旧版 Agent Bus',exact:true}).click();
+    await openLegacyAgentBus(page);
     await expect(page.locator('.agent-bus-dock')).toHaveClass(/is-open/);
     await expect.poll(()=>page.evaluate(()=>(window as any).browserFixture.layouts.at(-1)?.hidden)).toBe(true);
     await page.getByRole('button',{name:'收起 Agent Bus',exact:true}).click();
@@ -406,8 +412,7 @@ test('ADHD personal browser opens beside the board, keeps pages across conversat
     await card(page,f.a.id).locator('.composer textarea').click();
     expect(await nativeViews(page)).toEqual([first]);
     await expect(dock.getByText('可在主对话中让 Bot 操作此页',{exact:true})).toHaveCount(0);
-    const entry=await toggle.boundingBox(),bus=await page.getByRole('button',{name:'打开 Team work',exact:true}).boundingBox();
-    expect(entry!.x-bus!.x-bus!.width).toBeLessThan(15);
+    await expect(page.locator('.adhd-toolbar').getByRole('button',{name:'打开 Team work'})).toHaveCount(0);
     await page.screenshot({path:info.outputPath('adhd-personal-browser.png'),animations:'disabled'});
     await dock.getByRole('button',{name:'新建浏览器标签',exact:true}).click();
     await expect(dock.getByRole('tab')).toHaveCount(2);
@@ -421,8 +426,7 @@ test('ADHD personal browser opens beside the board, keeps pages across conversat
     await expect.poll(()=>nativeViews(page)).toEqual([]);
     await toggle.click();await expect(dock.getByRole('tab')).toHaveCount(2);
     await expect.poll(()=>nativeViews(page)).toEqual([first]);
-    await page.getByRole('button',{name:'打开 Team work',exact:true}).click();
-    await page.getByRole('button',{name:'旧版 Agent Bus',exact:true}).click();
+    await openLegacyAgentBus(page);
     await expect(dock).toBeHidden();await expect.poll(()=>nativeViews(page)).toEqual([]);
     await toggle.click();await expect(dock).toBeVisible();
     await expect(page.locator('.agent-bus-dock')).not.toHaveClass(/is-open/);

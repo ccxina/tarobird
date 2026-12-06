@@ -35,7 +35,12 @@ const panel = (page: Page) => page.getByRole("complementary", { name: "Agent Bus
 const node = (page: Page, index: number) => panel(page).locator(`.agent-bus-flow-node[data-node-index="${index}"]`);
 const slot = (page: Page, index: number) => panel(page).locator(`.agent-bus-slot[data-slot-index="${index}"]`);
 async function openLegacyAgentBus(page: Page) {
-  await page.getByRole("button", { name: "打开 Team work", exact: true }).click();
+  // ADHD has no Team work entry: leave the board, then Team work's 旧版 Agent Bus reopens it with the panel.
+  const exit = page.locator(".adhd-toolbar").getByRole("button", { name: "返回聊天", exact: true });
+  const entry = page.getByRole("button", { name: "打开 Team work", exact: true });
+  await expect(entry.or(exit)).toBeVisible();
+  if (await exit.isVisible()) await exit.click();
+  await entry.click();
   await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
 }
 
@@ -509,12 +514,13 @@ test("Bus is an inline folder group below list modes and shares conversation scr
       await sidebar.screenshot({ path: info.outputPath(`inline-bus-group-${mode}.png`) });
       await heading.click();
     }
-    // Deleting the last saved Bus removes the empty system group; creation
-    // stays available from the board toolbar instead of occupying a blank group.
+    // Deleting the last saved Bus removes the empty system group. The board
+    // toolbar has no Team work entry; Team work opens from the chat sidebar.
     f.fixture.details.clear();
     await page.evaluate(() => window.dispatchEvent(new Event("tarobot:agent-buses-changed")));
     await expect(page.locator(".adhd-shell .agent-bus-list")).toBeHidden();
-    await expect(page.getByRole("button", { name: "打开 Team work", exact: true })).toBeVisible();
+    await expect(page.locator(".adhd-toolbar").getByRole("button", { name: "打开 Team work" })).toHaveCount(0);
+    await expect(page.locator(".adhd-toolbar")).not.toContainText("Team work");
     expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });
