@@ -345,6 +345,11 @@ test('ADHD browser expands the owning card, preserves drafts and isolates hidden
 test('narrow ADHD browser keeps composer reachable and recovers after mode changes', async ({page},info) => {
   const f=await fixture(page);
   try {
+    // ADHD has no Team work entry. Select a legacy Bus first (leave, Team work → 旧版 Agent Bus),
+    // so the board's own 打开 Agent Bus toggle can open it beside the browser below.
+    await openLegacyAgentBus(page);
+    await page.getByRole('button',{name:'收起 Agent Bus',exact:true}).click();
+    await expect(page.locator('.agent-bus-dock')).not.toHaveClass(/is-open/);
     await card(page,f.a.id).locator('.composer textarea').fill('切换后保留的草稿');
     await openBrowser(page,f.a.id); const tab=(await nativeViews(page))[0];
     await page.setViewportSize({width:1000,height:900});
@@ -368,7 +373,7 @@ test('narrow ADHD browser keeps composer reachable and recovers after mode chang
     await page.screenshot({path:info.outputPath('adhd-browser-narrow-menu.png')});
     await page.keyboard.press('Escape');
     await page.screenshot({path:info.outputPath('adhd-browser-narrow.png')});
-    await openLegacyAgentBus(page);
+    await page.locator('.adhd-toolbar').getByRole('button',{name:'打开 Agent Bus',exact:true}).click();
     await expect(page.locator('.agent-bus-dock')).toHaveClass(/is-open/);
     await expect.poll(()=>page.evaluate(()=>(window as any).browserFixture.layouts.at(-1)?.hidden)).toBe(true);
     await page.getByRole('button',{name:'收起 Agent Bus',exact:true}).click();
