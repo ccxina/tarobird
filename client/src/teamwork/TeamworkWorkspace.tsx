@@ -2220,6 +2220,34 @@ export function TeamworkWorkspace({
                 </div>
 
                 <div className="teamwork-field-row">
+                  {(["fromPort", "toPort"] as const).map(end => (
+                    <label key={end} className="teamwork-field">
+                      {end === "fromPort" ? t("起点位置") : t("终点位置")}
+                      <select
+                        value={selectedEdge[end] ?? "auto"}
+                        onChange={e => {
+                          const side = e.target.value === "auto" ? undefined : (e.target.value as PortSide);
+                          updateConfig(prev => ({
+                            ...prev,
+                            edges: prev.edges.map(edge => {
+                              if (edge.id !== selectedEdge.id) return edge;
+                              const { [end]: _old, ...rest } = edge;
+                              return side ? { ...rest, [end]: side } : rest;
+                            }),
+                          }));
+                        }}
+                      >
+                        <option value="auto">{t("自动")}</option>
+                        <option value="top">{t("上方")}</option>
+                        <option value="right">{t("右侧")}</option>
+                        <option value="bottom">{t("下方")}</option>
+                        <option value="left">{t("左侧")}</option>
+                      </select>
+                    </label>
+                  ))}
+                </div>
+
+                <div className="teamwork-field-row">
                   <label className="teamwork-field">
                     {t("汇聚触发条件")}
                     <select

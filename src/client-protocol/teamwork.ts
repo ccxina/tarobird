@@ -32,6 +32,9 @@ export type TeamworkPayloadMode = z.infer<typeof teamworkPayloadModeSchema>;
 export const teamworkCurveStyleSchema = z.enum(["auto", "straight", "bezier", "step"]);
 export type TeamworkCurveStyle = z.infer<typeof teamworkCurveStyleSchema>;
 
+export const teamworkPortSideSchema = z.enum(["top", "right", "bottom", "left"]);
+export type TeamworkPortSide = z.infer<typeof teamworkPortSideSchema>;
+
 export const teamworkNodeKindSchema = z.enum(["conversation", "bot"]);
 export type TeamworkNodeKind = z.infer<typeof teamworkNodeKindSchema>;
 
@@ -89,6 +92,9 @@ export const teamworkEdgeSchema = z.object({
   maxRounds: z.number().int().min(1).max(5).default(2),
   payloadMode: teamworkPayloadModeSchema.default("full_reply"),
   curveStyle: teamworkCurveStyleSchema.default("auto"),
+  /** Card side the edge leaves from or enters; absent lets the canvas choose. */
+  fromPort: teamworkPortSideSchema.optional(),
+  toPort: teamworkPortSideSchema.optional(),
 }).strict();
 export type TeamworkEdge = z.infer<typeof teamworkEdgeSchema>;
 

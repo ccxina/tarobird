@@ -342,6 +342,13 @@ if (layoutScenario) {
       ],
       edges: [0, 1, 2, 3].flatMap(i => [edge("src", `m${i}`), edge(`m${i}`, "sink")]),
     },
+    // Two inputs join a card that hands off to a reviewer below it, and the
+    // reviewer loops back.
+    review: {
+      layoutPreset: "free",
+      nodes: [node("a", "发布纪要", 420, 40), node("d", "接口设计", 860, 40), node("b", "代码评审", 420, 300), node("c", "需求拆解", 420, 560)],
+      edges: [edge("a", "b"), edge("d", "b"), edge("b", "c"), { ...edge("c", "b"), relation: "review_loop" as const }],
+    },
     ring: {
       layoutPreset: "ring",
       nodes: [node("a", "需求拆解", 480, 60), node("b", "代码评审", 160, 420), node("c", "发布纪要", 800, 420)],

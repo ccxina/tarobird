@@ -1,4 +1,4 @@
-import type { TeamworkCurveStyle, TeamworkEdge, TeamworkLayoutPreset, TeamworkNode } from "../../../src/client-protocol/teamwork.js";
+import type { TeamworkCurveStyle, TeamworkEdge, TeamworkLayoutPreset, TeamworkNode, TeamworkPortSide } from "../../../src/client-protocol/teamwork.js";
 
 export const NODE_WIDTH = 256;
 /** Layout slot height used for spacing presets and snapping. Cards are
@@ -14,7 +14,13 @@ export interface Point {
   y: number;
 }
 
-export type PortSide = "top" | "right" | "bottom" | "left";
+export type PortSide = TeamworkPortSide;
+
+/** Sides an edge must use; an end left out is chosen by the router. */
+export interface PortPins {
+  from?: PortSide;
+  to?: PortSide;
+}
 
 /** A card's rendered box on the canvas, in world coordinates. */
 export interface NodeBox {
@@ -484,7 +490,7 @@ const DETOUR_COST = 60;
  * along lanes beside the cards, from any port of one card to any port of the
  * other, and draws it with rounded corners. The search looks near the two
  * cards first and over the whole canvas only if that fails. */
-function detourRoute(from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], style: TeamworkCurveStyle, preset: TeamworkLayoutPreset, partner?: Partner): Route | undefined {
+function detourRoute(from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], style: TeamworkCurveStyle, preset: TeamworkLayoutPreset, partner?: Partner, pins: PortPins = {}): Route | undefined {
   const near = 240;
   const window = {
     minX: Math.min(from.x, to.x) - near,
@@ -493,8 +499,8 @@ function detourRoute(from: NodeBox, to: NodeBox, obstacles: readonly NodeBox[], 
     maxY: Math.max(from.y + from.h, to.y + to.h) + near,
   };
   const inWindow = obstacles.filter(box => box.x - CLEARANCE < window.maxX && box.x + box.w + CLEARANCE > window.minX && box.y - CLEARANCE < window.maxY && box.y + box.h + CLEARANCE > window.minY);
-  return searchDetour(from, to, inWindow, obstacles, style, preset, partner, window)
-    ?? (inWindow.length < obstacles.length ? searchDetour(from, to, obstacles, obstacles, style, preset, partner) : undefined);
+  return searchDetour(from, to, inWindow, obstacles, style, preset, partner, pins, window)
+    ?? (inWindow.length < obstacles.length ? searchDetour(from, to, obstacles, obstacles, style, preset, partner, pins) : undefined);
 }
 
 /** Search arrays shared by every detour search; a generation stamp marks
@@ -520,15 +526,16 @@ function searchDetour(
   obstacles: readonly NodeBox[],
   style: TeamworkCurveStyle,
   preset: TeamworkLayoutPreset,
-  partner?: Partner,
+  partner: Partner | undefined,
+  pins: PortPins,
   window?: { minX: number; maxX: number; minY: number; maxY: number },
 ): Route | undefined {
   const blockers = [...scope, from, to];
   const blocked = (p: Point) => blockers.some(box => inside(p, box, CLEARANCE));
   const crosses = (a: Point, b: Point, boxes: readonly NodeBox[]) => boxes.some(box => clipLength(a, b, box, CLEARANCE) > 0);
   const lead = PORT_RADIUS + LANE;
-  const ports = (box: NodeBox, other: NodeBox, source: boolean) =>
-    SIDES.map(side => {
+  const ports = (box: NodeBox, other: NodeBox, source: boolean, pin?: PortSide) =>
+    (pin ? [pin] : SIDES).map(side => {
       const n = NORMALS[side];
       const c = portCenter(box, side);
       const tipGap = source ? PORT_RADIUS : PORT_RADIUS + 1;
@@ -538,8 +545,8 @@ function searchDetour(
       if (preset === "vertical" && side !== (source ? "bottom" : "top")) penalty += 20;
       return { side, n, tip: { x: c.x + n.x * tipGap, y: c.y + n.y * tipGap }, lead: { x: c.x + n.x * lead, y: c.y + n.y * lead }, penalty };
     }).filter(port => !blocked(port.lead) && !crosses(port.tip, port.lead, obstacles));
-  const sources = ports(from, to, true);
-  const targets = ports(to, from, false);
+  const sources = ports(from, to, true, pins.from);
+  const targets = ports(to, from, false, pins.to);
   if (!sources.length || !targets.length) return undefined;
 
   const lines = (leads: number[], edges: number[], min: number, max: number) => {
@@ -675,6 +682,7 @@ function bestRoute(
   preset: TeamworkLayoutPreset,
   partner?: Partner,
   arcEnd: ArcEnd = "end",
+  pins: PortPins = {},
 ): Route {
   let best: { route: Route; cost: number; hits: number } | undefined;
   const keep = (route: Route, extra = 0) => {
@@ -691,14 +699,16 @@ function bestRoute(
     if (!best || cost < best.cost) best = { route, cost, hits };
   };
   const consider = (bend: number) => {
-    for (const fromSide of SIDES) for (const toSide of SIDES) keep(buildRoute(from, to, fromSide, toSide, style, bend, arcEnd));
+    for (const fromSide of pins.from ? [pins.from] : SIDES) {
+      for (const toSide of pins.to ? [pins.to] : SIDES) keep(buildRoute(from, to, fromSide, toSide, style, bend, arcEnd));
+    }
   };
   // A second direction also tries small sideways shifts, to part from the first.
   for (const bend of partner && style !== "straight" ? [0, 40, -40, 80, -80] : [0]) consider(bend);
   if (best!.hits > 0 && style !== "straight") {
     // A detour along lanes beside the cards sets the bar; a curve bent
     // sideways replaces it when it is clear too and not much longer.
-    const detour = detourRoute(from, to, obstacles, style, preset, partner);
+    const detour = detourRoute(from, to, obstacles, style, preset, partner, pins);
     if (detour) keep(detour, DETOUR_COST);
     for (const bend of [70, -70, 140, -140, 220, -220, 320, -320]) consider(bend);
   }
@@ -742,10 +752,10 @@ export function computeEdgeDragPreview(
 
 /** Lays out every edge of a canvas at once: each edge joins two port
  * circles, avoids other cards, and gets a label spot that covers no card
- * and no other label. */
+ * and no other label. An end with a chosen side always uses that side. */
 export function computeEdgeLayout(
   boxes: readonly NodeBox[],
-  edges: readonly (Pick<TeamworkEdge, "id" | "fromNodeId" | "toNodeId" | "curveStyle"> & Partial<Pick<TeamworkEdge, "relation">>)[],
+  edges: readonly (Pick<TeamworkEdge, "id" | "fromNodeId" | "toNodeId" | "curveStyle"> & Partial<Pick<TeamworkEdge, "relation" | "fromPort" | "toPort">>)[],
   options: { layoutPreset?: TeamworkLayoutPreset; labelWidth?: (edgeId: string) => number } = {},
 ): Map<string, AdaptiveEdgeGeometry> {
   const preset = options.layoutPreset ?? "free";
@@ -779,7 +789,7 @@ export function computeEdgeLayout(
     const arcEnd: ArcEnd = (outCount.get(from.id) ?? 0) > 1 && (inCount.get(to.id) ?? 0) <= 1 ? "start" : "end";
     routes.set(
       edge.id,
-      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && partnerOf(reverseRoute), arcEnd),
+      bestRoute(from, to, obstacles, edge.curveStyle ?? "auto", preset, reverseRoute && partnerOf(reverseRoute), arcEnd, { from: edge.fromPort, to: edge.toPort }),
     );
   }
 
