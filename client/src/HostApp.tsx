@@ -14,7 +14,7 @@ import { shareDirectory } from "./share-directory.js";
 import type { OpenNetwork, NetworkNavigationGuard } from "./network-navigation.js";
 import { FolderListOptions } from "./ConversationFolders.js";
 import { AgentBusList, type AgentBusNavigation } from "./AgentBusList.js";
-import { TeamworkList } from "./teamwork/TeamworkList.js";
+import { TeamworkList, useTeamworkSidebarLists, type TeamworkListSource } from "./teamwork/TeamworkList.js";
 import { TeamworkErrorBoundary } from "./teamwork/TeamworkErrorBoundary.js";
 import { teamworkRuntime } from "./teamwork/runtime-manager.js";
 import { primaryTeamworkHost, teamworkStorageTarget, watchTeamworkRunWrites } from "./teamwork/storage.js";
@@ -230,8 +230,8 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   }, []);
   const [teamworkSelection, setTeamworkSelection] = useState<{ id?: string; scope?: string; blank?: boolean }>();
   /** Opens a saved workflow, the first one, or (blank) a new unsaved draft. */
-  const openTeamwork = (workflowId?: string, blank = false) => {
-    setTeamworkSelection({ id: workflowId, scope: teamworkTarget.key, blank });
+  const openTeamwork = (workflowId?: string, blank = false, scope = defaultTeamworkTarget.key) => {
+    setTeamworkSelection({ id: workflowId, scope, blank });
     setTeamworkOpen(true);
   };
   const adhdRef = useRef(adhd); adhdRef.current = adhd;
@@ -709,7 +709,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     const hosts = state.hosts.filter((entry) => entry.connection && !networkHostBlocked(entry, localHostKey) && (kind === "bot" || !filter || entry.host.id === filter));
     if (hosts.length === 1 && hosts[0]!.connection?.state.status === "online" && (!(kind === "bot" || kind === "schedule") || hosts[0]!.connection?.state.user?.role === "owner")) command(hosts[0]!.host.id, { kind }); else setChooseCreation(kind);
   };
-  const allHosts = state.hosts.map((entry) => ({ ...entry, host: { ...entry.host, name: state.hosts.filter((other) => other.host.name === entry.host.name).length > 1 ? `${entry.host.name} · ${entry.host.id.slice(4, 12)}` : entry.host.name } }));
+  const allHosts = useMemo(() => state.hosts.map((entry) => ({ ...entry, host: { ...entry.host, name: state.hosts.filter((other) => other.host.name === entry.host.name).length > 1 ? `${entry.host.name} · ${entry.host.id.slice(4, 12)}` : entry.host.name } })), [state.hosts]);
   const hosts = allHosts.filter(entry => !networkHostBlocked(entry, localHostKey));
   const teamworkHostsRef = useRef<Array<ConnectedHost & { directory?: HostDirectory; blocked?: boolean; local?: boolean }>>([]);
   teamworkHostsRef.current = allHosts.map(entry => ({
@@ -718,9 +718,25 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     blocked: networkHostBlocked(entry, localHostKey),
     local: isDesktop() && entry.host.publicKey === localHostKey,
   }));
-  const selectedTeamworkHost = primaryTeamworkHost(teamworkHostsRef.current, activeId);
-  const { key: teamworkScope, connection: teamworkConnection, remote: teamworkRemote } =
-    teamworkStorageTarget(selectedTeamworkHost?.connection, allHosts.length === 0);
+  const primaryHost = primaryTeamworkHost(teamworkHostsRef.current, activeId);
+  const defaultTeamworkTarget = teamworkStorageTarget(primaryHost?.connection, allHosts.length === 0);
+  const teamworkSources = useMemo(() => allHosts.flatMap((entry): TeamworkListSource[] => {
+    if (entry.host.state !== "ready" || networkHostBlocked(entry, localHostKey)) return [];
+    const target = teamworkStorageTarget(entry.connection, false);
+    return target.key ? [{ hostId: entry.host.id, hostName: entry.host.name, target: { ...target, key: target.key } }] : [];
+  }), [allHosts, localHostKey]);
+  const sidebarTeamworkSources = useMemo(
+    () => filter ? teamworkSources.filter(source => source.hostId === filter) : teamworkSources,
+    [filter, teamworkSources],
+  );
+  const sidebarCreationSource = sidebarTeamworkSources.find(source => source.hostId === activeId) ?? sidebarTeamworkSources[0];
+  // A row opens the account scope where its workflow is stored, even while
+  // the ordinary conversation underneath the canvas belongs to another host.
+  const selectionScope = teamworkSelection?.scope;
+  const selectedTeamworkSource = teamworkSources.find(source => source.target.key === selectionScope);
+  const { key: teamworkScope, connection: teamworkConnection, remote: teamworkRemote } = selectionScope && selectionScope !== defaultTeamworkTarget.key
+    ? selectedTeamworkSource?.target ?? {}
+    : defaultTeamworkTarget;
   const teamworkTarget = useMemo(
     () => ({ key: teamworkScope, connection: teamworkConnection, remote: teamworkRemote }),
     [teamworkScope, teamworkConnection, teamworkRemote],
@@ -755,6 +771,8 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   };
   const overviewOn = !!preferences.sidebarOverview && !adhd && overviewWide;
   const overviewBoardOpen = overviewOn && overviewExpanded && !pairingVisible;
+  const teamworkSidebarVisible = desktopBoard && !adhd && !teamworkOpen && !pairingVisible && !overviewOn && !inboxFilter;
+  const teamworkSidebarData = useTeamworkSidebarLists(sidebarTeamworkSources, teamworkSidebarVisible);
   useEffect(() => { if (!overviewOn) setOverviewExpanded(false); }, [overviewOn]);
   useLayoutEffect(() => {
     if (!overviewBoardOpen && restoreOverviewFocus.current) {
@@ -804,7 +822,14 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     const unreadFilterActive = !!activeInboxFilter;
     const toolbarHost = entries.find(entry => entry.host.id === activeId && entry.connection && dataFor(entry.host.id)) ?? entries.find(entry => entry.connection && dataFor(entry.host.id));
     const grouping = <>{multiHost && <HostGroupingSwitch menu checked={preferences.sidebarGroupByHost} change={sidebarGroupByHost => setPreferences({ ...preferences, sidebarGroupByHost })}/>}<DisconnectedBotsSwitch menu checked={preferences.showDisconnectedBots} change={showDisconnectedBots => setPreferences({ ...preferences, showDisconnectedBots })}/></>;
-    const leadingSection = desktopBoard ? board ? board.renderGroups(entries) : unreadFilterActive ? undefined : <><TeamworkList key={teamworkTarget.key ?? "unavailable"} target={teamworkTarget} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={id => openTeamwork(id)} create={() => openTeamwork(undefined, true)}/><AgentBusList hosts={entries.map(host => ({ ...host, blocked: networkHostBlocked(host, localHostKey) }))} visible={!adhd && !teamworkOpen && !pairingVisible && currentId === activeId} open={(host, id) => openAgentBus(host.host.id, host.host.registrationId, id)}/></> : undefined;
+    const groupsVisible = !adhd && !teamworkOpen && !pairingVisible && currentId === activeId;
+    const leadingSection = desktopBoard ? board ? board.renderGroups(entries) : unreadFilterActive ? undefined : <>
+      <TeamworkList sources={sidebarTeamworkSources} data={teamworkSidebarData} showHosts={entries.length > 1} visible={groupsVisible}
+        open={(source, id) => openTeamwork(id, false, source.target.key)}
+        create={sidebarCreationSource && (() => openTeamwork(undefined, true, sidebarCreationSource.target.key))}/>
+      <AgentBusList hosts={entries.map(host => ({ ...host, blocked: networkHostBlocked(host, localHostKey) }))}
+        visible={groupsVisible} open={(host, id) => openAgentBus(host.host.id, host.host.registrationId, id)}/>
+    </> : undefined;
     const render = (id: string, slice?: SidebarSlice, showHostBadge = false) => {
       const entry = entries.find(entry => entry.host.id === id)!;
       const data = dataFor(id);
@@ -962,7 +987,7 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     {teamworkOpen && !pairingVisible && <TeamworkErrorBoundary close={() => setTeamworkOpen(false)}><Suspense fallback={<div className="loading-screen">{t("正在打开 Team work…")}</div>}><TeamworkWorkspace
       hosts={allHosts.map(entry => ({ ...entry, directory: directories[entry.host.id]?.registration === entry.host.registrationId ? directories[entry.host.id] : undefined, blocked: networkHostBlocked(entry, localHostKey), local: isDesktop() && entry.host.publicKey === localHostKey }))}
       browserUnavailablePeers={state.browserUnavailablePeers}
-      activeHostId={activeId}
+      activeHostId={selectedTeamworkSource?.hostId ?? activeId}
       key={teamworkTarget.key ?? "unavailable"}
       target={teamworkTarget}
       initialWorkflowId={teamworkSelection?.scope === teamworkTarget.key ? teamworkSelection?.id : undefined}

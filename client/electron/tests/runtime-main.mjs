@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { SCHEMES } from '../assets.mjs';
 import { developmentPaths, isolatedRoot } from '../isolation.mjs';
 import { createDesktopWindow } from '../window.mjs';
+import { DesktopMigration } from '../migration-service.mjs';
 import { installNativeIPC } from '../native-owner.mjs';
 
 protocol.registerSchemesAsPrivileged(SCHEMES);
@@ -34,7 +35,8 @@ const owners = new Map(); installNativeIPC(ipcMain, owners);
 // pre-ready path setup above; awaiting whenReady at module scope deadlocks it.
 void app.whenReady().then(() => createDesktopWindow({ assets: config.assets, preload: config.preload,
   nativeConfig: { ...paths, executable: helper, keyringService: `com.tarobot.client.device.test-${randomUUID()}` },
-  partition: `acceptance-${randomUUID()}`, owners, visible: false, addon })).catch(error => {
+  partition: `acceptance-${randomUUID()}`, owners, visible: false, addon,
+  migration: config.freshProfile ? new DesktopMigration({ ...paths, legacyRequired: false }) : undefined })).catch(error => {
   console.error('Isolated Electron acceptance startup failed:', error.message); app.exit(1);
 });
 app.on('window-all-closed', () => app.quit());
