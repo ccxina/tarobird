@@ -287,9 +287,27 @@
     background: transparent;
   }
 
-  /* Keep every chip and the list options reachable on narrow phones. */
+  /* Keep every chip and the list options reachable on narrow phones.
+     Wrapping is the last resort. A chip's inline padding is a fixed minimum
+     plus a flexible share (the outer grid tracks, up to --mh-chip-give) that
+     the row gives up evenly before it wraps, so a count badge cannot push
+     the last filter onto a line of its own while the labels still fit.
+     A roomy row keeps the full padding. */
   .mobile-home .mh-filter-toolbar { display:flex; align-items:flex-start; gap:4px; min-width:0; }
-  :root .mobile-home .mh-filter-toolbar .mh-chip { min-width:44px; padding-inline:8px; }
+  :root .mobile-home .mh-filter-toolbar .mh-chip {
+    --mh-chip-give: 4px;
+    display: inline-grid;
+    grid-template-columns: minmax(0, var(--mh-chip-give-start, var(--mh-chip-give))) auto minmax(0, var(--mh-chip-give));
+    gap: 0;
+    flex: 1 1 auto;
+    width: min-content;
+    max-width: max-content;
+    min-width: 44px;
+    padding-inline: 4px;
+  }
+  .mobile-home .mh-chip-label { grid-column: 2; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  /* An underline indicator centres on the label, whatever padding remains. */
+  .mobile-home .mh-filter-toolbar .mh-chip::after { grid-column: 2 / 3; }
   .mobile-home .mh-list-more { background:transparent; color:var(--muted); box-shadow:none; }
   .mobile-home .mh-list-options-dialog { width:100%; max-width:100%; }
   .mobile-home .mh-list-preferences .sidebar-host-grouping { margin:0; gap:12px; min-height:48px; font-size:14px; }
@@ -336,7 +354,7 @@
   }
 
   /* Counts reuse the desktop sidebar badges (sidebar-layout.css). */
-  .mobile-home .mh-chip > :is(.sidebar-unread-total, .sidebar-pending-total, .sidebar-working-total) {
+  .mobile-home .mh-chip-label > :is(.sidebar-unread-total, .sidebar-pending-total, .sidebar-working-total) {
     margin-left: 3px;
     vertical-align: 1px;
   }

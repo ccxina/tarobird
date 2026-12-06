@@ -609,3 +609,67 @@ test('a phone keeps a dismissed notice with its Host until that Host reconnects'
     await expect(dot).toHaveCount(0);
   } finally { await page.close(); await b.close(); await a.close(); await rm(root,{recursive:true,force:true}); }
 });
+
+test('phone filters with counts give up padding before wrapping, and keep full padding when there is room', async ({page}) => {
+  const root=await mkdtemp(path.join(os.tmpdir(),'mobile-filter-row-'));
+  const hub=await HubServer.start({stateDir:root,clientDir:path.resolve('dist')});
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','产品助手','fixture')");
+    const unread=await hub.store.createConversation('owner',['alpha'],'未读进展','unread');
+    for (let i=0;i<12;i++) await hub.store.publishBotMessage('alpha',{conversationId:unread.id,status:'complete',blocks:[{type:'text',text:`进展 ${i}`}]});
+    const pending=await hub.store.createConversation('owner',['alpha'],'部署审批','pending');
+    await hub.store.publishBotMessage('alpha',{conversationId:pending.id,status:'complete',blocks:[{type:'card',title:'部署确认',elements:[
+      {type:'button',text:'允许此次',actionId:'approve',value:{cctb_lark:'approval',requestId:'deploy',decision:'allow_once'}},
+    ]}]});
+    const working=await hub.store.createConversation('owner',['alpha'],'整理报告','working');
+    await hub.store.publishBotMessage('alpha',{conversationId:working.id,status:'streaming',blocks:[{type:'text',text:'正在整理…'}]});
+    await page.setViewportSize({width:412,height:844});await page.goto(hub.url);await pair(page,hub);
+    const filters=home(page).getByRole('group',{name:'筛选会话',exact:true});
+    for (const badge of ['sidebar-unread-total','sidebar-pending-total','sidebar-working-total']) await expect(filters.locator(`.mh-chip .${badge}`)).toBeVisible();
+    const geometry=()=>filters.evaluate(bar=>{
+      const chips=[...bar.querySelectorAll<HTMLElement>('.mh-chip')];
+      const labels=chips.map(chip=>chip.querySelector('.mh-chip-label')!.getBoundingClientRect());
+      const more=bar.parentElement!.querySelector('.mh-list-more')!.getBoundingClientRect();
+      return {
+        rows:new Set(chips.map(chip=>Math.round(chip.getBoundingClientRect().top))).size,
+        reachable:chips.every(chip=>{const box=chip.getBoundingClientRect();return box.width>=44&&box.height>=44&&box.left>=0&&box.right<=more.left;}),
+        gaps:labels.slice(1).map((label,i)=>label.left-labels[i].right),
+      };
+    });
+    // Read the painted underline: engines disagree on the computed offset of a pseudo-element in a grid.
+    const underlineOffset=async(name:string)=>{
+      const chip=filters.getByRole('button',{name,exact:true});
+      const [box,label]=await Promise.all([chip.boundingBox(),chip.locator('.mh-chip-label').boundingBox()]);
+      const pixels=[...await chip.screenshot({animations:'disabled'})];
+      const centre=await page.evaluate(async bytes=>{
+        const image=await createImageBitmap(new Blob([new Uint8Array(bytes)],{type:'image/png'}));
+        const canvas=new OffscreenCanvas(image.width,image.height), context=canvas.getContext('2d')!;
+        context.drawImage(image,0,0);
+        const {data,width,height}=context.getImageData(0,0,image.width,image.height), xs:number[]=[];
+        // The underline sits below the label and badge, inside the chip's transparent bottom border.
+        for (let y=height-14;y<height-6;y++) for (let x=0;x<width;x++) {
+          const i=(y*width+x)*4;
+          if (Math.abs(data[i]-data[0])+Math.abs(data[i+1]-data[1])+Math.abs(data[i+2]-data[2])>60) xs.push(x);
+        }
+        return xs.length?(Math.min(...xs)+Math.max(...xs)+1)/2:NaN;
+      },pixels);
+      return centre-(label!.x+label!.width/2-box!.x);
+    };
+    for (const name of ['全部','待处理']) {
+      await filters.getByRole('button',{name,exact:true}).click();
+      for (const width of [412,360,340]) {
+        await page.setViewportSize({width,height:844});
+        const layout=await geometry();
+        expect(layout,`${name} at ${width}px`).toMatchObject({rows:1,reachable:true});
+        expect(Math.abs(await underlineOffset(name)),`${name} underline at ${width}px`).toBeLessThanOrEqual(1);
+        // Chips after the first share the give-up evenly and never drop below their minimum padding.
+        expect(Math.abs(layout.gaps[1]-layout.gaps[2])).toBeLessThan(0.6);
+        expect(Math.min(...layout.gaps)).toBeGreaterThanOrEqual(8);
+        if (width===412) for (const gap of layout.gaps.slice(1)) expect(gap).toBeCloseTo(24,0);
+      }
+    }
+    // Wrapping remains the last resort on the narrowest phones, with every filter reachable.
+    await page.setViewportSize({width:320,height:740});
+    expect((await geometry()).reachable).toBe(true);
+  } finally { await page.close(); await hub.close(); await rm(root,{recursive:true,force:true}); }
+});

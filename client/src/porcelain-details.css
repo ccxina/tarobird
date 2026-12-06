@@ -357,11 +357,11 @@
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-icon-button svg{width:24px;height:24px}
   /* Filters are words: the current one turns ink with a short thin accent line just beneath; no pill. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-filters{gap:0}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip{min-width:44px;padding:0 12px;border-radius:0;color:var(--muted)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:first-child{padding-left:4px}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip{--mh-chip-give:8px;min-width:44px;padding:0 4px;border-radius:0;color:var(--muted)}
+  /* The first word lines up with the title: no flexible padding before it. */
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:first-child{--mh-chip-give-start:0px;padding-left:4px}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip[aria-pressed='true']{background-color:transparent;color:var(--text)}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip[aria-pressed='true']::after{content:"";position:absolute;bottom:4px;left:50%;width:12px;height:1.5px;margin-left:-6px;border-radius:1px;background:var(--accent)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:first-child[aria-pressed='true']::after{left:calc(50% - 4px)}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:not([aria-pressed='true']):is(:hover,:active){background-color:transparent;color:var(--grey)}
   /* Bot tab: quiet ringed "New chat", lighter gears. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-new-chat{background:transparent;box-shadow:inset 0 0 0 1px var(--border);color:var(--grey);font-weight:500}
