@@ -647,7 +647,7 @@ function ConversationRow({ row, connection, conversations, dispatcher, dispatche
       aria-haspopup={bulk?.active ? undefined : "dialog"}
       onContextMenu={event => { event.preventDefault(); onActions(event.currentTarget); }}
       onKeyDown={event => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); onActions(event.currentTarget); } }}
-      onClick={() => bulk?.active ? bulk.toggle(connection, conversation) : onSelect(row.hostId, target?.conversationId ?? conversation.id, target?.messageId)}
+      onClick={() => bulk?.active ? bulk.toggle(connection, conversation) : onSelect(row.hostId, target?.conversationId ?? row.unreadTarget, target?.messageId)}
     >
       {content}
     </button>

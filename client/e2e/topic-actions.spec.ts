@@ -33,6 +33,10 @@ for (const width of [390, 320]) test(`topic rename and recoverable deletion targ
     await hub.store.db.run("UPDATE conversations SET session_id='preserved-session',binding_id='preserved-binding' WHERE id=?", [topic.id]);
     for (const page of [phone, observer]) await pair(page, hub);
     await selectConversation(phone, group.title);
+    // The topic has the newest unread, so its folded group row opens the topic
+    // (same title here); start from the group discussion explicitly.
+    await phone.getByRole("button", { name: /全部话题$/ }).click();
+    await directory(phone).locator(".topic-default-row").click();
     await composer(phone).fill("群组草稿");
     await phone.getByRole("button", { name: /全部话题$/ }).click();
     await directory(phone).locator(".topic-directory-row").filter({ has: phone.getByText(topic.title, { exact: true }) }).click();

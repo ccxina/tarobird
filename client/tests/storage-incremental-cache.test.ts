@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubEvent, Message } from "../../src/client-protocol/index.js";
+import type { Conversation, HubEvent, Message } from "../../src/client-protocol/index.js";
 
 type StoreValue = any;
 
@@ -240,6 +240,7 @@ vi.mock("../src/attachment-disk-cache.js", () => ({
 }));
 
 import { ClientCache } from "../src/storage.js";
+import { unreadTargetId } from "../src/conversation-inbox.js";
 
 function userMessage(id: string, conversationId: string, createdAt: number, text: string, version = 1): Message {
   return {
@@ -311,6 +312,69 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("opens the newest unread topic even after a newer user message or stream elsewhere", async () => {
+    const dbName = "db-newest-unread";
+    const cache = new ClientCache(dbName);
+    const group: Conversation = { id: "group", type: "group", title: "Group", ownerId: "owner", botIds: ["bot_1"], archived: false, createdAt: 1 };
+    const a = { ...group, id: "a", title: "Topic A", parentId: group.id };
+    const b = { ...group, id: "b", title: "Topic B", parentId: group.id };
+    const target = async () => unreadTargetId(group, [a, b], await cache.activity());
+    try {
+      await cache.apply(messageEvent(a.id, 1, "message.created", botMessage("a-old", a.id, 10, "Older", "complete")));
+      await cache.apply(messageEvent(b.id, 1, "message.created", botMessage("b-new", b.id, 20, "Newer", "complete")));
+      await cache.apply(messageEvent(a.id, 2, "message.created", userMessage("a-user", a.id, 30, "From another device")));
+      await cache.apply(messageEvent(a.id, 3, "message.created", botMessage("a-stream", a.id, 40, "Still streaming")));
+      expect(await target()).toBe(b.id);
+
+      // An existing installation has only numeric unread sequence numbers.
+      const persisted = mockEnv.databases.get(dbName)!.get("activity")!;
+      for (const id of [a.id, b.id]) delete persisted.get(id)!.unreadMessageTimes;
+      expect(await target()).toBe(b.id);
+      expect(mockEnv.databases.get(dbName)!.get("activity")!.get(b.id)!.unreadMessageTimes).toEqual({ "b-new": 20 });
+      expect(mockEnv.readCounts.messagesAll).toBe(0);
+
+      await cache.apply({
+        v: 1, type: "event", conversationId: b.id, seq: 2, at: 50, kind: "read",
+        payload: { userId: "owner", seq: 1 },
+      }, "owner");
+      expect(await target()).toBe(a.id);
+      expect((await cache.activity())[b.id]!.unreadMessageTimes).toEqual({});
+
+      await cache.apply(messageEvent(a.id, 4, "message.updated", botMessage("a-old", a.id, 10, "", "deleted", 2)));
+      expect(await target()).toBe(group.id);
+      expect((await cache.activity())[a.id]!.unreadMessageTimes).toEqual({});
+    } finally { cache.close(); }
+  });
+
+  it("keeps only current unread timestamps across replacement and incremental snapshots", async () => {
+    const cache = new ClientCache("db-unread-snapshot");
+    const conversation: Conversation = { id: "topic", type: "group", parentId: "group", title: "Topic", ownerId: "owner", botIds: ["bot_1"], archived: false, createdAt: 1 };
+    try {
+      await cache.acceptSnapshot({ v: 1, type: "snapshot.begin", id: "initial", conversation, after: 0, seq: 2, readSeq: 0 });
+      await cache.acceptSnapshot({
+        v: 1, type: "snapshot.message", id: "initial", index: 0, contentSeq: 2, contentAt: 30, unreadSeq: 2,
+        message: botMessage("old", conversation.id, 10, "Older", "complete"),
+      });
+      await cache.acceptSnapshot({ v: 1, type: "snapshot.end", id: "initial", count: 1 });
+      expect((await cache.activity())[conversation.id]).toMatchObject({ unread: { old: 2 }, unreadMessageTimes: { old: 10 } });
+
+      await cache.acceptSnapshot({ v: 1, type: "snapshot.begin", id: "incremental", conversation, after: 2, seq: 5, readSeq: 2, mode: "merge" });
+      await cache.acceptSnapshot({
+        v: 1, type: "snapshot.message", id: "incremental", index: 0, contentSeq: 4, unreadSeq: 4,
+        message: botMessage("new", conversation.id, 40, "Newer", "complete"),
+      });
+      await cache.acceptSnapshot({
+        v: 1, type: "snapshot.message", id: "incremental", index: 1, contentSeq: 5, unreadSeq: 0,
+        message: userMessage("sent", conversation.id, 50, "Own reply"),
+      });
+      await cache.acceptSnapshot({ v: 1, type: "snapshot.end", id: "incremental", count: 2 });
+      const activity = (await cache.activity())[conversation.id]!;
+      expect(activity.unread).toEqual({ new: 4 });
+      expect(activity.unreadMessageTimes).toEqual({ new: 40 });
+      expect(activity.lastMessageAt).toBe(50);
+    } finally { cache.close(); }
   });
 
   it("opens an authorized uncached room message without overwriting a newer reply or personal deletion", async () => {

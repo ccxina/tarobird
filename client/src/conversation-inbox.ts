@@ -94,6 +94,8 @@ export type InboxRow = {
   activityAt: number;
   sortAt: number;
   unread: number;
+  /** Where opening the row lands; see unreadTargetId. */
+  unreadTarget: string;
   attention: AttentionTarget[];
   /** Avatar state across the conversation and its folded topics. */
   agent: AgentSignal;
@@ -106,6 +108,22 @@ export type InboxRow = {
  * IDs and values are content sequence numbers, not user IDs or unread counts. */
 export function unreadFor(activity: ConversationActivity | undefined): number {
   return Object.keys(activity?.unread ?? {}).length;
+}
+
+/** A row that folds a group's topics counts their unread too, so opening it
+ * goes where the newest unread is (the group discussion or one of the topics);
+ * reading there clears what the row counts. Without unread it opens the group. */
+export function unreadTargetId(parent: Conversation, topics: readonly Conversation[], activity: Record<string, ConversationActivity | undefined>): string {
+  let target = parent.id, newest = -Infinity;
+  for (const conversation of [parent, ...topics]) {
+    const item = activity[conversation.id];
+    if (!item) continue;
+    const unread = Object.keys(item.unread ?? {});
+    if (!unread.length) continue;
+    const at = unread.reduce((latest, id) => Math.max(latest, item.unreadMessageTimes?.[id] ?? 0), 0);
+    if (at > newest) { newest = at; target = conversation.id; }
+  }
+  return target;
 }
 
 
@@ -166,6 +184,7 @@ export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activ
         activityAt,
         sortAt,
         unread,
+        unreadTarget: unreadTargetId(conversation, topics, host.activity),
         attention: attentionTargets([conversation, ...topics], host.activity),
         agent: agentSignal([own, ...topics.map(topic => host.activity[topic.id])]),
         pinned: pins.has(conversation.id),

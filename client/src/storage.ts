@@ -49,7 +49,25 @@ export type PendingPairing = { code: string; expiresAt: number; serverTimeOffset
 export type Identity = { deviceId: string; name: string; privateKey?: CryptoKey; keyRef?: string; platform?: "web" | "macos" | "windows" | "ios" | "android"; publicKey: string; hubPublicKey?: string; deployment?: Deployment; routes: Route[]; pendingPairing?: PendingPairing };
 export type LocalReset = { keyRef?: string };
 type SortTimeBackfill = { after?: string; maxAt: number; seq?: number; lineage?: string };
-export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; sortTimeBackfill?: SortTimeBackfill; unread: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+// Keep receipt sequence numbers and the messages' creation times separately.
+export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; sortTimeBackfill?: SortTimeBackfill; unread: Record<string, number>; unreadMessageTimes?: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+
+function addUnreadMessage(activity: ConversationActivity, message: Message, seq: number): void {
+  activity.unread[message.id] = seq;
+  (activity.unreadMessageTimes ??= {})[message.id] = message.createdAt;
+}
+
+function removeUnreadMessage(activity: ConversationActivity, id: string): void {
+  delete activity.unread[id];
+  delete activity.unreadMessageTimes?.[id];
+}
+
+function clearReadMessages(activity: ConversationActivity, readSeq: number): void {
+  for (const [id, seq] of Object.entries(activity.unread)) {
+    if (seq <= readSeq) removeUnreadMessage(activity, id);
+  }
+}
+
 // While upgrading, lastMessageAt holds the stable display rank. A live insert
 // can sort before the saved IDB cursor, so include it in the exact maximum too.
 function includeMessageTime(activity: ConversationActivity, createdAt: number) {
@@ -1787,8 +1805,31 @@ export class ClientCache {
       for (const key of legacy) { result[key] = await this.projectedActivity(update, key, working.get(key) ?? []); await update.objectStore("activity").put(result[key]!, key); }
       await update.done;
     }
-    for (const id of keys) {
-      if (result[id]!.lastMessageAt === undefined || result[id]!.sortTimeBackfill) this.sortTimeQueue.add(id);
+    const needsUnreadTimes = keys.filter(key => {
+      const row = result[key]!;
+      return Object.keys(row.unread ?? {}).some(id => row.unreadMessageTimes?.[id] === undefined);
+    });
+    if (needsUnreadTimes.length) {
+      // Existing caches (and older tabs) only record unread sequence numbers.
+      // Fetch just those messages by ID and reread activity within the write
+      // transaction so a concurrent receipt cannot be undone by backfill.
+      const update = await this.write(["activity", "messages"]);
+      const activities = update.objectStore("activity"), messages = update.objectStore("messages");
+      for (const key of needsUnreadTimes) {
+        const row = await activities.get(key);
+        if (!row) { delete result[key]; continue; }
+        for (const id of Object.keys(row.unread ?? {})) {
+          if (row.unreadMessageTimes?.[id] !== undefined) continue;
+          const message = await messages.get(id);
+          (row.unreadMessageTimes ??= {})[id] = message?.conversationId === key && message.status !== "deleted" ? message.createdAt : 0;
+        }
+        await activities.put(row, key);
+        result[key] = row;
+      }
+      await update.done;
+    }
+    for (const [id, row] of Object.entries(result)) {
+      if (row.lastMessageAt === undefined || row.sortTimeBackfill) this.sortTimeQueue.add(id);
     }
     if (this.sortTimeQueue.size && !this.sortTimeBackfillRunning) {
       void this.backfillSortTimes();
@@ -1909,7 +1950,7 @@ export class ClientCache {
           }
           const activity: ConversationActivity = state.mode === "merge" ? await this.projectedActivity(tx, conversationId) : { preview: "", at: 0, lastMessageAt: 0, unread: {}, lastContentSeq: 0, attention: {}, replies: {}, workingReplies: {} };
           advanceSortTimeCheckpoint(activity.sortTimeBackfill, cursor, state.seq, state.lineage);
-          activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > state.readSeq));
+          clearReadMessages(activity, state.readSeq);
           let reprojectPreview = false;
           let staged = await tx.objectStore("syncMessages").index("owner").openCursor(this.snapshotOwner);
           while (staged) {
@@ -1922,7 +1963,7 @@ export class ClientCache {
               await this.pruneDeletedReply(tx, message.id);
               if (state.mode === "merge") reprojectPreview = true;
             }
-            delete activity.unread[message.id];
+            removeUnreadMessage(activity, message.id);
             this.projectAttention(activity, message);
             projectReply(activity, message, contentAt ?? message.createdAt);
             const questions = activeQuestionDrafts(message);
@@ -1932,7 +1973,7 @@ export class ClientCache {
               activity.at = Math.max(activity.at, contentAt ?? message.createdAt, message.createdAt);
               includeMessageTime(activity, message.createdAt);
               if (contentSeq >= activity.lastContentSeq) { Object.assign(activity, projectConversationPreview(message, contentSeq)); activity.lastContentSeq = contentSeq; }
-              if (unreadSeq > state.readSeq) activity.unread[message.id] = unreadSeq;
+              if (unreadSeq > state.readSeq) addUnreadMessage(activity, message, unreadSeq);
             }
             staged = await staged.continue();
           }
@@ -2034,9 +2075,11 @@ export class ClientCache {
           if (message.status !== "deleted" && old && message.authorType === "user" && old.activitySeq !== undefined && old.activitySeq === activity.lastContentSeq) {
             Object.assign(activity, projectConversationPreview(message, activity.lastContentSeq));
           }
-          if (!planActivity && message.authorType === "bot" && ["complete", "error"].includes(message.status) && (!old || old.sourceRead || old.status === "streaming" || old.status === "pending")) activity.unread[message.id] = event.seq;
+          if (!planActivity && message.authorType === "bot" && ["complete", "error"].includes(message.status) && (!old || old.sourceRead || old.status === "streaming" || old.status === "pending")) {
+            addUnreadMessage(activity, message, event.seq);
+          }
           if (message.status === "deleted" && old?.status !== "deleted") {
-            delete activity.unread[message.id];
+            removeUnreadMessage(activity, message.id);
             draftChanged = await this.pruneDeletedReply(tx, message.id);
             // Older content cannot supply the current preview. During a bulk
             // clear, avoid cloning the whole conversation for every tombstone.
@@ -2065,7 +2108,11 @@ export class ClientCache {
       }
       if (event.kind === "read" && typeof event.payload === "object" && event.payload && !Array.isArray(event.payload) && event.payload.userId === userId && typeof event.payload.seq === "number") {
         const activity = await tx.objectStore("activity").get(event.conversationId);
-        if (activity) { advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage); const readSeq = event.payload.seq; activity.unread = Object.fromEntries(Object.entries(activity.unread).filter(([, seq]) => seq > readSeq)); await tx.objectStore("activity").put(activity, event.conversationId); }
+        if (activity) {
+          advanceSortTimeCheckpoint(activity.sortTimeBackfill, last, event.seq, lineage);
+          clearReadMessages(activity, event.payload.seq);
+          await tx.objectStore("activity").put(activity, event.conversationId);
+        }
       }
       await tx.objectStore("cursors").put(event.seq, event.conversationId); await complete;
       const cached = this.messageCache.inspect(event.conversationId);
